@@ -612,3 +612,32 @@ async fn client_stream_from_now_skips_history() {
     let first = next_event(&mut stream).await.unwrap().unwrap();
     assert_eq!((first.seq, first.kind.as_str()), (4, "project.registered"));
 }
+
+#[tokio::test]
+async fn refused_runtime_dir_gets_no_error_file_and_symlinks_are_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::Builder::new()
+        .prefix("trd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = Paths::from_home(home.path());
+    // A pre-existing, non-private runtime dir with a planted symlink at the temp path.
+    std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+    std::fs::set_permissions(&paths.runtime_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let victim = home.path().join("victim");
+    std::fs::write(&victim, "untouched").unwrap();
+    let tmp = paths.startup_error_file().with_extension("json.tmp");
+    std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+
+    let err = trd_daemon::run(trd_daemon::RunOptions {
+        paths: paths.clone(),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        trd_daemon::startup_error_body(&err).code,
+        trd_api::ErrorCode::Invalid
+    );
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(!paths.startup_error_file().exists());
+}

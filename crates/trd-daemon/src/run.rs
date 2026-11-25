@@ -1,5 +1,5 @@
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -139,13 +139,28 @@ fn record_startup_error(paths: &Paths, e: &anyhow::Error) {
     ) {
         return;
     }
+    // Only write into a runtime dir verified private (ours, 0700, not a symlink): a refused or
+    // foreign dir could redirect the write through a planted symlink or spoof the message.
+    if !matches!(trd_paths::check_private_dir(&paths.runtime_dir), Ok(true)) {
+        return;
+    }
     let body: ErrorBody = startup_error_body(e);
     let file = paths.startup_error_file();
     let tmp = file.with_extension("json.tmp");
     let Ok(text) = serde_json::to_vec(&body) else {
         return;
     };
-    if fs::write(&tmp, text).is_ok() {
+    let _ = fs::remove_file(&tmp);
+    // `create_new` refuses to follow or reuse anything already at `tmp`.
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &text));
+    if written.is_ok() {
         let _ = fs::rename(&tmp, &file);
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }

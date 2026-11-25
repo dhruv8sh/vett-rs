@@ -51,7 +51,7 @@ pub struct Autostart {
 /// How long connecting to the socket may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a request may take to be answered in full (event streams: their response headers).
-pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const STUCK_HINT: &str = "the daemon may be stuck; stop it with `trd daemon stop`";
 
