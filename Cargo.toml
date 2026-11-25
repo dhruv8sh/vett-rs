@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
 
 [workspace.package]
 version = "0.1.0"

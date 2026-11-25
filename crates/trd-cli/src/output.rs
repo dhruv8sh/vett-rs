@@ -1,0 +1,185 @@
+use comfy_table::{ContentArrangement, Table, presets};
+use serde::Serialize;
+use trd_api::{
+    ErrorBody, ErrorEnvelope, IssueDto, ItemStateDto, ListDto, ProjectDto, PullRequestDto,
+    WarningDto, WorktreeDto,
+};
+
+pub fn print_json<T: Serialize + ?Sized>(value: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("output serializes")
+    );
+}
+
+pub fn print_error(body: &ErrorBody, json: bool) {
+    if json {
+        print_json(&ErrorEnvelope {
+            error: body.clone(),
+        });
+    } else {
+        eprintln!("error: {}", body.message);
+        if let Some(hint) = &body.hint {
+            eprintln!("  hint: {hint}");
+        }
+    }
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn table(header: &[&str]) -> Table {
+    let mut t = Table::new();
+    t.load_preset(presets::NOTHING)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(header.to_vec());
+    t
+}
+
+fn warnings(warnings: &[WarningDto]) {
+    for w in warnings {
+        eprintln!("warning: {}: {}", w.repo, w.message);
+        if let Some(hint) = &w.hint {
+            eprintln!("  hint: {hint}");
+        }
+    }
+}
+
+fn state(s: ItemStateDto, draft: bool) -> &'static str {
+    match (s, draft) {
+        (ItemStateDto::Open, true) => "draft",
+        (ItemStateDto::Open, false) => "open",
+        (ItemStateDto::Closed, _) => "closed",
+        (ItemStateDto::Merged, _) => "merged",
+    }
+}
+
+fn day(rfc3339: &str) -> &str {
+    rfc3339.get(..10).unwrap_or(rfc3339)
+}
+
+pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return println!("No pull requests.");
+    }
+    let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "UPDATED"]);
+    for p in &list.items {
+        t.add_row(vec![
+            p.repo.clone(),
+            p.number.to_string(),
+            truncate(&p.title, 60),
+            p.author.clone(),
+            state(p.state, p.draft).to_string(),
+            day(&p.updated_at).to_string(),
+        ]);
+    }
+    println!("{t}");
+}
+
+pub fn issues(json: bool, list: &ListDto<IssueDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return println!("No issues.");
+    }
+    let mut t = table(&["REPO", "#", "TITLE", "ASSIGNEES", "STATE", "UPDATED"]);
+    for i in &list.items {
+        t.add_row(vec![
+            i.repo.clone(),
+            i.number.to_string(),
+            truncate(&i.title, 60),
+            if i.assignees.is_empty() {
+                "-".to_string()
+            } else {
+                i.assignees.join(",")
+            },
+            state(i.state, false).to_string(),
+            day(&i.updated_at).to_string(),
+        ]);
+    }
+    println!("{t}");
+}
+
+pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return println!("No worktrees.");
+    }
+    let mut t = table(&["PROJECT", "BRANCH", "HEAD", "TRD", "PATH"]);
+    for w in &list.items {
+        t.add_row(vec![
+            w.project.clone(),
+            w.branch.clone().unwrap_or_else(|| "(detached)".to_string()),
+            w.head.chars().take(8).collect(),
+            if w.managed { "yes" } else { "-" }.to_string(),
+            w.path.clone(),
+        ]);
+    }
+    println!("{t}");
+}
+
+pub fn projects(json: bool, projects: &[ProjectDto]) {
+    if json {
+        return print_json(projects);
+    }
+    if projects.is_empty() {
+        return println!("No projects registered. Run `trd project add` inside a repository.");
+    }
+    let mut t = table(&["NAME", "REPO", "BRANCH", "ROOT"]);
+    for p in projects {
+        t.add_row(vec![
+            p.name.clone(),
+            p.repo.clone(),
+            p.default_branch.clone(),
+            p.root.clone(),
+        ]);
+    }
+    println!("{t}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_uptime, truncate};
+
+    #[test]
+    fn truncates_on_char_boundaries() {
+        assert_eq!(truncate("short", 60), "short");
+        let long = "🐛".repeat(70);
+        let cut = truncate(&long, 60);
+        assert_eq!(cut.chars().count(), 60);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn formats_uptime() {
+        assert_eq!(fmt_uptime(42), "42s");
+        assert_eq!(fmt_uptime(3 * 60 + 5), "3m");
+        assert_eq!(fmt_uptime(2 * 3600 + 7 * 60), "2h 7m");
+        assert_eq!(fmt_uptime(3 * 86400 + 3600), "3d 1h");
+    }
+}
