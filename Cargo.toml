@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,6 +30,7 @@ trd-forge-gh = { path = "crates/adapters/trd-forge-gh" }
 trd-vcs-git = { path = "crates/adapters/trd-vcs-git" }
 trd-api = { path = "crates/trd-api" }
 trd-daemon = { path = "crates/trd-daemon" }
+trd-client = { path = "crates/trd-client" }
 
 anyhow = "1"
 async-trait = "0.1"

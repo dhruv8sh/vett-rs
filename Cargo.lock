@@ -1077,6 +1077,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "trd-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "trd-api",
+]
+
+[[package]]
 name = "trd-core"
 version = "0.1.0"
 dependencies = [

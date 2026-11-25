@@ -1,0 +1,240 @@
+//! Typed client for the trd daemon's Unix-socket API.
+
+mod error;
+mod sse;
+
+use std::fs::OpenOptions;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, BodyStream, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
+use hyper::header::{CONTENT_TYPE, HOST};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::UnixStream;
+use trd_api::{ErrorBody, ErrorCode, ErrorEnvelope, VERSION, routes};
+
+pub use error::ClientError;
+pub use sse::EventStream;
+
+#[derive(Debug, Clone)]
+pub struct Autostart {
+    pub program: PathBuf,
+    pub log_file: PathBuf,
+    pub wait: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    socket: PathBuf,
+    autostart: Option<Autostart>,
+}
+
+impl Client {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            autostart: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_autostart(mut self, autostart: Autostart) -> Self {
+        self.autostart = Some(autostart);
+        self
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        decode(self.send(Method::GET, path, None).await?).await
+    }
+
+    pub async fn get_query<Q: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Result<T, ClientError> {
+        let qs =
+            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let full = if qs.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{qs}")
+        };
+        self.get(&full).await
+    }
+
+    pub async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let bytes = serde_json::to_vec(body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        decode(self.send(Method::POST, path, Some(bytes)).await?).await
+    }
+
+    pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        decode(self.send(Method::POST, path, None).await?).await
+    }
+
+    pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        decode(self.send(Method::DELETE, path, None).await?).await
+    }
+
+    pub async fn events(&self, after: Option<u64>) -> Result<EventStream, ClientError> {
+        let path = match after {
+            Some(seq) => format!("{}?after={seq}", routes::EVENTS),
+            None => routes::EVENTS.to_string(),
+        };
+        let resp = self.send(Method::GET, &path, None).await?;
+        if !resp.status().is_success() {
+            return Err(error_from(resp).await);
+        }
+        Ok(sse::events(Box::pin(BodyStream::new(resp.into_body()))))
+    }
+
+    fn unavailable(&self, reason: impl std::fmt::Display) -> ClientError {
+        ClientError::DaemonUnavailable {
+            socket: self.socket.clone(),
+            reason: reason.to_string(),
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response<Incoming>, ClientError> {
+        let mut sender = self.connect().await?;
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "trd")
+            .header("x-trd-version", VERSION);
+        if body.is_some() {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        let request = builder
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        sender
+            .send_request(request)
+            .await
+            .map_err(|e| self.unavailable(e))
+    }
+
+    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {
+        let stream = match UnixStream::connect(&self.socket).await {
+            Ok(stream) => stream,
+            Err(first) => match &self.autostart {
+                Some(autostart) => self.start_daemon(autostart).await?,
+                None => return Err(self.unavailable(first)),
+            },
+        };
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| self.unavailable(e))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    async fn start_daemon(&self, autostart: &Autostart) -> Result<UnixStream, ClientError> {
+        if let Some(dir) = autostart.log_file.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| self.unavailable(format!("cannot create {}: {e}", dir.display())))?;
+        }
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&autostart.log_file)
+            .map_err(|e| {
+                self.unavailable(format!("cannot open {}: {e}", autostart.log_file.display()))
+            })?;
+        let log_err = log.try_clone().map_err(|e| self.unavailable(e))?;
+        let mut child = std::process::Command::new(&autostart.program)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(log_err)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| {
+                self.unavailable(format!(
+                    "cannot start `{}`: {e}",
+                    autostart.program.display()
+                ))
+            })?;
+
+        let deadline = Instant::now() + autostart.wait;
+        loop {
+            if let Ok(stream) = UnixStream::connect(&self.socket).await {
+                return Ok(stream);
+            }
+            // Reap our child if it exited (e.g. it lost the lock to a concurrent start),
+            // but keep waiting: the winning daemon may still be starting up.
+            let _ = child.try_wait();
+            if Instant::now() >= deadline {
+                return Err(self.unavailable(format!(
+                    "the daemon did not start within {:.1}s; see {}",
+                    autostart.wait.as_secs_f32(),
+                    autostart.log_file.display()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+async fn read_body(resp: Response<Incoming>) -> Result<(StatusCode, Bytes), ClientError> {
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| ClientError::Protocol(e.to_string()))?
+        .to_bytes();
+    Ok((status, bytes))
+}
+
+async fn decode<T: DeserializeOwned>(resp: Response<Incoming>) -> Result<T, ClientError> {
+    if !resp.status().is_success() {
+        return Err(error_from(resp).await);
+    }
+    let (_, bytes) = read_body(resp).await?;
+    let bytes = if bytes.is_empty() {
+        Bytes::from_static(b"null")
+    } else {
+        bytes
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ClientError::Protocol(format!("cannot decode response: {e}")))
+}
+
+async fn error_from(resp: Response<Incoming>) -> ClientError {
+    match read_body(resp).await {
+        Ok((status, bytes)) => {
+            if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(&bytes) {
+                return ClientError::Api(envelope.error);
+            }
+            let code = if status.is_client_error() {
+                ErrorCode::Usage
+            } else {
+                ErrorCode::Internal
+            };
+            ClientError::Api(ErrorBody::new(
+                code,
+                String::from_utf8_lossy(&bytes).trim().to_string(),
+            ))
+        }
+        Err(e) => e,
+    }
+}
