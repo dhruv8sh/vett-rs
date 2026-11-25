@@ -1,0 +1,28 @@
+use std::sync::Arc;
+
+use crate::error::CoreResult;
+use crate::event::{Event, NewEvent};
+use crate::ports::{Clock, Publisher, Store};
+
+/// Persists events, then hands them to the publisher (the daemon's broadcast bus).
+pub struct EventLog {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    publisher: Arc<dyn Publisher>,
+}
+
+impl EventLog {
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, publisher: Arc<dyn Publisher>) -> Self {
+        Self { store, clock, publisher }
+    }
+
+    pub async fn emit(&self, event: NewEvent) -> CoreResult<Event> {
+        let stored = self.store.append_event(self.clock.now(), &event).await?;
+        self.publisher.publish(&stored);
+        Ok(stored)
+    }
+
+    pub async fn since(&self, after_seq: u64, limit: u32) -> CoreResult<Vec<Event>> {
+        Ok(self.store.events_since(after_seq, limit).await?)
+    }
+}

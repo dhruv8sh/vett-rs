@@ -16,6 +16,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+trd-testkit.workspace = true
 
 [lints]
 workspace = true

@@ -543,6 +543,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "trd-testkit",
  "uuid",
 ]
 
