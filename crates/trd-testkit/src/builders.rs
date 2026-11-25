@@ -29,7 +29,13 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
     }
 }
 
-pub fn issue(repo: &str, number: u64, assignees: &[&str], state: ItemState, updated: &str) -> Issue {
+pub fn issue(
+    repo: &str,
+    number: u64,
+    assignees: &[&str],
+    state: ItemState,
+    updated: &str,
+) -> Issue {
     Issue {
         repo: slug(repo),
         number,
@@ -44,7 +50,11 @@ pub fn issue(repo: &str, number: u64, assignees: &[&str], state: ItemState, upda
 }
 
 pub fn repo_info(root: &str, repo: Option<&str>) -> RepoInfo {
-    RepoInfo { root: PathBuf::from(root), repo: repo.map(slug), default_branch: "main".to_string() }
+    RepoInfo {
+        root: PathBuf::from(root),
+        repo: repo.map(slug),
+        default_branch: "main".to_string(),
+    }
 }
 
 pub fn project(n: u128, name: &str, root: &str, repo: &str) -> Project {

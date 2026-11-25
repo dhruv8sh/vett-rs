@@ -29,7 +29,14 @@ impl ProjectService {
         ids: Arc<dyn IdGen>,
         events: Arc<EventLog>,
     ) -> Self {
-        Self { store, vcs, clock, ids, events, write_lock: futures::lock::Mutex::new(()) }
+        Self {
+            store,
+            vcs,
+            clock,
+            ids,
+            events,
+            write_lock: futures::lock::Mutex::new(()),
+        }
     }
 
     pub async fn list(&self) -> CoreResult<Vec<Project>> {
@@ -48,8 +55,14 @@ impl ProjectService {
         }
         let Some(repo) = info.repo else {
             return Err(CoreError::Invalid {
-                message: format!("{} has no GitHub remote named `origin`", info.root.display()),
-                hint: Some("add one with `git remote add origin git@github.com:OWNER/REPO.git`".to_string()),
+                message: format!(
+                    "{} has no GitHub remote named `origin`",
+                    info.root.display()
+                ),
+                hint: Some(
+                    "add one with `git remote add origin git@github.com:OWNER/REPO.git`"
+                        .to_string(),
+                ),
             });
         };
         let project = Project {
@@ -86,8 +99,12 @@ impl ProjectService {
             .list_projects()
             .await?
             .into_iter()
-            .find(|p| p.name == selector || p.id.to_string() == selector || p.root == Path::new(selector))
-            .ok_or_else(|| CoreError::NotFound { what: format!("project `{selector}`") })
+            .find(|p| {
+                p.name == selector || p.id.to_string() == selector || p.root == Path::new(selector)
+            })
+            .ok_or_else(|| CoreError::NotFound {
+                what: format!("project `{selector}`"),
+            })
     }
 
     pub async fn remove(&self, selector: &str) -> CoreResult<Project> {

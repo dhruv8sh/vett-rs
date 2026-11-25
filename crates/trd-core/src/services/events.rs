@@ -12,8 +12,16 @@ pub struct EventLog {
 }
 
 impl EventLog {
-    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, publisher: Arc<dyn Publisher>) -> Self {
-        Self { store, clock, publisher }
+    pub fn new(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        publisher: Arc<dyn Publisher>,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            publisher,
+        }
     }
 
     pub async fn emit(&self, event: NewEvent) -> CoreResult<Event> {

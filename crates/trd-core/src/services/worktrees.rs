@@ -24,7 +24,11 @@ pub struct WorktreeService {
 
 impl WorktreeService {
     pub fn new(store: Arc<dyn Store>, vcs: Arc<dyn Vcs>, managed_root: PathBuf) -> Self {
-        Self { store, vcs, managed_root }
+        Self {
+            store,
+            vcs,
+            managed_root,
+        }
     }
 
     /// Bare entries are hidden. A failing project becomes a warning.
@@ -34,14 +38,22 @@ impl WorktreeService {
         let mut listing = Listing::empty();
         for (project, result) in projects.iter().zip(results) {
             match result {
-                Ok(entries) => listing.items.extend(entries.into_iter().filter(|e| !e.bare).map(|entry| {
-                    WorktreeView {
-                        project: project.name.clone(),
-                        managed: entry.path.starts_with(&self.managed_root),
-                        entry,
-                    }
-                })),
-                Err(error) => listing.warnings.push(RepoWarning { repo: project.repo.clone(), error }),
+                Ok(entries) => listing
+                    .items
+                    .extend(
+                        entries
+                            .into_iter()
+                            .filter(|e| !e.bare)
+                            .map(|entry| WorktreeView {
+                                project: project.name.clone(),
+                                managed: entry.path.starts_with(&self.managed_root),
+                                entry,
+                            }),
+                    ),
+                Err(error) => listing.warnings.push(RepoWarning {
+                    repo: project.repo.clone(),
+                    error,
+                }),
             }
         }
         listing.fail_if_all_failed(projects.len())

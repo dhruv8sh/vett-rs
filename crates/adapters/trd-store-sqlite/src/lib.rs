@@ -43,15 +43,17 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, PortError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| PortError::internal(format!("cannot create {}: {e}", parent.display())))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", parent.display()))
+            })?;
         }
         let conn = Connection::open(path).map_err(|e| sql_err(&e))?;
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
             .map_err(|e| sql_err(&e))?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| sql_err(&e))?;
-        conn.busy_timeout(Duration::from_secs(5)).map_err(|e| sql_err(&e))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| sql_err(&e))?;
         Self::init(conn)
     }
 
@@ -73,7 +75,9 @@ impl SqliteStore {
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().map_err(|_| PortError::internal("store mutex poisoned"))?;
+            let guard = conn
+                .lock()
+                .map_err(|_| PortError::internal("store mutex poisoned"))?;
             f(&guard)
         })
         .await
@@ -85,7 +89,8 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| sql_err(&e))?;
-    let current = usize::try_from(version).map_err(|_| PortError::internal("negative schema version"))?;
+    let current =
+        usize::try_from(version).map_err(|_| PortError::internal("negative schema version"))?;
     if current > MIGRATIONS.len() {
         return Err(PortError::new(
             PortErrorKind::Invalid,
@@ -99,8 +104,12 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         tx.execute_batch(sql).map_err(|e| sql_err(&e))?;
-        tx.pragma_update(None, "user_version", i64::try_from(index + 1).expect("few migrations"))
-            .map_err(|e| sql_err(&e))?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            i64::try_from(index + 1).expect("few migrations"),
+        )
+        .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))?;
     }
     Ok(())
@@ -159,12 +168,13 @@ impl Store for SqliteStore {
     async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
         let p = project.clone();
         self.call(move |c| {
-            let root = p
-                .root
-                .to_str()
-                .ok_or_else(|| PortError::new(PortErrorKind::Invalid, "project path is not valid UTF-8"))?;
+            let root = p.root.to_str().ok_or_else(|| {
+                PortError::new(PortErrorKind::Invalid, "project path is not valid UTF-8")
+            })?;
             c.execute(
-                &format!("INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+                &format!(
+                    "INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
                 params![
                     p.id.to_string(),
                     p.name,
@@ -184,11 +194,16 @@ impl Store for SqliteStore {
     async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
         self.call(|c| {
             let mut stmt = c
-                .prepare(&format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name"))
+                .prepare(&format!(
+                    "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name"
+                ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt.query_map([], raw_project).map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(RawProject::into_project))
-                .collect()
+            rows.map(|r| {
+                r.map_err(|e| sql_err(&e))
+                    .and_then(RawProject::into_project)
+            })
+            .collect()
         })
         .await
     }
@@ -210,9 +225,11 @@ impl Store for SqliteStore {
 
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
         self.call(move |c| {
-            Ok(c.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
-                .map_err(|e| sql_err(&e))?
-                > 0)
+            Ok(
+                c.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
+                    .map_err(|e| sql_err(&e))?
+                    > 0,
+            )
         })
         .await
     }
@@ -220,7 +237,8 @@ impl Store for SqliteStore {
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
         let event = event.clone();
         self.call(move |c| {
-            let payload = serde_json::to_string(&event.payload).map_err(|e| PortError::internal(e.to_string()))?;
+            let payload = serde_json::to_string(&event.payload)
+                .map_err(|e| PortError::internal(e.to_string()))?;
             c.execute(
                 "INSERT INTO events (at, kind, project_id, payload) VALUES (?1, ?2, ?3, ?4)",
                 params![

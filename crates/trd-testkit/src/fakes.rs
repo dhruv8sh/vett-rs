@@ -76,8 +76,14 @@ pub struct MemStore {
 impl Store for MemStore {
     async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
         let mut projects = self.projects.lock().unwrap();
-        if projects.iter().any(|p| p.id == project.id || p.name == project.name || p.root == project.root) {
-            return Err(PortError::new(PortErrorKind::Conflict, "project already exists"));
+        if projects
+            .iter()
+            .any(|p| p.id == project.id || p.name == project.name || p.root == project.root)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "project already exists",
+            ));
         }
         projects.push(project.clone());
         Ok(())
@@ -88,7 +94,13 @@ impl Store for MemStore {
     }
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
-        Ok(self.projects.lock().unwrap().iter().find(|p| p.id == id).cloned())
+        Ok(self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)
+            .cloned())
     }
 
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
@@ -101,7 +113,7 @@ impl Store for MemStore {
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
         let mut events = self.events.lock().unwrap();
         let stored = Event {
-            seq: events.len() as u64 + 1,
+            seq: u64::try_from(events.len()).expect("event count fits u64") + 1,
             at,
             kind: event.kind,
             project: event.project,
@@ -113,7 +125,12 @@ impl Store for MemStore {
 
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         let events = self.events.lock().unwrap();
-        Ok(events.iter().filter(|e| e.seq > after_seq).take(limit as usize).cloned().collect())
+        Ok(events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
     }
 }
 
@@ -147,7 +164,11 @@ impl FakeForge {
 
 #[async_trait]
 impl Forge for FakeForge {
-    async fn list_prs(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<PullRequest>, PortError> {
+    async fn list_prs(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<PullRequest>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
@@ -157,12 +178,16 @@ impl Forge for FakeForge {
             .iter()
             .filter(|p| &p.repo == repo && query.state.matches(p.state))
             .filter(|p| !query.mine || data.user.as_deref() == Some(p.author.as_str()))
-            .take(query.limit as usize)
+            .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
     }
 
-    async fn list_issues(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<Issue>, PortError> {
+    async fn list_issues(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<Issue>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
@@ -172,14 +197,15 @@ impl Forge for FakeForge {
             .iter()
             .filter(|i| &i.repo == repo && query.state.matches(i.state))
             .filter(|i| !query.mine || data.user.as_ref().is_some_and(|u| i.assignees.contains(u)))
-            .take(query.limit as usize)
+            .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
     }
 
     async fn current_user(&self) -> Result<String, PortError> {
         self.0.lock().unwrap().user.clone().ok_or_else(|| {
-            PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated").with_hint("run `gh auth login`")
+            PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated")
+                .with_hint("run `gh auth login`")
         })
     }
 }
@@ -196,10 +222,16 @@ impl FakeVcs {
         self.repos.lock().unwrap().push((PathBuf::from(dir), info));
     }
     pub fn set_worktrees(&self, root: &str, entries: Vec<WorktreeEntry>) {
-        self.worktrees.lock().unwrap().insert(PathBuf::from(root), Ok(entries));
+        self.worktrees
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(root), Ok(entries));
     }
     pub fn fail_worktrees(&self, root: &str, error: PortError) {
-        self.worktrees.lock().unwrap().insert(PathBuf::from(root), Err(error));
+        self.worktrees
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(root), Err(error));
     }
 }
 
@@ -213,11 +245,19 @@ impl Vcs for FakeVcs {
             .max_by_key(|(dir, _)| dir.components().count())
             .map(|(_, info)| info.clone())
             .ok_or_else(|| {
-                PortError::new(PortErrorKind::NotFound, format!("{} is not inside a git repository", path.display()))
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("{} is not inside a git repository", path.display()),
+                )
             })
     }
 
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError> {
-        self.worktrees.lock().unwrap().get(root).cloned().unwrap_or_else(|| Ok(Vec::new()))
+        self.worktrees
+            .lock()
+            .unwrap()
+            .get(root)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
     }
 }

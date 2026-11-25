@@ -5,17 +5,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use trd_core::Timestamp;
 use trd_core::error::{CoreError, PortError, PortErrorKind};
+use trd_core::event::Event;
 use trd_core::event::{EventKind, NewEvent};
 use trd_core::forge::{ItemState, ListQuery, StateFilter};
-use trd_core::services::events::EventLog;
-use trd_core::services::forge_query::{ForgeQueryService, Scope};
-use trd_core::services::projects::ProjectService;
-use trd_core::Timestamp;
-use trd_core::event::Event;
 use trd_core::ids::ProjectId;
 use trd_core::ports::Store;
 use trd_core::project::Project;
+use trd_core::services::events::EventLog;
+use trd_core::services::forge_query::{ForgeQueryService, Scope};
+use trd_core::services::projects::ProjectService;
 use trd_core::services::worktrees::WorktreeService;
 use trd_testkit::builders::{issue, pr, repo_info, worktree};
 use trd_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
@@ -36,10 +36,26 @@ impl World {
         let vcs = Arc::new(FakeVcs::default());
         let clock = Arc::new(FixedClock::default());
         let publisher = Arc::new(RecordingPublisher::default());
-        let events = Arc::new(EventLog::new(store.clone(), clock.clone(), publisher.clone()));
-        let projects =
-            ProjectService::new(store.clone(), vcs.clone(), clock, Arc::new(SeqIds::default()), events.clone());
-        Self { store, forge, vcs, publisher, events, projects }
+        let events = Arc::new(EventLog::new(
+            store.clone(),
+            clock.clone(),
+            publisher.clone(),
+        ));
+        let projects = ProjectService::new(
+            store.clone(),
+            vcs.clone(),
+            clock,
+            Arc::new(SeqIds::default()),
+            events.clone(),
+        );
+        Self {
+            store,
+            forge,
+            vcs,
+            publisher,
+            events,
+            projects,
+        }
     }
 
     fn forge_query(&self) -> ForgeQueryService {
@@ -47,7 +63,11 @@ impl World {
     }
 
     fn worktrees(&self) -> WorktreeService {
-        WorktreeService::new(self.store.clone(), self.vcs.clone(), PathBuf::from("/data/worktrees"))
+        WorktreeService::new(
+            self.store.clone(),
+            self.vcs.clone(),
+            PathBuf::from("/data/worktrees"),
+        )
     }
 
     async fn with_repo(&self, root: &str, repo: &str) -> trd_core::project::Project {
@@ -105,7 +125,11 @@ impl Future for YieldOnce {
 }
 
 fn open(limit: u32) -> ListQuery {
-    ListQuery { state: StateFilter::Open, mine: false, limit }
+    ListQuery {
+        state: StateFilter::Open,
+        mine: false,
+        limit,
+    }
 }
 
 #[tokio::test]
@@ -127,7 +151,11 @@ async fn register_creates_project_and_emits_event() {
 async fn register_is_idempotent_for_the_same_root() {
     let w = World::new();
     let first = w.with_repo("/src/widget", "acme/widget").await;
-    let again = w.projects.register(Path::new("/src/widget/src/lib")).await.unwrap();
+    let again = w
+        .projects
+        .register(Path::new("/src/widget/src/lib"))
+        .await
+        .unwrap();
     assert_eq!(first, again);
     assert_eq!(w.projects.list().await.unwrap().len(), 1);
     assert_eq!(w.publisher.events().len(), 1);
@@ -138,8 +166,15 @@ async fn register_from_worktree_reuses_project() {
     let w = World::new();
     let main = w.with_repo("/src/widget", "acme/widget").await;
     // A linked worktree elsewhere on disk discovers the same main root.
-    w.vcs.add_repo("/data/worktrees/widget/task", repo_info("/src/widget", Some("acme/widget")));
-    let resolved = w.projects.resolve_current(Path::new("/data/worktrees/widget/task")).await.unwrap();
+    w.vcs.add_repo(
+        "/data/worktrees/widget/task",
+        repo_info("/src/widget", Some("acme/widget")),
+    );
+    let resolved = w
+        .projects
+        .resolve_current(Path::new("/data/worktrees/widget/task"))
+        .await
+        .unwrap();
     assert_eq!(resolved, main);
 }
 
@@ -147,7 +182,12 @@ async fn register_from_worktree_reuses_project() {
 async fn register_without_github_remote_is_invalid_with_hint() {
     let w = World::new();
     w.vcs.add_repo("/src/local", repo_info("/src/local", None));
-    match w.projects.register(Path::new("/src/local")).await.unwrap_err() {
+    match w
+        .projects
+        .register(Path::new("/src/local"))
+        .await
+        .unwrap_err()
+    {
         CoreError::Invalid { message, hint } => {
             assert!(message.contains("no GitHub remote"), "{message}");
             assert!(hint.unwrap().contains("git remote add origin"));
@@ -159,7 +199,12 @@ async fn register_without_github_remote_is_invalid_with_hint() {
 #[tokio::test]
 async fn register_outside_a_repo_is_not_found() {
     let w = World::new();
-    match w.projects.register(Path::new("/tmp/nowhere")).await.unwrap_err() {
+    match w
+        .projects
+        .register(Path::new("/tmp/nowhere"))
+        .await
+        .unwrap_err()
+    {
         CoreError::Port(e) => assert_eq!(e.kind, PortErrorKind::NotFound),
         other => panic!("unexpected {other:?}"),
     }
@@ -169,8 +214,14 @@ async fn register_outside_a_repo_is_not_found() {
 async fn name_collisions_get_owner_prefix() {
     let w = World::new();
     assert_eq!(w.with_repo("/a/widget", "acme/widget").await.name, "widget");
-    assert_eq!(w.with_repo("/b/widget", "other/widget").await.name, "other-widget");
-    assert_eq!(w.with_repo("/c/widget", "other/widget").await.name, "other-widget-2");
+    assert_eq!(
+        w.with_repo("/b/widget", "other/widget").await.name,
+        "other-widget"
+    );
+    assert_eq!(
+        w.with_repo("/c/widget", "other/widget").await.name,
+        "other-widget-2"
+    );
 }
 
 #[tokio::test]
@@ -180,8 +231,14 @@ async fn find_and_remove_by_name_or_id() {
     assert_eq!(w.projects.find(&p.id.to_string()).await.unwrap(), p);
     assert_eq!(w.projects.remove("widget").await.unwrap(), p);
     assert_eq!(w.projects.list().await.unwrap().len(), 0);
-    assert_eq!(w.publisher.events().last().unwrap().kind, EventKind::ProjectRemoved);
-    assert!(matches!(w.projects.remove("widget").await, Err(CoreError::NotFound { .. })));
+    assert_eq!(
+        w.publisher.events().last().unwrap().kind,
+        EventKind::ProjectRemoved
+    );
+    assert!(matches!(
+        w.projects.remove("widget").await,
+        Err(CoreError::NotFound { .. })
+    ));
 }
 
 #[tokio::test]
@@ -189,10 +246,34 @@ async fn list_prs_merges_sorts_and_limits() {
     let w = World::new();
     w.with_repo("/src/widget", "acme/widget").await;
     w.with_repo("/src/gadget", "acme/gadget").await;
-    w.forge.add_pr(pr("acme/widget", 1, "a", ItemState::Open, "2026-11-01T00:00:00Z"));
-    w.forge.add_pr(pr("acme/gadget", 2, "b", ItemState::Open, "2026-11-03T00:00:00Z"));
-    w.forge.add_pr(pr("acme/widget", 3, "c", ItemState::Open, "2026-11-02T00:00:00Z"));
-    w.forge.add_pr(pr("acme/widget", 4, "d", ItemState::Merged, "2026-11-04T00:00:00Z"));
+    w.forge.add_pr(pr(
+        "acme/widget",
+        1,
+        "a",
+        ItemState::Open,
+        "2026-11-01T00:00:00Z",
+    ));
+    w.forge.add_pr(pr(
+        "acme/gadget",
+        2,
+        "b",
+        ItemState::Open,
+        "2026-11-03T00:00:00Z",
+    ));
+    w.forge.add_pr(pr(
+        "acme/widget",
+        3,
+        "c",
+        ItemState::Open,
+        "2026-11-02T00:00:00Z",
+    ));
+    w.forge.add_pr(pr(
+        "acme/widget",
+        4,
+        "d",
+        ItemState::Merged,
+        "2026-11-04T00:00:00Z",
+    ));
 
     let listing = w.forge_query().list_prs(Scope::All, open(2)).await.unwrap();
     let numbers: Vec<u64> = listing.items.iter().map(|p| p.number).collect();
@@ -205,10 +286,23 @@ async fn list_prs_partial_failure_returns_warning() {
     let w = World::new();
     w.with_repo("/src/widget", "acme/widget").await;
     w.with_repo("/src/gadget", "acme/gadget").await;
-    w.forge.add_pr(pr("acme/widget", 1, "a", ItemState::Open, "2026-11-01T00:00:00Z"));
-    w.forge.fail_repo("acme/gadget", PortError::new(PortErrorKind::NotFound, "repo gone"));
+    w.forge.add_pr(pr(
+        "acme/widget",
+        1,
+        "a",
+        ItemState::Open,
+        "2026-11-01T00:00:00Z",
+    ));
+    w.forge.fail_repo(
+        "acme/gadget",
+        PortError::new(PortErrorKind::NotFound, "repo gone"),
+    );
 
-    let listing = w.forge_query().list_prs(Scope::All, open(30)).await.unwrap();
+    let listing = w
+        .forge_query()
+        .list_prs(Scope::All, open(30))
+        .await
+        .unwrap();
     assert_eq!(listing.items.len(), 1);
     assert_eq!(listing.warnings.len(), 1);
     assert_eq!(listing.warnings[0].repo.to_string(), "acme/gadget");
@@ -219,8 +313,16 @@ async fn list_prs_partial_failure_returns_warning() {
 async fn list_prs_all_failing_returns_the_error() {
     let w = World::new();
     w.with_repo("/src/widget", "acme/widget").await;
-    w.forge.fail_repo("acme/widget", PortError::new(PortErrorKind::Missing, "gh missing"));
-    match w.forge_query().list_prs(Scope::All, open(30)).await.unwrap_err() {
+    w.forge.fail_repo(
+        "acme/widget",
+        PortError::new(PortErrorKind::Missing, "gh missing"),
+    );
+    match w
+        .forge_query()
+        .list_prs(Scope::All, open(30))
+        .await
+        .unwrap_err()
+    {
         CoreError::Port(e) => assert_eq!(e.kind, PortErrorKind::Missing),
         other => panic!("unexpected {other:?}"),
     }
@@ -229,7 +331,11 @@ async fn list_prs_all_failing_returns_the_error() {
 #[tokio::test]
 async fn list_prs_with_no_projects_is_empty() {
     let w = World::new();
-    let listing = w.forge_query().list_prs(Scope::All, open(30)).await.unwrap();
+    let listing = w
+        .forge_query()
+        .list_prs(Scope::All, open(30))
+        .await
+        .unwrap();
     assert_eq!(listing.items.len(), 0);
     assert_eq!(listing.warnings.len(), 0);
 }
@@ -240,27 +346,75 @@ async fn list_prs_project_scope_and_dedup() {
     let widget = w.with_repo("/src/widget", "acme/widget").await;
     w.with_repo("/src/widget-clone", "acme/widget").await;
     w.with_repo("/src/gadget", "acme/gadget").await;
-    w.forge.add_pr(pr("acme/widget", 1, "a", ItemState::Open, "2026-11-01T00:00:00Z"));
-    w.forge.add_pr(pr("acme/gadget", 2, "b", ItemState::Open, "2026-11-01T00:00:00Z"));
+    w.forge.add_pr(pr(
+        "acme/widget",
+        1,
+        "a",
+        ItemState::Open,
+        "2026-11-01T00:00:00Z",
+    ));
+    w.forge.add_pr(pr(
+        "acme/gadget",
+        2,
+        "b",
+        ItemState::Open,
+        "2026-11-01T00:00:00Z",
+    ));
 
-    let all = w.forge_query().list_prs(Scope::All, open(30)).await.unwrap();
+    let all = w
+        .forge_query()
+        .list_prs(Scope::All, open(30))
+        .await
+        .unwrap();
     assert_eq!(all.items.len(), 2, "the duplicated repo is queried once");
 
-    let scoped = w.forge_query().list_prs(Scope::Project(widget), open(30)).await.unwrap();
-    assert_eq!(scoped.items.iter().map(|p| p.number).collect::<Vec<_>>(), vec![1]);
+    let scoped = w
+        .forge_query()
+        .list_prs(Scope::Project(widget), open(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped.items.iter().map(|p| p.number).collect::<Vec<_>>(),
+        vec![1]
+    );
 }
 
 #[tokio::test]
 async fn list_issues_closed_and_mine() {
     let w = World::new();
     w.with_repo("/src/widget", "acme/widget").await;
-    w.forge.add_issue(issue("acme/widget", 1, &["me"], ItemState::Closed, "2026-11-01T00:00:00Z"));
-    w.forge.add_issue(issue("acme/widget", 2, &["you"], ItemState::Closed, "2026-11-01T00:00:00Z"));
-    w.forge.add_issue(issue("acme/widget", 3, &["me"], ItemState::Open, "2026-11-01T00:00:00Z"));
+    w.forge.add_issue(issue(
+        "acme/widget",
+        1,
+        &["me"],
+        ItemState::Closed,
+        "2026-11-01T00:00:00Z",
+    ));
+    w.forge.add_issue(issue(
+        "acme/widget",
+        2,
+        &["you"],
+        ItemState::Closed,
+        "2026-11-01T00:00:00Z",
+    ));
+    w.forge.add_issue(issue(
+        "acme/widget",
+        3,
+        &["me"],
+        ItemState::Open,
+        "2026-11-01T00:00:00Z",
+    ));
 
-    let q = ListQuery { state: StateFilter::Closed, mine: true, limit: 30 };
+    let q = ListQuery {
+        state: StateFilter::Closed,
+        mine: true,
+        limit: 30,
+    };
     let listing = w.forge_query().list_issues(Scope::All, q).await.unwrap();
-    assert_eq!(listing.items.iter().map(|i| i.number).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        listing.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+        vec![1]
+    );
 }
 
 #[tokio::test]
@@ -272,16 +426,27 @@ async fn worktrees_mark_managed_and_report_failures() {
     bare.bare = true;
     w.vcs.set_worktrees(
         "/src/widget",
-        vec![worktree("/src/widget", Some("main")), worktree("/data/worktrees/widget/t1", Some("trd/1-x/t1")), bare],
+        vec![
+            worktree("/src/widget", Some("main")),
+            worktree("/data/worktrees/widget/t1", Some("trd/1-x/t1")),
+            bare,
+        ],
     );
-    w.vcs.fail_worktrees("/src/gadget", PortError::internal("git exploded"));
+    w.vcs
+        .fail_worktrees("/src/gadget", PortError::internal("git exploded"));
 
     let listing = w.worktrees().list(Scope::All).await.unwrap();
-    let rows: Vec<(String, bool)> =
-        listing.items.iter().map(|v| (v.entry.path.display().to_string(), v.managed)).collect();
+    let rows: Vec<(String, bool)> = listing
+        .items
+        .iter()
+        .map(|v| (v.entry.path.display().to_string(), v.managed))
+        .collect();
     assert_eq!(
         rows,
-        vec![("/src/widget".to_string(), false), ("/data/worktrees/widget/t1".to_string(), true)]
+        vec![
+            ("/src/widget".to_string(), false),
+            ("/data/worktrees/widget/t1".to_string(), true)
+        ]
     );
     assert_eq!(listing.items[0].project, "widget");
     assert_eq!(listing.warnings.len(), 1);
@@ -295,7 +460,11 @@ async fn concurrent_register_of_same_root_yields_one_project() {
     vcs.add_repo("/src/widget", repo_info("/src/widget", Some("acme/widget")));
     let clock = Arc::new(FixedClock::default());
     let publisher = Arc::new(RecordingPublisher::default());
-    let events = Arc::new(EventLog::new(store.clone(), clock.clone(), publisher.clone()));
+    let events = Arc::new(EventLog::new(
+        store.clone(),
+        clock.clone(),
+        publisher.clone(),
+    ));
     let projects = ProjectService::new(
         store.clone(),
         vcs,

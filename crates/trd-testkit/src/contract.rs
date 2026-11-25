@@ -29,7 +29,10 @@ async fn projects_round_trip(store: &dyn Store) {
     let mut all = store.list_projects().await.unwrap();
     all.sort_by(|a, b| a.name.cmp(&b.name));
     assert_eq!(all, vec![gadget.clone(), widget.clone()]);
-    assert_eq!(store.get_project(widget.id).await.unwrap(), Some(widget.clone()));
+    assert_eq!(
+        store.get_project(widget.id).await.unwrap(),
+        Some(widget.clone())
+    );
 
     assert!(store.delete_project(widget.id).await.unwrap());
     assert!(!store.delete_project(widget.id).await.unwrap());
@@ -40,14 +43,35 @@ async fn duplicates_conflict(store: &dyn Store) {
     let widget = project(1, "widget", "/src/widget", "acme/widget");
     store.insert_project(&widget).await.unwrap();
 
-    let same_root = Project { id: ProjectId(Uuid::from_u128(9)), name: "other".into(), ..widget.clone() };
-    assert_eq!(store.insert_project(&same_root).await.unwrap_err().kind, PortErrorKind::Conflict);
+    let same_root = Project {
+        id: ProjectId(Uuid::from_u128(9)),
+        name: "other".into(),
+        ..widget.clone()
+    };
+    assert_eq!(
+        store.insert_project(&same_root).await.unwrap_err().kind,
+        PortErrorKind::Conflict
+    );
 
-    let same_name = Project { id: ProjectId(Uuid::from_u128(10)), root: "/elsewhere".into(), ..widget.clone() };
-    assert_eq!(store.insert_project(&same_name).await.unwrap_err().kind, PortErrorKind::Conflict);
+    let same_name = Project {
+        id: ProjectId(Uuid::from_u128(10)),
+        root: "/elsewhere".into(),
+        ..widget.clone()
+    };
+    assert_eq!(
+        store.insert_project(&same_name).await.unwrap_err().kind,
+        PortErrorKind::Conflict
+    );
 
-    let same_id = Project { name: "renamed".into(), root: "/renamed".into(), ..widget.clone() };
-    assert_eq!(store.insert_project(&same_id).await.unwrap_err().kind, PortErrorKind::Conflict);
+    let same_id = Project {
+        name: "renamed".into(),
+        root: "/renamed".into(),
+        ..widget.clone()
+    };
+    assert_eq!(
+        store.insert_project(&same_id).await.unwrap_err().kind,
+        PortErrorKind::Conflict
+    );
 }
 
 async fn reinsert_after_delete(store: &dyn Store) {
@@ -62,7 +86,11 @@ async fn events_are_sequenced(store: &dyn Store) {
     let first = store
         .append_event(
             ts("2026-11-01T00:00:00Z"),
-            &NewEvent { kind: EventKind::DaemonStarted, project: None, payload: json!({ "n": 1 }) },
+            &NewEvent {
+                kind: EventKind::DaemonStarted,
+                project: None,
+                payload: json!({ "n": 1 }),
+            },
         )
         .await
         .unwrap();
@@ -79,7 +107,13 @@ async fn events_are_sequenced(store: &dyn Store) {
         .unwrap();
 
     assert!(second.seq > first.seq);
-    assert_eq!(store.events_since(0, 10).await.unwrap(), vec![first.clone(), second.clone()]);
-    assert_eq!(store.events_since(first.seq, 10).await.unwrap(), vec![second]);
+    assert_eq!(
+        store.events_since(0, 10).await.unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        store.events_since(first.seq, 10).await.unwrap(),
+        vec![second]
+    );
     assert_eq!(store.events_since(0, 1).await.unwrap(), vec![first]);
 }

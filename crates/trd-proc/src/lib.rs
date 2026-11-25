@@ -76,9 +76,10 @@ impl Cmd {
     }
 
     fn name(&self) -> String {
-        self.program
-            .file_name()
-            .map_or_else(|| self.program.display().to_string(), |n| n.to_string_lossy().into_owned())
+        self.program.file_name().map_or_else(
+            || self.program.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
     }
 
     pub async fn output(self) -> Result<ProcOutput, PortError> {
@@ -139,7 +140,11 @@ mod tests {
 
     #[tokio::test]
     async fn captures_stdout_stderr_and_exit_code() {
-        let out = Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]).output().await.unwrap();
+        let out = Cmd::new("sh")
+            .args(["-c", "echo out; echo err >&2; exit 3"])
+            .output()
+            .await
+            .unwrap();
         assert_eq!(out.code, Some(3));
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
@@ -156,7 +161,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_program_is_reported_with_hint() {
-        let err = Cmd::new("trd-definitely-not-installed").missing_hint("install it").output().await.unwrap_err();
+        let err = Cmd::new("trd-definitely-not-installed")
+            .missing_hint("install it")
+            .output()
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Missing);
         assert!(err.message.contains("trd-definitely-not-installed"));
         assert_eq!(err.hint.as_deref(), Some("install it"));
@@ -164,14 +173,23 @@ mod tests {
 
     #[tokio::test]
     async fn missing_cwd_is_reported_as_invalid() {
-        let err = Cmd::new("pwd").cwd("/nonexistent/trd-test-dir").output().await.unwrap_err();
+        let err = Cmd::new("pwd")
+            .cwd("/nonexistent/trd-test-dir")
+            .output()
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Invalid);
         assert!(err.message.contains("/nonexistent/trd-test-dir"));
     }
 
     #[tokio::test]
     async fn timeout_is_unavailable() {
-        let err = Cmd::new("sleep").arg("5").timeout(Duration::from_millis(100)).output().await.unwrap_err();
+        let err = Cmd::new("sleep")
+            .arg("5")
+            .timeout(Duration::from_millis(100))
+            .output()
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Unavailable);
         assert!(err.message.contains("timed out"));
     }

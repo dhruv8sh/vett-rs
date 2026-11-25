@@ -41,8 +41,16 @@ pub trait Store: Send + Sync {
 
 #[async_trait]
 pub trait Forge: Send + Sync {
-    async fn list_prs(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<PullRequest>, PortError>;
-    async fn list_issues(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<Issue>, PortError>;
+    async fn list_prs(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<PullRequest>, PortError>;
+    async fn list_issues(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<Issue>, PortError>;
     /// Login of the authenticated user.
     async fn current_user(&self) -> Result<String, PortError>;
 }

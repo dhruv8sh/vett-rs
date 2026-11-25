@@ -16,7 +16,11 @@ async fn data_survives_reopening_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/trd.db");
     let p = project(1, "widget", "/src/widget", "acme/widget");
-    SqliteStore::open(&path).unwrap().insert_project(&p).await.unwrap();
+    SqliteStore::open(&path)
+        .unwrap()
+        .insert_project(&p)
+        .await
+        .unwrap();
     let reopened = SqliteStore::open(&path).unwrap();
     assert_eq!(reopened.list_projects().await.unwrap(), vec![p]);
 }

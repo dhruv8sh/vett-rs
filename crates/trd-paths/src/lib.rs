@@ -18,14 +18,20 @@ pub enum PathsError {
     #[error("cannot determine your home directory")]
     NoHome,
     #[error("socket path {} is {len} bytes long, but the limit is {max}", path.display())]
-    SocketTooLong { path: PathBuf, len: usize, max: usize },
+    SocketTooLong {
+        path: PathBuf,
+        len: usize,
+        max: usize,
+    },
 }
 
 impl PathsError {
     pub fn hint(&self) -> &'static str {
         match self {
             Self::NoHome => "set TRD_HOME to a writable directory",
-            Self::SocketTooLong { .. } => "set TRD_RUNTIME_DIR (or TRD_HOME) to a shorter directory",
+            Self::SocketTooLong { .. } => {
+                "set TRD_RUNTIME_DIR (or TRD_HOME) to a shorter directory"
+            }
         }
     }
 }
@@ -116,8 +122,16 @@ mod tests {
     use super::{Paths, PathsError};
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
-        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| OsString::from(v))
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
     }
 
     #[test]
@@ -128,19 +142,27 @@ mod tests {
         assert_eq!(p.db_file(), PathBuf::from("/tmp/h/data/trd.db"));
         assert_eq!(p.config_file(), PathBuf::from("/tmp/h/config/config.toml"));
         assert_eq!(p.daemon_log(), PathBuf::from("/tmp/h/data/logs/daemon.log"));
-        assert_eq!(p.managed_worktrees(), PathBuf::from("/tmp/h/data/worktrees"));
+        assert_eq!(
+            p.managed_worktrees(),
+            PathBuf::from("/tmp/h/data/worktrees")
+        );
     }
 
     #[test]
     fn runtime_dir_override_applies_on_top() {
-        let p = Paths::resolve_from(env(&[("TRD_HOME", "/tmp/h"), ("TRD_RUNTIME_DIR", "/tmp/r")])).unwrap();
+        let p = Paths::resolve_from(env(&[
+            ("TRD_HOME", "/tmp/h"),
+            ("TRD_RUNTIME_DIR", "/tmp/r"),
+        ]))
+        .unwrap();
         assert_eq!(p.socket(), PathBuf::from("/tmp/r/trd.sock"));
         assert_eq!(p.data_dir, PathBuf::from("/tmp/h/data"));
     }
 
     #[test]
     fn empty_env_values_are_ignored() {
-        let p = Paths::resolve_from(env(&[("TRD_HOME", "/tmp/h"), ("TRD_RUNTIME_DIR", "")])).unwrap();
+        let p =
+            Paths::resolve_from(env(&[("TRD_HOME", "/tmp/h"), ("TRD_RUNTIME_DIR", "")])).unwrap();
         assert_eq!(p.socket(), PathBuf::from("/tmp/h/run/trd.sock"));
     }
 

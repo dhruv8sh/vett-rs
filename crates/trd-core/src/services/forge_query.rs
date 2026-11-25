@@ -30,7 +30,10 @@ pub struct Listing<T> {
 
 impl<T> Listing<T> {
     pub(crate) fn empty() -> Self {
-        Self { items: Vec::new(), warnings: Vec::new() }
+        Self {
+            items: Vec::new(),
+            warnings: Vec::new(),
+        }
     }
 
     /// Fails with the first warning's error when every one of `sources` failed.
@@ -64,7 +67,11 @@ impl ForgeQueryService {
         Self { store, forge }
     }
 
-    pub async fn list_prs(&self, scope: Scope, query: ListQuery) -> CoreResult<Listing<PullRequest>> {
+    pub async fn list_prs(
+        &self,
+        scope: Scope,
+        query: ListQuery,
+    ) -> CoreResult<Listing<PullRequest>> {
         let repos = self.repos(scope).await?;
         let results = join_all(repos.iter().map(|r| self.forge.list_prs(r, &query))).await;
         merge(&repos, results, query.limit, |p: &PullRequest| p.updated_at)
@@ -99,11 +106,16 @@ fn merge<T>(
     for (repo, result) in repos.iter().zip(results) {
         match result {
             Ok(items) => listing.items.extend(items),
-            Err(error) => listing.warnings.push(RepoWarning { repo: repo.clone(), error }),
+            Err(error) => listing.warnings.push(RepoWarning {
+                repo: repo.clone(),
+                error,
+            }),
         }
     }
     let mut listing = listing.fail_if_all_failed(repos.len())?;
     listing.items.sort_by_key(|item| Reverse(key(item)));
-    listing.items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    listing
+        .items
+        .truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     Ok(listing)
 }
