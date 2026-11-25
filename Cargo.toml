@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core"]
+members = ["crates/trd-core", "crates/trd-testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ must_use_candidate = "allow"
 
 [workspace.dependencies]
 trd-core = { path = "crates/trd-core" }
+trd-testkit = { path = "crates/trd-testkit" }
 
 anyhow = "1"
 async-trait = "0.1"

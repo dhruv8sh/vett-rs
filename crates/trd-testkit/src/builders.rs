@@ -1,0 +1,69 @@
+use std::path::PathBuf;
+
+use trd_core::Timestamp;
+use trd_core::forge::{Issue, ItemState, PullRequest};
+use trd_core::ids::ProjectId;
+use trd_core::project::{Project, RepoSlug};
+use trd_core::vcs::{RepoInfo, WorktreeEntry};
+use uuid::Uuid;
+
+pub fn ts(s: &str) -> Timestamp {
+    s.parse().expect("valid RFC 3339 timestamp")
+}
+
+pub fn slug(s: &str) -> RepoSlug {
+    s.parse().expect("owner/name")
+}
+
+pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str) -> PullRequest {
+    PullRequest {
+        repo: slug(repo),
+        number,
+        title: format!("PR {number}"),
+        author: author.to_string(),
+        state,
+        is_draft: false,
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        head_ref: format!("branch-{number}"),
+        updated_at: ts(updated),
+    }
+}
+
+pub fn issue(repo: &str, number: u64, assignees: &[&str], state: ItemState, updated: &str) -> Issue {
+    Issue {
+        repo: slug(repo),
+        number,
+        title: format!("Issue {number}"),
+        author: "reporter".to_string(),
+        assignees: assignees.iter().map(ToString::to_string).collect(),
+        state,
+        labels: Vec::new(),
+        url: format!("https://github.com/{repo}/issues/{number}"),
+        updated_at: ts(updated),
+    }
+}
+
+pub fn repo_info(root: &str, repo: Option<&str>) -> RepoInfo {
+    RepoInfo { root: PathBuf::from(root), repo: repo.map(slug), default_branch: "main".to_string() }
+}
+
+pub fn project(n: u128, name: &str, root: &str, repo: &str) -> Project {
+    Project {
+        id: ProjectId(Uuid::from_u128(n)),
+        name: name.to_string(),
+        root: PathBuf::from(root),
+        repo: slug(repo),
+        default_branch: "main".to_string(),
+        registered_at: ts("2026-11-01T00:00:00Z"),
+    }
+}
+
+pub fn worktree(path: &str, branch: Option<&str>) -> WorktreeEntry {
+    WorktreeEntry {
+        path: PathBuf::from(path),
+        branch: branch.map(ToString::to_string),
+        head: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        detached: branch.is_none(),
+        bare: false,
+    }
+}

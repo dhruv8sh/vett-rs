@@ -1,0 +1,223 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use jiff::SignedDuration;
+use trd_core::Timestamp;
+use trd_core::error::{PortError, PortErrorKind};
+use trd_core::event::{Event, NewEvent};
+use trd_core::forge::{Issue, ListQuery, PullRequest};
+use trd_core::ids::ProjectId;
+use trd_core::ports::{Clock, Forge, IdGen, Publisher, Store, Vcs};
+use trd_core::project::{Project, RepoSlug};
+use trd_core::vcs::{RepoInfo, WorktreeEntry};
+use uuid::Uuid;
+
+use crate::builders::{slug, ts};
+
+pub struct FixedClock(Mutex<Timestamp>);
+
+impl FixedClock {
+    pub fn at(s: &str) -> Self {
+        Self(Mutex::new(ts(s)))
+    }
+    pub fn advance_secs(&self, secs: i64) {
+        let mut now = self.0.lock().unwrap();
+        *now = now.checked_add(SignedDuration::from_secs(secs)).unwrap();
+    }
+}
+
+impl Default for FixedClock {
+    fn default() -> Self {
+        Self::at("2026-11-26T12:00:00Z")
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Deterministic ids: 1, 2, 3, ...
+#[derive(Default)]
+pub struct SeqIds(AtomicU64);
+
+impl IdGen for SeqIds {
+    fn new_uuid(&self) -> Uuid {
+        Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+#[derive(Default)]
+pub struct RecordingPublisher(Mutex<Vec<Event>>);
+
+impl RecordingPublisher {
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Publisher for RecordingPublisher {
+    fn publish(&self, event: &Event) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+#[derive(Default)]
+pub struct MemStore {
+    projects: Mutex<Vec<Project>>,
+    events: Mutex<Vec<Event>>,
+}
+
+#[async_trait]
+impl Store for MemStore {
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
+        let mut projects = self.projects.lock().unwrap();
+        if projects.iter().any(|p| p.id == project.id || p.name == project.name || p.root == project.root) {
+            return Err(PortError::new(PortErrorKind::Conflict, "project already exists"));
+        }
+        projects.push(project.clone());
+        Ok(())
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
+        Ok(self.projects.lock().unwrap().clone())
+    }
+
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
+        Ok(self.projects.lock().unwrap().iter().find(|p| p.id == id).cloned())
+    }
+
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        let mut projects = self.projects.lock().unwrap();
+        let before = projects.len();
+        projects.retain(|p| p.id != id);
+        Ok(projects.len() != before)
+    }
+
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
+        let mut events = self.events.lock().unwrap();
+        let stored = Event {
+            seq: events.len() as u64 + 1,
+            at,
+            kind: event.kind,
+            project: event.project,
+            payload: event.payload.clone(),
+        };
+        events.push(stored.clone());
+        Ok(stored)
+    }
+
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
+        let events = self.events.lock().unwrap();
+        Ok(events.iter().filter(|e| e.seq > after_seq).take(limit as usize).cloned().collect())
+    }
+}
+
+#[derive(Default)]
+struct ForgeData {
+    prs: Vec<PullRequest>,
+    issues: Vec<Issue>,
+    failures: HashMap<RepoSlug, PortError>,
+    user: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FakeForge(Mutex<ForgeData>);
+
+impl FakeForge {
+    pub fn with_user(login: &str) -> Self {
+        let forge = Self::default();
+        forge.0.lock().unwrap().user = Some(login.to_string());
+        forge
+    }
+    pub fn add_pr(&self, pr: PullRequest) {
+        self.0.lock().unwrap().prs.push(pr);
+    }
+    pub fn add_issue(&self, issue: Issue) {
+        self.0.lock().unwrap().issues.push(issue);
+    }
+    pub fn fail_repo(&self, repo: &str, error: PortError) {
+        self.0.lock().unwrap().failures.insert(slug(repo), error);
+    }
+}
+
+#[async_trait]
+impl Forge for FakeForge {
+    async fn list_prs(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<PullRequest>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .prs
+            .iter()
+            .filter(|p| &p.repo == repo && query.state.matches(p.state))
+            .filter(|p| !query.mine || data.user.as_deref() == Some(p.author.as_str()))
+            .take(query.limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_issues(&self, repo: &RepoSlug, query: &ListQuery) -> Result<Vec<Issue>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .issues
+            .iter()
+            .filter(|i| &i.repo == repo && query.state.matches(i.state))
+            .filter(|i| !query.mine || data.user.as_ref().is_some_and(|u| i.assignees.contains(u)))
+            .take(query.limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn current_user(&self) -> Result<String, PortError> {
+        self.0.lock().unwrap().user.clone().ok_or_else(|| {
+            PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated").with_hint("run `gh auth login`")
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct FakeVcs {
+    repos: Mutex<Vec<(PathBuf, RepoInfo)>>,
+    worktrees: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, PortError>>>,
+}
+
+impl FakeVcs {
+    /// Any path under `dir` discovers `info`.
+    pub fn add_repo(&self, dir: &str, info: RepoInfo) {
+        self.repos.lock().unwrap().push((PathBuf::from(dir), info));
+    }
+    pub fn set_worktrees(&self, root: &str, entries: Vec<WorktreeEntry>) {
+        self.worktrees.lock().unwrap().insert(PathBuf::from(root), Ok(entries));
+    }
+    pub fn fail_worktrees(&self, root: &str, error: PortError) {
+        self.worktrees.lock().unwrap().insert(PathBuf::from(root), Err(error));
+    }
+}
+
+#[async_trait]
+impl Vcs for FakeVcs {
+    async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError> {
+        let repos = self.repos.lock().unwrap();
+        repos
+            .iter()
+            .filter(|(dir, _)| path.starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, info)| info.clone())
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::NotFound, format!("{} is not inside a git repository", path.display()))
+            })
+    }
+
+    async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError> {
+        self.worktrees.lock().unwrap().get(root).cloned().unwrap_or_else(|| Ok(Vec::new()))
+    }
+}
