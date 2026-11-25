@@ -44,7 +44,8 @@ impl Paths {
     }
 
     pub fn resolve_from(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, PathsError> {
-        let mut paths = if let Some(home) = env("TRD_HOME") {
+        let non_empty = |key: &str| env(key).filter(|v| !v.is_empty());
+        let mut paths = if let Some(home) = non_empty("TRD_HOME") {
             Self::from_home(Path::new(&home))
         } else {
             let dirs = directories::ProjectDirs::from("", "", "trd").ok_or(PathsError::NoHome)?;
@@ -58,7 +59,7 @@ impl Paths {
                 runtime_dir,
             }
         };
-        if let Some(runtime) = env("TRD_RUNTIME_DIR") {
+        if let Some(runtime) = non_empty("TRD_RUNTIME_DIR") {
             paths.runtime_dir = PathBuf::from(runtime);
         }
         paths.check_socket_len()?;
@@ -135,6 +136,12 @@ mod tests {
         let p = Paths::resolve_from(env(&[("TRD_HOME", "/tmp/h"), ("TRD_RUNTIME_DIR", "/tmp/r")])).unwrap();
         assert_eq!(p.socket(), PathBuf::from("/tmp/r/trd.sock"));
         assert_eq!(p.data_dir, PathBuf::from("/tmp/h/data"));
+    }
+
+    #[test]
+    fn empty_env_values_are_ignored() {
+        let p = Paths::resolve_from(env(&[("TRD_HOME", "/tmp/h"), ("TRD_RUNTIME_DIR", "")])).unwrap();
+        assert_eq!(p.socket(), PathBuf::from("/tmp/h/run/trd.sock"));
     }
 
     #[test]

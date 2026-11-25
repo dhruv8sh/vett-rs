@@ -83,6 +83,14 @@ impl Cmd {
 
     pub async fn output(self) -> Result<ProcOutput, PortError> {
         let name = self.name();
+        if let Some(dir) = &self.cwd
+            && !dir.is_dir()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("working directory {} does not exist", dir.display()),
+            ));
+        }
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.args)
             .stdin(Stdio::null())
@@ -152,6 +160,13 @@ mod tests {
         assert_eq!(err.kind, PortErrorKind::Missing);
         assert!(err.message.contains("trd-definitely-not-installed"));
         assert_eq!(err.hint.as_deref(), Some("install it"));
+    }
+
+    #[tokio::test]
+    async fn missing_cwd_is_reported_as_invalid() {
+        let err = Cmd::new("pwd").cwd("/nonexistent/trd-test-dir").output().await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(err.message.contains("/nonexistent/trd-test-dir"));
     }
 
     #[tokio::test]
