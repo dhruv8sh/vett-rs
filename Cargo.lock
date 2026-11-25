@@ -787,6 +787,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trd-vcs-git"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "tempfile",
+ "tokio",
+ "trd-core",
+ "trd-proc",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
