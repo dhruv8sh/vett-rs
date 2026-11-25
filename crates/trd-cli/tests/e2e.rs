@@ -1,0 +1,336 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+struct Env {
+    home: tempfile::TempDir,
+    repo: PathBuf,
+    bin: PathBuf,
+}
+
+const FAKE_GH: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "pr list") cat "$TRD_FAKE_GH_DIR/prs.json" ;;
+  "issue list") cat "$TRD_FAKE_GH_DIR/issues.json" ;;
+  "api user") echo octocat ;;
+  *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
+esac
+"#;
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = StdCommand::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+impl Env {
+    fn new() -> Self {
+        let home = tempfile::Builder::new()
+            .prefix("trd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        let tmp = bin.join(".gh.tmp");
+        std::fs::write(&tmp, FAKE_GH).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &gh).unwrap();
+
+        let repo = std::fs::canonicalize(home.path()).unwrap().join("widget");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/widget.git",
+            ],
+        );
+        Self { home, repo, bin }
+    }
+
+    fn path_var(&self) -> String {
+        format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    }
+
+    fn std_trd(&self) -> StdCommand {
+        let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("trd"));
+        cmd.env("TRD_HOME", self.home.path())
+            .env("PATH", self.path_var())
+            .env("TRD_FAKE_GH_DIR", Self::fixtures())
+            .env_remove("TRD_RUNTIME_DIR")
+            .env_remove("TRD_NO_AUTOSTART")
+            .current_dir(&self.repo);
+        cmd
+    }
+
+    fn trd(&self) -> Command {
+        Command::from_std(self.std_trd())
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.trd().arg("--json").args(args).output().unwrap();
+        let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        (out.status.code().unwrap(), value)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.home.path().join("run/trd.sock")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.trd().args(["daemon", "stop"]).output();
+    }
+}
+
+#[test]
+fn list_prs_current_autostarts_daemon_and_returns_json() {
+    let env = Env::new();
+    let (code, body) = env.json(&["list", "prs", "--current"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["number"], 5);
+    assert_eq!(body["items"][0]["repo"], "acme/widget");
+    assert!(env.socket().exists());
+
+    let (_, projects) = env.json(&["project", "list"]);
+    assert_eq!(projects[0]["name"], "widget");
+}
+
+#[test]
+fn list_from_subdirectory_resolves_the_same_project() {
+    let env = Env::new();
+    let sub = env.repo.join("src");
+    std::fs::create_dir(&sub).unwrap();
+    env.trd()
+        .args(["list", "issues", "--current"])
+        .assert()
+        .success();
+    let out = env
+        .trd()
+        .current_dir(&sub)
+        .args(["--json", "list", "my-issues", "--current"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let (_, projects) = env.json(&["project", "list"]);
+    assert_eq!(projects.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn human_output_is_a_table() {
+    let env = Env::new();
+    let out = env.trd().args(["list", "prs"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("REPO") && text.contains("Teach trd to fly"),
+        "{text}"
+    );
+}
+
+#[test]
+fn usage_errors_exit_2_with_json_envelope() {
+    let env = Env::new();
+    let (code, body) = env.json(&["list", "frobs"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["code"], "usage");
+
+    let (code, body) = env.json(&["list", "worktrees", "--closed"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["code"], "usage");
+}
+
+#[test]
+fn current_outside_a_repo_exits_3() {
+    let env = Env::new();
+    let elsewhere = env.home.path().join("bin");
+    let out = env
+        .trd()
+        .current_dir(&elsewhere)
+        .args(["--json", "list", "prs", "--current"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn daemon_stop_without_daemon_is_ok() {
+    let env = Env::new();
+    let (code, body) = env.json(&["daemon", "stop"]);
+    assert_eq!(code, 0);
+    assert_eq!(body["stopped"], false);
+}
+
+#[test]
+fn no_autostart_reports_daemon_unavailable() {
+    let env = Env::new();
+    let out = env
+        .trd()
+        .env("TRD_NO_AUTOSTART", "1")
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6));
+}
+
+#[test]
+fn stale_socket_is_replaced() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.home.path().join("run")).unwrap();
+    std::fs::write(env.socket(), "not a socket").unwrap();
+    std::fs::write(env.home.path().join("run/trd.pid"), "999999").unwrap();
+    let (code, body) = env.json(&["status"]);
+    assert_eq!(code, 0, "{body}");
+}
+
+#[test]
+fn second_foreground_daemon_is_refused() {
+    let env = Env::new();
+    env.trd().args(["daemon", "--detach"]).assert().success();
+    let out = env.trd().args(["--json", "daemon"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "conflict");
+}
+
+#[test]
+fn concurrent_commands_share_one_daemon() {
+    let env = Env::new();
+    let children: Vec<_> = (0..4)
+        .map(|_| {
+            env.std_trd()
+                .args(["--json", "status"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let pids: Vec<u64> = children
+        .into_iter()
+        .map(|c| {
+            let out = c.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["pid"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        pids.windows(2).all(|w| w[0] == w[1]),
+        "different daemons answered: {pids:?}"
+    );
+}
+
+#[test]
+fn stop_with_event_client_connected() {
+    let env = Env::new();
+    env.trd().args(["daemon", "--detach"]).assert().success();
+    let mut events = env
+        .std_trd()
+        .arg("events")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    env.trd().args(["daemon", "stop"]).assert().success();
+    assert!(!env.socket().exists(), "socket still present after stop");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if events.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`trd events` did not exit after the daemon stopped"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn setup_registers_identity_and_project() {
+    let env = Env::new();
+    let (code, body) = env.json(&["setup", "--yes"]);
+    if code == 5 {
+        // A required tool (git) is genuinely missing on this machine; nothing else to check.
+        assert_eq!(body["error"]["code"], "dependency_missing");
+        return;
+    }
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["login"], "octocat");
+    assert_eq!(body["project"]["repo"], "acme/widget");
+    let config = std::fs::read_to_string(env.home.path().join("config/config.toml")).unwrap();
+    assert!(config.contains("octocat"));
+}
+
+#[test]
+fn setup_outside_repo_still_succeeds() {
+    let env = Env::new();
+    let out = env
+        .trd()
+        .current_dir(env.home.path().join("bin"))
+        .args(["--json", "setup", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body["project"].is_null());
+    assert!(
+        body["note"]
+            .as_str()
+            .unwrap()
+            .contains("no project registered")
+    );
+}
