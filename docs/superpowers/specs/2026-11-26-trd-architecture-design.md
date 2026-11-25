@@ -37,7 +37,7 @@
 | Isolation | one git worktree per task; no sandbox |
 | Remote builds | built-in SSH runner (rsync up, run, stream, rsync artifacts back) |
 | Notifications | shell hooks (event JSON on stdin) + desktop (notify-rust) + webhooks (ntfy, Slack, generic HTTP) |
-| Workflows | Lua via mlua, in `.trd/workflows/*.lua` |
+| Workflows | Lua via mlua; built-ins embedded in `trd`, plus user, project and local layers; triggers on daemon events, schedules or manual; per-trigger `notify` hook, empty by default |
 | Env/config | mise for tools, env, tasks; trd renders per-worktree config templates |
 | GitHub Projects | read-only context |
 | Reviews | drafted locally; posted to GitHub only on confirm |
@@ -94,7 +94,7 @@ crates/
 3. `trd-daemon` is the **only** composition root: it constructs adapters and injects them into core services.
 4. `trd-cli` talks to the daemon only through `trd-client` + `trd-api`. The `daemon` subcommand links `trd-daemon` and calls its `run()`; nothing else in the CLI touches core services directly.
 5. A future GUI depends only on `trd-client` + `trd-api` (or speaks HTTP directly, using the OpenAPI document).
-6. Workspace lints: `unsafe_code = "forbid"` everywhere (peer credentials come from tokio's safe `UnixStream::peer_cred`), `clippy::pedantic` warn. `missing_docs` is deferred to M8.
+6. Workspace lints: `unsafe_code = "forbid"` everywhere (peer credentials come from tokio's safe `UnixStream::peer_cred`), `clippy::pedantic` warn. `missing_docs` is deferred to M9.
 
 ## 4. Domain model (`trd-core`)
 
@@ -111,12 +111,11 @@ All IDs are UUIDv7 newtypes (`TicketId`, `TaskId`, `SessionId`, …) — sortabl
 | `ProgressReport` | session, phase, step, percent (optional), message, at | Reported via MCP/CLI or derived from the agent stream. |
 | `Message` | id, from (`Session` \| `Human` \| `System`), scope (`Task` \| `Ticket` \| `Project`), body, refs, at | Inter-agent communication. |
 | `Note` | id, scope, title, body (markdown), author, updated | Shared, durable context. |
-| `ReviewRequest` | PR ref, head SHA, requested at, state (`Pending` \| `Started` \| `Drafted` \| `Posted` \| `Dismissed`) | From the auto-review poller. |
 | `ReviewDraft` | id, PR ref, head SHA, verdict, summary, comments[{path, line, side, body, severity, included}] | Editable before posting. |
 | `ReviewRules` | agent review per task (bool, effort), required human reviewers, path rules [{glob, reviewers, effort}] | Per ticket. |
 | `Handoff` | id, task, to, file path, created | The handoff markdown file is the payload. |
 | `Recipe` | name, worktree, commands[], params | Worktree-local mise task unless promoted. |
-| `WorkflowRun` | id, workflow path + content hash, inputs, state, step log | Lua workflow execution. |
+| `WorkflowRun` | id, workflow name + layer + content hash, inputs, trigger (event seq or `manual`), subject key, state (`Pending` \| `Running` \| `Waiting` \| `Succeeded` \| `Failed` \| `Cancelled` \| `Dismissed`), step log | Lua workflow execution. `Pending` = fired by an `ask` trigger, awaiting the user. |
 | `BuildJob` | id, project, worktree, command, target (`Local` \| `Remote(host)`), priority, state, exit code, log ref | Goes through the build queue. |
 | `TriageResult` | issue ref, verdict (`Relevant` \| `Fixed` \| `Duplicate(n)` \| `Stale` \| `NeedsInfo`), evidence, accepted | From admin triage. |
 | `Event` | seq, at, kind, scope, payload | Append-only; drives SSE, notifications, and the TUI. |
@@ -126,7 +125,7 @@ All IDs are UUIDv7 newtypes (`TicketId`, `TaskId`, `SessionId`, …) — sortabl
 - **Task:** `Planned → Claimed → InProgress → InReview → Done`, with `Blocked` and `Abandoned` reachable from any non-terminal state.
 - **AgentSession:** `Queued → Starting → Running ⇄ WaitingInput → Completed | Failed | Cancelled`. `Stuck` is a derived flag: no event for `agents.stuck_after` (default 10 min) while `Running`.
 - **BuildJob:** `Queued → Running → Succeeded | Failed | Cancelled`.
-- **ReviewRequest:** `Pending → Started → Drafted → Posted`, or `Dismissed`. A new head SHA on a `Posted` or `Dismissed` request creates a new `Pending` request.
+- **Review requests** are `Pending` runs of the `review-pr` workflow keyed by (PR, head SHA) (§11.1); a new head SHA is a new subject and so a new run.
 
 Transitions are methods on the entities and return `Result<_, DomainError::InvalidTransition>`. Every successful transition emits an `Event`.
 
@@ -188,12 +187,14 @@ POST /tasks/{id}/sessions          (start agent)  GET /sessions  GET /sessions/{
 POST /sessions/{id}/input          POST /sessions/{id}/cancel
 POST /sessions/{id}/progress       (agent-reported)
 GET/POST /messages?scope=          GET/POST /notes?scope=
-GET  /reviews/requests             POST /reviews/start  (one PR or bulk filter + effort)
+POST /reviews/start  (one PR + effort; pending requests are `GET /workflow-runs?state=pending&workflow=review-pr`)
 GET/PATCH /reviews/drafts/{id}     POST /reviews/drafts/{id}/post
 GET  /admin/issues?assigned=       POST /admin/triage  POST /admin/triage/{id}/accept
 POST /admin/assign                 GET/POST/DELETE /collaborators
 GET  /builds  POST /builds         POST /builds/{id}/cancel   GET /builds/{id}/log (SSE)
 GET  /workflows  POST /workflows/{name}/runs   GET /workflow-runs/{id}
+GET  /workflow-runs?state=pending   POST /workflow-runs/start (one run or bulk filter + inputs)   POST /workflow-runs/{id}/dismiss
+POST /workflows/{name}/eject
 POST /recipes/record/start  POST /recipes/record/stop  POST /recipes/{name}/promote
 POST /setup/...                    POST /daemon/restart
 ```
@@ -216,15 +217,17 @@ Core services emit `Event`s, which are persisted first (giving each a `seq`) and
 
 1. **SSE:** filtered by scope and kinds.
 2. **Notification router:** matches events against `[[notify.rules]]` and delivers them.
-3. **Internal reactors:** stuck detection, auto-review reminders, conflict checks.
+3. **Internal reactors:** stuck detection, conflict checks, and the **trigger dispatcher** (§11.1), which matches events against enabled workflow triggers.
 
-The event kinds are dotted names: `session.started|progress|waiting_input|stuck|completed|failed`, `task.claimed|scope_violation|handoff_created`, `build.queued|started|succeeded|failed`, `review.requested|reminder|drafted|posted`, `conflict.detected|cleared`, `workflow.started|step|completed|failed`, `triage.completed`, `daemon.started`.
+The event kinds are dotted names: `session.started|progress|waiting_input|stuck|completed|failed`, `task.claimed|scope_violation|handoff_created`, `build.queued|started|succeeded|failed`, `review.drafted|posted`, `conflict.detected|cleared`, `workflow.pending|started|step|completed|failed|dismissed`, `github.pr.review_requested|opened|checks_failed|changes_requested|merged`, `github.issue.assigned|opened`, `worktree.created|removed`, `git.checkout|push` (from installed git hooks), `schedule.tick`, `triage.completed`, `daemon.started`.
 
 ### 6.6 Pollers
 
 These run in the daemon. Each interval is configurable, and each poller backs off on `RateLimited`.
 
-- **Review requests:** every 5 min, `gh search prs --review-requested=@me --state=open`.
+- **Review requests:** every 5 min, `gh search prs --review-requested=@me --state=open` → `github.pr.review_requested` (once per PR + head SHA).
+- **My PRs:** every 5 min, `gh search prs --author=@me --state=open` with checks and review decision → `github.pr.checks_failed`, `github.pr.changes_requested`, `github.pr.merged` (edge-triggered: emitted on transition only).
+- **Issues:** every 10 min per project, assigned-to-me and newly opened → `github.issue.assigned`, `github.issue.opened`. Only polled for projects where an enabled trigger subscribes to them.
 - **GitHub Project boards:** every 10 min, for configured boards.
 - **Conflict checks:** every 15 min per ticket with 2+ active task branches, and on every task push.
 - **Stuck detection:** every 1 min.
@@ -297,10 +300,10 @@ After each agent turn, the daemon diffs the worktree against the task's base. A 
   1. Creates a review worktree at the PR head.
   2. Starts a `Review` session with the configured review prompt. Repos can override it in `.trd/prompts/review.md`.
   3. The agent ends by calling `submit_review`, which creates a `ReviewDraft`.
-- **Auto-review mode** (`reviews.auto = true`):
-  - The poller creates `ReviewRequest`s, keyed by (PR, head SHA), and notifies `review.requested` with the actions "start low/medium/high / dismiss". Desktop notification actions are used where the platform supports them; otherwise the TUI or CLI is used.
-  - Requests still `Pending` after `reviews.remind_after` (default 4h) trigger `review.reminder`.
-  - **Bulk start:** `trd review start --pending [--older-than 4h] --effort medium`, or multi-select in the TUI. Bulk starts respect `agents.max_review`; any surplus is queued.
+- **Auto-review** is the built-in `review-pr` workflow (§11.1) with its default trigger `{ on = "github.pr.review_requested", mode = "ask" }`:
+  - Each request becomes a `Pending` workflow run, keyed by (PR, head SHA). Starting it asks for the effort (`low|medium|high|xhigh`), or takes it from `--effort`.
+  - Runs still `Pending` after `workflows.remind_after` (default 4h) call the trigger's `notify` hook again with `reason = "reminder"`.
+  - **Bulk start:** `trd workflow start --pending [--workflow review-pr] [--older-than 4h] --input effort=medium`, or multi-select in the TUI. Bulk starts respect `agents.max_review`; any surplus is queued.
 - **Posting:**
   - Drafts are viewed and edited in the TUI (toggle comments, edit text, change the verdict) or via `trd review show|edit <draft>`.
   - On confirm (`trd review post <draft>`, which prompts on a TTY and needs `--yes` otherwise), the draft is posted as one GitHub review with inline comments via `gh api repos/{o}/{r}/pulls/{n}/reviews`.
@@ -329,9 +332,70 @@ After each agent turn, the daemon diffs the worktree against the task's base. A 
 
 ### 11.1 Workflows
 
-- Workflows are files in `.trd/workflows/<name>.lua`, each returning a table: `{ name, description, inputs = {...}, run = function(ctx) ... end }`.
-- **Runtime:** each run gets its own `mlua` `Lua` state (Lua 5.4, vendored) in a dedicated blocking task. The Lua standard library is restricted: no `io`, `os.execute`, `loadfile`, `dofile` or `package` paths. All effects go through the `trd` module, which calls the core's `HostApi`. Async host calls block the Lua thread on a oneshot channel.
-- **API (v1):**
+`trd` ships common workflows, and developers add their own. What starts a workflow is configurable per workflow, per user and per project.
+
+**Layers.** A workflow is identified by its name. When names collide, the later layer wins:
+
+1. **Built-in:** embedded in the `trd` binary and implicitly trusted. `trd workflow eject <name> [--to user|project|local]` copies one out for editing.
+2. **User:** `~/.config/trd/workflows/<name>.lua`, for every project of this user.
+3. **Project:** `.trd/workflows/<name>.lua`, committed and shared with the team.
+4. **Local:** `.trd/workflows.local/<name>.lua`, untracked, for this checkout only. `trd` adds it to `.git/info/exclude`.
+
+`trd workflow list` shows each workflow's effective layer, the layers it shadows, its triggers and whether it is trusted.
+
+**File shape.** Each file returns a table:
+
+```lua
+return {
+  name = "review-pr",
+  description = "Review a PR with an agent and draft the review locally",
+  inputs = { pr = { type = "pr", required = true }, effort = { type = "effort", default = "medium" } },
+  triggers = {
+    {
+      on = "github.pr.review_requested",        -- any daemon event kind (§6.5), "schedule" or "manual"
+      where = { repo = "acme/*", draft = false }, -- optional: field match, globs allowed
+      when = function(ev) return not ev.pr.title:match("^WIP") end, -- optional predicate
+      mode = "ask",                             -- "auto" | "ask"
+      inputs = function(ev) return { pr = ev.pr.number } end,     -- map event to inputs
+      subject = function(ev) return ev.pr.repo .. "#" .. ev.pr.number .. "@" .. ev.pr.head_sha end,
+      notify = function(ev, run) end,           -- optional; empty by default
+    },
+  },
+  run = function(ctx) ... end,
+}
+```
+
+**Triggers.**
+
+- **Sources:** every trigger subscribes to an event kind on the daemon bus. GitHub changes reach the bus through the pollers (§6.6); worktree, task, session and build events come from the core; `git.checkout`/`git.push` come from git hooks that `trd hooks install` adds per project; `on = "schedule"` takes `cron = "<expr>"` (local time) and fires `schedule.tick`. `manual` is implicit: every workflow can be started with `trd workflow run`, from the TUI, or through MCP, whatever its triggers say.
+- **Matching:** `where` compares event fields for equality, with `*` globs for strings and lists matching if any element matches. `when` runs in the restricted Lua state with a 100 ms budget, may only read the event, and its errors disable that trigger until the file changes (reported as `workflow.failed` with the trigger index).
+- **Modes:**
+  - `auto` starts the run immediately.
+  - `ask` creates a `Pending` run and waits for the user: `trd workflow start <run> [--input k=v]`, bulk start (§9), a TUI action, or a desktop notification action. `trd workflow dismiss <run>` drops it.
+- **Notify hook:** `notify(ev, run)` is called when the trigger fires (`run.reason = "fired"`) and on reminders for pending runs (`run.reason = "reminder"`). It is empty by default — nothing is sent unless the author or the user writes one. Inside it, `trd.notify{ title=, body=, level=, channels=?, actions=? }` delivers through the channels of §14; `actions` are run-scoped (`start`, `start:<input>=<value>`, `dismiss`). The hook gets the same restricted state and 1 s budget as `when`; its failures are logged and never block the run.
+  - A user-wide fallback lives in `~/.config/trd/init.lua` as `notify = function(workflow, ev, run) ... end`, also empty by default. It is used for triggers that don't define their own hook, which is how users get notifications from built-in workflows without ejecting them.
+- **Overrides without editing the file** (user config, then project `.trd/config.toml`, then local `.trd/config.local.toml`; later wins):
+
+```toml
+[workflows.review-pr]
+enabled = true                       # false disables all of its triggers (manual still works)
+mode = "auto"                        # override the mode of every trigger
+[[workflows.review-pr.triggers]]     # replaces the file's triggers entirely when present
+on = "github.pr.review_requested"
+where = { repo = "acme/backend" }
+mode = "ask"
+```
+
+  Config-declared triggers have no `when`, `inputs`, `subject` or `notify` functions; they use the file's first trigger's functions for the same `on`, or the defaults (inputs from matching field names, subject = event subject, no notify hook beyond `init.lua`).
+- **Safety:**
+  - **Dedup:** at most one non-terminal run per (workflow, subject). The default subject is the event's subject (PR + head SHA, issue, worktree, task); a re-fire for a subject that already has a `Pending` or `Running` run is dropped.
+  - **Limits:** per workflow `max_concurrent` (default 2) and `cooldown` (default 0) in its config table; runs beyond the limit wait in `Pending` with reason `queued`.
+  - **Trust:** triggers never start an untrusted workflow (§ trust below). Instead the run is created `Pending` with reason `untrusted`, and `trd workflow start` on it requires `trd trust` first.
+  - **Loop guard:** events emitted by a workflow run carry its run id; a trigger does not fire on events caused by a run of the same workflow.
+
+**Runtime:** each run gets its own `mlua` `Lua` state (Lua 5.4, vendored) in a dedicated blocking task. The Lua standard library is restricted: no `io`, `os.execute`, `loadfile`, `dofile` or `package` paths. All effects go through the `trd` module, which calls the core's `HostApi`. Async host calls block the Lua thread on a oneshot channel.
+
+**API (v1):**
 
 ```lua
 trd.step(name, fn)                 -- memoized: on resume, completed steps return their stored result
@@ -342,16 +406,31 @@ trd.run{ cmd=, cwd=? }              -- plain command in the task worktree (not b
 trd.mise.task(name)                 -- run a mise task
 trd.recipe(name)                    -- run a recipe
 trd.gh.*                            -- read-only helpers + explicitly-confirmed writes
-trd.notify{ title=, body=, level= }
+trd.notify{ title=, body=, level=, channels=?, actions=? }
 trd.wait_for_human{ question=, options= } -> answer
+trd.workflow.run(name, inputs)      -- start another workflow as a child run
 trd.msg.send{ scope=, body= } / trd.note.post{...}
-trd.ticket / trd.task / trd.worktree  -- context accessors
+trd.ticket / trd.task / trd.worktree / trd.event  -- context accessors (`trd.event` is the triggering event or nil)
 trd.log(...)
 ```
 
 - **Resume:** step results are persisted. After a daemon restart, `Running` workflow runs are re-executed from the start, and completed `trd.step`s return their stored results instead of running again. Workflow authors keep side effects inside steps.
-- **Trust:** the first time a project's workflow is run, and whenever its content hash changes, `trd` requires approval (`trd trust <project>` or a TUI prompt). Approvals are stored locally per (project, file, hash). Without a TTY, an untrusted workflow fails with exit code 4 and a hint.
-- The user will supply the actual workflows later. The API above is the contract they will target, and additions are expected.
+- **Trust:** the first time a project's, user's or local workflow is run, and whenever its content hash changes, `trd` requires approval (`trd trust <project> [--workflow <name>]` or a TUI prompt). Built-ins are trusted. Approvals are stored locally per (layer, path, hash). Without a TTY, an untrusted workflow fails with exit code 4 and a hint.
+- **API growth:** each `trd.*` function lands in the milestone that builds its subsystem (§22). Calling one that does not exist yet fails the run with a clear "requires trd ≥ x" error, and `trd workflow list` flags workflows that use missing functions.
+
+**Built-in workflows** (each ships in the milestone that provides its API):
+
+| Workflow | Does | Default trigger | Milestone |
+|---|---|---|---|
+| `setup-worktree` | mise install, env and config templates, port allocation, local recipes | `worktree.created`, `auto` | M3 (env parts M7) |
+| `implement-issue` | worktree → dev agent → queued build + tests → self-review agent → draft PR | `github.issue.assigned`, `ask` | M3 |
+| `fix-ci` | fetch failing check logs → dev agent in the PR's worktree → build → push after `wait_for_human` | `github.pr.checks_failed` (mine), `ask` | M3 |
+| `review-pr` | review agent at chosen effort → local `ReviewDraft` → post on confirm | `github.pr.review_requested`, `ask` | M5 |
+| `address-review` | dev agent applies requested changes → build → push after confirm → draft replies | `github.pr.changes_requested` (mine), `ask` | M5 |
+| `triage` | relevance and label suggestions for new issues (admin) | `schedule` weekdays 09:00, `ask` | M6 |
+| `handoff` | writes the handoff `.md` (§8) | manual only | M6 |
+
+None of the built-ins defines a `notify` hook.
 
 ### 11.2 Record mode and recipes
 
@@ -401,7 +480,7 @@ excludes = ["target/", "node_modules/", ".venv/"]
 [notify.channels.hook]      kind = "http"; url = "..."; body_template = "..."; headers = {...}
 
 [[notify.rules]]
-events = ["session.stuck", "session.waiting_input", "review.requested", "conflict.detected"]
+events = ["session.stuck", "session.waiting_input", "conflict.detected"]
 channels = ["desktop", "phone"]
 projects = ["*"]
 min_level = "info"
@@ -432,7 +511,7 @@ trd review start|list|show|edit|post|dismiss
 trd pr draft|ready <pr>
 trd admin list|triage|accept|assign|collaborators
 trd build run|list|log|cancel|fetch
-trd workflow list|run|show   trd trust <project>
+trd workflow list|show|run|start|dismiss|pending|eject   trd trust <project> [--workflow]   trd hooks install|uninstall
 trd record start|stop   trd recipe list|run|promote
 trd env show|render              mise + template status for a worktree
 trd project add|list|remove
@@ -544,15 +623,17 @@ Each milestone gets its own implementation plan. Later milestones may refine det
 |---|---|---|
 | **M1** | **Foundation** | Workspace and lints; `trd-core` domain skeleton (Project, Event, errors, ports for Forge/Vcs/Store/Clock/IdGen); `trd-store-sqlite`; `trd-forge-gh` (PR/issue listing); `trd-vcs-git` (discover + list worktrees); `trd-daemon` (Unix socket, peer cred, health/version/status/projects/forge/worktrees/events SSE, autostart, single instance); `trd-client`; `trd` CLI with `--json` and exit codes: `daemon`, `status`, `project add/list`, `list prs/issues/worktrees/my-prs/my-issues [--closed/--current]`; `trd setup` (dependency + identity + project steps); `dist` release config; CI. |
 | M2 | Agents & tasks | AgentBackend + Claude adapter; tasks/worktrees creation; scheduler slots; progress, stuck detection; MCP bridge + CLI equivalents; messages/notes; notifications (all three channel kinds + rules); local build queue + load guard. |
-| M3 | TUI | All views backed by M1/M2 APIs; views for later milestones are added as those land. |
-| M4 | Reviews | Manual + auto-review, drafts, posting, PR draft/ready, reminders, bulk start. |
-| M5 | Tickets & admin | Tickets, planning, claims, handoff files/import, owned paths, conflict detection, review rules + gates, admin panel, triage, assign, collaborators, GitHub Project boards. |
-| M6 | Workflows & env | Lua engine + API + trust; mise EnvManager, port allocation, templates; record mode, recipes, promote. |
-| M7 | Remote builds | SSH runner, per-host limits, fetch artifacts, fallback. |
-| M8 | Distribution polish | `self update/uninstall`, daemon service install, installer verification, docs. |
+| M3 | Workflow engine & triggers | Lua engine (mlua, restricted stdlib), layers, trust, `HostApi` for M1–M2 subsystems (`step`, `agent`, `build`, `run`, `notify`, `wait_for_human`, `workflow.run`, `gh` reads, context accessors); trigger dispatcher, `where`/`when`, `auto`/`ask`, notify hook + `init.lua` fallback, config overrides, dedup/limits/loop guard; pollers for PR/issue events; schedule; `trd hooks install`; pending/start/dismiss/bulk; built-ins `setup-worktree` (minus env), `implement-issue`, `fix-ci`. |
+| M4 | TUI | All views backed by M1–M3 APIs, including pending workflow runs; views for later milestones are added as those land. |
+| M5 | Reviews | Review sessions, drafts, posting, PR draft/ready; `trd.review`; built-ins `review-pr` (auto-review via trigger) and `address-review`. |
+| M6 | Tickets & admin | Tickets, planning, claims, handoff files/import, owned paths, conflict detection, review rules + gates, admin panel, triage, assign, collaborators, GitHub Project boards; `trd.ticket`/`trd.task`; built-ins `triage`, `handoff`. |
+| M7 | Env & recipes | mise EnvManager, port allocation, templates (completing `setup-worktree`); `trd.mise`, `trd.recipe`; record mode, recipes, promote. |
+| M8 | Remote builds | SSH runner, per-host limits, fetch artifacts, fallback; `trd.build{ remote= }`. |
+| M9 | Distribution polish | `self update/uninstall`, daemon service install, installer verification, docs. |
 
 ## 23. Open items (non-blocking)
 
 - The GitHub repository and owner that will host releases is not created yet. M1 configures `dist` with a placeholder, which must be set before the first release.
-- The user will provide workflows after M6's API exists. The Lua API in §11.1 may grow to fit them.
+- The built-in workflow set (§11.1) is a starting point; the team's own common workflows may be added as built-ins, and the Lua API in §11.1 may grow to fit them.
+- M1 carry-forward for M2: atomic event append+publish (clients drop out-of-order seq; the trigger dispatcher depends on ordering too), an unknown-`ErrorCode` fallback, and a CLI↔daemon version handshake.
 - A GUI technology hasn't been chosen. The HTTP API and OpenAPI document are the integration point.
