@@ -66,6 +66,17 @@ fn missing_error(deps: &[Dependency]) -> Option<ErrorBody> {
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)] // flat tty/flag facts keep the decision table testable
+fn should_prompt(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    json: bool,
+    yes: bool,
+) -> bool {
+    stdin_tty && stdout_tty && stderr_tty && !json && !yes
+}
+
 fn dependency_line(d: &Dependency) -> String {
     match &d.path {
         Some(p) => format!("✓ {:<7} {p}", d.name),
@@ -91,13 +102,22 @@ pub async fn run(ctx: &Ctx, args: SetupArgs) -> CmdResult {
     }
 
     let here = cwd()?;
-    let interactive = std::io::stdin().is_terminal() && !ctx.json && !args.yes;
+    let interactive = should_prompt(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        ctx.json,
+        args.yes,
+    );
+    // An interrupted or failed prompt (Esc, Ctrl-C) counts as a decline.
     let register = if interactive {
         dialoguer::Confirm::new()
             .with_prompt(format!("Register {} as a trd project?", here.display()))
             .default(true)
-            .interact()
-            .map_err(|e| ErrorBody::internal(format!("prompt failed: {e}")))?
+            .interact_opt()
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     } else {
         true
     };
@@ -202,6 +222,16 @@ mod tests {
         assert!(gh.starts_with('✗') && gh.contains("required") && gh.contains("cli.github.com"));
         let mise = dependency_line(&deps[3]);
         assert!(mise.starts_with('-') && mise.contains("optional"));
+    }
+
+    #[test]
+    fn prompts_only_when_all_streams_are_terminals() {
+        assert!(should_prompt(true, true, true, false, false));
+        assert!(!should_prompt(false, true, true, false, false));
+        assert!(!should_prompt(true, false, true, false, false));
+        assert!(!should_prompt(true, true, false, false, false));
+        assert!(!should_prompt(true, true, true, true, false));
+        assert!(!should_prompt(true, true, true, false, true));
     }
 
     #[test]
