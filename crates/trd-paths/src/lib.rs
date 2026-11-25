@@ -143,7 +143,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), PathsError> {
     match DirBuilder::new().mode(0o700).create(dir) {
         // Ours: undo whatever the umask took away.
         Ok(()) => {
-            fs::set_permissions(dir, Permissions::from_mode(0o700)).map_err(create_err(dir))?
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).map_err(create_err(dir))?;
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(create_err(dir)(e)),

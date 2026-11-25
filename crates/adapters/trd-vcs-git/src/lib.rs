@@ -40,7 +40,7 @@ impl GitVcs {
     async fn git(&self, dir: &Path, args: &[&str]) -> Result<ProcOutput, PortError> {
         GIT_REPO_ENV
             .iter()
-            .fold(Cmd::new(&self.bin), |cmd, key| cmd.env_remove(key))
+            .fold(Cmd::new(&self.bin), Cmd::env_remove)
             .arg("-C")
             .arg(dir)
             .args(args)

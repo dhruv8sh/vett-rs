@@ -138,7 +138,7 @@ impl Env {
         (out.status.code().unwrap(), value)
     }
 
-    /// Live `trd daemon` processes for this TRD_HOME. On Linux, every process is checked
+    /// Live `trd daemon` processes for this `TRD_HOME`. On Linux, every process is checked
     /// through /proc; elsewhere only the pid recorded in the pid file can be checked.
     fn daemon_pids(&self) -> Vec<u64> {
         #[cfg(target_os = "linux")]

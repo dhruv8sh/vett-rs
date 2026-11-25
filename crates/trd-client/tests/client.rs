@@ -205,9 +205,8 @@ async fn unresponsive_daemon_times_out_as_unavailable() {
     assert!(body.message.contains("did not respond"), "{body:?}");
     assert!(body.hint.unwrap().contains("trd daemon stop"));
 
-    let err = match client.events(trd_client::Since::Now).await {
-        Ok(_) => panic!("an unanswered event stream must time out"),
-        Err(e) => e,
+    let Err(err) = client.events(trd_client::Since::Now).await else {
+        panic!("an unanswered event stream must time out")
     };
     assert!(
         matches!(err, ClientError::DaemonUnavailable { .. }),
