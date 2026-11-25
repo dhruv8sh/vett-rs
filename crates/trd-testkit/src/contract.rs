@@ -16,6 +16,7 @@ use crate::builders::{project, ts};
 pub async fn store_contract(make: impl Fn() -> Arc<dyn Store>) {
     projects_round_trip(&*make()).await;
     duplicates_conflict(&*make()).await;
+    reinsert_after_delete(&*make()).await;
     events_are_sequenced(&*make()).await;
 }
 
@@ -44,6 +45,17 @@ async fn duplicates_conflict(store: &dyn Store) {
 
     let same_name = Project { id: ProjectId(Uuid::from_u128(10)), root: "/elsewhere".into(), ..widget.clone() };
     assert_eq!(store.insert_project(&same_name).await.unwrap_err().kind, PortErrorKind::Conflict);
+
+    let same_id = Project { name: "renamed".into(), root: "/renamed".into(), ..widget.clone() };
+    assert_eq!(store.insert_project(&same_id).await.unwrap_err().kind, PortErrorKind::Conflict);
+}
+
+async fn reinsert_after_delete(store: &dyn Store) {
+    let widget = project(1, "widget", "/src/widget", "acme/widget");
+    store.insert_project(&widget).await.unwrap();
+    assert!(store.delete_project(widget.id).await.unwrap());
+    store.insert_project(&widget).await.unwrap();
+    assert_eq!(store.list_projects().await.unwrap(), vec![widget]);
 }
 
 async fn events_are_sequenced(store: &dyn Store) {

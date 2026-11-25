@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,6 +25,7 @@ trd-testkit = { path = "crates/trd-testkit" }
 trd-proc = { path = "crates/trd-proc" }
 trd-paths = { path = "crates/trd-paths" }
 trd-system = { path = "crates/adapters/trd-system" }
+trd-store-sqlite = { path = "crates/adapters/trd-store-sqlite" }
 
 anyhow = "1"
 async-trait = "0.1"
