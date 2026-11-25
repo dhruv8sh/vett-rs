@@ -1,0 +1,8 @@
+[
+  {"number": 40, "title": "Crash on empty config", "author": {"login": "reporter"},
+   "assignees": [{"login": "octocat"}], "state": "OPEN", "labels": [{"name": "bug"}],
+   "url": "https://github.com/acme/widget/issues/40", "updatedAt": "2026-11-21T09:00:00Z"},
+  {"number": 41, "title": "Docs typo", "author": {"login": "reporter"},
+   "assignees": [], "state": "CLOSED", "labels": [],
+   "url": "https://github.com/acme/widget/issues/41", "updatedAt": "2026-11-19T09:00:00Z"}
+]

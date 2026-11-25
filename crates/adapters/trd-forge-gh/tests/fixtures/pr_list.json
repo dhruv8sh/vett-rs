@@ -1,0 +1,6 @@
+[
+  {"number": 12, "title": "Add retry to fetcher", "author": {"login": "octocat"}, "state": "OPEN", "isDraft": true,
+   "url": "https://github.com/acme/widget/pull/12", "headRefName": "retry", "updatedAt": "2026-11-20T10:00:00Z"},
+  {"number": 9, "title": "Fix 🐛 in parser", "author": null, "state": "MERGED", "isDraft": false,
+   "url": "https://github.com/acme/widget/pull/9", "headRefName": "parser-fix", "updatedAt": "2026-11-18T08:30:00Z"}
+]

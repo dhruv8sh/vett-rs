@@ -721,6 +721,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "trd-forge-gh"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "trd-core",
+ "trd-proc",
+]
+
+[[package]]
 name = "trd-paths"
 version = "0.1.0"
 dependencies = [
