@@ -22,6 +22,20 @@ use tokio::net::UnixStream;
 use trd_api::{ErrorBody, ErrorCode, ErrorEnvelope, VERSION, routes};
 
 pub use error::ClientError;
+
+/// Variables that point git at a specific repository. The CLI may run from a git hook with
+/// these set; the long-lived daemon must not inherit them (nor the caller's cwd).
+const GIT_REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
 pub use sse::EventStream;
 
 #[derive(Debug, Clone)]
@@ -160,8 +174,13 @@ impl Client {
                 self.unavailable(format!("cannot open {}: {e}", autostart.log_file.display()))
             })?;
         let log_err = log.try_clone().map_err(|e| self.unavailable(e))?;
-        let mut child = std::process::Command::new(&autostart.program)
+        let mut command = std::process::Command::new(&autostart.program);
+        for key in GIT_REPO_ENV {
+            command.env_remove(key);
+        }
+        let mut child = command
             .arg("daemon")
+            .current_dir("/")
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_err)

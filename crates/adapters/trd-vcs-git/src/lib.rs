@@ -13,6 +13,21 @@ use trd_proc::{Cmd, ProcOutput};
 
 const MISSING_HINT: &str = "install git from https://git-scm.com/downloads";
 
+/// Variables that make git operate on a repository other than the one `-C` points at. The
+/// daemon may have inherited them from a git hook, `git rebase -x` and the like, so they are
+/// removed from every git invocation.
+pub const GIT_REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 pub struct GitVcs {
     bin: PathBuf,
 }
@@ -23,7 +38,9 @@ impl GitVcs {
     }
 
     async fn git(&self, dir: &Path, args: &[&str]) -> Result<ProcOutput, PortError> {
-        Cmd::new(&self.bin)
+        GIT_REPO_ENV
+            .iter()
+            .fold(Cmd::new(&self.bin), |cmd, key| cmd.env_remove(key))
             .arg("-C")
             .arg(dir)
             .args(args)

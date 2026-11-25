@@ -13,6 +13,7 @@ pub struct Cmd {
     program: PathBuf,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
+    env_remove: Vec<OsString>,
     timeout: Duration,
     missing_hint: Option<String>,
 }
@@ -36,6 +37,7 @@ impl Cmd {
             program: program.into(),
             args: Vec::new(),
             cwd: None,
+            env_remove: Vec::new(),
             timeout: Duration::from_secs(60),
             missing_hint: None,
         }
@@ -60,6 +62,13 @@ impl Cmd {
     #[must_use]
     pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Removes `key` from the environment the program inherits.
+    #[must_use]
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.env_remove.push(key.into());
         self
     }
 
@@ -100,6 +109,9 @@ impl Cmd {
             .kill_on_drop(true);
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
+        }
+        for key in &self.env_remove {
+            cmd.env_remove(key);
         }
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -157,6 +169,19 @@ mod tests {
         let out = Cmd::new("pwd").cwd(dir.path()).output().await.unwrap();
         let printed = std::fs::canonicalize(out.stdout.trim()).unwrap();
         assert_eq!(printed, std::fs::canonicalize(dir.path()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn removes_requested_env_vars() {
+        // HOME is set in any normal test environment; the child must not see it.
+        assert!(std::env::var_os("HOME").is_some());
+        let out = Cmd::new("sh")
+            .args(["-c", "echo \"${HOME-unset}\""])
+            .env_remove("HOME")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "unset\n");
     }
 
     #[tokio::test]

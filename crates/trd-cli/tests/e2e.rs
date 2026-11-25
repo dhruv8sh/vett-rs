@@ -42,6 +42,18 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
+fn make_repo(dir: &Path, slug: Option<&str>) {
+    std::fs::create_dir(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hi\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+    if let Some(slug) = slug {
+        let url = format!("https://github.com/{slug}.git");
+        git(dir, &["remote", "add", "origin", &url]);
+    }
+}
+
 impl Env {
     fn new() -> Self {
         let home = tempfile::Builder::new()
@@ -50,6 +62,8 @@ impl Env {
             .unwrap();
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
+        // HOME for spawned processes, so the daemon's git and gh never read the developer's config.
+        std::fs::create_dir(home.path().join("user")).unwrap();
         let gh = bin.join("gh");
         let tmp = bin.join(".gh.tmp");
         std::fs::write(&tmp, FAKE_GH).unwrap();
@@ -57,21 +71,15 @@ impl Env {
         std::fs::rename(&tmp, &gh).unwrap();
 
         let repo = std::fs::canonicalize(home.path()).unwrap().join("widget");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-q", "-m", "init"]);
-        git(
-            &repo,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/acme/widget.git",
-            ],
-        );
+        make_repo(&repo, Some("acme/widget"));
         Self { home, repo, bin }
+    }
+
+    /// Another repository next to the default one.
+    fn add_repo(&self, name: &str, slug: Option<&str>) -> PathBuf {
+        let dir = self.repo.parent().unwrap().join(name);
+        make_repo(&dir, slug);
+        dir
     }
 
     fn path_var(&self) -> String {
@@ -88,7 +96,10 @@ impl Env {
 
     fn std_trd(&self) -> StdCommand {
         let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("trd"));
+        let user = self.home.path().join("user");
         cmd.env("TRD_HOME", self.home.path())
+            .env("HOME", &user)
+            .env("XDG_CONFIG_HOME", user.join(".config"))
             .env("PATH", self.path_var())
             .env("TRD_FAKE_GH_DIR", Self::fixtures())
             .env_remove("TRD_RUNTIME_DIR")
@@ -333,4 +344,44 @@ fn setup_outside_repo_still_succeeds() {
             .unwrap()
             .contains("no project registered")
     );
+}
+
+#[test]
+fn inherited_git_dir_does_not_pin_the_daemon_to_one_repo() {
+    let env = Env::new();
+    let other = env.add_repo("gadget", Some("acme/gadget"));
+    // The first trd call (which autostarts the daemon) runs as if from a git hook in `widget`.
+    env.trd()
+        .env("GIT_DIR", env.repo.join(".git"))
+        .env("GIT_WORK_TREE", &env.repo)
+        .args(["status"])
+        .assert()
+        .success();
+    let out = env
+        .trd()
+        .current_dir(&other)
+        .args(["--json", "list", "prs", "--current"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{body}");
+    assert_eq!(body["items"][0]["repo"], "acme/gadget", "{body}");
+    let (_, projects) = env.json(&["project", "list"]);
+    let names: Vec<&str> = projects
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["gadget"], "{projects}");
+    #[cfg(target_os = "linux")]
+    {
+        let (_, status) = env.json(&["status"]);
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", status["pid"])).unwrap();
+        assert_eq!(
+            cwd,
+            Path::new("/"),
+            "the daemon must not keep the caller's cwd"
+        );
+    }
 }
