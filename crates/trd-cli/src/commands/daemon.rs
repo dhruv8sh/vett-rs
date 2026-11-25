@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use trd_api::{ErrorBody, ErrorCode, HealthDto, StopDto, routes};
+use trd_api::{HealthDto, StopDto, routes};
 use trd_client::ClientError;
-use trd_daemon::{LockError, RunOptions};
+use trd_daemon::RunOptions;
 
 use super::CmdResult;
 use crate::cli::{DaemonArgs, DaemonCommand};
@@ -36,13 +36,7 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
         paths: ctx.paths.clone(),
     })
     .await
-    .map_err(|e| match e.downcast_ref::<LockError>() {
-        Some(LockError::AlreadyRunning { .. }) => {
-            ErrorBody::new(ErrorCode::Conflict, e.to_string())
-                .with_hint("stop it with `trd daemon stop`")
-        }
-        _ => ErrorBody::internal(format!("{e:#}")),
-    })
+    .map_err(|e| trd_daemon::startup_error_body(&e))
 }
 
 async fn stop(ctx: &Ctx) -> CmdResult {

@@ -456,3 +456,43 @@ async fn sse_replay_is_paged_and_ends_at_the_limit() {
     assert_eq!(text.matches("event: daemon.started").count(), 1000);
     assert!(text.contains("id: 1000\n") && !text.contains("id: 1001\n"));
 }
+
+#[tokio::test]
+async fn failed_start_leaves_no_socket_and_records_its_error() {
+    let home = tempfile::Builder::new()
+        .prefix("trd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = Paths::from_home(home.path());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.config_file(), "[user]\nlogn = \"typo\"\n").unwrap();
+
+    let err = trd_daemon::run(trd_daemon::RunOptions {
+        paths: paths.clone(),
+    })
+    .await
+    .unwrap_err();
+    let body = trd_daemon::startup_error_body(&err);
+    assert_eq!(body.code, trd_api::ErrorCode::Invalid);
+    assert!(body.message.contains("logn"), "{body:?}");
+    assert!(!paths.socket().exists(), "no socket may be left behind");
+    let recorded: trd_api::ErrorBody =
+        serde_json::from_slice(&std::fs::read(paths.startup_error_file()).unwrap()).unwrap();
+    assert_eq!(recorded, body);
+
+    // Fixing the config lets the next start succeed, and it clears the recorded error.
+    std::fs::remove_file(paths.config_file()).unwrap();
+    let daemon = tokio::spawn(trd_daemon::run(trd_daemon::RunOptions {
+        paths: paths.clone(),
+    }));
+    let socket = paths.socket();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon did not start");
+    assert!(!paths.startup_error_file().exists());
+    daemon.abort();
+}

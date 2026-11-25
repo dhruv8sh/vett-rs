@@ -6,8 +6,8 @@ mod sse;
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, BodyStream, Full};
@@ -42,6 +42,9 @@ pub use sse::EventStream;
 pub struct Autostart {
     pub program: PathBuf,
     pub log_file: PathBuf,
+    /// Where a daemon that fails to start leaves its error (an [`ErrorBody`] as JSON).
+    pub startup_error: PathBuf,
+    /// How long to wait for the socket while the daemon is (or another one is) starting.
     pub wait: Duration,
 }
 
@@ -117,6 +120,7 @@ impl Client {
         ClientError::DaemonUnavailable {
             socket: self.socket.clone(),
             reason: reason.to_string(),
+            hint: None,
         }
     }
 
@@ -193,22 +197,70 @@ impl Client {
                 ))
             })?;
 
+        let spawned_at = SystemTime::now();
         let deadline = Instant::now() + autostart.wait;
         loop {
             if let Ok(stream) = UnixStream::connect(&self.socket).await {
                 return Ok(stream);
             }
-            // Reap our child if it exited (e.g. it lost the lock to a concurrent start),
-            // but keep waiting: the winning daemon may still be starting up.
-            let _ = child.try_wait();
+            if let Ok(Some(status)) = child.try_wait() {
+                // A child that lost the lock to a concurrent start exits with `conflict`; the
+                // winner may still be starting up, so keep waiting. Any other exit is final.
+                if status.code() != Some(i32::from(ErrorCode::Conflict.exit_code())) {
+                    if let Ok(stream) = UnixStream::connect(&self.socket).await {
+                        return Ok(stream);
+                    }
+                    return Err(self.startup_failure(autostart, status, spawned_at));
+                }
+            }
             if Instant::now() >= deadline {
-                return Err(self.unavailable(format!(
-                    "the daemon did not start within {:.1}s; see {}",
-                    autostart.wait.as_secs_f32(),
-                    autostart.log_file.display()
-                )));
+                return Err(ClientError::DaemonUnavailable {
+                    socket: self.socket.clone(),
+                    reason: format!(
+                        "the daemon did not start within {:.1}s",
+                        autostart.wait.as_secs_f32()
+                    ),
+                    hint: Some(format!("see {}", autostart.log_file.display())),
+                });
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The daemon's own startup error if it left one, else its exit status and log path.
+    fn startup_failure(
+        &self,
+        autostart: &Autostart,
+        status: ExitStatus,
+        spawned_at: SystemTime,
+    ) -> ClientError {
+        let log_hint = format!("see {}", autostart.log_file.display());
+        // Ignore an error file left by an earlier failed start (allowing for clock granularity).
+        let fresh = std::fs::metadata(&autostart.startup_error)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t + Duration::from_secs(1) >= spawned_at);
+        let recorded = fresh
+            .then(|| std::fs::read(&autostart.startup_error).ok())
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<ErrorBody>(&bytes).ok());
+        match recorded {
+            Some(mut body) => {
+                body.message = format!("the daemon failed to start: {}", body.message);
+                if body.hint.is_none() {
+                    body.hint = Some(log_hint);
+                }
+                ClientError::Api(body)
+            }
+            None => ClientError::DaemonUnavailable {
+                socket: self.socket.clone(),
+                reason: format!(
+                    "the daemon exited with {}",
+                    status
+                        .code()
+                        .map_or_else(|| status.to_string(), |c| format!("status {c}"))
+                ),
+                hint: Some(log_hint),
+            },
         }
     }
 }

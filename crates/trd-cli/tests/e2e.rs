@@ -385,3 +385,56 @@ fn inherited_git_dir_does_not_pin_the_daemon_to_one_repo() {
         );
     }
 }
+
+#[test]
+fn invalid_config_fails_fast_with_the_daemons_error() {
+    let env = Env::new();
+    let config = env.home.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "[user]\nlogn = \"typo\"\n").unwrap();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let (code, body) = env.json(&["status"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(code, 2, "{body}");
+        assert_eq!(body["error"]["code"], "invalid", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("config.toml") && message.contains("logn"),
+            "{body}"
+        );
+    }
+    assert!(
+        !env.socket().exists(),
+        "a failed start must not leave a socket"
+    );
+}
+
+#[test]
+fn newer_database_schema_fails_fast_with_upgrade_hint() {
+    let env = Env::new();
+    env.trd().args(["daemon", "--detach"]).assert().success();
+    env.trd().args(["daemon", "stop"]).assert().success();
+    // Bump SQLite's user_version (big-endian u32 at offset 60 of the header) past ours.
+    let db = env.home.path().join("data/trd.db");
+    let mut bytes = std::fs::read(&db).unwrap();
+    bytes[60..64].copy_from_slice(&999u32.to_be_bytes());
+    std::fs::write(&db, bytes).unwrap();
+
+    let started = Instant::now();
+    let (code, body) = env.json(&["status"]);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "invalid");
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("upgrade trd"),
+        "{body}"
+    );
+}

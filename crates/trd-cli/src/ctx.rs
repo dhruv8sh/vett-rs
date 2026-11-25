@@ -25,6 +25,7 @@ impl Ctx {
             client = client.with_autostart(Autostart {
                 program,
                 log_file: paths.daemon_log(),
+                startup_error: paths.startup_error_file(),
                 wait: Duration::from_secs(5),
             });
         }

@@ -80,6 +80,11 @@ impl Paths {
         self.runtime_dir.join("trd.pid")
     }
 
+    /// Written by a daemon that failed to start, removed by one that started.
+    pub fn startup_error_file(&self) -> PathBuf {
+        self.runtime_dir.join("startup-error.json")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

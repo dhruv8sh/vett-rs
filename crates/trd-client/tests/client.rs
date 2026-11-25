@@ -90,13 +90,12 @@ async fn autostart_that_never_binds_times_out_naming_the_log() {
     let client = Client::new(dir.path().join("missing.sock")).with_autostart(Autostart {
         program: PathBuf::from("true"),
         log_file: log.clone(),
+        startup_error: dir.path().join("startup-error.json"),
         wait: Duration::from_millis(300),
     });
     let err = client.get::<HealthDto>("/v1/health").await.unwrap_err();
-    assert!(
-        err.to_string().contains(&log.display().to_string()),
-        "{err}"
-    );
+    let hint = err.body().hint.unwrap();
+    assert!(hint.contains(&log.display().to_string()), "{hint}");
     assert!(log.parent().unwrap().is_dir());
 }
 
@@ -113,4 +112,53 @@ async fn parses_event_stream_and_skips_comments() {
     assert_eq!(first.seq, 1);
     assert_eq!(first.kind, "daemon.started");
     assert!(events.next().await.is_none());
+}
+
+#[tokio::test]
+async fn autostart_failure_returns_the_daemons_recorded_error_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup_error = dir.path().join("startup-error.json");
+    let script = format!(
+        "echo '{{\"code\":\"invalid\",\"message\":\"bad config\",\"hint\":\"fix it\"}}' > {}; exit 2",
+        startup_error.display()
+    );
+    let fake = dir.path().join("fake-daemon");
+    std::fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let client = Client::new(dir.path().join("missing.sock")).with_autostart(Autostart {
+        program: fake,
+        log_file: dir.path().join("daemon.log"),
+        startup_error,
+        wait: Duration::from_secs(10),
+    });
+    let started = std::time::Instant::now();
+    let err = client.get::<HealthDto>("/v1/health").await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let body = err.body();
+    assert_eq!(body.code, ErrorCode::Invalid);
+    assert!(body.message.contains("bad config"), "{body:?}");
+    assert_eq!(body.hint.as_deref(), Some("fix it"));
+}
+
+#[tokio::test]
+async fn autostart_failure_without_recorded_error_names_status_and_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let client = Client::new(dir.path().join("missing.sock")).with_autostart(Autostart {
+        program: PathBuf::from("false"),
+        log_file: log.clone(),
+        startup_error: dir.path().join("startup-error.json"),
+        wait: Duration::from_secs(10),
+    });
+    let started = std::time::Instant::now();
+    let err = client.get::<HealthDto>("/v1/health").await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let body = err.body();
+    assert_eq!(body.code, ErrorCode::DaemonUnavailable);
+    assert!(body.message.contains("status 1"), "{body:?}");
+    assert!(body.hint.unwrap().contains(&log.display().to_string()));
 }
