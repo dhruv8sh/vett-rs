@@ -11,6 +11,9 @@ impl ApiError {
     pub fn usage(message: impl Into<String>) -> Self {
         Self(ErrorBody::new(ErrorCode::Usage, message))
     }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self(ErrorBody::new(ErrorCode::NotFound, message))
+    }
     pub fn invalid(message: impl Into<String>) -> Self {
         Self(ErrorBody::new(ErrorCode::Invalid, message))
     }

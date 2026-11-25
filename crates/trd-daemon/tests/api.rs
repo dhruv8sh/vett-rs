@@ -235,3 +235,187 @@ async fn shutdown_route_signals_shutdown() {
         .unwrap()
         .unwrap();
 }
+
+use std::time::Duration;
+
+use trd_core::event::{EventKind, NewEvent};
+
+async fn read_until(body: &mut Body, needle: &str) -> String {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !seen.contains(needle) {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                seen.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got {seen:?}"));
+    seen
+}
+
+fn sse_request(last_event_id: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().uri("/v1/events");
+    if let Some(id) = last_event_id {
+        b = b.header("last-event-id", id);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn sse_replays_after_last_event_id_then_streams_live() {
+    let h = harness();
+    for n in 1..=2 {
+        h.state
+            .events
+            .emit(NewEvent {
+                kind: EventKind::DaemonStarted,
+                project: None,
+                payload: json!({ "n": n }),
+            })
+            .await
+            .unwrap();
+    }
+    let resp = h.app.clone().oneshot(sse_request(Some("1"))).await.unwrap();
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let mut body = resp.into_body();
+
+    let replay = read_until(&mut body, "id: 2").await;
+    assert!(
+        !replay.contains("id: 1\n"),
+        "event 1 must not be replayed: {replay}"
+    );
+    assert!(replay.contains("event: daemon.started"));
+
+    h.register("/src/widget", "acme/widget").await;
+    let live = read_until(&mut body, "id: 3").await;
+    assert!(live.contains("event: project.registered"));
+    assert!(live.contains("\"kind\":\"project.registered\""));
+}
+
+#[tokio::test]
+async fn sse_stream_ends_on_shutdown() {
+    let h = harness();
+    let mut body = h
+        .app
+        .clone()
+        .oneshot(sse_request(None))
+        .await
+        .unwrap()
+        .into_body();
+    h.state.request_shutdown();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match body.frame().await {
+                None => break,
+                Some(Ok(_)) => {}
+                Some(Err(e)) => panic!("stream error: {e}"),
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "SSE stream did not end after shutdown");
+}
+
+#[tokio::test]
+async fn run_serves_on_a_private_socket_and_refuses_a_second_instance() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::Builder::new()
+        .prefix("trd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = Paths::from_home(home.path());
+    std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+    std::fs::write(paths.socket(), "stale").unwrap();
+
+    let first = tokio::spawn(trd_daemon::run(trd_daemon::RunOptions {
+        paths: paths.clone(),
+    }));
+    let socket = paths.socket();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon did not start");
+
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let run_mode = std::fs::metadata(&paths.runtime_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(run_mode, 0o700);
+
+    let second = trd_daemon::run(trd_daemon::RunOptions {
+        paths: paths.clone(),
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        second.downcast_ref::<trd_daemon::LockError>().is_some(),
+        "{second:#}"
+    );
+
+    // Ask the first instance to stop through its own API.
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/daemon/shutdown")
+        .header("host", "trd")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    assert_eq!(
+        sender.send_request(req).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("daemon did not exit")
+        .unwrap()
+        .unwrap();
+    assert!(!socket.exists(), "socket file should be removed on exit");
+}
+
+#[tokio::test]
+async fn unknown_path_returns_not_found_envelope() {
+    let h = harness();
+    let (status, body) = call(&h.app, "GET", "/v1/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["message"], "no such endpoint: GET /v1/nope");
+}
+
+#[tokio::test]
+async fn malformed_json_body_returns_usage_envelope() {
+    let h = harness();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/projects")
+        .header("content-type", "application/json")
+        .body(Body::from("not json"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("envelope JSON");
+    assert_eq!(body["error"]["code"], "usage");
+}
+
+#[tokio::test]
+async fn bad_query_returns_usage_envelope() {
+    let h = harness();
+    let (status, body) = call(&h.app, "GET", "/v1/forge/prs?state=bogus", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "usage");
+}

@@ -6,6 +6,7 @@ use trd_api::{ProjectDto, RegisterProjectReq};
 
 use crate::convert;
 use crate::error::ApiError;
+use crate::extract::ApiJson;
 use crate::state::AppState;
 
 pub async fn list(State(s): State<AppState>) -> Result<Json<Vec<ProjectDto>>, ApiError> {
@@ -21,7 +22,7 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Vec<ProjectDto>>, Ap
 
 pub async fn register(
     State(s): State<AppState>,
-    Json(req): Json<RegisterProjectReq>,
+    ApiJson(req): ApiJson<RegisterProjectReq>,
 ) -> Result<Json<ProjectDto>, ApiError> {
     let path = Path::new(&req.path);
     if !path.is_absolute() {

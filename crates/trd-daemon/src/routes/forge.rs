@@ -1,11 +1,12 @@
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use trd_api::{IssueDto, ListDto, ListParams, PullRequestDto, StateParam};
 use trd_core::forge::{ListQuery, StateFilter};
 
 use super::resolve_scope;
 use crate::convert;
 use crate::error::ApiError;
+use crate::extract::ApiQuery;
 use crate::state::AppState;
 
 fn query(p: &ListParams) -> ListQuery {
@@ -21,7 +22,7 @@ fn query(p: &ListParams) -> ListQuery {
 
 pub async fn prs(
     State(s): State<AppState>,
-    Query(p): Query<ListParams>,
+    ApiQuery(p): ApiQuery<ListParams>,
 ) -> Result<Json<ListDto<PullRequestDto>>, ApiError> {
     let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
     let listing = s.forge_query.list_prs(scope, query(&p)).await?;
@@ -30,7 +31,7 @@ pub async fn prs(
 
 pub async fn issues(
     State(s): State<AppState>,
-    Query(p): Query<ListParams>,
+    ApiQuery(p): ApiQuery<ListParams>,
 ) -> Result<Json<ListDto<IssueDto>>, ApiError> {
     let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
     let listing = s.forge_query.list_issues(scope, query(&p)).await?;

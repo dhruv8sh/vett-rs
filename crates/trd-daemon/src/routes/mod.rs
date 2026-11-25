@@ -1,3 +1,4 @@
+mod events;
 mod forge;
 mod projects;
 mod setup;
@@ -7,6 +8,7 @@ mod worktrees;
 use std::path::Path;
 
 use axum::Router;
+use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
 use trd_api::{ScopeParam, routes};
 use trd_core::services::forge_query::Scope;
@@ -28,7 +30,13 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::IDENTITY, post(setup::identity))
+        .route(routes::EVENTS, get(events::stream))
+        .fallback(not_found)
         .with_state(state)
+}
+
+async fn not_found(method: Method, uri: Uri) -> ApiError {
+    ApiError::not_found(format!("no such endpoint: {method} {}", uri.path()))
 }
 
 /// `scope=current` needs `cwd`; it registers the project on first use.

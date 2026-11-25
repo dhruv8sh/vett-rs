@@ -90,7 +90,7 @@ impl AppState {
     }
 
     /// Resolves once shutdown has been requested (immediately if it already was).
-    pub fn shutdown_requested(&self) -> impl Future<Output = ()> + Send + 'static {
+    pub fn shutdown_requested(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mut rx = self.shutdown.subscribe();
         async move {
             let _ = rx.wait_for(|stopping| *stopping).await;

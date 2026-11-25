@@ -83,8 +83,6 @@ pub fn listing<T, U>(l: Listing<T>, f: impl Fn(T) -> U) -> ListDto<U> {
     }
 }
 
-// Used by the SSE route added in the next task.
-#[allow(dead_code)]
 pub fn event(e: &Event) -> EventDto {
     EventDto {
         seq: e.seq,

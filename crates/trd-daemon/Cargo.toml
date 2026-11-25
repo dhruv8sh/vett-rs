@@ -30,6 +30,9 @@ trd-testkit.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+bytes.workspace = true
 
 [lints]
 workspace = true
