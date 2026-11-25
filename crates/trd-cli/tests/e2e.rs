@@ -12,7 +12,13 @@ struct Env {
     bin: PathBuf,
 }
 
+/// Serves the fixtures. A file `fail-OWNER-REPO` next to the script makes every call naming
+/// that repository fail, printing the file's contents on stderr.
 const FAKE_GH: &str = r#"#!/bin/sh
+for a in "$@"; do
+  marker="$(dirname "$0")/fail-$(printf '%s' "$a" | tr / -)"
+  if [ -f "$marker" ]; then cat "$marker" >&2; exit 1; fi
+done
 case "$1 $2" in
   "pr list") cat "$TRD_FAKE_GH_DIR/prs.json" ;;
   "issue list") cat "$TRD_FAKE_GH_DIR/issues.json" ;;
@@ -75,6 +81,15 @@ impl Env {
         Self { home, repo, bin }
     }
 
+    /// Makes the fake `gh` fail for `slug` with `stderr`.
+    fn fail_gh(&self, slug: &str, stderr: &str) {
+        std::fs::write(
+            self.bin.join(format!("fail-{}", slug.replace('/', "-"))),
+            stderr,
+        )
+        .unwrap();
+    }
+
     /// Another repository next to the default one.
     fn add_repo(&self, name: &str, slug: Option<&str>) -> PathBuf {
         let dir = self.repo.parent().unwrap().join(name);
@@ -123,6 +138,42 @@ impl Env {
         (out.status.code().unwrap(), value)
     }
 
+    /// Live `trd daemon` processes for this TRD_HOME. On Linux, every process is checked
+    /// through /proc; elsewhere only the pid recorded in the pid file can be checked.
+    fn daemon_pids(&self) -> Vec<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let needle = format!("TRD_HOME={}", self.home.path().display());
+            let mut pids: Vec<u64> = std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
+                .filter(|pid| {
+                    let read =
+                        |f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
+                    let cmdline = read("cmdline");
+                    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+                    args.get(1) == Some(&&b"daemon"[..])
+                        && args.get(2).is_none_or(|a| a.is_empty())
+                        && read("environ")
+                            .split(|b| *b == 0)
+                            .any(|kv| kv == needle.as_bytes())
+                })
+                .collect();
+            pids.sort_unstable();
+            pids
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pid = std::fs::read_to_string(self.home.path().join("run/trd.pid")).unwrap();
+            let pid = pid.trim();
+            if alive(pid) {
+                vec![pid.parse().unwrap()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
     fn socket(&self) -> PathBuf {
         self.home.path().join("run/trd.sock")
     }
@@ -162,7 +213,9 @@ fn list_from_subdirectory_resolves_the_same_project() {
         .args(["--json", "list", "my-issues", "--current"])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{body}");
+    assert_eq!(body["items"][0]["repo"], "acme/widget", "{body}");
     let (_, projects) = env.json(&["project", "list"]);
     assert_eq!(projects.as_array().unwrap().len(), 1);
 }
@@ -305,6 +358,16 @@ fn concurrent_commands_share_one_daemon() {
         pids.windows(2).all(|w| w[0] == w[1]),
         "different daemons answered: {pids:?}"
     );
+    // Exactly one daemon survives: the losers of the lock race have exited.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let live = loop {
+        let live = env.daemon_pids();
+        if live.len() <= 1 || Instant::now() >= deadline {
+            break live;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(live, [pids[0]], "live daemons for this TRD_HOME");
 }
 
 /// Kills a spawned child if a test fails before it exits.
@@ -660,4 +723,115 @@ fn non_utf8_argument_is_a_usage_error() {
     });
     assert_eq!(out.status.code(), Some(2), "{body}");
     assert_eq!(body["error"]["code"], "usage");
+}
+
+#[test]
+fn current_from_a_linked_worktree_resolves_the_main_project() {
+    let env = Env::new();
+    let wt = env.repo.parent().unwrap().join("widget-feature");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let out = env
+        .trd()
+        .current_dir(&wt)
+        .args(["--json", "list", "prs", "--current"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{body}");
+    assert_eq!(body["items"][0]["repo"], "acme/widget");
+    let (_, projects) = env.json(&["project", "list"]);
+    assert_eq!(projects.as_array().unwrap().len(), 1, "{projects}");
+    assert_eq!(projects[0]["root"], env.repo.display().to_string());
+
+    let (code, worktrees) = env.json(&["list", "worktrees", "--current"]);
+    assert_eq!(code, 0, "{worktrees}");
+    assert_eq!(
+        worktrees["items"].as_array().unwrap().len(),
+        2,
+        "{worktrees}"
+    );
+}
+
+#[test]
+fn one_failing_repo_is_a_warning_and_the_others_are_listed() {
+    let env = Env::new();
+    let gadget = env.add_repo("gadget", Some("acme/gadget"));
+    env.trd().args(["project", "add"]).assert().success();
+    env.trd()
+        .current_dir(&gadget)
+        .args(["project", "add"])
+        .assert()
+        .success();
+    env.fail_gh(
+        "acme/gadget",
+        "GraphQL: Could not resolve to a Repository with the name 'acme/gadget'.",
+    );
+
+    let (code, body) = env.json(&["list", "prs"]);
+    assert_eq!(code, 0, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert!(
+        !items.is_empty() && items.iter().all(|i| i["repo"] == "acme/widget"),
+        "{body}"
+    );
+    let warnings = body["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{body}");
+    assert_eq!(warnings[0]["repo"], "acme/gadget");
+
+    let out = env.trd().args(["list", "prs"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert!(stderr.contains("acme/gadget"), "{stderr}");
+}
+
+#[test]
+fn gh_auth_failure_exits_5() {
+    let env = Env::new();
+    env.fail_gh(
+        "acme/widget",
+        "To get started with GitHub CLI, please run:  gh auth login",
+    );
+    let (code, body) = env.json(&["list", "prs", "--current"]);
+    assert_eq!(code, 5, "{body}");
+    assert_eq!(body["error"]["code"], "auth");
+    assert_eq!(body["error"]["hint"], "run `gh auth login`");
+}
+
+#[test]
+fn gh_rate_limit_exits_7() {
+    let env = Env::new();
+    env.fail_gh(
+        "acme/widget",
+        "GraphQL: API rate limit exceeded for user ID 1.",
+    );
+    let (code, body) = env.json(&["list", "issues", "--current"]);
+    assert_eq!(code, 7, "{body}");
+    assert_eq!(body["error"]["code"], "rate_limited");
+}
+
+#[test]
+fn project_remove_unregisters_by_name() {
+    let env = Env::new();
+    env.trd().args(["project", "add"]).assert().success();
+    let (code, removed) = env.json(&["project", "remove", "widget"]);
+    assert_eq!(code, 0, "{removed}");
+    assert_eq!(removed["name"], "widget");
+    assert_eq!(removed["repo"], "acme/widget");
+    let (_, projects) = env.json(&["project", "list"]);
+    assert_eq!(projects.as_array().unwrap().len(), 0, "{projects}");
+
+    let (code, body) = env.json(&["project", "remove", "widget"]);
+    assert_eq!(code, 3, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
 }
