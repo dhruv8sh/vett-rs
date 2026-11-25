@@ -48,10 +48,19 @@ pub struct Autostart {
     pub wait: Duration,
 }
 
+/// How long connecting to the socket may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a request may take to be answered in full (event streams: their response headers).
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const STUCK_HINT: &str = "the daemon may be stuck; stop it with `trd daemon stop`";
+
 #[derive(Debug, Clone)]
 pub struct Client {
     socket: PathBuf,
     autostart: Option<Autostart>,
+    connect_timeout: Duration,
+    response_timeout: Duration,
 }
 
 impl Client {
@@ -59,7 +68,18 @@ impl Client {
         Self {
             socket: socket.into(),
             autostart: None,
+            connect_timeout: CONNECT_TIMEOUT,
+            response_timeout: RESPONSE_TIMEOUT,
         }
+    }
+
+    /// Overrides [`CONNECT_TIMEOUT`] and [`RESPONSE_TIMEOUT`]. Either one expiring is
+    /// reported as `DaemonUnavailable`.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect: Duration, response: Duration) -> Self {
+        self.connect_timeout = connect;
+        self.response_timeout = response;
+        self
     }
 
     #[must_use]
@@ -69,7 +89,7 @@ impl Client {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        decode(self.send(Method::GET, path, None).await?).await
+        self.call(Method::GET, path, None).await
     }
 
     pub async fn get_query<Q: Serialize, T: DeserializeOwned>(
@@ -93,15 +113,39 @@ impl Client {
         body: &B,
     ) -> Result<T, ClientError> {
         let bytes = serde_json::to_vec(body).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        decode(self.send(Method::POST, path, Some(bytes)).await?).await
+        self.call(Method::POST, path, Some(bytes)).await
     }
 
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        decode(self.send(Method::POST, path, None).await?).await
+        self.call(Method::POST, path, None).await
     }
 
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        decode(self.send(Method::DELETE, path, None).await?).await
+        self.call(Method::DELETE, path, None).await
+    }
+
+    /// One request, answered in full within the response timeout.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<T, ClientError> {
+        let answered = async { decode(self.send(method, path, body).await?).await };
+        tokio::time::timeout(self.response_timeout, answered)
+            .await
+            .map_err(|_| self.not_responding(self.response_timeout))?
+    }
+
+    fn not_responding(&self, waited: Duration) -> ClientError {
+        ClientError::DaemonUnavailable {
+            socket: self.socket.clone(),
+            reason: format!(
+                "the daemon did not respond within {:.1}s",
+                waited.as_secs_f32()
+            ),
+            hint: Some(STUCK_HINT.to_string()),
+        }
     }
 
     /// Daemon events from `since` on. The stream resumes by itself (without ever starting a
@@ -120,7 +164,10 @@ impl Client {
             Since::Now => format!("{}?tail=true", routes::EVENTS),
             Since::After(seq) => format!("{}?after={seq}", routes::EVENTS),
         };
-        let resp = self.send(Method::GET, &path, None).await?;
+        // The stream itself may stay quiet forever; only its response headers are timed.
+        let resp = tokio::time::timeout(self.response_timeout, self.send(Method::GET, &path, None))
+            .await
+            .map_err(|_| self.not_responding(self.response_timeout))??;
         if !resp.status().is_success() {
             return Err(error_from(resp).await);
         }
@@ -160,7 +207,11 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {
-        let stream = match UnixStream::connect(&self.socket).await {
+        let connected =
+            tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
+                .await
+                .map_err(|_| self.not_responding(self.connect_timeout))?;
+        let stream = match connected {
             Ok(stream) => stream,
             Err(first) => match &self.autostart {
                 Some(autostart) => self.start_daemon(autostart).await?,

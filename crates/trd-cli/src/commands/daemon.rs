@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use trd_api::{HealthDto, StopDto, routes};
+use trd_api::{ErrorBody, ErrorCode, HealthDto, StopDto, routes};
 use trd_client::ClientError;
-use trd_daemon::RunOptions;
+use trd_daemon::{RunOptions, lock};
 
 use super::CmdResult;
 use crate::cli::{DaemonArgs, DaemonCommand};
@@ -39,9 +39,21 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
     .map_err(|e| trd_daemon::startup_error_body(&e))
 }
 
+/// How long `daemon stop` waits for the shutdown request to be answered.
+const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long it waits for the daemon to exit, after asking and again after SIGTERM.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks the daemon to shut down. If it does not answer or does not exit, and it still holds
+/// the instance lock, sends it SIGTERM (and SIGCONT). "Stopped" means the process released
+/// the lock, which it does only by exiting.
 async fn stop(ctx: &Ctx) -> CmdResult {
-    let stopped = match ctx
+    let pid_file = ctx.paths.pid_file();
+    let client = ctx
         .plain_client
+        .clone()
+        .with_timeouts(STOP_REQUEST_TIMEOUT, STOP_REQUEST_TIMEOUT);
+    let asked = match client
         .post_empty::<serde_json::Value>(routes::SHUTDOWN)
         .await
     {
@@ -49,13 +61,27 @@ async fn stop(ctx: &Ctx) -> CmdResult {
         Err(ClientError::DaemonUnavailable { .. }) => false,
         Err(e) => return Err(e.into()),
     };
-    if stopped {
-        let socket = ctx.paths.socket();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while socket.exists() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let stopped = if asked && exited(&pid_file).await {
+        true
+    } else if let Some(pid) = lock::holder_pid(&pid_file) {
+        lock::terminate(pid).map_err(|e| {
+            ErrorBody::internal(format!("cannot signal the trd daemon (pid {pid}): {e}"))
+        })?;
+        if !exited(&pid_file).await {
+            return Err(ErrorBody::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "the trd daemon (pid {pid}) did not stop within {}s",
+                    STOP_WAIT.as_secs()
+                ),
+            )
+            .with_hint(format!("kill it with `kill -9 {pid}`")));
         }
-    }
+        true
+    } else {
+        // Nothing holds the lock: either no daemon was running, or it exited just now.
+        asked
+    };
     if ctx.json {
         output::print_json(&StopDto { stopped });
     } else if stopped {
@@ -64,4 +90,18 @@ async fn stop(ctx: &Ctx) -> CmdResult {
         out!("trd daemon was not running");
     }
     Ok(())
+}
+
+/// Waits up to [`STOP_WAIT`] for the daemon to release its instance lock.
+async fn exited(pid_file: &std::path::Path) -> bool {
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        if lock::holder_pid(pid_file).is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

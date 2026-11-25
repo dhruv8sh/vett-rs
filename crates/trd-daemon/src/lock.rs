@@ -53,6 +53,25 @@ impl InstanceLock {
     }
 }
 
+/// The pid of the running daemon, if a process holds the instance lock. A pid file nobody has
+/// locked is stale (its process is gone) and yields `None`, so the pid is safe to signal.
+pub fn holder_pid(path: &Path) -> Option<i32> {
+    let file = File::open(path).ok()?;
+    match file.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => std::fs::read_to_string(path).ok()?.trim().parse().ok(),
+        Ok(()) | Err(TryLockError::Error(_)) => None,
+    }
+}
+
+/// Asks a daemon to stop with SIGTERM, and resumes it (SIGCONT) in case it was suspended.
+pub fn terminate(pid: i32) -> io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    let pid = Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid pid"))?;
+    kill_process(pid, Signal::TERM)?;
+    kill_process(pid, Signal::CONT)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +87,22 @@ mod tests {
         }
         drop(held);
         InstanceLock::acquire(&path).unwrap();
+    }
+
+    #[test]
+    fn holder_pid_reports_only_a_locked_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trd.pid");
+        assert_eq!(holder_pid(&path), None);
+        std::fs::write(&path, "999999").unwrap();
+        assert_eq!(holder_pid(&path), None, "an unlocked pid file is stale");
+        let held = InstanceLock::acquire(&path).unwrap();
+        assert_eq!(
+            holder_pid(&path),
+            Some(i32::try_from(std::process::id()).unwrap())
+        );
+        drop(held);
+        assert_eq!(holder_pid(&path), None);
     }
 
     #[test]

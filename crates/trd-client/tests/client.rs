@@ -162,3 +162,47 @@ async fn autostart_failure_without_recorded_error_names_status_and_log() {
     assert!(body.message.contains("status 1"), "{body:?}");
     assert!(body.hint.unwrap().contains(&log.display().to_string()));
 }
+
+/// A socket whose "daemon" accepts connections and never answers.
+fn serve_silence(dir: &Path) -> PathBuf {
+    let socket = dir.join("silent.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    socket
+}
+
+#[tokio::test]
+async fn unresponsive_daemon_times_out_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::new(serve_silence(dir.path()))
+        .with_timeouts(Duration::from_millis(200), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let err = client.get::<HealthDto>("/v1/health").await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(err, ClientError::DaemonUnavailable { .. }),
+        "{err:?}"
+    );
+    let body = err.body();
+    assert_eq!(body.code.exit_code(), 6);
+    assert!(body.message.contains("did not respond"), "{body:?}");
+    assert!(body.hint.unwrap().contains("trd daemon stop"));
+
+    let err = match client.events(trd_client::Since::Now).await {
+        Ok(_) => panic!("an unanswered event stream must time out"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, ClientError::DaemonUnavailable { .. }),
+        "{err:?}"
+    );
+}

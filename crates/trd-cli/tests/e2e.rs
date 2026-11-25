@@ -467,3 +467,61 @@ fn newer_database_schema_fails_fast_with_upgrade_hint() {
         "{body}"
     );
 }
+
+/// `kill -9`s a process by pid when dropped.
+struct KillOnDrop(String);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = StdCommand::new("kill")
+            .args(["-9", &self.0])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Runs `cmd` to completion, killing it after `limit`.
+fn run_with_limit(mut cmd: StdCommand, limit: Duration) -> (Option<i32>, Value, Duration) {
+    let started = Instant::now();
+    let mut child = ChildGuard(cmd.stdout(Stdio::piped()).spawn().unwrap());
+    loop {
+        if child.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed() < limit,
+            "command still running after {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let elapsed = started.elapsed();
+    let mut stdout = Vec::new();
+    std::io::Read::read_to_end(child.0.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    let code = child.0.wait().unwrap().code();
+    let value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
+    (code, value, elapsed)
+}
+
+#[test]
+fn daemon_stop_terminates_an_unresponsive_daemon() {
+    let env = Env::new();
+    let (_, status) = env.json(&["status"]);
+    let pid = status["pid"].as_u64().unwrap().to_string();
+    assert!(
+        StdCommand::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // If the test fails, do not leave a stopped daemon behind.
+    let _reap = KillOnDrop(pid.clone());
+
+    let mut stop = env.std_trd();
+    stop.args(["--json", "daemon", "stop"]);
+    let (code, body, elapsed) = run_with_limit(stop, Duration::from_secs(15));
+    assert_eq!(code, Some(0), "{body}");
+    assert_eq!(body["stopped"], true);
+    assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+    assert!(!env.socket().exists());
+}
