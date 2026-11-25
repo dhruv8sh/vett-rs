@@ -10,7 +10,7 @@ use std::path::Path;
 use axum::Router;
 use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
-use trd_api::{ScopeParam, routes};
+use trd_api::{ErrorBody, ErrorCode, ScopeParam, routes};
 use trd_core::services::forge_query::Scope;
 
 use crate::error::ApiError;
@@ -44,6 +44,20 @@ async fn not_found(method: Method, uri: Uri) -> ApiError {
     ApiError::not_found(format!("no such endpoint: {method} {}", uri.path()))
 }
 
+/// For `scope=current`, a git checkout trd cannot use as a project (no GitHub `origin`, a
+/// bare repository, a submodule) means "not inside a project" (exit 3), not a usage error.
+/// `project add` reports the same conditions as `invalid`.
+fn not_a_project(e: ApiError) -> ApiError {
+    if e.0.code != ErrorCode::Invalid {
+        return e;
+    }
+    ApiError(ErrorBody {
+        code: ErrorCode::NotFound,
+        message: format!("{}, so it is not a trd project", e.0.message),
+        hint: e.0.hint,
+    })
+}
+
 /// `scope=current` needs `cwd`; it registers the project on first use.
 /// `scope=all` with a `cwd` inside an unregistered repo registers it too, best effort,
 /// so the very first `trd list prs` inside a repo shows that repo.
@@ -55,9 +69,10 @@ pub(crate) async fn resolve_scope(
     match scope {
         ScopeParam::Current => {
             let cwd = cwd.ok_or_else(|| ApiError::usage("`cwd` is required when scope=current"))?;
-            Ok(Scope::Project(
-                s.projects.resolve_current(Path::new(cwd)).await?,
-            ))
+            match s.projects.resolve_current(Path::new(cwd)).await {
+                Ok(project) => Ok(Scope::Project(project)),
+                Err(e) => Err(not_a_project(ApiError::from(e))),
+            }
         }
         ScopeParam::All => {
             if let Some(cwd) = cwd

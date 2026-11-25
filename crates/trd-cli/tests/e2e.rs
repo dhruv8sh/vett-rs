@@ -525,3 +525,47 @@ fn daemon_stop_terminates_an_unresponsive_daemon() {
     assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     assert!(!env.socket().exists());
 }
+
+#[test]
+fn current_in_a_repo_without_github_origin_exits_3() {
+    let env = Env::new();
+    let local = env.add_repo("local-only", None);
+    let out = env
+        .trd()
+        .current_dir(&local)
+        .args(["--json", "list", "prs", "--current"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a trd project"),
+        "{body}"
+    );
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("git remote add origin")
+    );
+
+    // Registering it explicitly is still a usage problem (invalid), not "not found".
+    let (code, body) = {
+        let out = env
+            .trd()
+            .current_dir(&local)
+            .args(["--json", "project", "add"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "invalid");
+}

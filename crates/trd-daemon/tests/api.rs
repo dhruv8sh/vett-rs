@@ -215,6 +215,32 @@ async fn current_scope_outside_repo_is_not_found() {
 }
 
 #[tokio::test]
+async fn current_scope_in_repo_without_github_remote_is_not_found() {
+    let h = harness();
+    h.vcs.add_repo("/src/local", repo_info("/src/local", None));
+    let (status, body) = call(
+        &h.app,
+        "GET",
+        "/v1/forge/prs?scope=current&cwd=%2Fsrc%2Flocal",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert!(body["error"]["hint"].is_string(), "{body}");
+
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({ "path": "/src/local" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "invalid");
+}
+
+#[tokio::test]
 async fn identity_is_saved_to_config() {
     let h = harness();
     let (status, body) = call(&h.app, "POST", "/v1/setup/identity", None).await;
