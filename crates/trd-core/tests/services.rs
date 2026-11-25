@@ -1,12 +1,21 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use async_trait::async_trait;
 use trd_core::error::{CoreError, PortError, PortErrorKind};
-use trd_core::event::EventKind;
+use trd_core::event::{EventKind, NewEvent};
 use trd_core::forge::{ItemState, ListQuery, StateFilter};
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_query::{ForgeQueryService, Scope};
 use trd_core::services::projects::ProjectService;
+use trd_core::Timestamp;
+use trd_core::event::Event;
+use trd_core::ids::ProjectId;
+use trd_core::ports::Store;
+use trd_core::project::Project;
 use trd_core::services::worktrees::WorktreeService;
 use trd_testkit::builders::{issue, pr, repo_info, worktree};
 use trd_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
@@ -44,6 +53,54 @@ impl World {
     async fn with_repo(&self, root: &str, repo: &str) -> trd_core::project::Project {
         self.vcs.add_repo(root, repo_info(root, Some(repo)));
         self.projects.register(Path::new(root)).await.unwrap()
+    }
+}
+
+/// A store whose `list_projects` yields after reading, so a concurrent
+/// `register` can check for an existing project before the first one inserts.
+struct YieldingStore(Arc<MemStore>);
+
+#[async_trait]
+impl Store for YieldingStore {
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
+        self.0.insert_project(project).await
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
+        let projects = self.0.list_projects().await?;
+        YieldOnce(false).await;
+        Ok(projects)
+    }
+
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
+        self.0.get_project(id).await
+    }
+
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        self.0.delete_project(id).await
+    }
+
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
+        self.0.append_event(at, event).await
+    }
+
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
+        self.0.events_since(after_seq, limit).await
+    }
+}
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 }
 
@@ -228,4 +285,32 @@ async fn worktrees_mark_managed_and_report_failures() {
     );
     assert_eq!(listing.items[0].project, "widget");
     assert_eq!(listing.warnings.len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_register_of_same_root_yields_one_project() {
+    let mem = Arc::new(MemStore::default());
+    let store = Arc::new(YieldingStore(mem.clone()));
+    let vcs = Arc::new(FakeVcs::default());
+    vcs.add_repo("/src/widget", repo_info("/src/widget", Some("acme/widget")));
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(store.clone(), clock.clone(), publisher.clone()));
+    let projects = ProjectService::new(
+        store.clone(),
+        vcs,
+        clock,
+        Arc::new(SeqIds::default()),
+        events,
+    );
+
+    let (a, b) = futures::future::join(
+        projects.register(Path::new("/src/widget")),
+        projects.register(Path::new("/src/widget")),
+    )
+    .await;
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b);
+    assert_eq!(projects.list().await.unwrap().len(), 1);
+    assert_eq!(publisher.events().len(), 1);
 }

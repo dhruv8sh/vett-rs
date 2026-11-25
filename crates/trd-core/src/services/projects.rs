@@ -16,6 +16,9 @@ pub struct ProjectService {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     events: Arc<EventLog>,
+    /// Serializes check-then-act sequences in `register` and `remove`, so concurrent
+    /// clients cannot both pass the existence check and then collide on insert.
+    write_lock: futures::lock::Mutex<()>,
 }
 
 impl ProjectService {
@@ -26,7 +29,7 @@ impl ProjectService {
         ids: Arc<dyn IdGen>,
         events: Arc<EventLog>,
     ) -> Self {
-        Self { store, vcs, clock, ids, events }
+        Self { store, vcs, clock, ids, events, write_lock: futures::lock::Mutex::new(()) }
     }
 
     pub async fn list(&self) -> CoreResult<Vec<Project>> {
@@ -37,6 +40,7 @@ impl ProjectService {
 
     /// Registers the repository containing `path`, or returns it if already registered.
     pub async fn register(&self, path: &Path) -> CoreResult<Project> {
+        let _guard = self.write_lock.lock().await;
         let info = self.vcs.discover(path).await?;
         let existing = self.store.list_projects().await?;
         if let Some(found) = existing.iter().find(|p| p.root == info.root) {
@@ -87,6 +91,7 @@ impl ProjectService {
     }
 
     pub async fn remove(&self, selector: &str) -> CoreResult<Project> {
+        let _guard = self.write_lock.lock().await;
         let project = self.find(selector).await?;
         self.store.delete_project(project.id).await?;
         self.events
