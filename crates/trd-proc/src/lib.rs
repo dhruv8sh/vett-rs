@@ -1,0 +1,163 @@
+//! Runs external tools with a timeout and maps failures to `PortError`.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use trd_core::error::{PortError, PortErrorKind};
+
+#[derive(Debug, Clone)]
+pub struct Cmd {
+    program: PathBuf,
+    args: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    timeout: Duration,
+    missing_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl ProcOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+impl Cmd {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            timeout: Duration::from_secs(60),
+            missing_hint: None,
+        }
+    }
+
+    #[must_use]
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn missing_hint(mut self, hint: impl Into<String>) -> Self {
+        self.missing_hint = Some(hint.into());
+        self
+    }
+
+    fn name(&self) -> String {
+        self.program
+            .file_name()
+            .map_or_else(|| self.program.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    pub async fn output(self) -> Result<ProcOutput, PortError> {
+        let name = self.name();
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
+        let child = cmd.spawn().map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                let err = PortError::new(
+                    PortErrorKind::Missing,
+                    format!("`{name}` is not installed or not on PATH"),
+                );
+                match &self.missing_hint {
+                    Some(hint) => err.with_hint(hint.clone()),
+                    None => err,
+                }
+            } else {
+                PortError::internal(format!("cannot run `{name}`: {e}"))
+            }
+        })?;
+        match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => Ok(ProcOutput {
+                code: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+            Ok(Err(e)) => Err(PortError::internal(format!("`{name}` failed: {e}"))),
+            Err(_) => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!("`{name}` timed out after {}s", self.timeout.as_secs_f32()),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use trd_core::error::PortErrorKind;
+
+    use super::Cmd;
+
+    #[tokio::test]
+    async fn captures_stdout_stderr_and_exit_code() {
+        let out = Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]).output().await.unwrap();
+        assert_eq!(out.code, Some(3));
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
+        assert!(!out.success());
+    }
+
+    #[tokio::test]
+    async fn runs_in_the_given_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Cmd::new("pwd").cwd(dir.path()).output().await.unwrap();
+        let printed = std::fs::canonicalize(out.stdout.trim()).unwrap();
+        assert_eq!(printed, std::fs::canonicalize(dir.path()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_program_is_reported_with_hint() {
+        let err = Cmd::new("trd-definitely-not-installed").missing_hint("install it").output().await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Missing);
+        assert!(err.message.contains("trd-definitely-not-installed"));
+        assert_eq!(err.hint.as_deref(), Some("install it"));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_unavailable() {
+        let err = Cmd::new("sleep").arg("5").timeout(Duration::from_millis(100)).output().await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.message.contains("timed out"));
+    }
+}
