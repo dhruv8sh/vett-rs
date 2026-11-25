@@ -319,6 +319,26 @@ async fn sse_stream_ends_on_shutdown() {
 }
 
 #[tokio::test]
+async fn sse_stream_announces_shutdown_before_ending() {
+    let h = harness();
+    let body = h
+        .app
+        .clone()
+        .oneshot(sse_request(None))
+        .await
+        .unwrap()
+        .into_body();
+    h.state.request_shutdown();
+    let text = tokio::time::timeout(Duration::from_secs(2), body.collect())
+        .await
+        .expect("SSE stream did not end after shutdown")
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.ends_with("event: shutdown\ndata: {}\n\n"), "{text:?}");
+}
+
+#[tokio::test]
 async fn run_serves_on_a_private_socket_and_refuses_a_second_instance() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -495,4 +515,72 @@ async fn failed_start_leaves_no_socket_and_records_its_error() {
     .expect("daemon did not start");
     assert!(!paths.startup_error_file().exists());
     daemon.abort();
+}
+
+async fn emit_n(h: &Harness, n: u64) {
+    for i in 0..n {
+        h.state
+            .events
+            .emit(NewEvent {
+                kind: EventKind::DaemonStarted,
+                project: None,
+                payload: json!({ "n": i }),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// Serves the harness app on a real Unix socket for `trd_client`.
+fn serve_on_socket(h: &Harness, dir: &std::path::Path) -> std::path::PathBuf {
+    let socket = dir.join("t.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    socket
+}
+
+async fn next_event(
+    stream: &mut trd_client::EventStream,
+) -> Option<Result<trd_api::EventDto, trd_client::ClientError>> {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("timed out waiting for the event stream")
+}
+
+#[tokio::test]
+async fn client_stream_resumes_past_the_replay_limit_then_goes_live_and_ends_on_shutdown() {
+    let h = harness();
+    emit_n(&h, 1005).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = trd_client::Client::new(serve_on_socket(&h, dir.path()));
+    let mut stream = client.events(trd_client::Since::After(0)).await.unwrap();
+    let mut seqs = Vec::new();
+    for _ in 0..1005 {
+        seqs.push(next_event(&mut stream).await.unwrap().unwrap().seq);
+    }
+    assert_eq!(seqs, (1..=1005).collect::<Vec<u64>>());
+
+    h.register("/src/widget", "acme/widget").await;
+    let live = next_event(&mut stream).await.unwrap().unwrap();
+    assert_eq!((live.seq, live.kind.as_str()), (1006, "project.registered"));
+
+    h.state.request_shutdown();
+    assert!(
+        next_event(&mut stream).await.is_none(),
+        "stream must end after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn client_stream_from_now_skips_history() {
+    let h = harness();
+    emit_n(&h, 3).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = trd_client::Client::new(serve_on_socket(&h, dir.path()));
+    let mut stream = client.events(trd_client::Since::Now).await.unwrap();
+    h.register("/src/widget", "acme/widget").await;
+    let first = next_event(&mut stream).await.unwrap().unwrap();
+    assert_eq!((first.seq, first.kind.as_str()), (4, "project.registered"));
 }

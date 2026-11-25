@@ -280,17 +280,45 @@ fn concurrent_commands_share_one_daemon() {
     );
 }
 
+/// Kills a spawned child if a test fails before it exits.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn stop_with_event_client_connected() {
+    use std::io::BufRead;
+
     let env = Env::new();
     env.trd().args(["daemon", "--detach"]).assert().success();
-    let mut events = env
+    let mut child = env
         .std_trd()
-        .arg("events")
-        .stdout(Stdio::null())
+        .args(["events", "--after", "0"])
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let stdout = child.stdout.take().unwrap();
+    let mut events = ChildGuard(child);
+    // The first replayed event proves the client is connected before we stop the daemon.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("`trd events` printed nothing")
+        .unwrap();
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["kind"], "daemon.started");
 
     let started = Instant::now();
     env.trd().args(["daemon", "stop"]).assert().success();
@@ -298,16 +326,17 @@ fn stop_with_event_client_connected() {
     assert!(started.elapsed() < Duration::from_secs(5));
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if events.try_wait().unwrap().is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = events.0.try_wait().unwrap() {
+            break status;
         }
         assert!(
             Instant::now() < deadline,
             "`trd events` did not exit after the daemon stopped"
         );
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    assert!(status.success(), "`trd events` exited with {status}");
 }
 
 #[test]

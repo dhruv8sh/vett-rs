@@ -155,8 +155,18 @@ pub struct ScopeParams {
     pub cwd: Option<String>,
 }
 
+/// Query for `GET /v1/events` (server-sent events). Where the stream starts, first match wins:
+/// the `Last-Event-ID` header, then `after` (events with a greater `seq`), then `tail=true`
+/// (only events newer than the newest one now; the first frame is then an `id:`-only frame
+/// carrying that `seq`, so a client can resume from it), else from the start of the log.
+///
+/// The stream ends early, without a terminal frame, when the replay hits its page limit or the
+/// client falls behind; the client then reconnects with the last `seq` it saw. On daemon
+/// shutdown the last frame is `event: shutdown` ([`crate::routes::SHUTDOWN_EVENT`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EventsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail: bool,
 }

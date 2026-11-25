@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{broadcast, watch};
@@ -29,6 +30,7 @@ pub struct Inner {
     pub worktrees: WorktreeService,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
+    last_seq: Arc<AtomicU64>,
     pub forge: Arc<dyn Forge>,
     pub clock: Arc<dyn Clock>,
     pub config: RwLock<Config>,
@@ -50,7 +52,11 @@ impl Deref for AppState {
 impl AppState {
     pub fn new(ports: Ports, paths: Paths, config: Config) -> Self {
         let (bus, _) = broadcast::channel(1024);
-        let publisher = Arc::new(BroadcastPublisher(bus.clone()));
+        let last_seq = Arc::new(AtomicU64::new(0));
+        let publisher = Arc::new(BroadcastPublisher {
+            tx: bus.clone(),
+            last_seq: last_seq.clone(),
+        });
         let events = Arc::new(EventLog::new(
             ports.store.clone(),
             ports.clock.clone(),
@@ -76,6 +82,7 @@ impl AppState {
             worktrees,
             events,
             bus,
+            last_seq,
             forge: ports.forge,
             started_at: ports.clock.now(),
             clock: ports.clock,
@@ -83,6 +90,15 @@ impl AppState {
             paths,
             shutdown,
         }))
+    }
+
+    /// The newest event published by this daemon (its own `daemon.started` at the latest).
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     pub fn request_shutdown(&self) {

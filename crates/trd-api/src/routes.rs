@@ -10,6 +10,9 @@ pub const FORGE_PRS: &str = "/v1/forge/prs";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
 pub const WORKTREES: &str = "/v1/worktrees";
 pub const EVENTS: &str = "/v1/events";
+/// SSE event name of the frame the daemon sends just before it ends event streams on
+/// shutdown. A stream that ends without it should be resumed.
+pub const SHUTDOWN_EVENT: &str = "shutdown";
 pub const IDENTITY: &str = "/v1/setup/identity";
 
 pub fn project(selector: &str) -> String {

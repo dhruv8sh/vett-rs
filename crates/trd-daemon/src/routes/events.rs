@@ -22,20 +22,38 @@ pub async fn stream(
     headers: HeaderMap,
     ApiQuery(params): ApiQuery<EventsParams>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let after = headers
+    // Subscribe before reading the backlog (or the tail position) so nothing falls between.
+    let rx = s.bus.subscribe();
+    let requested = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or(params.after)
+        .or(params.after);
+    let tail = requested.is_none() && params.tail;
+    let after = requested
+        .or_else(|| tail.then(|| s.last_seq()))
         .unwrap_or(0);
 
-    // Subscribe before reading the backlog so nothing falls between the two.
-    let rx = s.bus.subscribe();
     let backlog = s.events.since(after, REPLAY_LIMIT).await?;
     let truncated = backlog.len() >= REPLAY_LIMIT as usize;
-    let events = replay_then_live(backlog, rx, after, truncated).map(|e| Ok(frame(&e)));
+    // A tail stream first says where it starts, so a client can resume from there.
+    let head = tail.then(|| SseEvent::default().id(after.to_string()));
+    let events = tokio_stream::iter(head)
+        .chain(replay_then_live(backlog, rx, after, truncated).map(|e| frame(&e)));
     let events = futures::StreamExt::take_until(events, s.shutdown_requested());
+    // Ending because of shutdown is announced, so clients know not to resume.
+    let stopping = s.clone();
+    let last = futures::StreamExt::filter_map(futures::stream::once(async {}), move |()| {
+        std::future::ready(stopping.is_shutting_down().then(shutdown_frame))
+    });
+    let events = futures::StreamExt::chain(events, last).map(Ok);
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+fn shutdown_frame() -> SseEvent {
+    SseEvent::default()
+        .event(trd_api::routes::SHUTDOWN_EVENT)
+        .data("{}")
 }
 
 /// The backlog, then live events. The stream ends early (so the client reconnects with its

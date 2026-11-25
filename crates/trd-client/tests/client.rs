@@ -36,7 +36,7 @@ fn app() -> Router {
             get(|| async {
                 (
                     [("content-type", "text/event-stream")],
-                    ": keep-alive\n\nid: 1\nevent: daemon.started\ndata: {\"seq\":1,\"at\":\"2026-11-26T00:00:00Z\",\"kind\":\"daemon.started\",\"project\":null,\"payload\":{}}\n\n",
+                    ": keep-alive\n\nid: 1\nevent: daemon.started\ndata: {\"seq\":1,\"at\":\"2026-11-26T00:00:00Z\",\"kind\":\"daemon.started\",\"project\":null,\"payload\":{}}\n\nevent: shutdown\ndata: {}\n\n",
                 )
             }),
         )
@@ -103,7 +103,7 @@ async fn autostart_that_never_binds_times_out_naming_the_log() {
 async fn parses_event_stream_and_skips_comments() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::new(serve(dir.path(), app()));
-    let mut events = client.events(None).await.unwrap();
+    let mut events = client.events(trd_client::Since::After(0)).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), events.next())
         .await
         .unwrap()

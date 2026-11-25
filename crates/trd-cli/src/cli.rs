@@ -34,7 +34,7 @@ pub enum Command {
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
-        /// Only events after this sequence number
+        /// Replay events after this sequence number first (default: only new events)
         #[arg(long)]
         after: Option<u64>,
     },

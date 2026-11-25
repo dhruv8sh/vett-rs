@@ -36,7 +36,7 @@ const GIT_REPO_ENV: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_PREFIX",
 ];
-pub use sse::EventStream;
+pub use sse::{EventStream, Since};
 
 #[derive(Debug, Clone)]
 pub struct Autostart {
@@ -104,19 +104,30 @@ impl Client {
         decode(self.send(Method::DELETE, path, None).await?).await
     }
 
-    pub async fn events(&self, after: Option<u64>) -> Result<EventStream, ClientError> {
-        let path = match after {
-            Some(seq) => format!("{}?after={seq}", routes::EVENTS),
-            None => routes::EVENTS.to_string(),
+    /// Daemon events from `since` on. The stream resumes by itself (without ever starting a
+    /// daemon) when the daemon ends it early, and ends when the daemon shuts down.
+    pub async fn events(&self, since: Since) -> Result<EventStream, ClientError> {
+        let first = self.open_events(since).await?;
+        let resume = Self {
+            autostart: None,
+            ..self.clone()
+        };
+        Ok(sse::resuming(resume, first, since))
+    }
+
+    async fn open_events(&self, since: Since) -> Result<sse::Blocks, ClientError> {
+        let path = match since {
+            Since::Now => format!("{}?tail=true", routes::EVENTS),
+            Since::After(seq) => format!("{}?after={seq}", routes::EVENTS),
         };
         let resp = self.send(Method::GET, &path, None).await?;
         if !resp.status().is_success() {
             return Err(error_from(resp).await);
         }
-        Ok(sse::events(Box::pin(BodyStream::new(resp.into_body()))))
+        Ok(sse::blocks(Box::pin(BodyStream::new(resp.into_body()))))
     }
 
-    fn unavailable(&self, reason: impl std::fmt::Display) -> ClientError {
+    pub(crate) fn unavailable(&self, reason: impl std::fmt::Display) -> ClientError {
         ClientError::DaemonUnavailable {
             socket: self.socket.clone(),
             reason: reason.to_string(),

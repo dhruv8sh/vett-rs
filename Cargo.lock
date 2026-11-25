@@ -1569,6 +1569,7 @@ dependencies = [
  "tower",
  "tracing",
  "trd-api",
+ "trd-client",
  "trd-core",
  "trd-forge-gh",
  "trd-paths",
