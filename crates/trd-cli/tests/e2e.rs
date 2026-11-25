@@ -639,3 +639,25 @@ fn shared_runtime_dir_is_refused_and_left_alone() {
     );
     assert!(!runtime.join("trd.sock").exists());
 }
+
+#[test]
+fn non_utf8_argument_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let env = Env::new();
+    let out = env
+        .trd()
+        .args(["project", "remove"])
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not JSON ({e}); stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "usage");
+}

@@ -16,7 +16,8 @@ use clap::error::ErrorKind;
 use trd_api::{ErrorBody, ErrorCode};
 
 fn main() -> ExitCode {
-    let json_requested = std::env::args().any(|a| a == "--json");
+    // args_os: a non-UTF-8 argument must become a usage error below, not a panic here.
+    let json_requested = std::env::args_os().any(|a| a == "--json");
     let cli = match cli::Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
