@@ -32,7 +32,12 @@ pub fn app(state: AppState) -> Router {
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
+}
+
+async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {
+    ApiError::usage(format!("method {method} not allowed for {}", uri.path()))
 }
 
 async fn not_found(method: Method, uri: Uri) -> ApiError {

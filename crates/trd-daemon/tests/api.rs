@@ -419,3 +419,40 @@ async fn bad_query_returns_usage_envelope() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "usage");
 }
+
+#[tokio::test]
+async fn wrong_method_returns_usage_envelope() {
+    let h = harness();
+    let (status, body) = call(&h.app, "GET", "/v1/daemon/shutdown", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "usage");
+    assert_eq!(
+        body["error"]["message"],
+        "method GET not allowed for /v1/daemon/shutdown"
+    );
+}
+
+#[tokio::test]
+async fn sse_replay_is_paged_and_ends_at_the_limit() {
+    let h = harness();
+    for n in 0..1005 {
+        h.state
+            .events
+            .emit(NewEvent {
+                kind: EventKind::DaemonStarted,
+                project: None,
+                payload: json!({ "n": n }),
+            })
+            .await
+            .unwrap();
+    }
+    let resp = h.app.clone().oneshot(sse_request(Some("0"))).await.unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(10), resp.into_body().collect())
+        .await
+        .expect("truncated replay must end the stream, not hang")
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("event: daemon.started").count(), 1000);
+    assert!(text.contains("id: 1000\n") && !text.contains("id: 1001\n"));
+}
