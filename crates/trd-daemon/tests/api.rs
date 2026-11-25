@@ -373,7 +373,7 @@ async fn run_serves_on_a_private_socket_and_refuses_a_second_instance() {
         .tempdir_in("/tmp")
         .unwrap();
     let paths = Paths::from_home(home.path());
-    std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+    trd_paths::ensure_private_dir(&paths.runtime_dir).unwrap();
     std::fs::write(paths.socket(), "stale").unwrap();
 
     let first = tokio::spawn(trd_daemon::run(trd_daemon::RunOptions {
@@ -559,7 +559,9 @@ async fn emit_n(h: &Harness, n: u64) {
 
 /// Serves the harness app on a real Unix socket for `trd_client`.
 fn serve_on_socket(h: &Harness, dir: &std::path::Path) -> std::path::PathBuf {
-    let socket = dir.join("t.sock");
+    let run = dir.join("run");
+    trd_paths::ensure_private_dir(&run).unwrap();
+    let socket = run.join("t.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let app = h.app.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

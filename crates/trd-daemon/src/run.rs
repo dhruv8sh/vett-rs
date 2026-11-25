@@ -1,6 +1,6 @@
-use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -23,16 +23,6 @@ use crate::state::{AppState, Ports};
 
 pub struct RunOptions {
     pub paths: Paths,
-}
-
-fn private_dir(dir: &Path) -> anyhow::Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("cannot create {}", dir.display()))?;
-    fs::set_permissions(dir, Permissions::from_mode(0o700))
-        .with_context(|| format!("cannot chmod {}", dir.display()))
 }
 
 /// Removes the socket file when dropped, so no exit path after binding leaves it behind.
@@ -97,7 +87,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
 async fn start(paths: &Paths) -> anyhow::Result<Started> {
     paths.check_socket_len()?;
     // The runtime dir must exist (privately) before the lock file is created inside it.
-    private_dir(&paths.runtime_dir)?;
+    trd_paths::ensure_private_dir(&paths.runtime_dir)?;
     for dir in [&paths.data_dir, &paths.config_dir, &paths.log_dir()] {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }

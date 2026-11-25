@@ -207,6 +207,14 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {
+        // Never talk to a socket in a directory another user could have planted it in.
+        if let Some(dir) = self.socket.parent() {
+            trd_paths::check_private_dir(dir).map_err(|e| {
+                ClientError::Api(
+                    ErrorBody::new(ErrorCode::Invalid, e.to_string()).with_hint(e.hint()),
+                )
+            })?;
+        }
         let connected =
             tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
                 .await

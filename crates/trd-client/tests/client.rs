@@ -10,6 +10,14 @@ use futures::StreamExt;
 use trd_api::{ErrorBody, ErrorCode, ErrorEnvelope, HealthDto};
 use trd_client::{Autostart, Client, ClientError};
 
+/// The client only talks to sockets in private (0700) directories.
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
 fn serve(dir: &Path, app: Router) -> PathBuf {
     let socket = dir.join("t.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -44,7 +52,7 @@ fn app() -> Router {
 
 #[tokio::test]
 async fn decodes_success() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let client = Client::new(serve(dir.path(), app()));
     let health: HealthDto = client.get("/v1/health").await.unwrap();
     assert_eq!(health.version, "9.9.9");
@@ -52,7 +60,7 @@ async fn decodes_success() {
 
 #[tokio::test]
 async fn decodes_error_envelope() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let client = Client::new(serve(dir.path(), app()));
     match client.get::<HealthDto>("/v1/broken").await.unwrap_err() {
         ClientError::Api(body) => {
@@ -65,7 +73,7 @@ async fn decodes_error_envelope() {
 
 #[tokio::test]
 async fn non_json_400_is_usage() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let client = Client::new(serve(dir.path(), app()));
     let err = client.get::<HealthDto>("/v1/plain").await.unwrap_err();
     assert_eq!(err.body().code, ErrorCode::Usage);
@@ -74,7 +82,7 @@ async fn non_json_400_is_usage() {
 
 #[tokio::test]
 async fn no_daemon_is_daemon_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let err = Client::new(dir.path().join("missing.sock"))
         .get::<HealthDto>("/v1/health")
         .await
@@ -85,7 +93,7 @@ async fn no_daemon_is_daemon_unavailable() {
 
 #[tokio::test]
 async fn autostart_that_never_binds_times_out_naming_the_log() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let log = dir.path().join("logs/daemon.log");
     let client = Client::new(dir.path().join("missing.sock")).with_autostart(Autostart {
         program: PathBuf::from("true"),
@@ -101,7 +109,7 @@ async fn autostart_that_never_binds_times_out_naming_the_log() {
 
 #[tokio::test]
 async fn parses_event_stream_and_skips_comments() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let client = Client::new(serve(dir.path(), app()));
     let mut events = client.events(trd_client::Since::After(0)).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), events.next())
@@ -116,7 +124,7 @@ async fn parses_event_stream_and_skips_comments() {
 
 #[tokio::test]
 async fn autostart_failure_returns_the_daemons_recorded_error_immediately() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let startup_error = dir.path().join("startup-error.json");
     let script = format!(
         "echo '{{\"code\":\"invalid\",\"message\":\"bad config\",\"hint\":\"fix it\"}}' > {}; exit 2",
@@ -146,7 +154,7 @@ async fn autostart_failure_returns_the_daemons_recorded_error_immediately() {
 
 #[tokio::test]
 async fn autostart_failure_without_recorded_error_names_status_and_log() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let log = dir.path().join("daemon.log");
     let client = Client::new(dir.path().join("missing.sock")).with_autostart(Autostart {
         program: PathBuf::from("false"),
@@ -178,7 +186,7 @@ fn serve_silence(dir: &Path) -> PathBuf {
 
 #[tokio::test]
 async fn unresponsive_daemon_times_out_as_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let client = Client::new(serve_silence(dir.path()))
         .with_timeouts(Duration::from_millis(200), Duration::from_millis(300));
     let started = std::time::Instant::now();
@@ -205,4 +213,20 @@ async fn unresponsive_daemon_times_out_as_unavailable() {
         matches!(err, ClientError::DaemonUnavailable { .. }),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn socket_in_a_shared_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_tempdir();
+    let socket = serve(dir.path(), app());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = Client::new(socket)
+        .get::<HealthDto>("/v1/health")
+        .await
+        .unwrap_err();
+    let body = err.body();
+    assert_eq!(body.code, ErrorCode::Invalid, "{body:?}");
+    assert!(body.message.contains("not a private directory"), "{body:?}");
+    assert!(body.hint.unwrap().contains("TRD_RUNTIME_DIR"));
 }

@@ -1,6 +1,9 @@
 //! Where trd keeps its config, data and runtime files.
 
 use std::ffi::OsString;
+use std::fs::{self, DirBuilder, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Unix socket paths are limited to 104 bytes on macOS and 108 on Linux; stay well under both.
@@ -23,6 +26,10 @@ pub enum PathsError {
         len: usize,
         max: usize,
     },
+    #[error("{} is not a private directory: {reason}", path.display())]
+    NotPrivate { path: PathBuf, reason: String },
+    #[error("cannot create {}: {source}", path.display())]
+    CreateDir { path: PathBuf, source: io::Error },
 }
 
 impl PathsError {
@@ -32,6 +39,10 @@ impl PathsError {
             Self::SocketTooLong { .. } => {
                 "set TRD_RUNTIME_DIR (or TRD_HOME) to a shorter directory"
             }
+            Self::NotPrivate { .. } => {
+                "set TRD_RUNTIME_DIR to a directory only you can access (yours, mode 0700)"
+            }
+            Self::CreateDir { .. } => "set TRD_RUNTIME_DIR (or TRD_HOME) to a writable directory",
         }
     }
 }
@@ -119,12 +130,65 @@ impl Paths {
     }
 }
 
+/// Creates `dir` with mode 0700 if it does not exist; otherwise requires it to be private
+/// (see [`check_private_dir`]). A directory trd did not create is never chmod-ed.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), PathsError> {
+    let create_err = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| PathsError::CreateDir { path, source }
+    };
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(create_err(parent))?;
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        // Ours: undo whatever the umask took away.
+        Ok(()) => {
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).map_err(create_err(dir))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(create_err(dir)(e)),
+    }
+    check_private_dir(dir).map(|_| ())
+}
+
+/// Read-only check that `dir` is a real directory (not a symlink), owned by the current user,
+/// with mode exactly 0700. `Ok(false)` if it does not exist.
+pub fn check_private_dir(dir: &Path) -> Result<bool, PathsError> {
+    let refuse = |reason: String| PathsError::NotPrivate {
+        path: dir.to_path_buf(),
+        reason,
+    };
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(refuse(format!("cannot inspect it: {e}"))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(refuse("it is a symbolic link".into()));
+    }
+    if !meta.is_dir() {
+        return Err(refuse("it is not a directory".into()));
+    }
+    let uid = rustix::process::getuid().as_raw();
+    if meta.uid() != uid {
+        return Err(refuse(format!(
+            "it is owned by uid {}, not by you (uid {uid})",
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(refuse(format!("its mode is {mode:04o}, not 0700")));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use super::{Paths, PathsError};
+    use super::{Paths, PathsError, check_private_dir, ensure_private_dir};
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let pairs: Vec<(String, String)> = pairs
@@ -178,4 +242,75 @@ mod tests {
         assert!(matches!(err, PathsError::SocketTooLong { .. }));
         assert!(err.hint().contains("TRD_RUNTIME_DIR"));
     }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn dir_with_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().mode(mode).create(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_missing_dirs_as_0700() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a/run");
+        assert!(!check_private_dir(&dir).unwrap());
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert!(check_private_dir(&dir).unwrap());
+    }
+
+    #[test]
+    fn existing_private_dir_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        dir_with_mode(&dir, 0o700);
+        ensure_private_dir(&dir).unwrap();
+        assert!(check_private_dir(&dir).unwrap());
+    }
+
+    #[test]
+    fn existing_dir_with_wrong_mode_is_refused_and_not_chmodded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        dir_with_mode(&dir, 0o755);
+        let err = ensure_private_dir(&dir).unwrap_err();
+        assert!(matches!(err, PathsError::NotPrivate { .. }), "{err}");
+        assert!(err.to_string().contains("0755"), "{err}");
+        assert!(err.hint().contains("TRD_RUNTIME_DIR"));
+        assert_eq!(mode(&dir), 0o755);
+        assert!(check_private_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn symlink_is_refused_even_to_a_private_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real");
+        dir_with_mode(&target, 0o700);
+        let link = tmp.path().join("run");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(check_private_dir(&link).is_err());
+    }
+
+    #[test]
+    fn regular_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("run");
+        std::fs::write(&file, "").unwrap();
+        let err = check_private_dir(&file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+    }
+
+    // A directory owned by another user cannot be created without root, so the ownership
+    // check is not covered here.
 }

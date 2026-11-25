@@ -230,12 +230,39 @@ fn no_autostart_reports_daemon_unavailable() {
 
 #[test]
 fn stale_socket_is_replaced() {
+    use std::os::unix::fs::DirBuilderExt;
+
     let env = Env::new();
-    std::fs::create_dir_all(env.home.path().join("run")).unwrap();
-    std::fs::write(env.socket(), "not a socket").unwrap();
-    std::fs::write(env.home.path().join("run/trd.pid"), "999999").unwrap();
+    let run = env.home.path().join("run");
+    std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+    // A real socket file whose listener is gone, as a crashed daemon leaves it.
+    drop(std::os::unix::net::UnixListener::bind(env.socket()).unwrap());
+    assert!(env.socket().exists());
+    std::fs::write(run.join("trd.pid"), "999999").unwrap();
     let (code, body) = env.json(&["status"]);
     assert_eq!(code, 0, "{body}");
+}
+
+#[test]
+fn killed_daemon_is_replaced_by_the_next_command() {
+    let env = Env::new();
+    let (_, first) = env.json(&["status"]);
+    let pid = first["pid"].as_u64().unwrap().to_string();
+    assert!(
+        StdCommand::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Wait for the kernel to release the dead daemon's lock (its socket file stays behind).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(&pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (code, second) = env.json(&["status"]);
+    assert_eq!(code, 0, "{second}");
+    assert_ne!(second["pid"], first["pid"]);
 }
 
 #[test]
@@ -468,6 +495,15 @@ fn newer_database_schema_fails_fast_with_upgrade_hint() {
     );
 }
 
+fn alive(pid: &str) -> bool {
+    StdCommand::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
 /// `kill -9`s a process by pid when dropped.
 struct KillOnDrop(String);
 
@@ -568,4 +604,38 @@ fn current_in_a_repo_without_github_origin_exits_3() {
     };
     assert_eq!(code, Some(2), "{body}");
     assert_eq!(body["error"]["code"], "invalid");
+}
+
+#[test]
+fn shared_runtime_dir_is_refused_and_left_alone() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let env = Env::new();
+    let runtime = env.home.path().join("shared-run");
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&runtime)
+        .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = env
+        .trd()
+        .env("TRD_RUNTIME_DIR", &runtime)
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "invalid");
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("TRD_RUNTIME_DIR")
+    );
+    let mode = std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "trd must not chmod a directory it did not create"
+    );
+    assert!(!runtime.join("trd.sock").exists());
 }
