@@ -1,0 +1,20 @@
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+pub const HEALTH: &str = "/v1/health";
+pub const STATUS: &str = "/v1/status";
+pub const SHUTDOWN: &str = "/v1/daemon/shutdown";
+pub const PROJECTS: &str = "/v1/projects";
+/// axum route pattern; build concrete paths with [`project`].
+pub const PROJECT: &str = "/v1/projects/{selector}";
+pub const FORGE_PRS: &str = "/v1/forge/prs";
+pub const FORGE_ISSUES: &str = "/v1/forge/issues";
+pub const WORKTREES: &str = "/v1/worktrees";
+pub const EVENTS: &str = "/v1/events";
+pub const IDENTITY: &str = "/v1/setup/identity";
+
+pub fn project(selector: &str) -> String {
+    format!(
+        "/v1/projects/{}",
+        utf8_percent_encode(selector, NON_ALPHANUMERIC)
+    )
+}

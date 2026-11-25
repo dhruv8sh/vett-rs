@@ -1,0 +1,10 @@
+//! The daemon's HTTP contract: request/response types, error envelope, routes and exit codes.
+
+mod dto;
+mod error;
+pub mod routes;
+
+pub use dto::*;
+pub use error::*;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
