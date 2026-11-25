@@ -17,7 +17,7 @@ pub async fn run(ctx: &Ctx, args: DaemonArgs) -> CmdResult {
             if ctx.json {
                 output::print_json(&health);
             } else {
-                println!("trd daemon running (pid {})", health.pid);
+                out!("trd daemon running (pid {})", health.pid);
             }
             Ok(())
         }
@@ -65,9 +65,9 @@ async fn stop(ctx: &Ctx) -> CmdResult {
     if ctx.json {
         output::print_json(&StopDto { stopped });
     } else if stopped {
-        println!("trd daemon stopped");
+        out!("trd daemon stopped");
     } else {
-        println!("trd daemon was not running");
+        out!("trd daemon was not running");
     }
     Ok(())
 }

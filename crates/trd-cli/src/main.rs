@@ -1,3 +1,9 @@
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::emit(&format!($($arg)*))
+    };
+}
+
 mod cli;
 mod commands;
 mod ctx;
@@ -14,23 +20,12 @@ fn main() -> ExitCode {
     let cli = match cli::Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
-            let informational =
-                matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
-            if informational || !json_requested {
+            if !json_requested {
                 e.exit();
             }
-            let message = e
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or("invalid usage")
-                .trim_start_matches("error: ")
-                .to_string();
-            output::print_error(
-                &ErrorBody::new(ErrorCode::Usage, message).with_hint("run `trd --help`"),
-                true,
-            );
-            return ExitCode::from(ErrorCode::Usage.exit_code());
+            let (doc, code) = json_clap_outcome(&e);
+            out!("{doc}");
+            return ExitCode::from(code);
         }
     };
     let json = cli.json;
@@ -50,5 +45,66 @@ fn main() -> ExitCode {
             output::print_error(&body, json);
             ExitCode::from(body.code.exit_code())
         }
+    }
+}
+
+/// The single JSON document and exit code for a clap error under `--json`.
+fn json_clap_outcome(e: &clap::Error) -> (String, u8) {
+    let render =
+        |v: &serde_json::Value| serde_json::to_string_pretty(v).expect("output serializes");
+    match e.kind() {
+        ErrorKind::DisplayHelp => (render(&serde_json::json!({ "help": e.to_string() })), 0),
+        ErrorKind::DisplayVersion => (
+            render(&serde_json::json!({ "version": e.to_string().trim() })),
+            0,
+        ),
+        _ => {
+            let text = e.to_string();
+            let message = text
+                .lines()
+                .next()
+                .unwrap_or("invalid usage")
+                .trim_start_matches("error: ");
+            let body = ErrorBody::new(ErrorCode::Usage, message).with_hint("run `trd --help`");
+            (
+                serde_json::to_string_pretty(&trd_api::ErrorEnvelope { error: body })
+                    .expect("output serializes"),
+                ErrorCode::Usage.exit_code(),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::json_clap_outcome;
+
+    fn outcome(args: &[&str]) -> (serde_json::Value, u8) {
+        let e = crate::cli::Cli::try_parse_from(args).unwrap_err();
+        let (doc, code) = json_clap_outcome(&e);
+        (serde_json::from_str(&doc).unwrap(), code)
+    }
+
+    #[test]
+    fn json_help_is_one_document() {
+        let (v, code) = outcome(&["trd", "--json", "--help"]);
+        assert_eq!(code, 0);
+        assert!(v["help"].as_str().unwrap().contains("Usage"));
+    }
+
+    #[test]
+    fn json_version_is_one_document() {
+        let (v, code) = outcome(&["trd", "--json", "--version"]);
+        assert_eq!(code, 0);
+        assert!(v["version"].as_str().unwrap().starts_with("trd "));
+    }
+
+    #[test]
+    fn json_usage_error_is_enveloped() {
+        let (v, code) = outcome(&["trd", "--json", "list", "frobs"]);
+        assert_eq!(code, 2);
+        assert_eq!(v["error"]["code"], "usage");
     }
 }

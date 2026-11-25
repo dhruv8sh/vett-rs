@@ -23,9 +23,11 @@ pub async fn run(ctx: &Ctx, command: ProjectCommand) -> CmdResult {
             if ctx.json {
                 output::print_json(&project);
             } else {
-                println!(
+                out!(
                     "Registered {} ({}) at {}",
-                    project.name, project.repo, project.root
+                    project.name,
+                    project.repo,
+                    project.root
                 );
             }
         }
@@ -38,7 +40,7 @@ pub async fn run(ctx: &Ctx, command: ProjectCommand) -> CmdResult {
             if ctx.json {
                 output::print_json(&removed);
             } else {
-                println!("Removed {} ({})", removed.name, removed.repo);
+                out!("Removed {} ({})", removed.name, removed.repo);
             }
         }
     }

@@ -7,7 +7,7 @@ use crate::ctx::Ctx;
 pub async fn run(ctx: &Ctx, after: Option<u64>) -> CmdResult {
     let mut events = ctx.client.events(after).await?;
     while let Some(event) = events.next().await {
-        println!(
+        out!(
             "{}",
             serde_json::to_string(&event?).expect("event serializes")
         );

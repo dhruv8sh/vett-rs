@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use comfy_table::{ContentArrangement, Table, presets};
 use serde::Serialize;
 use trd_api::{
@@ -5,8 +7,29 @@ use trd_api::{
     WarningDto, WorktreeDto,
 };
 
+/// Writes one line to stdout. A closed pipe (`| head`) is a quiet success.
+pub fn emit(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let result = writeln!(out, "{line}").and_then(|()| out.flush());
+    if let Some(code) = write_outcome(&result) {
+        std::process::exit(code);
+    }
+}
+
+/// `Some(exit code)` when a stdout write failed and the process should stop.
+fn write_outcome(result: &std::io::Result<()>) -> Option<i32> {
+    match result {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(0),
+        Err(e) => {
+            eprintln!("error: cannot write to stdout: {e}");
+            Some(1)
+        }
+    }
+}
+
 pub fn print_json<T: Serialize + ?Sized>(value: &T) {
-    println!(
+    out!(
         "{}",
         serde_json::to_string_pretty(value).expect("output serializes")
     );
@@ -80,7 +103,7 @@ pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
     }
     warnings(&list.warnings);
     if list.items.is_empty() {
-        return println!("No pull requests.");
+        return out!("No pull requests.");
     }
     let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "UPDATED"]);
     for p in &list.items {
@@ -93,7 +116,7 @@ pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
             day(&p.updated_at).to_string(),
         ]);
     }
-    println!("{t}");
+    out!("{t}");
 }
 
 pub fn issues(json: bool, list: &ListDto<IssueDto>) {
@@ -102,7 +125,7 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
     }
     warnings(&list.warnings);
     if list.items.is_empty() {
-        return println!("No issues.");
+        return out!("No issues.");
     }
     let mut t = table(&["REPO", "#", "TITLE", "ASSIGNEES", "STATE", "UPDATED"]);
     for i in &list.items {
@@ -119,7 +142,7 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
             day(&i.updated_at).to_string(),
         ]);
     }
-    println!("{t}");
+    out!("{t}");
 }
 
 pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
@@ -128,7 +151,7 @@ pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
     }
     warnings(&list.warnings);
     if list.items.is_empty() {
-        return println!("No worktrees.");
+        return out!("No worktrees.");
     }
     let mut t = table(&["PROJECT", "BRANCH", "HEAD", "TRD", "PATH"]);
     for w in &list.items {
@@ -140,7 +163,7 @@ pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
             w.path.clone(),
         ]);
     }
-    println!("{t}");
+    out!("{t}");
 }
 
 pub fn projects(json: bool, projects: &[ProjectDto]) {
@@ -148,7 +171,7 @@ pub fn projects(json: bool, projects: &[ProjectDto]) {
         return print_json(projects);
     }
     if projects.is_empty() {
-        return println!("No projects registered. Run `trd project add` inside a repository.");
+        return out!("No projects registered. Run `trd project add` inside a repository.");
     }
     let mut t = table(&["NAME", "REPO", "BRANCH", "ROOT"]);
     for p in projects {
@@ -159,12 +182,21 @@ pub fn projects(json: bool, projects: &[ProjectDto]) {
             p.root.clone(),
         ]);
     }
-    println!("{t}");
+    out!("{t}");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_uptime, truncate};
+    use super::{fmt_uptime, truncate, write_outcome};
+
+    #[test]
+    fn broken_pipe_is_a_quiet_success() {
+        let broken = Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(write_outcome(&broken), Some(0));
+        assert_eq!(write_outcome(&Ok(())), None);
+        let other = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(write_outcome(&other), Some(1));
+    }
 
     #[test]
     fn truncates_on_char_boundaries() {

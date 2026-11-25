@@ -9,14 +9,14 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     if ctx.json {
         output::print_json(&status);
     } else {
-        println!(
+        out!(
             "daemon    running (pid {}, up {})",
             status.pid,
             output::fmt_uptime(status.uptime_secs)
         );
-        println!("version   {}", status.version);
-        println!("projects  {}", status.projects);
-        println!("socket    {}", status.socket);
+        out!("version   {}", status.version);
+        out!("projects  {}", status.projects);
+        out!("socket    {}", status.socket);
     }
     Ok(())
 }
