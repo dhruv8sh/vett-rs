@@ -1,0 +1,269 @@
+//! Build jobs and the pure rules deciding which queued build may start.
+
+use std::path::PathBuf;
+
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::Timestamp;
+use crate::error::{CoreError, CoreResult};
+use crate::ids::{BuildJobId, ProjectId, TaskId};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Smaller runs first: interactive before workflow before background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPriority {
+    Interactive,
+    Workflow,
+    Background,
+}
+
+impl BuildPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Workflow => "workflow",
+            Self::Background => "background",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Interactive, Self::Workflow, Self::Background]
+            .into_iter()
+            .find(|p| p.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl BuildState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            Self::Queued,
+            Self::Running,
+            Self::Succeeded,
+            Self::Failed,
+            Self::Cancelled,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == s)
+    }
+
+    pub fn is_finished(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+
+    /// `Queued` → `Running`, `Cancelled` or `Failed` (could not start); `Running` → `Succeeded`,
+    /// `Failed` or `Cancelled`. Finished states never move, and a state never "moves" to itself.
+    pub fn can_move_to(self, to: Self) -> bool {
+        match self {
+            Self::Queued => matches!(to, Self::Running | Self::Cancelled | Self::Failed),
+            Self::Running => matches!(to, Self::Succeeded | Self::Failed | Self::Cancelled),
+            Self::Succeeded | Self::Failed | Self::Cancelled => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildJob {
+    pub id: BuildJobId,
+    pub project: Option<ProjectId>,
+    pub task: Option<TaskId>,
+    /// Run with `sh -c`.
+    pub command: String,
+    pub cwd: PathBuf,
+    pub priority: BuildPriority,
+    pub state: BuildState,
+    /// Login of the human, or `agent:<session>`.
+    pub requested_by: String,
+    pub queued_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+    pub exit_code: Option<i32>,
+    /// Why it was cancelled, or why it could not run.
+    pub reason: Option<String>,
+    /// Combined stdout and stderr.
+    pub log: PathBuf,
+}
+
+impl BuildJob {
+    fn check_move(&self, to: BuildState) -> CoreResult<()> {
+        if self.state.can_move_to(to) {
+            return Ok(());
+        }
+        Err(CoreError::InvalidTransition {
+            what: format!("build `{}`", self.id),
+            from: self.state.as_str().to_string(),
+            to: to.as_str().to_string(),
+        })
+    }
+
+    /// `Queued` → `Running`.
+    pub fn start(&mut self, at: Timestamp) -> CoreResult<()> {
+        self.check_move(BuildState::Running)?;
+        self.state = BuildState::Running;
+        self.started_at = Some(at);
+        Ok(())
+    }
+
+    /// `Running` → `Succeeded` (exit 0), `Failed` (other exit, signal or error) or `Cancelled`.
+    pub fn finish(&mut self, at: Timestamp, outcome: &BuildOutcome) -> CoreResult<()> {
+        let (to, exit_code, reason) = match outcome {
+            BuildOutcome::Exited(0) => (BuildState::Succeeded, Some(0), None),
+            BuildOutcome::Exited(code) => (BuildState::Failed, Some(*code), None),
+            BuildOutcome::Signalled(sig) => (
+                BuildState::Failed,
+                None,
+                Some(format!("killed by signal {sig}")),
+            ),
+            BuildOutcome::Cancelled => (BuildState::Cancelled, None, None),
+            BuildOutcome::Error(message) => (BuildState::Failed, None, Some(message.clone())),
+        };
+        self.check_move(to)?;
+        self.state = to;
+        self.finished_at = Some(at);
+        self.exit_code = exit_code;
+        if reason.is_some() {
+            self.reason = reason;
+        }
+        Ok(())
+    }
+
+    /// `Queued` or `Running` → `Failed`, because the build could not run.
+    pub fn fail(&mut self, at: Timestamp, reason: String) -> CoreResult<()> {
+        self.check_move(BuildState::Failed)?;
+        self.state = BuildState::Failed;
+        self.finished_at = Some(at);
+        self.reason = Some(reason);
+        Ok(())
+    }
+
+    /// `Queued` or `Running` → `Cancelled`.
+    pub fn cancel(&mut self, at: Timestamp, reason: Option<String>) -> CoreResult<()> {
+        self.check_move(BuildState::Cancelled)?;
+        self.state = BuildState::Cancelled;
+        self.finished_at = Some(at);
+        if reason.is_some() {
+            self.reason = reason;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildOutcome {
+    Exited(i32),
+    /// Killed by a signal trd did not send.
+    Signalled(i32),
+    /// Ended because `cancel` was called.
+    Cancelled,
+    /// The process could not be waited for.
+    Error(String),
+}
+
+/// A running build: `done` resolves when it ends; `cancel` asks it to end early.
+pub struct StartedBuild {
+    pub cancel: Box<dyn Fn() + Send + Sync>,
+    pub done: BoxFuture<'static, BuildOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildLimits {
+    pub max_concurrent: usize,
+    /// New builds wait while the 1-minute load average exceeds this times the CPU count.
+    pub max_load_factor: f64,
+    /// New builds wait while less memory than this (bytes) is available.
+    pub min_free_mem: u64,
+}
+
+impl BuildLimits {
+    pub fn for_cpus(cpus: usize) -> Self {
+        Self {
+            max_concurrent: (cpus / 8).max(1),
+            max_load_factor: 0.8,
+            min_free_mem: 2 * GIB,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadSnapshot {
+    pub cpus: usize,
+    pub load1: f64,
+    /// Available memory in bytes.
+    pub free_mem: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    Start(BuildJobId),
+    /// Something is queued but must wait; the reason is shown to users.
+    Wait(String),
+    Idle,
+}
+
+fn queue_key(job: &BuildJob) -> (BuildPriority, Timestamp, BuildJobId) {
+    (job.priority, job.queued_at, job.id)
+}
+
+/// Priority first, then `queued_at`, then id.
+pub fn queue_order(jobs: &mut [BuildJob]) {
+    jobs.sort_by_key(queue_key);
+}
+
+/// Which queued build may start now. The load and memory guards only hold builds back while
+/// another build runs: with nothing running the load is not trd's, and waiting would never end.
+#[allow(clippy::cast_precision_loss)] // CPU counts and byte counts are far below 2^52.
+pub fn next_admission(
+    queued: &[BuildJob],
+    running: usize,
+    limits: &BuildLimits,
+    load: &LoadSnapshot,
+) -> Admission {
+    let Some(head) = queued.iter().min_by_key(|j| queue_key(j)) else {
+        return Admission::Idle;
+    };
+    if running >= limits.max_concurrent {
+        return Admission::Wait(format!(
+            "all {} build slots are busy",
+            limits.max_concurrent
+        ));
+    }
+    if running > 0 {
+        let ceiling = limits.max_load_factor * load.cpus as f64;
+        if load.load1 > ceiling {
+            return Admission::Wait(format!(
+                "system load {:.1} is above {ceiling:.1} ({} x {} CPUs)",
+                load.load1, limits.max_load_factor, load.cpus
+            ));
+        }
+        if load.free_mem < limits.min_free_mem {
+            return Admission::Wait(format!(
+                "only {:.1} GiB of memory free, need {:.1} GiB",
+                load.free_mem as f64 / GIB as f64,
+                limits.min_free_mem as f64 / GIB as f64
+            ));
+        }
+    }
+    Admission::Start(head.id)
+}

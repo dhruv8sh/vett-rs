@@ -6,10 +6,11 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::Timestamp;
+use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{Issue, ListQuery, PullRequest};
-use crate::ids::{ProjectId, TaskId};
+use crate::ids::{BuildJobId, ProjectId, TaskId};
 use crate::project::{Project, RepoSlug};
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
@@ -90,4 +91,31 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+}
+
+/// CPU count, load average and available memory of the machine.
+pub trait SystemLoad: Send + Sync {
+    fn snapshot(&self) -> LoadSnapshot;
+}
+
+#[async_trait]
+pub trait BuildRunner: Send + Sync {
+    /// Runs `command` with `sh -c` in `cwd`, appending stdout and stderr to `log`.
+    /// `cancel` ends the whole process tree; `done` then resolves to `Cancelled`.
+    async fn start(&self, command: &str, cwd: &Path, log: &Path)
+    -> Result<StartedBuild, PortError>;
+}
+
+#[async_trait]
+pub trait BuildStore: Send + Sync {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError>;
+    /// Replaces the row with `job.id`; returns whether it existed.
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError>;
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError>;
+    /// Newest `queued_at` first, at most `limit`; every state when `states` is empty.
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError>;
 }
