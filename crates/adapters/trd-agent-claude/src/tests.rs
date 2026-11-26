@@ -37,8 +37,12 @@ struct Fixture {
     spec: ReviewSpec,
 }
 
+/// `script` is the fake claude's body; `{input}` in it is replaced by the input directory.
 fn fixture(script: &str) -> Fixture {
     let dir = TempDir::new().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let input = base.join("input");
+    let script = script.replace("{input}", input.to_str().unwrap());
     let bin = dir.path().join("claude");
     {
         // Closed before exec, so the spawn does not hit ETXTBSY.
@@ -60,6 +64,7 @@ fn fixture(script: &str) -> Fixture {
     let head = git(&work, &["rev-parse", "HEAD"]);
     let spec = ReviewSpec {
         cwd: work,
+        input,
         base_rev: base,
         head_rev: head,
         pr_title: "Fix the thing".into(),
@@ -102,10 +107,6 @@ async fn structured_output_success() {
     assert_eq!(d.comments[0].side, Side::Right);
     assert_eq!(d.comments[0].severity, Severity::Major);
     assert_eq!(d.comments[1].side, Side::Left);
-    let patch = std::fs::read_to_string(f.spec.cwd.join(".trd-review/diff.patch")).unwrap();
-    assert!(patch.contains("+l2 changed"));
-    let files = std::fs::read_to_string(f.spec.cwd.join(".trd-review/files.txt")).unwrap();
-    assert_eq!(files, "a.rs\n");
     let log = std::fs::read_to_string(&f.spec.log).unwrap();
     assert!(log.contains("--effort high"));
     assert!(!log.contains("Fix the thing"));
@@ -216,7 +217,14 @@ async fn argv_has_expected_flags() {
         .collect();
     assert_eq!(argv[0], "-p");
     assert!(argv[1].contains(&format!("{}...{}", f.spec.base_rev, f.spec.head_rev)));
-    assert!(argv[1].contains(".trd-review/diff.patch"));
+    let input = f.spec.input.display().to_string();
+    assert!(
+        argv[1].contains(&format!("{input}/diff.patch")),
+        "{}",
+        argv[1]
+    );
+    assert!(argv[1].contains(&format!("{input}/files.txt")));
+    assert!(!argv[1].contains(".trd-review"));
     assert!(argv[1].contains("Fix the thing") && argv[1].contains("pull/7"));
     let pair = |k: &str, v: &str| {
         let i = argv
@@ -228,11 +236,44 @@ async fn argv_has_expected_flags() {
     pair("--output-format", "json");
     pair("--effort", "high");
     pair("--permission-mode", "dontAsk");
+    // Nothing from the PR's checkout configures claude: no project or local settings
+    // (hooks, permissions, CLAUDE.md), no MCP servers, no skills or commands.
+    pair("--setting-sources", "user");
+    assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!argv.iter().any(|a| a == "--mcp-config"));
+    assert!(argv.iter().any(|a| a == "--disable-slash-commands"));
+    // Only the read-only tools exist, whatever the user's settings allow.
+    pair("--tools", "Read,Grep,Glob");
+    let i = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    let denied: Vec<&str> = argv[i + 1..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .collect();
+    for tool in [
+        "Bash",
+        "Edit",
+        "Write",
+        "WebFetch",
+        "WebSearch",
+        "NotebookEdit",
+    ] {
+        assert!(denied.contains(&tool), "{tool} not denied: {denied:?}");
+    }
     let i = argv.iter().position(|a| a == "--json-schema").unwrap();
     let schema: Value = serde_json::from_str(&argv[i + 1]).unwrap();
     assert_eq!(schema, draft_schema());
     let i = argv.iter().position(|a| a == "--allowedTools").unwrap();
-    assert_eq!(argv[i + 1..], ["Read(./**)", "Grep(./**)", "Glob(./**)"]);
+    assert_eq!(
+        argv[i + 1..],
+        [
+            "Read(./**)".to_string(),
+            "Grep(./**)".to_string(),
+            "Glob(./**)".to_string(),
+            format!("Read(/{input}/**)"),
+        ]
+    );
+    assert!(input.starts_with('/'));
     let cwd = std::fs::read_to_string(f.spec.cwd.join("cwd.txt")).unwrap();
     assert!(cwd.trim().ends_with("work"));
     let _ = &f.dir;
@@ -330,7 +371,7 @@ async fn failure_text_has_no_log_header() {
 fn template_substitution_is_single_pass() {
     let mut spec = fixture("true").spec;
     spec.pr_title = "{url} {base_rev}".into();
-    let p = build_prompt(&spec);
+    let p = build_prompt(&spec, &spec.input.clone());
     assert!(p.contains("Pull request: {url} {base_rev}\n"));
 }
 
@@ -380,4 +421,95 @@ async fn oversized_diff_fails_without_running_claude() {
     };
     assert!(r.starts_with("diff too large to review ("), "{r}");
     assert!(!f.spec.cwd.join("ran").exists());
+}
+
+#[tokio::test]
+async fn the_diff_is_handed_over_outside_the_checkout_and_removed_after() {
+    let doc = json!({"is_error": false, "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
+    let f = fixture(&format!(
+        "cp '{{input}}/diff.patch' seen.patch\ncp '{{input}}/files.txt' seen.txt\n\
+         stat -c %a '{{input}}' > mode.txt\n{}",
+        echo_json(&doc)
+    ));
+    assert!(matches!(run(&f).await, ReviewOutcome::Drafted(_)));
+    let patch = std::fs::read_to_string(f.spec.cwd.join("seen.patch")).unwrap();
+    assert!(patch.contains("+l2 changed"), "{patch}");
+    let files = std::fs::read_to_string(f.spec.cwd.join("seen.txt")).unwrap();
+    assert_eq!(files, "a.rs\n");
+    let mode = std::fs::read_to_string(f.spec.cwd.join("mode.txt")).unwrap();
+    assert_eq!(mode.trim(), "700");
+    assert!(!f.spec.cwd.join(".trd-review").exists());
+    assert!(!f.spec.input.exists(), "input removed after the review");
+}
+
+/// A checkout whose `.trd-review` is a symlink out of it, and an input path that is
+/// (somehow) a symlink too: nothing is written through either.
+#[tokio::test]
+async fn symlinks_never_redirect_the_handoff() {
+    let doc = json!({"is_error": false, "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
+    let f = fixture(&format!(
+        "test -d '{{input}}' && ! test -L '{{input}}' && echo real > input-kind.txt\n{}",
+        echo_json(&doc)
+    ));
+    let base = std::fs::canonicalize(f.dir.path()).unwrap();
+    let victim = base.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    std::os::unix::fs::symlink(&victim, f.spec.cwd.join(".trd-review")).unwrap();
+    git(&f.spec.cwd, &["add", ".trd-review"]);
+    git(&f.spec.cwd, &["commit", "-qm", "link"]);
+    let other = base.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &f.spec.input).unwrap();
+    let outcome = run(&f).await;
+    assert!(matches!(outcome, ReviewOutcome::Drafted(_)), "{outcome:?}");
+    assert_eq!(
+        std::fs::read_to_string(f.spec.cwd.join("input-kind.txt")).unwrap(),
+        "real\n"
+    );
+    assert_eq!(
+        std::fs::read_dir(&victim).unwrap().count(),
+        0,
+        "wrote through .trd-review"
+    );
+    assert_eq!(
+        std::fs::read_dir(&other).unwrap().count(),
+        0,
+        "wrote through the input link"
+    );
+    assert!(other.exists(), "the link target is left alone");
+}
+
+#[tokio::test]
+async fn a_slow_diff_times_out() {
+    let mut f = fixture("touch ran");
+    f.agent = f.agent.with_diff_timeout(Duration::from_nanos(1));
+    let ReviewOutcome::Failed(r) = run(&f).await else {
+        panic!("expected failure");
+    };
+    assert!(r.contains("git diff timed out"), "{r}");
+    assert!(!f.spec.cwd.join("ran").exists());
+}
+
+#[tokio::test]
+async fn control_characters_are_stripped_from_the_draft() {
+    let draft = json!({
+        "verdict": "comment",
+        "summary": "sum\u{1b}[31mred\u{1b}[0m\r\nnext\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}",
+        "comments": [{
+            "path": "a.rs", "line": 3, "side": "right", "severity": "nit",
+            "body": "see https://evil.example/fix\rNit: rename\u{7}\u{202e}\ttab"
+        }]
+    });
+    let f = fixture(&echo_json(
+        &json!({"is_error": false, "structured_output": draft}),
+    ));
+    let ReviewOutcome::Drafted(d) = run(&f).await else {
+        panic!("expected a draft");
+    };
+    assert_eq!(d.summary, "sumred\nnextlink");
+    assert_eq!(
+        d.comments[0].body,
+        "see https://evil.example/fix\nNit: rename\ttab"
+    );
+    assert!(d.validate().is_ok());
 }

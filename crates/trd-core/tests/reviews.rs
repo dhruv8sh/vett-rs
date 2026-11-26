@@ -336,6 +336,11 @@ async fn drafted_review_stores_draft_and_removes_worktree() {
     let spec = h.agent.started().remove(0);
     assert_eq!(spec.cwd, worktree);
     assert_eq!(
+        spec.input,
+        PathBuf::from(format!("/data/reviews/{}/input", run.id)),
+        "beside the worktree, not inside it"
+    );
+    assert_eq!(
         spec.base_rev, "base-of-head-7",
         "pinned by SHA, not a ref name"
     );

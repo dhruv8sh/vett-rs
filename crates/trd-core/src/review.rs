@@ -442,8 +442,11 @@ pub struct FetchedPr {
 /// What the review agent is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSpec {
-    /// A detached worktree checked out at `head_rev`.
+    /// A detached worktree checked out at `head_rev`. Its contents are untrusted.
     pub cwd: PathBuf,
+    /// A directory outside `cwd` the agent may create for files it hands the reviewer (the
+    /// diff); the agent removes it when the review ends.
+    pub input: PathBuf,
     /// The PR's base, e.g. `refs/trd/base/main`; review `git diff <base_rev>...<head_rev>`.
     pub base_rev: String,
     /// The head commit SHA.

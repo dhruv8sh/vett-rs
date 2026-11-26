@@ -9,6 +9,7 @@ use trd_testkit::fakes::{FakeForge, FakeReviewAgent};
 fn spec(url: &str) -> ReviewSpec {
     ReviewSpec {
         cwd: PathBuf::from("/wt"),
+        input: PathBuf::from("/input"),
         base_rev: "refs/trd/base/main".into(),
         head_rev: "abc".into(),
         pr_title: "t".into(),

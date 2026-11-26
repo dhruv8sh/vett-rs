@@ -1,5 +1,10 @@
 //! Reviews a pull request by running the `claude` CLI headlessly in a worktree.
 //!
+//! The worktree holds the pull request's code, which is untrusted: claude loads no settings,
+//! hooks, MCP servers, memory (`CLAUDE.md`), skills or commands from it, has only the
+//! read-only tools, and may only read the worktree and the diff handed over beside it. The
+//! diff is written outside the worktree, so nothing in the pull request can redirect it.
+//!
 //! The process runs in its own process group; cancel sends SIGTERM, then SIGKILL after
 //! [`KILL_GRACE`]. stdout (a single JSON document) is captured and parsed; stderr and a short
 //! header go to the review log.
@@ -8,7 +13,7 @@ mod diff;
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,15 +27,33 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ports::ReviewAgent;
-use trd_core::review::{ReviewDraft, ReviewOutcome, ReviewSpec, Side, StartedReview};
+use trd_core::review::{
+    ReviewDraft, ReviewOutcome, ReviewSpec, Side, StartedReview, is_hidden_char,
+};
 
 use crate::diff::{DiffError, DiffInfo, parse_diff, run_git_diff};
 
 /// How long a cancelled review gets after SIGTERM before its group is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
+/// How long `git diff` may take before the review fails.
+pub const DIFF_TIMEOUT: Duration = Duration::from_secs(120);
+
 const PROMPT_TEMPLATE: &str = include_str!("prompt.md");
-/// Read-only tools only, scoped to the worktree (a bare `Read` can read any file); the diff is handed over as files, so no Bash is needed.
+/// The only tools that exist for the agent (`--tools`), whatever the user's settings allow.
+const TOOLS: &str = "Read,Grep,Glob";
+/// Denied as well, in case `--tools` ever stops applying.
+const DENIED_TOOLS: [&str; 6] = [
+    "Bash",
+    "Edit",
+    "Write",
+    "WebFetch",
+    "WebSearch",
+    "NotebookEdit",
+];
+/// Allowed without a prompt, scoped to the worktree (a bare `Read` can read any file); the
+/// handoff directory is added by [`build_args`]. The diff is handed over as files, so no Bash
+/// is needed.
 const ALLOWED_TOOLS: [&str; 3] = ["Read(./**)", "Grep(./**)", "Glob(./**)"];
 /// Largest stdout accepted from claude.
 const STDOUT_CAP: usize = 16 * 1024 * 1024;
@@ -38,18 +61,27 @@ const STDOUT_CAP: usize = 16 * 1024 * 1024;
 const READ_GRACE: Duration = Duration::from_secs(3);
 /// How much of the log is searched for the stderr tail.
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
-/// Where the diff and file list are placed for the agent, relative to the worktree.
-const HANDOFF_DIR: &str = ".trd-review";
 const STDERR_TAIL_LINES: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeReviewAgent {
     binary: PathBuf,
+    diff_timeout: Duration,
 }
 
 impl ClaudeReviewAgent {
     pub fn new(binary: PathBuf) -> Self {
-        Self { binary }
+        Self {
+            binary,
+            diff_timeout: DIFF_TIMEOUT,
+        }
+    }
+
+    /// Replaces [`DIFF_TIMEOUT`].
+    #[must_use]
+    pub fn with_diff_timeout(mut self, timeout: Duration) -> Self {
+        self.diff_timeout = timeout;
+        self
     }
 
     /// Finds `claude` on `PATH`.
@@ -108,7 +140,9 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-fn build_prompt(spec: &ReviewSpec) -> String {
+fn build_prompt(spec: &ReviewSpec, input: &Path) -> String {
+    let diff_path = input.join(DIFF_FILE).display().to_string();
+    let files_path = input.join(FILES_FILE).display().to_string();
     fill(
         PROMPT_TEMPLATE,
         &[
@@ -116,8 +150,52 @@ fn build_prompt(spec: &ReviewSpec) -> String {
             ("url", &spec.pr_url),
             ("base_rev", &spec.base_rev),
             ("head_rev", &spec.head_rev),
+            ("diff_path", &diff_path),
+            ("files_path", &files_path),
         ],
     )
+}
+
+/// Removes ANSI escape sequences and hidden characters (see `is_hidden_char`) from agent
+/// output; a carriage return becomes a newline (`\r\n` one newline), so no text is hidden.
+fn clean_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: parameters and intermediates, then one final byte in @..~.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, DCS, SOS, PM, APC: up to BEL or ESC \.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            c if is_hidden_char(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn signal_group(pgid: Option<Pid>, signal: Signal) {
@@ -154,9 +232,12 @@ fn parse_draft_text(s: &str) -> Option<Value> {
 fn draft_from_value(v: Value, diff: &DiffInfo) -> Result<ReviewDraft, String> {
     let mut draft: ReviewDraft =
         serde_json::from_value(v).map_err(|e| format!("invalid review draft: {e}"))?;
+    draft.summary = clean_text(&draft.summary);
     let mut unanchored = Vec::new();
     draft.comments.retain_mut(|c| {
         c.included = true;
+        c.body = clean_text(&c.body);
+        c.path = clean_text(&c.path);
         if c.body.trim().is_empty() {
             return false;
         }
@@ -242,23 +323,52 @@ fn interpret(
     }
 }
 
-/// The tool list is variadic, so it goes last; the prompt follows `-p` directly.
-fn build_args(spec: &ReviewSpec, schema: &str) -> Vec<String> {
+/// The tool lists are variadic, so each ends at the next flag and the allowed list goes
+/// last; the prompt follows `-p` directly. `input` is the absolute handoff directory.
+fn build_args(spec: &ReviewSpec, schema: &str, input: &Path) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
-        build_prompt(spec),
+        build_prompt(spec, input),
         "--output-format".into(),
         "json".into(),
         "--json-schema".into(),
         schema.into(),
         "--effort".into(),
         spec.effort.as_str().into(),
+        // Only the user's own settings: project and local settings, hooks and CLAUDE.md
+        // memory come from the untrusted checkout.
+        "--setting-sources".into(),
+        "user".into(),
+        // No MCP servers at all (none are given), so the checkout's `.mcp.json` is ignored.
+        "--strict-mcp-config".into(),
+        "--disable-slash-commands".into(),
+        "--tools".into(),
+        TOOLS.into(),
         "--permission-mode".into(),
         "dontAsk".into(),
-        "--allowedTools".into(),
+        "--disallowedTools".into(),
     ];
+    args.extend(DENIED_TOOLS.iter().map(|s| (*s).to_string()));
+    args.push("--allowedTools".into());
     args.extend(ALLOWED_TOOLS.iter().map(|s| (*s).to_string()));
+    // `//path` is an absolute path in a permission rule.
+    args.push(format!("Read(/{}/**)", input.display()));
     args
+}
+
+/// Replaces the prompt and the schema, which are long, with placeholders.
+fn describe_args(args: &[String]) -> String {
+    let mut shown = Vec::with_capacity(args.len());
+    let mut prev = "";
+    for a in args {
+        shown.push(match prev {
+            "-p" => "<prompt>",
+            "--json-schema" => "<schema>",
+            _ => a.as_str(),
+        });
+        prev = a;
+    }
+    shown.join(" ")
 }
 
 async fn spawn_retrying(
@@ -333,14 +443,54 @@ fn log_tail(path: &Path, from: u64, n: usize) -> String {
     last_lines(&read().unwrap_or_default(), n)
 }
 
-/// Writes the diff and the changed-file list where the agent can read them.
-fn write_handoff(cwd: &Path, diff: &str, info: &DiffInfo) -> std::io::Result<()> {
-    let dir = cwd.join(HANDOFF_DIR);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("diff.patch"), diff)?;
-    let mut files = info.files.join("\n");
-    files.push('\n');
-    std::fs::write(dir.join("files.txt"), files)
+const DIFF_FILE: &str = "diff.patch";
+const FILES_FILE: &str = "files.txt";
+
+/// The diff and the changed-file list, in a fresh owner-only directory outside the
+/// worktree. The directory is removed when this is dropped.
+struct Handoff {
+    dir: PathBuf,
+}
+
+impl Handoff {
+    /// Replaces whatever is at `dir` (never following a symlink) with a new directory
+    /// holding the two files, each created exclusively.
+    fn create(dir: &Path, diff: &str, info: &DiffInfo) -> std::io::Result<Self> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(dir)?,
+            Ok(_) => std::fs::remove_file(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let handoff = Self {
+            dir: dir.to_path_buf(),
+        };
+        let mut files = info.files.join("\n");
+        files.push('\n');
+        write_new(&dir.join(DIFF_FILE), diff)?;
+        write_new(&dir.join(FILES_FILE), &files)?;
+        Ok(handoff)
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `O_CREAT | O_EXCL`: fails on anything already there, a symlink included.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
 }
 
 /// SIGTERM, then SIGKILL after the grace period, then SIGKILL for stragglers in the group.
@@ -370,31 +520,47 @@ impl ReviewAgent for ClaudeReviewAgent {
                 PortError::internal(format!("cannot create {}: {e}", dir.display()))
             })?;
         }
-        let diff_text = match run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev).await {
-            Ok(t) => t,
-            Err(DiffError::TooLarge(n)) => {
-                let reason = format!("diff too large to review ({} MiB)", n.div_ceil(1024 * 1024));
-                return Ok(StartedReview {
-                    cancel: Box::new(|| {}),
-                    done: async move { ReviewOutcome::Failed(reason) }.boxed(),
-                });
+        let failed = |reason: String| StartedReview {
+            cancel: Box::new(|| {}),
+            done: async move { ReviewOutcome::Failed(reason) }.boxed(),
+        };
+        let diff = tokio::time::timeout(
+            self.diff_timeout,
+            run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev),
+        )
+        .await;
+        // On a timeout the dropped future kills git.
+        let diff_text = match diff {
+            Ok(Ok(t)) => t,
+            Ok(Err(DiffError::TooLarge(n))) => {
+                return Ok(failed(format!(
+                    "diff too large to review ({} MiB)",
+                    n.div_ceil(1024 * 1024)
+                )));
             }
-            Err(DiffError::Failed(m)) => return Err(PortError::internal(m)),
+            Ok(Err(DiffError::Failed(m))) => return Err(PortError::internal(m)),
+            Err(_) => {
+                return Ok(failed(format!(
+                    "git diff timed out after {} s",
+                    self.diff_timeout.as_secs()
+                )));
+            }
         };
         let diff_info = parse_diff(&diff_text);
-        write_handoff(&spec.cwd, &diff_text, &diff_info)
+        let input = std::path::absolute(&spec.input).map_err(|e| {
+            PortError::internal(format!("cannot resolve {}: {e}", spec.input.display()))
+        })?;
+        let handoff = Handoff::create(&input, &diff_text, &diff_info)
             .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
         let log_err = |e: std::io::Error| {
             PortError::internal(format!("cannot open {}: {e}", spec.log.display()))
         };
         let mut log = open_log(&spec.log).map_err(log_err)?;
-        let effort = spec.effort.as_str();
-        let args = build_args(spec, &draft_schema().to_string());
+        let args = build_args(spec, &draft_schema().to_string(), &input);
         let header = format!(
-            "# {} -p <prompt> --output-format json --json-schema <schema> --effort {effort} \
-             --permission-mode dontAsk --allowedTools {}\n# cwd {}\n# started {}\n",
+            "# {} {}\n# cwd {}\n# started {}\n",
             self.binary.display(),
-            ALLOWED_TOOLS.join(" "),
+            describe_args(&args),
             spec.cwd.display(),
             jiff::Timestamp::now(),
         );
@@ -429,6 +595,8 @@ impl ReviewAgent for ClaudeReviewAgent {
         let done = async move {
             // Capture the whole guard (not just its field) so it drops with this future.
             let mut guard = guard;
+            // The handoff lives as long as claude may read it.
+            let _handoff = handoff;
             let outcome = tokio::select! {
                 () = cancelled.notified() => {
                     terminate(&mut child, pgid).await;

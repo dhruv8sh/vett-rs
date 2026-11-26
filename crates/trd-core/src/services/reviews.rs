@@ -53,6 +53,12 @@ impl ReviewPaths {
         self.work_dir.join(id.to_string()).join("wt")
     }
 
+    /// Files handed to the agent live at `<work_dir>/<id>/input`, beside the worktree and
+    /// outside it, so nothing in the pull request can redirect where they are written.
+    pub fn input(&self, id: ReviewId) -> PathBuf {
+        self.work_dir.join(id.to_string()).join("input")
+    }
+
     pub fn log(&self, id: ReviewId) -> PathBuf {
         self.log_dir.join(format!("{id}.log"))
     }
@@ -462,6 +468,7 @@ impl ReviewService {
         }
         let spec = ReviewSpec {
             cwd: worktree.clone(),
+            input: self.paths.input(run.id),
             base_rev: base,
             head_rev: head,
             pr_title: run.title.clone(),
