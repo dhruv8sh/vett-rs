@@ -71,9 +71,15 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
 async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
     // Listening starts here, before the build exists: a SIGINT at any later point is queued
     // and handled, never left to the default handler that would kill `trd` and leave the
-    // build running in the daemon.
-    let mut sigint = signal(SignalKind::interrupt())
-        .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?;
+    // build running in the daemon. With --detach nothing waits, so the default applies.
+    let mut sigint = if args.detach {
+        None
+    } else {
+        Some(
+            signal(SignalKind::interrupt())
+                .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?,
+        )
+    };
 
     let session = std::env::var("TRD_SESSION_ID")
         .ok()
@@ -109,7 +115,10 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
         }
         return Ok(());
     }
-    wait_for_build(ctx, &job, &mut sigint).await
+    match sigint.as_mut() {
+        Some(sigint) => wait_for_build(ctx, &job, sigint).await,
+        None => Ok(()),
+    }
 }
 
 /// Streams the build's output until it ends, cancelling it on Ctrl-C, and reports the outcome.
@@ -121,8 +130,8 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
         // Ctrl-C is watched on every iteration, while fetching and while sleeping.
         let chunk = tokio::select! {
             chunk = next_chunk(ctx, &job.id, offset) => chunk?,
-            _ = sigint.recv(), if interrupted_at.is_none() => {
-                interrupted_at = Some(cancel_after_ctrl_c(ctx, job).await?);
+            _ = sigint.recv() => {
+                on_ctrl_c(ctx, job, &mut interrupted_at).await?;
                 continue;
             }
         };
@@ -150,8 +159,8 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
         if chunk.data.is_empty() {
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}
-                _ = sigint.recv(), if interrupted_at.is_none() => {
-                    interrupted_at = Some(cancel_after_ctrl_c(ctx, job).await?);
+                _ = sigint.recv() => {
+                    on_ctrl_c(ctx, job, &mut interrupted_at).await?;
                 }
             }
         }
@@ -186,6 +195,22 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
             )))
         }
     }
+}
+
+/// First Ctrl-C cancels the build; a second one stops waiting at once.
+async fn on_ctrl_c(
+    ctx: &Ctx,
+    job: &BuildDto,
+    interrupted_at: &mut Option<tokio::time::Instant>,
+) -> Result<(), ErrorBody> {
+    if interrupted_at.is_some() {
+        return Err(ErrorBody::new(
+            ErrorCode::Interrupted,
+            format!("stopped waiting for build {}", job.short_id),
+        ));
+    }
+    *interrupted_at = Some(cancel_after_ctrl_c(ctx, job).await?);
+    Ok(())
 }
 
 /// Asks the daemon to cancel after Ctrl-C. A refusal means the build had already finished:
@@ -228,10 +253,13 @@ pub fn shell_join(args: &[String]) -> String {
         return line.clone();
     }
     args.iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(i, a)| {
+            // A first word with `=` (`FOO=1`) would be an environment assignment to the shell.
             let safe = !a.is_empty()
-                && a.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c));
+                && a.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || "-_./:,+@%".contains(c) || (c == '=' && i > 0)
+                });
             if safe {
                 a.clone()
             } else {
@@ -270,5 +298,6 @@ mod tests {
             "cargo test -- 'it'\\''s here' 'a b' x=1 plain/path.rs"
         );
         assert_eq!(shell_join(&s(&["echo", ""])), "echo ''");
+        assert_eq!(shell_join(&s(&["FOO=1", "make"])), "'FOO=1' make");
     }
 }

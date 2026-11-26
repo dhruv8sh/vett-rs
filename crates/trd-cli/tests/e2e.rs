@@ -1024,17 +1024,24 @@ fn two_builds_share_one_slot() {
     env.write_config("[builds]\nmax_concurrent = 1\n");
     env.trd().args(["daemon", "--detach"]).assert().success();
     let spawn = || {
-        env.std_trd()
-            .args(["--json", "build", "run", "--", "sleep 1; echo done"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()
+        ChildGuard(
+            env.std_trd()
+                .args(["--json", "build", "run", "--", "sleep 1; echo done"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
     };
     let (a, b) = (spawn(), spawn());
-    for child in [a, b] {
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(0));
+    let mut waited = false;
+    for mut child in [a, b] {
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+        assert_eq!(child.0.wait().unwrap().code(), Some(0), "{stderr}");
+        waited |= stderr.contains("is waiting");
     }
+    assert!(waited, "neither build reported waiting for the slot");
     let (_, all) = env.json(&["build", "list", "--all"]);
     let mut jobs: Vec<&Value> = all.as_array().unwrap().iter().collect();
     jobs.sort_by_key(|j| ts(&j["started_at"]));
@@ -1050,26 +1057,27 @@ fn ctrl_c_cancels_the_build() {
     let env = Env::new();
     let marker = env.home.path().join("started");
     let cmd = format!("touch {}; sleep 300", marker.display());
-    let mut child = env
-        .std_trd()
-        .args(["build", "run", "--", &cmd])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        env.std_trd()
+            .args(["build", "run", "--", &cmd])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "build never started");
         std::thread::sleep(Duration::from_millis(50));
     }
     let killed = StdCommand::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args(["-INT", &child.0.id().to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             break status;
         }
         assert!(
