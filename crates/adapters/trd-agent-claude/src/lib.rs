@@ -24,14 +24,14 @@ use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ports::ReviewAgent;
 use trd_core::review::{ReviewDraft, ReviewOutcome, ReviewSpec, Side, StartedReview};
 
-use crate::diff::{DiffInfo, parse_diff, run_git_diff};
+use crate::diff::{DiffError, DiffInfo, parse_diff, run_git_diff};
 
 /// How long a cancelled review gets after SIGTERM before its group is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
 const PROMPT_TEMPLATE: &str = include_str!("prompt.md");
-/// Read-only tools only; the diff is handed over as files, so no Bash is needed.
-const ALLOWED_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
+/// Read-only tools only, scoped to the worktree (a bare `Read` can read any file); the diff is handed over as files, so no Bash is needed.
+const ALLOWED_TOOLS: [&str; 3] = ["Read(./**)", "Grep(./**)", "Glob(./**)"];
 /// Largest stdout accepted from claude.
 const STDOUT_CAP: usize = 16 * 1024 * 1024;
 /// How long to wait for stdout to close once claude has exited and its group was killed.
@@ -370,9 +370,17 @@ impl ReviewAgent for ClaudeReviewAgent {
                 PortError::internal(format!("cannot create {}: {e}", dir.display()))
             })?;
         }
-        let diff_text = run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev)
-            .await
-            .map_err(PortError::internal)?;
+        let diff_text = match run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev).await {
+            Ok(t) => t,
+            Err(DiffError::TooLarge(n)) => {
+                let reason = format!("diff too large to review ({} MiB)", n.div_ceil(1024 * 1024));
+                return Ok(StartedReview {
+                    cancel: Box::new(|| {}),
+                    done: async move { ReviewOutcome::Failed(reason) }.boxed(),
+                });
+            }
+            Err(DiffError::Failed(m)) => return Err(PortError::internal(m)),
+        };
         let diff_info = parse_diff(&diff_text);
         write_handoff(&spec.cwd, &diff_text, &diff_info)
             .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;

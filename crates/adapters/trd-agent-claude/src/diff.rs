@@ -22,31 +22,89 @@ impl DiffInfo {
     }
 }
 
-/// `git diff base...head` in `cwd`, the way GitHub computes a PR diff.
-pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .args([
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-        ])
-        .arg(format!("{base}...{head}"))
+/// Largest diff the agent is given.
+pub const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum DiffError {
+    /// The diff is larger than [`MAX_DIFF_BYTES`]; carries its size in bytes.
+    TooLarge(usize),
+    Failed(String),
+}
+
+/// The flags that make `git diff` output independent of user config.
+pub fn diff_args(base: &str, head: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-c",
+        "core.quotepath=off",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(format!("{base}...{head}"));
+    args
+}
+
+/// `git diff base...head` in `cwd`, the way GitHub computes a PR diff. Reads at most
+/// [`MAX_DIFF_BYTES`]; a larger diff is counted, not kept.
+pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, DiffError> {
+    use tokio::io::AsyncReadExt as _;
+    let fail = |m: String| DiffError::Failed(m);
+    let mut child = tokio::process::Command::new("git")
+        .args(diff_args(base, head))
         .current_dir(cwd)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("cannot run git diff: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git diff {base}...{head} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| fail(format!("cannot run git diff: {e}")))?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let err_task = tokio::spawn(async move {
+        let mut b = Vec::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut b).await;
+        b
+    });
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = stdout
+            .read(&mut chunk)
+            .await
+            .map_err(|e| fail(format!("reading git diff failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if kept.len() < MAX_DIFF_BYTES {
+            kept.extend_from_slice(&chunk[..n.min(MAX_DIFF_BYTES - kept.len())]);
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| fail(format!("waiting for git diff failed: {e}")))?;
+    let stderr = err_task.await.unwrap_or_default();
+    if !status.success() {
+        return Err(fail(format!(
+            "git diff {base}...{head} failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
+    if total > MAX_DIFF_BYTES {
+        return Err(DiffError::TooLarge(total));
+    }
+    Ok(String::from_utf8_lossy(&kept).into_owned())
 }
 
 fn clean_path(raw: &str) -> Option<String> {
@@ -80,6 +138,14 @@ fn parse_hunk_header(rest: &str) -> Option<(u32, u32, u32, u32)> {
     Some((a, b, c, d))
 }
 
+/// GitHub's review API takes the new path for both sides, so a renamed file's old-side lines
+/// count under both names.
+fn insert_left(info: &mut DiffInfo, old: Option<&String>, new: Option<&String>, line: u32) {
+    for p in old.into_iter().chain(new) {
+        info.valid.insert((p.clone(), Side::Left, line));
+    }
+}
+
 pub fn parse_diff(diff: &str) -> DiffInfo {
     let mut info = DiffInfo::default();
     let mut old_path: Option<String> = None;
@@ -100,18 +166,14 @@ pub fn parse_diff(diff: &str) -> DiffInfo {
                     new_left = new_left.saturating_sub(1);
                 }
                 Some(b'-') => {
-                    if let Some(p) = &old_path {
-                        info.valid.insert((p.clone(), Side::Left, old_line));
-                    }
+                    insert_left(&mut info, old_path.as_ref(), new_path.as_ref(), old_line);
                     old_line += 1;
                     old_left = old_left.saturating_sub(1);
                 }
                 Some(b'\\') => {}
                 _ => {
                     // Context line (an empty line is a context line whose space was trimmed).
-                    if let Some(p) = &old_path {
-                        info.valid.insert((p.clone(), Side::Left, old_line));
-                    }
+                    insert_left(&mut info, old_path.as_ref(), new_path.as_ref(), old_line);
                     if let Some(p) = &new_path {
                         info.valid.insert((p.clone(), Side::Right, new_line));
                     }
@@ -200,9 +262,11 @@ mod tests {
         let i = parse_diff(d);
         assert_eq!(i.files, ["new.rs"]);
         assert!(has(&i, "old.rs", Side::Left, 1));
+        // GitHub takes the new path for both sides.
+        assert!(has(&i, "new.rs", Side::Left, 1));
         assert!(has(&i, "new.rs", Side::Right, 1));
         assert!(has(&i, "new.rs", Side::Right, 2));
-        assert!(!has(&i, "new.rs", Side::Left, 1));
+        assert!(!has(&i, "new.rs", Side::Left, 3));
         assert!(!has(&i, "old.rs", Side::Right, 1));
     }
 

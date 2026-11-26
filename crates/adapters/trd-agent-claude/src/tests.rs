@@ -5,6 +5,7 @@ use tempfile::TempDir;
 use trd_core::review::{Effort, Severity, Side, Verdict};
 
 use super::*;
+use crate::diff::diff_args;
 
 const GOOD: &str = r#"{"verdict":"request_changes","summary":"s","comments":[{"path":"a.rs","line":3,"side":"right","severity":"major","body":"b"},{"path":"a.rs","line":2,"side":"left","severity":"nit","body":"n"},{"path":"z.rs","line":9,"side":"right","severity":"nit","body":"c"}]}"#;
 
@@ -231,7 +232,7 @@ async fn argv_has_expected_flags() {
     let schema: Value = serde_json::from_str(&argv[i + 1]).unwrap();
     assert_eq!(schema, draft_schema());
     let i = argv.iter().position(|a| a == "--allowedTools").unwrap();
-    assert_eq!(argv[i + 1..], ["Read", "Grep", "Glob"]);
+    assert_eq!(argv[i + 1..], ["Read(./**)", "Grep(./**)", "Glob(./**)"]);
     let cwd = std::fs::read_to_string(f.spec.cwd.join("cwd.txt")).unwrap();
     assert!(cwd.trim().ends_with("work"));
     let _ = &f.dir;
@@ -338,4 +339,45 @@ fn prose_before_json_is_tolerated() {
     let t = format!("Done. {GOOD} bye");
     assert!(parse_draft_text(&t).is_some());
     assert!(parse_draft_text("```json {\"a\":1}```").is_some());
+}
+
+#[test]
+fn diff_args_pin_the_format() {
+    let a = diff_args("B", "H");
+    for f in [
+        "--no-textconv",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-ext-diff",
+    ] {
+        assert!(a.iter().any(|x| x == f), "{f}");
+    }
+    assert_eq!(a.last().unwrap(), "B...H");
+}
+
+#[tokio::test]
+async fn diff_ignores_noprefix_config() {
+    let f = fixture("true");
+    git(&f.spec.cwd, &["config", "diff.noprefix", "true"]);
+    let d = crate::diff::run_git_diff(&f.spec.cwd, &f.spec.base_rev, &f.spec.head_rev)
+        .await
+        .unwrap();
+    assert!(d.contains("+++ b/a.rs"), "{d}");
+}
+
+#[tokio::test]
+async fn oversized_diff_fails_without_running_claude() {
+    let f = fixture("touch ran");
+    let big = "x\n".repeat(5 * 1024 * 1024);
+    std::fs::write(f.spec.cwd.join("big.txt"), big).unwrap();
+    git(&f.spec.cwd, &["add", "big.txt"]);
+    git(&f.spec.cwd, &["commit", "-qm", "big"]);
+    let mut spec = f.spec.clone();
+    spec.head_rev = git(&f.spec.cwd, &["rev-parse", "HEAD"]);
+    let ReviewOutcome::Failed(r) = f.agent.start(&spec).await.unwrap().done.await else {
+        panic!("expected failure");
+    };
+    assert!(r.starts_with("diff too large to review ("), "{r}");
+    assert!(!f.spec.cwd.join("ran").exists());
 }
