@@ -288,3 +288,114 @@ async fn removal_works_through_a_symlink_or_non_canonical_path() {
     vcs.remove_worktree(&root, &dotted, false).await.unwrap();
     assert!(!wt.exists(), "removed through a non-canonical path");
 }
+
+/// `(tmp, clone, pr_head)`: a bare "origin" with `main` and a GitHub-style
+/// `refs/pull/1/head` (one commit ahead of main), and a clone of it.
+fn repo_with_pull() -> (tempfile::TempDir, PathBuf, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let origin = base.join("origin.git");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    let seed = base.join("seed");
+    std::fs::create_dir(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-q", "-m", "base"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&seed, &["push", "-q", "origin", "main"]);
+    git(&seed, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(seed.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&seed, &["commit", "-q", "-am", "change"]);
+    git(&seed, &["push", "-q", "origin", "feature:refs/pull/1/head"]);
+    let head = git_out(&seed, &["rev-parse", "HEAD"]).trim().to_string();
+    let root = base.join("widget");
+    git(
+        &base,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            root.to_str().unwrap(),
+        ],
+    );
+    (tmp, root, head)
+}
+
+#[tokio::test]
+async fn fetch_pr_and_review_in_a_detached_worktree() {
+    let (tmp, root, head) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    assert_eq!(vcs.fetch_pr(&root, 1, "main").await.unwrap(), head);
+    // Idempotent, and the base ref is available for `git diff`.
+    assert_eq!(vcs.fetch_pr(&root, 1, "main").await.unwrap(), head);
+    let diff = git_out(
+        &root,
+        &["diff", "--name-only", "refs/trd/base/main...refs/trd/pr/1"],
+    );
+    assert_eq!(diff.trim(), "a.txt");
+
+    let wt = std::fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("reviews/x/wt");
+    vcs.add_detached_worktree(&root, &wt, &head).await.unwrap();
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(git_out(&wt, &["branch", "--show-current"]).trim(), "");
+    let entries = vcs.list_worktrees(&root).await.unwrap();
+    assert!(entries.iter().any(|e| e.path == wt && e.detached));
+    // No branch was created for it.
+    assert!(!vcs.branch_exists(&root, "wt").await.unwrap());
+
+    vcs.remove_worktree(&root, &wt, true).await.unwrap();
+    assert!(!wt.exists());
+    assert_eq!(vcs.list_worktrees(&root).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fetch_pr_rejects_bad_bases_and_missing_pulls() {
+    let (_tmp, root, _head) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    for base in ["--upload-pack=x", "-x", "a b", "a..b", ""] {
+        let err = vcs.fetch_pr(&root, 1, base).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid, "{base:?}");
+    }
+    let err = vcs.fetch_pr(&root, 99, "main").await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
+    let err = vcs.fetch_pr(&root, 1, "no-such-branch").await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
+}
+
+#[tokio::test]
+async fn detached_worktree_refuses_bad_input() {
+    let (tmp, root, head) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt");
+    assert_eq!(
+        vcs.add_detached_worktree(&root, &wt, "--orphan")
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Invalid
+    );
+    assert_eq!(
+        vcs.add_detached_worktree(&root, &wt, "refs/trd/pr/99")
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    assert!(!wt.exists());
+    vcs.fetch_pr(&root, 1, "main").await.unwrap();
+    vcs.add_detached_worktree(&root, &wt, &head).await.unwrap();
+    assert_eq!(
+        vcs.add_detached_worktree(&root, &wt, &head)
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+}

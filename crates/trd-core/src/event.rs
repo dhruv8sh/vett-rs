@@ -41,10 +41,12 @@ pub enum EventKind {
     ReviewCancelled,
     #[serde(rename = "review.posted")]
     ReviewPosted,
+    #[serde(rename = "review.edited")]
+    ReviewEdited,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 18] = [
+    pub const ALL: [EventKind; 19] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -63,6 +65,7 @@ impl EventKind {
         Self::ReviewFailed,
         Self::ReviewCancelled,
         Self::ReviewPosted,
+        Self::ReviewEdited,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -85,6 +88,7 @@ impl EventKind {
             Self::ReviewFailed => "review.failed",
             Self::ReviewCancelled => "review.cancelled",
             Self::ReviewPosted => "review.posted",
+            Self::ReviewEdited => "review.edited",
         }
     }
 

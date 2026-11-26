@@ -74,3 +74,11 @@ async fn sqlite_store_satisfies_build_store_contract() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sqlite_store_satisfies_review_store_contract() {
+    trd_testkit::contract::review_store_contract(|| {
+        Arc::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
+}

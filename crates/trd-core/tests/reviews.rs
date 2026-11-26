@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use trd_core::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use trd_core::event::EventKind;
-use trd_core::ids::ProjectId;
+use trd_core::ids::{ProjectId, ReviewId};
 use trd_core::ports::{Clock, ReviewStore, Store, Vcs};
 use trd_core::project::Project;
 use trd_core::review::{
@@ -21,8 +22,43 @@ use trd_testkit::fakes::{
 
 const ROOT: &str = "/src/widget";
 
+/// Review store whose `update_review` fails for the next `fail_posted` writes that set
+/// `Posted`.
+struct FlakyReviews {
+    inner: Arc<MemStore>,
+    fail_posted: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl ReviewStore for FlakyReviews {
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
+        self.inner.insert_review(run).await
+    }
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
+        if run.state == ReviewState::Posted {
+            let mut left = self.fail_posted.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(PortError::internal("disk is full"));
+            }
+        }
+        self.inner.update_review(run).await
+    }
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError> {
+        self.inner.get_review(id).await
+    }
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        self.inner.list_reviews(states, limit).await
+    }
+}
+
 struct H {
     store: Arc<MemStore>,
+    flaky: Arc<FlakyReviews>,
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
     agent: Arc<FakeReviewAgent>,
@@ -49,8 +85,12 @@ async fn harness(max: usize) -> H {
     let gadget = project(2, "gadget", "/src/gadget", "acme/gadget");
     store.insert_project(&widget).await.unwrap();
     store.insert_project(&gadget).await.unwrap();
+    let flaky = Arc::new(FlakyReviews {
+        inner: store.clone(),
+        fail_posted: Mutex::new(0),
+    });
     let reviews = Arc::new(ReviewService::new(
-        store.clone(),
+        flaky.clone(),
         store.clone(),
         forge.clone(),
         vcs.clone(),
@@ -66,6 +106,7 @@ async fn harness(max: usize) -> H {
     ));
     H {
         store,
+        flaky,
         forge,
         vcs,
         agent,
@@ -741,4 +782,55 @@ async fn resolve_by_full_id_prefix_or_suffix() {
         h.reviews.resolve("ffffffff").await,
         Err(CoreError::NotFound { .. })
     ));
+}
+
+#[tokio::test]
+async fn start_falls_back_to_pull_info_for_prs_not_awaiting_review() {
+    let h = harness(1).await;
+    // Already reviewed by me: no longer in review_requests, but still a PR.
+    h.forge
+        .add_pull(review_request("acme/widget", 5, "2026-11-26T08:00:00Z"));
+    let run = h.start(&[5]).await.unwrap().remove(0);
+    assert_eq!(run.state, ReviewState::Queued);
+    assert_eq!((run.number, run.head_sha.as_str()), (5, "head-5"));
+    assert_eq!(h.start(&[5]).await.unwrap()[0].id, run.id, "deduplicated");
+    assert!(matches!(
+        h.start(&[6]).await,
+        Err(CoreError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn edit_draft_publishes_review_edited() {
+    let h = harness(1).await;
+    let run = drafted(&h, 3).await;
+    h.reviews.edit_draft(run.id, draft()).await.unwrap();
+    let event = h.publisher.events().pop().unwrap();
+    assert_eq!(event.kind, EventKind::ReviewEdited);
+    assert_eq!(event.kind.as_str(), "review.edited");
+    assert_eq!(event.payload["review_id"], run.id.to_string());
+    assert_eq!(event.payload["repo"], "acme/widget");
+    assert_eq!(event.payload["number"], 3);
+    assert_eq!(event.payload["state"], "drafted");
+}
+
+#[tokio::test]
+async fn post_retries_recording_once_then_says_it_was_posted() {
+    let h = harness(1).await;
+    let run = drafted(&h, 4).await;
+
+    // One failed write is retried.
+    *h.flaky.fail_posted.lock().unwrap() = 1;
+    let posted = h.reviews.post(run.id, false).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
+    assert_eq!(h.get(&run).await.state, ReviewState::Posted);
+
+    // Two failed writes: the error says the review is on GitHub, with its URL.
+    let run = drafted(&h, 5).await;
+    *h.flaky.fail_posted.lock().unwrap() = 2;
+    let err = h.reviews.post(run.id, false).await.unwrap_err().to_string();
+    assert!(err.contains("WAS posted"), "{err}");
+    assert!(err.contains("pullrequestreview"), "{err}");
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+    assert_eq!(h.forge.posted().len(), 2);
 }

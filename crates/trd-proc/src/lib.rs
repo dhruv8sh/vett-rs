@@ -17,6 +17,7 @@ pub struct Cmd {
     env: Vec<(OsString, OsString)>,
     timeout: Duration,
     missing_hint: Option<String>,
+    stdin: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ impl Cmd {
             env: Vec::new(),
             timeout: Duration::from_secs(60),
             missing_hint: None,
+            stdin: None,
         }
     }
 
@@ -93,6 +95,14 @@ impl Cmd {
         self
     }
 
+    /// Feeds `input` to the program's standard input (closed afterwards). Without this
+    /// the program's stdin is empty.
+    #[must_use]
+    pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(input.into());
+        self
+    }
+
     fn name(&self) -> String {
         self.program.file_name().map_or_else(
             || self.program.display().to_string(),
@@ -112,7 +122,11 @@ impl Cmd {
         }
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.args)
-            .stdin(Stdio::null())
+            .stdin(if self.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -125,7 +139,7 @@ impl Cmd {
         for (key, value) in &self.env {
             cmd.env(key, value);
         }
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 let err = PortError::new(
                     PortErrorKind::Missing,
@@ -139,6 +153,14 @@ impl Cmd {
                 PortError::internal(format!("cannot run `{name}`: {e}"))
             }
         })?;
+        if let (Some(input), Some(mut pipe)) = (self.stdin.clone(), child.stdin.take()) {
+            // Written concurrently so a large input cannot deadlock against full output
+            // pipes. A program that exits without reading it just breaks the pipe.
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = pipe.write_all(&input).await;
+            });
+        }
         match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
             Ok(Ok(out)) => Ok(ProcOutput {
                 code: out.status.code(),
@@ -173,6 +195,16 @@ mod tests {
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
         assert!(!out.success());
+    }
+
+    #[tokio::test]
+    async fn feeds_stdin() {
+        let out = Cmd::new("cat")
+            .stdin("hello \u{1f600}\n")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "hello \u{1f600}\n");
     }
 
     #[tokio::test]

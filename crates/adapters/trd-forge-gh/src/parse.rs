@@ -6,6 +6,7 @@ use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{Issue, ItemState, PullRequest};
 use trd_core::project::RepoSlug;
+use trd_core::review::ReviewRequest;
 
 #[derive(Deserialize)]
 struct GhUser {
@@ -28,6 +29,32 @@ struct GhPr {
     url: String,
     head_ref_name: String,
     updated_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhReviewRequest {
+    number: u64,
+    title: String,
+    author: Option<GhUser>,
+    url: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+    updated_at: Timestamp,
+    #[serde(default)]
+    is_draft: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhHead {
+    head_ref_oid: String,
+}
+
+#[derive(Deserialize)]
+struct GhReview {
+    html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +126,42 @@ pub fn parse_issues(repo: &RepoSlug, json: &str) -> Result<Vec<Issue>, PortError
         .collect())
 }
 
+fn review_request(repo: &RepoSlug, p: GhReviewRequest) -> ReviewRequest {
+    ReviewRequest {
+        repo: repo.clone(),
+        number: p.number,
+        title: p.title,
+        author: login(p.author),
+        url: p.url,
+        base_ref: p.base_ref_name,
+        head_ref: p.head_ref_name,
+        head_sha: p.head_ref_oid,
+        updated_at: p.updated_at,
+        is_draft: p.is_draft,
+    }
+}
+
+/// Output of `gh pr list --json ...` for review requests.
+pub fn parse_review_requests(repo: &RepoSlug, json: &str) -> Result<Vec<ReviewRequest>, PortError> {
+    let raw: Vec<GhReviewRequest> = decode(json)?;
+    Ok(raw.into_iter().map(|p| review_request(repo, p)).collect())
+}
+
+/// Output of `gh pr view --json ...`.
+pub fn parse_pull_info(repo: &RepoSlug, json: &str) -> Result<ReviewRequest, PortError> {
+    Ok(review_request(repo, decode(json)?))
+}
+
+/// Output of `gh pr view --json headRefOid`.
+pub fn parse_pr_head(json: &str) -> Result<String, PortError> {
+    Ok(decode::<GhHead>(json)?.head_ref_oid)
+}
+
+/// Response of the create-review endpoint: the review's web URL.
+pub fn parse_review_url(json: &str) -> Result<String, PortError> {
+    Ok(decode::<GhReview>(json)?.html_url)
+}
+
 /// Maps a failed `gh` run's stderr to a `PortError`. Matching is case-insensitive.
 pub fn classify_failure(stderr: &str) -> PortError {
     let text = stderr.trim();
@@ -107,7 +170,11 @@ pub fn classify_failure(stderr: &str) -> PortError {
     if has(&["gh auth login", "authentication", "not logged in"]) {
         PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated")
             .with_hint("run `gh auth login`")
-    } else if has(&["could not resolve to a repository", "http 404"]) {
+    } else if has(&[
+        "could not resolve to a repository",
+        "could not resolve to a pullrequest",
+        "http 404",
+    ]) {
         PortError::new(PortErrorKind::NotFound, first_line(text))
             .with_hint("check the repository exists and you have access")
     } else if has(&["rate limit"]) {

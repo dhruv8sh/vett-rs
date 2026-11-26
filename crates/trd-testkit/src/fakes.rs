@@ -212,6 +212,7 @@ struct ForgeData {
     failures: HashMap<RepoSlug, PortError>,
     user: Option<String>,
     review_requests: Vec<ReviewRequest>,
+    pulls: Vec<ReviewRequest>,
     heads: HashMap<(RepoSlug, u64), String>,
     posted: Vec<(RepoSlug, u64, PostReview)>,
     fail_next_post: Option<PortError>,
@@ -246,6 +247,17 @@ impl FakeForge {
         data.review_requests
             .retain(|r| !(r.repo == request.repo && r.number == request.number));
         data.review_requests.push(request);
+    }
+    /// A PR the current user was not asked to review: only `pull_info` and `pr_head` know it.
+    pub fn add_pull(&self, request: ReviewRequest) {
+        let mut data = self.0.lock().unwrap();
+        data.heads.insert(
+            (request.repo.clone(), request.number),
+            request.head_sha.clone(),
+        );
+        data.pulls
+            .retain(|r| !(r.repo == request.repo && r.number == request.number));
+        data.pulls.push(request);
     }
     /// Moves the head `pr_head` reports (not the review request's `head_sha`).
     pub fn set_pr_head(&self, repo: &str, number: u64, sha: &str) {
@@ -323,6 +335,24 @@ impl Forge for FakeForge {
             .filter(|r| &r.repo == repo)
             .cloned()
             .collect())
+    }
+
+    async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.pulls
+            .iter()
+            .chain(&data.review_requests)
+            .find(|r| &r.repo == repo && r.number == number)
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("pull request {repo}#{number} not found"),
+                )
+            })
     }
 
     async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError> {

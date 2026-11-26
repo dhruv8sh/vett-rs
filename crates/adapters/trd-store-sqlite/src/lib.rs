@@ -11,9 +11,10 @@ use trd_core::Timestamp;
 use trd_core::build::{BuildJob, BuildPriority, BuildState};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, EventKind, NewEvent};
-use trd_core::ids::{BuildJobId, ProjectId, TaskId};
-use trd_core::ports::{BuildStore, Store, TaskStore};
+use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
+use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::{Project, RepoSlug};
+use trd_core::review::{Effort, ReviewDraft, ReviewRun, ReviewState};
 use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
 
 const MIGRATIONS: &[&str] = &[
@@ -71,6 +72,28 @@ CREATE TABLE builds (
     log          TEXT NOT NULL
 );
 CREATE INDEX builds_by_state ON builds (state, queued_at);
+",
+    r"
+CREATE TABLE reviews (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL,
+    title       TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    base_ref    TEXT NOT NULL,
+    head_sha    TEXT NOT NULL,
+    effort      TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    draft       TEXT,
+    reason      TEXT,
+    queued_at   TEXT NOT NULL,
+    started_at  TEXT,
+    finished_at TEXT,
+    posted_at   TEXT
+);
+CREATE INDEX reviews_by_state ON reviews (state, queued_at);
 ",
 ];
 
@@ -665,6 +688,169 @@ impl BuildStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(states.iter()), build_row)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
+                .collect()
+        })
+        .await
+    }
+}
+
+const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
+                              head_sha, effort, state, draft, reason, queued_at, started_at, \
+                              finished_at, posted_at";
+
+fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
+    let id: String = row.get(0)?;
+    let project: String = row.get(1)?;
+    let repo: String = row.get(2)?;
+    let number: i64 = row.get(3)?;
+    let title: String = row.get(4)?;
+    let author: String = row.get(5)?;
+    let url: String = row.get(6)?;
+    let base_ref: String = row.get(7)?;
+    let head_sha: String = row.get(8)?;
+    let effort: String = row.get(9)?;
+    let state: String = row.get(10)?;
+    let draft: Option<String> = row.get(11)?;
+    let reason: Option<String> = row.get(12)?;
+    let queued_at: String = row.get(13)?;
+    let started_at: Option<String> = row.get(14)?;
+    let finished_at: Option<String> = row.get(15)?;
+    let posted_at: Option<String> = row.get(16)?;
+    Ok((|| {
+        Ok(ReviewRun {
+            id: id.parse::<ReviewId>().map_err(corrupt)?,
+            project: project.parse::<ProjectId>().map_err(corrupt)?,
+            repo: repo.parse::<RepoSlug>().map_err(corrupt)?,
+            number: u64::try_from(number).map_err(corrupt)?,
+            title,
+            author,
+            url,
+            base_ref,
+            head_sha,
+            effort: Effort::parse(&effort)
+                .ok_or_else(|| corrupt(format!("review effort {effort}")))?,
+            state: ReviewState::parse(&state)
+                .ok_or_else(|| corrupt(format!("review state {state}")))?,
+            draft: draft
+                .map(|d| serde_json::from_str::<ReviewDraft>(&d).map_err(corrupt))
+                .transpose()?,
+            reason,
+            queued_at: queued_at.parse::<Timestamp>().map_err(corrupt)?,
+            started_at: opt_ts(started_at)?,
+            finished_at: opt_ts(finished_at)?,
+            posted_at: opt_ts(posted_at)?,
+        })
+    })())
+}
+
+fn draft_json(draft: Option<&ReviewDraft>) -> Result<Option<String>, PortError> {
+    draft
+        .map(|d| {
+            serde_json::to_string(d)
+                .map_err(|e| PortError::internal(format!("cannot encode review draft: {e}")))
+        })
+        .transpose()
+}
+
+#[async_trait]
+impl ReviewStore for SqliteStore {
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
+        let r = run.clone();
+        let draft = draft_json(r.draft.as_ref())?;
+        self.call(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+                ),
+                params![
+                    r.id.to_string(),
+                    r.project.to_string(),
+                    r.repo.to_string(),
+                    i64::try_from(r.number)
+                        .map_err(|_| PortError::internal("pull request number out of range"))?,
+                    r.title,
+                    r.author,
+                    r.url,
+                    r.base_ref,
+                    r.head_sha,
+                    r.effort.as_str(),
+                    r.state.as_str(),
+                    draft,
+                    r.reason,
+                    build_ts(r.queued_at),
+                    r.started_at.map(build_ts),
+                    r.finished_at.map(build_ts),
+                    r.posted_at.map(build_ts),
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
+        let r = run.clone();
+        let draft = draft_json(r.draft.as_ref())?;
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE reviews SET state = ?2, draft = ?3, reason = ?4, started_at = ?5, \
+                 finished_at = ?6, posted_at = ?7, head_sha = ?8 WHERE id = ?1",
+                params![
+                    r.id.to_string(),
+                    r.state.as_str(),
+                    draft,
+                    r.reason,
+                    r.started_at.map(build_ts),
+                    r.finished_at.map(build_ts),
+                    r.posted_at.map(build_ts),
+                    r.head_sha,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?
+                > 0)
+        })
+        .await
+    }
+
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("SELECT {REVIEW_COLUMNS} FROM reviews WHERE id = ?1"),
+                [id.to_string()],
+                review_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        let states: Vec<&'static str> = states.iter().map(|s| s.as_str()).collect();
+        self.call(move |c| {
+            let filter = if states.is_empty() {
+                String::new()
+            } else {
+                let marks = vec!["?"; states.len()].join(", ");
+                format!("WHERE state IN ({marks})")
+            };
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {REVIEW_COLUMNS} FROM reviews {filter} \
+                     ORDER BY queued_at DESC, id DESC LIMIT {limit}"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(states.iter()), review_row)
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
                 .collect()

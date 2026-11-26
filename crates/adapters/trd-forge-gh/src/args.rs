@@ -2,6 +2,7 @@
 
 use trd_core::forge::{ListQuery, StateFilter};
 use trd_core::project::RepoSlug;
+use trd_core::review::PostReview;
 
 pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,updatedAt";
 pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,url,updatedAt";
@@ -48,4 +49,71 @@ pub fn issue_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
         args.extend(["--assignee".into(), "@me".into()]);
     }
     args
+}
+
+pub const REVIEW_FIELDS: &str =
+    "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft";
+
+/// Open PRs that request the current user's review.
+pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
+    let mut args = base("pr", repo, 100, REVIEW_FIELDS);
+    args.extend([
+        "--state".into(),
+        "open".into(),
+        "--search".into(),
+        "review-requested:@me".into(),
+    ]);
+    args
+}
+
+pub fn pull_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        REVIEW_FIELDS.into(),
+    ]
+}
+
+pub fn pr_head_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "headRefOid".into(),
+    ]
+}
+
+/// The review body is sent on stdin (`--input -`); see [`post_review_body`].
+pub fn post_review_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{}/{}/pulls/{number}/reviews", repo.owner, repo.name),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ]
+}
+
+/// The JSON request body of GitHub's "create a review" endpoint.
+pub fn post_review_body(review: &PostReview) -> String {
+    serde_json::json!({
+        "commit_id": review.commit_id,
+        "event": review.event.github_event(),
+        "body": review.body,
+        "comments": review.comments.iter().map(|c| serde_json::json!({
+            "path": c.path,
+            "line": c.line,
+            "side": c.side.github(),
+            "body": c.body,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
 }

@@ -59,6 +59,9 @@ pub trait Forge: Send + Sync {
     /// Open pull requests in `repo` that request the current user's review (draft PRs
     /// included; `is_draft` tells them apart).
     async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError>;
+    /// Metadata of one pull request, whether or not the current user was asked to review it.
+    /// `NotFound` when it does not exist.
+    async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError>;
     /// The current head commit SHA of pull request `number`. `NotFound` when it does not exist.
     async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError>;
     /// Submits a review of pull request `number`; returns the review's web URL.

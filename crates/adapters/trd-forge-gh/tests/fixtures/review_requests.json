@@ -1,0 +1,24 @@
+[
+  {
+    "number": 31,
+    "title": "Add retry to the 🔁 fetcher",
+    "author": {"login": "octocat"},
+    "url": "https://github.com/acme/widget/pull/31",
+    "baseRefName": "main",
+    "headRefName": "feature/retry",
+    "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+    "updatedAt": "2026-11-20T10:30:00Z",
+    "isDraft": false
+  },
+  {
+    "number": 32,
+    "title": "WIP: rewrite",
+    "author": null,
+    "url": "https://github.com/acme/widget/pull/32",
+    "baseRefName": "release/1.x",
+    "headRefName": "wip",
+    "headRefOid": "fedcba9876543210fedcba9876543210fedcba98",
+    "updatedAt": "2026-11-21T08:00:00Z",
+    "isDraft": true
+  }
+]

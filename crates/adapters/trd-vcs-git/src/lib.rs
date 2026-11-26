@@ -11,6 +11,9 @@ use trd_core::ports::Vcs;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use trd_proc::{Cmd, ProcOutput};
 
+/// Fetching talks to the network.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 const MISSING_HINT: &str = "install git from https://git-scm.com/downloads";
 
 /// Variables that make git operate on a repository other than the one `-C` points at. The
@@ -38,6 +41,15 @@ impl GitVcs {
     }
 
     async fn git(&self, dir: &Path, args: &[&str]) -> Result<ProcOutput, PortError> {
+        self.git_timeout(dir, args, Duration::from_secs(15)).await
+    }
+
+    async fn git_timeout(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<ProcOutput, PortError> {
         GIT_REPO_ENV
             .iter()
             .fold(Cmd::new(&self.bin), Cmd::env_remove)
@@ -47,7 +59,7 @@ impl GitVcs {
             .arg("-C")
             .arg(dir)
             .args(args)
-            .timeout(Duration::from_secs(15))
+            .timeout(timeout)
             .missing_hint(MISSING_HINT)
             .output()
             .await
@@ -264,28 +276,124 @@ impl Vcs for GitVcs {
         }
     }
 
-    // TODO(M2r task 2): implement.
     async fn fetch_pr(
         &self,
-        _root: &Path,
-        _number: u64,
-        _base_ref: &str,
+        root: &Path,
+        number: u64,
+        base_ref: &str,
     ) -> Result<String, PortError> {
-        Err(PortError::internal(
-            "fetching pull requests is not implemented yet",
-        ))
+        // Git would read it as an option.
+        if base_ref.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("base `{base_ref}` cannot start with `-`"),
+            )
+            .with_hint("pass the name of the pull request's base branch"));
+        }
+        let full_base = format!("refs/heads/{base_ref}");
+        if !self
+            .git(root, &["check-ref-format", &full_base])
+            .await?
+            .success()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("`{base_ref}` is not a valid branch name"),
+            ));
+        }
+        let pr_ref = format!("refs/trd/pr/{number}");
+        let pr_spec = format!("+refs/pull/{number}/head:{pr_ref}");
+        let base_spec = format!("+{full_base}:refs/trd/base/{base_ref}");
+        let out = self
+            .git_timeout(
+                root,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    &pr_spec,
+                    &base_spec,
+                ],
+                FETCH_TIMEOUT,
+            )
+            .await?;
+        if !out.success() {
+            let stderr = out.stderr.trim();
+            let kind = if stderr.contains("couldn't find remote ref") {
+                PortErrorKind::NotFound
+            } else if stderr.contains("Could not resolve host")
+                || stderr.contains("unable to access")
+                || stderr.contains("Connection")
+            {
+                PortErrorKind::Unavailable
+            } else {
+                PortErrorKind::Internal
+            };
+            return Err(PortError::new(
+                kind,
+                format!("git fetch of pull request #{number} failed: {stderr}"),
+            ));
+        }
+        let commit = format!("{pr_ref}^{{commit}}");
+        let head = self.git(root, &["rev-parse", "--verify", &commit]).await?;
+        if head.success() {
+            Ok(head.stdout.trim().to_string())
+        } else {
+            Err(PortError::internal(format!(
+                "git rev-parse {pr_ref} failed: {}",
+                head.stderr.trim()
+            )))
+        }
     }
 
-    // TODO(M2r task 2): implement.
     async fn add_detached_worktree(
         &self,
-        _root: &Path,
-        _path: &Path,
-        _rev: &str,
+        root: &Path,
+        path: &Path,
+        rev: &str,
     ) -> Result<(), PortError> {
-        Err(PortError::internal(
-            "detached worktrees are not implemented yet",
-        ))
+        if rev.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("revision `{rev}` cannot start with `-`"),
+            ));
+        }
+        if std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some()) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists and is not empty", path.display()),
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", parent.display()))
+            })?;
+        }
+        let path = canonical_or_self(path);
+        let path_str = path_arg(&path)?;
+        let commit = format!("{rev}^{{commit}}");
+        if !self
+            .git(root, &["rev-parse", "--verify", "--quiet", &commit])
+            .await?
+            .success()
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("revision `{rev}` does not exist in {}", root.display()),
+            ));
+        }
+        let out = self
+            .git(root, &["worktree", "add", "-q", "--detach", path_str, rev])
+            .await?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(PortError::internal(format!(
+                "git worktree add failed: {}",
+                out.stderr.trim()
+            )))
+        }
     }
 }
 

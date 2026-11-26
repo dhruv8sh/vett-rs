@@ -200,3 +200,198 @@ async fn current_user_trims_output() {
     let gh = fake_gh(dir.path(), "echo octocat");
     assert_eq!(GhForge::new(gh).current_user().await.unwrap(), "octocat");
 }
+
+mod reviews {
+    use trd_core::review::{PostComment, PostReview, Side, Verdict};
+    use trd_forge_gh::args::{
+        post_review_args, post_review_body, pr_head_args, pull_info_args, review_requests_args,
+    };
+    use trd_forge_gh::parse::{
+        parse_pr_head, parse_pull_info, parse_review_requests, parse_review_url,
+    };
+
+    use super::*;
+
+    fn review() -> PostReview {
+        PostReview {
+            commit_id: "abc123".into(),
+            event: Verdict::RequestChanges,
+            body: "Two \"problems\"\nand a 🐛".into(),
+            comments: vec![
+                PostComment {
+                    path: "src/a.rs".into(),
+                    line: 3,
+                    side: Side::Right,
+                    body: "nit".into(),
+                },
+                PostComment {
+                    path: "src/b.rs".into(),
+                    line: 9,
+                    side: Side::Left,
+                    body: "old".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn review_request_args() {
+        assert_eq!(
+            review_requests_args(&repo()),
+            [
+                "pr",
+                "list",
+                "--repo",
+                "acme/widget",
+                "--limit",
+                "100",
+                "--json",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft",
+                "--state",
+                "open",
+                "--search",
+                "review-requested:@me",
+            ]
+        );
+    }
+
+    #[test]
+    fn view_args() {
+        assert_eq!(
+            pull_info_args(&repo(), 31),
+            [
+                "pr",
+                "view",
+                "31",
+                "--repo",
+                "acme/widget",
+                "--json",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft",
+            ]
+        );
+        assert_eq!(
+            pr_head_args(&repo(), 31),
+            [
+                "pr",
+                "view",
+                "31",
+                "--repo",
+                "acme/widget",
+                "--json",
+                "headRefOid"
+            ]
+        );
+    }
+
+    #[test]
+    fn post_args_and_body() {
+        assert_eq!(
+            post_review_args(&repo(), 31),
+            [
+                "api",
+                "repos/acme/widget/pulls/31/reviews",
+                "--method",
+                "POST",
+                "--input",
+                "-"
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&post_review_body(&review())).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "commit_id": "abc123",
+                "event": "REQUEST_CHANGES",
+                "body": "Two \"problems\"\nand a 🐛",
+                "comments": [
+                    {"path": "src/a.rs", "line": 3, "side": "RIGHT", "body": "nit"},
+                    {"path": "src/b.rs", "line": 9, "side": "LEFT", "body": "old"},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn parses_review_requests() {
+        let json = std::fs::read_to_string(fixture("review_requests.json")).unwrap();
+        let requests = parse_review_requests(&repo(), &json).unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = &requests[0];
+        assert_eq!(first.number, 31);
+        assert_eq!(first.author, "octocat");
+        assert_eq!(first.base_ref, "main");
+        assert_eq!(first.head_ref, "feature/retry");
+        assert_eq!(first.head_sha, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(first.updated_at.to_string(), "2026-11-20T10:30:00Z");
+        assert!(!first.is_draft);
+        assert_eq!(requests[1].author, "ghost");
+        assert!(requests[1].is_draft);
+        assert_eq!(requests[1].base_ref, "release/1.x");
+        assert_eq!(
+            parse_review_requests(&repo(), "nope").unwrap_err().kind,
+            PortErrorKind::Internal
+        );
+    }
+
+    #[test]
+    fn parses_single_pull_and_head_and_review_url() {
+        let json = std::fs::read_to_string(fixture("review_requests.json")).unwrap();
+        let one = serde_json::to_string(
+            &serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap()[0],
+        )
+        .unwrap();
+        let info = parse_pull_info(&repo(), &one).unwrap();
+        assert_eq!((info.number, info.repo), (31, repo()));
+        assert_eq!(
+            parse_pr_head(r#"{"headRefOid":"deadbeef"}"#).unwrap(),
+            "deadbeef"
+        );
+        assert_eq!(
+            parse_review_url(r#"{"id":1,"html_url":"https://github.com/acme/widget/pull/31#pullrequestreview-1"}"#)
+                .unwrap(),
+            "https://github.com/acme/widget/pull/31#pullrequestreview-1"
+        );
+        assert!(parse_review_url("{}").is_err());
+    }
+
+    #[tokio::test]
+    async fn post_review_sends_the_body_on_stdin_and_returns_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let stdin_file = dir.path().join("stdin");
+        let gh = fake_gh(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat > '{}'\necho '{{\"html_url\":\"https://github.com/acme/widget/pull/31#pullrequestreview-9\"}}'",
+                args_file.display(),
+                stdin_file.display()
+            ),
+        );
+        let url = GhForge::new(gh)
+            .post_review(&repo(), 31, &review())
+            .await
+            .unwrap();
+        assert_eq!(
+            url,
+            "https://github.com/acme/widget/pull/31#pullrequestreview-9"
+        );
+        let args = std::fs::read_to_string(args_file).unwrap();
+        assert!(args.contains("--input\n-\n"), "{args}");
+        let sent = std::fs::read_to_string(stdin_file).unwrap();
+        assert_eq!(sent, post_review_body(&review()));
+    }
+
+    #[tokio::test]
+    async fn review_requests_and_pr_head_run_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            &format!("cat '{}'", fixture("review_requests.json").display()),
+        );
+        let forge = GhForge::new(gh);
+        assert_eq!(forge.review_requests(&repo()).await.unwrap().len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "echo '{\"headRefOid\":\"cafe\"}'");
+        assert_eq!(GhForge::new(gh).pr_head(&repo(), 1).await.unwrap(), "cafe");
+    }
+}

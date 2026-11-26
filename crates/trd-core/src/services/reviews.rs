@@ -189,8 +189,8 @@ impl ReviewService {
         Ok(listing)
     }
 
-    /// Queues a review of each PR, which must be awaiting the current user's review
-    /// (`NotFound` otherwise). A PR whose current head already has a queued, running or
+    /// Queues a review of each PR (`NotFound` when it does not exist; it need not be awaiting
+    /// the current user's review). A PR whose current head already has a queued, running or
     /// drafted review returns that review instead of a new one. Emits `review.queued` for
     /// each new one. Results are in `items` order.
     pub async fn start(&self, start: StartReview) -> CoreResult<Vec<ReviewRun>> {
@@ -209,16 +209,20 @@ impl ReviewService {
                 slot.insert((project, requests));
             }
             let (project, requests) = &cache[&project_id];
-            let request = requests
-                .iter()
-                .find(|r| r.number == number)
-                .ok_or_else(|| CoreError::NotFound {
-                    what: format!(
-                        "pull request #{number} awaiting your review in {}",
-                        project.repo
-                    ),
-                })?;
-            targets.push((project.clone(), request.clone()));
+            let request = match requests.iter().find(|r| r.number == number) {
+                Some(request) => request.clone(),
+                // Not (or no longer) awaiting your review, e.g. already reviewed.
+                None => match self.forge.pull_info(&project.repo, number).await {
+                    Ok(request) => request,
+                    Err(e) if e.kind == PortErrorKind::NotFound => {
+                        return Err(CoreError::NotFound {
+                            what: format!("pull request #{number} in {}", project.repo),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            targets.push((project.clone(), request));
         }
         self.enqueue(targets, start.effort).await
     }
@@ -600,6 +604,7 @@ impl ReviewService {
         let mut run = self.get(id).await?;
         run.edit_draft(draft)?;
         self.save(&run).await?;
+        self.emit(EventKind::ReviewEdited, &run, None).await?;
         Ok(run)
     }
 
@@ -638,7 +643,17 @@ impl ReviewService {
             .post_review(&run.repo, run.number, &review)
             .await?;
         run.posted(self.clock.now())?;
-        self.save(&run).await?;
+        // The review is on GitHub now: one retry, then say so rather than let a second post
+        // happen.
+        if let Err(first) = self.save(&run).await
+            && let Err(second) = self.save(&run).await
+        {
+            return Err(PortError::internal(format!(
+                "the review WAS posted on GitHub ({url}) but trd could not record it \
+                 ({second}; first attempt: {first}); do not post it again"
+            ))
+            .into());
+        }
         self.emit(EventKind::ReviewPosted, &run, Some(&url)).await?;
         Ok(run)
     }

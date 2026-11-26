@@ -31,8 +31,11 @@ impl GhForge {
     }
 
     async fn gh(&self, args: Vec<String>) -> Result<String, PortError> {
-        let out = Cmd::new(&self.bin)
-            .args(args)
+        self.run(Cmd::new(&self.bin).args(args)).await
+    }
+
+    async fn run(&self, cmd: Cmd) -> Result<String, PortError> {
+        let out = cmd
             .timeout(self.timeout)
             .missing_hint(MISSING_HINT)
             .output()
@@ -81,29 +84,34 @@ impl Forge for GhForge {
         Ok(out.trim().to_string())
     }
 
-    // TODO(M2r task 2): implement.
-    async fn review_requests(&self, _repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
-        Err(PortError::internal(
-            "review requests are not implemented yet",
-        ))
+    async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
+        let json = self.gh(args::review_requests_args(repo)).await?;
+        parse::parse_review_requests(repo, &json)
     }
 
-    // TODO(M2r task 2): implement.
-    async fn pr_head(&self, _repo: &RepoSlug, _number: u64) -> Result<String, PortError> {
-        Err(PortError::internal(
-            "pull request heads are not implemented yet",
-        ))
+    async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError> {
+        let json = self.gh(args::pull_info_args(repo, number)).await?;
+        parse::parse_pull_info(repo, &json)
     }
 
-    // TODO(M2r task 2): implement.
+    async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError> {
+        let json = self.gh(args::pr_head_args(repo, number)).await?;
+        parse::parse_pr_head(&json)
+    }
+
     async fn post_review(
         &self,
-        _repo: &RepoSlug,
-        _number: u64,
-        _review: &PostReview,
+        repo: &RepoSlug,
+        number: u64,
+        review: &PostReview,
     ) -> Result<String, PortError> {
-        Err(PortError::internal(
-            "posting reviews is not implemented yet",
-        ))
+        let out = self
+            .run(
+                Cmd::new(&self.bin)
+                    .args(args::post_review_args(repo, number))
+                    .stdin(args::post_review_body(review)),
+            )
+            .await?;
+        parse::parse_review_url(&out)
     }
 }
