@@ -1,6 +1,8 @@
 //! Overlays drawn on top of a view: a generic modal frame, a y/n confirm dialog and a
 //! one-of-n picker. They hold only display state; what a choice does is up to the caller.
 
+use std::cell::Cell;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
@@ -43,8 +45,82 @@ pub fn render_modal<'a>(
     );
 }
 
+/// Hard-wraps `line` to `width` characters (an empty line stays one line).
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars
+        .chunks(width.max(1))
+        .map(|c| c.iter().collect())
+        .collect()
+}
+
+/// Draws `lines` in a centred, bordered box that fits the screen. Lines are wrapped first so
+/// the height is exact; what does not fit scrolls (`scroll` is the first shown line, clamped)
+/// and the border says so. `hint` sits in the bottom border, so it is never cut off. Returns
+/// the largest useful scroll offset.
+fn render_scrolling(
+    frame: &mut Frame,
+    title: Line<'_>,
+    lines: &[String],
+    hint: Line<'_>,
+    border: Style,
+    scroll: u16,
+) -> u16 {
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(8).clamp(20, 100);
+    let inner = usize::from(width.saturating_sub(2));
+    let wrapped: Vec<String> = lines.iter().flat_map(|l| wrap(l, inner)).collect();
+    let total = u16::try_from(wrapped.len()).unwrap_or(u16::MAX);
+    let height = total
+        .saturating_add(2)
+        .min(screen.height.saturating_sub(2).max(3));
+    let visible = height.saturating_sub(2).max(1);
+    let max_scroll = total.saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+    let area = centered(screen, width, height);
+    frame.render_widget(Clear, area);
+    let mut block = Block::bordered()
+        .title(title)
+        .title_bottom(hint)
+        .border_style(border);
+    if max_scroll > 0 {
+        let last = (scroll + visible).min(total);
+        block = block.title_bottom(
+            Line::from(format!(" {}-{last}/{total} j/k ", scroll + 1)).right_aligned(),
+        );
+    }
+    let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
+    frame.render_widget(Paragraph::new(text).block(block).scroll((scroll, 0)), area);
+    max_scroll
+}
+
+/// A scroll position over a modal's lines; the largest offset is learnt when drawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scroll {
+    pub offset: u16,
+    max: Cell<u16>,
+}
+
+impl Scroll {
+    pub fn nav(&mut self, nav: Nav) {
+        let max = self.max.get();
+        self.offset = match nav {
+            Nav::Up => self.offset.saturating_sub(1),
+            Nav::Down => self.offset.saturating_add(1),
+            Nav::PageUp => self.offset.saturating_sub(10),
+            Nav::PageDown => self.offset.saturating_add(10),
+            Nav::Top => 0,
+            Nav::Bottom => max,
+        }
+        .min(max);
+    }
+}
+
 /// "Are you sure?" with the exact consequences listed. `y` (or another [`key`](Self::key))
-/// confirms, `n`/`esc` cancels.
+/// confirms, `n`/`esc` cancels; j/k and pgup/pgdn scroll a list longer than the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmDialog {
     pub title: String,
@@ -54,6 +130,7 @@ pub struct ConfirmDialog {
     pub key: char,
     /// What confirming does, shown next to the key.
     pub key_label: String,
+    pub scroll: Scroll,
 }
 
 impl ConfirmDialog {
@@ -63,6 +140,7 @@ impl ConfirmDialog {
             lines,
             key: 'y',
             key_label: "confirm".to_string(),
+            scroll: Scroll::default(),
         }
     }
 
@@ -80,16 +158,22 @@ impl ConfirmDialog {
     }
 
     pub fn render(&self, frame: &mut Frame) {
-        let mut text: Vec<Line> = self.lines.iter().map(|l| Line::from(l.as_str())).collect();
-        text.push(Line::default());
-        text.push(Line::from(vec![
+        let hint = Line::from(vec![
+            " ".into(),
             self.key.to_string().bold().green(),
             format!(" {}   ", self.key_label).into(),
             "n".bold().red(),
-            "/esc cancel".into(),
-        ]));
-        let width = frame.area().width.saturating_sub(8).clamp(20, 100);
-        render_modal(frame, format!(" {} ", self.title), text, width);
+            "/esc cancel ".into(),
+        ]);
+        let max = render_scrolling(
+            frame,
+            Line::from(format!(" {} ", self.title)),
+            &self.lines,
+            hint,
+            Style::new().yellow(),
+            self.scroll.offset,
+        );
+        self.scroll.max.set(max);
     }
 }
 
@@ -99,6 +183,7 @@ impl ConfirmDialog {
 pub struct Notice {
     pub title: String,
     pub lines: Vec<String>,
+    pub scroll: Scroll,
 }
 
 impl Notice {
@@ -106,26 +191,20 @@ impl Notice {
         Self {
             title: title.into(),
             lines,
+            scroll: Scroll::default(),
         }
     }
 
     pub fn render(&self, frame: &mut Frame) {
-        let mut text: Vec<Line> = self.lines.iter().map(|l| Line::from(l.as_str())).collect();
-        text.push(Line::default());
-        text.push(Line::from("enter/esc close".dim()));
-        let width = frame.area().width.saturating_sub(8).clamp(20, 100);
-        let height = u16::try_from(text.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(2);
-        let area = centered(frame.area(), width, height);
-        frame.render_widget(Clear, area);
-        let block = Block::bordered()
-            .title(format!(" {} ", self.title).bold())
-            .border_style(Style::new().red().bold());
-        frame.render_widget(
-            Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
-            area,
+        let max = render_scrolling(
+            frame,
+            Line::from(format!(" {} ", self.title).bold()),
+            &self.lines,
+            Line::from(" enter/esc close ".dim()),
+            Style::new().red().bold(),
+            self.scroll.offset,
         );
+        self.scroll.max.set(max);
     }
 }
 
@@ -190,5 +269,53 @@ impl Picker {
             .highlight_symbol("› ");
         let mut state = ListState::default().with_selected(self.chosen());
         frame.render_stateful_widget(list, area, &mut state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn screen(dialog: &ConfirmDialog, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| dialog.render(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn a_long_dialog_scrolls_and_keeps_its_keys_visible() {
+        let lines: Vec<String> = (1..=40).map(|i| format!("comment {i:02}")).collect();
+        let mut dialog = ConfirmDialog::new("Post?", lines);
+        let first = screen(&dialog, 60, 20);
+        assert!(first.contains("comment 01"), "{first}");
+        assert!(!first.contains("comment 40"));
+        assert!(first.contains("y confirm"), "{first}");
+        assert!(first.contains("1-16/40 j/k"), "{first}");
+        dialog.scroll.nav(Nav::Bottom);
+        let last = screen(&dialog, 60, 20);
+        assert!(last.contains("comment 40"), "{last}");
+        assert!(last.contains("y confirm"));
+        // Scrolling never runs past the end.
+        dialog.scroll.nav(Nav::PageDown);
+        assert_eq!(screen(&dialog, 60, 20), last);
+    }
+
+    #[test]
+    fn wrapped_lines_count_towards_the_height() {
+        let long = "x".repeat(150);
+        let dialog = ConfirmDialog::new("t", vec![long, "end".into()]);
+        let out = screen(&dialog, 60, 30);
+        assert!(out.contains("end"), "{out}");
+        assert!(!out.contains("j/k"), "fits: {out}");
     }
 }

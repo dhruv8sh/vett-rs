@@ -234,6 +234,7 @@ impl App {
 /// Applies `msg` to `app` and returns what the runtime should do next.
 pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
     let mut effects = handle(app, msg);
+    views::remember(app);
     if !app.quit {
         effects.extend(poll(app));
     }
@@ -311,6 +312,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             reviews::on_save_failed(app, &id, &error);
             Vec::new()
         }
+        Msg::ReviewsStartFailed { error } => {
+            reviews::on_start_failed(app, &error);
+            Vec::new()
+        }
         Msg::ReviewPostFailed {
             id,
             allow_stale,
@@ -318,7 +323,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             error,
         } => reviews::on_post_failed(app, &id, allow_stale, expected, &error),
         Msg::Failed { what, error } => {
-            app.error(format!("{what}: {error}"));
+            app.error(format!("{what}: {}", crate::msg::describe(&error)));
             Vec::new()
         }
         Msg::Resumed { tag, result } => match result {
@@ -328,8 +333,8 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
-        Msg::Edited { tag, result } => match result {
-            Ok(text) => views::on_edited(app, &tag, &text),
+        Msg::Edited { target, result } => match result {
+            Ok(text) => views::on_edited(app, &target, &text),
             Err(e) => {
                 app.error(e);
                 Vec::new()
@@ -419,6 +424,10 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
             KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => Vec::new(),
             _ => {
+                let mut dialog = dialog;
+                if let Some(nav) = nav_of(key) {
+                    dialog.scroll.nav(nav);
+                }
                 app.modal = Some(Modal::Confirm { dialog, on_yes });
                 Vec::new()
             }
@@ -440,8 +449,11 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 Vec::new()
             }
         },
-        Modal::Notice(notice) => {
+        Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                if let Some(nav) = nav_of(key) {
+                    notice.scroll.nav(nav);
+                }
                 app.modal = Some(Modal::Notice(notice));
             }
             Vec::new()
@@ -457,6 +469,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             vec![Effect::CancelBuild { id }]
         }
         Action::StartReviews { prs, effort } => {
+            app.reviews.starting = true;
             app.info(format!(
                 "starting {} review(s) at {effort} effort…",
                 prs.len()
@@ -640,7 +653,10 @@ mod tests {
         update(
             &mut app,
             Msg::Edited {
-                tag: "x".into(),
+                target: crate::effect::EditTarget::ReviewSummary {
+                    review_id: "x".into(),
+                    session: 0,
+                },
                 result: Err("editor exited with 1".into()),
             },
         );

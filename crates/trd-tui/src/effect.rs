@@ -14,7 +14,7 @@ pub enum Effect {
     /// Answered with `Msg::Done(Done::BuildCancelled)` or `Msg::Failed`.
     CancelBuild { id: String },
     /// One bulk `start_reviews` call at `effort`; answered with
-    /// `Msg::Done(Done::ReviewsStarted)` or `Msg::Failed`.
+    /// `Msg::Done(Done::ReviewsStarted)` or `Msg::ReviewsStartFailed`.
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: String,
@@ -45,10 +45,25 @@ pub enum Effect {
     },
     /// Write `initial` to a temporary file named `*{suffix}`, open it in `$VISUAL`/`$EDITOR`
     /// (default `vi`) with the TUI suspended, and read it back. Answered with
-    /// `Msg::Edited { tag, .. }`.
+    /// `Msg::Edited { target, .. }`.
     Edit {
         initial: String,
         suffix: String,
-        tag: String,
+        target: EditTarget,
     },
+}
+
+/// What an [`Effect::Edit`] edits, so its result is applied to exactly that place, and only
+/// while the same editor session is still open (messages that arrived during the edit are
+/// handled before the result).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditTarget {
+    /// Comment `index` of the draft of `review_id`, in draft editor session `session`.
+    ReviewComment {
+        review_id: String,
+        session: u64,
+        index: usize,
+    },
+    /// The summary of the draft of `review_id`, in draft editor session `session`.
+    ReviewSummary { review_id: String, session: u64 },
 }

@@ -93,10 +93,10 @@ fn draw_help(app: &App, frame: &mut Frame) {
         ])
     };
     lines.extend(GLOBAL_KEYS.iter().map(row));
-    let view_keys = views::keys(app.view);
+    let (heading, view_keys) = views::keys(app);
     if !view_keys.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(app.view.title().to_string().bold()));
+        lines.push(Line::from(heading.to_string().bold()));
         lines.extend(view_keys.iter().map(row));
     }
     lines.push(Line::default());

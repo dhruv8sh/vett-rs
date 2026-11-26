@@ -6,12 +6,13 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream, KeyEventKind};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use trd_api::{
-    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ListDto, ListParams,
-    PullRequestDto, ReviewListParams, ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam,
-    StatusDto, TaskDto, TaskQuery, routes,
+    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
+    ListDto, ListParams, PullRequestDto, ReviewListParams, ReviewLogParams, ScopeParam,
+    StartReviewsRequest, StateParam, StatusDto, TaskDto, TaskQuery, routes,
 };
 use trd_client::{Client, ClientError, Since};
 
@@ -32,17 +33,56 @@ const REVIEW_LIMIT: u32 = 100;
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
 /// and always gives it back, on errors and panics too.
 pub async fn run(client: Client) -> anyhow::Result<()> {
+    let mut signals = Signals::new()?;
     let mut guard = TerminalGuard::new()?;
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let sse = tokio::spawn(sse_loop(client.clone(), tx.clone()));
-    let result = event_loop(&mut guard, &client, &tx, &mut rx).await;
+    let result = event_loop(&mut guard, &mut signals, &client, &tx, &mut rx).await;
     sse.abort();
     drop(guard);
     result
 }
 
+/// Signals that would otherwise kill trd without restoring the terminal. SIGTERM, SIGHUP and
+/// SIGQUIT (and a SIGINT sent from outside; Ctrl-C itself is a key in raw mode) end the loop
+/// normally, so the terminal guard restores the terminal. While an editor or other command
+/// runs on the real terminal, a Ctrl-C there sends SIGINT to trd too: it is swallowed.
+struct Signals {
+    term: Signal,
+    hup: Signal,
+    quit: Signal,
+    int: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+            quit: signal(SignalKind::quit())?,
+            int: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    /// Resolves when one of the signals arrives.
+    async fn any(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.hup.recv() => {}
+            _ = self.quit.recv() => {}
+            _ = self.int.recv() => {}
+        }
+    }
+
+    /// Forgets SIGINTs received while a command ran on the terminal (they were meant for it).
+    fn drop_interrupts(&mut self) {
+        while let Some(Some(())) = self.int.recv().now_or_never() {}
+    }
+}
+
 async fn event_loop(
     guard: &mut TerminalGuard,
+    signals: &mut Signals,
     client: &Client,
     tx: &UnboundedSender<Msg>,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
@@ -60,6 +100,7 @@ async fn event_loop(
                     drop(keys);
                     guard.suspend();
                     let result = run_interactive(&program, &args).await;
+                    signals.drop_interrupts();
                     guard.resume()?;
                     keys = EventStream::new();
                     let _ = tx.send(Msg::Resumed { tag, result });
@@ -67,14 +108,15 @@ async fn event_loop(
                 Effect::Edit {
                     initial,
                     suffix,
-                    tag,
+                    target,
                 } => {
                     drop(keys);
                     guard.suspend();
                     let result = edit(&initial, &suffix).await;
+                    signals.drop_interrupts();
                     guard.resume()?;
                     keys = EventStream::new();
-                    let _ = tx.send(Msg::Edited { tag, result });
+                    let _ = tx.send(Msg::Edited { target, result });
                 }
                 other => spawn_effect(client.clone(), tx.clone(), other),
             }
@@ -89,6 +131,7 @@ async fn event_loop(
             },
             _ = tick.tick() => Msg::Tick { now: Instant::now(), wall: jiff::Timestamp::now() },
             Some(msg) = rx.recv() => msg,
+            () = signals.any() => return Ok(()),
         };
         pending = update(&mut app, msg);
         if app.quit {
@@ -105,12 +148,46 @@ fn error_text(e: &ClientError) -> String {
     }
 }
 
+/// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
+/// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
 fn spawn_effect(client: Client, tx: UnboundedSender<Msg>, effect: Effect) {
+    let what = format!("internal error while running {}", effect_name(&effect));
+    let task = tokio::spawn(async move { execute(&client, effect).await });
     tokio::spawn(async move {
-        if let Some(msg) = execute(&client, effect).await {
+        let msg = match task.await {
+            Ok(msg) => msg,
+            Err(e) if e.is_panic() => Some(Msg::Failed {
+                what,
+                error: ErrorBody::internal(panic_text(e.into_panic().as_ref())),
+            }),
+            Err(_) => None,
+        };
+        if let Some(msg) = msg {
             let _ = tx.send(msg);
         }
     });
+}
+
+fn effect_name(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Fetch(_) => "a fetch",
+        Effect::FetchBuildLog { .. } | Effect::FetchReviewLog { .. } => "a log read",
+        Effect::CancelBuild { .. } => "a build cancel",
+        Effect::StartReviews { .. } => "a review start",
+        Effect::CancelReview { .. } => "a review cancel",
+        Effect::SaveDraft { .. } => "a draft save",
+        Effect::PostReview { .. } => "a review post",
+        Effect::OpenUrl(_) => "a browser open",
+        Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_string())
 }
 
 /// Runs one non-terminal effect and returns the message answering it, if any.
@@ -147,7 +224,7 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
                 Ok(build) => Msg::Done(Done::BuildCancelled(Box::new(build))),
                 Err(e) => Msg::Failed {
                     what: "cannot cancel the build".to_string(),
-                    error: error_text(&e),
+                    error: e.body(),
                 },
             }
         }
@@ -160,12 +237,12 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
                 what: format!("cannot open {url}"),
-                error,
+                error: ErrorBody::new(ErrorCode::Unavailable, error),
             },
         },
-        Effect::Suspend { tag, .. } | Effect::Edit { tag, .. } => Msg::Failed {
-            what: format!("internal: {tag}"),
-            error: "terminal effects run on the main loop".to_string(),
+        terminal @ (Effect::Suspend { .. } | Effect::Edit { .. }) => Msg::Failed {
+            what: format!("internal: {terminal:?}"),
+            error: ErrorBody::internal("terminal effects run on the main loop"),
         },
     })
 }
@@ -182,10 +259,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             };
             match client.start_reviews(&request).await {
                 Ok(runs) => Msg::Done(Done::ReviewsStarted { runs, requested_at }),
-                Err(e) => Msg::Failed {
-                    what: "cannot start the reviews".to_string(),
-                    error: error_text(&e),
-                },
+                Err(e) => Msg::ReviewsStartFailed { error: e.body() },
             }
         }
         Effect::CancelReview { id } => {
@@ -196,7 +270,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
                 Ok(run) => Msg::Done(Done::ReviewCancelled(Box::new(run))),
                 Err(e) => Msg::Failed {
                     what: "cannot cancel the review".to_string(),
-                    error: error_text(&e),
+                    error: e.body(),
                 },
             }
         }
@@ -214,7 +288,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             Ok(run) => Msg::Done(Done::DraftSaved(Box::new(run))),
             Err(e) => Msg::DraftSaveFailed {
                 id,
-                error: error_text(&e),
+                error: e.body(),
             },
         },
         Effect::PostReview {
@@ -235,7 +309,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
         },
         other => Msg::Failed {
             what: format!("internal: {other:?}"),
-            error: "not a review effect".to_string(),
+            error: ErrorBody::internal("not a review effect"),
         },
     }
 }

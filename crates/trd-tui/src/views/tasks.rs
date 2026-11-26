@@ -28,8 +28,20 @@ pub fn nav(app: &mut App, nav: Nav) {
 }
 
 pub fn on_loaded(app: &mut App) {
-    let len = len(app);
-    app.tasks.sel.clamp(len);
+    let tasks = app.data.tasks.as_deref().unwrap_or_default();
+    let keys: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    app.tasks.sel.follow(&keys);
+}
+
+/// Remembers the highlighted task so a refetch keeps the cursor on it.
+pub fn remember(app: &mut App) {
+    let tasks = app.data.tasks.as_deref().unwrap_or_default();
+    let key = app
+        .tasks
+        .sel
+        .selected(tasks.len())
+        .map(|i| tasks[i].id.clone());
+    app.tasks.sel.remember(key.as_deref());
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {

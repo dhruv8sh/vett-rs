@@ -19,7 +19,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use crate::app::{App, ViewId};
-use crate::effect::Effect;
+use crate::effect::{EditTarget, Effect};
 use crate::msg::Resource;
 use crate::widgets::Nav;
 
@@ -34,8 +34,17 @@ pub fn shown(view: ViewId) -> &'static [Resource] {
     }
 }
 
-/// `(key, what it does)` for the help overlay.
-pub fn keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
+/// `(key, what it does)` for the help overlay, for the view's current mode, with a heading.
+pub fn keys(app: &App) -> (&'static str, &'static [(&'static str, &'static str)]) {
+    match app.view {
+        ViewId::Reviews if app.reviews.editor.is_some() => {
+            ("Reviews: draft editor", reviews::EDITOR_KEYS)
+        }
+        view => (view.title(), view_keys(view)),
+    }
+}
+
+fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
     match view {
         ViewId::Dashboard => dashboard::KEYS,
         ViewId::Reviews => reviews::KEYS,
@@ -76,6 +85,15 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
     reviews::on_loaded(app, resource);
 }
 
+/// Lets every list remember its highlighted row (after each message), so the next refetch
+/// keeps the cursor on that row.
+pub fn remember(app: &mut App) {
+    builds::remember(app);
+    prs::remember(app);
+    tasks::remember(app);
+    reviews::remember(app);
+}
+
 /// Per-view polling after every message (e.g. the selected build's log).
 pub fn poll(app: &mut App) -> Vec<Effect> {
     match app.view {
@@ -90,9 +108,13 @@ pub fn on_resumed(app: &mut App, tag: &str) -> Vec<Effect> {
     reviews::on_resumed(app, tag)
 }
 
-/// An `Effect::Edit` with this `tag` returned `text`.
-pub fn on_edited(app: &mut App, tag: &str, text: &str) -> Vec<Effect> {
-    reviews::on_edited(app, tag, text)
+/// An `Effect::Edit` of `target` returned `text`.
+pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> {
+    match target {
+        EditTarget::ReviewComment { .. } | EditTarget::ReviewSummary { .. } => {
+            reviews::on_edited(app, target, text)
+        }
+    }
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {

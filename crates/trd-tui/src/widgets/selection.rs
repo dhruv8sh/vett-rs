@@ -16,11 +16,15 @@ pub enum Nav {
 const PAGE: usize = 10;
 
 /// The cursor of a list plus the keys of its checked rows. Rows are identified by a stable
-/// key (an id) so checks survive refetches; the cursor is an index, clamped to the length.
+/// key (an id) so checks survive refetches. The cursor is an index, but it also remembers the
+/// key of its row ([`remember`](Self::remember)), so after a refetch [`follow`](Self::follow)
+/// puts it back on the same row wherever that row moved; only a vanished row falls back to
+/// clamping.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListSelection {
     cursor: usize,
     checked: BTreeSet<String>,
+    anchor: Option<String>,
 }
 
 impl ListSelection {
@@ -53,6 +57,28 @@ impl ListSelection {
     /// Keeps the cursor inside a list of `len` rows (call after the rows change).
     pub fn clamp(&mut self, len: usize) {
         self.cursor = self.cursor.min(len.saturating_sub(1));
+    }
+
+    /// Records the key of the row under the cursor (`None`: no row).
+    pub fn remember(&mut self, key: Option<&str>) {
+        if self.anchor.as_deref() != key {
+            self.anchor = key.map(str::to_string);
+        }
+    }
+
+    /// The rows changed to `keys`: moves the cursor to the remembered row, or clamps it if
+    /// that row is gone, and remembers the row it lands on.
+    pub fn follow(&mut self, keys: &[&str]) {
+        match self
+            .anchor
+            .as_deref()
+            .and_then(|a| keys.iter().position(|k| *k == a))
+        {
+            Some(i) => self.cursor = i,
+            None => self.clamp(keys.len()),
+        }
+        let key = keys.get(self.cursor).copied();
+        self.remember(key);
     }
 
     pub fn is_checked(&self, key: &str) -> bool {
@@ -125,6 +151,22 @@ mod tests {
         assert_eq!(s.selected(0), None);
         s.nav(Nav::PageDown, 25);
         assert_eq!(s.cursor(), 10);
+    }
+
+    #[test]
+    fn cursor_follows_its_row_and_clamps_when_it_is_gone() {
+        let mut s = ListSelection::default();
+        s.follow(&["a", "b", "c"]);
+        s.set_cursor(1, 3);
+        s.remember(Some("b"));
+        s.follow(&["new", "a", "b", "c"]);
+        assert_eq!(s.cursor(), 2);
+        s.follow(&["new", "a", "c"]);
+        assert_eq!(s.cursor(), 2, "gone: clamped, now on c");
+        s.follow(&["x", "c"]);
+        assert_eq!(s.cursor(), 1);
+        s.follow(&[]);
+        assert_eq!(s.selected(0), None);
     }
 
     #[test]

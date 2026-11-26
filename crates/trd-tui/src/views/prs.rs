@@ -82,9 +82,31 @@ pub fn nav(app: &mut App, nav: Nav) {
     app.prs.sel.nav(nav, len);
 }
 
+impl Entry<'_> {
+    /// A stable key for the cursor.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Mine(pr) => format!("mine {}", pr.url),
+            Self::Requested(r) => format!("requested {}", r.url),
+        }
+    }
+}
+
 pub fn on_loaded(app: &mut App) {
-    let len = entries(&app.data).len();
-    app.prs.sel.clamp(len);
+    let keys: Vec<String> = entries(&app.data).iter().map(Entry::key).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    app.prs.sel.follow(&keys);
+}
+
+/// Remembers the highlighted PR so a refetch keeps the cursor on it.
+pub fn remember(app: &mut App) {
+    let entries = entries(&app.data);
+    let key = app
+        .prs
+        .sel
+        .selected(entries.len())
+        .map(|i| entries[i].key());
+    app.prs.sel.remember(key.as_deref());
 }
 
 fn title(name: &str, list: Option<&ListDto<impl Sized>>) -> String {

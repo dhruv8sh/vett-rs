@@ -24,6 +24,8 @@ pub const KEYS: &[(&str, &str)] = &[("c", "cancel the selected build (asks first
 const LOG_POLL: Duration = Duration::from_secs(1);
 /// Keep at most this much of a log in memory (the tail).
 const LOG_KEEP: usize = 256 * 1024;
+/// Characters of one log line drawn (the rest would be off screen anyway).
+const LINE_MAX: usize = 1000;
 
 #[derive(Debug, Default)]
 pub struct BuildsState {
@@ -98,11 +100,20 @@ impl LogTail {
         self.text.push_str(data);
         if self.text.len() > LOG_KEEP {
             let cut = self.text.len() - LOG_KEEP;
-            // A newline byte is always a char boundary.
+            // Cut after the first newline past `cut` (a newline byte is always a char
+            // boundary); with none (one huge line, `\r` progress bars), at the first char
+            // boundary, so the tail is kept rather than the whole buffer dropped.
             let start = self.text.as_bytes()[cut..]
                 .iter()
                 .position(|b| *b == b'\n')
-                .map_or(self.text.len(), |i| cut + i + 1);
+                .map_or_else(
+                    || {
+                        (cut..=self.text.len())
+                            .find(|i| self.text.is_char_boundary(*i))
+                            .unwrap_or(cut)
+                    },
+                    |i| cut + i + 1,
+                );
             self.text.drain(..start);
         }
     }
@@ -172,8 +183,14 @@ pub fn nav(app: &mut App, nav: Nav) {
 }
 
 pub fn on_loaded(app: &mut App) {
-    let len = ordered(&app.data).len();
-    app.builds.sel.clamp(len);
+    let keys: Vec<&str> = ordered(&app.data).iter().map(|b| b.id.as_str()).collect();
+    app.builds.sel.follow(&keys);
+}
+
+/// Remembers the highlighted build so a refetch keeps the cursor on it.
+pub fn remember(app: &mut App) {
+    let key = selected(app).map(|b| b.id.clone());
+    app.builds.sel.remember(key.as_deref());
 }
 
 /// Follows the selection with the log tail and asks for the next chunk when due.
@@ -312,7 +329,7 @@ pub(crate) fn draw_log_tail(log: &LogTail, frame: &mut Frame, area: Rect) {
     let clean = fmt::sanitize(&log.text);
     let mut lines: Vec<Line> = fmt::tail_lines(&clean, height)
         .into_iter()
-        .map(|l| Line::from(l.to_string()))
+        .map(|l| Line::from(l.chars().take(LINE_MAX).collect::<String>()))
         .collect();
     if let Some(e) = &log.error {
         lines.push(Line::from(format!("cannot read the log: {e}").red()));
@@ -373,6 +390,28 @@ mod tests {
             Msg::Loaded(Loaded::Builds(vec![build("a", "running")])),
         );
         assert_eq!(app.builds.sel.cursor(), 0);
+    }
+
+    #[test]
+    fn a_huge_line_without_newlines_keeps_its_tail() {
+        let mut log = LogTail::new("b");
+        log.append("start\n");
+        log.append(&"é".repeat(LOG_KEEP)); // 2 bytes each, no newline
+        assert!(log.text.len() <= LOG_KEEP + 1, "{}", log.text.len());
+        assert!(log.text.len() >= LOG_KEEP - 1);
+        assert!(log.text.ends_with('é'));
+        assert!(!log.text.contains("start"));
+    }
+
+    #[test]
+    fn cursor_stays_on_its_build_when_one_is_queued_above() {
+        let mut app = on_builds();
+        update(&mut app, key('G'));
+        assert_eq!(selected(&app).unwrap().short_id, "fin00003");
+        let mut list = builds();
+        list.insert(0, build("new00004", "queued"));
+        update(&mut app, Msg::Loaded(Loaded::Builds(list)));
+        assert_eq!(selected(&app).unwrap().short_id, "fin00003");
     }
 
     #[test]

@@ -4,6 +4,8 @@
 use std::time::Instant;
 
 use crossterm::event::KeyEvent;
+
+use crate::effect::EditTarget;
 use trd_api::{
     BuildDto, BuildLogDto, ErrorBody, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto,
     ReviewLogDto, ReviewRequestDto, StatusDto, TaskDto,
@@ -103,6 +105,14 @@ pub enum Connection {
     },
 }
 
+/// `message (hint)` of a daemon error, for the status line.
+pub fn describe(error: &ErrorBody) -> String {
+    match &error.hint {
+        Some(hint) => format!("{} ({hint})", error.message),
+        None => error.message.clone(),
+    }
+}
+
 /// The outcome of a mutating [`Effect`](crate::effect::Effect).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Done {
@@ -151,7 +161,10 @@ pub enum Msg {
     },
     DraftSaveFailed {
         id: String,
-        error: String,
+        error: ErrorBody,
+    },
+    ReviewsStartFailed {
+        error: ErrorBody,
     },
     /// Posting failed; carries the attempt so a stale-head refusal can be retried with
     /// `allow_stale`.
@@ -165,7 +178,7 @@ pub enum Msg {
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {
         what: String,
-        error: String,
+        error: ErrorBody,
     },
     /// An [`Effect::Suspend`](crate::effect::Effect::Suspend) command finished.
     Resumed {
@@ -175,7 +188,7 @@ pub enum Msg {
     /// An [`Effect::Edit`](crate::effect::Effect::Edit) finished: the edited text, or why
     /// there is none (editor failed, file unreadable).
     Edited {
-        tag: String,
+        target: EditTarget,
         result: Result<String, String>,
     },
 }
