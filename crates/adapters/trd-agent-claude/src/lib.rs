@@ -67,6 +67,7 @@ const STDERR_TAIL_LINES: usize = 20;
 pub struct ClaudeReviewAgent {
     binary: PathBuf,
     diff_timeout: Duration,
+    user_settings: bool,
 }
 
 impl ClaudeReviewAgent {
@@ -74,7 +75,18 @@ impl ClaudeReviewAgent {
         Self {
             binary,
             diff_timeout: DIFF_TIMEOUT,
+            user_settings: false,
         }
+    }
+
+    /// Whether claude loads the user's own settings file (`~/.claude/settings.json`). Off by
+    /// default: its allow rules (a bare `Read`, `additionalDirectories`) would let the agent
+    /// read beyond the checkout. On for setups that need its `env` or `apiKeyHelper` (e.g.
+    /// Bedrock or Vertex). Project and local settings are never loaded.
+    #[must_use]
+    pub fn with_user_settings(mut self, load: bool) -> Self {
+        self.user_settings = load;
+        self
     }
 
     /// Replaces [`DIFF_TIMEOUT`].
@@ -325,7 +337,7 @@ fn interpret(
 
 /// The tool lists are variadic, so each ends at the next flag and the allowed list goes
 /// last; the prompt follows `-p` directly. `input` is the absolute handoff directory.
-fn build_args(spec: &ReviewSpec, schema: &str, input: &Path) -> Vec<String> {
+fn build_args(spec: &ReviewSpec, schema: &str, input: &Path, user_settings: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
         build_prompt(spec, input),
@@ -335,10 +347,11 @@ fn build_args(spec: &ReviewSpec, schema: &str, input: &Path) -> Vec<String> {
         schema.into(),
         "--effort".into(),
         spec.effort.as_str().into(),
-        // Only the user's own settings: project and local settings, hooks and CLAUDE.md
-        // memory come from the untrusted checkout.
+        // No settings files: project and local ones (hooks, permissions, CLAUDE.md memory)
+        // come from the untrusted checkout, and the user's allow rules would widen reads.
+        // The user's own file only when opted in.
         "--setting-sources".into(),
-        "user".into(),
+        if user_settings { "user" } else { "" }.into(),
         // No MCP servers at all (none are given), so the checkout's `.mcp.json` is ignored.
         "--strict-mcp-config".into(),
         "--disable-slash-commands".into(),
@@ -356,7 +369,8 @@ fn build_args(spec: &ReviewSpec, schema: &str, input: &Path) -> Vec<String> {
     args
 }
 
-/// Replaces the prompt and the schema, which are long, with placeholders.
+/// Replaces the prompt and the schema, which are long, with placeholders; shows an empty
+/// argument as `""`.
 fn describe_args(args: &[String]) -> String {
     let mut shown = Vec::with_capacity(args.len());
     let mut prev = "";
@@ -364,6 +378,7 @@ fn describe_args(args: &[String]) -> String {
         shown.push(match prev {
             "-p" => "<prompt>",
             "--json-schema" => "<schema>",
+            _ if a.is_empty() => "\"\"",
             _ => a.as_str(),
         });
         prev = a;
@@ -572,7 +587,12 @@ impl ReviewAgent for ClaudeReviewAgent {
             PortError::internal(format!("cannot open {}: {e}", spec.log.display()))
         };
         let mut log = open_log(&spec.log).map_err(log_err)?;
-        let args = build_args(spec, &draft_schema().to_string(), &input);
+        let args = build_args(
+            spec,
+            &draft_schema().to_string(),
+            &input,
+            self.user_settings,
+        );
         let header = format!(
             "# {} {}\n# cwd {}\n# started {}\n",
             self.binary.display(),

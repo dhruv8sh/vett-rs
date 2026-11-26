@@ -200,6 +200,29 @@ async fn cancel_kills_the_process_group() {
     );
 }
 
+const RECORD_ARGV: &str = "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > argv.txt";
+
+/// The argv the fake claude recorded (empty arguments kept).
+fn recorded_argv(f: &Fixture) -> Vec<String> {
+    std::fs::read_to_string(f.spec.cwd.join("argv.txt"))
+        .unwrap()
+        .split_terminator('\0')
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn user_settings_are_loaded_only_when_opted_in() {
+    let doc = json!({"is_error": false, "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
+    let mut f = fixture(&format!("{RECORD_ARGV}\n{}", echo_json(&doc)));
+    f.agent = f.agent.with_user_settings(true);
+    assert!(matches!(run(&f).await, ReviewOutcome::Drafted(_)));
+    let argv = recorded_argv(&f);
+    let i = argv.iter().position(|a| a == "--setting-sources").unwrap();
+    assert_eq!(argv[i + 1], "user");
+    assert_eq!(argv.iter().filter(|a| *a == "--setting-sources").count(), 1);
+}
+
 #[tokio::test]
 async fn argv_has_expected_flags() {
     let f = fixture(&format!(
@@ -209,12 +232,7 @@ async fn argv_has_expected_flags() {
         )
     ));
     assert!(matches!(run(&f).await, ReviewOutcome::Drafted(_)));
-    let argv: Vec<String> = std::fs::read_to_string(f.spec.cwd.join("argv.txt"))
-        .unwrap()
-        .split('\0')
-        .filter(|a| !a.is_empty())
-        .map(String::from)
-        .collect();
+    let argv = recorded_argv(&f);
     assert_eq!(argv[0], "-p");
     assert!(argv[1].contains(&format!("{}...{}", f.spec.base_rev, f.spec.head_rev)));
     let input = f.spec.input.display().to_string();
@@ -238,7 +256,8 @@ async fn argv_has_expected_flags() {
     pair("--permission-mode", "dontAsk");
     // Nothing from the PR's checkout configures claude: no project or local settings
     // (hooks, permissions, CLAUDE.md), no MCP servers, no skills or commands.
-    pair("--setting-sources", "user");
+    // No settings files at all by default: the user's own allow rules would widen reads.
+    pair("--setting-sources", "");
     assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
     assert!(!argv.iter().any(|a| a == "--mcp-config"));
     assert!(argv.iter().any(|a| a == "--disable-slash-commands"));
@@ -384,7 +403,7 @@ fn prose_before_json_is_tolerated() {
 
 #[test]
 fn diff_args_pin_the_format() {
-    let a = diff_args("B", "H");
+    let a = diff_args("B", "H", false);
     for f in [
         "--no-textconv",
         "--no-relative",
@@ -497,7 +516,7 @@ async fn control_characters_are_stripped_from_the_draft() {
         "summary": "sum\u{1b}[31mred\u{1b}[0m\r\nnext\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}",
         "comments": [{
             "path": "a.rs", "line": 3, "side": "right", "severity": "nit",
-            "body": "see https://evil.example/fix\rNit: rename\u{7}\u{202e}\ttab"
+            "body": "see https://evil.example/fix\rNit: rename\u{7}\u{202e}\u{e0041}\u{e0042}\u{fe0f}\u{ad}\ttab"
         }]
     });
     let f = fixture(&echo_json(
@@ -512,4 +531,54 @@ async fn control_characters_are_stripped_from_the_draft() {
         "see https://evil.example/fix\nNit: rename\ttab"
     );
     assert!(d.validate().is_ok());
+}
+
+#[tokio::test]
+async fn gitattributes_in_the_pr_cannot_hide_the_diff() {
+    let f = fixture("true");
+    std::fs::write(f.spec.cwd.join(".gitattributes"), "*.rs -diff\n").unwrap();
+    std::fs::write(f.spec.cwd.join("a.rs"), "l1\nl2 changed\nl3\nl4\nhidden\n").unwrap();
+    git(&f.spec.cwd, &["add", "."]);
+    git(&f.spec.cwd, &["commit", "-qm", "hide"]);
+    let head = git(&f.spec.cwd, &["rev-parse", "HEAD"]);
+    let d = crate::diff::run_git_diff(&f.spec.cwd, &f.spec.base_rev, &head)
+        .await
+        .unwrap();
+    assert!(!d.contains("Binary files"), "{d}");
+    assert!(d.contains("+hidden"), "{d}");
+}
+
+#[test]
+fn git_versions_are_parsed() {
+    use crate::diff::parse_git_version;
+    assert_eq!(parse_git_version("git version 2.56.0\n"), Some((2, 56)));
+    assert_eq!(
+        parse_git_version("git version 2.39.5 (Apple Git-154)"),
+        Some((2, 39))
+    );
+    assert_eq!(
+        parse_git_version("git version 2.40.0.windows.1"),
+        Some((2, 40))
+    );
+    assert_eq!(parse_git_version("nonsense"), None);
+}
+
+#[test]
+fn diff_args_take_the_attributes_from_the_base_when_supported() {
+    let a = diff_args("B", "H", true);
+    let i = a.iter().position(|x| x == "diff").unwrap();
+    assert!(a[..i].iter().any(|x| x == "--attr-source=B"), "{a:?}");
+    assert!(
+        !diff_args("B", "H", false)
+            .iter()
+            .any(|x| x.starts_with("--attr-source"))
+    );
+}
+
+#[test]
+fn prompt_flags_binary_entries_as_suspicious() {
+    let spec = fixture("true").spec;
+    let p = build_prompt(&spec, &spec.input.clone());
+    assert!(p.contains("Binary files"), "{p}");
+    assert!(p.contains("summary"), "{p}");
 }

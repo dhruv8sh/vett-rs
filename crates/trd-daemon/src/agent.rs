@@ -38,6 +38,8 @@ impl AgentLocator for MissingAgent {
 /// else `claude` on the daemon's `PATH`.
 pub struct ClaudeLocator {
     pub configured: Option<PathBuf>,
+    /// `[agents] claude_user_settings`: see `ClaudeReviewAgent::with_user_settings`.
+    pub user_settings: bool,
 }
 
 impl AgentLocator for ClaudeLocator {
@@ -47,7 +49,7 @@ impl AgentLocator for ClaudeLocator {
             None => ClaudeReviewAgent::discover(),
         };
         match found {
-            Some(agent) => Ok(Arc::new(agent)),
+            Some(agent) => Ok(Arc::new(agent.with_user_settings(self.user_settings))),
             None => Err(missing_claude(self.configured.as_ref())),
         }
     }
@@ -94,6 +96,7 @@ mod tests {
     #[test]
     fn a_configured_binary_that_does_not_exist_is_missing() {
         let locator = ClaudeLocator {
+            user_settings: false,
             configured: Some(PathBuf::from("/nonexistent/trd-test/claude")),
         };
         let Err(e) = locator.locate() else {
@@ -112,6 +115,7 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let locator = ClaudeLocator {
+            user_settings: false,
             configured: Some(bin),
         };
         assert!(locator.locate().is_ok());

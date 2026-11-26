@@ -113,6 +113,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         reviews: store,
         agent: Arc::new(ClaudeLocator {
             configured: config.agents.claude.clone(),
+            user_settings: config.agents.claude_user_settings,
         }),
         runner: Arc::new(trd_build::LocalRunner::new()),
         load: Arc::new(trd_system::SysinfoLoad::new()),

@@ -32,23 +32,58 @@ pub enum DiffError {
     Failed(String),
 }
 
-/// The flags that make `git diff` output independent of user config.
-pub fn diff_args(base: &str, head: &str) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-c",
-        "core.quotepath=off",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-relative",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ]
-    .map(String::from)
-    .to_vec();
+/// The flags that make `git diff` output independent of user config. With `attr_source`
+/// (git 2.40+), attributes are read from `base`, not from the checkout: the pull request's
+/// own `.gitattributes` (e.g. `*.rs -diff`) cannot turn its changes into "Binary files
+/// differ".
+pub fn diff_args(base: &str, head: &str, attr_source: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if attr_source {
+        args.push(format!("--attr-source={base}"));
+    }
+    args.extend(
+        [
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]
+        .map(String::from),
+    );
     args.push(format!("{base}...{head}"));
     args
+}
+
+/// `(major, minor)` from `git --version` output.
+pub fn parse_git_version(text: &str) -> Option<(u32, u32)> {
+    let version = text.trim().strip_prefix("git version ")?;
+    let mut parts = version.split(['.', ' ']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether `git` takes `--attr-source` (2.40+). Asked once per process; an unknown version
+/// counts as no.
+async fn supports_attr_source() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(known) = SUPPORTED.get() {
+        return *known;
+    }
+    let version = tokio::process::Command::new("git")
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()
+        .and_then(|o| parse_git_version(&String::from_utf8_lossy(&o.stdout)));
+    *SUPPORTED.get_or_init(|| version.is_some_and(|v| v >= (2, 40)))
 }
 
 /// `git diff base...head` in `cwd`, the way GitHub computes a PR diff. Reads at most
@@ -57,7 +92,7 @@ pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, 
     use tokio::io::AsyncReadExt as _;
     let fail = |m: String| DiffError::Failed(m);
     let mut child = tokio::process::Command::new("git")
-        .args(diff_args(base, head))
+        .args(diff_args(base, head, supports_attr_source().await))
         .current_dir(cwd)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")

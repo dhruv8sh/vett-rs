@@ -114,6 +114,15 @@ pub struct AgentsConfig {
     /// on the daemon's `PATH`, looked up when a review starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<PathBuf>,
+    /// Whether review agents load your own Claude Code settings (`~/.claude/settings.json`).
+    /// Default false: reviews then load no settings file at all, because your allow rules
+    /// (e.g. a bare `Read`, or `additionalDirectories`) would let an agent that a pull
+    /// request prompt-injects read files outside the checkout, such as credentials, and put
+    /// them in a draft. Set it to true only if Claude Code needs that file to run at all,
+    /// e.g. its `env` or `apiKeyHelper` for Bedrock or Vertex; login credentials (OAuth,
+    /// keychain, `ANTHROPIC_API_KEY`) work without it. Settings from the pull request's
+    /// checkout are never loaded either way.
+    pub claude_user_settings: bool,
 }
 
 impl Default for AgentsConfig {
@@ -121,6 +130,7 @@ impl Default for AgentsConfig {
         Self {
             max_review: 2,
             claude: None,
+            claude_user_settings: false,
         }
     }
 }
@@ -251,6 +261,9 @@ mod tests {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.agents.max_review(), 2);
         assert_eq!(cfg.agents.claude, None);
+        assert!(!cfg.agents.claude_user_settings);
+        let cfg: Config = toml::from_str("[agents]\nclaude_user_settings = true\n").unwrap();
+        assert!(cfg.agents.claude_user_settings);
         let cfg: Config =
             toml::from_str("[agents]\nmax_review = 0\nclaude = \"/opt/claude/bin/claude\"\n")
                 .unwrap();
