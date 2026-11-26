@@ -9,9 +9,10 @@ use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{Issue, ListQuery, PullRequest};
-use trd_core::ids::ProjectId;
-use trd_core::ports::{Clock, Forge, IdGen, Publisher, Store, Vcs};
+use trd_core::ids::{ProjectId, TaskId};
+use trd_core::ports::{Clock, Forge, IdGen, Publisher, Store, TaskStore, Vcs};
 use trd_core::project::{Project, RepoSlug};
+use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use uuid::Uuid;
 
@@ -70,6 +71,61 @@ impl Publisher for RecordingPublisher {
 pub struct MemStore {
     projects: Mutex<Vec<Project>>,
     events: Mutex<Vec<Event>>,
+    tasks: Mutex<Vec<Task>>,
+}
+
+#[async_trait]
+impl TaskStore for MemStore {
+    async fn insert_task(&self, task: &Task) -> Result<(), PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        if tasks
+            .iter()
+            .any(|t| t.id == task.id || (t.project == task.project && t.slug == task.slug))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("task `{}` already exists", task.slug),
+            ));
+        }
+        tasks.push(task.clone());
+        Ok(())
+    }
+
+    async fn update_task(&self, task: &Task) -> Result<bool, PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(stored) = tasks.iter_mut().find(|t| t.id == task.id) else {
+            return Ok(false);
+        };
+        stored.kind = task.kind;
+        stored.owner.clone_from(&task.owner);
+        stored.owned_paths.clone_from(&task.owned_paths);
+        stored.status = task.status;
+        stored.updated_at = task.updated_at;
+        Ok(true)
+    }
+
+    async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError> {
+        Ok(self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned())
+    }
+
+    async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError> {
+        let mut tasks: Vec<_> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| project.is_none_or(|p| t.project == p))
+            .cloned()
+            .collect();
+        tasks.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
+        Ok(tasks)
+    }
 }
 
 #[async_trait]
@@ -104,6 +160,12 @@ impl Store for MemStore {
     }
 
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        if self.tasks.lock().unwrap().iter().any(|t| t.project == id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "the project still has tasks",
+            ));
+        }
         let mut projects = self.projects.lock().unwrap();
         let before = projects.len();
         projects.retain(|p| p.id != id);

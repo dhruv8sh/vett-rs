@@ -10,11 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, EventKind, NewEvent};
-use trd_core::ids::ProjectId;
-use trd_core::ports::Store;
+use trd_core::ids::{ProjectId, TaskId};
+use trd_core::ports::{Store, TaskStore};
 use trd_core::project::{Project, RepoSlug};
+use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
 
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE projects (
     id             TEXT PRIMARY KEY,
     name           TEXT NOT NULL UNIQUE,
@@ -31,7 +33,26 @@ CREATE TABLE events (
     project_id TEXT,
     payload    TEXT NOT NULL
 );
-"];
+",
+    r"
+CREATE TABLE tasks (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    name        TEXT NOT NULL,
+    slug        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    owner       TEXT,
+    branch      TEXT NOT NULL,
+    base        TEXT NOT NULL,
+    worktree    TEXT NOT NULL,
+    owned_paths TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE (project_id, slug)
+);
+",
+];
 
 const PROJECT_COLUMNS: &str = "id, name, root, owner, repo, default_branch, registered_at";
 
@@ -58,7 +79,10 @@ impl SqliteStore {
     }
 
     pub fn open_in_memory() -> Result<Self, PortError> {
-        Self::init(Connection::open_in_memory().map_err(|e| sql_err(&e))?)
+        let conn = Connection::open_in_memory().map_err(|e| sql_err(&e))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| sql_err(&e))?;
+        Self::init(conn)
     }
 
     fn init(mut conn: Connection) -> Result<Self, PortError> {
@@ -225,6 +249,19 @@ impl Store for SqliteStore {
 
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
         self.call(move |c| {
+            let tasks: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE project_id = ?1",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            if tasks > 0 {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "the project still has tasks",
+                ));
+            }
             Ok(
                 c.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
                     .map_err(|e| sql_err(&e))?
@@ -288,6 +325,167 @@ impl Store for SqliteStore {
                 })
             })
             .collect()
+        })
+        .await
+    }
+}
+
+const TASK_COLUMNS: &str = "id, project_id, name, slug, kind, owner, branch, base, worktree, \
+                            owned_paths, status, created_at, updated_at";
+
+struct RawTask([String; 13], Option<String>);
+
+fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
+    Ok(RawTask(
+        [
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            String::new(),
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+            row.get(12)?,
+        ],
+        row.get(5)?,
+    ))
+}
+
+impl RawTask {
+    fn into_task(self) -> Result<Task, PortError> {
+        let RawTask(
+            [
+                id,
+                project,
+                name,
+                slug,
+                kind,
+                _,
+                branch,
+                base,
+                worktree,
+                paths_json,
+                status,
+                created,
+                updated,
+            ],
+            owner,
+        ) = self;
+        Ok(Task {
+            id: id.parse::<TaskId>().map_err(corrupt)?,
+            project: project.parse::<ProjectId>().map_err(corrupt)?,
+            name,
+            slug,
+            kind: TaskKind::parse(&kind).ok_or_else(|| corrupt(format!("task kind {kind}")))?,
+            owner: owner
+                .map(|o| serde_json::from_str::<TaskOwner>(&o))
+                .transpose()
+                .map_err(corrupt)?,
+            branch,
+            base,
+            worktree: PathBuf::from(worktree),
+            owned_paths: serde_json::from_str(&paths_json).map_err(corrupt)?,
+            status: TaskStatus::parse(&status)
+                .ok_or_else(|| corrupt(format!("task status {status}")))?,
+            created_at: created.parse::<Timestamp>().map_err(corrupt)?,
+            updated_at: updated.parse::<Timestamp>().map_err(corrupt)?,
+        })
+    }
+}
+
+fn json_text<T: serde::Serialize>(value: &T) -> Result<String, PortError> {
+    serde_json::to_string(value).map_err(|e| PortError::internal(e.to_string()))
+}
+
+#[async_trait]
+impl TaskStore for SqliteStore {
+    async fn insert_task(&self, task: &Task) -> Result<(), PortError> {
+        let t = task.clone();
+        self.call(move |c| {
+            let worktree = t.worktree.to_str().ok_or_else(|| {
+                PortError::new(PortErrorKind::Invalid, "worktree path is not valid UTF-8")
+            })?;
+            c.execute(
+                &format!(
+                    "INSERT INTO tasks ({TASK_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                ),
+                params![
+                    t.id.to_string(),
+                    t.project.to_string(),
+                    t.name,
+                    t.slug,
+                    t.kind.as_str(),
+                    t.owner.as_ref().map(json_text).transpose()?,
+                    t.branch,
+                    t.base,
+                    worktree,
+                    json_text(&t.owned_paths)?,
+                    t.status.as_str(),
+                    t.created_at.to_string(),
+                    t.updated_at.to_string(),
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_task(&self, task: &Task) -> Result<bool, PortError> {
+        let t = task.clone();
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE tasks SET kind = ?2, owner = ?3, owned_paths = ?4, status = ?5, \
+                 updated_at = ?6 WHERE id = ?1",
+                params![
+                    t.id.to_string(),
+                    t.kind.as_str(),
+                    t.owner.as_ref().map(json_text).transpose()?,
+                    json_text(&t.owned_paths)?,
+                    t.status.as_str(),
+                    t.updated_at.to_string(),
+                ],
+            )
+            .map_err(|e| sql_err(&e))?
+                > 0)
+        })
+        .await
+    }
+
+    async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
+                [id.to_string()],
+                raw_task,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(RawTask::into_task)
+            .transpose()
+        })
+        .await
+    }
+
+    async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError> {
+        self.call(move |c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks \
+                     WHERE ?1 IS NULL OR project_id = ?1 ORDER BY created_at, slug"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([project.map(|p| p.to_string())], raw_task)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(RawTask::into_task))
+                .collect()
         })
         .await
     }

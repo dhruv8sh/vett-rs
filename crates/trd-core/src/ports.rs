@@ -9,8 +9,9 @@ use crate::Timestamp;
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{Issue, ListQuery, PullRequest};
-use crate::ids::ProjectId;
+use crate::ids::{ProjectId, TaskId};
 use crate::project::{Project, RepoSlug};
+use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
 
 pub trait Clock: Send + Sync {
@@ -32,7 +33,7 @@ pub trait Store: Send + Sync {
     async fn insert_project(&self, project: &Project) -> Result<(), PortError>;
     async fn list_projects(&self) -> Result<Vec<Project>, PortError>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError>;
-    /// Returns whether a project was deleted.
+    /// Returns whether a project was deleted. Conflict while tasks still belong to it.
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError>;
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError>;
     /// Events with `seq > after_seq`, oldest first, at most `limit`.
@@ -78,4 +79,15 @@ pub trait Vcs: Send + Sync {
     -> Result<(), PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+}
+
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    /// `Conflict` when the id, or the slug within the project, is already used.
+    async fn insert_task(&self, task: &Task) -> Result<(), PortError>;
+    /// Replaces the mutable fields of the task with `task.id`. Returns whether it existed.
+    async fn update_task(&self, task: &Task) -> Result<bool, PortError>;
+    async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
+    /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
+    async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
 }

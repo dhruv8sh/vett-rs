@@ -7,3 +7,8 @@ use trd_testkit::fakes::MemStore;
 async fn mem_store_satisfies_store_contract() {
     store_contract(|| Arc::new(MemStore::default())).await;
 }
+
+#[tokio::test]
+async fn mem_store_satisfies_task_store_contract() {
+    trd_testkit::contract::task_store_contract(|| Arc::new(MemStore::default())).await;
+}
