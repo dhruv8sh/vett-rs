@@ -3,6 +3,7 @@
 mod dto;
 mod error;
 pub mod routes;
+pub mod text;
 
 pub use dto::*;
 pub use error::*;

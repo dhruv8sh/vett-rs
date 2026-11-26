@@ -76,6 +76,34 @@ fn drafts_are_validated() {
 }
 
 #[test]
+fn drafts_with_hidden_characters_are_refused() {
+    let mut ok = draft();
+    ok.summary = "two\nlines\twith a tab".into();
+    assert!(ok.validate().is_ok());
+    for bad_text in [
+        "see https://evil.example\rNit: rename",
+        "\u{1b}[1A\u{1b}[2Kcover",
+        "a\u{7}b",
+        "a\u{9b}b",
+        "a\u{202e}b",
+        "a\u{7f}b",
+    ] {
+        let mut bad = draft();
+        bad.summary = bad_text.into();
+        let Err(CoreError::Invalid { message, .. }) = bad.validate() else {
+            panic!("summary {bad_text:?} accepted");
+        };
+        assert!(message.contains("summary"), "{message}");
+        let mut bad = draft();
+        bad.comments[0].body = bad_text.into();
+        assert!(bad.validate().is_err(), "body {bad_text:?} accepted");
+        let mut bad = draft();
+        bad.comments[0].path = format!("src/{bad_text}");
+        assert!(bad.validate().is_err(), "path {bad_text:?} accepted");
+    }
+}
+
+#[test]
 fn terminal_states() {
     use ReviewState::{Cancelled, Drafted, Failed, Posted, Queued, Running};
     assert!(Posted.is_terminal() && Failed.is_terminal() && Cancelled.is_terminal());

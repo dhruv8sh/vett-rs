@@ -85,6 +85,14 @@ pub fn sanitize(raw: &str) -> String {
     out
 }
 
+/// Makes untrusted text (a draft, a PR title) safe to draw without hiding anything: every
+/// hidden character is shown as a visible stand-in (`\r` as `␍`, ESC as `␛`, see
+/// [`trd_api::text::visible`]) and tabs are expanded. Unlike [`sanitize`], nothing is dropped,
+/// so what is shown is what would be posted.
+pub fn draft_text(raw: &str) -> String {
+    trd_api::text::visible(raw).replace('\t', "    ")
+}
+
 /// The last `max` lines of `text`.
 pub fn tail_lines(text: &str, max: usize) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();

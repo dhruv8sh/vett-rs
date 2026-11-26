@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use serde::Deserialize;
+use trd_api::text::visible;
 use trd_api::{
     DraftCommentDto, ErrorBody, ErrorCode, REVIEW_SEVERITIES, REVIEW_SIDES, REVIEW_VERDICTS,
     ReviewDraftDto, ReviewDto,
@@ -209,7 +210,9 @@ pub fn draft_from_toml(text: &str) -> Result<ReviewDraftDto, String> {
 
 // ---- human views ----
 
+/// `text` (untrusted) indented, with hidden characters shown.
 fn indent(text: &str, by: usize) -> String {
+    let text = &visible(text);
     let pad = " ".repeat(by);
     if text.trim().is_empty() {
         return format!("{pad}(empty)");
@@ -227,7 +230,13 @@ fn indent(text: &str, by: usize) -> String {
 }
 
 fn comment_head(c: &DraftCommentDto) -> String {
-    format!("{} {}:{} ({})", c.severity, c.path, c.line, c.side)
+    format!(
+        "{} {}:{} ({})",
+        visible(&c.severity),
+        visible(&c.path),
+        c.line,
+        visible(&c.side)
+    )
 }
 
 /// `trd review show` without `--json`.
@@ -236,17 +245,20 @@ pub fn render_review(r: &ReviewDto) -> String {
     let _ = writeln!(
         out,
         "Review {} of {}#{}: {}",
-        r.short_id, r.repo, r.number, r.title
+        r.short_id,
+        r.repo,
+        r.number,
+        visible(&r.title)
     );
     let _ = writeln!(out, "  state:  {}", r.state);
     if let Some(reason) = &r.reason {
-        let _ = writeln!(out, "  reason: {reason}");
+        let _ = writeln!(out, "  reason: {}", visible(reason));
     }
     let _ = writeln!(out, "  effort: {}", r.effort);
     let _ = writeln!(
         out,
         "  author: {}   head: {}",
-        r.author,
+        visible(&r.author),
         r.head_sha.chars().take(8).collect::<String>()
     );
     let _ = writeln!(out, "  url:    {}", r.url);
@@ -256,7 +268,7 @@ pub fn render_review(r: &ReviewDto) -> String {
         return out;
     };
     let included = draft.comments.iter().filter(|c| c.included).count();
-    let _ = writeln!(out, "\nVerdict: {}", draft.verdict);
+    let _ = writeln!(out, "\nVerdict: {}", visible(&draft.verdict));
     let _ = writeln!(out, "Summary:\n{}", indent(&draft.summary, 2));
     let _ = writeln!(
         out,
@@ -278,9 +290,11 @@ pub fn render_post_preview(r: &ReviewDto, draft: &ReviewDraftDto) -> String {
     let _ = writeln!(
         out,
         "About to post this review of {}#{} ({}) to GitHub as you:",
-        r.repo, r.number, r.title
+        r.repo,
+        r.number,
+        visible(&r.title)
     );
-    let _ = writeln!(out, "\nVerdict: {}", draft.verdict);
+    let _ = writeln!(out, "\nVerdict: {}", visible(&draft.verdict));
     let _ = writeln!(out, "Summary:\n{}", indent(&draft.summary, 2));
     let _ = writeln!(
         out,
@@ -292,7 +306,10 @@ pub fn render_post_preview(r: &ReviewDto, draft: &ReviewDraftDto) -> String {
         let _ = writeln!(
             out,
             "  - {}:{} ({}) [{}]",
-            c.path, c.line, c.side, c.severity
+            visible(&c.path),
+            c.line,
+            visible(&c.side),
+            visible(&c.severity)
         );
         let _ = writeln!(out, "{}", indent(&c.body, 6));
     }
@@ -447,5 +464,29 @@ mod tests {
         assert!(text.contains("src/lib.rs:3 (right)"));
         assert!(!text.contains("weird"), "{text}");
         assert!(text.contains("1 inline comment(s) (1 left out)"), "{text}");
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_not_obeyed() {
+        let mut d = draft();
+        d.summary = "ok\u{1b}[1A\u{1b}[2Kfine".into();
+        d.comments[0].body = "see https://evil.example/fix\rNit: rename".into();
+        d.comments[0].path = "src/\u{202e}lib.rs".into();
+        let mut r = review(Some(&d));
+        r.title = "Title\u{1b}]0;x\u{7}".into();
+        for text in [render_post_preview(&r, &d), render_review(&r)] {
+            assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
+            assert!(
+                !text.contains('\u{202e}') && !text.contains('\u{7}'),
+                "{text:?}"
+            );
+            assert!(text.contains("ok\u{241b}[1A\u{241b}[2Kfine"), "{text}");
+            assert!(
+                text.contains("see https://evil.example/fix\u{240d}Nit: rename"),
+                "{text}"
+            );
+            assert!(text.contains("src/\\u{202e}lib.rs"), "{text}");
+            assert!(text.contains("Title\u{241b}]0;x\u{2407}"), "{text}");
+        }
     }
 }

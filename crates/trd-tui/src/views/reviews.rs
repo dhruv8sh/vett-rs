@@ -473,7 +473,7 @@ pub fn post_dialog(ed: &DraftEditor) -> ConfirmDialog {
         ),
         format!("verdict  {}", d.verdict),
     ];
-    let summary = fmt::sanitize(&d.summary);
+    let summary = fmt::draft_text(&d.summary);
     if summary.trim().is_empty() {
         lines.push("summary  (none)".to_string());
     } else {
@@ -491,7 +491,7 @@ pub fn post_dialog(ed: &DraftEditor) -> ConfirmDialog {
     }
     for c in &included {
         lines.push(format!("  [{}] {}", c.severity, location(c)));
-        let body = fmt::sanitize(&c.body);
+        let body = fmt::draft_text(&c.body);
         lines.extend(body.lines().map(|l| format!("      {l}")));
     }
     let excluded = d.comments.len() - included.len();
@@ -698,6 +698,18 @@ pub fn on_post_failed(
         .map(|e| e.url.clone());
     let mut lines = vec![error.message.clone()];
     lines.extend(error.hint.clone());
+    if error.message.contains("already posted") && !error.message.contains("may already") {
+        lines.insert(0, "THE REVIEW IS ALREADY POSTED on GitHub.".to_string());
+        lines.push(String::new());
+        lines.push("Do NOT post it again: trd records it at the next post or edit.".to_string());
+        lines.extend(url);
+        app.error("the review is already posted on GitHub: do NOT post it again");
+        app.modal = Some(Modal::Notice(Notice::new(
+            "The review is already posted",
+            lines,
+        )));
+        return app.request(&[Resource::Reviews]);
+    }
     if error.message.contains("may already be posted") {
         lines.insert(0, "THE REVIEW MAY ALREADY BE POSTED.".to_string());
         lines.push(String::new());
@@ -816,9 +828,9 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
 
 // ---- drawing ----
 
-/// The first line of `text`, sanitized and cut to [`PREVIEW`] characters.
+/// The first line of `text`, made visible and cut to [`PREVIEW`] characters.
 fn preview(text: &str) -> String {
-    let clean = fmt::sanitize(text);
+    let clean = fmt::draft_text(text);
     let mut lines = clean.lines();
     let first = lines.next().unwrap_or("");
     let more = lines.next().is_some();
@@ -833,7 +845,7 @@ fn preview(text: &str) -> String {
 }
 
 fn one_line(text: &str) -> String {
-    fmt::sanitize(text).replace('\n', " ")
+    fmt::draft_text(text).replace('\n', " ")
 }
 
 /// `path:line (side)`.
@@ -977,7 +989,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
 const SUMMARY_LINES: usize = 6;
 
 fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect) {
-    let summary_len = fmt::sanitize(&ed.draft.summary).lines().count();
+    let summary_len = fmt::draft_text(&ed.draft.summary).lines().count();
     let header_h = u16::try_from(summary_len.clamp(1, SUMMARY_LINES)).unwrap_or(6) + 4;
     let [header, comments, detail, footer] = Layout::vertical([
         Constraint::Length(header_h),
@@ -998,7 +1010,7 @@ fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect) {
 }
 
 fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
-    let summary = fmt::sanitize(&ed.draft.summary);
+    let summary = fmt::draft_text(&ed.draft.summary);
     let summary_lines: Vec<&str> = summary.lines().collect();
     let shown_summary = summary_lines.len().clamp(1, SUMMARY_LINES);
 
@@ -1085,7 +1097,7 @@ fn draw_comments(ed: &DraftEditor, frame: &mut Frame, comments: Rect, detail: Re
     let (title, body) = match ed.selected().map(|i| (i, &ed.draft.comments[i])) {
         Some((i, c)) => (
             format!(" Comment {} · {} ", i + 1, location(c)),
-            fmt::sanitize(&c.body),
+            fmt::draft_text(&c.body),
         ),
         None => (" Comment ".to_string(), String::new()),
     };
@@ -1793,6 +1805,64 @@ mod tests {
         assert!(screen.contains("verdict  request_changes"));
         assert!(screen.contains("src/lib.rs:3 (right)"));
         assert!(screen.contains("y post"), "{screen}");
+    }
+
+    #[test]
+    fn post_confirm_shows_hidden_characters_instead_of_obeying_them() {
+        let mut app = in_editor();
+        let ed = app.reviews.editor.as_mut().unwrap();
+        ed.saved.summary = "ok\u{1b}]8;;https://evil\u{7}hidden\u{1b}[2K".into();
+        ed.saved.comments[0].body = "Please see https://evil.example/fix\rNit: rename".into();
+        ed.saved.comments[0].path = "src/\u{202e}lib.rs".into();
+        let text = post_dialog(editor(&app)).lines.join("\n");
+        assert!(
+            text.contains("ok\u{241b}]8;;https://evil\u{2407}hidden\u{241b}[2K"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Please see https://evil.example/fix\u{240d}Nit: rename"),
+            "{text}"
+        );
+        assert!(text.contains("src/\\u{202e}lib.rs"), "{text}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn posted_but_unrecorded_says_do_not_post_again() {
+        let mut app = in_editor();
+        update(&mut app, key('p'));
+        update(&mut app, key('y'));
+        update(
+            &mut app,
+            Msg::ReviewPostFailed {
+                id: "review-rev00001".into(),
+                allow_stale: false,
+                expected: draft(),
+                error: error(
+                    ErrorCode::Internal,
+                    "the review is already posted on GitHub (https://x/1) but trd could not \
+                     record it (disk is full); do not post it again",
+                    None,
+                ),
+            },
+        );
+        let Some(Modal::Notice(notice)) = &app.modal else {
+            panic!("no notice: {:?}", app.modal);
+        };
+        assert!(
+            notice.lines[0].contains("IS ALREADY POSTED"),
+            "{:?}",
+            notice.lines
+        );
+        assert!(
+            notice
+                .lines
+                .iter()
+                .any(|l| l.contains("Do NOT post it again"))
+        );
     }
 
     #[test]

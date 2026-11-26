@@ -171,10 +171,36 @@ pub struct ReviewDraft {
     pub comments: Vec<DraftComment>,
 }
 
+/// A character that changes how text is displayed without being visible itself: a control
+/// character other than newline and tab (carriage return, escape, bell, C1 controls,
+/// delete), or a bidirectional or invisible formatting character. A draft is posted under
+/// the user's name after they confirmed what they saw, so drafts never contain these.
+pub fn is_hidden_char(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+fn hidden_char_in(text: &str) -> Option<char> {
+    text.chars().find(|c| is_hidden_char(*c))
+}
+
 impl ReviewDraft {
-    /// `Invalid` when a comment has an empty path or body, or line 0.
+    /// `Invalid` when a comment has an empty path or body, or line 0, or when any text holds
+    /// a hidden character (see [`is_hidden_char`]).
     pub fn validate(&self) -> CoreResult<()> {
+        if let Some(c) = hidden_char_in(&self.summary) {
+            return Err(hidden_error("the summary", c));
+        }
         for (i, c) in self.comments.iter().enumerate() {
+            if let Some(ch) = hidden_char_in(&c.path).or_else(|| hidden_char_in(&c.body)) {
+                return Err(hidden_error(&format!("comment {}", i + 1), ch));
+            }
             let problem = if c.path.trim().is_empty() {
                 Some("has no path")
             } else if c.line == 0 {
@@ -192,6 +218,22 @@ impl ReviewDraft {
             }
         }
         Ok(())
+    }
+
+    /// Why GitHub would refuse this draft's review body, if it would: a review that requests
+    /// changes needs a summary, and so does a comment-only review without inline comments.
+    pub fn missing_summary(&self) -> Option<&'static str> {
+        if !self.summary.trim().is_empty() {
+            return None;
+        }
+        match self.verdict {
+            Verdict::Approve => None,
+            Verdict::RequestChanges => Some("requests changes"),
+            Verdict::Comment if self.included().next().is_none() => {
+                Some("only comments and has no included comments")
+            }
+            Verdict::Comment => None,
+        }
     }
 
     /// The comments that will be posted.
@@ -425,4 +467,16 @@ pub enum ReviewOutcome {
 pub struct StartedReview {
     pub cancel: Box<dyn Fn() + Send + Sync>,
     pub done: BoxFuture<'static, ReviewOutcome>,
+}
+
+fn hidden_error(what: &str, c: char) -> CoreError {
+    CoreError::Invalid {
+        message: format!(
+            "{what} contains a hidden control character (U+{:04X})",
+            u32::from(c)
+        ),
+        hint: Some(
+            "remove it: drafts may only contain visible text, newlines and tabs".to_string(),
+        ),
+    }
 }

@@ -854,10 +854,28 @@ async fn post_retries_recording_once_then_says_it_was_posted() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("WAS posted"), "{err}");
+    assert!(err.contains("already posted"), "{err}");
+    assert!(err.contains("do not post it again"), "{err}");
     assert!(err.contains("pullrequestreview"), "{err}");
     assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
     assert_eq!(h.forge.posted().len(), 2);
+
+    // Posting it again never reaches GitHub: it only records the earlier post.
+    *h.flaky.fail_posted.lock().unwrap() = 2;
+    let err = h
+        .reviews
+        .post(run.id, false, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already posted"), "{err}");
+    let err = h.reviews.edit_draft(run.id, draft()).await.unwrap_err();
+    assert!(err.to_string().contains("already posted"), "{err}");
+    assert_eq!(h.forge.posted().len(), 2);
+    let again = h.reviews.post(run.id, false, None).await.unwrap();
+    assert_eq!(again.state, ReviewState::Posted);
+    assert_eq!(h.get(&run).await.state, ReviewState::Posted);
+    assert_eq!(h.forge.posted().len(), 2, "posted once");
 }
 
 #[tokio::test]
@@ -966,9 +984,18 @@ async fn post_needs_a_summary_unless_approving() {
     let run = drafted(&h, 8).await;
     let mut empty = draft();
     empty.summary = "  \n".into();
-    for verdict in [Verdict::RequestChanges, Verdict::Comment] {
-        empty.verdict = verdict;
-        h.reviews.edit_draft(run.id, empty.clone()).await.unwrap();
+    let mut no_comments = empty.clone();
+    no_comments
+        .comments
+        .iter_mut()
+        .for_each(|c| c.included = false);
+    for (verdict, draft) in [
+        (Verdict::RequestChanges, &empty),
+        (Verdict::Comment, &no_comments),
+    ] {
+        let mut draft = draft.clone();
+        draft.verdict = verdict;
+        h.reviews.edit_draft(run.id, draft).await.unwrap();
         let err = h.reviews.post(run.id, false, None).await.unwrap_err();
         let CoreError::Invalid { message, .. } = err else {
             panic!("expected Invalid, got {err:?}");
@@ -976,6 +1003,14 @@ async fn post_needs_a_summary_unless_approving() {
         assert!(message.contains("summary"), "{message}");
         assert_eq!(h.forge.posted().len(), 0, "nothing reached the forge");
     }
+    // GitHub takes a comment-only review with inline comments and no body.
+    empty.verdict = Verdict::Comment;
+    h.reviews.edit_draft(run.id, empty.clone()).await.unwrap();
+    assert_eq!(
+        h.reviews.post(run.id, false, None).await.unwrap().state,
+        ReviewState::Posted
+    );
+    let run = drafted(&h, 9).await;
     empty.verdict = Verdict::Approve;
     h.reviews.edit_draft(run.id, empty).await.unwrap();
     assert_eq!(

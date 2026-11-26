@@ -371,21 +371,7 @@ async fn post(ctx: &Ctx, key: &str, yes: bool, allow_stale: bool) -> CmdResult {
         .client
         .post_review_expecting(&run.id, allow_stale, Some(draft))
         .await
-        .map_err(|e| {
-            let mut body = ErrorBody::from(e);
-            if body.message.contains("may already be posted") {
-                body.message = format!(
-                    "THE REVIEW MAY ALREADY BE POSTED. Do not post again before checking GitHub. ({})",
-                    body.message
-                );
-            } else if body.code == ErrorCode::Conflict && !allow_stale {
-                body.hint = Some(match body.hint.take() {
-                    Some(h) => format!("{h}; or run `trd review post {key} --allow-stale`"),
-                    None => format!("run `trd review post {key} --allow-stale` to post anyway"),
-                });
-            }
-            body
-        })?;
+        .map_err(|e| explain_post_error(ErrorBody::from(e), key, allow_stale))?;
     if ctx.json {
         output::print_json(&posted);
     } else {
@@ -408,6 +394,27 @@ struct LogDoc {
     review: ReviewDto,
     data: String,
     next_offset: u64,
+}
+
+/// Makes a failed post's error say plainly when the review is, or may be, on GitHub already.
+fn explain_post_error(mut body: ErrorBody, key: &str, allow_stale: bool) -> ErrorBody {
+    if body.message.contains("may already be posted") {
+        body.message = format!(
+            "THE REVIEW MAY ALREADY BE POSTED. Do not post again before checking GitHub. ({})",
+            body.message
+        );
+    } else if body.message.contains("already posted") {
+        body.message = format!(
+            "THE REVIEW IS ALREADY POSTED on GitHub. Do NOT post it again. ({})",
+            body.message
+        );
+    } else if body.code == ErrorCode::Conflict && !allow_stale {
+        body.hint = Some(match body.hint.take() {
+            Some(h) => format!("{h}; or run `trd review post {key} --allow-stale`"),
+            None => format!("run `trd review post {key} --allow-stale` to post anyway"),
+        });
+    }
+    body
 }
 
 async fn next_chunk(ctx: &Ctx, id: &str, offset: u64) -> Result<ReviewLogDto, ErrorBody> {
@@ -449,4 +456,37 @@ async fn log(ctx: &Ctx, key: &str, follow: bool) -> CmdResult {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_failure_after_posting_says_it_is_posted() {
+        let body = explain_post_error(
+            ErrorBody::new(
+                ErrorCode::Internal,
+                "the review is already posted on GitHub (https://x/1) but trd could not \
+                 record it (disk is full); do not post it again",
+            ),
+            "abcd",
+            false,
+        );
+        assert!(
+            body.message.starts_with("THE REVIEW IS ALREADY POSTED"),
+            "{}",
+            body.message
+        );
+        let maybe = explain_post_error(
+            ErrorBody::new(ErrorCode::Unavailable, "the review may already be posted"),
+            "abcd",
+            false,
+        );
+        assert!(
+            maybe
+                .message
+                .starts_with("THE REVIEW MAY ALREADY BE POSTED")
+        );
+    }
 }

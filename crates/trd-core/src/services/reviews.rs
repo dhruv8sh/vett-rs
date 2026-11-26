@@ -27,7 +27,7 @@ use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
     Effort, FetchedPr, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest,
-    ReviewRun, ReviewSpec, ReviewState, StartedReview, Verdict,
+    ReviewRun, ReviewSpec, ReviewState, StartedReview,
 };
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
@@ -113,6 +113,9 @@ pub struct ReviewService {
     git_locks: std::sync::Mutex<HashMap<PathBuf, Arc<futures::lock::Mutex<()>>>>,
     /// Set by `shutdown`: no new reviews, nothing new starts.
     closed: AtomicBool,
+    /// Reviews posted on GitHub whose `posted` state could not be saved, with the review's
+    /// URL: never posted again, and saved at the next post, edit or cancel.
+    unrecorded: std::sync::Mutex<HashMap<ReviewId, String>>,
 }
 
 impl ReviewService {
@@ -145,6 +148,7 @@ impl ReviewService {
             drafts: futures::lock::Mutex::new(()),
             git_locks: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            unrecorded: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -559,6 +563,9 @@ impl ReviewService {
     /// the review's future records. Posted, failed or cancelled: `InvalidTransition`.
     pub async fn cancel(&self, id: ReviewId, reason: String) -> CoreResult<ReviewRun> {
         let _drafts = self.drafts.lock().await;
+        if let Some(settled) = self.settle_unrecorded(id).await {
+            settled?;
+        }
         let mut running = self.running.lock().await;
         let mut run = self.get(id).await?;
         if let (ReviewState::Running, Some(slot)) = (run.state, running.get_mut(&id)) {
@@ -672,6 +679,9 @@ impl ReviewService {
     pub async fn edit_draft(&self, id: ReviewId, draft: ReviewDraft) -> CoreResult<ReviewRun> {
         draft.validate()?;
         let _drafts = self.drafts.lock().await;
+        if let Some(settled) = self.settle_unrecorded(id).await {
+            settled?;
+        }
         let mut run = self.get(id).await?;
         run.edit_draft(draft)?;
         self.save(&run).await?;
@@ -691,6 +701,9 @@ impl ReviewService {
         expected: Option<ReviewDraft>,
     ) -> CoreResult<ReviewRun> {
         let _drafts = self.drafts.lock().await;
+        if let Some(settled) = self.settle_unrecorded(id).await {
+            return settled;
+        }
         let mut run = self.get(id).await?;
         // Refuse anything but a drafted review before talking to the forge.
         run.clone().posted(self.clock.now())?;
@@ -706,16 +719,10 @@ impl ReviewService {
                 hint: Some(format!("run `trd review show {}`", run.id)),
             });
         }
-        if draft.verdict != Verdict::Approve && draft.summary.trim().is_empty() {
+        draft.validate()?;
+        if let Some(why) = draft.missing_summary() {
             return Err(CoreError::Invalid {
-                message: format!(
-                    "GitHub needs a summary to post a review that {}",
-                    if draft.verdict == Verdict::RequestChanges {
-                        "requests changes"
-                    } else {
-                        "only comments"
-                    }
-                ),
+                message: format!("GitHub needs a summary to post a review that {why}"),
                 hint: Some(
                     "write a summary (or choose the approve verdict), then post again".to_string(),
                 ),
@@ -743,19 +750,54 @@ impl ReviewService {
             .post_review(&run.repo, run.number, &review)
             .await?;
         run.posted(self.clock.now())?;
-        // The review is on GitHub now: one retry, then say so rather than let a second post
-        // happen.
+        // The review is on GitHub now: one retry, then remember it so that it is never posted
+        // a second time (until the daemon restarts).
         if let Err(first) = self.save(&run).await
             && let Err(second) = self.save(&run).await
         {
-            return Err(PortError::internal(format!(
-                "the review WAS posted on GitHub ({url}) but trd could not record it \
-                 ({second}; first attempt: {first}); do not post it again"
-            ))
-            .into());
+            self.unrecorded
+                .lock()
+                .expect("unrecorded posts poisoned")
+                .insert(run.id, url.clone());
+            return Err(already_posted(
+                &url,
+                &format!("{second}; first attempt: {first}"),
+            ));
         }
         self.emit(EventKind::ReviewPosted, &run, Some(&url)).await?;
         Ok(run)
+    }
+
+    /// For a review posted on GitHub whose `posted` state could not be saved: tries to save it
+    /// again. `None` for any other review; `Some(Ok)` once saved; `Some(Err)` (saying it is
+    /// already posted) while saving still fails. Call with the drafts lock held.
+    async fn settle_unrecorded(&self, id: ReviewId) -> Option<CoreResult<ReviewRun>> {
+        let url = self
+            .unrecorded
+            .lock()
+            .expect("unrecorded posts poisoned")
+            .get(&id)
+            .cloned()?;
+        let settled = async {
+            let mut run = self.get(id).await?;
+            if run.state == ReviewState::Drafted {
+                run.posted(self.clock.now())?;
+                self.save(&run).await?;
+                self.emit(EventKind::ReviewPosted, &run, Some(&url)).await?;
+            }
+            CoreResult::Ok(run)
+        }
+        .await;
+        Some(match settled {
+            Ok(run) => {
+                self.unrecorded
+                    .lock()
+                    .expect("unrecorded posts poisoned")
+                    .remove(&id);
+                Ok(run)
+            }
+            Err(e) => Err(already_posted(&url, &e.to_string())),
+        })
     }
 
     /// Reviews this service is driving whose outcome is not recorded yet.
@@ -885,6 +927,16 @@ fn stopping() -> CoreError {
     PortError::new(PortErrorKind::Unavailable, "the daemon is stopping")
         .with_hint("try again once it has restarted")
         .into()
+}
+
+/// The error for a review that is on GitHub but not recorded as posted. Clients recognise
+/// "already posted" in it.
+fn already_posted(url: &str, cause: &str) -> CoreError {
+    PortError::internal(format!(
+        "the review is already posted on GitHub ({url}) but trd could not record it \
+         ({cause}); do not post it again"
+    ))
+    .into()
 }
 
 fn short_sha(sha: &str) -> &str {
