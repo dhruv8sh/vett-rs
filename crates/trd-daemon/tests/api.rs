@@ -12,7 +12,7 @@ use trd_daemon::config::Config;
 use trd_daemon::state::{AppState, Ports};
 use trd_paths::Paths;
 use trd_testkit::builders::{pr, repo_info};
-use trd_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, SeqIds};
+use trd_testkit::fakes::{FakeForge, FakeLoad, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds};
 
 pub struct Harness {
     _home: tempfile::TempDir,
@@ -20,22 +20,34 @@ pub struct Harness {
     pub app: Router,
     pub forge: Arc<FakeForge>,
     pub vcs: Arc<FakeVcs>,
+    pub store: Arc<MemStore>,
+    pub runner: Arc<FakeRunner>,
 }
 
 pub fn harness() -> Harness {
+    let mut config = Config::default();
+    config.builds.max_concurrent = Some(1);
+    harness_with(config)
+}
+
+pub fn harness_with(config: Config) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let forge = Arc::new(FakeForge::with_user("octocat"));
     let vcs = Arc::new(FakeVcs::default());
     let store = Arc::new(MemStore::default());
+    let runner = Arc::new(FakeRunner::default());
     let ports = Ports {
         store: store.clone(),
-        tasks: store,
+        tasks: store.clone(),
+        builds: store.clone(),
+        runner: runner.clone(),
+        load: Arc::new(FakeLoad::idle()),
         forge: forge.clone(),
         vcs: vcs.clone(),
         clock: Arc::new(FixedClock::default()),
         ids: Arc::new(SeqIds::default()),
     };
-    let state = AppState::new(ports, Paths::from_home(home.path()), Config::default());
+    let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = trd_daemon::app(state.clone());
     Harness {
         _home: home,
@@ -43,6 +55,8 @@ pub fn harness() -> Harness {
         app,
         forge,
         vcs,
+        store,
+        runner,
     }
 }
 
@@ -764,4 +778,271 @@ async fn removing_a_project_with_tasks_is_refused() {
     .await;
     let (status, body) = call(&h.app, "DELETE", "/v1/projects/widget", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+async fn wait_for_state(app: &Router, id: &str, want: &str) -> Value {
+    for _ in 0..200 {
+        let (_, job) = call(app, "GET", &format!("/v1/builds/{id}"), None).await;
+        if job["state"] == want {
+            return job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("build {id} never reached {want}");
+}
+
+fn submit(command: &str) -> Value {
+    json!({ "command": command, "cwd": "/tmp", "requested_by": "octocat" })
+}
+
+#[tokio::test]
+async fn builds_queue_run_and_report() {
+    let h = harness();
+    let (status, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    assert_eq!(a["short_id"].as_str().unwrap().len(), 8);
+    let a_id = a["id"].as_str().unwrap().to_string();
+    wait_for_state(&h.app, &a_id, "running").await;
+
+    let (_, b) = call(&h.app, "POST", "/v1/builds", Some(submit("make b"))).await;
+    let b_id = b["id"].as_str().unwrap().to_string();
+    // The pump after submit runs in the background; wait for it to record why `b` waits.
+    let mut queued = Value::Null;
+    for _ in 0..200 {
+        queued = call(&h.app, "GET", &format!("/v1/builds/{b_id}"), None)
+            .await
+            .1;
+        if queued["waiting"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["waiting"], "all 1 build slots are busy");
+
+    let (_, status_dto) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status_dto["builds_running"], 1);
+    assert_eq!(status_dto["builds_queued"], 1);
+
+    h.runner
+        .finish("make a", trd_core::build::BuildOutcome::Exited(3));
+    let done = wait_for_state(&h.app, &a_id, "failed").await;
+    assert_eq!(done["exit_code"], 3);
+    assert!(done["waiting"].is_null());
+    wait_for_state(&h.app, &b_id, "running").await;
+
+    let (status, cancelled) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/builds/{b_id}/cancel"),
+        Some(json!({ "reason": "cancelled by octocat" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let b = wait_for_state(&h.app, &b_id, "cancelled").await;
+    assert_eq!(b["reason"], "cancelled by octocat");
+
+    let (_, active) = call(&h.app, "GET", "/v1/builds", None).await;
+    assert_eq!(active.as_array().unwrap().len(), 0);
+    let (_, all) = call(&h.app, "GET", "/v1/builds?all=true", None).await;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+
+    let (status, again) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/builds/{b_id}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+}
+
+#[tokio::test]
+async fn short_ids_differ_for_builds_made_together_and_resolve() {
+    let h = harness();
+    let (_, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    let (_, b) = call(&h.app, "POST", "/v1/builds", Some(submit("make b"))).await;
+    let (a_short, b_short) = (
+        a["short_id"].as_str().unwrap(),
+        b["short_id"].as_str().unwrap(),
+    );
+    assert_ne!(a_short, b_short);
+    // Ids made together share their leading characters; the short id is the end of the id.
+    assert!(a["id"].as_str().unwrap().ends_with(a_short));
+    for (short, full) in [(a_short, &a["id"]), (b_short, &b["id"])] {
+        let (status, job) = call(&h.app, "GET", &format!("/v1/builds/{short}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        assert_eq!(&job["id"], full);
+    }
+}
+
+#[tokio::test]
+async fn build_log_is_read_by_offset() {
+    let h = harness();
+    let (_, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    let id = a["id"].as_str().unwrap().to_string();
+    let log = std::path::PathBuf::from(a["log"].as_str().unwrap());
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "line one\nline two\n").unwrap();
+
+    let (status, chunk) = call(&h.app, "GET", &format!("/v1/builds/{id}/log?max=9"), None).await;
+    assert_eq!(status, StatusCode::OK, "{chunk}");
+    assert_eq!(chunk["data"], "line one\n");
+    assert_eq!(chunk["next_offset"], 9);
+    assert_eq!(chunk["finished"], false);
+
+    wait_for_state(&h.app, &id, "running").await;
+    h.runner
+        .finish("make a", trd_core::build::BuildOutcome::Exited(0));
+    wait_for_state(&h.app, &id, "succeeded").await;
+    let (_, rest) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/builds/{id}/log?offset=9"),
+        None,
+    )
+    .await;
+    assert_eq!(rest["data"], "line two\n");
+    assert_eq!(rest["finished"], true);
+    let (_, end) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/builds/{id}/log?offset=18"),
+        None,
+    )
+    .await;
+    assert_eq!(end["data"], "");
+
+    let short = &id[id.len() - 6..];
+    let (status, _) = call(&h.app, "GET", &format!("/v1/builds/{short}"), None).await;
+    assert_eq!(status, StatusCode::OK, "suffixes resolve");
+}
+
+#[tokio::test]
+async fn build_requests_are_validated() {
+    let h = harness();
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": "make", "cwd": "relative" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": "make", "cwd": "/tmp", "priority": "urgent" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": " ", "cwd": "/tmp" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn builds_left_running_are_cancelled_on_startup() {
+    use trd_core::build::BuildState;
+    use trd_core::ports::BuildStore;
+    let h = harness();
+    let mut leftover = trd_testkit::builders::build_job(500, "old", "2026-11-25T10:00:00Z");
+    leftover.state = BuildState::Running;
+    h.store.insert_build(&leftover).await.unwrap();
+
+    assert_eq!(h.state.start_builds().await.unwrap(), 1);
+    let (_, job) = call(&h.app, "GET", &format!("/v1/builds/{}", leftover.id), None).await;
+    assert_eq!(job["state"], "cancelled");
+    assert_eq!(job["reason"], "daemon restarted");
+    assert_eq!(h.runner.started(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn stopping_lets_running_builds_finish_and_refuses_new_ones() {
+    use trd_core::ports::BuildStore;
+    let mut config = Config::default();
+    config.builds.max_concurrent = Some(1);
+    config.builds.stop_grace_secs = 5;
+    let h = harness_with(config);
+    let (_, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    let a_id = a["id"].as_str().unwrap().to_string();
+    wait_for_state(&h.app, &a_id, "running").await;
+    let (_, b) = call(&h.app, "POST", "/v1/builds", Some(submit("make b"))).await;
+    let b_id = b["id"].as_str().unwrap().to_string();
+
+    let state = h.state.clone();
+    let stop = tokio::spawn(async move { state.stop_builds().await });
+    // The queued build is cancelled at once; the running one may finish within the grace.
+    let b = wait_for_state(&h.app, &b_id, "cancelled").await;
+    assert_eq!(b["reason"], "daemon stopped");
+    let (status, refused) = call(&h.app, "POST", "/v1/builds", Some(submit("make c"))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "unavailable");
+    assert!(!stop.is_finished());
+
+    h.runner
+        .finish("make a", trd_core::build::BuildOutcome::Exited(0));
+    tokio::time::timeout(std::time::Duration::from_secs(2), stop)
+        .await
+        .expect("stop returns once the running build ended")
+        .unwrap();
+    let a = wait_for_state(&h.app, &a_id, "succeeded").await;
+    assert!(a["reason"].is_null(), "{a}");
+
+    // Nothing starts once stopping, not even a row that appears queued.
+    h.store
+        .insert_build(&trd_testkit::builders::build_job(
+            900,
+            "late",
+            "2026-11-26T10:00:00Z",
+        ))
+        .await
+        .unwrap();
+    h.state.pump_builds();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(h.runner.started(), vec!["make a".to_string()]);
+}
+
+#[tokio::test]
+async fn stopping_cancels_builds_still_running_after_the_grace() {
+    let mut config = Config::default();
+    config.builds.max_concurrent = Some(1);
+    config.builds.stop_grace_secs = 0;
+    let h = harness_with(config);
+    let (_, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    let a_id = a["id"].as_str().unwrap().to_string();
+    wait_for_state(&h.app, &a_id, "running").await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), h.state.stop_builds())
+        .await
+        .expect("stop returns once the cancelled build was recorded");
+    let (_, a) = call(&h.app, "GET", &format!("/v1/builds/{a_id}"), None).await;
+    assert_eq!(a["state"], "cancelled");
+    assert_eq!(a["reason"], "daemon stopped");
+}
+
+#[tokio::test]
+async fn builds_belong_to_the_registered_project_containing_cwd() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    let (status, inside) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": "make a", "cwd": "/src/widget/sub" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inside}");
+    assert_eq!(inside["project"], "widget");
+    let (_, outside) = call(&h.app, "POST", "/v1/builds", Some(submit("make b"))).await;
+    assert!(outside["project"].is_null(), "{outside}");
+    // Submitting never registers a project.
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    assert_eq!(projects.as_array().unwrap().len(), 1);
 }

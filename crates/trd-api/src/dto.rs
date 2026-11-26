@@ -17,6 +17,10 @@ pub struct StatusDto {
     pub uptime_secs: u64,
     pub projects: usize,
     pub socket: String,
+    #[serde(default)]
+    pub builds_running: usize,
+    #[serde(default)]
+    pub builds_queued: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,4 +226,91 @@ pub struct AbandonTaskReq {
     pub remove_worktree: bool,
     #[serde(default)]
     pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildDto {
+    pub id: String,
+    /// Last 8 characters of `id` (ids made close together share their leading characters);
+    /// accepted wherever a build id is.
+    pub short_id: String,
+    /// Project name, when the build belongs to a task or `cwd` is inside a registered project.
+    pub project: Option<String>,
+    pub task: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub priority: String,
+    pub state: String,
+    pub requested_by: String,
+    pub queued_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub reason: Option<String>,
+    pub log: String,
+    /// Why a queued build is not running yet.
+    pub waiting: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitBuildReq {
+    pub command: String,
+    /// Absolute directory to run in.
+    pub cwd: String,
+    /// `interactive` (default), `workflow` or `background`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// Full task id the build belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+fn default_build_limit() -> u32 {
+    20
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildListParams {
+    /// Finished builds too (newest first); otherwise only queued and running ones.
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default = "default_build_limit")]
+    pub limit: u32,
+}
+
+impl Default for BuildListParams {
+    fn default() -> Self {
+        Self {
+            all: false,
+            limit: default_build_limit(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CancelBuildReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BuildLogParams {
+    #[serde(default)]
+    pub offset: u64,
+    /// Bytes to read: default 64 KiB, at least 4, at most 1 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+/// A slice of a build's log. Keep requesting from `next_offset`; once `finished` is true and
+/// `data` comes back empty, the whole log has been read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildLogDto {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub data: String,
+    pub finished: bool,
+    pub state: String,
 }

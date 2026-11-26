@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -8,11 +9,12 @@ use serde::{Deserialize, Serialize};
 #[error("{0}")]
 pub struct ConfigError(pub String);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub user: UserConfig,
     pub tools: ToolsConfig,
+    pub builds: BuildsConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,12 +39,90 @@ impl Default for ToolsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildsConfig {
+    /// Default: one build per 8 CPUs, at least one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    pub max_load_factor: f64,
+    pub min_free_mem: String,
+    /// How long a stopping daemon lets running builds finish before cancelling them.
+    pub stop_grace_secs: u64,
+}
+
+impl Default for BuildsConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: None,
+            max_load_factor: 0.8,
+            min_free_mem: "2GiB".to_string(),
+            stop_grace_secs: 30,
+        }
+    }
+}
+
+impl BuildsConfig {
+    pub fn limits(&self, cpus: usize) -> Result<trd_core::build::BuildLimits, ConfigError> {
+        let mut limits = trd_core::build::BuildLimits::for_cpus(cpus);
+        if let Some(max) = self.max_concurrent {
+            if max == 0 {
+                return Err(ConfigError(
+                    "builds.max_concurrent must be at least 1".into(),
+                ));
+            }
+            limits.max_concurrent = max;
+        }
+        if !(self.max_load_factor > 0.0 && self.max_load_factor.is_finite()) {
+            return Err(ConfigError(
+                "builds.max_load_factor must be a positive number".into(),
+            ));
+        }
+        limits.max_load_factor = self.max_load_factor;
+        limits.min_free_mem = parse_size(&self.min_free_mem).ok_or_else(|| {
+            ConfigError(format!(
+                "builds.min_free_mem `{}` is not a size like \"2GiB\" or \"512MiB\"",
+                self.min_free_mem
+            ))
+        })?;
+        Ok(limits)
+    }
+
+    pub fn stop_grace(&self) -> Duration {
+        Duration::from_secs(self.stop_grace_secs)
+    }
+}
+
+/// `"2GiB"` → 2147483648. Units: B, KiB, MiB, GiB, TiB (powers of 1024), or none for bytes.
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (digits, unit) = s.split_at(split);
+    let n: u64 = digits.parse().ok()?;
+    let shift = match unit.trim() {
+        "" | "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        _ => return None,
+    };
+    n.checked_mul(1u64 << shift)
+}
+
 impl Config {
     /// A missing file yields the defaults. Unknown keys are an error naming the file.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("invalid config file {}", path.display())),
+            Ok(text) => {
+                let cfg: Self = toml::from_str(&text)
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                // The CPU count does not matter for validation.
+                cfg.builds
+                    .limits(1)
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -85,5 +165,42 @@ mod tests {
         std::fs::write(&path, "[user]\nlogn = \"typo\"\n").unwrap();
         let err = format!("{:#}", Config::load(&path).unwrap_err());
         assert!(err.contains("config.toml") && err.contains("logn"), "{err}");
+    }
+
+    #[test]
+    fn builds_section_parses_sizes_and_defaults() {
+        let cfg: Config = toml::from_str("").unwrap();
+        let l = cfg.builds.limits(32).unwrap();
+        assert_eq!(l.max_concurrent, 4);
+        assert_eq!(l.min_free_mem, 2 << 30);
+        assert_eq!(cfg.builds.stop_grace(), std::time::Duration::from_secs(30));
+
+        let cfg: Config = toml::from_str(
+            "[builds]\nmax_concurrent = 3\nmax_load_factor = 1.5\nmin_free_mem = \"512MiB\"\nstop_grace_secs = 2\n",
+        )
+        .unwrap();
+        let l = cfg.builds.limits(32).unwrap();
+        assert_eq!(l.max_concurrent, 3);
+        assert!((l.max_load_factor - 1.5).abs() < f64::EPSILON);
+        assert_eq!(l.min_free_mem, 512 << 20);
+        assert_eq!(cfg.builds.stop_grace(), std::time::Duration::from_secs(2));
+
+        for bad in [
+            "[builds]\nmin_free_mem = \"lots\"\n",
+            "[builds]\nmax_concurrent = 0\n",
+            "[builds]\nmax_load_factor = 0.0\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.builds.limits(8).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_builds_config_fails_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[builds]\nmin_free_mem = \"2 gigs\"\n").unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("min_free_mem"), "{err:#}");
     }
 }

@@ -1,3 +1,4 @@
+mod builds;
 mod events;
 mod forge;
 mod projects;
@@ -35,6 +36,10 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASKS, get(tasks::list).post(tasks::create))
         .route(routes::TASK, get(tasks::show))
         .route(routes::TASK_ABANDON, post(tasks::abandon))
+        .route(routes::BUILDS, get(builds::list).post(builds::submit))
+        .route(routes::BUILD, get(builds::show))
+        .route(routes::BUILD_CANCEL, post(builds::cancel))
+        .route(routes::BUILD_LOG, get(builds::log))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)

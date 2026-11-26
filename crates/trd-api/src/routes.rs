@@ -35,3 +35,23 @@ pub fn task(key: &str) -> String {
 pub fn task_abandon(key: &str) -> String {
     format!("{}/abandon", task(key))
 }
+
+pub const BUILDS: &str = "/v1/builds";
+/// axum route pattern; build concrete paths with [`build`].
+pub const BUILD: &str = "/v1/builds/{key}";
+/// axum route pattern; build concrete paths with [`build_cancel`].
+pub const BUILD_CANCEL: &str = "/v1/builds/{key}/cancel";
+/// axum route pattern; build concrete paths with [`build_log`].
+pub const BUILD_LOG: &str = "/v1/builds/{key}/log";
+
+pub fn build(key: &str) -> String {
+    format!("/v1/builds/{}", utf8_percent_encode(key, NON_ALPHANUMERIC))
+}
+
+pub fn build_cancel(key: &str) -> String {
+    format!("{}/cancel", build(key))
+}
+
+pub fn build_log(key: &str) -> String {
+    format!("{}/log", build(key))
+}

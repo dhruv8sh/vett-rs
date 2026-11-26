@@ -73,6 +73,8 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         // Ends open SSE streams so graceful shutdown can finish.
         shutdown_state.request_shutdown();
         tracing::info!("trd daemon shutting down");
+        // Requests keep being served meanwhile, so clients can follow running builds.
+        shutdown_state.stop_builds().await;
     };
 
     let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
@@ -88,7 +90,12 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     paths.check_socket_len()?;
     // The runtime dir must exist (privately) before the lock file is created inside it.
     trd_paths::ensure_private_dir(&paths.runtime_dir)?;
-    for dir in [&paths.data_dir, &paths.config_dir, &paths.log_dir()] {
+    for dir in [
+        &paths.data_dir,
+        &paths.config_dir,
+        &paths.log_dir(),
+        &paths.log_dir().join("builds"),
+    ] {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
 
@@ -98,12 +105,18 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     let store = Arc::new(SqliteStore::open(&paths.db_file())?);
     let ports = Ports {
         store: store.clone(),
-        tasks: store,
+        tasks: store.clone(),
+        builds: store,
+        runner: Arc::new(trd_build::LocalRunner::new()),
+        load: Arc::new(trd_system::SysinfoLoad::new()),
         forge: Arc::new(GhForge::new(config.tools.gh.clone())),
         vcs: Arc::new(GitVcs::new(config.tools.git.clone())),
         clock: Arc::new(SystemClock),
         ids: Arc::new(UuidV7Ids),
     };
+    // Before binding: an invalid `[builds]` section must not leave a socket behind.
+    // `Config::load` validated it already; a `ConfigError` here still reports as `invalid`.
+    let state = AppState::new(ports, paths.clone(), config)?;
 
     let path = paths.socket();
     if fs::symlink_metadata(&path).is_ok() {
@@ -115,7 +128,6 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     let socket = SocketFile(path);
     fs::set_permissions(&socket.0, Permissions::from_mode(0o600))?;
 
-    let state = AppState::new(ports, paths.clone(), config);
     state
         .events
         .emit(NewEvent {
@@ -124,6 +136,13 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
             payload: json!({ "version": trd_api::VERSION, "pid": std::process::id() }),
         })
         .await?;
+    let leftover = state.start_builds().await?;
+    if leftover > 0 {
+        tracing::info!(
+            leftover,
+            "cancelled builds left over by the previous daemon"
+        );
+    }
     Ok(Started {
         _lock: lock,
         listener,

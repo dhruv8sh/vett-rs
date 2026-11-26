@@ -115,3 +115,32 @@ pub fn task(t: &trd_core::task::Task, project: &str) -> trd_api::TaskDto {
         updated_at: t.updated_at.to_string(),
     }
 }
+
+pub fn build(
+    j: &trd_core::build::BuildJob,
+    project: Option<&str>,
+    waiting: Option<&str>,
+) -> trd_api::BuildDto {
+    let id = j.id.to_string();
+    trd_api::BuildDto {
+        // The end of the id: UUIDv7's leading characters are a timestamp.
+        short_id: id[id.len().saturating_sub(8)..].to_string(),
+        id,
+        project: project.map(str::to_string),
+        task: j.task.map(|t| t.to_string()),
+        command: j.command.clone(),
+        cwd: j.cwd.display().to_string(),
+        priority: j.priority.as_str().to_string(),
+        state: j.state.as_str().to_string(),
+        requested_by: j.requested_by.clone(),
+        queued_at: j.queued_at.to_string(),
+        started_at: j.started_at.map(|t| t.to_string()),
+        finished_at: j.finished_at.map(|t| t.to_string()),
+        exit_code: j.exit_code,
+        reason: j.reason.clone(),
+        log: j.log.display().to_string(),
+        waiting: (j.state == trd_core::build::BuildState::Queued)
+            .then(|| waiting.map(str::to_string))
+            .flatten(),
+    }
+}

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 trd-api.workspace = true
+trd-build.workspace = true
 trd-core.workspace = true
 trd-paths.workspace = true
 trd-forge-gh.workspace = true

@@ -23,6 +23,8 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         uptime_secs: u64::try_from(uptime).unwrap_or(0),
         projects: s.projects.list().await?.len(),
         socket: s.paths.socket().display().to_string(),
+        builds_running: s.builds.running_count().await,
+        builds_queued: s.builds.queued_count().await?,
     }))
 }
 
