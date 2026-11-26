@@ -7,18 +7,21 @@ mod review;
 pub mod setup;
 mod status;
 mod task;
+mod tui;
 
 use trd_api::ErrorBody;
 
-use crate::cli::{Cli, Command};
+use crate::cli::Command;
 use crate::ctx::Ctx;
 
 pub type CmdResult = Result<(), ErrorBody>;
 
-pub async fn dispatch(cli: Cli) -> CmdResult {
-    let ctx = Ctx::new(cli.json)?;
-    let check_version = !matches!(cli.command, Command::Daemon(_));
-    let result = match cli.command {
+/// Runs `command` (`main` turns a bare `trd` into `Tui` or a usage error first).
+pub async fn dispatch(json: bool, command: Command) -> CmdResult {
+    let ctx = Ctx::new(json)?;
+    // The TUI checks the daemon version itself, before it opens.
+    let check_version = !matches!(command, Command::Daemon(_) | Command::Tui);
+    let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
         Command::Status => status::run(&ctx).await,
         Command::Project { command } => project::run(&ctx, command).await,
@@ -28,6 +31,7 @@ pub async fn dispatch(cli: Cli) -> CmdResult {
         Command::Build { command } => build::run(&ctx, command).await,
         Command::Review { command } => review::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
+        Command::Tui => tui::run(&ctx).await,
     };
     if check_version {
         crate::version::check(&ctx).await;

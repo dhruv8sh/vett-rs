@@ -43,15 +43,65 @@ pub fn render_modal<'a>(
     );
 }
 
-/// "Are you sure?" with the exact consequences listed. `y` confirms, `n`/`esc` cancels.
+/// "Are you sure?" with the exact consequences listed. `y` (or another [`key`](Self::key))
+/// confirms, `n`/`esc` cancels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmDialog {
     pub title: String,
     /// What will happen, one line each (e.g. everything that will be posted).
     pub lines: Vec<String>,
+    /// The key that confirms (`y` by default; `Y` works too then).
+    pub key: char,
+    /// What confirming does, shown next to the key.
+    pub key_label: String,
 }
 
 impl ConfirmDialog {
+    pub fn new(title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            title: title.into(),
+            lines,
+            key: 'y',
+            key_label: "confirm".to_string(),
+        }
+    }
+
+    /// Confirms with `key` instead of `y` (e.g. `f` for "post anyway").
+    #[must_use]
+    pub fn with_key(mut self, key: char, label: impl Into<String>) -> Self {
+        self.key = key;
+        self.key_label = label.into();
+        self
+    }
+
+    /// Whether `c` confirms.
+    pub fn confirms(&self, c: char) -> bool {
+        c == self.key || (self.key == 'y' && c == 'Y')
+    }
+
+    pub fn render(&self, frame: &mut Frame) {
+        let mut text: Vec<Line> = self.lines.iter().map(|l| Line::from(l.as_str())).collect();
+        text.push(Line::default());
+        text.push(Line::from(vec![
+            self.key.to_string().bold().green(),
+            format!(" {}   ", self.key_label).into(),
+            "n".bold().red(),
+            "/esc cancel".into(),
+        ]));
+        let width = frame.area().width.saturating_sub(8).clamp(20, 100);
+        render_modal(frame, format!(" {} ", self.title), text, width);
+    }
+}
+
+/// Something the user must read and acknowledge (e.g. "the review may already be posted").
+/// Only `enter`/`esc` close it, so a stray key does not dismiss it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+impl Notice {
     pub fn new(title: impl Into<String>, lines: Vec<String>) -> Self {
         Self {
             title: title.into(),
@@ -62,14 +112,20 @@ impl ConfirmDialog {
     pub fn render(&self, frame: &mut Frame) {
         let mut text: Vec<Line> = self.lines.iter().map(|l| Line::from(l.as_str())).collect();
         text.push(Line::default());
-        text.push(Line::from(vec![
-            "y".bold().green(),
-            " confirm   ".into(),
-            "n".bold().red(),
-            "/esc cancel".into(),
-        ]));
+        text.push(Line::from("enter/esc close".dim()));
         let width = frame.area().width.saturating_sub(8).clamp(20, 100);
-        render_modal(frame, format!(" {} ", self.title), text, width);
+        let height = u16::try_from(text.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
+        let area = centered(frame.area(), width, height);
+        frame.render_widget(Clear, area);
+        let block = Block::bordered()
+            .title(format!(" {} ", self.title).bold())
+            .border_style(Style::new().red().bold());
+        frame.render_widget(
+            Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
+            area,
+        );
     }
 }
 

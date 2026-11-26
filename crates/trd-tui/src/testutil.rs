@@ -6,8 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use trd_api::{
-    BuildDto, BuildLogDto, ErrorCode, EventDto, ListDto, PullRequestDto, ReviewDto, ReviewRefDto,
-    ReviewRequestDto, StatusDto, TaskDto, WarningDto,
+    BuildDto, BuildLogDto, DraftCommentDto, ErrorCode, EventDto, ListDto, PullRequestDto,
+    ReviewDraftDto, ReviewDto, ReviewRefDto, ReviewRequestDto, StatusDto, TaskDto, WarningDto,
 };
 
 use crate::app::{App, update};
@@ -154,9 +154,46 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
     }
 }
 
+pub fn comment(
+    path: &str,
+    line: u32,
+    severity: &str,
+    body: &str,
+    included: bool,
+) -> DraftCommentDto {
+    DraftCommentDto {
+        path: path.into(),
+        line,
+        side: "right".into(),
+        body: body.into(),
+        severity: severity.into(),
+        included,
+    }
+}
+
+/// The draft of `rev00001`: request changes, two comments (the second excluded).
+pub fn draft() -> ReviewDraftDto {
+    ReviewDraftDto {
+        verdict: "request_changes".into(),
+        summary: "Two problems.\nSee inline.".into(),
+        comments: vec![
+            comment(
+                "src/lib.rs",
+                3,
+                "major",
+                "This panics on empty input.",
+                true,
+            ),
+            comment("src/main.rs", 9, "nit", "Typo in a name.", false),
+        ],
+    }
+}
+
 pub fn reviews() -> Vec<ReviewDto> {
+    let mut drafted = review("rev00001", "drafted", "o/b", 7);
+    drafted.draft = Some(draft());
     vec![
-        review("rev00001", "drafted", "o/b", 7),
+        drafted,
         review("rev00002", "running", "o/a", 3),
         review("rev00003", "posted", "o/a", 1),
     ]

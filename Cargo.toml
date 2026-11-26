@@ -33,6 +33,7 @@ trd-vcs-git = { path = "crates/adapters/trd-vcs-git" }
 trd-api = { path = "crates/trd-api" }
 trd-daemon = { path = "crates/trd-daemon" }
 trd-client = { path = "crates/trd-client" }
+trd-tui = { path = "crates/trd-tui" }
 
 anyhow = "1"
 async-trait = "0.1"

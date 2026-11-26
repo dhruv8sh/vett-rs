@@ -2586,6 +2586,7 @@ dependencies = [
  "trd-daemon",
  "trd-paths",
  "trd-testkit",
+ "trd-tui",
  "which",
 ]
 

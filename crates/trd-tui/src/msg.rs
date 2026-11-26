@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use crossterm::event::KeyEvent;
 use trd_api::{
-    BuildDto, BuildLogDto, EventDto, ListDto, PullRequestDto, ReviewDto, ReviewRequestDto,
-    StatusDto, TaskDto,
+    BuildDto, BuildLogDto, ErrorBody, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto,
+    ReviewLogDto, ReviewRequestDto, StatusDto, TaskDto,
 };
 
 /// A piece of daemon data the TUI fetches as a whole and keeps in
@@ -51,9 +51,15 @@ impl Resource {
 
     /// The resources a daemon event of `kind` may have changed.
     pub fn affected_by(kind: &str) -> &'static [Resource] {
+        // A draft edit changes nothing GitHub-side: do not make it ask `gh` again.
+        if kind == "review.edited" {
+            return &[Self::Reviews];
+        }
         let family = kind.split('.').next().unwrap_or(kind);
         match family {
             "build" => &[Self::Builds, Self::Status],
+            // ReviewRequests asks GitHub: `Refresh` coalesces its event refetches over a
+            // longer gap, and the Reviews view shows run states from `Reviews` meanwhile.
             "review" => &[Self::Reviews, Self::Status, Self::ReviewRequests],
             "task" | "worktree" => &[Self::Tasks],
             "project" | "daemon" => &Self::ALL,
@@ -101,6 +107,14 @@ pub enum Connection {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Done {
     BuildCancelled(Box<BuildDto>),
+    /// The runs `start_reviews` returned (new and deduplicated), and when it was asked.
+    ReviewsStarted {
+        runs: Vec<ReviewDto>,
+        requested_at: jiff::Timestamp,
+    },
+    ReviewCancelled(Box<ReviewDto>),
+    DraftSaved(Box<ReviewDto>),
+    ReviewPosted(Box<ReviewDto>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +140,26 @@ pub enum Msg {
     BuildLogFailed {
         id: String,
         error: String,
+    },
+    ReviewLog {
+        id: String,
+        chunk: ReviewLogDto,
+    },
+    ReviewLogFailed {
+        id: String,
+        error: String,
+    },
+    DraftSaveFailed {
+        id: String,
+        error: String,
+    },
+    /// Posting failed; carries the attempt so a stale-head refusal can be retried with
+    /// `allow_stale`.
+    ReviewPostFailed {
+        id: String,
+        allow_stale: bool,
+        expected: ReviewDraftDto,
+        error: ErrorBody,
     },
     Done(Done),
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.

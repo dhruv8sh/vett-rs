@@ -11,10 +11,11 @@ mod output;
 mod review_fmt;
 mod version;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use trd_api::{ErrorBody, ErrorCode};
 
 fn main() -> ExitCode {
@@ -32,6 +33,22 @@ fn main() -> ExitCode {
         }
     };
     let json = cli.json;
+    let command = match cli.command {
+        Some(command) => command,
+        // Bare `trd`: the TUI for a person at a terminal, else what it always did.
+        None if !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+            cli::Command::Tui
+        }
+        None => {
+            let e = missing_subcommand();
+            if !json {
+                e.exit();
+            }
+            let (doc, code) = json_clap_outcome(&e);
+            out!("{doc}");
+            return ExitCode::from(code);
+        }
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -42,13 +59,27 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match runtime.block_on(commands::dispatch(cli)) {
+    match runtime.block_on(commands::dispatch(json, command)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(body) => {
             output::print_error(&body, json);
             ExitCode::from(body.code.exit_code())
         }
     }
+}
+
+/// clap's own "requires a subcommand" error, as bare `trd` gave before it could open the TUI.
+fn missing_subcommand() -> clap::Error {
+    cli::Cli::command()
+        .subcommand_required(true)
+        .try_get_matches_from(std::env::args_os())
+        .err()
+        .unwrap_or_else(|| {
+            cli::Cli::command().error(
+                clap::error::ErrorKind::MissingSubcommand,
+                "'trd' requires a subcommand but one was not provided",
+            )
+        })
 }
 
 /// The single JSON document and exit code for a clap error under `--json`.

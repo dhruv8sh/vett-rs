@@ -45,6 +45,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Help) => draw_help(app, frame),
         Some(Modal::Confirm { dialog, .. }) => dialog.render(frame),
         Some(Modal::Picker { picker, .. }) => picker.render(frame),
+        Some(Modal::Notice(notice)) => notice.render(frame),
     }
 }
 

@@ -6,14 +6,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "trd",
     version,
-    about = "Orchestrate agentic development and review"
+    about = "Orchestrate agentic development and review",
+    after_help = "Run `trd` without a command in a terminal to open the terminal UI (`trd tui`)."
 )]
 pub struct Cli {
     /// Print one machine-readable JSON document on stdout
     #[arg(long, global = true)]
     pub json: bool,
+    /// None: bare `trd` (the TUI on a terminal, else the missing-subcommand error).
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -46,6 +48,8 @@ pub enum Command {
         #[command(subcommand)]
         command: ReviewCommand,
     },
+    /// Open the terminal UI (needs a terminal; starts the daemon if needed)
+    Tui,
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
@@ -203,7 +207,7 @@ mod tests {
         ])
         .unwrap();
         assert!(cli.json);
-        let Command::List(args) = cli.command else {
+        let Some(Command::List(args)) = cli.command else {
             panic!("expected list")
         };
         assert!(matches!(args.what, ListWhat::MyPrs));
@@ -240,9 +244,9 @@ mod tests {
             "review",
         ])
         .unwrap();
-        let Command::Task {
+        let Some(Command::Task {
             command: super::TaskCommand::New(args),
-        } = cli.command
+        }) = cli.command
         else {
             panic!("expected task new")
         };
@@ -466,9 +470,9 @@ mod review_tests {
             "high",
         ])
         .unwrap();
-        let Command::Review {
+        let Some(Command::Review {
             command: ReviewCommand::Start(args),
-        } = cli.command
+        }) = cli.command
         else {
             panic!("expected review start")
         };

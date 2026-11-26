@@ -1,60 +1,1684 @@
-//! Reviews: a placeholder until the review requests / runs / draft editor view lands.
+//! Reviews: review requests (top pane, multi-select, bulk start with an effort picker), the
+//! agent's review runs (bottom pane, cancel, log tail) and the draft editor of a drafted run
+//! (toggle and edit comments, verdict, summary, save, post after a confirm listing exactly
+//! what will be posted).
 
-use crossterm::event::KeyEvent;
+use std::fmt::Write as _;
+
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::Stylize;
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
+use trd_api::{
+    DraftCommentDto, ErrorBody, ErrorCode, REVIEW_EFFORTS, REVIEW_VERDICTS, ReviewDraftDto,
+    ReviewDto, ReviewLogDto, ReviewPrRef, ReviewRequestDto,
+};
 
-use crate::app::App;
+use crate::app::{Action, App, Data, Modal};
 use crate::effect::Effect;
-use crate::msg::Resource;
-use crate::widgets::Nav;
+use crate::fmt;
+use crate::msg::{Done, Resource};
+use crate::views::builds::{LogTail, draw_log_tail};
+use crate::widgets::{
+    ConfirmDialog, ListSelection, Nav, Notice, Picker, SelectableTable, TableRow,
+};
 
-pub const SHOWN: &[Resource] = &[Resource::Reviews];
-pub const KEYS: &[(&str, &str)] = &[];
+pub const SHOWN: &[Resource] = &[Resource::Reviews, Resource::ReviewRequests];
+pub const KEYS: &[(&str, &str)] = &[
+    ("K / J", "focus the requests / runs pane"),
+    ("space", "select the highlighted request"),
+    ("a", "select all requests, or none"),
+    (
+        "s",
+        "start reviews of the selected (or highlighted) requests",
+    ),
+    ("enter", "open the draft of a drafted run"),
+    ("c", "cancel the highlighted run (asks first)"),
+    ("l", "show / hide the highlighted run's log"),
+    ("o", "open the PR in the browser"),
+    ("in a draft:", ""),
+    ("  space", "include / exclude the comment"),
+    ("  e / S", "edit the comment / the summary in $EDITOR"),
+    ("  v", "next verdict"),
+    ("  w / p", "save / post (asks first)"),
+    ("  esc, q", "back (asks if there are unsaved changes)"),
+];
 
-#[derive(Debug, Default)]
-pub struct ReviewsState {}
+/// [`Effect::Edit`] tag prefixes: `review-comment:<id>:<index>` and `review-summary:<id>`.
+const COMMENT_TAG: &str = "review-comment:";
+const SUMMARY_TAG: &str = "review-summary:";
+/// Characters of a comment body shown in a one-line preview.
+const PREVIEW: usize = 60;
 
-pub fn on_key(_app: &mut App, _key: KeyEvent) -> Option<Vec<Effect>> {
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Requests,
+    Runs,
 }
 
-pub fn nav(_app: &mut App, _nav: Nav) {}
+#[derive(Debug, Default)]
+pub struct ReviewsState {
+    pub focus: Pane,
+    /// Over the review requests; checks keyed by [`request_key`].
+    pub requests: ListSelection,
+    /// Over the review runs (newest first).
+    pub runs: ListSelection,
+    /// `l` shows the highlighted run's log under the runs.
+    pub log_open: bool,
+    pub log: Option<LogTail>,
+    /// The draft editor, when open (it replaces the two panes).
+    pub editor: Option<DraftEditor>,
+}
+
+/// A daemon call the editor waits for; editing keys are refused meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    Saving,
+    Posting,
+}
+
+/// A drafted run's draft being edited. `saved` is the daemon's copy; `draft` the working one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftEditor {
+    pub id: String,
+    pub short_id: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// The run's state (it can change under the editor: posted, cancelled elsewhere).
+    pub state: String,
+    pub saved: ReviewDraftDto,
+    pub draft: ReviewDraftDto,
+    /// Over `draft.comments`.
+    pub sel: ListSelection,
+    pub busy: Option<Busy>,
+    /// Open the post confirm once the pending save succeeds.
+    pub post_after_save: bool,
+}
+
+impl DraftEditor {
+    fn new(run: &ReviewDto, draft: ReviewDraftDto) -> Self {
+        Self {
+            id: run.id.clone(),
+            short_id: run.short_id.clone(),
+            repo: run.repo.clone(),
+            number: run.number,
+            title: run.title.clone(),
+            url: run.url.clone(),
+            state: run.state.clone(),
+            saved: draft.clone(),
+            draft,
+            sel: ListSelection::default(),
+            busy: None,
+            post_after_save: false,
+        }
+    }
+
+    /// The working draft differs from the daemon's.
+    pub fn dirty(&self) -> bool {
+        self.draft != self.saved
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.sel.selected(self.draft.comments.len())
+    }
+}
+
+/// The stable key of a review request (checks survive refetches).
+pub fn request_key(r: &ReviewRequestDto) -> String {
+    format!("{}#{}", r.project_id, r.number)
+}
+
+pub fn requests(data: &Data) -> &[ReviewRequestDto] {
+    data.review_requests
+        .as_ref()
+        .map_or(&[][..], |l| l.items.as_slice())
+}
+
+pub fn runs(data: &Data) -> &[ReviewDto] {
+    data.reviews.as_deref().unwrap_or(&[])
+}
+
+/// The newest known run of this request's head, from the runs list when it has one (it is
+/// refetched right after review events; the requests list asks GitHub and lags behind).
+/// Returns `(state, short id)`.
+pub fn request_review(data: &Data, r: &ReviewRequestDto) -> Option<(String, String)> {
+    let run = runs(data)
+        .iter()
+        .find(|run| run.repo == r.repo && run.number == r.number && run.head_sha == r.head_sha);
+    match (run, &r.review) {
+        (Some(run), _) => Some((run.state.clone(), run.short_id.clone())),
+        (None, Some(rf)) => Some((rf.state.clone(), rf.short_id.clone())),
+        (None, None) => None,
+    }
+}
+
+fn highlighted_request(app: &App) -> Option<&ReviewRequestDto> {
+    let reqs = requests(&app.data);
+    reqs.get(app.reviews.requests.selected(reqs.len())?)
+}
+
+pub fn highlighted_run(app: &App) -> Option<&ReviewDto> {
+    let runs = runs(&app.data);
+    runs.get(app.reviews.runs.selected(runs.len())?)
+}
+
+fn is_cancellable(state: &str) -> bool {
+    matches!(state, "queued" | "running" | "drafted")
+}
+
+// ---- keys ----
+
+pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if app.reviews.editor.is_some() {
+        return editor_key(app, key);
+    }
+    let effects = match key.code {
+        KeyCode::Char('J') => {
+            app.reviews.focus = Pane::Runs;
+            Vec::new()
+        }
+        KeyCode::Char('K') => {
+            app.reviews.focus = Pane::Requests;
+            Vec::new()
+        }
+        KeyCode::Char(' ') => {
+            if app.reviews.focus == Pane::Requests {
+                if let Some(k) = highlighted_request(app).map(request_key) {
+                    app.reviews.requests.toggle(&k);
+                }
+            } else {
+                app.info("space selects review requests (K focuses them)");
+            }
+            Vec::new()
+        }
+        KeyCode::Char('a') => {
+            let keys: Vec<String> = requests(&app.data).iter().map(request_key).collect();
+            app.reviews.requests.toggle_all(keys);
+            Vec::new()
+        }
+        KeyCode::Char('s') => {
+            start(app);
+            Vec::new()
+        }
+        KeyCode::Enter => {
+            open_editor(app);
+            Vec::new()
+        }
+        KeyCode::Char('c') => {
+            cancel(app);
+            Vec::new()
+        }
+        KeyCode::Char('l') => {
+            app.reviews.log_open = !app.reviews.log_open;
+            if !app.reviews.log_open {
+                app.reviews.log = None;
+            }
+            Vec::new()
+        }
+        KeyCode::Char('o') => {
+            let url = match app.reviews.focus {
+                Pane::Requests => highlighted_request(app).map(|r| r.url.clone()),
+                Pane::Runs => highlighted_run(app).map(|r| r.url.clone()),
+            };
+            url.map(Effect::OpenUrl).into_iter().collect()
+        }
+        _ => return None,
+    };
+    Some(effects)
+}
+
+/// `s`: the checked requests, else the highlighted one (requests pane), then the effort picker.
+fn start(app: &mut App) {
+    let reqs = requests(&app.data);
+    let mut chosen: Vec<&ReviewRequestDto> = reqs
+        .iter()
+        .filter(|r| app.reviews.requests.is_checked(&request_key(r)))
+        .collect();
+    if chosen.is_empty() && app.reviews.focus == Pane::Requests {
+        chosen.extend(highlighted_request(app));
+    }
+    if chosen.is_empty() {
+        app.info("no review request selected (space selects, K focuses the requests)");
+        return;
+    }
+    let prs: Vec<ReviewPrRef> = chosen
+        .iter()
+        .map(|r| ReviewPrRef {
+            project: r.project_id.clone(),
+            number: r.number,
+        })
+        .collect();
+    let title = if let [one] = chosen.as_slice() {
+        format!("Review {}#{} at effort", one.repo, one.number)
+    } else {
+        format!("Review {} PRs at effort", prs.len())
+    };
+    let options: Vec<String> = REVIEW_EFFORTS.iter().map(|e| (*e).to_string()).collect();
+    let actions = REVIEW_EFFORTS
+        .iter()
+        .map(|e| Action::StartReviews {
+            prs: prs.clone(),
+            effort: (*e).to_string(),
+        })
+        .collect();
+    let medium = REVIEW_EFFORTS
+        .iter()
+        .position(|e| *e == "medium")
+        .unwrap_or(0);
+    app.pick(Picker::new(title, options).with_cursor(medium), actions);
+}
+
+fn open_editor(app: &mut App) {
+    let run = match app.reviews.focus {
+        Pane::Runs => highlighted_run(app),
+        // From a request: its run, if there is one in the runs list.
+        Pane::Requests => highlighted_request(app).and_then(|r| {
+            runs(&app.data).iter().find(|run| {
+                run.repo == r.repo && run.number == r.number && run.head_sha == r.head_sha
+            })
+        }),
+    };
+    let Some(run) = run else {
+        app.info("no review run selected (J focuses the runs)");
+        return;
+    };
+    if run.state != "drafted" {
+        let text = format!(
+            "review {} is {}; only a drafted review has a draft to edit",
+            run.short_id, run.state
+        );
+        app.info(text);
+        return;
+    }
+    let Some(draft) = run.draft.clone() else {
+        app.info("the draft is not loaded yet; press r");
+        return;
+    };
+    app.reviews.editor = Some(DraftEditor::new(run, draft));
+}
+
+fn cancel(app: &mut App) {
+    if app.reviews.focus != Pane::Runs {
+        app.info("c cancels a review run (J focuses the runs)");
+        return;
+    }
+    let Some(run) = highlighted_run(app) else {
+        app.info("no review run selected");
+        return;
+    };
+    if !is_cancellable(&run.state) {
+        let text = format!("review {} already {}", run.short_id, run.state);
+        app.info(text);
+        return;
+    }
+    let mut lines = vec![
+        format!(
+            "PR      {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!("state   {}", run.state),
+        format!("effort  {}", run.effort),
+    ];
+    if run.state == "drafted" {
+        lines.push("The draft is discarded; nothing is posted.".to_string());
+    }
+    let dialog = ConfirmDialog::new(format!("Cancel review {}?", run.short_id), lines);
+    let id = run.id.clone();
+    app.confirm(dialog, Action::CancelReview { id });
+}
+
+fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    let ed = app.reviews.editor.as_mut()?;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            if ed.dirty() {
+                let dialog = ConfirmDialog::new(
+                    "Discard unsaved changes?",
+                    vec![
+                        format!("The draft of review {} has unsaved changes.", ed.short_id),
+                        "y discards them; n keeps editing (w saves).".to_string(),
+                    ],
+                );
+                app.confirm(dialog, Action::DiscardDraft);
+            } else {
+                app.reviews.editor = None;
+            }
+            return Some(Vec::new());
+        }
+        KeyCode::Char('o') => return Some(vec![Effect::OpenUrl(ed.url.clone())]),
+        KeyCode::Char(' ' | 'e' | 'S' | 'v' | 'w' | 'p') => {}
+        _ => return None,
+    }
+    // Editing keys from here on.
+    if ed.state != "drafted" {
+        let text = format!(
+            "review {} is {}; it can no longer be edited (esc goes back)",
+            ed.short_id, ed.state
+        );
+        app.info(text);
+        return Some(Vec::new());
+    }
+    if let Some(busy) = ed.busy {
+        app.info(match busy {
+            Busy::Saving => "wait: saving the draft…",
+            Busy::Posting => "wait: posting the review…",
+        });
+        return Some(Vec::new());
+    }
+    let id = ed.id.clone();
+    let effects = match key.code {
+        KeyCode::Char(' ') => {
+            if let Some(i) = ed.selected() {
+                let c = &mut ed.draft.comments[i];
+                c.included = !c.included;
+            }
+            Vec::new()
+        }
+        KeyCode::Char('e') => {
+            if let Some(i) = ed.selected() {
+                vec![Effect::Edit {
+                    initial: ed.draft.comments[i].body.clone(),
+                    suffix: ".md".to_string(),
+                    tag: format!("{COMMENT_TAG}{id}:{i}"),
+                }]
+            } else {
+                app.info("no comment to edit");
+                Vec::new()
+            }
+        }
+        KeyCode::Char('S') => vec![Effect::Edit {
+            initial: ed.draft.summary.clone(),
+            suffix: ".md".to_string(),
+            tag: format!("{SUMMARY_TAG}{id}"),
+        }],
+        KeyCode::Char('v') => {
+            ed.draft.verdict = next_verdict(&ed.draft.verdict).to_string();
+            Vec::new()
+        }
+        KeyCode::Char('w') => save(app, false),
+        KeyCode::Char('p') => save(app, true),
+        _ => Vec::new(),
+    };
+    Some(effects)
+}
+
+/// The verdict after `v` (in [`REVIEW_VERDICTS`] order, wrapping).
+pub fn next_verdict(verdict: &str) -> &'static str {
+    let i = REVIEW_VERDICTS
+        .iter()
+        .position(|v| *v == verdict)
+        .map_or(0, |i| (i + 1) % REVIEW_VERDICTS.len());
+    REVIEW_VERDICTS[i]
+}
+
+/// `w` (and `p` first): PUTs a changed draft. With `then_post`, opens the post confirm right
+/// away when nothing changed, or once the save succeeds.
+fn save(app: &mut App, then_post: bool) -> Vec<Effect> {
+    let Some(ed) = app.reviews.editor.as_mut() else {
+        return Vec::new();
+    };
+    if !ed.dirty() {
+        if then_post {
+            open_post_confirm(app);
+        } else {
+            app.info("no changes to save");
+        }
+        return Vec::new();
+    }
+    ed.busy = Some(Busy::Saving);
+    ed.post_after_save = then_post;
+    let effect = Effect::SaveDraft {
+        id: ed.id.clone(),
+        draft: ed.draft.clone(),
+    };
+    app.info("saving the draft…");
+    vec![effect]
+}
+
+/// The confirm dialog listing exactly what posting sends: the verdict, the summary and every
+/// included comment with its location.
+pub fn post_dialog(ed: &DraftEditor) -> ConfirmDialog {
+    let d = &ed.saved;
+    let mut lines = vec![
+        format!(
+            "PR       {}#{}  {}",
+            ed.repo,
+            ed.number,
+            one_line(&ed.title)
+        ),
+        format!("verdict  {}", d.verdict),
+    ];
+    let summary = fmt::sanitize(&d.summary);
+    if summary.trim().is_empty() {
+        lines.push("summary  (none)".to_string());
+    } else {
+        lines.push("summary:".to_string());
+        lines.extend(summary.lines().map(|l| format!("  {l}")));
+    }
+    let included: Vec<&DraftCommentDto> = d.comments.iter().filter(|c| c.included).collect();
+    lines.push(format!(
+        "comments {} of {} included:",
+        included.len(),
+        d.comments.len()
+    ));
+    if included.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for c in &included {
+        lines.push(format!(
+            "  [{}] {}  {}",
+            c.severity,
+            location(c),
+            preview(&c.body)
+        ));
+    }
+    let excluded = d.comments.len() - included.len();
+    if excluded > 0 {
+        lines.push(format!(
+            "({excluded} excluded comment(s) will not be posted)"
+        ));
+    }
+    ConfirmDialog::new(
+        format!("Post review on {}#{} to GitHub?", ed.repo, ed.number),
+        lines,
+    )
+    .with_key('y', "post")
+}
+
+fn open_post_confirm(app: &mut App) {
+    let Some(ed) = app.reviews.editor.as_ref() else {
+        return;
+    };
+    let dialog = post_dialog(ed);
+    let action = Action::PostReview {
+        id: ed.id.clone(),
+        allow_stale: false,
+        expected: ed.saved.clone(),
+    };
+    app.confirm(dialog, action);
+}
+
+/// A confirmed post.
+pub fn post(app: &mut App, id: String, allow_stale: bool, expected: ReviewDraftDto) -> Vec<Effect> {
+    if let Some(ed) = app.reviews.editor.as_mut().filter(|e| e.id == id) {
+        ed.busy = Some(Busy::Posting);
+    }
+    app.info(if allow_stale {
+        "posting the review (allowing a stale head)…"
+    } else {
+        "posting the review…"
+    });
+    vec![Effect::PostReview {
+        id,
+        allow_stale,
+        expected,
+    }]
+}
+
+pub fn nav(app: &mut App, nav: Nav) {
+    if let Some(ed) = app.reviews.editor.as_mut() {
+        let len = ed.draft.comments.len();
+        ed.sel.nav(nav, len);
+        return;
+    }
+    match app.reviews.focus {
+        Pane::Requests => {
+            let len = requests(&app.data).len();
+            app.reviews.requests.nav(nav, len);
+        }
+        Pane::Runs => {
+            let len = runs(&app.data).len();
+            app.reviews.runs.nav(nav, len);
+        }
+    }
+}
+
+// ---- results ----
 
 /// Called for every loaded resource (not only [`SHOWN`] ones).
-pub fn on_loaded(_app: &mut App, _resource: Resource) {}
+pub fn on_loaded(app: &mut App, resource: Resource) {
+    match resource {
+        Resource::ReviewRequests => {
+            let reqs = requests(&app.data);
+            let keys: Vec<String> = reqs.iter().map(request_key).collect();
+            app.reviews.requests.clamp(reqs.len());
+            app.reviews.requests.retain(keys.iter().map(String::as_str));
+        }
+        Resource::Reviews => {
+            let runs = runs(&app.data);
+            app.reviews.runs.clamp(runs.len());
+            if let Some(ed) = app.reviews.editor.as_mut()
+                && let Some(run) = runs.iter().find(|r| r.id == ed.id)
+            {
+                ed.state.clone_from(&run.state);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Results of review effects (`Done` variants other than builds').
+pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
+    match done {
+        Done::BuildCancelled(_) => Vec::new(),
+        Done::ReviewsStarted { runs, requested_at } => {
+            let existing = runs
+                .iter()
+                .filter(|r| already_existed(&app.data, r, requested_at))
+                .count();
+            let started = runs.len() - existing;
+            app.reviews.requests.clear_checked();
+            app.info(format!("started {started}, already running {existing}"));
+            refetch_reviews(app)
+        }
+        Done::ReviewCancelled(run) => {
+            app.info(format!(
+                "review {} ({}#{}): {}",
+                run.short_id, run.repo, run.number, run.state
+            ));
+            refetch_reviews(app)
+        }
+        Done::DraftSaved(run) => {
+            let post = match app.reviews.editor.as_mut().filter(|e| e.id == run.id) {
+                Some(ed) => {
+                    ed.busy = None;
+                    // The daemon's copy (it may normalise); nothing was edited meanwhile.
+                    if let Some(draft) = &run.draft {
+                        ed.saved = draft.clone();
+                        ed.draft = draft.clone();
+                    } else {
+                        ed.saved = ed.draft.clone();
+                    }
+                    ed.state.clone_from(&run.state);
+                    std::mem::take(&mut ed.post_after_save)
+                }
+                None => false,
+            };
+            if post {
+                open_post_confirm(app);
+            } else {
+                app.info(format!("saved the draft of review {}", run.short_id));
+            }
+            app.request(&[Resource::Reviews])
+        }
+        Done::ReviewPosted(run) => {
+            if let Some(ed) = app.reviews.editor.as_mut().filter(|e| e.id == run.id) {
+                ed.busy = None;
+                ed.state.clone_from(&run.state);
+            }
+            app.info(format!(
+                "posted review {} on {}#{}",
+                run.short_id, run.repo, run.number
+            ));
+            refetch_reviews(app)
+        }
+    }
+}
+
+/// A run `start_reviews` returned that it did not create: one we already listed, one past
+/// `queued`, or one queued before the request (whole seconds, like the CLI).
+fn already_existed(data: &Data, run: &ReviewDto, requested_at: jiff::Timestamp) -> bool {
+    if runs(data).iter().any(|r| r.id == run.id) || run.state != "queued" {
+        return true;
+    }
+    run.queued_at
+        .parse::<jiff::Timestamp>()
+        .is_ok_and(|q| q.as_second() < requested_at.as_second())
+}
+
+fn refetch_reviews(app: &mut App) -> Vec<Effect> {
+    app.request(&[
+        Resource::Reviews,
+        Resource::Status,
+        Resource::ReviewRequests,
+    ])
+}
+
+pub fn on_save_failed(app: &mut App, id: &str, error: &str) {
+    if let Some(ed) = app.reviews.editor.as_mut().filter(|e| e.id == id) {
+        ed.busy = None;
+        ed.post_after_save = false;
+    }
+    app.error(format!("cannot save the draft: {error}"));
+}
+
+pub fn on_post_failed(
+    app: &mut App,
+    id: &str,
+    allow_stale: bool,
+    expected: ReviewDraftDto,
+    error: &ErrorBody,
+) -> Vec<Effect> {
+    if let Some(ed) = app.reviews.editor.as_mut().filter(|e| e.id == id) {
+        ed.busy = None;
+    }
+    let url = app
+        .reviews
+        .editor
+        .as_ref()
+        .filter(|e| e.id == id)
+        .map(|e| e.url.clone());
+    let mut lines = vec![error.message.clone()];
+    lines.extend(error.hint.clone());
+    if error.message.contains("may already be posted") {
+        lines.insert(0, "THE REVIEW MAY ALREADY BE POSTED.".to_string());
+        lines.push(String::new());
+        lines.push("Check the PR on GitHub before posting again.".to_string());
+        lines.extend(url);
+        app.error("the review may already be posted: check GitHub before posting again");
+        app.modal = Some(Modal::Notice(Notice::new(
+            "The review may already be posted",
+            lines,
+        )));
+        return app.request(&[Resource::Reviews]);
+    }
+    if error.code == ErrorCode::Conflict && error.message.contains("head moved") && !allow_stale {
+        lines.push(String::new());
+        lines.push("The draft was written for an older commit; its lines may be off.".to_string());
+        lines.push("press f to post anyway (allow stale)".to_string());
+        app.error(format!(
+            "{} — press f to post anyway (allow stale)",
+            error.message
+        ));
+        let dialog = ConfirmDialog::new("PR head moved since the draft", lines)
+            .with_key('f', "post anyway (allow stale)");
+        app.confirm(
+            dialog,
+            Action::PostReview {
+                id: id.to_string(),
+                allow_stale: true,
+                expected,
+            },
+        );
+        return Vec::new();
+    }
+    let text = match &error.hint {
+        Some(hint) => format!("cannot post the review: {} ({hint})", error.message),
+        None => format!("cannot post the review: {}", error.message),
+    };
+    app.error(text);
+    // E.g. the draft changed since it was shown: show the current one.
+    app.request(&[Resource::Reviews])
+}
+
+/// Follows the highlighted run with the log tail while the log pane is open.
+pub fn poll(app: &mut App) -> Vec<Effect> {
+    if !app.reviews.log_open || app.reviews.editor.is_some() {
+        return Vec::new();
+    }
+    let Some(run) = highlighted_run(app) else {
+        app.reviews.log = None;
+        return Vec::new();
+    };
+    let id = run.id.clone();
+    let now = app.now;
+    let log = match &mut app.reviews.log {
+        Some(log) if log.id == id => log,
+        slot => slot.insert(LogTail::new(&id)),
+    };
+    match log.next_read(now) {
+        Some(offset) => vec![Effect::FetchReviewLog { id, offset }],
+        None => Vec::new(),
+    }
+}
+
+pub fn on_log(app: &mut App, id: &str, chunk: &ReviewLogDto) {
+    if let Some(log) = app.reviews.log.as_mut().filter(|l| l.id == id) {
+        log.apply(chunk);
+    }
+}
+
+pub fn on_log_failed(app: &mut App, id: &str, error: String) {
+    if let Some(log) = app.reviews.log.as_mut().filter(|l| l.id == id) {
+        log.failed(error);
+    }
+}
 
 pub fn on_resumed(_app: &mut App, _tag: &str) -> Vec<Effect> {
     Vec::new()
 }
 
-pub fn on_edited(_app: &mut App, _tag: &str, _text: String) -> Vec<Effect> {
+/// The editor returned `text` for a comment body or the summary.
+pub fn on_edited(app: &mut App, tag: &str, text: &str) -> Vec<Effect> {
+    let text = text.trim_end().to_string();
+    if let Some(rest) = tag.strip_prefix(COMMENT_TAG) {
+        let Some((id, index)) = rest.rsplit_once(':') else {
+            return Vec::new();
+        };
+        let index: usize = index.parse().unwrap_or(usize::MAX);
+        let Some(ed) = editing(app, id) else {
+            return Vec::new();
+        };
+        let Some(comment) = ed.draft.comments.get_mut(index) else {
+            return Vec::new();
+        };
+        if text.trim().is_empty() {
+            app.error("a comment cannot be empty; kept the old text (space excludes it)");
+        } else if comment.body != text {
+            comment.body = text;
+            app.info("comment edited (unsaved: w saves)");
+        }
+    } else if let Some(id) = tag.strip_prefix(SUMMARY_TAG) {
+        let Some(ed) = editing(app, id) else {
+            return Vec::new();
+        };
+        if ed.draft.summary != text {
+            ed.draft.summary = text;
+            app.info("summary edited (unsaved: w saves)");
+        }
+    }
     Vec::new()
 }
 
-pub fn draw(_app: &App, frame: &mut Frame, area: Rect) {
-    let text = vec![
-        Line::from("Reviews".bold()),
-        Line::from("Review requests and agent review runs will appear here.".dim()),
-    ];
+/// The open editor of review `id`, if it still accepts edits.
+fn editing<'a>(app: &'a mut App, id: &str) -> Option<&'a mut DraftEditor> {
+    app.reviews
+        .editor
+        .as_mut()
+        .filter(|e| e.id == id && e.state == "drafted" && e.busy.is_none())
+}
+
+// ---- drawing ----
+
+/// The first line of `text`, sanitized and cut to [`PREVIEW`] characters.
+fn preview(text: &str) -> String {
+    let clean = fmt::sanitize(text);
+    let mut lines = clean.lines();
+    let first = lines.next().unwrap_or("");
+    let more = lines.next().is_some();
+    if first.chars().count() > PREVIEW {
+        let cut: String = first.chars().take(PREVIEW - 1).collect();
+        format!("{cut}…")
+    } else if more {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
+}
+
+fn one_line(text: &str) -> String {
+    fmt::sanitize(text).replace('\n', " ")
+}
+
+/// `path:line (side)`.
+fn location(c: &DraftCommentDto) -> String {
+    format!("{}:{} ({})", one_line(&c.path), c.line, c.side)
+}
+
+pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
+    if let Some(ed) = &app.reviews.editor {
+        draw_editor(ed, frame, area);
+        return;
+    }
+    let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
+    draw_requests(app, frame, top);
+    if app.reviews.log_open {
+        let [runs_area, log_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
+        draw_runs(app, frame, runs_area);
+        match &app.reviews.log {
+            Some(log) => draw_log_tail(log, frame, log_area),
+            None => frame.render_widget(
+                Paragraph::new("select a review run to see its log".dim())
+                    .block(Block::bordered().title(" Log ")),
+                log_area,
+            ),
+        }
+    } else {
+        draw_runs(app, frame, bottom);
+    }
+}
+
+fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
+    let reqs = requests(&app.data);
+    let mut title = format!(" Review requests ({}", reqs.len());
+    let checked = app.reviews.requests.checked_count();
+    if checked > 0 {
+        let _ = write!(title, ", {checked} selected");
+    }
+    title.push(')');
+    if let Some(list) = &app.data.review_requests
+        && !list.warnings.is_empty()
+    {
+        let repos: Vec<&str> = list.warnings.iter().map(|w| w.repo.as_str()).collect();
+        let _ = write!(title, " · cannot list {}", repos.join(", "));
+    }
+    title.push(' ');
+    let rows = reqs
+        .iter()
+        .map(|r| {
+            let review = request_review(&app.data, r);
+            let (state, review_text) = match &review {
+                Some((state, short)) => (state.as_str(), format!("{state} {short}")),
+                None => ("", String::new()),
+            };
+            TableRow::new(
+                request_key(r),
+                [
+                    Cell::from(format!("{}#{}", r.repo, r.number)),
+                    Cell::from(one_line(&r.title)),
+                    Cell::from(one_line(&r.author)),
+                    Cell::from(fmt::age(&r.updated_at, app.wall)),
+                    Cell::from(if r.is_draft { "draft" } else { "" }).dim(),
+                    Cell::from(review_text).style(fmt::state_style(state)),
+                ],
+            )
+        })
+        .collect();
+    SelectableTable::new(
+        title,
+        &["PR", "title", "author", "age", "draft", "review"],
+        vec![
+            Constraint::Length(18),
+            Constraint::Fill(1),
+            Constraint::Length(14),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(18),
+        ],
+        rows,
+    )
+    .cursor(app.reviews.requests.selected(reqs.len()))
+    .checkboxes(&app.reviews.requests)
+    .focused(app.reviews.focus == Pane::Requests)
+    .empty(if app.data.review_requests.is_none() {
+        "loading… (asks GitHub)"
+    } else {
+        "no open PRs await your review"
+    })
+    .render(frame, area);
+}
+
+fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
+    let runs = runs(&app.data);
+    let rows = runs
+        .iter()
+        .map(|r| {
+            let when = r
+                .posted_at
+                .as_deref()
+                .or(r.finished_at.as_deref())
+                .or(r.started_at.as_deref())
+                .unwrap_or(&r.queued_at);
+            let note = r.reason.as_deref().unwrap_or(&r.title);
+            TableRow::new(
+                r.id.clone(),
+                [
+                    Cell::from(r.short_id.as_str()),
+                    Cell::from(format!("{}#{}", r.repo, r.number)),
+                    Cell::from(r.state.as_str()).style(fmt::state_style(&r.state)),
+                    Cell::from(r.effort.as_str()),
+                    Cell::from(fmt::age(when, app.wall)),
+                    Cell::from(one_line(note)).dim(),
+                ],
+            )
+        })
+        .collect();
+    SelectableTable::new(
+        format!(" Review runs ({}) ", runs.len()),
+        &["id", "PR", "state", "effort", "age", "title / reason"],
+        vec![
+            Constraint::Length(8),
+            Constraint::Length(18),
+            Constraint::Length(9),
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Fill(1),
+        ],
+        rows,
+    )
+    .cursor(app.reviews.runs.selected(runs.len()))
+    .focused(app.reviews.focus == Pane::Runs)
+    .empty(if app.data.reviews.is_none() {
+        "loading…"
+    } else {
+        "no review runs yet: select requests above and press s"
+    })
+    .render(frame, area);
+}
+
+/// Summary lines shown in the editor header (the rest is cut with `…`).
+const SUMMARY_LINES: usize = 6;
+
+fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect) {
+    let summary_len = fmt::sanitize(&ed.draft.summary).lines().count();
+    let header_h = u16::try_from(summary_len.clamp(1, SUMMARY_LINES)).unwrap_or(6) + 4;
+    let [header, comments, detail, footer] = Layout::vertical([
+        Constraint::Length(header_h),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    draw_editor_header(ed, frame, header);
+    draw_comments(ed, frame, comments, detail);
     frame.render_widget(
-        Paragraph::new(text).block(Block::bordered().title(" Reviews ")),
-        area,
+        Paragraph::new(
+            " space include · e edit · S summary · v verdict · w save · p post · o open · esc back"
+                .dim(),
+        ),
+        footer,
     );
+}
+
+fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
+    let summary = fmt::sanitize(&ed.draft.summary);
+    let summary_lines: Vec<&str> = summary.lines().collect();
+    let shown_summary = summary_lines.len().clamp(1, SUMMARY_LINES);
+
+    let mut status = vec![
+        Span::from("state ").dim(),
+        Span::styled(ed.state.clone(), fmt::state_style(&ed.state)),
+        Span::from("   verdict ").dim(),
+        Span::from(ed.draft.verdict.clone()).bold(),
+    ];
+    match ed.busy {
+        Some(Busy::Saving) => status.push(Span::from("   saving…").yellow()),
+        Some(Busy::Posting) => status.push(Span::from("   posting…").yellow()),
+        None if ed.dirty() => status.push(Span::from("   [unsaved changes]").yellow().bold()),
+        None => {}
+    }
+    if ed.state == "posted" {
+        status.push(Span::from("   posted to GitHub").green().bold());
+    }
+    let mut lines = vec![
+        Line::from(status),
+        Line::from(one_line(&ed.title)),
+        Line::from("summary".dim()),
+    ];
+    if summary_lines.is_empty() {
+        lines.push(Line::from("  (none)".dim()));
+    }
+    for (i, l) in summary_lines.iter().enumerate() {
+        if i + 1 == shown_summary && summary_lines.len() > shown_summary {
+            lines.push(Line::from(format!("  {l} …")));
+            break;
+        }
+        lines.push(Line::from(format!("  {l}")));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(format!(
+                    " Draft {} · {}#{} ",
+                    ed.short_id, ed.repo, ed.number
+                ))
+                .border_style(Style::new().cyan()),
+        ),
+        header,
+    );
+}
+
+fn draw_comments(ed: &DraftEditor, frame: &mut Frame, comments: Rect, detail: Rect) {
+    let included = ed.draft.comments.iter().filter(|c| c.included).count();
+    let rows = ed
+        .draft
+        .comments
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            TableRow::new(
+                i.to_string(),
+                [
+                    Cell::from(if c.included { "[x]" } else { "[ ]" }),
+                    Cell::from(c.severity.as_str()).style(severity_style(&c.severity)),
+                    Cell::from(location(c)),
+                    Cell::from(preview(&c.body)),
+                ],
+            )
+        })
+        .collect();
+    SelectableTable::new(
+        format!(
+            " Comments ({included} of {} included) ",
+            ed.draft.comments.len()
+        ),
+        &["", "severity", "location", "comment"],
+        vec![
+            Constraint::Length(3),
+            Constraint::Length(8),
+            Constraint::Length(32),
+            Constraint::Fill(1),
+        ],
+        rows,
+    )
+    .cursor(ed.selected())
+    .empty("no inline comments")
+    .render(frame, comments);
+
+    let (title, body) = match ed.selected().map(|i| (i, &ed.draft.comments[i])) {
+        Some((i, c)) => (
+            format!(" Comment {} · {} ", i + 1, location(c)),
+            fmt::sanitize(&c.body),
+        ),
+        None => (" Comment ".to_string(), String::new()),
+    };
+    frame.render_widget(
+        Paragraph::new(body)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(title)),
+        detail,
+    );
+}
+
+fn severity_style(severity: &str) -> Style {
+    match severity {
+        "blocker" => Style::new().red().bold(),
+        "major" => Style::new().red(),
+        "minor" => Style::new().yellow(),
+        _ => Style::new().dim(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::app::update;
+    use super::*;
+    use crate::app::{ViewId, update};
+    use crate::msg::{Loaded, Msg};
+    use crate::testutil::requests as request_list;
     use crate::testutil::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    fn shift(c: char) -> Msg {
+        Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT))
+    }
+
+    /// On the Reviews view with requests and runs loaded; requests pane focused.
+    fn on_reviews() -> App {
+        let mut app = app();
+        let fx = update(&mut app, key('2'));
+        assert!(
+            fx.contains(&Effect::Fetch(Resource::ReviewRequests)),
+            "{fx:?}"
+        );
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::ReviewRequests(request_list())),
+        );
+        app
+    }
+
+    /// The draft editor of `rev00001`.
+    fn in_editor() -> App {
+        let mut app = on_reviews();
+        update(&mut app, shift('J'));
+        update(&mut app, code(KeyCode::Enter));
+        assert!(app.reviews.editor.is_some(), "{:?}", app.status);
+        app
+    }
+
+    fn editor(app: &App) -> &DraftEditor {
+        app.reviews.editor.as_ref().unwrap()
+    }
+
+    fn saved_run(draft: ReviewDraftDto) -> Box<ReviewDto> {
+        let mut run = review("rev00001", "drafted", "o/b", 7);
+        run.draft = Some(draft);
+        Box::new(run)
+    }
+
+    fn confirm_dialog(app: &App) -> (&ConfirmDialog, &Action) {
+        match &app.modal {
+            Some(Modal::Confirm { dialog, on_yes }) => (dialog, on_yes),
+            other => panic!("no confirm dialog: {other:?}"),
+        }
+    }
+
+    fn error(code: ErrorCode, message: &str, hint: Option<&str>) -> ErrorBody {
+        let mut body = ErrorBody::new(code, message);
+        body.hint = hint.map(Into::into);
+        body
+    }
 
     #[test]
-    fn renders_the_placeholder() {
+    fn space_selects_and_a_selects_all_or_none() {
+        let mut app = on_reviews();
+        update(&mut app, key(' '));
+        assert!(app.reviews.requests.is_checked("p1#7"));
+        update(&mut app, key(' '));
+        assert_eq!(app.reviews.requests.checked_count(), 0);
+        update(&mut app, key('a'));
+        assert_eq!(app.reviews.requests.checked_count(), 2);
+        update(&mut app, key('a'));
+        assert_eq!(app.reviews.requests.checked_count(), 0);
+        // In the runs pane, space does not select requests.
+        update(&mut app, shift('J'));
+        update(&mut app, key(' '));
+        assert_eq!(app.reviews.requests.checked_count(), 0);
+    }
+
+    #[test]
+    fn checks_are_dropped_when_the_request_goes_away() {
+        let mut app = on_reviews();
+        update(&mut app, key('a'));
+        let mut list = request_list();
+        list.items.truncate(1);
+        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(list)));
+        assert_eq!(app.reviews.requests.checked().collect::<Vec<_>>(), ["p1#7"]);
+    }
+
+    #[test]
+    fn s_opens_the_effort_picker_at_medium_and_starts_in_one_bulk_call() {
+        let mut app = on_reviews();
+        update(&mut app, key('a'));
+        assert_eq!(update(&mut app, key('s')), vec![]);
+        let Some(Modal::Picker { picker, .. }) = &app.modal else {
+            panic!("no picker: {:?}", app.modal);
+        };
+        assert_eq!(picker.options, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(picker.chosen(), Some(1));
+        update(&mut app, key('j'));
+        let fx = update(&mut app, code(KeyCode::Enter));
+        let starts: Vec<&Effect> = fx
+            .iter()
+            .filter(|e| matches!(e, Effect::StartReviews { .. }))
+            .collect();
+        assert_eq!(
+            starts,
+            [&Effect::StartReviews {
+                prs: vec![
+                    ReviewPrRef {
+                        project: "p1".into(),
+                        number: 7
+                    },
+                    ReviewPrRef {
+                        project: "p1".into(),
+                        number: 8
+                    },
+                ],
+                effort: "high".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn s_without_a_selection_starts_the_highlighted_request() {
+        let mut app = on_reviews();
+        update(&mut app, key('j'));
+        update(&mut app, key('s'));
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(fx.contains(&Effect::StartReviews {
+            prs: vec![ReviewPrRef {
+                project: "p1".into(),
+                number: 8
+            }],
+            effort: "medium".into(),
+        }));
+    }
+
+    #[test]
+    fn started_reports_new_and_existing_runs_and_clears_the_selection() {
+        let mut app = on_reviews();
+        update(&mut app, key('a'));
+        let mut fresh = review("rev00009", "queued", "o/b", 8);
+        fresh.queued_at = "2026-11-26T12:00:05Z".into();
+        let existing = reviews()[0].clone();
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::ReviewsStarted {
+                runs: vec![existing, fresh],
+                requested_at: "2026-11-26T12:00:04Z".parse().unwrap(),
+            }),
+        );
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "started 1, already running 1"
+        );
+        assert_eq!(app.reviews.requests.checked_count(), 0);
+        assert!(fx.contains(&Effect::Fetch(Resource::Reviews)), "{fx:?}");
+    }
+
+    #[test]
+    fn enter_opens_only_drafted_runs() {
+        let mut app = on_reviews();
+        update(&mut app, shift('J'));
+        update(&mut app, key('j'));
+        update(&mut app, code(KeyCode::Enter));
+        assert!(app.reviews.editor.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("running"));
+        // From the requests pane, enter opens the request's drafted run.
+        update(&mut app, shift('K'));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(editor(&app).short_id, "rev00001");
+    }
+
+    #[test]
+    fn editor_toggles_cycles_the_verdict_and_tracks_changes() {
+        let mut app = in_editor();
+        assert!(!editor(&app).dirty());
+        update(&mut app, key('j'));
+        update(&mut app, key(' '));
+        assert!(editor(&app).draft.comments[1].included);
+        assert!(editor(&app).dirty());
+        update(&mut app, key(' '));
+        assert!(!editor(&app).dirty());
+        update(&mut app, key('v'));
+        assert_eq!(editor(&app).draft.verdict, "comment");
+        update(&mut app, key('v'));
+        assert_eq!(editor(&app).draft.verdict, "approve");
+        update(&mut app, key('v'));
+        assert_eq!(editor(&app).draft.verdict, "request_changes");
+        assert!(!editor(&app).dirty());
+    }
+
+    #[test]
+    fn e_and_s_edit_in_the_editor_and_results_apply_to_the_same_review() {
+        let mut app = in_editor();
+        let fx = update(&mut app, key('e'));
+        let Some(Effect::Edit { initial, tag, .. }) = fx.first() else {
+            panic!("no edit: {fx:?}");
+        };
+        assert_eq!(initial, "This panics on empty input.");
+        let tag = tag.clone();
+        update(
+            &mut app,
+            Msg::Edited {
+                tag: tag.clone(),
+                result: Ok("Panics when empty.\n".into()),
+            },
+        );
+        assert_eq!(editor(&app).draft.comments[0].body, "Panics when empty.");
+        assert!(editor(&app).dirty());
+        // An empty body is refused.
+        update(
+            &mut app,
+            Msg::Edited {
+                tag,
+                result: Ok("  \n".into()),
+            },
+        );
+        assert_eq!(editor(&app).draft.comments[0].body, "Panics when empty.");
+        let fx = update(&mut app, shift('S'));
+        let Some(Effect::Edit { tag, .. }) = fx.first() else {
+            panic!("no edit: {fx:?}");
+        };
+        update(
+            &mut app,
+            Msg::Edited {
+                tag: tag.clone(),
+                result: Ok("One problem.\n".into()),
+            },
+        );
+        assert_eq!(editor(&app).draft.summary, "One problem.");
+        // A result for another review is ignored.
+        update(
+            &mut app,
+            Msg::Edited {
+                tag: format!("{SUMMARY_TAG}review-other"),
+                result: Ok("nope".into()),
+            },
+        );
+        assert_eq!(editor(&app).draft.summary, "One problem.");
+    }
+
+    #[test]
+    fn post_saves_a_changed_draft_first_then_confirms_with_the_saved_draft() {
+        let mut app = in_editor();
+        update(&mut app, key('v'));
+        let fx = update(&mut app, key('p'));
+        let mut changed = draft();
+        changed.verdict = "comment".into();
+        assert!(fx.contains(&Effect::SaveDraft {
+            id: "review-rev00001".into(),
+            draft: changed.clone(),
+        }));
+        assert!(app.modal.is_none(), "no confirm before the save");
+        assert_eq!(editor(&app).busy, Some(Busy::Saving));
+        // Keys that edit wait for the save.
+        update(&mut app, key('v'));
+        assert_eq!(editor(&app).draft.verdict, "comment");
+
+        update(
+            &mut app,
+            Msg::Done(Done::DraftSaved(saved_run(changed.clone()))),
+        );
+        assert!(!editor(&app).dirty());
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(dialog.lines.iter().any(|l| l == "verdict  comment"));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::PostReview {
+            id: "review-rev00001".into(),
+            allow_stale: false,
+            expected: changed,
+        }));
+        assert_eq!(editor(&app).busy, Some(Busy::Posting));
+        // A second post while the first is in flight is refused.
+        assert!(
+            !update(&mut app, key('p'))
+                .iter()
+                .any(|e| matches!(e, Effect::PostReview { .. }))
+        );
+        assert!(app.modal.is_none());
+
+        let mut posted = saved_run(draft());
+        posted.state = "posted".into();
+        let fx = update(&mut app, Msg::Done(Done::ReviewPosted(posted)));
+        assert_eq!(editor(&app).state, "posted");
+        assert!(app.status.as_ref().unwrap().text.contains("posted review"));
+        // Reviews is still in flight from the save; refetched once it answers.
+        assert!(fx.contains(&Effect::Fetch(Resource::Status)), "{fx:?}");
+        // A posted draft can no longer be changed.
+        update(&mut app, key(' '));
+        assert!(!editor(&app).dirty());
+    }
+
+    #[test]
+    fn post_confirm_lists_exactly_what_is_posted() {
+        let mut app = in_editor();
+        assert_eq!(update(&mut app, key('p')), vec![]);
+        let (dialog, action) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Post review on o/b#7 to GitHub?");
+        let text = dialog.lines.join("\n");
+        assert!(text.contains("verdict  request_changes"), "{text}");
+        assert!(text.contains("  Two problems.\n  See inline."), "{text}");
+        assert!(text.contains("comments 1 of 2 included:"), "{text}");
+        assert!(
+            text.contains("[major] src/lib.rs:3 (right)  This panics on empty input."),
+            "{text}"
+        );
+        assert!(!text.contains("src/main.rs"), "{text}");
+        assert!(text.contains("1 excluded"), "{text}");
+        assert_eq!(
+            action,
+            &Action::PostReview {
+                id: "review-rev00001".into(),
+                allow_stale: false,
+                expected: draft(),
+            }
+        );
+        // n cancels without posting.
+        let fx = update(&mut app, key('n'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::PostReview { .. })));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn stale_head_offers_f_to_post_anyway() {
+        let mut app = in_editor();
+        update(&mut app, key('p'));
+        update(&mut app, key('y'));
+        update(
+            &mut app,
+            Msg::ReviewPostFailed {
+                id: "review-rev00001".into(),
+                allow_stale: false,
+                expected: draft(),
+                error: error(
+                    ErrorCode::Conflict,
+                    "PR head moved since the draft; re-run or pass allow_stale",
+                    Some("reviewed abc1234, head is def5678"),
+                ),
+            },
+        );
+        assert_eq!(editor(&app).busy, None);
+        let (dialog, _) = confirm_dialog(&app);
+        let text = dialog.lines.join("\n");
+        assert!(text.contains("PR head moved"), "{text}");
+        assert!(text.contains("def5678"), "{text}");
+        assert!(
+            text.contains("press f to post anyway (allow stale)"),
+            "{text}"
+        );
+        // y is not the key here.
+        assert!(
+            !update(&mut app, key('y'))
+                .iter()
+                .any(|e| matches!(e, Effect::PostReview { .. }))
+        );
+        let fx = update(&mut app, key('f'));
+        assert!(fx.contains(&Effect::PostReview {
+            id: "review-rev00001".into(),
+            allow_stale: true,
+            expected: draft(),
+        }));
+    }
+
+    #[test]
+    fn maybe_posted_is_shown_in_a_modal_that_needs_acknowledging() {
+        let mut app = in_editor();
+        update(&mut app, key('p'));
+        update(&mut app, key('y'));
+        update(
+            &mut app,
+            Msg::ReviewPostFailed {
+                id: "review-rev00001".into(),
+                allow_stale: false,
+                expected: draft(),
+                error: error(
+                    ErrorCode::Unavailable,
+                    "the review may already be posted on GitHub (timed out)",
+                    None,
+                ),
+            },
+        );
+        let Some(Modal::Notice(notice)) = &app.modal else {
+            panic!("no notice: {:?}", app.modal);
+        };
+        assert!(notice.lines[0].contains("MAY ALREADY BE POSTED"));
+        assert!(app.status.as_ref().unwrap().error);
+        update(&mut app, key('y'));
+        assert!(matches!(app.modal, Some(Modal::Notice(_))));
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("may already be posted"), "{screen}");
+    }
+
+    #[test]
+    fn other_post_errors_go_to_the_status_line() {
+        let mut app = in_editor();
+        update(&mut app, key('p'));
+        update(&mut app, key('y'));
+        let fx = update(
+            &mut app,
+            Msg::ReviewPostFailed {
+                id: "review-rev00001".into(),
+                allow_stale: false,
+                expected: draft(),
+                error: error(
+                    ErrorCode::Conflict,
+                    "the draft changed since it was shown; review it again",
+                    None,
+                ),
+            },
+        );
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("draft changed"));
+        assert!(fx.contains(&Effect::Fetch(Resource::Reviews)));
+    }
+
+    #[test]
+    fn esc_asks_before_dropping_unsaved_changes() {
+        let mut app = in_editor();
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.reviews.editor.is_none(), "clean: closes at once");
+
+        let mut app = in_editor();
+        update(&mut app, key('v'));
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.reviews.editor.is_some());
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(dialog.title.contains("Discard"));
+        update(&mut app, key('n'));
+        assert!(app.reviews.editor.is_some());
+        update(&mut app, key('q'));
+        update(&mut app, key('y'));
+        assert!(app.reviews.editor.is_none());
+        assert!(!app.quit);
+        assert_eq!(app.view, ViewId::Reviews);
+    }
+
+    #[test]
+    fn save_with_w_and_failures_unblock_the_editor() {
+        let mut app = in_editor();
+        assert_eq!(update(&mut app, key('w')), vec![]);
+        assert!(app.status.as_ref().unwrap().text.contains("no changes"));
+        update(&mut app, key(' '));
+        let fx = update(&mut app, key('w'));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SaveDraft { .. })));
+        update(
+            &mut app,
+            Msg::DraftSaveFailed {
+                id: "review-rev00001".into(),
+                error: "invalid draft".into(),
+            },
+        );
+        assert_eq!(editor(&app).busy, None);
+        assert!(editor(&app).dirty());
+        assert!(app.status.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn cancel_asks_first_and_only_for_active_runs() {
+        let mut app = on_reviews();
+        update(&mut app, shift('J'));
+        update(&mut app, key('c'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Cancel review rev00001?");
+        assert!(dialog.lines.iter().any(|l| l.contains("discarded")));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::CancelReview {
+            id: "review-rev00001".into()
+        }));
+        // n does nothing.
+        update(&mut app, key('c'));
+        let fx = update(&mut app, key('n'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::CancelReview { .. })));
+        // A posted run is not cancelled.
+        update(&mut app, key('G'));
+        update(&mut app, key('c'));
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("already posted"));
+    }
+
+    #[test]
+    fn l_follows_the_highlighted_runs_log() {
+        let mut app = on_reviews();
+        update(&mut app, shift('J'));
+        let fx = update(&mut app, key('l'));
+        assert!(fx.contains(&Effect::FetchReviewLog {
+            id: "review-rev00001".into(),
+            offset: 0
+        }));
+        update(
+            &mut app,
+            Msg::ReviewLog {
+                id: "review-rev00001".into(),
+                chunk: log_chunk(0, "reading src/lib.rs\n", false),
+            },
+        );
+        assert!(render(&app, 100, 40).contains("reading src/lib.rs"));
+        let fx = update(&mut app, key('j'));
+        assert!(fx.contains(&Effect::FetchReviewLog {
+            id: "review-rev00002".into(),
+            offset: 0
+        }));
+        update(&mut app, key('l'));
+        assert!(app.reviews.log.is_none());
+    }
+
+    #[test]
+    fn review_events_refetch_runs_soon_and_requests_throttled() {
+        use crate::refresh::REQUESTS_GAP;
+        use std::time::Duration;
+        let mut app = on_reviews();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(reviews())));
+        update(&mut app, Msg::Loaded(Loaded::Status(status())));
+        tick(&mut app, Duration::from_secs(2));
+        let fx = update(&mut app, Msg::Event(event(1, "review.started")));
+        assert!(fx.contains(&Effect::Fetch(Resource::Reviews)), "{fx:?}");
+        assert!(!fx.contains(&Effect::Fetch(Resource::ReviewRequests)));
+        let fx = tick(&mut app, REQUESTS_GAP);
+        assert!(
+            fx.contains(&Effect::Fetch(Resource::ReviewRequests)),
+            "{fx:?}"
+        );
+        // A draft edit does not ask GitHub again.
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::ReviewRequests(request_list())),
+        );
+        update(&mut app, Msg::Event(event(2, "review.edited")));
+        let fx = tick(&mut app, REQUESTS_GAP);
+        assert!(
+            !fx.contains(&Effect::Fetch(Resource::ReviewRequests)),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn renders_requests_and_runs() {
+        let mut app = on_reviews();
+        update(&mut app, key(' '));
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("Review requests (2, 1 selected)"),
+            "{screen}"
+        );
+        assert!(screen.contains("cannot list o/c"), "{screen}");
+        assert!(screen.contains("[x]"), "{screen}");
+        assert!(screen.contains("o/b#7"));
+        assert!(screen.contains("Fix the bug"));
+        assert!(screen.contains("bob"));
+        assert!(screen.contains("1d"), "age: {screen}");
+        assert!(screen.contains("drafted rev00001"), "{screen}");
+        assert!(screen.contains("Review runs (3)"));
+        assert!(screen.contains("rev00002"));
+        assert!(screen.contains("running"));
+        assert!(screen.contains("medium"));
+    }
+
+    #[test]
+    fn renders_the_loading_state() {
         let mut app = app();
         update(&mut app, key('2'));
-        assert!(render(&app, 80, 12).contains("Reviews"));
+        assert!(render(&app, 100, 20).contains("loading… (asks GitHub)"));
+    }
+
+    #[test]
+    fn renders_the_draft_editor() {
+        let mut app = in_editor();
+        update(&mut app, key('v'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Draft rev00001 · o/b#7"), "{screen}");
+        assert!(screen.contains("verdict comment"), "{screen}");
+        assert!(screen.contains("[unsaved changes]"), "{screen}");
+        assert!(screen.contains("Two problems."));
+        assert!(screen.contains("Comments (1 of 2 included)"));
+        assert!(screen.contains("src/lib.rs:3 (right)"));
+        assert!(screen.contains("[ ]"));
+        assert!(
+            screen.contains("Comment 1 · src/lib.rs:3 (right)"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn renders_the_post_confirm() {
+        let mut app = in_editor();
+        update(&mut app, key('p'));
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("Post review on o/b#7 to GitHub?"),
+            "{screen}"
+        );
+        assert!(screen.contains("verdict  request_changes"));
+        assert!(screen.contains("src/lib.rs:3 (right)"));
+        assert!(screen.contains("y post"), "{screen}");
+    }
+
+    #[test]
+    fn help_lists_the_review_keys() {
+        let mut app = on_reviews();
+        update(&mut app, key('?'));
+        let screen = render(&app, 100, 40);
+        assert!(screen.contains("start reviews of the selected"), "{screen}");
     }
 }

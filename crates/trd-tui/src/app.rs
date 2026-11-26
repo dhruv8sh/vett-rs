@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use trd_api::{
-    BuildDto, EventDto, ListDto, PullRequestDto, ReviewDto, ReviewRequestDto, StatusDto, TaskDto,
+    BuildDto, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewPrRef,
+    ReviewRequestDto, StatusDto, TaskDto,
 };
 
 use crate::effect::Effect;
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{self, builds, prs, reviews, tasks};
-use crate::widgets::{ConfirmDialog, Nav, Picker};
+use crate::widgets::{ConfirmDialog, Nav, Notice, Picker};
 
 /// Events kept for the dashboard (newest first).
 pub const EVENT_HISTORY: usize = 50;
@@ -102,7 +103,25 @@ impl Data {
 /// effects (or another modal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    CancelBuild { id: String },
+    CancelBuild {
+        id: String,
+    },
+    /// Start reviews of `prs` (one bulk call) at `effort`.
+    StartReviews {
+        prs: Vec<ReviewPrRef>,
+        effort: String,
+    },
+    CancelReview {
+        id: String,
+    },
+    /// Post `expected`, the draft the confirm dialog showed.
+    PostReview {
+        id: String,
+        allow_stale: bool,
+        expected: ReviewDraftDto,
+    },
+    /// Close the draft editor, dropping unsaved changes.
+    DiscardDraft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +137,8 @@ pub enum Modal {
         picker: Picker,
         actions: Vec<Action>,
     },
+    /// Must be acknowledged with `enter`/`esc`.
+    Notice(Notice),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,7 +297,26 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 ));
                 app.request(&[Resource::Builds, Resource::Status])
             }
+            other => reviews::on_done(app, other),
         },
+        Msg::ReviewLog { id, chunk } => {
+            reviews::on_log(app, &id, &chunk);
+            Vec::new()
+        }
+        Msg::ReviewLogFailed { id, error } => {
+            reviews::on_log_failed(app, &id, error);
+            Vec::new()
+        }
+        Msg::DraftSaveFailed { id, error } => {
+            reviews::on_save_failed(app, &id, &error);
+            Vec::new()
+        }
+        Msg::ReviewPostFailed {
+            id,
+            allow_stale,
+            expected,
+            error,
+        } => reviews::on_post_failed(app, &id, allow_stale, expected, &error),
         Msg::Failed { what, error } => {
             app.error(format!("{what}: {error}"));
             Vec::new()
@@ -289,7 +329,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             }
         },
         Msg::Edited { tag, result } => match result {
-            Ok(text) => views::on_edited(app, &tag, text),
+            Ok(text) => views::on_edited(app, &tag, &text),
             Err(e) => {
                 app.error(e);
                 Vec::new()
@@ -376,7 +416,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match modal {
         Modal::Help => Vec::new(),
         Modal::Confirm { dialog, on_yes } => match key.code {
-            KeyCode::Char('y' | 'Y') => perform(app, on_yes),
+            KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
             KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => Vec::new(),
             _ => {
                 app.modal = Some(Modal::Confirm { dialog, on_yes });
@@ -400,6 +440,12 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 Vec::new()
             }
         },
+        Modal::Notice(notice) => {
+            if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                app.modal = Some(Modal::Notice(notice));
+            }
+            Vec::new()
+        }
     }
 }
 
@@ -409,6 +455,27 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         Action::CancelBuild { id } => {
             app.info("cancelling build…");
             vec![Effect::CancelBuild { id }]
+        }
+        Action::StartReviews { prs, effort } => {
+            app.info(format!(
+                "starting {} review(s) at {effort} effort…",
+                prs.len()
+            ));
+            vec![Effect::StartReviews { prs, effort }]
+        }
+        Action::CancelReview { id } => {
+            app.info("cancelling review…");
+            vec![Effect::CancelReview { id }]
+        }
+        Action::PostReview {
+            id,
+            allow_stale,
+            expected,
+        } => reviews::post(app, id, allow_stale, expected),
+        Action::DiscardDraft => {
+            app.reviews.editor = None;
+            app.info("discarded the unsaved changes");
+            Vec::new()
         }
     }
 }

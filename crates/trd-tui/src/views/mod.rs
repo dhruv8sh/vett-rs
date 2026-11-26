@@ -80,6 +80,7 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
 pub fn poll(app: &mut App) -> Vec<Effect> {
     match app.view {
         ViewId::Builds => builds::poll(app),
+        ViewId::Reviews => reviews::poll(app),
         _ => Vec::new(),
     }
 }
@@ -90,7 +91,7 @@ pub fn on_resumed(app: &mut App, tag: &str) -> Vec<Effect> {
 }
 
 /// An `Effect::Edit` with this `tag` returned `text`.
-pub fn on_edited(app: &mut App, tag: &str, text: String) -> Vec<Effect> {
+pub fn on_edited(app: &mut App, tag: &str, text: &str) -> Vec<Effect> {
     reviews::on_edited(app, tag, text)
 }
 

@@ -13,6 +13,19 @@ pub const FORGE_INTERVAL: Duration = Duration::from_secs(30);
 /// Coalesce bursts of events: a dirty resource waits this long after its last request.
 const LOCAL_GAP: Duration = Duration::from_secs(1);
 const FORGE_GAP: Duration = Duration::from_secs(5);
+/// Review requests run `gh` per project, and every `review.*` event marks them dirty (a bulk
+/// start sends several per run), so their event refetches are spread further apart.
+pub const REQUESTS_GAP: Duration = Duration::from_secs(15);
+
+/// `(interval, gap)` of `r`: refetched at least every `interval`, and when dirty once `gap`
+/// has passed since the last request.
+fn timing(r: Resource) -> (Duration, Duration) {
+    match r {
+        Resource::ReviewRequests => (FORGE_INTERVAL, REQUESTS_GAP),
+        r if r.is_forge() => (FORGE_INTERVAL, FORGE_GAP),
+        _ => (LOCAL_INTERVAL, LOCAL_GAP),
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Refresh {
@@ -32,11 +45,7 @@ impl Refresh {
                 None => true,
                 Some(at) => {
                     let since = now.saturating_duration_since(*at);
-                    let (interval, gap) = if r.is_forge() {
-                        (FORGE_INTERVAL, FORGE_GAP)
-                    } else {
-                        (LOCAL_INTERVAL, LOCAL_GAP)
-                    };
+                    let (interval, gap) = timing(*r);
                     since >= interval || (self.dirty.contains(r) && since >= gap)
                 }
             })
@@ -106,6 +115,24 @@ mod tests {
         assert!(
             r.due(t0 + LOCAL_GAP + LOCAL_INTERVAL, &[])
                 .contains(&Resource::Builds)
+        );
+    }
+
+    #[test]
+    fn review_request_refetches_after_events_are_spread_out() {
+        let shown = [Resource::ReviewRequests];
+        let mut r = Refresh::default();
+        let t0 = Instant::now();
+        r.due(t0, &shown);
+        r.done(Resource::ReviewRequests);
+        r.mark_dirty(Resource::ReviewRequests);
+        assert!(
+            !r.due(t0 + FORGE_GAP, &shown)
+                .contains(&Resource::ReviewRequests)
+        );
+        assert!(
+            r.due(t0 + REQUESTS_GAP, &shown)
+                .contains(&Resource::ReviewRequests)
         );
     }
 

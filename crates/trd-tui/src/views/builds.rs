@@ -49,7 +49,7 @@ pub struct LogTail {
 }
 
 impl LogTail {
-    fn new(id: &str) -> Self {
+    pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
             offset: 0,
@@ -60,6 +60,38 @@ impl LogTail {
             more: false,
             error: None,
         }
+    }
+
+    /// The offset to read next, if a read is due at `now` (then marks it in flight).
+    pub(crate) fn next_read(&mut self, now: Instant) -> Option<u64> {
+        let due = self
+            .last_poll
+            .is_none_or(|at| self.more || now.saturating_duration_since(at) >= LOG_POLL);
+        if self.inflight || self.complete || !due {
+            return None;
+        }
+        self.inflight = true;
+        self.last_poll = Some(now);
+        Some(self.offset)
+    }
+
+    /// A chunk read from `chunk.offset` arrived.
+    pub(crate) fn apply(&mut self, chunk: &BuildLogDto) {
+        self.inflight = false;
+        self.error = None;
+        if chunk.offset != self.offset {
+            return; // A stale answer; ask again from our offset.
+        }
+        self.append(&chunk.data);
+        self.offset = chunk.next_offset;
+        self.more = !chunk.data.is_empty();
+        self.complete = chunk.finished && chunk.data.is_empty();
+    }
+
+    pub(crate) fn failed(&mut self, error: String) {
+        self.inflight = false;
+        self.more = false;
+        self.error = Some(error);
     }
 
     fn append(&mut self, data: &str) {
@@ -156,40 +188,21 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
         Some(log) if log.id == id => log,
         slot => slot.insert(LogTail::new(&id)),
     };
-    let due = log
-        .last_poll
-        .is_none_or(|at| log.more || now.saturating_duration_since(at) >= LOG_POLL);
-    if log.inflight || log.complete || !due {
-        return Vec::new();
+    match log.next_read(now) {
+        Some(offset) => vec![Effect::FetchBuildLog { id, offset }],
+        None => Vec::new(),
     }
-    log.inflight = true;
-    log.last_poll = Some(now);
-    vec![Effect::FetchBuildLog {
-        id,
-        offset: log.offset,
-    }]
 }
 
 pub fn on_log(app: &mut App, id: &str, chunk: &BuildLogDto) {
-    let Some(log) = app.builds.log.as_mut().filter(|l| l.id == id) else {
-        return;
-    };
-    log.inflight = false;
-    log.error = None;
-    if chunk.offset != log.offset {
-        return; // A stale answer; ask again from our offset.
+    if let Some(log) = app.builds.log.as_mut().filter(|l| l.id == id) {
+        log.apply(chunk);
     }
-    log.append(&chunk.data);
-    log.offset = chunk.next_offset;
-    log.more = !chunk.data.is_empty();
-    log.complete = chunk.finished && chunk.data.is_empty();
 }
 
 pub fn on_log_failed(app: &mut App, id: &str, error: String) {
     if let Some(log) = app.builds.log.as_mut().filter(|l| l.id == id) {
-        log.inflight = false;
-        log.more = false;
-        log.error = Some(error);
+        log.failed(error);
     }
 }
 
@@ -280,6 +293,11 @@ fn draw_log(app: &App, frame: &mut Frame, area: Rect) {
         );
         return;
     };
+    draw_log_tail(log, frame, area);
+}
+
+/// A log tail in a bordered box titled with its short id and whether it is still followed.
+pub(crate) fn draw_log_tail(log: &LogTail, frame: &mut Frame, area: Rect) {
     let short = log
         .id
         .get(log.id.len().saturating_sub(8)..)

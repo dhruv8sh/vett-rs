@@ -10,8 +10,8 @@ use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use trd_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ListDto, ListParams,
-    PullRequestDto, ReviewListParams, ScopeParam, StateParam, StatusDto, TaskDto, TaskQuery,
-    routes,
+    PullRequestDto, ReviewListParams, ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam,
+    StatusDto, TaskDto, TaskQuery, routes,
 };
 use trd_client::{Client, ClientError, Since};
 
@@ -151,6 +151,11 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
                 },
             }
         }
+        review @ (Effect::StartReviews { .. }
+        | Effect::CancelReview { .. }
+        | Effect::FetchReviewLog { .. }
+        | Effect::SaveDraft { .. }
+        | Effect::PostReview { .. }) => execute_review(client, review).await,
         Effect::OpenUrl(url) => match open_url(&url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
@@ -163,6 +168,76 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
             error: "terminal effects run on the main loop".to_string(),
         },
     })
+}
+
+/// The review effects of [`execute`].
+async fn execute_review(client: &Client, effect: Effect) -> Msg {
+    match effect {
+        Effect::StartReviews { prs, effort } => {
+            let requested_at = jiff::Timestamp::now();
+            let request = StartReviewsRequest {
+                prs,
+                effort: Some(effort),
+                ..StartReviewsRequest::default()
+            };
+            match client.start_reviews(&request).await {
+                Ok(runs) => Msg::Done(Done::ReviewsStarted { runs, requested_at }),
+                Err(e) => Msg::Failed {
+                    what: "cannot start the reviews".to_string(),
+                    error: error_text(&e),
+                },
+            }
+        }
+        Effect::CancelReview { id } => {
+            match client
+                .cancel_review(&id, Some("cancelled from the TUI"))
+                .await
+            {
+                Ok(run) => Msg::Done(Done::ReviewCancelled(Box::new(run))),
+                Err(e) => Msg::Failed {
+                    what: "cannot cancel the review".to_string(),
+                    error: error_text(&e),
+                },
+            }
+        }
+        Effect::FetchReviewLog { id, offset } => {
+            let params = ReviewLogParams { offset, max: None };
+            match client.review_log(&id, &params).await {
+                Ok(chunk) => Msg::ReviewLog { id, chunk },
+                Err(e) => Msg::ReviewLogFailed {
+                    id,
+                    error: error_text(&e),
+                },
+            }
+        }
+        Effect::SaveDraft { id, draft } => match client.edit_review_draft(&id, &draft).await {
+            Ok(run) => Msg::Done(Done::DraftSaved(Box::new(run))),
+            Err(e) => Msg::DraftSaveFailed {
+                id,
+                error: error_text(&e),
+            },
+        },
+        Effect::PostReview {
+            id,
+            allow_stale,
+            expected,
+        } => match client
+            .post_review_expecting(&id, allow_stale, Some(&expected))
+            .await
+        {
+            Ok(run) => Msg::Done(Done::ReviewPosted(Box::new(run))),
+            Err(e) => Msg::ReviewPostFailed {
+                id,
+                allow_stale,
+                expected,
+                error: e.body(),
+            },
+        },
+        other => Msg::Failed {
+            what: format!("internal: {other:?}"),
+            error: "not a review effect".to_string(),
+        },
+    }
 }
 
 async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientError> {
