@@ -9,6 +9,8 @@ pub struct EventLog {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     publisher: Arc<dyn Publisher>,
+    /// Held from append to publish, so subscribers receive events in `seq` order.
+    order: futures::lock::Mutex<()>,
 }
 
 impl EventLog {
@@ -21,10 +23,12 @@ impl EventLog {
             store,
             clock,
             publisher,
+            order: futures::lock::Mutex::new(()),
         }
     }
 
     pub async fn emit(&self, event: NewEvent) -> CoreResult<Event> {
+        let _order = self.order.lock().await;
         let stored = self.store.append_event(self.clock.now(), &event).await?;
         self.publisher.publish(&stored);
         Ok(stored)

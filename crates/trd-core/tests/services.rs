@@ -483,3 +483,55 @@ async fn concurrent_register_of_same_root_yields_one_project() {
     assert_eq!(projects.list().await.unwrap().len(), 1);
     assert_eq!(publisher.events().len(), 1);
 }
+
+/// Delays the caller of the first append after the row is written, so a second emit can
+/// append and publish in between unless `EventLog` serializes append + publish.
+struct SlowFirstAppend(Arc<MemStore>);
+
+#[async_trait]
+impl Store for SlowFirstAppend {
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
+        self.0.insert_project(project).await
+    }
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
+        self.0.list_projects().await
+    }
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
+        self.0.get_project(id).await
+    }
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        self.0.delete_project(id).await
+    }
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
+        let stored = self.0.append_event(at, event).await?;
+        if stored.seq == 1 {
+            for _ in 0..3 {
+                YieldOnce(false).await;
+            }
+        }
+        Ok(stored)
+    }
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
+        self.0.events_since(after_seq, limit).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_emits_publish_in_seq_order() {
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = EventLog::new(
+        Arc::new(SlowFirstAppend(Arc::new(MemStore::default()))),
+        Arc::new(FixedClock::default()),
+        publisher.clone(),
+    );
+    let new = |n: u64| NewEvent {
+        kind: EventKind::DaemonStarted,
+        project: None,
+        payload: serde_json::json!({ "n": n }),
+    };
+    let (a, b) = futures::join!(events.emit(new(1)), events.emit(new(2)));
+    a.unwrap();
+    b.unwrap();
+    let seqs: Vec<u64> = publisher.events().iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2]);
+}

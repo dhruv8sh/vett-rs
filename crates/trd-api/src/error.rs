@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// Error categories. Unknown names (from a newer daemon) decode as [`ErrorCode::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum ErrorCode {
     Internal,
     Usage,
@@ -14,13 +15,48 @@ pub enum ErrorCode {
     DaemonUnavailable,
     Unavailable,
     RateLimited,
+    /// A code this version of trd does not know.
+    Unknown,
 }
 
 impl ErrorCode {
+    pub const ALL: [ErrorCode; 12] = [
+        Self::Internal,
+        Self::Usage,
+        Self::Invalid,
+        Self::NotFound,
+        Self::Refused,
+        Self::Conflict,
+        Self::DependencyMissing,
+        Self::Auth,
+        Self::DaemonUnavailable,
+        Self::Unavailable,
+        Self::RateLimited,
+        Self::Unknown,
+    ];
+
+    /// The wire name (matches the serde name).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::Usage => "usage",
+            Self::Invalid => "invalid",
+            Self::NotFound => "not_found",
+            Self::Refused => "refused",
+            Self::Conflict => "conflict",
+            Self::DependencyMissing => "dependency_missing",
+            Self::Auth => "auth",
+            Self::DaemonUnavailable => "daemon_unavailable",
+            Self::Unavailable => "unavailable",
+            Self::RateLimited => "rate_limited",
+            Self::Unknown => "unknown",
+        }
+    }
+
     /// Process exit code for the CLI (spec §15.2).
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Internal => 1,
+            Self::Internal | Self::Unknown => 1,
             Self::Usage | Self::Invalid => 2,
             Self::NotFound => 3,
             Self::Refused | Self::Conflict => 4,
@@ -32,7 +68,7 @@ impl ErrorCode {
 
     pub fn http_status(self) -> u16 {
         match self {
-            Self::Internal => 500,
+            Self::Internal | Self::Unknown => 500,
             Self::Usage => 400,
             Self::Invalid => 422,
             Self::NotFound => 404,
@@ -41,6 +77,15 @@ impl ErrorCode {
             Self::DaemonUnavailable | Self::Unavailable => 503,
             Self::RateLimited => 429,
         }
+    }
+}
+
+impl From<String> for ErrorCode {
+    fn from(name: String) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|code| code.as_str() == name)
+            .unwrap_or(Self::Unknown)
     }
 }
 

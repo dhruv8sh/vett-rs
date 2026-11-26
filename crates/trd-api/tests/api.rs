@@ -67,3 +67,23 @@ fn project_route_encodes_selector() {
     assert_eq!(routes::project("widget"), "/v1/projects/widget");
     assert_eq!(routes::project("a b/c"), "/v1/projects/a%20b%2Fc");
 }
+
+#[test]
+fn unknown_error_codes_decode_as_unknown() {
+    let body: trd_api::ErrorEnvelope =
+        serde_json::from_str(r#"{"error":{"code":"brand_new_code","message":"from the future"}}"#)
+            .unwrap();
+    assert_eq!(body.error.code, trd_api::ErrorCode::Unknown);
+    assert_eq!(body.error.code.exit_code(), 1);
+    assert_eq!(body.error.code.http_status(), 500);
+}
+
+#[test]
+fn every_error_code_round_trips_by_its_name() {
+    for code in trd_api::ErrorCode::ALL {
+        let text = serde_json::to_string(&code).unwrap();
+        assert_eq!(text, format!("\"{}\"", code.as_str()));
+        let back: trd_api::ErrorCode = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, code);
+    }
+}
