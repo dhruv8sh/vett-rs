@@ -88,7 +88,8 @@ type Stop = Box<dyn Fn() + Send + Sync>;
 struct Slot {
     /// Set once the agent runs.
     stop: Option<Stop>,
-    /// Set when a cancel was requested; checked before the agent starts.
+    /// Set when a cancel was requested; checked before the agent starts and applied right
+    /// after it started.
     cancel: Option<String>,
 }
 
@@ -103,8 +104,8 @@ pub struct ReviewService {
     events: Arc<EventLog>,
     paths: ReviewPaths,
     max_running: usize,
-    /// Reviews being driven. Held while starting, admitting, cancelling and finishing, so
-    /// those never interleave.
+    /// Reviews being driven. Held while admitting, cancelling and finishing, so those never
+    /// interleave; never held across an agent start or a git command.
     running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
     /// Held while a draft is edited, posted or discarded. Taken before `running`.
     drafts: futures::lock::Mutex<()>,
@@ -423,10 +424,10 @@ impl ReviewService {
     }
 
     fn git_lock(&self, root: &std::path::Path) -> Arc<futures::lock::Mutex<()>> {
-        // Spellings of one repository (symlinks) share a lock.
-        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        // Project roots come from `Vcs::discover`, which reports them canonical (and one
+        // root is registered once), so the root itself is the key.
         let mut locks = self.git_locks.lock().expect("git lock table poisoned");
-        Arc::clone(locks.entry(key).or_default())
+        Arc::clone(locks.entry(root.to_path_buf()).or_default())
     }
 
     async fn review_fetched(
@@ -470,25 +471,29 @@ impl ReviewService {
         outcome
     }
 
+    /// Starts the agent without holding `running`: a start can be slow (the adapter computes
+    /// the diff), and status, cancel and other reviews' outcomes must not wait for it. A
+    /// cancel that arrives meanwhile is recorded in the slot and applied once the agent has
+    /// started.
     async fn run_agent(&self, id: ReviewId, spec: &ReviewSpec) -> ReviewOutcome {
-        let done = {
+        if self.cancel_requested(id).await {
+            return ReviewOutcome::Cancelled;
+        }
+        let StartedReview { cancel, done } = match self.agent.start(spec).await {
+            Ok(started) => started,
+            Err(e) => return ReviewOutcome::Failed(format!("could not start the agent: {e}")),
+        };
+        {
             let mut running = self.running.lock().await;
             let Some(slot) = running.get_mut(&id) else {
+                cancel();
                 return ReviewOutcome::Failed("the review is no longer tracked".to_string());
             };
             if slot.cancel.is_some() {
-                return ReviewOutcome::Cancelled;
+                cancel();
             }
-            match self.agent.start(spec).await {
-                Ok(StartedReview { cancel, done }) => {
-                    slot.stop = Some(cancel);
-                    done
-                }
-                Err(e) => {
-                    return ReviewOutcome::Failed(format!("could not start the agent: {e}"));
-                }
-            }
-        };
+            slot.stop = Some(cancel);
+        }
         done.await
     }
 

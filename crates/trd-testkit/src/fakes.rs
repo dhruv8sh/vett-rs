@@ -969,6 +969,10 @@ pub struct FakeReviewAgent {
     running: Arc<Mutex<RunningReviews>>,
     started: Mutex<Vec<ReviewSpec>>,
     fail_next: Mutex<Option<PortError>>,
+    /// When set, the next `start` waits for this before it starts.
+    gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    /// Starts waiting at their gate.
+    held: AtomicU64,
 }
 
 impl FakeReviewAgent {
@@ -1023,11 +1027,29 @@ impl FakeReviewAgent {
     pub fn fail_next_start(&self, error: PortError) {
         *self.fail_next.lock().unwrap() = Some(error);
     }
+
+    /// The next `start` waits until the returned sender is used (or dropped).
+    pub fn hold_next_start(&self) -> futures::channel::oneshot::Sender<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        *self.gate.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    /// How many starts are waiting at a gate.
+    pub fn held_starts(&self) -> u64 {
+        self.held.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
 impl ReviewAgent for FakeReviewAgent {
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.await;
+            self.held.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(error) = self.fail_next.lock().unwrap().take() {
             return Err(error);
         }

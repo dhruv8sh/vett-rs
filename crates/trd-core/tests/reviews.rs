@@ -1001,3 +1001,39 @@ async fn post_with_an_expected_draft_refuses_when_it_differs() {
     let posted = h.reviews.post(run.id, false, Some(stored)).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
 }
+
+#[tokio::test]
+async fn a_slow_agent_start_does_not_block_the_service_and_honours_a_cancel() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    let gate = h.agent.hold_next_start();
+    let tasks: Vec<_> = pump(&h).await.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.held_starts() == 1).await;
+
+    // While the agent is starting, the service still answers.
+    use futures::FutureExt as _;
+    assert_eq!(h.reviews.running_count().now_or_never(), Some(1));
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.reviews.cancel(run.id, "stop".into()),
+    )
+    .await
+    .expect("cancel waited for the agent to start")
+    .unwrap();
+    assert_eq!(cancelled.state, ReviewState::Running);
+
+    // The cancel that arrived during the start stops the agent as soon as it started.
+    gate.send(()).unwrap();
+    for task in tasks {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the review did not end")
+            .unwrap()
+            .unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Cancelled);
+    assert_eq!(run.reason.as_deref(), Some("stop"));
+    assert!(h.agent.running().is_empty());
+}

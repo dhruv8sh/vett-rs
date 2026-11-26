@@ -77,7 +77,8 @@ pub trait Forge: Send + Sync {
 
 #[async_trait]
 pub trait Vcs: Send + Sync {
-    /// Fails with `PortErrorKind::NotFound` when `path` is not inside a git repository.
+    /// Fails with `PortErrorKind::NotFound` when `path` is not inside a git repository. The
+    /// root it reports is canonical (symlinks resolved).
     async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError>;
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
