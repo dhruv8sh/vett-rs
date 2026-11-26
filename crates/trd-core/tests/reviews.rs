@@ -27,11 +27,19 @@ const ROOT: &str = "/src/widget";
 struct FlakyReviews {
     inner: Arc<MemStore>,
     fail_posted: Mutex<usize>,
+    /// Inserts that still succeed before every insert fails; `None` = never fail.
+    inserts_left: Mutex<Option<usize>>,
 }
 
 #[async_trait::async_trait]
 impl ReviewStore for FlakyReviews {
     async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
+        if let Some(left) = self.inserts_left.lock().unwrap().as_mut() {
+            if *left == 0 {
+                return Err(PortError::internal("disk is full"));
+            }
+            *left -= 1;
+        }
         self.inner.insert_review(run).await
     }
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
@@ -88,6 +96,7 @@ async fn harness(max: usize) -> H {
     let flaky = Arc::new(FlakyReviews {
         inner: store.clone(),
         fail_posted: Mutex::new(0),
+        inserts_left: Mutex::new(None),
     });
     let reviews = Arc::new(ReviewService::new(
         flaky.clone(),
@@ -326,7 +335,10 @@ async fn drafted_review_stores_draft_and_removes_worktree() {
     );
     let spec = h.agent.started().remove(0);
     assert_eq!(spec.cwd, worktree);
-    assert_eq!(spec.base_rev, "refs/trd/base/main");
+    assert_eq!(
+        spec.base_rev, "base-of-head-7",
+        "pinned by SHA, not a ref name"
+    );
     assert_eq!(spec.head_rev, "head-7");
     assert_eq!(spec.effort, Effort::High);
     assert_eq!(spec.pr_url, url(7));
@@ -350,6 +362,14 @@ async fn drafted_review_stores_draft_and_removes_worktree() {
         h.vcs.worktree_paths(ROOT),
         Vec::<PathBuf>::new(),
         "worktree removed"
+    );
+    assert_eq!(
+        h.vcs.deleted_refs(),
+        vec![(PathBuf::from(ROOT), format!("refs/trd/review/{}/", run.id))]
+    );
+    assert_eq!(
+        h.vcs.removed_dirs(),
+        vec![PathBuf::from(format!("/data/reviews/{}", run.id))]
     );
     assert_eq!(h.reviews.running_count().await, 0);
     assert_eq!(
@@ -833,4 +853,104 @@ async fn post_retries_recording_once_then_says_it_was_posted() {
     assert!(err.contains("pullrequestreview"), "{err}");
     assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
     assert_eq!(h.forge.posted().len(), 2);
+}
+
+#[tokio::test]
+async fn git_operations_on_one_repository_never_overlap() {
+    let h = harness(3).await;
+    for n in 1..=3 {
+        h.request(n, "2026-11-26T08:00:00Z");
+    }
+    h.start(&[1, 2, 3]).await.unwrap();
+    let futures = pump(&h).await;
+    assert_eq!(futures.len(), 3);
+    let tasks: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running().len() == 3).await;
+    assert_eq!(h.vcs.max_concurrent_git(), 1);
+    for cwd in h.agent.running_cwds() {
+        h.agent.finish_run(&cwd, ReviewOutcome::Drafted(draft()));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_runs_of_one_pr_are_told_apart_by_the_fake_agent() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    let first = h.start(&[7]).await.unwrap().remove(0);
+    let mut moved = review_request("acme/widget", 7, "2026-11-26T09:00:00Z");
+    moved.head_sha = "head-7b".into();
+    h.forge.add_review_request(moved);
+    let second = h.start(&[7]).await.unwrap().remove(0);
+    assert_ne!(first.id, second.id);
+    let tasks: Vec<_> = pump(&h).await.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running_cwds().len() == 2).await;
+    h.agent.finish_run(
+        &h.reviews.paths().worktree(second.id),
+        ReviewOutcome::Failed("boom".into()),
+    );
+    h.agent.finish_run(
+        &h.reviews.paths().worktree(first.id),
+        ReviewOutcome::Drafted(draft()),
+    );
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(h.get(&first).await.state, ReviewState::Drafted);
+    assert_eq!(h.get(&second).await.state, ReviewState::Failed);
+}
+
+#[tokio::test]
+async fn a_cancel_requested_during_a_failing_fetch_is_recorded_as_cancelled() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    let future = pump(&h).await.remove(0);
+    h.vcs
+        .fail_next_fetch(PortError::internal("interrupted by signal"));
+    h.reviews.cancel(run.id, "too slow".into()).await.unwrap();
+    future.await.unwrap();
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Cancelled);
+    assert_eq!(run.reason.as_deref(), Some("too slow"));
+    assert_eq!(h.kinds().last(), Some(&EventKind::ReviewCancelled));
+}
+
+#[tokio::test]
+async fn recover_also_cleans_refs_and_the_review_directory() {
+    let h = harness(1).await;
+    let mut stale = review_run(100, 5, "2026-11-26T11:00:00Z");
+    stale.state = ReviewState::Running;
+    h.store.insert_review(&stale).await.unwrap();
+    h.reviews.recover().await.unwrap();
+    assert_eq!(
+        h.vcs.deleted_refs(),
+        vec![(
+            PathBuf::from(ROOT),
+            format!("refs/trd/review/{}/", stale.id)
+        )]
+    );
+    assert_eq!(
+        h.vcs.removed_dirs(),
+        vec![PathBuf::from(format!("/data/reviews/{}", stale.id))]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_bulk_start_names_the_reviews_already_queued() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    *h.flaky.inserts_left.lock().unwrap() = Some(1);
+    let err = h.start(&[1, 2]).await.unwrap_err().to_string();
+    assert!(err.contains("queued 1 of 2"), "{err}");
+    let queued = h.reviews.list(&[ReviewState::Queued], 10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(err.contains(&queued[0].id.to_string()), "{err}");
+    // Failing on the very first item is a plain error.
+    *h.flaky.inserts_left.lock().unwrap() = Some(0);
+    let err = h.start(&[2]).await.unwrap_err().to_string();
+    assert!(!err.contains("queued"), "{err}");
 }

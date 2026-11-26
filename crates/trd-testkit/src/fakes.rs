@@ -17,7 +17,8 @@ use trd_core::ports::{
 };
 use trd_core::project::{Project, RepoSlug};
 use trd_core::review::{
-    PostReview, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview,
+    FetchedPr, PostReview, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
+    StartedReview,
 };
 use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
@@ -401,6 +402,9 @@ pub struct FakeVcs {
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
+    deleted_refs: Mutex<Vec<(PathBuf, String)>>,
+    removed_dirs: Mutex<Vec<PathBuf>>,
+    git_in_flight: Mutex<(usize, usize)>,
     fail_next_fetch: Mutex<Option<PortError>>,
     fail_next_detached: Mutex<Option<PortError>>,
 }
@@ -462,6 +466,27 @@ impl FakeVcs {
     /// `(root, number, base_ref)` of every `fetch_pr` call, in order.
     pub fn fetches(&self) -> Vec<(PathBuf, u64, String)> {
         self.fetches.lock().unwrap().clone()
+    }
+    /// `(root, prefix)` of every `delete_refs` call, in order.
+    pub fn deleted_refs(&self) -> Vec<(PathBuf, String)> {
+        self.deleted_refs.lock().unwrap().clone()
+    }
+    /// Paths given to `remove_empty_dir`, in order.
+    pub fn removed_dirs(&self) -> Vec<PathBuf> {
+        self.removed_dirs.lock().unwrap().clone()
+    }
+    /// The most `fetch_pr` / `add_detached_worktree` calls ever in flight at once (they
+    /// yield once while in flight, so overlapping callers are caught).
+    pub fn max_concurrent_git(&self) -> usize {
+        self.git_in_flight.lock().unwrap().1
+    }
+    fn git_begin(&self) {
+        let mut g = self.git_in_flight.lock().unwrap();
+        g.0 += 1;
+        g.1 = g.1.max(g.0);
+    }
+    fn git_end(&self) {
+        self.git_in_flight.lock().unwrap().0 -= 1;
     }
     /// The next `fetch_pr` fails with `error`.
     pub fn fail_next_fetch(&self, error: PortError) {
@@ -591,9 +616,71 @@ impl Vcs for FakeVcs {
     async fn fetch_pr(
         &self,
         root: &Path,
+        _id: ReviewId,
         number: u64,
         base_ref: &str,
-    ) -> Result<String, PortError> {
+    ) -> Result<FetchedPr, PortError> {
+        self.git_begin();
+        let result = self.fetch_pr_inner(root, number, base_ref).await;
+        self.git_end();
+        result
+    }
+
+    async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {
+        if !prefix.starts_with("refs/trd/") {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("refuse to delete refs under `{prefix}`"),
+            ));
+        }
+        self.deleted_refs
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), prefix.to_string()));
+        Ok(())
+    }
+
+    async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError> {
+        self.removed_dirs.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    async fn add_detached_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError> {
+        self.git_begin();
+        let result = self.add_detached_inner(root, path, rev).await;
+        self.git_end();
+        result
+    }
+}
+
+/// Pending once, so another task can run.
+async fn yield_once() {
+    let mut yielded = false;
+    futures::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+impl FakeVcs {
+    async fn fetch_pr_inner(
+        &self,
+        root: &Path,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<FetchedPr, PortError> {
+        yield_once().await;
         if base_ref.starts_with('-') {
             return Err(PortError::new(
                 PortErrorKind::Invalid,
@@ -612,6 +699,10 @@ impl Vcs for FakeVcs {
             .unwrap()
             .get(&(root.to_path_buf(), number))
             .cloned()
+            .map(|head| FetchedPr {
+                base: format!("base-of-{head}"),
+                head,
+            })
             .ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::NotFound,
@@ -620,12 +711,13 @@ impl Vcs for FakeVcs {
             })
     }
 
-    async fn add_detached_worktree(
+    async fn add_detached_inner(
         &self,
         root: &Path,
         path: &Path,
         rev: &str,
     ) -> Result<(), PortError> {
+        yield_once().await;
         if let Some(error) = self.fail_next_detached.lock().unwrap().take() {
             return Err(error);
         }
@@ -862,7 +954,12 @@ impl ReviewStore for MemStore {
     }
 }
 
-type RunningReviews = Vec<(String, futures::channel::oneshot::Sender<ReviewOutcome>)>;
+/// `(cwd, pr_url, outcome sender)`; the worktree `cwd` is unique per run.
+type RunningReviews = Vec<(
+    PathBuf,
+    String,
+    futures::channel::oneshot::Sender<ReviewOutcome>,
+)>;
 
 /// A `ReviewAgent` the test drives: reviews run until `finish` or `cancel`. A review is
 /// identified by its `pr_url`.
@@ -885,8 +982,29 @@ impl FakeReviewAgent {
             .lock()
             .unwrap()
             .iter()
-            .map(|(u, _)| u.clone())
+            .map(|(_, u, _)| u.clone())
             .collect()
+    }
+
+    /// Worktrees (`cwd`) of the reviews still running: unique per run, unlike `pr_url`.
+    pub fn running_cwds(&self) -> Vec<PathBuf> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _, _)| c.clone())
+            .collect()
+    }
+
+    /// Ends the review running in `cwd`. Panics if none is.
+    pub fn finish_run(&self, cwd: &Path, outcome: ReviewOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(c, _, _)| c == cwd)
+            .unwrap_or_else(|| panic!("no review runs in `{}`", cwd.display()));
+        let (_, _, tx) = running.remove(index);
+        let _ = tx.send(outcome);
     }
 
     /// Ends the oldest running review of `pr_url`. Panics if none is running.
@@ -894,9 +1012,9 @@ impl FakeReviewAgent {
         let mut running = self.running.lock().unwrap();
         let index = running
             .iter()
-            .position(|(u, _)| u == pr_url)
+            .position(|(_, u, _)| u == pr_url)
             .unwrap_or_else(|| panic!("no review of `{pr_url}` is running"));
-        let (_, tx) = running.remove(index);
+        let (_, _, tx) = running.remove(index);
         let _ = tx.send(outcome);
     }
 
@@ -914,14 +1032,17 @@ impl ReviewAgent for FakeReviewAgent {
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         self.started.lock().unwrap().push(spec.clone());
-        self.running.lock().unwrap().push((spec.pr_url.clone(), tx));
+        self.running
+            .lock()
+            .unwrap()
+            .push((spec.cwd.clone(), spec.pr_url.clone(), tx));
         let running = self.running.clone();
-        let url = spec.pr_url.clone();
+        let cwd = spec.cwd.clone();
         Ok(StartedReview {
             cancel: Box::new(move || {
                 let mut running = running.lock().unwrap();
-                if let Some(i) = running.iter().position(|(u, _)| *u == url) {
-                    let (_, tx) = running.remove(i);
+                if let Some(i) = running.iter().position(|(c, _, _)| *c == cwd) {
+                    let (_, _, tx) = running.remove(i);
                     let _ = tx.send(ReviewOutcome::Cancelled);
                 }
             }),

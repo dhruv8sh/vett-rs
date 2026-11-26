@@ -59,16 +59,19 @@ async fn fake_vcs_fetches_prs_and_adds_detached_worktrees() {
     let vcs = FakeVcs::default();
     let root = Path::new("/src/widget");
     let wt = Path::new("/data/reviews/1/wt");
+    let id = trd_core::ids::ReviewId(uuid::Uuid::from_u128(1));
     assert_eq!(
-        vcs.fetch_pr(root, 7, "main").await.unwrap_err().kind,
+        vcs.fetch_pr(root, id, 7, "main").await.unwrap_err().kind,
         PortErrorKind::NotFound
     );
     assert_eq!(
-        vcs.fetch_pr(root, 7, "-x").await.unwrap_err().kind,
+        vcs.fetch_pr(root, id, 7, "-x").await.unwrap_err().kind,
         PortErrorKind::Invalid
     );
     vcs.set_pr_head("/src/widget", 7, "abc123");
-    assert_eq!(vcs.fetch_pr(root, 7, "main").await.unwrap(), "abc123");
+    let fetched = vcs.fetch_pr(root, id, 7, "main").await.unwrap();
+    assert_eq!(fetched.head, "abc123");
+    assert_eq!(fetched.base, "base-of-abc123");
     assert_eq!(
         vcs.fetches().len(),
         2,
@@ -88,6 +91,14 @@ async fn fake_vcs_fetches_prs_and_adds_detached_worktrees() {
     );
     vcs.remove_worktree(root, wt, true).await.unwrap();
     assert_eq!(vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+
+    vcs.delete_refs(root, "refs/trd/review/x/").await.unwrap();
+    assert!(vcs.delete_refs(root, "refs/heads/").await.is_err());
+    vcs.remove_empty_dir(Path::new("/data/reviews/1"))
+        .await
+        .unwrap();
+    assert_eq!(vcs.deleted_refs().len(), 1);
+    assert_eq!(vcs.removed_dirs(), vec![PathBuf::from("/data/reviews/1")]);
 
     vcs.fail_next_detached(PortError::internal("disk full"));
     assert!(vcs.add_detached_worktree(root, wt, "abc123").await.is_err());

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use trd_core::error::PortErrorKind;
+use trd_core::ids::ReviewId;
 use trd_core::ports::Vcs;
 use trd_core::project::RepoSlug;
 use trd_vcs_git::GitVcs;
@@ -291,6 +292,10 @@ async fn removal_works_through_a_symlink_or_non_canonical_path() {
 
 /// `(tmp, clone, pr_head)`: a bare "origin" with `main` and a GitHub-style
 /// `refs/pull/1/head` (one commit ahead of main), and a clone of it.
+fn rid(n: u128) -> ReviewId {
+    format!("00000000-0000-7000-8000-{n:012}").parse().unwrap()
+}
+
 fn repo_with_pull() -> (tempfile::TempDir, PathBuf, String) {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
@@ -330,15 +335,30 @@ fn repo_with_pull() -> (tempfile::TempDir, PathBuf, String) {
 async fn fetch_pr_and_review_in_a_detached_worktree() {
     let (tmp, root, head) = repo_with_pull();
     let vcs = GitVcs::new("git");
-    assert_eq!(vcs.fetch_pr(&root, 1, "main").await.unwrap(), head);
-    // Idempotent, and the base ref is available for `git diff`.
-    assert_eq!(vcs.fetch_pr(&root, 1, "main").await.unwrap(), head);
+    let base = git_out(&root, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
+    let fetched = vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap();
+    assert_eq!(
+        (fetched.head.as_str(), fetched.base.as_str()),
+        (head.as_str(), base.as_str())
+    );
+    // Idempotent; a second review of the same PR has its own refs.
+    assert_eq!(
+        vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap(),
+        fetched
+    );
+    assert_eq!(
+        vcs.fetch_pr(&root, rid(2), 1, "main").await.unwrap(),
+        fetched
+    );
+    let refs = git_out(&root, &["for-each-ref", "--format=%(refname)", "refs/trd/"]);
+    assert_eq!(refs.lines().count(), 4, "{refs}");
     let diff = git_out(
         &root,
-        &["diff", "--name-only", "refs/trd/base/main...refs/trd/pr/1"],
+        &["diff", "--name-only", &fetched.base, &fetched.head],
     );
     assert_eq!(diff.trim(), "a.txt");
-
     let wt = std::fs::canonicalize(tmp.path())
         .unwrap()
         .join("reviews/x/wt");
@@ -353,6 +373,33 @@ async fn fetch_pr_and_review_in_a_detached_worktree() {
     vcs.remove_worktree(&root, &wt, true).await.unwrap();
     assert!(!wt.exists());
     assert_eq!(vcs.list_worktrees(&root).await.unwrap().len(), 1);
+
+    // Clean-up: only the named review's refs and an empty directory go.
+    vcs.delete_refs(&root, &format!("refs/trd/review/{}/", rid(1)))
+        .await
+        .unwrap();
+    let refs = git_out(&root, &["for-each-ref", "--format=%(refname)", "refs/trd/"]);
+    assert_eq!(refs.lines().count(), 2, "{refs}");
+    assert!(refs.lines().all(|l| l.contains(&rid(2).to_string())));
+    vcs.delete_refs(&root, &format!("refs/trd/review/{}/", rid(1)))
+        .await
+        .unwrap();
+    assert_eq!(
+        vcs.delete_refs(&root, "refs/heads/")
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Invalid
+    );
+    assert!(git_out(&root, &["branch", "--list", "main"]).contains("main"));
+    let dir = wt.parent().unwrap();
+    assert!(dir.exists());
+    vcs.remove_empty_dir(dir).await.unwrap();
+    assert!(!dir.exists());
+    vcs.remove_empty_dir(dir).await.unwrap();
+    std::fs::create_dir_all(dir.join("keep")).unwrap();
+    vcs.remove_empty_dir(dir).await.unwrap();
+    assert!(dir.join("keep").exists());
 }
 
 #[tokio::test]
@@ -360,12 +407,15 @@ async fn fetch_pr_rejects_bad_bases_and_missing_pulls() {
     let (_tmp, root, _head) = repo_with_pull();
     let vcs = GitVcs::new("git");
     for base in ["--upload-pack=x", "-x", "a b", "a..b", ""] {
-        let err = vcs.fetch_pr(&root, 1, base).await.unwrap_err();
+        let err = vcs.fetch_pr(&root, rid(1), 1, base).await.unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Invalid, "{base:?}");
     }
-    let err = vcs.fetch_pr(&root, 99, "main").await.unwrap_err();
+    let err = vcs.fetch_pr(&root, rid(1), 99, "main").await.unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
-    let err = vcs.fetch_pr(&root, 1, "no-such-branch").await.unwrap_err();
+    let err = vcs
+        .fetch_pr(&root, rid(1), 1, "no-such-branch")
+        .await
+        .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
 }
 
@@ -389,7 +439,7 @@ async fn detached_worktree_refuses_bad_input() {
         PortErrorKind::NotFound
     );
     assert!(!wt.exists());
-    vcs.fetch_pr(&root, 1, "main").await.unwrap();
+    vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap();
     vcs.add_detached_worktree(&root, &wt, &head).await.unwrap();
     assert_eq!(
         vcs.add_detached_worktree(&root, &wt, &head)

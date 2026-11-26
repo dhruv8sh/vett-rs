@@ -12,7 +12,9 @@ use crate::event::{Event, NewEvent};
 use crate::forge::{Issue, ListQuery, PullRequest};
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
-use crate::review::{PostReview, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview};
+use crate::review::{
+    FetchedPr, PostReview, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview,
+};
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
 
@@ -96,11 +98,22 @@ pub trait Vcs: Send + Sync {
     -> Result<(), PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
-    /// Fetches pull request `number` from `origin` into `refs/trd/pr/<number>` and its base
-    /// branch into `refs/trd/base/<base_ref>`; returns the fetched head SHA. `Invalid` when
-    /// `base_ref` starts with `-`.
-    async fn fetch_pr(&self, root: &Path, number: u64, base_ref: &str)
-    -> Result<String, PortError>;
+    /// Fetches pull request `number` from `origin` into `refs/trd/review/<id>/head` and its
+    /// base branch into `refs/trd/review/<id>/base` (refs private to review `id`, so
+    /// concurrent reviews never share a moving ref); returns both commit SHAs. `Invalid` when
+    /// `base_ref` starts with `-`. Callers serialize git operations per repository.
+    async fn fetch_pr(
+        &self,
+        root: &Path,
+        id: ReviewId,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<FetchedPr, PortError>;
+    /// Deletes every ref under `prefix` (which must start with `refs/trd/`). Succeeds when
+    /// there are none.
+    async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError>;
+    /// Removes the directory at `path` if it exists and is empty; otherwise does nothing.
+    async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError>;
     /// Checks `rev` out, detached, in a new worktree at `path`, creating missing parent
     /// directories. Remove it with `remove_worktree(root, path, true)`.
     async fn add_detached_worktree(

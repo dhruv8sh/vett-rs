@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
+use trd_core::ids::ReviewId;
 use trd_core::ports::Vcs;
+use trd_core::review::FetchedPr;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use trd_proc::{Cmd, ProcOutput};
 
@@ -63,6 +65,19 @@ impl GitVcs {
             .missing_hint(MISSING_HINT)
             .output()
             .await
+    }
+
+    async fn resolve_commit(&self, root: &Path, name: &str) -> Result<String, PortError> {
+        let spec = format!("{name}^{{commit}}");
+        let out = self.git(root, &["rev-parse", "--verify", &spec]).await?;
+        if out.success() {
+            Ok(out.stdout.trim().to_string())
+        } else {
+            Err(PortError::internal(format!(
+                "git rev-parse {name} failed: {}",
+                out.stderr.trim()
+            )))
+        }
     }
 
     async fn default_branch(&self, root: &Path) -> Result<String, PortError> {
@@ -279,9 +294,10 @@ impl Vcs for GitVcs {
     async fn fetch_pr(
         &self,
         root: &Path,
+        id: ReviewId,
         number: u64,
         base_ref: &str,
-    ) -> Result<String, PortError> {
+    ) -> Result<FetchedPr, PortError> {
         // Git would read it as an option.
         if base_ref.starts_with('-') {
             return Err(PortError::new(
@@ -301,9 +317,10 @@ impl Vcs for GitVcs {
                 format!("`{base_ref}` is not a valid branch name"),
             ));
         }
-        let pr_ref = format!("refs/trd/pr/{number}");
-        let pr_spec = format!("+refs/pull/{number}/head:{pr_ref}");
-        let base_spec = format!("+{full_base}:refs/trd/base/{base_ref}");
+        let head_ref = format!("refs/trd/review/{id}/head");
+        let base_ref_name = format!("refs/trd/review/{id}/base");
+        let pr_spec = format!("+refs/pull/{number}/head:{head_ref}");
+        let base_spec = format!("+{full_base}:{base_ref_name}");
         let out = self
             .git_timeout(
                 root,
@@ -335,15 +352,55 @@ impl Vcs for GitVcs {
                 format!("git fetch of pull request #{number} failed: {stderr}"),
             ));
         }
-        let commit = format!("{pr_ref}^{{commit}}");
-        let head = self.git(root, &["rev-parse", "--verify", &commit]).await?;
-        if head.success() {
-            Ok(head.stdout.trim().to_string())
-        } else {
-            Err(PortError::internal(format!(
-                "git rev-parse {pr_ref} failed: {}",
-                head.stderr.trim()
-            )))
+        let head = self.resolve_commit(root, &head_ref).await?;
+        let base = self.resolve_commit(root, &base_ref_name).await?;
+        Ok(FetchedPr { head, base })
+    }
+
+    async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {
+        if !prefix.starts_with("refs/trd/") || prefix.contains("..") || prefix.contains(' ') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("refuse to delete refs under `{prefix}`"),
+            ));
+        }
+        let listed = self
+            .git(root, &["for-each-ref", "--format=%(refname)", prefix])
+            .await?;
+        if !listed.success() {
+            return Err(PortError::internal(format!(
+                "git for-each-ref failed: {}",
+                listed.stderr.trim()
+            )));
+        }
+        for name in listed.stdout.lines().filter(|l| !l.is_empty()) {
+            let out = self.git(root, &["update-ref", "-d", name]).await?;
+            if !out.success() {
+                return Err(PortError::internal(format!(
+                    "git update-ref -d {name} failed: {}",
+                    out.stderr.trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError> {
+        match std::fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            // Missing, or not empty: nothing to do.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(PortError::internal(format!(
+                "cannot remove {}: {e}",
+                path.display()
+            ))),
         }
     }
 

@@ -390,6 +390,13 @@ impl From<&DraftComment> for PostComment {
     }
 }
 
+/// The commits `Vcs::fetch_pr` fetched, both pinned by SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPr {
+    pub head: String,
+    pub base: String,
+}
+
 /// What the review agent is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSpec {

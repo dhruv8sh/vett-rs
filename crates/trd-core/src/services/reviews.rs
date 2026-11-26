@@ -26,8 +26,8 @@ use crate::ids::{ProjectId, ReviewId};
 use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
-    Effort, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest, ReviewRun,
-    ReviewSpec, ReviewState, StartedReview,
+    Effort, FetchedPr, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest,
+    ReviewRun, ReviewSpec, ReviewState, StartedReview,
 };
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
@@ -108,6 +108,8 @@ pub struct ReviewService {
     running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
     /// Held while a draft is edited, posted or discarded. Taken before `running`.
     drafts: futures::lock::Mutex<()>,
+    /// One lock per repository root: git operations on one repository never overlap.
+    git_locks: std::sync::Mutex<HashMap<PathBuf, Arc<futures::lock::Mutex<()>>>>,
     /// Set by `shutdown`: no new reviews, nothing new starts.
     closed: AtomicBool,
 }
@@ -140,6 +142,7 @@ impl ReviewService {
             max_running: max_running.max(1),
             running: futures::lock::Mutex::new(HashMap::new()),
             drafts: futures::lock::Mutex::new(()),
+            git_locks: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -276,6 +279,7 @@ impl ReviewService {
             )
             .await?;
         let mut out = Vec::with_capacity(targets.len());
+        let total = targets.len();
         for (project, request) in targets {
             if let Some(existing) = active.iter().find(|r| {
                 r.repo == request.repo
@@ -304,8 +308,25 @@ impl ReviewService {
                 finished_at: None,
                 posted_at: None,
             };
-            self.store.insert_review(&run).await?;
-            self.emit(EventKind::ReviewQueued, &run, None).await?;
+            let queued = async {
+                self.store.insert_review(&run).await?;
+                self.emit(EventKind::ReviewQueued, &run, None).await
+            }
+            .await;
+            if let Err(e) = queued {
+                if out.is_empty() {
+                    return Err(e);
+                }
+                // The earlier ones are queued and will run: say which.
+                let ids: Vec<String> = out.iter().map(|r| r.id.to_string()).collect();
+                return Err(PortError::internal(format!(
+                    "queued {} of {} reviews ({}) before failing: {e}",
+                    out.len(),
+                    total,
+                    ids.join(", ")
+                ))
+                .into());
+            }
             active.push(run.clone());
             out.push(run);
         }
@@ -381,12 +402,39 @@ impl ReviewService {
             }
             Err(e) => return ReviewOutcome::Failed(format!("could not load the project: {e}")),
         };
-        let head = match self.vcs.fetch_pr(&root, run.number, &run.base_ref).await {
-            Ok(head) => head,
-            Err(e) => {
-                return ReviewOutcome::Failed(format!("could not fetch the pull request: {e}"));
-            }
+        let git = self.git_lock(&root);
+        let fetched = {
+            let _git = git.lock().await;
+            self.vcs
+                .fetch_pr(&root, run.id, run.number, &run.base_ref)
+                .await
         };
+        let outcome = match fetched {
+            Ok(fetched) => self.review_fetched(&run, &root, &git, fetched).await,
+            Err(e) => ReviewOutcome::Failed(format!("could not fetch the pull request: {e}")),
+        };
+        // Best effort: leftovers are only disk space, and the outcome matters more.
+        let _ = self.vcs.delete_refs(&root, &ref_prefix(run.id)).await;
+        let _ = self
+            .vcs
+            .remove_empty_dir(&self.paths.work_dir.join(run.id.to_string()))
+            .await;
+        outcome
+    }
+
+    fn git_lock(&self, root: &std::path::Path) -> Arc<futures::lock::Mutex<()>> {
+        let mut locks = self.git_locks.lock().expect("git lock table poisoned");
+        Arc::clone(locks.entry(root.to_path_buf()).or_default())
+    }
+
+    async fn review_fetched(
+        &self,
+        run: &ReviewRun,
+        root: &std::path::Path,
+        git: &futures::lock::Mutex<()>,
+        fetched: FetchedPr,
+    ) -> ReviewOutcome {
+        let FetchedPr { head, base } = fetched;
         if head != run.head_sha
             && let Err(e) = self.update_head(run.id, &head).await
         {
@@ -396,16 +444,18 @@ impl ReviewService {
             return ReviewOutcome::Cancelled;
         }
         let worktree = self.paths.worktree(run.id);
-        if let Err(e) = self
-            .vcs
-            .add_detached_worktree(&root, &worktree, &head)
-            .await
-        {
+        let added = {
+            let _git = git.lock().await;
+            self.vcs.add_detached_worktree(root, &worktree, &head).await
+        };
+        if let Err(e) = added {
+            // `git worktree add` cleans up after itself; this removes a half-made one.
+            let _ = self.vcs.remove_worktree(root, &worktree, true).await;
             return ReviewOutcome::Failed(format!("could not check out the pull request: {e}"));
         }
         let spec = ReviewSpec {
             cwd: worktree.clone(),
-            base_rev: format!("refs/trd/base/{}", run.base_ref),
+            base_rev: base,
             head_rev: head,
             pr_title: run.title.clone(),
             pr_url: run.url.clone(),
@@ -414,7 +464,7 @@ impl ReviewService {
         };
         let outcome = self.run_agent(run.id, &spec).await;
         // Best effort: a leftover worktree is only disk space, and the outcome matters more.
-        let _ = self.vcs.remove_worktree(&root, &worktree, true).await;
+        let _ = self.vcs.remove_worktree(root, &worktree, true).await;
         outcome
     }
 
@@ -457,11 +507,17 @@ impl ReviewService {
 
     async fn finish(&self, id: ReviewId, outcome: ReviewOutcome) -> CoreResult<()> {
         let mut running = self.running.lock().await;
-        running.remove(&id);
+        let cancel = running.remove(&id).and_then(|slot| slot.cancel);
         let mut run = self.get(id).await?;
         if run.state != ReviewState::Running {
             return Ok(());
         }
+        // A requested cancel wins over a failure it caused (a killed agent, an interrupted
+        // fetch): record the reason the user gave.
+        let outcome = match (outcome, cancel.is_some()) {
+            (ReviewOutcome::Failed(_), true) => ReviewOutcome::Cancelled,
+            (outcome, _) => outcome,
+        };
         let now = self.clock.now();
         let mut ended = run.clone();
         let kind = match outcome {
@@ -480,7 +536,7 @@ impl ReviewService {
                 EventKind::ReviewFailed
             }
             ReviewOutcome::Cancelled => {
-                ended.cancel(now, None)?;
+                ended.cancel(now, cancel)?;
                 EventKind::ReviewCancelled
             }
         };
@@ -537,6 +593,14 @@ impl ReviewService {
                     let _ = self
                         .vcs
                         .remove_worktree(&project.root, &self.paths.worktree(run.id), true)
+                        .await;
+                    let _ = self
+                        .vcs
+                        .delete_refs(&project.root, &ref_prefix(run.id))
+                        .await;
+                    let _ = self
+                        .vcs
+                        .remove_empty_dir(&self.paths.work_dir.join(run.id.to_string()))
                         .await;
                 }
                 count += 1;
@@ -774,6 +838,11 @@ impl ReviewService {
             .await?;
         Ok(())
     }
+}
+
+/// Refs a review's fetch created live under this prefix.
+fn ref_prefix(id: ReviewId) -> String {
+    format!("refs/trd/review/{id}/")
 }
 
 fn stopping() -> CoreError {
