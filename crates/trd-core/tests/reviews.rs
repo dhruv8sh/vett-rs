@@ -624,7 +624,7 @@ async fn post_refuses_a_moved_head_unless_allowed() {
     let h = harness(1).await;
     let run = drafted(&h, 7).await;
     h.forge.set_pr_head("acme/widget", 7, "force-pushed");
-    let err = h.reviews.post(run.id, false).await.unwrap_err();
+    let err = h.reviews.post(run.id, false, None).await.unwrap_err();
     let CoreError::Conflict { message, .. } = err else {
         panic!("expected a conflict, got {err:?}");
     };
@@ -632,7 +632,7 @@ async fn post_refuses_a_moved_head_unless_allowed() {
     assert_eq!(h.forge.posted().len(), 0);
     assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
 
-    let posted = h.reviews.post(run.id, true).await.unwrap();
+    let posted = h.reviews.post(run.id, true, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
     assert_eq!(
         h.forge.posted()[0].2.commit_id,
@@ -645,7 +645,7 @@ async fn post_refuses_a_moved_head_unless_allowed() {
 async fn post_sends_only_included_comments() {
     let h = harness(1).await;
     let run = drafted(&h, 7).await;
-    let posted = h.reviews.post(run.id, false).await.unwrap();
+    let posted = h.reviews.post(run.id, false, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
     assert_eq!(posted.posted_at, Some(h.clock.now()));
     assert_eq!(h.get(&run).await, posted);
@@ -684,7 +684,7 @@ async fn post_sends_only_included_comments() {
 
     // Posting twice is refused without calling the forge.
     assert!(matches!(
-        h.reviews.post(run.id, false).await,
+        h.reviews.post(run.id, false, None).await,
         Err(CoreError::InvalidTransition { .. })
     ));
     assert_eq!(h.forge.posted().len(), 1);
@@ -696,7 +696,7 @@ async fn post_refuses_undrafted_reviews_and_keeps_drafts_on_forge_errors() {
     h.request(1, "2026-11-26T08:00:00Z");
     let queued = h.start(&[1]).await.unwrap().remove(0);
     assert!(matches!(
-        h.reviews.post(queued.id, true).await,
+        h.reviews.post(queued.id, true, None).await,
         Err(CoreError::InvalidTransition { .. })
     ));
     h.reviews.cancel(queued.id, "x".into()).await.unwrap();
@@ -705,7 +705,7 @@ async fn post_refuses_undrafted_reviews_and_keeps_drafts_on_forge_errors() {
     h.forge
         .fail_next_post(PortError::new(PortErrorKind::Auth, "token expired"));
     assert!(matches!(
-        h.reviews.post(run.id, false).await,
+        h.reviews.post(run.id, false, None).await,
         Err(CoreError::Port(_))
     ));
     assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
@@ -841,14 +841,19 @@ async fn post_retries_recording_once_then_says_it_was_posted() {
 
     // One failed write is retried.
     *h.flaky.fail_posted.lock().unwrap() = 1;
-    let posted = h.reviews.post(run.id, false).await.unwrap();
+    let posted = h.reviews.post(run.id, false, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
     assert_eq!(h.get(&run).await.state, ReviewState::Posted);
 
     // Two failed writes: the error says the review is on GitHub, with its URL.
     let run = drafted(&h, 5).await;
     *h.flaky.fail_posted.lock().unwrap() = 2;
-    let err = h.reviews.post(run.id, false).await.unwrap_err().to_string();
+    let err = h
+        .reviews
+        .post(run.id, false, None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("WAS posted"), "{err}");
     assert!(err.contains("pullrequestreview"), "{err}");
     assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
@@ -964,7 +969,7 @@ async fn post_needs_a_summary_unless_approving() {
     for verdict in [Verdict::RequestChanges, Verdict::Comment] {
         empty.verdict = verdict;
         h.reviews.edit_draft(run.id, empty.clone()).await.unwrap();
-        let err = h.reviews.post(run.id, false).await.unwrap_err();
+        let err = h.reviews.post(run.id, false, None).await.unwrap_err();
         let CoreError::Invalid { message, .. } = err else {
             panic!("expected Invalid, got {err:?}");
         };
@@ -974,7 +979,25 @@ async fn post_needs_a_summary_unless_approving() {
     empty.verdict = Verdict::Approve;
     h.reviews.edit_draft(run.id, empty).await.unwrap();
     assert_eq!(
-        h.reviews.post(run.id, false).await.unwrap().state,
+        h.reviews.post(run.id, false, None).await.unwrap().state,
         ReviewState::Posted
     );
+}
+
+#[tokio::test]
+async fn post_with_an_expected_draft_refuses_when_it_differs() {
+    let h = harness(1).await;
+    let run = drafted(&h, 7).await;
+    let mut other = draft();
+    other.summary = "something else".into();
+    let err = h
+        .reviews
+        .post(run.id, false, Some(other))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict { .. }), "{err}");
+    assert_eq!(h.forge.posted().len(), 0);
+    let stored = h.get(&run).await.draft.unwrap();
+    let posted = h.reviews.post(run.id, false, Some(stored)).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
 }

@@ -514,6 +514,10 @@ pub struct PostReviewRequest {
     /// posted against the reviewed commit).
     #[serde(default)]
     pub allow_stale: bool,
+    /// The draft the client showed the user. When present and different from the stored
+    /// draft, the post is refused with `conflict` instead of posting something unseen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_draft: Option<ReviewDraftDto>,
 }
 
 /// Body of `POST /v1/reviews/{id}/cancel`.

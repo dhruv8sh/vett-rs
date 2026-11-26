@@ -64,8 +64,22 @@ impl Client {
         key: &str,
         allow_stale: bool,
     ) -> Result<ReviewDto, ClientError> {
-        let body = serde_json::to_vec(&PostReviewRequest { allow_stale })
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.post_review_expecting(key, allow_stale, None).await
+    }
+
+    /// Like [`Client::post_review`], but with the draft the user was shown: the daemon
+    /// refuses (`conflict`) if the stored draft is no longer exactly `expected`.
+    pub async fn post_review_expecting(
+        &self,
+        key: &str,
+        allow_stale: bool,
+        expected: Option<&ReviewDraftDto>,
+    ) -> Result<ReviewDto, ClientError> {
+        let body = serde_json::to_vec(&PostReviewRequest {
+            allow_stale,
+            expected_draft: expected.cloned(),
+        })
+        .map_err(|e| ClientError::Protocol(e.to_string()))?;
         self.call_within(
             self.response_timeout.max(POST_REVIEW_TIMEOUT),
             Method::POST,

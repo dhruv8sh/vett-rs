@@ -134,7 +134,8 @@ pub async fn post(
     ApiJsonOrEmpty(req): ApiJsonOrEmpty<PostReviewRequest>,
 ) -> Result<Json<ReviewDto>, ApiError> {
     let run = s.reviews.resolve(&key).await?;
-    let run = s.reviews.post(run.id, req.allow_stale).await?;
+    let expected = req.expected_draft.map(convert::draft_from).transpose()?;
+    let run = s.reviews.post(run.id, req.allow_stale, expected).await?;
     one(&s, &run).await.map(Json)
 }
 

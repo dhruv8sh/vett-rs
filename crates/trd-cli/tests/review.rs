@@ -468,6 +468,16 @@ fn edit_without_changes_does_not_save() {
         .unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("No changes"));
+    // Under --json the unchanged path is still exactly one document: the review.
+    let json = f
+        .trd()
+        .env("EDITOR", &editor)
+        .args(["--json", "review", "edit", &id])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let doc: Value = serde_json::from_slice(&json.stdout).expect("one JSON document");
+    assert_eq!(doc["id"], id.as_str());
     assert_eq!(f.json(&["review", "show", &id]).1["draft"], before["draft"]);
 }
 
@@ -493,6 +503,7 @@ fn edit_with_an_unparsable_file_exits_2_and_keeps_a_copy() {
         .split("kept at ")
         .nth(1)
         .and_then(|s| s.split(';').next())
+        .and_then(|s| s.lines().next())
         .unwrap_or_else(|| panic!("no kept path in {err}"))
         .trim();
     assert!(
@@ -543,4 +554,24 @@ fn cancel_and_log() {
         (4, &json!("refused")),
         "{doc}"
     );
+}
+
+#[test]
+fn post_sends_the_previewed_draft_and_refuses_when_it_changed() {
+    let f = fixture();
+    let id = f.drafted();
+    // The daemon refuses a post whose expected draft differs from the stored one.
+    let mut shown: trd_api::ReviewDraftDto =
+        f.rt.block_on(f.client.review(&id)).unwrap().draft.unwrap();
+    shown.comments[1].included = true;
+    let err =
+        f.rt.block_on(f.client.post_review_expecting(&id, false, Some(&shown)))
+            .unwrap_err();
+    assert!(err.to_string().contains("draft changed"), "{err}");
+    assert_eq!(f.forge.posted().len(), 0);
+    // The exact draft goes through.
+    shown.comments[1].included = false;
+    f.rt.block_on(f.client.post_review_expecting(&id, false, Some(&shown)))
+        .unwrap();
+    assert_eq!(f.forge.posted().len(), 1);
 }

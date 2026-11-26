@@ -170,12 +170,15 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
 // ---- edit ----
 
 /// `$VISUAL`, then `$EDITOR`, then `vi`; empty values count as unset.
-fn editor() -> String {
+fn configured_editor() -> Option<String> {
     ["VISUAL", "EDITOR"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
         .find(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string())
+}
+
+fn editor() -> String {
+    configured_editor().unwrap_or_else(|| "vi".to_string())
 }
 
 fn run_editor(path: &std::path::Path) -> Result<(), ErrorBody> {
@@ -201,12 +204,16 @@ fn run_editor(path: &std::path::Path) -> Result<(), ErrorBody> {
     }
 }
 
-/// Keeps `file` (the user's edits) so a failed save is not lost, and says where.
-fn keep_copy(file: tempfile::NamedTempFile, short_id: &str) -> String {
-    let target = std::env::temp_dir().join(format!("trd-review-{short_id}.toml"));
-    match file.persist(&target) {
-        Ok(_) => format!("your edited file is kept at {}", target.display()),
-        Err(e) => format!("your edited file is kept at {}", e.file.path().display()),
+/// Keeps `file` (the user's edits) so a failed save is not lost, and says where. The file is
+/// unique and private (0600); it is only reported once it exists.
+fn keep_copy(file: tempfile::NamedTempFile) -> String {
+    let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+    match file.keep() {
+        Ok((_, path)) => format!("your edited file is kept at {}", path.display()),
+        Err(e) => {
+            eprintln!("trd: cannot keep the edited file ({e}); its content follows:\n{text}");
+            "your edits could not be kept as a file; they are printed above".to_string()
+        }
     }
 }
 
@@ -221,6 +228,13 @@ async fn edit(ctx: &Ctx, key: &str) -> CmdResult {
             ),
         ));
     };
+    if ctx.json && !std::io::stdin().is_terminal() && configured_editor().is_none() {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "no terminal and no $VISUAL or $EDITOR to edit the draft with",
+        )
+        .with_hint("set $EDITOR to a command that edits the file, or run on a terminal"));
+    }
     let text = draft_to_toml(&original);
     let mut file = tempfile::Builder::new()
         .prefix(&format!("trd-review-{}-", run.short_id))
@@ -231,16 +245,26 @@ async fn edit(ctx: &Ctx, key: &str) -> CmdResult {
         .map_err(|e| ErrorBody::internal(format!("cannot write the temporary file: {e}")))?;
     let path = file.path().to_path_buf();
     // The editor may block on its own, so keep it off the async runtime's threads.
-    tokio::task::spawn_blocking(move || run_editor(&path))
+    let ran = tokio::task::spawn_blocking(move || run_editor(&path))
         .await
-        .map_err(|e| ErrorBody::internal(e.to_string()))??;
+        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+    if let Err(mut body) = ran {
+        // An editor that exits non-zero may still have saved: do not lose the edits.
+        let kept = keep_copy(file);
+        body.hint = Some(kept);
+        return Err(body);
+    }
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the edited file: {e}")))?;
 
+    if edited == text {
+        unchanged(ctx, &run);
+        return Ok(());
+    }
     let draft = match draft_from_toml(&edited) {
         Ok(d) => d,
         Err(e) => {
-            let kept = keep_copy(file, &run.short_id);
+            let kept = keep_copy(file);
             return Err(ErrorBody::new(
                 ErrorCode::Invalid,
                 format!("the edited draft is invalid: {e}"),
@@ -262,13 +286,25 @@ async fn edit(ctx: &Ctx, key: &str) -> CmdResult {
         }
         Err(e) => {
             let mut body = ErrorBody::from(e);
-            let kept = keep_copy(file, &run.short_id);
+            let kept = keep_copy(file);
             body.hint = Some(match body.hint.take() {
                 Some(h) => format!("{h}; {kept}"),
                 None => kept,
             });
             Err(body)
         }
+    }
+}
+
+/// Nothing to save: `--json` still gets its one document (the review as it is).
+fn unchanged(ctx: &Ctx, run: &ReviewDto) {
+    if ctx.json {
+        output::print_json(run);
+    } else {
+        out!(
+            "No changes; the draft of review {} is as it was.",
+            run.short_id
+        );
     }
 }
 
@@ -326,14 +362,14 @@ async fn post(ctx: &Ctx, key: &str, yes: bool, allow_stale: bool) -> CmdResult {
             .flatten()
             .unwrap_or(false);
         if !confirmed {
-            return Err(ErrorBody::new(ErrorCode::Interrupted, "not posted"));
+            return Err(ErrorBody::new(ErrorCode::Refused, "not posted: declined"));
         }
     } else if !ctx.json {
         output::emit_raw(&render_post_preview(&run, draft));
     }
     let posted = ctx
         .client
-        .post_review(&run.id, allow_stale)
+        .post_review_expecting(&run.id, allow_stale, Some(draft))
         .await
         .map_err(|e| {
             let mut body = ErrorBody::from(e);

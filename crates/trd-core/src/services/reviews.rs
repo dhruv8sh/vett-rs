@@ -677,8 +677,14 @@ impl ReviewService {
     /// Posts the draft of a `drafted` review: verdict, summary as the body, and only the
     /// included comments, against the reviewed commit. `Conflict` when the PR head moved
     /// since, unless `allow_stale`. Marks it `posted` and emits `review.posted` (with the
-    /// review's `url`).
-    pub async fn post(&self, id: ReviewId, allow_stale: bool) -> CoreResult<ReviewRun> {
+    /// review's `url`). `expected`, when given, must equal the stored draft (checked under
+    /// the draft lock) or the post is a `Conflict`: what a client showed is what gets posted.
+    pub async fn post(
+        &self,
+        id: ReviewId,
+        allow_stale: bool,
+        expected: Option<ReviewDraft>,
+    ) -> CoreResult<ReviewRun> {
         let _drafts = self.drafts.lock().await;
         let mut run = self.get(id).await?;
         // Refuse anything but a drafted review before talking to the forge.
@@ -687,6 +693,14 @@ impl ReviewService {
             message: format!("review {} has no draft", run.id),
             hint: None,
         })?;
+        if let Some(expected) = expected
+            && expected != draft
+        {
+            return Err(CoreError::Conflict {
+                message: "the draft changed since it was shown; review it again".to_string(),
+                hint: Some(format!("run `trd review show {}`", run.id)),
+            });
+        }
         if draft.verdict != Verdict::Approve && draft.summary.trim().is_empty() {
             return Err(CoreError::Invalid {
                 message: format!(
