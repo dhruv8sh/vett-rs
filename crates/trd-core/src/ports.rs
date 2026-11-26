@@ -60,4 +60,22 @@ pub trait Vcs: Send + Sync {
     /// Fails with `PortErrorKind::NotFound` when `path` is not inside a git repository.
     async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError>;
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
+    /// Whether the local branch `branch` exists in the repository at `root`.
+    async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// Creates `branch` from `base` and checks it out in a new worktree at `path`, creating
+    /// missing parent directories. `Conflict` when the branch or a non-empty `path` already
+    /// exists, `NotFound` when `base` does not exist. On failure nothing is left behind.
+    async fn create_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), PortError>;
+    /// Removes the worktree at `path`. `Conflict` when it has local changes and `force` is
+    /// false. Succeeds when `path` is not a worktree (any more).
+    async fn remove_worktree(&self, root: &Path, path: &Path, force: bool)
+    -> Result<(), PortError>;
+    /// Force-deletes the local branch. Succeeds when it does not exist.
+    async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
 }

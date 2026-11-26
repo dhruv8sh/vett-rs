@@ -132,4 +132,145 @@ impl Vcs for GitVcs {
         }
         Ok(parse::parse_worktree_porcelain(&out.stdout))
     }
+
+    async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        let refname = format!("refs/heads/{branch}");
+        let out = self
+            .git(root, &["rev-parse", "--verify", "--quiet", &refname])
+            .await?;
+        Ok(out.success())
+    }
+
+    async fn create_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), PortError> {
+        if self.branch_exists(root, branch).await? {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch `{branch}` already exists"),
+            )
+            .with_hint("pick another task name, or delete the branch with `git branch -D`"));
+        }
+        let occupied = std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some());
+        if occupied {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists and is not empty", path.display()),
+            )
+            .with_hint("pick another task name, or remove that directory"));
+        }
+        let base_commit = format!("{base}^{{commit}}");
+        if !self
+            .git(root, &["rev-parse", "--verify", "--quiet", &base_commit])
+            .await?
+            .success()
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("base `{base}` does not exist in {}", root.display()),
+            )
+            .with_hint("pass an existing branch, tag or commit as the base"));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", parent.display()))
+            })?;
+        }
+        let path_str = path_arg(path)?;
+        let out = self
+            .git(
+                root,
+                &["worktree", "add", "-q", "-b", branch, path_str, base],
+            )
+            .await?;
+        if !out.success() {
+            // `worktree add` may have created the branch before failing.
+            let _ = self.delete_branch(root, branch).await;
+            return Err(PortError::internal(format!(
+                "git worktree add failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn remove_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        force: bool,
+    ) -> Result<(), PortError> {
+        // `git worktree list` reports canonical paths; callers may pass a symlinked or
+        // otherwise non-canonical form, so compare canonical forms.
+        let path = canonical_or_self(path);
+        let known = self
+            .list_worktrees(root)
+            .await?
+            .iter()
+            .any(|e| e.path == path);
+        if !known {
+            return Ok(());
+        }
+        let path_str = path_arg(&path)?;
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(path_str);
+        let out = self.git(root, &args).await?;
+        if out.success() {
+            return Ok(());
+        }
+        let stderr = out.stderr.trim();
+        if stderr.contains("contains modified or untracked files") || stderr.contains("is dirty") {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("worktree {} has local changes", path.display()),
+            )
+            .with_hint("commit or stash the changes, or pass --force to discard them"));
+        }
+        Err(PortError::internal(format!(
+            "git worktree remove failed: {stderr}"
+        )))
+    }
+
+    async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
+        if !self.branch_exists(root, branch).await? {
+            return Ok(());
+        }
+        let out = self.git(root, &["branch", "-D", branch]).await?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(PortError::internal(format!(
+                "git branch -D {branch} failed: {}",
+                out.stderr.trim()
+            )))
+        }
+    }
+}
+
+fn path_arg(path: &Path) -> Result<&str, PortError> {
+    path.to_str().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Invalid,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
+/// The canonical form of `path`; when it no longer exists, its canonical parent joined with
+/// its final component; otherwise `path` unchanged.
+fn canonical_or_self(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
 }

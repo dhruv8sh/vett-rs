@@ -214,11 +214,15 @@ impl Forge for FakeForge {
 pub struct FakeVcs {
     repos: Mutex<Vec<(PathBuf, RepoInfo)>>,
     worktrees: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, PortError>>>,
+    branches: Mutex<HashMap<PathBuf, Vec<String>>>,
+    dirty: Mutex<Vec<PathBuf>>,
+    fail_next_create: Mutex<Option<PortError>>,
 }
 
 impl FakeVcs {
-    /// Any path under `dir` discovers `info`.
+    /// Any path under `dir` discovers `info`. The repository starts with its default branch.
     pub fn add_repo(&self, dir: &str, info: RepoInfo) {
+        self.add_branch(dir, &info.default_branch);
         self.repos.lock().unwrap().push((PathBuf::from(dir), info));
     }
     pub fn set_worktrees(&self, root: &str, entries: Vec<WorktreeEntry>) {
@@ -232,6 +236,35 @@ impl FakeVcs {
             .lock()
             .unwrap()
             .insert(PathBuf::from(root), Err(error));
+    }
+    pub fn add_branch(&self, root: &str, branch: &str) {
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(PathBuf::from(root)).or_default();
+        if !list.iter().any(|b| b == branch) {
+            list.push(branch.to_string());
+        }
+    }
+    pub fn branches(&self, root: &str) -> Vec<String> {
+        self.branches
+            .lock()
+            .unwrap()
+            .get(Path::new(root))
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub fn worktree_paths(&self, root: &str) -> Vec<PathBuf> {
+        match self.worktrees.lock().unwrap().get(Path::new(root)) {
+            Some(Ok(entries)) => entries.iter().map(|e| e.path.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The next `create_worktree` fails with `error` and changes nothing.
+    pub fn fail_next_create(&self, error: PortError) {
+        *self.fail_next_create.lock().unwrap() = Some(error);
+    }
+    /// `remove_worktree(path, force = false)` fails with `Conflict`.
+    pub fn set_dirty(&self, path: &str) {
+        self.dirty.lock().unwrap().push(PathBuf::from(path));
     }
 }
 
@@ -259,5 +292,87 @@ impl Vcs for FakeVcs {
             .get(root)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        Ok(self
+            .branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|list| list.iter().any(|b| b == branch)))
+    }
+
+    async fn create_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), PortError> {
+        if let Some(error) = self.fail_next_create.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(root.to_path_buf()).or_default();
+        if list.iter().any(|b| b == branch) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch `{branch}` already exists"),
+            ));
+        }
+        if !list.iter().any(|b| b == base) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("base `{base}` does not exist"),
+            ));
+        }
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let entries = worktrees
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Ok(Vec::new()))
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        if entries.iter().any(|e| e.path == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        list.push(branch.to_string());
+        entries.push(WorktreeEntry {
+            path: path.to_path_buf(),
+            branch: Some(branch.to_string()),
+            head: "0000000".to_string(),
+            detached: false,
+            bare: false,
+        });
+        Ok(())
+    }
+
+    async fn remove_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if !force && self.dirty.lock().unwrap().iter().any(|d| d == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("worktree {} has local changes", path.display()),
+            )
+            .with_hint("commit or stash the changes, or pass --force to discard them"));
+        }
+        if let Some(Ok(entries)) = self.worktrees.lock().unwrap().get_mut(root) {
+            entries.retain(|e| e.path != path);
+        }
+        Ok(())
+    }
+
+    async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
+        if let Some(list) = self.branches.lock().unwrap().get_mut(root) {
+            list.retain(|b| b != branch);
+        }
+        Ok(())
     }
 }

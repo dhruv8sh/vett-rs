@@ -1,0 +1,55 @@
+use std::path::{Path, PathBuf};
+
+use trd_core::error::{PortError, PortErrorKind};
+use trd_core::ports::Vcs;
+use trd_testkit::fakes::FakeVcs;
+
+#[tokio::test]
+async fn fake_vcs_tracks_branches_and_worktrees() {
+    let vcs = FakeVcs::default();
+    let root = Path::new("/src/widget");
+    let wt = Path::new("/data/worktrees/widget/a");
+    vcs.add_branch("/src/widget", "main");
+
+    vcs.create_worktree(root, wt, "trd/a", "main")
+        .await
+        .unwrap();
+    assert!(vcs.branch_exists(root, "trd/a").await.unwrap());
+    assert_eq!(vcs.worktree_paths("/src/widget"), vec![PathBuf::from(wt)]);
+    let listed = vcs.list_worktrees(root).await.unwrap();
+    assert_eq!(listed[0].branch.as_deref(), Some("trd/a"));
+
+    let again = vcs
+        .create_worktree(root, wt, "trd/b", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(again.kind, PortErrorKind::Conflict);
+    let taken = vcs
+        .create_worktree(root, Path::new("/x"), "trd/a", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(taken.kind, PortErrorKind::Conflict);
+    let no_base = vcs
+        .create_worktree(root, Path::new("/y"), "trd/y", "nope")
+        .await
+        .unwrap_err();
+    assert_eq!(no_base.kind, PortErrorKind::NotFound);
+
+    vcs.set_dirty("/data/worktrees/widget/a");
+    let dirty = vcs.remove_worktree(root, wt, false).await.unwrap_err();
+    assert_eq!(dirty.kind, PortErrorKind::Conflict);
+    vcs.remove_worktree(root, wt, true).await.unwrap();
+    assert_eq!(vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+    vcs.delete_branch(root, "trd/a").await.unwrap();
+    assert_eq!(vcs.branches("/src/widget"), vec!["main".to_string()]);
+
+    vcs.fail_next_create(PortError::internal("disk full"));
+    let err = vcs
+        .create_worktree(root, Path::new("/z"), "trd/z", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "disk full");
+    vcs.create_worktree(root, Path::new("/z"), "trd/z", "main")
+        .await
+        .expect("the failure is one-shot");
+}

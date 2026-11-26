@@ -130,3 +130,128 @@ async fn outside_a_repo_is_not_found() {
     assert_eq!(err.kind, PortErrorKind::NotFound);
     assert!(err.message.contains("not inside a git repository"));
 }
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn create_and_remove_a_worktree_on_a_new_branch() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("worktrees/widget/fix-login");
+
+    assert!(!vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
+    vcs.create_worktree(&root, &wt, "trd/fix-login", "main")
+        .await
+        .unwrap();
+    assert!(
+        wt.join("README.md").exists(),
+        "parents created, checkout done"
+    );
+    assert!(vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
+    assert_eq!(
+        git_out(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "trd/fix-login"
+    );
+
+    vcs.remove_worktree(&root, &wt, false).await.unwrap();
+    assert!(!wt.exists());
+    vcs.remove_worktree(&root, &wt, false)
+        .await
+        .expect("removing a removed worktree is fine");
+    vcs.delete_branch(&root, "trd/fix-login").await.unwrap();
+    assert!(!vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
+    vcs.delete_branch(&root, "trd/fix-login")
+        .await
+        .expect("deleting a missing branch is fine");
+}
+
+#[tokio::test]
+async fn existing_branch_or_path_is_a_conflict_and_leaves_nothing() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    git(&root, &["branch", "taken"]);
+
+    let err = vcs
+        .create_worktree(&root, &base.join("a"), "taken", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Conflict, "{err:?}");
+    assert!(!base.join("a").exists());
+
+    std::fs::create_dir(base.join("occupied")).unwrap();
+    std::fs::write(base.join("occupied/file"), "x").unwrap();
+    let err = vcs
+        .create_worktree(&root, &base.join("occupied"), "fresh", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Conflict, "{err:?}");
+    assert!(!vcs.branch_exists(&root, "fresh").await.unwrap());
+}
+
+#[tokio::test]
+async fn missing_base_is_not_found() {
+    let (tmp, root) = repo();
+    let err = GitVcs::new("git")
+        .create_worktree(&root, &tmp.path().join("x"), "x", "no-such-base")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
+    assert!(err.message.contains("no-such-base"));
+}
+
+#[tokio::test]
+async fn dirty_worktree_needs_force() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt");
+    vcs.create_worktree(&root, &wt, "trd/dirty", "main")
+        .await
+        .unwrap();
+    std::fs::write(wt.join("new.txt"), "untracked\n").unwrap();
+
+    let err = vcs.remove_worktree(&root, &wt, false).await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Conflict, "{err:?}");
+    assert!(err.hint.as_deref().unwrap().contains("--force"));
+    assert!(wt.exists());
+
+    vcs.remove_worktree(&root, &wt, true).await.unwrap();
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn removal_works_through_a_symlink_or_non_canonical_path() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let wt = base.join("wt");
+    vcs.create_worktree(&root, &wt, "trd/sym", "main")
+        .await
+        .unwrap();
+
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    vcs.remove_worktree(&root, &link.join("wt"), false)
+        .await
+        .unwrap();
+    assert!(!wt.exists(), "removed through a symlinked parent");
+
+    vcs.create_worktree(&root, &wt, "trd/dots", "main")
+        .await
+        .unwrap();
+    let dotted = base.join("./wt");
+    vcs.remove_worktree(&root, &dotted, false).await.unwrap();
+    assert!(!wt.exists(), "removed through a non-canonical path");
+}
