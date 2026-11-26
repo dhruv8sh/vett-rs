@@ -1048,6 +1048,62 @@ async fn builds_belong_to_the_registered_project_containing_cwd() {
 }
 
 #[tokio::test]
+async fn builds_in_a_task_worktree_belong_to_that_task() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    h.register("/src/gadget", "acme/gadget").await;
+    let (_, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "fix login", "project": "gadget" })),
+    )
+    .await;
+    let worktree = task["worktree"].as_str().unwrap();
+    for cwd in [worktree.to_string(), format!("{worktree}/src/deep")] {
+        let (status, job) = call(
+            &h.app,
+            "POST",
+            "/v1/builds",
+            Some(json!({ "command": "make", "cwd": cwd })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        assert_eq!(job["task"], task["id"], "{job}");
+        assert_eq!(job["project"], "gadget", "{job}");
+    }
+    // A sibling path that merely shares the prefix is not inside the worktree.
+    let (_, sibling) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": "make", "cwd": format!("{worktree}-other") })),
+    )
+    .await;
+    assert!(sibling["task"].is_null(), "{sibling}");
+
+    // An abandoned task's worktree no longer attributes builds.
+    call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/abandon",
+        Some(json!({})),
+    )
+    .await;
+    let (_, after) = call(
+        &h.app,
+        "POST",
+        "/v1/builds",
+        Some(json!({ "command": "make", "cwd": worktree })),
+    )
+    .await;
+    assert!(after["task"].is_null(), "{after}");
+    // Nothing was registered along the way.
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    assert_eq!(projects.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn responses_carry_the_daemon_version() {
     let h = harness();
     for uri in ["/v1/health", "/v1/no-such-route"] {

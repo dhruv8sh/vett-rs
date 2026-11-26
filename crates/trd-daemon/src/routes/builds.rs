@@ -11,6 +11,7 @@ use trd_api::{
 use trd_core::build::{BuildJob, BuildPriority, BuildState};
 use trd_core::ids::{ProjectId, TaskId};
 use trd_core::services::builds::NewBuild;
+use trd_core::task::{Task, TaskStatus};
 
 use crate::convert;
 use crate::error::ApiError;
@@ -55,7 +56,7 @@ pub async fn submit(
         })?,
     };
     let task = match req.task.as_deref() {
-        None => None,
+        None => task_owning(&s, &cwd).await?,
         Some(t) => {
             let id = t
                 .parse::<TaskId>()
@@ -96,6 +97,30 @@ pub async fn submit(
         .await?;
     s.pump_builds();
     one(&s, &job).await.map(Json)
+}
+
+/// The active (not abandoned) task whose worktree is `cwd` or contains it. Both sides are
+/// compared canonicalized when they exist, so a symlinked data directory still matches.
+async fn task_owning(s: &AppState, cwd: &Path) -> Result<Option<Task>, ApiError> {
+    let cwd = canonical(cwd).await;
+    let mut best: Option<(usize, Task)> = None;
+    for task in s.tasks.list(None).await? {
+        if task.status == TaskStatus::Abandoned {
+            continue;
+        }
+        let worktree = canonical(&task.worktree).await;
+        let depth = worktree.components().count();
+        if cwd.starts_with(&worktree) && best.as_ref().is_none_or(|(d, _)| depth > *d) {
+            best = Some((depth, task));
+        }
+    }
+    Ok(best.map(|(_, t)| t))
+}
+
+async fn canonical(path: &Path) -> PathBuf {
+    tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub async fn show(
