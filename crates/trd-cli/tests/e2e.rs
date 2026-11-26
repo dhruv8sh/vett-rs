@@ -1015,6 +1015,36 @@ fn build_run_streams_output_and_reports_failure() {
     assert_eq!(String::from_utf8(log.stdout).unwrap(), "failing\n");
 }
 
+/// `trd build log --json` prints exactly one JSON document, with or without --follow.
+#[test]
+fn build_log_json_is_one_document() {
+    let env = Env::new();
+    env.trd().args(["project", "add"]).assert().success();
+    let (code, job) = env.json(&["build", "run", "--", "echo one; printf two"]);
+    assert_eq!(code, 0, "{job}");
+    let id = job["short_id"].as_str().unwrap();
+
+    let (code, doc) = env.json(&["build", "log", id]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["data"], "one\ntwo");
+    assert_eq!(doc["next_offset"], 7);
+    assert_eq!(doc["build"]["id"], job["id"]);
+
+    // --follow on a build that is still running collects until it ends.
+    let (code, queued) = env.json(&["build", "run", "--detach", "--", "sleep 1; echo late"]);
+    assert_eq!(code, 0, "{queued}");
+    let (code, doc) = env.json(&[
+        "build",
+        "log",
+        "--follow",
+        queued["short_id"].as_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["data"], "late\n");
+    assert_eq!(doc["next_offset"], 5);
+    assert_eq!(doc["build"]["state"], "succeeded");
+}
+
 #[test]
 fn two_builds_share_one_slot() {
     let env = Env::new();

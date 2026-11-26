@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use serde::Serialize;
+
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use trd_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
@@ -33,21 +35,7 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             output::builds(ctx.json, &builds);
             Ok(())
         }
-        BuildCommand::Log { build, follow } => {
-            let job: BuildDto = ctx.client.get(&routes::build(&build)).await?;
-            let mut offset = 0;
-            loop {
-                let chunk = next_chunk(ctx, &job.id, offset).await?;
-                offset = chunk.next_offset;
-                output::emit_raw(&chunk.data);
-                if chunk.data.is_empty() {
-                    if !follow || chunk.finished {
-                        return Ok(());
-                    }
-                    tokio::time::sleep(POLL).await;
-                }
-            }
-        }
+        BuildCommand::Log { build, follow } => log(ctx, &build, follow).await,
         BuildCommand::Cancel { build } => {
             let job: BuildDto = ctx
                 .client
@@ -66,6 +54,51 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             Ok(())
         }
     }
+}
+
+/// `trd build log --json`: the whole output as one document.
+#[derive(Serialize)]
+struct LogDoc {
+    build: BuildDto,
+    data: String,
+    next_offset: u64,
+}
+
+/// Prints the output so far; with `follow`, keeps printing until the build ends. With
+/// `--json`, collects it and prints one [`LogDoc`] at the end.
+async fn log(ctx: &Ctx, build: &str, follow: bool) -> CmdResult {
+    let job: BuildDto = ctx.client.get(&routes::build(build)).await?;
+    let mut offset = 0;
+    let mut collected = String::new();
+    loop {
+        let chunk = next_chunk(ctx, &job.id, offset).await?;
+        offset = chunk.next_offset;
+        if ctx.json {
+            collected.push_str(&chunk.data);
+        } else {
+            output::emit_raw(&chunk.data);
+        }
+        if chunk.data.is_empty() {
+            if !follow || chunk.finished {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    if ctx.json {
+        // After --follow the build has ended: report its final state.
+        let build = if follow {
+            ctx.client.get(&routes::build(&job.id)).await?
+        } else {
+            job
+        };
+        output::print_json(&LogDoc {
+            build,
+            data: collected,
+            next_offset: offset,
+        });
+    }
+    Ok(())
 }
 
 async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
