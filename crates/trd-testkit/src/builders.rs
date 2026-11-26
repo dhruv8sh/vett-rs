@@ -116,3 +116,43 @@ pub fn build_job(n: u128, command: &str, queued: &str) -> trd_core::build::Build
         log: PathBuf::from(format!("/logs/{n}.log")),
     }
 }
+
+/// A non-draft PR in `repo` requesting review, head `head-<number>`, base `main`.
+pub fn review_request(repo: &str, number: u64, updated: &str) -> trd_core::review::ReviewRequest {
+    trd_core::review::ReviewRequest {
+        repo: slug(repo),
+        number,
+        title: format!("PR {number}"),
+        author: "contributor".to_string(),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        base_ref: "main".to_string(),
+        head_ref: format!("branch-{number}"),
+        head_sha: format!("head-{number}"),
+        updated_at: ts(updated),
+        is_draft: false,
+    }
+}
+
+/// A queued review of `acme/widget#<number>` by project 1.
+pub fn review_run(n: u128, number: u64, queued: &str) -> trd_core::review::ReviewRun {
+    use trd_core::review::{Effort, ReviewRun, ReviewState};
+    ReviewRun {
+        id: trd_core::ids::ReviewId(Uuid::from_u128(n)),
+        project: ProjectId(Uuid::from_u128(1)),
+        repo: slug("acme/widget"),
+        number,
+        title: format!("PR {number}"),
+        author: "contributor".to_string(),
+        url: format!("https://github.com/acme/widget/pull/{number}"),
+        base_ref: "main".to_string(),
+        head_sha: format!("head-{number}"),
+        effort: Effort::Medium,
+        state: ReviewState::Queued,
+        draft: None,
+        reason: None,
+        queued_at: ts(queued),
+        started_at: None,
+        finished_at: None,
+        posted_at: None,
+    }
+}

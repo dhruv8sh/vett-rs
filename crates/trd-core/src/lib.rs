@@ -7,6 +7,7 @@ pub mod forge;
 pub mod ids;
 pub mod ports;
 pub mod project;
+pub mod review;
 pub mod services;
 pub mod task;
 pub mod vcs;

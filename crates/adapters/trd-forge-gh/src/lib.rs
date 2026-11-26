@@ -11,6 +11,7 @@ use trd_core::error::PortError;
 use trd_core::forge::{Issue, ItemState, ListQuery, PullRequest, StateFilter};
 use trd_core::ports::Forge;
 use trd_core::project::RepoSlug;
+use trd_core::review::{PostReview, ReviewRequest};
 use trd_proc::Cmd;
 
 const MISSING_HINT: &str =
@@ -78,5 +79,31 @@ impl Forge for GhForge {
             ])
             .await?;
         Ok(out.trim().to_string())
+    }
+
+    // TODO(M2r task 2): implement.
+    async fn review_requests(&self, _repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
+        Err(PortError::internal(
+            "review requests are not implemented yet",
+        ))
+    }
+
+    // TODO(M2r task 2): implement.
+    async fn pr_head(&self, _repo: &RepoSlug, _number: u64) -> Result<String, PortError> {
+        Err(PortError::internal(
+            "pull request heads are not implemented yet",
+        ))
+    }
+
+    // TODO(M2r task 2): implement.
+    async fn post_review(
+        &self,
+        _repo: &RepoSlug,
+        _number: u64,
+        _review: &PostReview,
+    ) -> Result<String, PortError> {
+        Err(PortError::internal(
+            "posting reviews is not implemented yet",
+        ))
     }
 }

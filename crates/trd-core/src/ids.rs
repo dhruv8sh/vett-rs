@@ -39,3 +39,7 @@ id_type!(
     /// Identifies a build job in the build queue.
     BuildJobId
 );
+id_type!(
+    /// Identifies an agent review run of one pull request head.
+    ReviewId
+);

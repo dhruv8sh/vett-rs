@@ -1,0 +1,744 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use trd_core::error::{CoreError, CoreResult, PortError, PortErrorKind};
+use trd_core::event::EventKind;
+use trd_core::ids::ProjectId;
+use trd_core::ports::{Clock, ReviewStore, Store, Vcs};
+use trd_core::project::Project;
+use trd_core::review::{
+    DraftComment, Effort, PostComment, ReviewDraft, ReviewOutcome, ReviewRun, ReviewSpec,
+    ReviewState, Severity, Side, Verdict,
+};
+use trd_core::services::events::EventLog;
+use trd_core::services::reviews::{Pumped, ReviewPaths, ReviewService, StartReview};
+use trd_testkit::builders::{project, review_request, review_run, slug};
+use trd_testkit::fakes::{
+    FakeForge, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
+};
+
+const ROOT: &str = "/src/widget";
+
+struct H {
+    store: Arc<MemStore>,
+    forge: Arc<FakeForge>,
+    vcs: Arc<FakeVcs>,
+    agent: Arc<FakeReviewAgent>,
+    clock: Arc<FixedClock>,
+    publisher: Arc<RecordingPublisher>,
+    reviews: Arc<ReviewService>,
+    widget: Project,
+    gadget: Project,
+}
+
+async fn harness(max: usize) -> H {
+    let store = Arc::new(MemStore::default());
+    let forge = Arc::new(FakeForge::with_user("me"));
+    let vcs = Arc::new(FakeVcs::default());
+    let agent = Arc::new(FakeReviewAgent::default());
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(
+        store.clone(),
+        clock.clone(),
+        publisher.clone(),
+    ));
+    let widget = project(1, "widget", ROOT, "acme/widget");
+    let gadget = project(2, "gadget", "/src/gadget", "acme/gadget");
+    store.insert_project(&widget).await.unwrap();
+    store.insert_project(&gadget).await.unwrap();
+    let reviews = Arc::new(ReviewService::new(
+        store.clone(),
+        store.clone(),
+        forge.clone(),
+        vcs.clone(),
+        agent.clone(),
+        clock.clone(),
+        Arc::new(SeqIds::default()),
+        events,
+        ReviewPaths {
+            work_dir: PathBuf::from("/data/reviews"),
+            log_dir: PathBuf::from("/logs/reviews"),
+        },
+        max,
+    ));
+    H {
+        store,
+        forge,
+        vcs,
+        agent,
+        clock,
+        publisher,
+        reviews,
+        widget,
+        gadget,
+    }
+}
+
+impl H {
+    /// A widget PR requesting review, fetchable at its head.
+    fn request(&self, number: u64, updated: &str) {
+        self.forge
+            .add_review_request(review_request("acme/widget", number, updated));
+        self.vcs
+            .set_pr_head(ROOT, number, &format!("head-{number}"));
+    }
+
+    async fn start(&self, numbers: &[u64]) -> CoreResult<Vec<ReviewRun>> {
+        self.reviews
+            .start(StartReview {
+                items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
+                effort: Effort::High,
+            })
+            .await
+    }
+
+    async fn get(&self, run: &ReviewRun) -> ReviewRun {
+        self.reviews.get(run.id).await.unwrap()
+    }
+
+    fn kinds(&self) -> Vec<EventKind> {
+        self.publisher.events().iter().map(|e| e.kind).collect()
+    }
+}
+
+fn url(number: u64) -> String {
+    format!("https://github.com/acme/widget/pull/{number}")
+}
+
+fn draft() -> ReviewDraft {
+    let comment = |path: &str, line, included| DraftComment {
+        path: path.into(),
+        line,
+        side: Side::Right,
+        body: format!("about {path}"),
+        severity: Severity::Major,
+        included,
+    };
+    ReviewDraft {
+        verdict: Verdict::RequestChanges,
+        summary: "Two problems.".into(),
+        comments: vec![
+            comment("src/a.rs", 3, true),
+            comment("src/b.rs", 9, false),
+            comment("src/c.rs", 1, true),
+        ],
+    }
+}
+
+async fn pump(h: &H) -> Vec<BoxFuture<'static, CoreResult<()>>> {
+    let Pumped { started, error } = h.reviews.pump().await;
+    assert_eq!(error, None);
+    started
+}
+
+/// Lets spawned review futures run until `done` holds.
+async fn until(mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition never held");
+}
+
+/// Starts PR `number`, runs it, and finishes the agent with `draft()`.
+async fn drafted(h: &H, number: u64) -> ReviewRun {
+    h.request(number, "2026-11-26T08:00:00Z");
+    let run = h.start(&[number]).await.unwrap().remove(0);
+    let futures = pump(h).await;
+    let tasks: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running().contains(&url(number))).await;
+    h.agent
+        .finish(&url(number), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Drafted);
+    run
+}
+
+#[tokio::test]
+async fn start_queues_and_deduplicates_by_head() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    let first = h.start(&[7, 7]).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0], first[1], "the same PR twice is one review");
+    let run = &first[0];
+    assert_eq!(run.state, ReviewState::Queued);
+    assert_eq!(
+        (run.repo.clone(), run.number, run.head_sha.as_str()),
+        (slug("acme/widget"), 7, "head-7")
+    );
+    assert_eq!(
+        (run.effort, run.base_ref.as_str(), run.url.clone()),
+        (Effort::High, "main", url(7))
+    );
+    assert_eq!(h.kinds(), vec![EventKind::ReviewQueued]);
+    let event = &h.publisher.events()[0];
+    assert_eq!(event.project, Some(h.widget.id));
+    assert_eq!(event.payload["review_id"], run.id.to_string());
+    assert_eq!(event.payload["repo"], "acme/widget");
+    assert_eq!(event.payload["number"], 7);
+
+    let again = h.start(&[7]).await.unwrap();
+    assert_eq!(
+        again[0].id, run.id,
+        "queued review of the same head is reused"
+    );
+    assert_eq!(h.kinds().len(), 1);
+
+    // A new head is a new review.
+    let mut moved = review_request("acme/widget", 7, "2026-11-26T09:00:00Z");
+    moved.head_sha = "head-7b".into();
+    h.forge.add_review_request(moved);
+    let newer = h.start(&[7]).await.unwrap();
+    assert_ne!(newer[0].id, run.id);
+    assert_eq!(newer[0].head_sha, "head-7b");
+
+    // A finished review does not block a new one.
+    h.reviews.cancel(newer[0].id, "nah".into()).await.unwrap();
+    let third = h.start(&[7]).await.unwrap();
+    assert_ne!(third[0].id, newer[0].id);
+}
+
+#[tokio::test]
+async fn start_refuses_unknown_prs_and_projects() {
+    let h = harness(2).await;
+    assert!(matches!(h.start(&[]).await, Err(CoreError::Invalid { .. })));
+    assert!(matches!(
+        h.start(&[42]).await,
+        Err(CoreError::NotFound { .. })
+    ));
+    let err = h
+        .reviews
+        .start(StartReview {
+            items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
+            effort: Effort::Low,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound { .. }));
+    assert_eq!(
+        h.reviews.list(&[], 10).await.unwrap(),
+        Vec::<ReviewRun>::new()
+    );
+}
+
+#[tokio::test]
+async fn max_running_caps_concurrent_reviews() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    let runs = h.start(&[1]).await.unwrap();
+    h.clock.advance_secs(1);
+    let runs2 = h.start(&[2]).await.unwrap();
+
+    let first = pump(&h).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(h.get(&runs[0]).await.state, ReviewState::Running);
+    assert_eq!(h.get(&runs2[0]).await.state, ReviewState::Queued);
+    assert_eq!(
+        (
+            h.reviews.running_count().await,
+            h.reviews.queued_count().await.unwrap()
+        ),
+        (1, 1)
+    );
+    assert!(pump(&h).await.is_empty(), "the only slot is taken");
+
+    let task = tokio::spawn(first.into_iter().next().unwrap());
+    until(|| h.agent.running() == vec![url(1)]).await;
+    h.agent
+        .finish(&url(1), ReviewOutcome::Failed("boom".into()));
+    task.await.unwrap().unwrap();
+
+    let second = pump(&h).await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(h.get(&runs2[0]).await.state, ReviewState::Running);
+}
+
+#[tokio::test]
+async fn drafted_review_stores_draft_and_removes_worktree() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    let run = h.start(&[7]).await.unwrap().remove(0);
+    let futures = pump(&h).await;
+    let tasks: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    until(|| !h.agent.running().is_empty()).await;
+
+    let worktree = PathBuf::from(format!("/data/reviews/{}/wt", run.id));
+    let entry = h
+        .vcs
+        .worktree(ROOT, &worktree)
+        .expect("worktree while running");
+    assert!(entry.detached);
+    assert_eq!(entry.head, "head-7");
+    assert_eq!(
+        h.vcs.fetches(),
+        vec![(PathBuf::from(ROOT), 7, "main".to_string())]
+    );
+    let spec = h.agent.started().remove(0);
+    assert_eq!(spec.cwd, worktree);
+    assert_eq!(spec.base_rev, "refs/trd/base/main");
+    assert_eq!(spec.head_rev, "head-7");
+    assert_eq!(spec.effort, Effort::High);
+    assert_eq!(spec.pr_url, url(7));
+    assert_eq!(spec.pr_title, "PR 7");
+    assert_eq!(
+        spec.log,
+        PathBuf::from(format!("/logs/reviews/{}.log", run.id))
+    );
+    assert_eq!(h.reviews.paths().log(run.id), spec.log);
+
+    h.agent.finish(&url(7), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Drafted);
+    assert_eq!(run.draft, Some(draft()));
+    assert_eq!(run.finished_at, Some(h.clock.now()));
+    assert!(run.started_at.is_some());
+    assert_eq!(
+        h.vcs.worktree_paths(ROOT),
+        Vec::<PathBuf>::new(),
+        "worktree removed"
+    );
+    assert_eq!(h.reviews.running_count().await, 0);
+    assert_eq!(
+        h.kinds(),
+        vec![
+            EventKind::ReviewQueued,
+            EventKind::ReviewStarted,
+            EventKind::ReviewDrafted
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_moved_head_is_recorded_and_reviewed() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    h.vcs.set_pr_head(ROOT, 7, "pushed-since");
+    let run = h.start(&[7]).await.unwrap().remove(0);
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    assert_eq!(h.agent.started()[0].head_rev, "pushed-since");
+    assert_eq!(h.get(&run).await.head_sha, "pushed-since");
+    h.agent.finish(&url(7), ReviewOutcome::Drafted(draft()));
+    task.await.unwrap().unwrap();
+    assert_eq!(h.get(&run).await.head_sha, "pushed-since");
+}
+
+#[tokio::test]
+async fn agent_failures_fail_the_review() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    h.request(8, "2026-11-26T08:00:00Z");
+    let a = h.start(&[7]).await.unwrap().remove(0);
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    h.agent
+        .finish(&url(7), ReviewOutcome::Failed("claude exited 1".into()));
+    task.await.unwrap().unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Failed);
+    assert_eq!(a.reason.as_deref(), Some("claude exited 1"));
+    assert_eq!(h.kinds().last(), Some(&EventKind::ReviewFailed));
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+
+    // The agent cannot start at all.
+    h.agent
+        .fail_next_start(PortError::new(PortErrorKind::Missing, "claude not found"));
+    let b = h.start(&[8]).await.unwrap().remove(0);
+    pump(&h).await.remove(0).await.unwrap();
+    let b = h.get(&b).await;
+    assert_eq!(b.state, ReviewState::Failed);
+    assert!(b.reason.unwrap().contains("claude not found"));
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+
+    // An invalid draft is a failure too.
+    h.request(9, "2026-11-26T08:00:00Z");
+    let c = h.start(&[9]).await.unwrap().remove(0);
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    let mut bad = draft();
+    bad.comments[0].line = 0;
+    h.agent.finish(&url(9), ReviewOutcome::Drafted(bad));
+    task.await.unwrap().unwrap();
+    let c = h.get(&c).await;
+    assert_eq!(c.state, ReviewState::Failed);
+    assert!(c.reason.unwrap().contains("invalid draft"));
+}
+
+#[tokio::test]
+async fn fetch_and_checkout_failures_fail_the_review() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    h.vcs
+        .fail_next_fetch(PortError::new(PortErrorKind::Unavailable, "network down"));
+    let a = h.start(&[7]).await.unwrap().remove(0);
+    pump(&h).await.remove(0).await.unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Failed);
+    assert!(a.reason.unwrap().contains("network down"));
+    assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+
+    h.vcs.fail_next_detached(PortError::internal("disk full"));
+    let b = h.start(&[7]).await.unwrap().remove(0);
+    assert_ne!(a.id, b.id);
+    pump(&h).await.remove(0).await.unwrap();
+    let b = h.get(&b).await;
+    assert_eq!(b.state, ReviewState::Failed);
+    assert!(b.reason.unwrap().contains("disk full"));
+    assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
+}
+
+#[tokio::test]
+async fn cancel_queued_running_and_drafted_reviews() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    let a = h.start(&[1]).await.unwrap().remove(0);
+    h.clock.advance_secs(1);
+    let b = h.start(&[2]).await.unwrap().remove(0);
+
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+
+    // Queued: cancelled at once.
+    let cancelled = h.reviews.cancel(b.id, "not now".into()).await.unwrap();
+    assert_eq!(cancelled.state, ReviewState::Cancelled);
+    assert_eq!(h.kinds().last(), Some(&EventKind::ReviewCancelled));
+
+    // Running: the agent is stopped and the outcome keeps the reason.
+    let asked = h
+        .reviews
+        .cancel(a.id, "changed my mind".into())
+        .await
+        .unwrap();
+    assert_eq!(asked.state, ReviewState::Running);
+    task.await.unwrap().unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Cancelled);
+    assert_eq!(a.reason.as_deref(), Some("changed my mind"));
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+
+    // Finished: refused.
+    assert!(matches!(
+        h.reviews.cancel(a.id, "again".into()).await,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+
+    // Drafted: discarded.
+    let d = drafted(&h, 3).await;
+    let d = h.reviews.cancel(d.id, "discard".into()).await.unwrap();
+    assert_eq!(d.state, ReviewState::Cancelled);
+}
+
+#[tokio::test]
+async fn cancel_before_the_agent_starts_never_starts_it() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let a = h.start(&[1]).await.unwrap().remove(0);
+    let future = pump(&h).await.remove(0);
+    // Running, but its future has not fetched yet.
+    h.reviews.cancel(a.id, "too slow".into()).await.unwrap();
+    future.await.unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Cancelled);
+    assert_eq!(a.reason.as_deref(), Some("too slow"));
+    assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn recover_fails_leftover_running_reviews() {
+    let h = harness(1).await;
+    let mut stale = review_run(100, 5, "2026-11-26T11:00:00Z");
+    stale.state = ReviewState::Running;
+    let queued = review_run(101, 6, "2026-11-26T11:00:01Z");
+    let mut kept = review_run(102, 7, "2026-11-26T11:00:02Z");
+    kept.state = ReviewState::Drafted;
+    kept.draft = Some(draft());
+    for run in [&stale, &queued, &kept] {
+        h.store.insert_review(run).await.unwrap();
+    }
+    let leftover = PathBuf::from(format!("/data/reviews/{}/wt", stale.id));
+    h.vcs
+        .add_detached_worktree(Path::new(ROOT), &leftover, "head-5")
+        .await
+        .unwrap();
+
+    assert_eq!(h.reviews.recover().await.unwrap(), 1);
+    let stale = h.get(&stale).await;
+    assert_eq!(stale.state, ReviewState::Failed);
+    assert_eq!(stale.reason.as_deref(), Some("daemon restarted"));
+    assert_eq!(h.get(&queued).await.state, ReviewState::Queued);
+    assert_eq!(h.get(&kept).await.state, ReviewState::Drafted);
+    assert!(
+        h.vcs.worktree_paths(ROOT).is_empty(),
+        "leftover worktree removed"
+    );
+    assert_eq!(h.kinds(), vec![EventKind::ReviewFailed]);
+    assert_eq!(h.reviews.recover().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_queued_and_cancel_running_stops_agents() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    let a = h.start(&[1]).await.unwrap().remove(0);
+    h.clock.advance_secs(1);
+    let b = h.start(&[2]).await.unwrap().remove(0);
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+
+    h.reviews.shutdown().await.unwrap();
+    let b = h.get(&b).await;
+    assert_eq!(b.state, ReviewState::Cancelled);
+    assert_eq!(b.reason.as_deref(), Some("daemon stopped"));
+    assert_eq!(h.get(&a).await.state, ReviewState::Running, "left alone");
+    let refused = h.start(&[2]).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        CoreError::Port(PortError {
+            kind: PortErrorKind::Unavailable,
+            ..
+        })
+    ));
+    assert!(pump(&h).await.is_empty());
+
+    assert_eq!(
+        h.reviews
+            .cancel_running("daemon stopped".into())
+            .await
+            .unwrap(),
+        1
+    );
+    task.await.unwrap().unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Cancelled);
+    assert_eq!(a.reason.as_deref(), Some("daemon stopped"));
+    assert_eq!(h.reviews.running_count().await, 0);
+}
+
+#[tokio::test]
+async fn edit_draft_only_while_drafted() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let queued = h.start(&[1]).await.unwrap().remove(0);
+    assert!(matches!(
+        h.reviews.edit_draft(queued.id, draft()).await,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    h.reviews.cancel(queued.id, "x".into()).await.unwrap();
+
+    let run = drafted(&h, 2).await;
+    let mut edited = draft();
+    edited.verdict = Verdict::Approve;
+    edited.comments[0].included = false;
+    let saved = h.reviews.edit_draft(run.id, edited.clone()).await.unwrap();
+    assert_eq!(saved.draft, Some(edited.clone()));
+    assert_eq!(h.get(&run).await.draft, Some(edited));
+
+    let mut bad = draft();
+    bad.comments[1].body = " ".into();
+    assert!(matches!(
+        h.reviews.edit_draft(run.id, bad).await,
+        Err(CoreError::Invalid { .. })
+    ));
+}
+
+#[tokio::test]
+async fn post_refuses_a_moved_head_unless_allowed() {
+    let h = harness(1).await;
+    let run = drafted(&h, 7).await;
+    h.forge.set_pr_head("acme/widget", 7, "force-pushed");
+    let err = h.reviews.post(run.id, false).await.unwrap_err();
+    let CoreError::Conflict { message, .. } = err else {
+        panic!("expected a conflict, got {err:?}");
+    };
+    assert!(message.contains("PR head moved"), "{message}");
+    assert_eq!(h.forge.posted().len(), 0);
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+
+    let posted = h.reviews.post(run.id, true).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
+    assert_eq!(
+        h.forge.posted()[0].2.commit_id,
+        "head-7",
+        "the reviewed commit"
+    );
+}
+
+#[tokio::test]
+async fn post_sends_only_included_comments() {
+    let h = harness(1).await;
+    let run = drafted(&h, 7).await;
+    let posted = h.reviews.post(run.id, false).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
+    assert_eq!(posted.posted_at, Some(h.clock.now()));
+    assert_eq!(h.get(&run).await, posted);
+
+    let sent = h.forge.posted();
+    assert_eq!(sent.len(), 1);
+    let (repo, number, review) = &sent[0];
+    assert_eq!((repo.clone(), *number), (slug("acme/widget"), 7));
+    assert_eq!(review.event, Verdict::RequestChanges);
+    assert_eq!(review.body, "Two problems.");
+    assert_eq!(
+        review.comments,
+        vec![
+            PostComment {
+                path: "src/a.rs".into(),
+                line: 3,
+                side: Side::Right,
+                body: "about src/a.rs".into(),
+            },
+            PostComment {
+                path: "src/c.rs".into(),
+                line: 1,
+                side: Side::Right,
+                body: "about src/c.rs".into(),
+            },
+        ]
+    );
+    let event = h.publisher.events().pop().unwrap();
+    assert_eq!(event.kind, EventKind::ReviewPosted);
+    assert!(
+        event.payload["url"]
+            .as_str()
+            .unwrap()
+            .contains("pullrequestreview")
+    );
+
+    // Posting twice is refused without calling the forge.
+    assert!(matches!(
+        h.reviews.post(run.id, false).await,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    assert_eq!(h.forge.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn post_refuses_undrafted_reviews_and_keeps_drafts_on_forge_errors() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let queued = h.start(&[1]).await.unwrap().remove(0);
+    assert!(matches!(
+        h.reviews.post(queued.id, true).await,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    h.reviews.cancel(queued.id, "x".into()).await.unwrap();
+
+    let run = drafted(&h, 2).await;
+    h.forge
+        .fail_next_post(PortError::new(PortErrorKind::Auth, "token expired"));
+    assert!(matches!(
+        h.reviews.post(run.id, false).await,
+        Err(CoreError::Port(_))
+    ));
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+}
+
+#[tokio::test]
+async fn requests_span_projects_and_report_failing_repos() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T09:00:00Z");
+    h.request(2, "2026-11-26T07:00:00Z");
+    h.forge
+        .add_review_request(review_request("acme/gadget", 3, "2026-11-26T08:00:00Z"));
+    let listing = h.reviews.requests(None).await.unwrap();
+    let got: Vec<_> = listing
+        .items
+        .iter()
+        .map(|(p, r)| (p.name.as_str(), r.number))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("widget", 2), ("gadget", 3), ("widget", 1)],
+        "oldest first"
+    );
+    assert_eq!(listing.warnings, Vec::new());
+
+    let only = h.reviews.requests(Some(h.gadget.id)).await.unwrap();
+    assert_eq!(only.items.len(), 1);
+
+    h.forge.fail_repo(
+        "acme/gadget",
+        PortError::new(PortErrorKind::Auth, "no token"),
+    );
+    let partial = h.reviews.requests(None).await.unwrap();
+    assert_eq!(partial.items.len(), 2);
+    assert_eq!(partial.warnings[0].repo, slug("acme/gadget"));
+    h.forge.fail_repo(
+        "acme/widget",
+        PortError::new(PortErrorKind::Auth, "no token"),
+    );
+    assert!(h.reviews.requests(None).await.is_err(), "every repo failed");
+}
+
+#[tokio::test]
+async fn start_pending_filters_by_age_and_skips_draft_prs() {
+    let h = harness(1).await;
+    // The clock is at 12:00.
+    h.request(1, "2026-11-26T07:00:00Z");
+    h.request(2, "2026-11-26T11:00:00Z");
+    let mut draft_pr = review_request("acme/widget", 3, "2026-11-26T06:00:00Z");
+    draft_pr.is_draft = true;
+    h.forge.add_review_request(draft_pr);
+
+    let old = h
+        .reviews
+        .start_pending(None, Some(Duration::from_secs(4 * 3600)), Effort::Low)
+        .await
+        .unwrap();
+    assert_eq!(old.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(old[0].effort, Effort::Low);
+
+    let all = h
+        .reviews
+        .start_pending(Some(h.widget.id), None, Effort::Low)
+        .await
+        .unwrap();
+    assert_eq!(all.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(all[0].id, old[0].id, "deduplicated");
+    assert_eq!(h.reviews.list(&[], 10).await.unwrap().len(), 2);
+
+    let none = h
+        .reviews
+        .start_pending(None, Some(Duration::from_secs(365 * 86_400)), Effort::Low)
+        .await
+        .unwrap();
+    assert_eq!(none, Vec::<ReviewRun>::new());
+}
+
+#[tokio::test]
+async fn resolve_by_full_id_prefix_or_suffix() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    let id = run.id.to_string();
+    assert_eq!(h.reviews.resolve(&id).await.unwrap().id, run.id);
+    assert_eq!(
+        h.reviews.resolve(&id[id.len() - 8..]).await.unwrap().id,
+        run.id
+    );
+    assert!(matches!(
+        h.reviews.resolve("abc").await,
+        Err(CoreError::Invalid { .. })
+    ));
+    assert!(matches!(
+        h.reviews.resolve("ffffffff").await,
+        Err(CoreError::NotFound { .. })
+    ));
+}

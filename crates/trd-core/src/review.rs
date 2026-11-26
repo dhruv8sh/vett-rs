@@ -1,0 +1,421 @@
+//! Agent reviews of pull requests: a run reviews one PR head and produces a draft a human
+//! edits and posts.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::Timestamp;
+use crate::error::{CoreError, CoreResult};
+use crate::ids::{ProjectId, ReviewId};
+use crate::project::RepoSlug;
+
+/// A string that names no variant of `what`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{value}` is not a valid {what} (expected one of: {expected})")]
+pub struct ParseNameError {
+    pub what: &'static str,
+    pub value: String,
+    pub expected: String,
+}
+
+/// `as_str`, `parse`, `ALL`, `Display` and `FromStr` for a fieldless enum.
+macro_rules! named_enum {
+    ($name:ident, $what:literal, { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $name {
+            pub const ALL: &'static [$name] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.as_str() == s)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ParseNameError;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s).ok_or_else(|| ParseNameError {
+                    what: $what,
+                    value: s.to_string(),
+                    expected: Self::ALL
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                })
+            }
+        }
+    };
+}
+
+/// How hard the agent thinks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Xhigh,
+}
+
+named_enum!(Effort, "effort", {
+    Low => "low",
+    Medium => "medium",
+    High => "high",
+    Xhigh => "xhigh",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+named_enum!(Verdict, "verdict", {
+    Approve => "approve",
+    RequestChanges => "request_changes",
+    Comment => "comment",
+});
+
+impl Verdict {
+    /// The GitHub review `event`.
+    pub fn github_event(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+            Self::Comment => "COMMENT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Blocker,
+    Major,
+    Minor,
+    Nit,
+}
+
+named_enum!(Severity, "severity", {
+    Blocker => "blocker",
+    Major => "major",
+    Minor => "minor",
+    Nit => "nit",
+});
+
+/// Which side of the diff a comment is on: `Left` is the base, `Right` the head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Left,
+    #[default]
+    Right,
+}
+
+named_enum!(Side, "side", {
+    Left => "left",
+    Right => "right",
+});
+
+impl Side {
+    /// GitHub's `LEFT` / `RIGHT`.
+    pub fn github(self) -> &'static str {
+        match self {
+            Self::Left => "LEFT",
+            Self::Right => "RIGHT",
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftComment {
+    pub path: String,
+    /// 1-based line in the file on `side`.
+    pub line: u32,
+    #[serde(default)]
+    pub side: Side,
+    pub body: String,
+    pub severity: Severity,
+    /// Only included comments are posted. Defaults to true when absent.
+    #[serde(default = "yes")]
+    pub included: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDraft {
+    pub verdict: Verdict,
+    pub summary: String,
+    #[serde(default)]
+    pub comments: Vec<DraftComment>,
+}
+
+impl ReviewDraft {
+    /// `Invalid` when a comment has an empty path or body, or line 0.
+    pub fn validate(&self) -> CoreResult<()> {
+        for (i, c) in self.comments.iter().enumerate() {
+            let problem = if c.path.trim().is_empty() {
+                Some("has no path")
+            } else if c.line == 0 {
+                Some("has line 0 (lines start at 1)")
+            } else if c.body.trim().is_empty() {
+                Some("has an empty body")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(CoreError::Invalid {
+                    message: format!("comment {} {problem}", i + 1),
+                    hint: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The comments that will be posted.
+    pub fn included(&self) -> impl Iterator<Item = &DraftComment> {
+        self.comments.iter().filter(|c| c.included)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Queued,
+    Running,
+    Drafted,
+    Posted,
+    Failed,
+    Cancelled,
+}
+
+named_enum!(ReviewState, "review state", {
+    Queued => "queued",
+    Running => "running",
+    Drafted => "drafted",
+    Posted => "posted",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+impl ReviewState {
+    /// `Posted`, `Failed` and `Cancelled` never move.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Posted | Self::Failed | Self::Cancelled)
+    }
+
+    /// `Queued`/`Running` hold an agent slot or wait for one; `Drafted` waits for a human.
+    pub fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
+
+    /// `Queued` → `Running`, `Failed`, `Cancelled`; `Running` → `Drafted`, `Failed`,
+    /// `Cancelled`; `Drafted` → `Posted`, `Cancelled` (draft discarded).
+    pub fn can_move_to(self, to: Self) -> bool {
+        match self {
+            Self::Queued => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
+            Self::Running => matches!(to, Self::Drafted | Self::Failed | Self::Cancelled),
+            Self::Drafted => matches!(to, Self::Posted | Self::Cancelled),
+            Self::Posted | Self::Failed | Self::Cancelled => false,
+        }
+    }
+}
+
+/// One agent review of one pull request head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRun {
+    pub id: ReviewId,
+    pub project: ProjectId,
+    pub repo: RepoSlug,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub base_ref: String,
+    /// The commit reviewed. Updated when the fetched head differs from the queued one.
+    pub head_sha: String,
+    pub effort: Effort,
+    pub state: ReviewState,
+    pub draft: Option<ReviewDraft>,
+    /// Why it failed or was cancelled.
+    pub reason: Option<String>,
+    pub queued_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+    pub posted_at: Option<Timestamp>,
+}
+
+impl ReviewRun {
+    fn check_move(&self, to: ReviewState) -> CoreResult<()> {
+        if self.state.can_move_to(to) {
+            return Ok(());
+        }
+        Err(CoreError::InvalidTransition {
+            what: format!("review `{}`", self.id),
+            from: self.state.as_str().to_string(),
+            to: to.as_str().to_string(),
+        })
+    }
+
+    /// `Queued` → `Running`.
+    pub fn start(&mut self, at: Timestamp) -> CoreResult<()> {
+        self.check_move(ReviewState::Running)?;
+        self.state = ReviewState::Running;
+        self.started_at = Some(at);
+        Ok(())
+    }
+
+    /// `Running` → `Drafted`. Clears any cancel reason that lost the race.
+    pub fn drafted(&mut self, at: Timestamp, draft: ReviewDraft) -> CoreResult<()> {
+        self.check_move(ReviewState::Drafted)?;
+        self.state = ReviewState::Drafted;
+        self.finished_at = Some(at);
+        self.draft = Some(draft);
+        self.reason = None;
+        Ok(())
+    }
+
+    /// `Queued` or `Running` → `Failed`.
+    pub fn fail(&mut self, at: Timestamp, reason: String) -> CoreResult<()> {
+        self.check_move(ReviewState::Failed)?;
+        self.state = ReviewState::Failed;
+        self.finished_at = Some(at);
+        self.reason = Some(reason);
+        Ok(())
+    }
+
+    /// `Queued`, `Running` or `Drafted` → `Cancelled`. `None` keeps the reason recorded when
+    /// the cancel was requested, defaulting to `cancelled`. A drafted run keeps its draft and
+    /// `finished_at`.
+    pub fn cancel(&mut self, at: Timestamp, reason: Option<String>) -> CoreResult<()> {
+        self.check_move(ReviewState::Cancelled)?;
+        if self.state != ReviewState::Drafted {
+            self.finished_at = Some(at);
+        }
+        self.state = ReviewState::Cancelled;
+        if reason.is_some() {
+            self.reason = reason;
+        }
+        if self.reason.is_none() {
+            self.reason = Some("cancelled".to_string());
+        }
+        Ok(())
+    }
+
+    /// Replaces the draft; only while `Drafted`.
+    pub fn edit_draft(&mut self, draft: ReviewDraft) -> CoreResult<()> {
+        if self.state != ReviewState::Drafted {
+            return Err(CoreError::InvalidTransition {
+                what: format!("the draft of review `{}`", self.id),
+                from: self.state.as_str().to_string(),
+                to: "edited".to_string(),
+            });
+        }
+        self.draft = Some(draft);
+        Ok(())
+    }
+
+    /// `Drafted` → `Posted`.
+    pub fn posted(&mut self, at: Timestamp) -> CoreResult<()> {
+        self.check_move(ReviewState::Posted)?;
+        self.state = ReviewState::Posted;
+        self.posted_at = Some(at);
+        Ok(())
+    }
+}
+
+/// An open pull request that requests the current user's review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    pub repo: RepoSlug,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub updated_at: Timestamp,
+    pub is_draft: bool,
+}
+
+/// A review as GitHub receives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostReview {
+    /// The commit the comments' lines refer to.
+    pub commit_id: String,
+    pub event: Verdict,
+    pub body: String,
+    pub comments: Vec<PostComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostComment {
+    pub path: String,
+    pub line: u32,
+    pub side: Side,
+    pub body: String,
+}
+
+impl From<&DraftComment> for PostComment {
+    fn from(c: &DraftComment) -> Self {
+        Self {
+            path: c.path.clone(),
+            line: c.line,
+            side: c.side,
+            body: c.body.clone(),
+        }
+    }
+}
+
+/// What the review agent is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSpec {
+    /// A detached worktree checked out at `head_rev`.
+    pub cwd: PathBuf,
+    /// The PR's base, e.g. `refs/trd/base/main`; review `git diff <base_rev>...<head_rev>`.
+    pub base_rev: String,
+    /// The head commit SHA.
+    pub head_rev: String,
+    pub pr_title: String,
+    pub pr_url: String,
+    pub effort: Effort,
+    /// Where the agent's output stream is appended.
+    pub log: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewOutcome {
+    Drafted(ReviewDraft),
+    Failed(String),
+    /// Ended because `cancel` was called.
+    Cancelled,
+}
+
+/// A running review: `done` resolves when it ends; `cancel` asks it to end early.
+pub struct StartedReview {
+    pub cancel: Box<dyn Fn() + Send + Sync>,
+    pub done: BoxFuture<'static, ReviewOutcome>,
+}

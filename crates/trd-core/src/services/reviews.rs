@@ -1,0 +1,772 @@
+//! Agent reviews of pull requests: queues review runs, runs at most `max_running` agents at
+//! once (each in a detached worktree of the PR head), stores their drafts, and posts edited
+//! drafts to the forge.
+//!
+//! Lifecycle for the daemon, as for builds: `recover` once at startup; `start` + `pump` while
+//! serving (spawn every future `pump` returns and call `pump` again when one resolves, and
+//! after every `start`); on stop, `shutdown`, wait (with a grace period) for
+//! `running_count() == 0`, then `cancel_running`.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, join_all};
+use jiff::SignedDuration;
+use serde_json::json;
+
+use crate::Timestamp;
+use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
+use crate::event::{EventKind, NewEvent};
+use crate::ids::{ProjectId, ReviewId};
+use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
+use crate::project::Project;
+use crate::review::{
+    Effort, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest, ReviewRun,
+    ReviewSpec, ReviewState, StartedReview,
+};
+use crate::services::events::EventLog;
+use crate::services::forge_query::{Listing, RepoWarning};
+
+/// More active reviews than this is not a queue any more; `pump` and dedup look at this many.
+const QUEUE_WINDOW: u32 = 10_000;
+/// `resolve` matches short ids among this many of the newest reviews.
+const RESOLVE_WINDOW: u32 = 500;
+/// Shortest prefix or suffix `resolve` accepts.
+const MIN_KEY: usize = 4;
+
+/// Where review runs keep their files. Paths only; the daemon creates the directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPaths {
+    /// Worktrees live at `<work_dir>/<id>/wt`.
+    pub work_dir: PathBuf,
+    /// Agent logs live at `<log_dir>/<id>.log`.
+    pub log_dir: PathBuf,
+}
+
+impl ReviewPaths {
+    pub fn worktree(&self, id: ReviewId) -> PathBuf {
+        self.work_dir.join(id.to_string()).join("wt")
+    }
+
+    pub fn log(&self, id: ReviewId) -> PathBuf {
+        self.log_dir.join(format!("{id}.log"))
+    }
+}
+
+/// Pull requests to review, by project and number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartReview {
+    pub items: Vec<(ProjectId, u64)>,
+    pub effort: Effort,
+}
+
+/// What one `pump` round did.
+///
+/// Every future in `started` must be polled to completion (spawned): it fetches the PR, runs
+/// the agent and records the outcome. Dropping one leaves the review `running` and its slot
+/// leaked.
+#[must_use = "every started future must be spawned"]
+pub struct Pumped {
+    /// One per review started this round (also returned when `error` is set). Each resolves
+    /// once its review ended, its worktree was removed and the slot is free. When the outcome
+    /// could not be recorded, the review is marked failed with reason `could not record
+    /// outcome: <error>`; `Err` only when that also failed.
+    pub started: Vec<BoxFuture<'static, CoreResult<()>>>,
+    /// Why starting stopped early. The review it concerned was marked failed (best effort).
+    pub error: Option<CoreError>,
+}
+
+type Stop = Box<dyn Fn() + Send + Sync>;
+
+/// A review this service is driving.
+#[derive(Default)]
+struct Slot {
+    /// Set once the agent runs.
+    stop: Option<Stop>,
+    /// Set when a cancel was requested; checked before the agent starts.
+    cancel: Option<String>,
+}
+
+pub struct ReviewService {
+    store: Arc<dyn ReviewStore>,
+    projects: Arc<dyn Store>,
+    forge: Arc<dyn Forge>,
+    vcs: Arc<dyn Vcs>,
+    agent: Arc<dyn ReviewAgent>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGen>,
+    events: Arc<EventLog>,
+    paths: ReviewPaths,
+    max_running: usize,
+    /// Reviews being driven. Held while starting, admitting, cancelling and finishing, so
+    /// those never interleave.
+    running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
+    /// Held while a draft is edited, posted or discarded. Taken before `running`.
+    drafts: futures::lock::Mutex<()>,
+    /// Set by `shutdown`: no new reviews, nothing new starts.
+    closed: AtomicBool,
+}
+
+impl ReviewService {
+    /// `max_running` is at least 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: Arc<dyn ReviewStore>,
+        projects: Arc<dyn Store>,
+        forge: Arc<dyn Forge>,
+        vcs: Arc<dyn Vcs>,
+        agent: Arc<dyn ReviewAgent>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGen>,
+        events: Arc<EventLog>,
+        paths: ReviewPaths,
+        max_running: usize,
+    ) -> Self {
+        Self {
+            store,
+            projects,
+            forge,
+            vcs,
+            agent,
+            clock,
+            ids,
+            events,
+            paths,
+            max_running: max_running.max(1),
+            running: futures::lock::Mutex::new(HashMap::new()),
+            drafts: futures::lock::Mutex::new(()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn paths(&self) -> &ReviewPaths {
+        &self.paths
+    }
+
+    /// Open PRs requesting the current user's review, oldest `updated_at` first, across every
+    /// registered project (or just `project`). A repository registered twice is asked once,
+    /// under the first project by name. A failing repository becomes a warning; `Err` when
+    /// every one failed.
+    pub async fn requests(
+        &self,
+        project: Option<ProjectId>,
+    ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
+        let projects = if let Some(id) = project {
+            vec![self.project(id).await?]
+        } else {
+            let mut all = self.projects.list_projects().await?;
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut seen = HashSet::new();
+            all.retain(|p| seen.insert(p.repo.clone()));
+            all
+        };
+        let results = join_all(projects.iter().map(|p| self.forge.review_requests(&p.repo))).await;
+        let mut listing = Listing::empty();
+        for (project, result) in projects.iter().zip(results) {
+            match result {
+                Ok(requests) => listing
+                    .items
+                    .extend(requests.into_iter().map(|r| (project.clone(), r))),
+                Err(error) => listing.warnings.push(RepoWarning {
+                    repo: project.repo.clone(),
+                    error,
+                }),
+            }
+        }
+        let mut listing = listing.fail_if_all_failed(projects.len())?;
+        listing.items.sort_by(|(_, a), (_, b)| {
+            (a.updated_at, &a.repo.to_string(), a.number).cmp(&(
+                b.updated_at,
+                &b.repo.to_string(),
+                b.number,
+            ))
+        });
+        Ok(listing)
+    }
+
+    /// Queues a review of each PR, which must be awaiting the current user's review
+    /// (`NotFound` otherwise). A PR whose current head already has a queued, running or
+    /// drafted review returns that review instead of a new one. Emits `review.queued` for
+    /// each new one. Results are in `items` order.
+    pub async fn start(&self, start: StartReview) -> CoreResult<Vec<ReviewRun>> {
+        if start.items.is_empty() {
+            return Err(CoreError::Invalid {
+                message: "no pull requests to review".to_string(),
+                hint: Some("name at least one pull request, or start the pending ones".to_string()),
+            });
+        }
+        let mut cache: HashMap<ProjectId, (Project, Vec<ReviewRequest>)> = HashMap::new();
+        let mut targets = Vec::with_capacity(start.items.len());
+        for (project_id, number) in start.items {
+            if let Entry::Vacant(slot) = cache.entry(project_id) {
+                let project = self.project(project_id).await?;
+                let requests = self.forge.review_requests(&project.repo).await?;
+                slot.insert((project, requests));
+            }
+            let (project, requests) = &cache[&project_id];
+            let request = requests
+                .iter()
+                .find(|r| r.number == number)
+                .ok_or_else(|| CoreError::NotFound {
+                    what: format!(
+                        "pull request #{number} awaiting your review in {}",
+                        project.repo
+                    ),
+                })?;
+            targets.push((project.clone(), request.clone()));
+        }
+        self.enqueue(targets, start.effort).await
+    }
+
+    /// Queues a review of every non-draft PR awaiting the current user's review whose last
+    /// update is at least `older_than` ago (all of them when `None`). Deduplicated like
+    /// `start`; repositories that fail to list are skipped.
+    pub async fn start_pending(
+        &self,
+        project: Option<ProjectId>,
+        older_than: Option<Duration>,
+        effort: Effort,
+    ) -> CoreResult<Vec<ReviewRun>> {
+        let listing = self.requests(project).await?;
+        let cutoff = older_than.map(|d| {
+            SignedDuration::try_from(d)
+                .ok()
+                .and_then(|d| self.clock.now().checked_sub(d).ok())
+                .unwrap_or(Timestamp::MIN)
+        });
+        let targets: Vec<_> = listing
+            .items
+            .into_iter()
+            .filter(|(_, r)| !r.is_draft && cutoff.is_none_or(|c| r.updated_at <= c))
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.enqueue(targets, effort).await
+    }
+
+    async fn enqueue(
+        &self,
+        targets: Vec<(Project, ReviewRequest)>,
+        effort: Effort,
+    ) -> CoreResult<Vec<ReviewRun>> {
+        // Holding the lock orders this against `shutdown` and against concurrent starts.
+        let _running = self.running.lock().await;
+        if self.is_closed() {
+            return Err(stopping());
+        }
+        let mut active = self
+            .store
+            .list_reviews(
+                &[
+                    ReviewState::Queued,
+                    ReviewState::Running,
+                    ReviewState::Drafted,
+                ],
+                QUEUE_WINDOW,
+            )
+            .await?;
+        let mut out = Vec::with_capacity(targets.len());
+        for (project, request) in targets {
+            if let Some(existing) = active.iter().find(|r| {
+                r.repo == request.repo
+                    && r.number == request.number
+                    && r.head_sha == request.head_sha
+            }) {
+                out.push(existing.clone());
+                continue;
+            }
+            let run = ReviewRun {
+                id: ReviewId(self.ids.new_uuid()),
+                project: project.id,
+                repo: request.repo,
+                number: request.number,
+                title: request.title,
+                author: request.author,
+                url: request.url,
+                base_ref: request.base_ref,
+                head_sha: request.head_sha,
+                effort,
+                state: ReviewState::Queued,
+                draft: None,
+                reason: None,
+                queued_at: self.clock.now(),
+                started_at: None,
+                finished_at: None,
+                posted_at: None,
+            };
+            self.store.insert_review(&run).await?;
+            self.emit(EventKind::ReviewQueued, &run, None).await?;
+            active.push(run.clone());
+            out.push(run);
+        }
+        Ok(out)
+    }
+
+    /// Starts queued reviews, oldest first, while fewer than `max_running` run. See
+    /// [`Pumped`]: each returned future must be spawned. After `shutdown` nothing starts.
+    pub async fn pump(self: &Arc<Self>) -> Pumped {
+        let mut running = self.running.lock().await;
+        let mut started = Vec::new();
+        let error = loop {
+            if self.is_closed() || running.len() >= self.max_running {
+                break None;
+            }
+            match self.admit_one(&mut running).await {
+                Ok(Some(future)) => started.push(future),
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        Pumped { started, error }
+    }
+
+    async fn admit_one(
+        self: &Arc<Self>,
+        running: &mut HashMap<ReviewId, Slot>,
+    ) -> CoreResult<Option<BoxFuture<'static, CoreResult<()>>>> {
+        let queued = self
+            .store
+            .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
+            .await?;
+        // A row whose `running` write failed may still say queued; never start it twice.
+        let Some(mut run) = queued
+            .into_iter()
+            .filter(|r| !running.contains_key(&r.id))
+            .min_by_key(|r| (r.queued_at, r.id))
+        else {
+            return Ok(None);
+        };
+        let mut started = run.clone();
+        started.start(self.clock.now())?;
+        if let Err(e) = self.record(EventKind::ReviewStarted, &started).await {
+            // Best effort: the start error is what the caller needs to see.
+            let _ = self
+                .record_failure(&mut run, format!("could not record the start: {e}"))
+                .await;
+            return Err(e);
+        }
+        running.insert(started.id, Slot::default());
+        Ok(Some(self.drive(started)))
+    }
+
+    /// Fetches, checks out, reviews, cleans up, then records the outcome.
+    fn drive(self: &Arc<Self>, run: ReviewRun) -> BoxFuture<'static, CoreResult<()>> {
+        let this = Arc::clone(self);
+        async move {
+            let id = run.id;
+            let outcome = this.review(run).await;
+            this.finish(id, outcome).await
+        }
+        .boxed()
+    }
+
+    async fn review(&self, run: ReviewRun) -> ReviewOutcome {
+        let root = match self.projects.get_project(run.project).await {
+            Ok(Some(project)) => project.root,
+            Ok(None) => {
+                return ReviewOutcome::Failed(format!(
+                    "project {} is no longer registered",
+                    run.project
+                ));
+            }
+            Err(e) => return ReviewOutcome::Failed(format!("could not load the project: {e}")),
+        };
+        let head = match self.vcs.fetch_pr(&root, run.number, &run.base_ref).await {
+            Ok(head) => head,
+            Err(e) => {
+                return ReviewOutcome::Failed(format!("could not fetch the pull request: {e}"));
+            }
+        };
+        if head != run.head_sha
+            && let Err(e) = self.update_head(run.id, &head).await
+        {
+            return ReviewOutcome::Failed(format!("could not record the new head: {e}"));
+        }
+        if self.cancel_requested(run.id).await {
+            return ReviewOutcome::Cancelled;
+        }
+        let worktree = self.paths.worktree(run.id);
+        if let Err(e) = self
+            .vcs
+            .add_detached_worktree(&root, &worktree, &head)
+            .await
+        {
+            return ReviewOutcome::Failed(format!("could not check out the pull request: {e}"));
+        }
+        let spec = ReviewSpec {
+            cwd: worktree.clone(),
+            base_rev: format!("refs/trd/base/{}", run.base_ref),
+            head_rev: head,
+            pr_title: run.title.clone(),
+            pr_url: run.url.clone(),
+            effort: run.effort,
+            log: self.paths.log(run.id),
+        };
+        let outcome = self.run_agent(run.id, &spec).await;
+        // Best effort: a leftover worktree is only disk space, and the outcome matters more.
+        let _ = self.vcs.remove_worktree(&root, &worktree, true).await;
+        outcome
+    }
+
+    async fn run_agent(&self, id: ReviewId, spec: &ReviewSpec) -> ReviewOutcome {
+        let done = {
+            let mut running = self.running.lock().await;
+            let Some(slot) = running.get_mut(&id) else {
+                return ReviewOutcome::Failed("the review is no longer tracked".to_string());
+            };
+            if slot.cancel.is_some() {
+                return ReviewOutcome::Cancelled;
+            }
+            match self.agent.start(spec).await {
+                Ok(StartedReview { cancel, done }) => {
+                    slot.stop = Some(cancel);
+                    done
+                }
+                Err(e) => {
+                    return ReviewOutcome::Failed(format!("could not start the agent: {e}"));
+                }
+            }
+        };
+        done.await
+    }
+
+    async fn cancel_requested(&self, id: ReviewId) -> bool {
+        self.running
+            .lock()
+            .await
+            .get(&id)
+            .is_some_and(|s| s.cancel.is_some())
+    }
+
+    async fn update_head(&self, id: ReviewId, head: &str) -> CoreResult<()> {
+        let _running = self.running.lock().await;
+        let mut run = self.get(id).await?;
+        head.clone_into(&mut run.head_sha);
+        self.save(&run).await
+    }
+
+    async fn finish(&self, id: ReviewId, outcome: ReviewOutcome) -> CoreResult<()> {
+        let mut running = self.running.lock().await;
+        running.remove(&id);
+        let mut run = self.get(id).await?;
+        if run.state != ReviewState::Running {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let mut ended = run.clone();
+        let kind = match outcome {
+            ReviewOutcome::Drafted(draft) => match draft.validate() {
+                Ok(()) => {
+                    ended.drafted(now, draft)?;
+                    EventKind::ReviewDrafted
+                }
+                Err(e) => {
+                    ended.fail(now, format!("the agent returned an invalid draft: {e}"))?;
+                    EventKind::ReviewFailed
+                }
+            },
+            ReviewOutcome::Failed(reason) => {
+                ended.fail(now, reason)?;
+                EventKind::ReviewFailed
+            }
+            ReviewOutcome::Cancelled => {
+                ended.cancel(now, None)?;
+                EventKind::ReviewCancelled
+            }
+        };
+        if let Err(e) = self.save(&ended).await {
+            run.fail(now, format!("could not record outcome: {e}"))?;
+            return self.record(EventKind::ReviewFailed, &run).await;
+        }
+        self.emit(kind, &ended, None).await
+    }
+
+    /// Queued or drafted: cancelled now (a drafted review's draft is discarded). Running:
+    /// asks the agent to stop (or not to start) and keeps `reason` for the outcome, which
+    /// the review's future records. Posted, failed or cancelled: `InvalidTransition`.
+    pub async fn cancel(&self, id: ReviewId, reason: String) -> CoreResult<ReviewRun> {
+        let _drafts = self.drafts.lock().await;
+        let mut running = self.running.lock().await;
+        let mut run = self.get(id).await?;
+        if let (ReviewState::Running, Some(slot)) = (run.state, running.get_mut(&id)) {
+            if let Some(stop) = &slot.stop {
+                stop();
+            }
+            slot.cancel = Some(reason.clone());
+            run.reason = Some(reason);
+            self.save(&run).await?;
+        } else {
+            run.cancel(self.clock.now(), Some(reason))?;
+            self.record(EventKind::ReviewCancelled, &run).await?;
+        }
+        Ok(run)
+    }
+
+    /// Marks every `running` row this service does not drive `failed` with reason `daemon
+    /// restarted` and removes its worktree (best effort); queued rows stay queued. Call once
+    /// at startup, before `pump`.
+    pub async fn recover(&self) -> CoreResult<usize> {
+        let running = self.running.lock().await;
+        let now = self.clock.now();
+        let mut count = 0;
+        loop {
+            let leftover: Vec<ReviewRun> = self
+                .store
+                .list_reviews(&[ReviewState::Running], QUEUE_WINDOW)
+                .await?
+                .into_iter()
+                .filter(|r| !running.contains_key(&r.id))
+                .collect();
+            if leftover.is_empty() {
+                return Ok(count);
+            }
+            for mut run in leftover {
+                run.fail(now, "daemon restarted".to_string())?;
+                self.record(EventKind::ReviewFailed, &run).await?;
+                if let Ok(Some(project)) = self.projects.get_project(run.project).await {
+                    let _ = self
+                        .vcs
+                        .remove_worktree(&project.root, &self.paths.worktree(run.id), true)
+                        .await;
+                }
+                count += 1;
+            }
+        }
+    }
+
+    /// Closes the queue: later `start`s are refused as unavailable and `pump` starts nothing.
+    /// Cancels queued reviews (reason `daemon stopped`); running ones are left alone — see
+    /// `cancel_running`. Drafts are kept.
+    pub async fn shutdown(&self) -> CoreResult<()> {
+        {
+            let _running = self.running.lock().await;
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        let queued = self
+            .store
+            .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
+            .await?;
+        for run in queued {
+            match self.cancel(run.id, "daemon stopped".to_string()).await {
+                // Ended meanwhile.
+                Ok(_) | Err(CoreError::InvalidTransition { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks every running review to stop, keeping `reason` for its outcome. Returns how many
+    /// were asked. Every review is asked even when recording a reason fails; the first such
+    /// error is returned.
+    pub async fn cancel_running(&self, reason: String) -> CoreResult<usize> {
+        let mut running = self.running.lock().await;
+        let mut first_error = None;
+        for (id, slot) in running.iter_mut() {
+            if let Some(stop) = &slot.stop {
+                stop();
+            }
+            slot.cancel = Some(reason.clone());
+            if let Err(e) = self.keep_reason(*id, &reason).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(running.len()),
+        }
+    }
+
+    async fn keep_reason(&self, id: ReviewId, reason: &str) -> CoreResult<()> {
+        let mut run = self.get(id).await?;
+        if run.state == ReviewState::Running {
+            run.reason = Some(reason.to_string());
+            self.save(&run).await?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the draft of a `drafted` review (`InvalidTransition` otherwise; `Invalid`
+    /// for a malformed draft).
+    pub async fn edit_draft(&self, id: ReviewId, draft: ReviewDraft) -> CoreResult<ReviewRun> {
+        draft.validate()?;
+        let _drafts = self.drafts.lock().await;
+        let mut run = self.get(id).await?;
+        run.edit_draft(draft)?;
+        self.save(&run).await?;
+        Ok(run)
+    }
+
+    /// Posts the draft of a `drafted` review: verdict, summary as the body, and only the
+    /// included comments, against the reviewed commit. `Conflict` when the PR head moved
+    /// since, unless `allow_stale`. Marks it `posted` and emits `review.posted` (with the
+    /// review's `url`).
+    pub async fn post(&self, id: ReviewId, allow_stale: bool) -> CoreResult<ReviewRun> {
+        let _drafts = self.drafts.lock().await;
+        let mut run = self.get(id).await?;
+        // Refuse anything but a drafted review before talking to the forge.
+        run.clone().posted(self.clock.now())?;
+        let draft = run.draft.clone().ok_or_else(|| CoreError::Invalid {
+            message: format!("review {} has no draft", run.id),
+            hint: None,
+        })?;
+        let head = self.forge.pr_head(&run.repo, run.number).await?;
+        if head != run.head_sha && !allow_stale {
+            return Err(CoreError::Conflict {
+                message: "PR head moved since the draft; re-run or pass allow_stale".to_string(),
+                hint: Some(format!(
+                    "the draft reviews {}, the pull request is now at {}",
+                    short_sha(&run.head_sha),
+                    short_sha(&head)
+                )),
+            });
+        }
+        let review = PostReview {
+            commit_id: run.head_sha.clone(),
+            event: draft.verdict,
+            body: draft.summary.clone(),
+            comments: draft.included().map(PostComment::from).collect(),
+        };
+        let url = self
+            .forge
+            .post_review(&run.repo, run.number, &review)
+            .await?;
+        run.posted(self.clock.now())?;
+        self.save(&run).await?;
+        self.emit(EventKind::ReviewPosted, &run, Some(&url)).await?;
+        Ok(run)
+    }
+
+    /// Reviews this service is driving whose outcome is not recorded yet.
+    pub async fn running_count(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
+    pub async fn queued_count(&self) -> CoreResult<usize> {
+        Ok(self
+            .store
+            .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
+            .await?
+            .len())
+    }
+
+    pub async fn get(&self, id: ReviewId) -> CoreResult<ReviewRun> {
+        self.store
+            .get_review(id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                what: format!("review {id}"),
+            })
+    }
+
+    /// Newest first; every state when `states` is empty.
+    pub async fn list(&self, states: &[ReviewState], limit: u32) -> CoreResult<Vec<ReviewRun>> {
+        Ok(self.store.list_reviews(states, limit).await?)
+    }
+
+    /// A full review id, or a unique prefix or suffix (at least four characters) of the
+    /// hyphenated id of one of the 500 newest reviews.
+    pub async fn resolve(&self, key: &str) -> CoreResult<ReviewRun> {
+        if let Ok(id) = key.parse::<ReviewId>() {
+            return self.get(id).await;
+        }
+        if key.len() < MIN_KEY {
+            return Err(CoreError::Invalid {
+                message: format!("review id `{key}` is too short"),
+                hint: Some("use at least 4 characters from the start or end of the id".to_string()),
+            });
+        }
+        let needle = key.to_ascii_lowercase();
+        let matches: Vec<ReviewRun> = self
+            .store
+            .list_reviews(&[], RESOLVE_WINDOW)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                let id = r.id.to_string();
+                id.starts_with(&needle) || id.ends_with(&needle)
+            })
+            .collect();
+        match matches.len() {
+            0 => Err(CoreError::NotFound {
+                what: format!("review `{key}`"),
+            }),
+            1 => Ok(matches.into_iter().next().expect("one match")),
+            n => Err(CoreError::Invalid {
+                message: format!("{n} reviews match `{key}`"),
+                hint: Some("use more characters of the id".to_string()),
+            }),
+        }
+    }
+
+    async fn project(&self, id: ProjectId) -> CoreResult<Project> {
+        self.projects
+            .get_project(id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                what: format!("project {id}"),
+            })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    async fn record_failure(&self, run: &mut ReviewRun, reason: String) -> CoreResult<()> {
+        run.fail(self.clock.now(), reason)?;
+        self.record(EventKind::ReviewFailed, run).await
+    }
+
+    /// Saves the run's changeable fields, then emits `kind`.
+    async fn record(&self, kind: EventKind, run: &ReviewRun) -> CoreResult<()> {
+        self.save(run).await?;
+        self.emit(kind, run, None).await
+    }
+
+    async fn save(&self, run: &ReviewRun) -> CoreResult<()> {
+        if self.store.update_review(run).await? {
+            Ok(())
+        } else {
+            Err(CoreError::NotFound {
+                what: format!("review {}", run.id),
+            })
+        }
+    }
+
+    /// Payload: `review_id`, `repo`, `number`, `state`, plus `url` when given.
+    async fn emit(&self, kind: EventKind, run: &ReviewRun, url: Option<&str>) -> CoreResult<()> {
+        let mut payload = json!({
+            "review_id": run.id,
+            "repo": run.repo.to_string(),
+            "number": run.number,
+            "state": run.state.as_str(),
+        });
+        if let Some(url) = url {
+            payload["url"] = json!(url);
+        }
+        self.events
+            .emit(NewEvent {
+                kind,
+                project: Some(run.project),
+                payload,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+fn stopping() -> CoreError {
+    PortError::new(PortErrorKind::Unavailable, "the daemon is stopping")
+        .with_hint("try again once it has restarted")
+        .into()
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}

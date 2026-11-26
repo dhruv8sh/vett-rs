@@ -263,6 +263,30 @@ impl Vcs for GitVcs {
             )))
         }
     }
+
+    // TODO(M2r task 2): implement.
+    async fn fetch_pr(
+        &self,
+        _root: &Path,
+        _number: u64,
+        _base_ref: &str,
+    ) -> Result<String, PortError> {
+        Err(PortError::internal(
+            "fetching pull requests is not implemented yet",
+        ))
+    }
+
+    // TODO(M2r task 2): implement.
+    async fn add_detached_worktree(
+        &self,
+        _root: &Path,
+        _path: &Path,
+        _rev: &str,
+    ) -> Result<(), PortError> {
+        Err(PortError::internal(
+            "detached worktrees are not implemented yet",
+        ))
+    }
 }
 
 fn path_arg(path: &Path) -> Result<&str, PortError> {

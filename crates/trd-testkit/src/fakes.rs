@@ -10,11 +10,15 @@ use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedB
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{Issue, ListQuery, PullRequest};
-use trd_core::ids::{BuildJobId, ProjectId, TaskId};
+use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, Publisher, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, Forge, IdGen, Publisher, ReviewAgent, ReviewStore, Store,
+    SystemLoad, TaskStore, Vcs,
 };
 use trd_core::project::{Project, RepoSlug};
+use trd_core::review::{
+    PostReview, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview,
+};
 use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use uuid::Uuid;
@@ -76,6 +80,7 @@ pub struct MemStore {
     events: Mutex<Vec<Event>>,
     tasks: Mutex<Vec<Task>>,
     builds: Mutex<Vec<BuildJob>>,
+    reviews: Mutex<Vec<ReviewRun>>,
 }
 
 #[async_trait]
@@ -206,6 +211,10 @@ struct ForgeData {
     issues: Vec<Issue>,
     failures: HashMap<RepoSlug, PortError>,
     user: Option<String>,
+    review_requests: Vec<ReviewRequest>,
+    heads: HashMap<(RepoSlug, u64), String>,
+    posted: Vec<(RepoSlug, u64, PostReview)>,
+    fail_next_post: Option<PortError>,
 }
 
 #[derive(Default)]
@@ -225,6 +234,34 @@ impl FakeForge {
     }
     pub fn fail_repo(&self, repo: &str, error: PortError) {
         self.0.lock().unwrap().failures.insert(slug(repo), error);
+    }
+    /// A PR requesting the current user's review, replacing any earlier one with the same
+    /// repo and number. `pr_head` then reports `request.head_sha`.
+    pub fn add_review_request(&self, request: ReviewRequest) {
+        let mut data = self.0.lock().unwrap();
+        data.heads.insert(
+            (request.repo.clone(), request.number),
+            request.head_sha.clone(),
+        );
+        data.review_requests
+            .retain(|r| !(r.repo == request.repo && r.number == request.number));
+        data.review_requests.push(request);
+    }
+    /// Moves the head `pr_head` reports (not the review request's `head_sha`).
+    pub fn set_pr_head(&self, repo: &str, number: u64, sha: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .heads
+            .insert((slug(repo), number), sha.to_string());
+    }
+    /// Reviews posted so far, in order.
+    pub fn posted(&self) -> Vec<(RepoSlug, u64, PostReview)> {
+        self.0.lock().unwrap().posted.clone()
+    }
+    /// The next `post_review` fails with `error` and posts nothing.
+    pub fn fail_next_post(&self, error: PortError) {
+        self.0.lock().unwrap().fail_next_post = Some(error);
     }
 }
 
@@ -274,6 +311,55 @@ impl Forge for FakeForge {
                 .with_hint("run `gh auth login`")
         })
     }
+
+    async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .review_requests
+            .iter()
+            .filter(|r| &r.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.heads
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("pull request {repo}#{number} not found"),
+                )
+            })
+    }
+
+    async fn post_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        review: &PostReview,
+    ) -> Result<String, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.fail_next_post.take() {
+            return Err(err);
+        }
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.posted.push((repo.clone(), number, review.clone()));
+        Ok(format!(
+            "https://github.com/{repo}/pull/{number}#pullrequestreview-{}",
+            data.posted.len()
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -283,6 +369,10 @@ pub struct FakeVcs {
     branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
     fail_next_create: Mutex<Option<PortError>>,
+    pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
+    fetches: Mutex<Vec<(PathBuf, u64, String)>>,
+    fail_next_fetch: Mutex<Option<PortError>>,
+    fail_next_detached: Mutex<Option<PortError>>,
 }
 
 impl FakeVcs {
@@ -331,6 +421,32 @@ impl FakeVcs {
     /// `remove_worktree(path, force = false)` fails with `Conflict`.
     pub fn set_dirty(&self, path: &str) {
         self.dirty.lock().unwrap().push(PathBuf::from(path));
+    }
+    /// What `fetch_pr(root, number, _)` returns. Unset PRs fail with `NotFound`.
+    pub fn set_pr_head(&self, root: &str, number: u64, sha: &str) {
+        self.pr_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), number), sha.to_string());
+    }
+    /// `(root, number, base_ref)` of every `fetch_pr` call, in order.
+    pub fn fetches(&self) -> Vec<(PathBuf, u64, String)> {
+        self.fetches.lock().unwrap().clone()
+    }
+    /// The next `fetch_pr` fails with `error`.
+    pub fn fail_next_fetch(&self, error: PortError) {
+        *self.fail_next_fetch.lock().unwrap() = Some(error);
+    }
+    /// The next `add_detached_worktree` fails with `error` and changes nothing.
+    pub fn fail_next_detached(&self, error: PortError) {
+        *self.fail_next_detached.lock().unwrap() = Some(error);
+    }
+    /// The worktree entry at `path` under `root`, if any.
+    pub fn worktree(&self, root: &str, path: &Path) -> Option<WorktreeEntry> {
+        match self.worktrees.lock().unwrap().get(Path::new(root)) {
+            Some(Ok(entries)) => entries.iter().find(|e| e.path == path).cloned(),
+            _ => None,
+        }
     }
 }
 
@@ -439,6 +555,69 @@ impl Vcs for FakeVcs {
         if let Some(list) = self.branches.lock().unwrap().get_mut(root) {
             list.retain(|b| b != branch);
         }
+        Ok(())
+    }
+
+    async fn fetch_pr(
+        &self,
+        root: &Path,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<String, PortError> {
+        if base_ref.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("`{base_ref}` is not a valid base branch"),
+            ));
+        }
+        self.fetches
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), number, base_ref.to_string()));
+        if let Some(error) = self.fail_next_fetch.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.pr_heads
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), number))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("couldn't find remote ref refs/pull/{number}/head"),
+                )
+            })
+    }
+
+    async fn add_detached_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError> {
+        if let Some(error) = self.fail_next_detached.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let entries = worktrees
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Ok(Vec::new()))
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        if entries.iter().any(|e| e.path == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        entries.push(WorktreeEntry {
+            path: path.to_path_buf(),
+            branch: None,
+            head: rev.to_string(),
+            detached: true,
+            bare: false,
+        });
         Ok(())
     }
 }
@@ -589,5 +768,137 @@ impl FakeLoad {
 impl SystemLoad for FakeLoad {
     fn snapshot(&self) -> LoadSnapshot {
         self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ReviewStore for MemStore {
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        if reviews.iter().any(|r| r.id == run.id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "review id already used",
+            ));
+        }
+        reviews.push(run.clone());
+        Ok(())
+    }
+
+    /// Copies only the changeable fields, like the SQLite `UPDATE`.
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        match reviews.iter_mut().find(|r| r.id == run.id) {
+            Some(stored) => {
+                stored.state = run.state;
+                stored.draft.clone_from(&run.draft);
+                stored.reason.clone_from(&run.reason);
+                stored.started_at = run.started_at;
+                stored.finished_at = run.finished_at;
+                stored.posted_at = run.posted_at;
+                stored.head_sha.clone_from(&run.head_sha);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError> {
+        Ok(self
+            .reviews
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        let mut out: Vec<ReviewRun> = self
+            .reviews
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| states.is_empty() || states.contains(&r.state))
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| std::cmp::Reverse((r.queued_at, r.id.0)));
+        out.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(out)
+    }
+}
+
+type RunningReviews = Vec<(String, futures::channel::oneshot::Sender<ReviewOutcome>)>;
+
+/// A `ReviewAgent` the test drives: reviews run until `finish` or `cancel`. A review is
+/// identified by its `pr_url`.
+#[derive(Default)]
+pub struct FakeReviewAgent {
+    running: Arc<Mutex<RunningReviews>>,
+    started: Mutex<Vec<ReviewSpec>>,
+    fail_next: Mutex<Option<PortError>>,
+}
+
+impl FakeReviewAgent {
+    /// Specs in start order (failed starts are not recorded).
+    pub fn started(&self) -> Vec<ReviewSpec> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// `pr_url`s of the reviews still running.
+    pub fn running(&self) -> Vec<String> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect()
+    }
+
+    /// Ends the oldest running review of `pr_url`. Panics if none is running.
+    pub fn finish(&self, pr_url: &str, outcome: ReviewOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(u, _)| u == pr_url)
+            .unwrap_or_else(|| panic!("no review of `{pr_url}` is running"));
+        let (_, tx) = running.remove(index);
+        let _ = tx.send(outcome);
+    }
+
+    /// The next `start` fails with this error.
+    pub fn fail_next_start(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+#[async_trait]
+impl ReviewAgent for FakeReviewAgent {
+    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.started.lock().unwrap().push(spec.clone());
+        self.running.lock().unwrap().push((spec.pr_url.clone(), tx));
+        let running = self.running.clone();
+        let url = spec.pr_url.clone();
+        Ok(StartedReview {
+            cancel: Box::new(move || {
+                let mut running = running.lock().unwrap();
+                if let Some(i) = running.iter().position(|(u, _)| *u == url) {
+                    let (_, tx) = running.remove(i);
+                    let _ = tx.send(ReviewOutcome::Cancelled);
+                }
+            }),
+            done: Box::pin(async move {
+                rx.await
+                    .unwrap_or_else(|_| ReviewOutcome::Failed("fake agent dropped".into()))
+            }),
+        })
     }
 }

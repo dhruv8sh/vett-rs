@@ -10,8 +10,9 @@ use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{Issue, ListQuery, PullRequest};
-use crate::ids::{BuildJobId, ProjectId, TaskId};
+use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
+use crate::review::{PostReview, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview};
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
 
@@ -55,6 +56,18 @@ pub trait Forge: Send + Sync {
     ) -> Result<Vec<Issue>, PortError>;
     /// Login of the authenticated user.
     async fn current_user(&self) -> Result<String, PortError>;
+    /// Open pull requests in `repo` that request the current user's review (draft PRs
+    /// included; `is_draft` tells them apart).
+    async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError>;
+    /// The current head commit SHA of pull request `number`. `NotFound` when it does not exist.
+    async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError>;
+    /// Submits a review of pull request `number`; returns the review's web URL.
+    async fn post_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        review: &PostReview,
+    ) -> Result<String, PortError>;
 }
 
 #[async_trait]
@@ -80,6 +93,19 @@ pub trait Vcs: Send + Sync {
     -> Result<(), PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+    /// Fetches pull request `number` from `origin` into `refs/trd/pr/<number>` and its base
+    /// branch into `refs/trd/base/<base_ref>`; returns the fetched head SHA. `Invalid` when
+    /// `base_ref` starts with `-`.
+    async fn fetch_pr(&self, root: &Path, number: u64, base_ref: &str)
+    -> Result<String, PortError>;
+    /// Checks `rev` out, detached, in a new worktree at `path`, creating missing parent
+    /// directories. Remove it with `remove_worktree(root, path, true)`.
+    async fn add_detached_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError>;
 }
 
 #[async_trait]
@@ -120,4 +146,29 @@ pub trait BuildStore: Send + Sync {
         states: &[BuildState],
         limit: u32,
     ) -> Result<Vec<BuildJob>, PortError>;
+}
+
+#[async_trait]
+pub trait ReviewAgent: Send + Sync {
+    /// Starts reviewing `spec.base_rev...spec.head_rev` in `spec.cwd`, appending its output
+    /// stream to `spec.log`. `cancel` stops it; `done` then resolves to `Cancelled`.
+    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError>;
+}
+
+#[async_trait]
+pub trait ReviewStore: Send + Sync {
+    /// `Conflict` when the id is already used.
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError>;
+    /// Updates only the changeable fields of the row with `run.id`: `state`, `draft`,
+    /// `reason`, `started_at`, `finished_at`, `posted_at` and `head_sha`. The rest is
+    /// immutable and ignored. Returns whether the row existed.
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
+    /// Newest `queued_at` first (then id), at most `limit`; every state when `states` is
+    /// empty.
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError>;
 }

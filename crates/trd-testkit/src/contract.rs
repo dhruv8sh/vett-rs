@@ -8,12 +8,13 @@ use trd_core::build::{BuildPriority, BuildState};
 use trd_core::error::PortErrorKind;
 use trd_core::event::{EventKind, NewEvent};
 use trd_core::ids::ProjectId;
-use trd_core::ports::{BuildStore, Store, TaskStore};
+use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::Project;
+use trd_core::review::{DraftComment, ReviewDraft, ReviewState, Severity, Side, Verdict};
 use trd_core::task::{TaskOwner, TaskStatus};
 use uuid::Uuid;
 
-use crate::builders::{build_job, project, task, ts};
+use crate::builders::{build_job, project, review_run, task, ts};
 
 pub async fn store_contract(make: impl Fn() -> Arc<dyn Store>) {
     projects_round_trip(&*make()).await;
@@ -280,4 +281,121 @@ async fn ordering_within_one_second<S: BuildStore>(store: &S) {
         .collect();
     assert_eq!(order, vec![tie.id, half.id, tenth.id, whole.id]);
     assert_eq!(store.get_build(half.id).await.unwrap(), Some(half));
+}
+
+/// Behaviour every `ReviewStore` must have. `make` returns an empty store.
+pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> Arc<S>) {
+    let store = make();
+    let a = review_run(1, 10, "2026-11-26T12:00:00Z");
+    let b = review_run(2, 11, "2026-11-26T12:00:01Z");
+    let c = review_run(3, 12, "2026-11-26T12:00:02Z");
+    for run in [&a, &b, &c] {
+        store.insert_review(run).await.unwrap();
+    }
+    assert_eq!(store.get_review(a.id).await.unwrap(), Some(a.clone()));
+    let dup = store.insert_review(&a).await.unwrap_err();
+    assert_eq!(dup.kind, PortErrorKind::Conflict);
+
+    let all: Vec<_> = store
+        .list_reviews(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(all, vec![c.id, b.id, a.id], "newest first");
+    assert_eq!(store.list_reviews(&[], 2).await.unwrap().len(), 2);
+
+    let mut drafted = b.clone();
+    drafted.state = ReviewState::Drafted;
+    drafted.head_sha = "moved".into();
+    drafted.started_at = Some(ts("2026-11-26T12:00:05Z"));
+    drafted.finished_at = Some(ts("2026-11-26T12:00:09.25Z"));
+    drafted.reason = Some("why".into());
+    drafted.draft = Some(ReviewDraft {
+        verdict: Verdict::RequestChanges,
+        summary: "Needs work.\nSee comments — ünïcode too.".into(),
+        comments: vec![
+            DraftComment {
+                path: "src/lib.rs".into(),
+                line: 42,
+                side: Side::Right,
+                body: "This panics on empty input.".into(),
+                severity: Severity::Blocker,
+                included: true,
+            },
+            DraftComment {
+                path: "README.md".into(),
+                line: 1,
+                side: Side::Left,
+                body: "nit".into(),
+                severity: Severity::Nit,
+                included: false,
+            },
+        ],
+    });
+    assert!(store.update_review(&drafted).await.unwrap());
+    assert_eq!(store.get_review(b.id).await.unwrap(), Some(drafted.clone()));
+
+    let active: Vec<_> = store
+        .list_reviews(&[ReviewState::Queued], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(active, vec![c.id, a.id]);
+    assert_eq!(
+        store
+            .list_reviews(&[ReviewState::Drafted, ReviewState::Posted], 10)
+            .await
+            .unwrap(),
+        vec![drafted.clone()]
+    );
+
+    let mut posted = drafted.clone();
+    posted.state = ReviewState::Posted;
+    posted.posted_at = Some(ts("2026-11-26T13:00:00Z"));
+    posted.draft = None;
+    posted.reason = None;
+    assert!(store.update_review(&posted).await.unwrap());
+    assert_eq!(store.get_review(b.id).await.unwrap(), Some(posted.clone()));
+
+    let ghost = review_run(99, 1, "2026-11-26T12:00:00Z");
+    assert!(!store.update_review(&ghost).await.unwrap());
+    assert_eq!(store.get_review(ghost.id).await.unwrap(), None);
+
+    // Only the changeable fields are persisted by `update_review`.
+    let mut tampered = posted.clone();
+    tampered.title = "evil".into();
+    tampered.number = 666;
+    tampered.url = "https://evil.example".into();
+    tampered.queued_at = ts("2030-01-01T00:00:00Z");
+    tampered.reason = Some("changed".into());
+    assert!(store.update_review(&tampered).await.unwrap());
+    let mut expected = posted;
+    expected.reason = Some("changed".into());
+    assert_eq!(store.get_review(b.id).await.unwrap(), Some(expected));
+
+    review_ordering_within_one_second(&*make()).await;
+}
+
+/// Reviews queued in the same second sort by instant, then id.
+async fn review_ordering_within_one_second<S: ReviewStore>(store: &S) {
+    let whole = review_run(10, 1, "2026-11-26T12:00:00Z");
+    let half = review_run(11, 2, "2026-11-26T12:00:00.5Z");
+    let tenth = review_run(12, 3, "2026-11-26T12:00:00.1Z");
+    let tie = review_run(13, 4, "2026-11-26T12:00:00.5Z");
+    for run in [&whole, &half, &tenth, &tie] {
+        store.insert_review(run).await.unwrap();
+    }
+    let order: Vec<_> = store
+        .list_reviews(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(order, vec![tie.id, half.id, tenth.id, whole.id]);
+    assert_eq!(store.get_review(half.id).await.unwrap(), Some(half));
 }

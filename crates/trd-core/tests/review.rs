@@ -1,0 +1,169 @@
+use trd_core::error::CoreError;
+use trd_core::review::{DraftComment, Effort, ReviewDraft, ReviewState, Severity, Side, Verdict};
+use trd_testkit::builders::{review_run, ts};
+
+fn draft() -> ReviewDraft {
+    ReviewDraft {
+        verdict: Verdict::Comment,
+        summary: "Looks fine.".into(),
+        comments: vec![DraftComment {
+            path: "src/lib.rs".into(),
+            line: 3,
+            side: Side::Right,
+            body: "nit: rename".into(),
+            severity: Severity::Nit,
+            included: true,
+        }],
+    }
+}
+
+#[test]
+fn names_round_trip() {
+    for e in Effort::ALL {
+        assert_eq!(e.as_str().parse::<Effort>().unwrap(), *e);
+        assert_eq!(serde_json::to_string(e).unwrap(), format!("\"{e}\""));
+    }
+    assert_eq!(
+        Effort::ALL.iter().map(|e| e.as_str()).collect::<Vec<_>>(),
+        ["low", "medium", "high", "xhigh"]
+    );
+    let err = "max".parse::<Effort>().unwrap_err();
+    assert!(
+        err.to_string().contains("low, medium, high, xhigh"),
+        "{err}"
+    );
+    assert_eq!(Effort::default(), Effort::Medium);
+
+    for v in Verdict::ALL {
+        assert_eq!(Verdict::parse(v.as_str()), Some(*v));
+        assert_eq!(serde_json::to_string(v).unwrap(), format!("\"{v}\""));
+    }
+    assert_eq!(Verdict::RequestChanges.as_str(), "request_changes");
+    assert_eq!(Verdict::RequestChanges.github_event(), "REQUEST_CHANGES");
+    assert_eq!(Verdict::Approve.github_event(), "APPROVE");
+    assert_eq!(Verdict::Comment.github_event(), "COMMENT");
+    assert_eq!(Side::Left.github(), "LEFT");
+    assert_eq!(Severity::parse("blocker"), Some(Severity::Blocker));
+    for s in ReviewState::ALL {
+        assert_eq!(ReviewState::parse(s.as_str()), Some(*s));
+        assert_eq!(serde_json::to_string(s).unwrap(), format!("\"{s}\""));
+    }
+}
+
+#[test]
+fn comments_default_to_included_on_the_right() {
+    let parsed: ReviewDraft = serde_json::from_str(
+        r#"{"verdict":"approve","summary":"s","comments":[
+            {"path":"a.rs","line":1,"body":"b","severity":"minor"}]}"#,
+    )
+    .unwrap();
+    assert!(parsed.comments[0].included);
+    assert_eq!(parsed.comments[0].side, Side::Right);
+}
+
+#[test]
+fn drafts_are_validated() {
+    assert!(draft().validate().is_ok());
+    let mut bad = draft();
+    bad.comments[0].line = 0;
+    assert!(matches!(bad.validate(), Err(CoreError::Invalid { .. })));
+    let mut bad = draft();
+    bad.comments[0].path = " ".into();
+    assert!(bad.validate().is_err());
+    let mut bad = draft();
+    bad.comments[0].body = String::new();
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn terminal_states() {
+    use ReviewState::{Cancelled, Drafted, Failed, Posted, Queued, Running};
+    assert!(Posted.is_terminal() && Failed.is_terminal() && Cancelled.is_terminal());
+    assert!(!Queued.is_terminal() && !Running.is_terminal() && !Drafted.is_terminal());
+    for from in ReviewState::ALL {
+        assert!(!from.can_move_to(*from));
+        if from.is_terminal() {
+            for to in ReviewState::ALL {
+                assert!(!from.can_move_to(*to), "{from} -> {to}");
+            }
+        }
+    }
+}
+
+#[test]
+fn happy_path_queued_running_drafted_posted() {
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    run.start(ts("2026-11-26T12:00:01Z")).unwrap();
+    assert_eq!(run.state, ReviewState::Running);
+    assert_eq!(run.started_at, Some(ts("2026-11-26T12:00:01Z")));
+    run.reason = Some("cancel lost the race".into());
+    run.drafted(ts("2026-11-26T12:05:00Z"), draft()).unwrap();
+    assert_eq!(run.state, ReviewState::Drafted);
+    assert_eq!(run.reason, None);
+    assert_eq!(run.draft, Some(draft()));
+
+    let mut edited = draft();
+    edited.verdict = Verdict::Approve;
+    run.edit_draft(edited.clone()).unwrap();
+    assert_eq!(run.draft, Some(edited));
+
+    run.posted(ts("2026-11-26T12:10:00Z")).unwrap();
+    assert_eq!(run.state, ReviewState::Posted);
+    assert_eq!(run.posted_at, Some(ts("2026-11-26T12:10:00Z")));
+    assert!(matches!(
+        run.edit_draft(draft()),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    assert!(run.cancel(ts("2026-11-26T12:11:00Z"), None).is_err());
+}
+
+#[test]
+fn invalid_transitions_are_refused() {
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    let at = ts("2026-11-26T12:00:01Z");
+    assert!(matches!(
+        run.drafted(at, draft()),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    assert!(run.posted(at).is_err());
+    assert!(run.edit_draft(draft()).is_err());
+    assert_eq!(run.state, ReviewState::Queued);
+
+    run.start(at).unwrap();
+    assert!(run.start(at).is_err());
+    assert!(run.posted(at).is_err());
+    assert!(run.edit_draft(draft()).is_err());
+}
+
+#[test]
+fn fail_and_cancel_record_reasons() {
+    let at = ts("2026-11-26T12:00:01Z");
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    run.fail(at, "no git".into()).unwrap();
+    assert_eq!(
+        (run.state, run.reason.as_deref(), run.finished_at),
+        (ReviewState::Failed, Some("no git"), Some(at))
+    );
+
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    run.start(at).unwrap();
+    run.reason = Some("user asked".into());
+    run.cancel(at, None).unwrap();
+    assert_eq!(run.reason.as_deref(), Some("user asked"), "kept");
+
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    run.cancel(at, None).unwrap();
+    assert_eq!(run.reason.as_deref(), Some("cancelled"), "defaulted");
+
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    run.start(at).unwrap();
+    run.drafted(ts("2026-11-26T12:05:00Z"), draft()).unwrap();
+    run.cancel(ts("2026-11-26T13:00:00Z"), Some("discarded".into()))
+        .unwrap();
+    assert_eq!(run.state, ReviewState::Cancelled);
+    assert_eq!(run.finished_at, Some(ts("2026-11-26T12:05:00Z")));
+    assert!(
+        run.draft.is_some(),
+        "a discarded draft is kept for reference"
+    );
+}

@@ -53,3 +53,43 @@ async fn fake_vcs_tracks_branches_and_worktrees() {
         .await
         .expect("the failure is one-shot");
 }
+
+#[tokio::test]
+async fn fake_vcs_fetches_prs_and_adds_detached_worktrees() {
+    let vcs = FakeVcs::default();
+    let root = Path::new("/src/widget");
+    let wt = Path::new("/data/reviews/1/wt");
+    assert_eq!(
+        vcs.fetch_pr(root, 7, "main").await.unwrap_err().kind,
+        PortErrorKind::NotFound
+    );
+    assert_eq!(
+        vcs.fetch_pr(root, 7, "-x").await.unwrap_err().kind,
+        PortErrorKind::Invalid
+    );
+    vcs.set_pr_head("/src/widget", 7, "abc123");
+    assert_eq!(vcs.fetch_pr(root, 7, "main").await.unwrap(), "abc123");
+    assert_eq!(
+        vcs.fetches().len(),
+        2,
+        "invalid bases are refused before fetching"
+    );
+
+    vcs.add_detached_worktree(root, wt, "abc123").await.unwrap();
+    let entry = vcs.worktree("/src/widget", wt).unwrap();
+    assert!(entry.detached);
+    assert_eq!(entry.head, "abc123");
+    assert_eq!(
+        vcs.add_detached_worktree(root, wt, "abc123")
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    vcs.remove_worktree(root, wt, true).await.unwrap();
+    assert_eq!(vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+
+    vcs.fail_next_detached(PortError::internal("disk full"));
+    assert!(vcs.add_detached_worktree(root, wt, "abc123").await.is_err());
+    assert_eq!(vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+}
