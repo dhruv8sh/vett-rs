@@ -171,20 +171,9 @@ pub struct ReviewDraft {
     pub comments: Vec<DraftComment>,
 }
 
-/// A character that changes how text is displayed without being visible itself: a control
-/// character other than newline and tab (carriage return, escape, bell, C1 controls,
-/// delete), or a bidirectional or invisible formatting character. A draft is posted under
-/// the user's name after they confirmed what they saw, so drafts never contain these.
-pub fn is_hidden_char(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-        )
-}
+// A character that may not appear in a draft: a draft is posted under the user's name after
+// they confirmed what they saw.
+include!("hidden_chars.rs");
 
 fn hidden_char_in(text: &str) -> Option<char> {
     text.chars().find(|c| is_hidden_char(*c))

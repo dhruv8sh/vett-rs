@@ -3,16 +3,8 @@
 
 use std::fmt::Write as _;
 
-/// Whether `c` changes how text is displayed without being visible itself: a control
-/// character other than newline and tab, or a bidirectional or invisible formatting
-/// character. Matches `trd_core::review::is_hidden_char`.
-pub fn is_hidden_char(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || matches!(
-            c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-        )
-}
+// The table is shared with trd-core (`review::is_hidden_char`).
+include!("../../trd-core/src/hidden_chars.rs");
 
 /// `text` with every hidden character (see [`is_hidden_char`]) replaced by a visible stand-in:
 /// C0 controls by their Control Pictures symbol (`\r` → `␍`, ESC → `␛`), DEL by `␡`, and
@@ -55,5 +47,10 @@ mod tests {
             visible("\u{1b}]8;;https://x\u{7}"),
             "\u{241b}]8;;https://x\u{2407}"
         );
+        assert_eq!(
+            visible("a\u{e0041}\u{61c}\u{ad}\u{fe0f}b"),
+            "a\\u{e0041}\\u{061c}\\u{00ad}\\u{fe0f}b"
+        );
+        assert_eq!(visible("é 日本語 😀"), "é 日本語 😀");
     }
 }

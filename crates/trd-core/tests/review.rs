@@ -78,7 +78,7 @@ fn drafts_are_validated() {
 #[test]
 fn drafts_with_hidden_characters_are_refused() {
     let mut ok = draft();
-    ok.summary = "two\nlines\twith a tab".into();
+    ok.summary = "two\nlines\twith a tab, é, ß, 日本語, 😀 and ∑".into();
     assert!(ok.validate().is_ok());
     for bad_text in [
         "see https://evil.example\rNit: rename",
@@ -87,6 +87,16 @@ fn drafts_with_hidden_characters_are_refused() {
         "a\u{9b}b",
         "a\u{202e}b",
         "a\u{7f}b",
+        "a\u{61c}b",
+        "tag\u{e0041}\u{e0042}",
+        "a\u{ad}b",
+        "a\u{180e}b",
+        "a\u{fff9}b",
+        "a\u{fe0f}b",
+        "a\u{e0100}b",
+        "a\u{2066}b",
+        "a\u{600}b",
+        "a\u{1d173}b",
     ] {
         let mut bad = draft();
         bad.summary = bad_text.into();

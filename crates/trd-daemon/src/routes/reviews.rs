@@ -171,10 +171,9 @@ pub async fn log(
     }))
 }
 
-/// A project by name, id or root path, or else by its `owner/name` repository (matched
-/// case-insensitively, like GitHub does; the first by name when several share it).
-/// A project by name, id or root, else by its `owner/repo` slug. A slug that several
-/// projects share is `Invalid`, naming them.
+/// A project by name, id or root path, else by its `owner/repo` slug (matched
+/// case-insensitively, like GitHub does). A slug that several projects share is
+/// `Invalid`, naming them.
 async fn find_project(s: &AppState, selector: &str) -> Result<Project, ApiError> {
     match s.projects.find(selector).await {
         Err(CoreError::NotFound { what }) => {
