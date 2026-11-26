@@ -979,10 +979,7 @@ fn build_run_streams_output_and_reports_failure() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        stdout.contains("hello from the build\nno newline"),
-        "{stdout}"
-    );
+    assert_eq!(stdout, "hello from the build\nno newline");
 
     let (code, body) = env.json(&["build", "run", "--", "echo failing; exit 3"]);
     assert_eq!(code, 10, "{body}");
