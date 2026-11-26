@@ -39,6 +39,9 @@ impl Default for ToolsConfig {
     }
 }
 
+/// Upper bound for `builds.stop_grace_secs`.
+pub const MAX_STOP_GRACE_SECS: u64 = 3600;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BuildsConfig {
@@ -79,6 +82,11 @@ impl BuildsConfig {
             ));
         }
         limits.max_load_factor = self.max_load_factor;
+        if self.stop_grace_secs > MAX_STOP_GRACE_SECS {
+            return Err(ConfigError(format!(
+                "builds.stop_grace_secs must be at most {MAX_STOP_GRACE_SECS} (one hour)"
+            )));
+        }
         limits.min_free_mem = parse_size(&self.min_free_mem).ok_or_else(|| {
             ConfigError(format!(
                 "builds.min_free_mem `{}` is not a size like \"2GiB\" or \"512MiB\"",
@@ -189,10 +197,21 @@ mod tests {
             "[builds]\nmin_free_mem = \"lots\"\n",
             "[builds]\nmax_concurrent = 0\n",
             "[builds]\nmax_load_factor = 0.0\n",
+            "[builds]\nstop_grace_secs = 3601\n",
+            "[builds]\nstop_grace_secs = 9223372036854775807\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.builds.limits(8).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn stop_grace_is_capped_at_an_hour() {
+        let cfg: Config = toml::from_str("[builds]\nstop_grace_secs = 3600\n").unwrap();
+        assert!(cfg.builds.limits(8).is_ok());
+        let cfg: Config = toml::from_str("[builds]\nstop_grace_secs = 3601\n").unwrap();
+        let err = cfg.builds.limits(8).unwrap_err();
+        assert!(err.to_string().contains("stop_grace_secs"), "{err}");
     }
 
     #[test]

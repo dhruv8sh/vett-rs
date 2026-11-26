@@ -232,7 +232,11 @@ impl AppState {
 
     /// Whether every running build's end was recorded within `limit`.
     async fn wait_for_running_builds(&self, limit: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + limit;
+        // A limit too large to add (config caps it, but never panic) waits a day at most.
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(limit)
+            .unwrap_or_else(|| now + Duration::from_secs(86_400));
         loop {
             if self.builds.running_count().await == 0 {
                 return true;
