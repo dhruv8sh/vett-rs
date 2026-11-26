@@ -40,7 +40,7 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
 }
 
 /// How long `daemon stop` waits for the shutdown request to be answered.
-const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long it waits for the daemon to exit, after asking and again after SIGTERM. The daemon
 /// gives running builds `[builds] stop_grace_secs` (default 30) to stop, then kills them
 /// (5 s) and finishes up (2 s): 37 s worst case with the default. This covers that plus
@@ -97,7 +97,12 @@ async fn stop(ctx: &Ctx) -> CmdResult {
 
 /// Waits up to [`STOP_WAIT`] for the daemon to release its instance lock.
 async fn exited(pid_file: &std::path::Path) -> bool {
-    let deadline = Instant::now() + STOP_WAIT;
+    wait_for_exit(pid_file, STOP_WAIT).await
+}
+
+/// Waits up to `limit` for the daemon to release its instance lock (i.e. to have exited).
+pub async fn wait_for_exit(pid_file: &std::path::Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
     loop {
         if lock::holder_pid(pid_file).is_none() {
             return true;

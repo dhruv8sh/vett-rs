@@ -289,6 +289,14 @@ impl Default for BuildListParams {
     }
 }
 
+/// Query for `POST /v1/daemon/shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShutdownParams {
+    /// Refuse (409 `conflict`) unless no build is queued or running.
+    #[serde(default)]
+    pub if_idle: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CancelBuildReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1060,3 +1060,29 @@ async fn responses_carry_the_daemon_version() {
         );
     }
 }
+
+#[tokio::test]
+async fn shutdown_if_idle_is_refused_while_builds_are_active() {
+    let h = harness();
+    let (status, _) = call(&h.app, "POST", "/v1/daemon/shutdown?if_idle=true", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let h = harness();
+    let (_, a) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+    let a_id = a["id"].as_str().unwrap().to_string();
+    wait_for_state(&h.app, &a_id, "running").await;
+    let (_, b) = call(&h.app, "POST", "/v1/builds", Some(submit("make b"))).await;
+    assert!(b["id"].is_string());
+    let waiter = tokio::spawn(h.state.shutdown_requested());
+    let (status, body) = call(&h.app, "POST", "/v1/daemon/shutdown?if_idle=true", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "conflict");
+    // Still serving, and not asked to shut down.
+    let (status, _) = call(&h.app, "GET", "/v1/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
+            .await
+            .is_err()
+    );
+}

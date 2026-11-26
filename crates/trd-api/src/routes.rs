@@ -3,6 +3,8 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 pub const HEALTH: &str = "/v1/health";
 pub const STATUS: &str = "/v1/status";
 pub const SHUTDOWN: &str = "/v1/daemon/shutdown";
+/// [`SHUTDOWN`], refused with 409 unless no build is queued or running.
+pub const SHUTDOWN_IF_IDLE: &str = "/v1/daemon/shutdown?if_idle=true";
 pub const PROJECTS: &str = "/v1/projects";
 /// axum route pattern; build concrete paths with [`project`].
 pub const PROJECT: &str = "/v1/projects/{selector}";

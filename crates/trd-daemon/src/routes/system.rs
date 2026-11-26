@@ -1,9 +1,10 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use trd_api::{HealthDto, StatusDto, VERSION};
+use trd_api::{ErrorBody, ErrorCode, HealthDto, ShutdownParams, StatusDto, VERSION};
 
 use crate::error::ApiError;
+use crate::extract::ApiQuery;
 use crate::state::AppState;
 
 pub async fn health() -> Json<HealthDto> {
@@ -28,7 +29,16 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
     }))
 }
 
-pub async fn shutdown(State(s): State<AppState>) -> StatusCode {
+pub async fn shutdown(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<ShutdownParams>,
+) -> Result<StatusCode, ApiError> {
+    if q.if_idle && s.builds.running_count().await + s.builds.queued_count().await? > 0 {
+        return Err(ApiError(
+            ErrorBody::new(ErrorCode::Conflict, "builds are queued or running")
+                .with_hint("wait for them to finish, or stop the daemon with `trd daemon stop`"),
+        ));
+    }
     s.request_shutdown();
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }

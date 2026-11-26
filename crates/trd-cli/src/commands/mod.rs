@@ -1,5 +1,5 @@
 mod build;
-mod daemon;
+pub mod daemon;
 mod events;
 mod list;
 mod project;
