@@ -6,7 +6,29 @@ use trd_core::review::{Effort, Severity, Side, Verdict};
 
 use super::*;
 
-const GOOD: &str = r#"{"verdict":"request_changes","summary":"s","comments":[{"path":"a.rs","line":3,"side":"right","severity":"major","body":"b"},{"path":"b.rs","line":1,"side":"left","severity":"nit","body":"c"}]}"#;
+const GOOD: &str = r#"{"verdict":"request_changes","summary":"s","comments":[{"path":"a.rs","line":3,"side":"right","severity":"major","body":"b"},{"path":"a.rs","line":2,"side":"left","severity":"nit","body":"n"},{"path":"z.rs","line":9,"side":"right","severity":"nit","body":"c"}]}"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
 
 struct Fixture {
     dir: TempDir,
@@ -27,10 +49,18 @@ fn fixture(script: &str) -> Fixture {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    std::fs::write(work.join("a.rs"), "l1\nl2\nl3\n").unwrap();
+    git(&work, &["add", "a.rs"]);
+    git(&work, &["commit", "-qm", "base"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("a.rs"), "l1\nl2 changed\nl3\nl4\n").unwrap();
+    git(&work, &["commit", "-qam", "head"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
     let spec = ReviewSpec {
         cwd: work,
-        base_rev: "refs/trd/base/main".into(),
-        head_rev: "abc123".into(),
+        base_rev: base,
+        head_rev: head,
         pr_title: "Fix the thing".into(),
         pr_url: "https://github.com/o/r/pull/7".into(),
         effort: Effort::High,
@@ -61,10 +91,20 @@ async fn structured_output_success() {
     };
     assert_eq!(d.verdict, Verdict::RequestChanges);
     assert_eq!(d.comments.len(), 2);
+    assert!(
+        d.summary.contains("Comments not anchored to the diff"),
+        "{}",
+        d.summary
+    );
+    assert!(d.summary.contains("z.rs:9 \u{2014} c"), "{}", d.summary);
     assert!(d.comments.iter().all(|c| c.included));
     assert_eq!(d.comments[0].side, Side::Right);
     assert_eq!(d.comments[0].severity, Severity::Major);
     assert_eq!(d.comments[1].side, Side::Left);
+    let patch = std::fs::read_to_string(f.spec.cwd.join(".trd-review/diff.patch")).unwrap();
+    assert!(patch.contains("+l2 changed"));
+    let files = std::fs::read_to_string(f.spec.cwd.join(".trd-review/files.txt")).unwrap();
+    assert_eq!(files, "a.rs\n");
     let log = std::fs::read_to_string(&f.spec.log).unwrap();
     assert!(log.contains("--effort high"));
     assert!(!log.contains("Fix the thing"));
@@ -80,7 +120,7 @@ async fn result_string_fallback_plain_and_fenced() {
         let ReviewOutcome::Drafted(d) = run(&f).await else {
             panic!("expected a draft for {text}");
         };
-        assert_eq!(d.summary, "s");
+        assert!(d.summary.starts_with("s\n\nComments not anchored"));
         assert_eq!(d.comments.len(), 2);
     }
 }
@@ -174,7 +214,8 @@ async fn argv_has_expected_flags() {
         .map(String::from)
         .collect();
     assert_eq!(argv[0], "-p");
-    assert!(argv[1].contains("git diff refs/trd/base/main...abc123"));
+    assert!(argv[1].contains(&format!("{}...{}", f.spec.base_rev, f.spec.head_rev)));
+    assert!(argv[1].contains(".trd-review/diff.patch"));
     assert!(argv[1].contains("Fix the thing") && argv[1].contains("pull/7"));
     let pair = |k: &str, v: &str| {
         let i = argv
@@ -185,22 +226,12 @@ async fn argv_has_expected_flags() {
     };
     pair("--output-format", "json");
     pair("--effort", "high");
-    pair("--permission-mode", "default");
+    pair("--permission-mode", "dontAsk");
     let i = argv.iter().position(|a| a == "--json-schema").unwrap();
     let schema: Value = serde_json::from_str(&argv[i + 1]).unwrap();
     assert_eq!(schema, draft_schema());
     let i = argv.iter().position(|a| a == "--allowedTools").unwrap();
-    assert_eq!(
-        argv[i + 1..],
-        [
-            "Read",
-            "Grep",
-            "Glob",
-            "Bash(git diff:*)",
-            "Bash(git log:*)",
-            "Bash(git show:*)"
-        ]
-    );
+    assert_eq!(argv[i + 1..], ["Read", "Grep", "Glob"]);
     let cwd = std::fs::read_to_string(f.spec.cwd.join("cwd.txt")).unwrap();
     assert!(cwd.trim().ends_with("work"));
     let _ = &f.dir;
@@ -224,4 +255,87 @@ fn schema_is_object_with_required_fields() {
         s["properties"]["comments"]["items"]["properties"]["line"]["minimum"],
         1
     );
+}
+
+fn pid_alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+async fn read_pid(path: &Path) -> i32 {
+    let t0 = Instant::now();
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path)
+            && let Ok(p) = s.trim().parse()
+        {
+            return p;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "script did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn grandchild_holding_stdout_does_not_hang_and_is_killed() {
+    let doc = json!({"is_error": false, "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
+    let f = fixture(&format!(
+        "sleep 30 &\necho $! > gc.pid\n{}",
+        echo_json(&doc)
+    ));
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run(&f))
+        .await
+        .expect("run hung on a surviving grandchild");
+    assert!(matches!(outcome, ReviewOutcome::Drafted(_)));
+    let pid = read_pid(&f.spec.cwd.join("gc.pid")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!pid_alive(pid), "grandchild survived");
+}
+
+#[tokio::test]
+async fn dropping_the_run_kills_the_group() {
+    let f = fixture("sleep 30 &\necho $! > gc.pid\nwait");
+    let started = f.agent.start(&f.spec).await.unwrap();
+    let pid = read_pid(&f.spec.cwd.join("gc.pid")).await;
+    assert!(pid_alive(pid));
+    drop(started);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pid_alive(pid), "process group survived the drop");
+}
+
+#[tokio::test]
+async fn oversized_stdout_fails() {
+    let f = fixture("head -c 17000000 /dev/zero | tr '\\0' x");
+    let ReviewOutcome::Failed(r) = tokio::time::timeout(Duration::from_secs(20), run(&f))
+        .await
+        .expect("hung")
+    else {
+        panic!("expected failure");
+    };
+    assert!(r.contains("exceeded"), "{r}");
+}
+
+#[tokio::test]
+async fn failure_text_has_no_log_header() {
+    let f = fixture("exit 2");
+    let ReviewOutcome::Failed(r) = run(&f).await else {
+        panic!("expected failure");
+    };
+    assert!(!r.contains("--permission-mode"), "{r}");
+}
+
+#[test]
+fn template_substitution_is_single_pass() {
+    let mut spec = fixture("true").spec;
+    spec.pr_title = "{url} {base_rev}".into();
+    let p = build_prompt(&spec);
+    assert!(p.contains("Pull request: {url} {base_rev}\n"));
+}
+
+#[test]
+fn prose_before_json_is_tolerated() {
+    let t = format!("Done. {GOOD} bye");
+    assert!(parse_draft_text(&t).is_some());
+    assert!(parse_draft_text("```json {\"a\":1}```").is_some());
 }

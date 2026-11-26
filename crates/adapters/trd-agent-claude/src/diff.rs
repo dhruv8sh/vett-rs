@@ -1,0 +1,245 @@
+//! Reads a unified diff to learn which (path, side, line) positions GitHub accepts a review
+//! comment on, and runs the three-dot diff itself.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use trd_core::review::Side;
+
+/// What a diff covers: the comment positions GitHub accepts, and the changed files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DiffInfo {
+    /// `Right` lines are added or context lines of the new file, `Left` lines are removed or
+    /// context lines of the old file.
+    pub valid: HashSet<(String, Side, u32)>,
+    /// Changed paths (new path, or the old one for deletions), in diff order.
+    pub files: Vec<String>,
+}
+
+impl DiffInfo {
+    pub fn contains(&self, path: &str, side: Side, line: u32) -> bool {
+        self.valid.contains(&(path.to_string(), side, line))
+    }
+}
+
+/// `git diff base...head` in `cwd`, the way GitHub computes a PR diff.
+pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .args([
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+        ])
+        .arg(format!("{base}...{head}"))
+        .current_dir(cwd)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("cannot run git diff: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff {base}...{head} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn clean_path(raw: &str) -> Option<String> {
+    let p = raw.split('\t').next().unwrap_or(raw).trim_end();
+    let p = p
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(p);
+    if p == "/dev/null" {
+        return None;
+    }
+    let p = p
+        .strip_prefix("a/")
+        .or_else(|| p.strip_prefix("b/"))
+        .unwrap_or(p);
+    Some(p.to_string())
+}
+
+/// Parses `a[,b] +c[,d] @@` after the leading `@@ -`.
+fn parse_hunk_header(rest: &str) -> Option<(u32, u32, u32, u32)> {
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let range = |s: &str| -> Option<(u32, u32)> {
+        match s.split_once(',') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => Some((s.parse().ok()?, 1)),
+        }
+    };
+    let (a, b) = range(old)?;
+    let (c, d) = range(new)?;
+    Some((a, b, c, d))
+}
+
+pub fn parse_diff(diff: &str) -> DiffInfo {
+    let mut info = DiffInfo::default();
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    // Position and remaining line counts of the hunk being read.
+    let (mut old_line, mut new_line) = (0u32, 0u32);
+    let (mut old_left, mut new_left) = (0u32, 0u32);
+    let mut file_recorded = false;
+    for line in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            // Inside a hunk, so "--- x" is a removed line, not a header.
+            match line.as_bytes().first() {
+                Some(b'+') => {
+                    if let Some(p) = &new_path {
+                        info.valid.insert((p.clone(), Side::Right, new_line));
+                    }
+                    new_line += 1;
+                    new_left = new_left.saturating_sub(1);
+                }
+                Some(b'-') => {
+                    if let Some(p) = &old_path {
+                        info.valid.insert((p.clone(), Side::Left, old_line));
+                    }
+                    old_line += 1;
+                    old_left = old_left.saturating_sub(1);
+                }
+                Some(b'\\') => {}
+                _ => {
+                    // Context line (an empty line is a context line whose space was trimmed).
+                    if let Some(p) = &old_path {
+                        info.valid.insert((p.clone(), Side::Left, old_line));
+                    }
+                    if let Some(p) = &new_path {
+                        info.valid.insert((p.clone(), Side::Right, new_line));
+                    }
+                    old_line += 1;
+                    new_line += 1;
+                    old_left = old_left.saturating_sub(1);
+                    new_left = new_left.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            old_path = None;
+            new_path = None;
+            file_recorded = false;
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            old_path = clean_path(p);
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            new_path = clean_path(p);
+        } else if let Some(p) = line.strip_prefix("rename from ") {
+            old_path = clean_path(p);
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            new_path = clean_path(p);
+        } else if let Some(h) = line.strip_prefix("@@ -")
+            && let Some((a, b, c, d)) = parse_hunk_header(h)
+        {
+            (old_line, old_left, new_line, new_left) = (a, b, c, d);
+            if !file_recorded {
+                file_recorded = true;
+                if let Some(p) = new_path.clone().or_else(|| old_path.clone()) {
+                    info.files.push(p);
+                }
+            }
+        }
+    }
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(i: &DiffInfo, p: &str, s: Side, l: u32) -> bool {
+        i.contains(p, s, l)
+    }
+
+    #[test]
+    fn modified_file_with_two_hunks() {
+        let d = "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n\
+@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -10,2 +10,3 @@ fn f()\n j\n+new\n k\n";
+        let i = parse_diff(d);
+        assert_eq!(i.files, ["x.rs"]);
+        for l in 1..=3 {
+            assert!(has(&i, "x.rs", Side::Right, l));
+            assert!(has(&i, "x.rs", Side::Left, l));
+        }
+        assert!(has(&i, "x.rs", Side::Right, 11));
+        assert!(has(&i, "x.rs", Side::Right, 12));
+        assert!(!has(&i, "x.rs", Side::Left, 12));
+        assert!(!has(&i, "x.rs", Side::Right, 4));
+        assert!(!has(&i, "x.rs", Side::Right, 9));
+    }
+
+    #[test]
+    fn new_file_is_right_only() {
+        let d = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n";
+        let i = parse_diff(d);
+        assert_eq!(i.files, ["n.txt"]);
+        assert!(has(&i, "n.txt", Side::Right, 1) && has(&i, "n.txt", Side::Right, 2));
+        assert!(!has(&i, "n.txt", Side::Right, 3));
+        assert!(!has(&i, "n.txt", Side::Left, 1));
+    }
+
+    #[test]
+    fn deleted_file_is_left_only() {
+        let d = "diff --git a/d.txt b/d.txt\ndeleted file mode 100644\n--- a/d.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+        let i = parse_diff(d);
+        assert_eq!(i.files, ["d.txt"]);
+        assert!(has(&i, "d.txt", Side::Left, 2));
+        assert!(!has(&i, "d.txt", Side::Right, 1));
+    }
+
+    #[test]
+    fn rename_with_edit_uses_each_path_per_side() {
+        let d = "diff --git a/old.rs b/new.rs\nsimilarity index 80%\nrename from old.rs\nrename to new.rs\n--- a/old.rs\n+++ b/new.rs\n@@ -1,2 +1,2 @@\n-x\n+y\n z\n";
+        let i = parse_diff(d);
+        assert_eq!(i.files, ["new.rs"]);
+        assert!(has(&i, "old.rs", Side::Left, 1));
+        assert!(has(&i, "new.rs", Side::Right, 1));
+        assert!(has(&i, "new.rs", Side::Right, 2));
+        assert!(!has(&i, "new.rs", Side::Left, 1));
+        assert!(!has(&i, "old.rs", Side::Right, 1));
+    }
+
+    #[test]
+    fn pure_rename_and_binary_have_no_lines() {
+        let d = "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\ndiff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n";
+        let i = parse_diff(d);
+        assert!(i.valid.is_empty());
+        assert_eq!(i.files.len(), 0);
+    }
+
+    #[test]
+    fn no_newline_marker_does_not_shift_lines() {
+        let d = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n";
+        let i = parse_diff(d);
+        assert!(has(&i, "f", Side::Right, 2));
+        assert!(has(&i, "f", Side::Left, 2));
+        assert!(!has(&i, "f", Side::Right, 3));
+        assert!(!has(&i, "f", Side::Left, 3));
+    }
+
+    #[test]
+    fn removed_line_that_looks_like_a_header_is_not_a_header() {
+        // The removed line is "-- x" so the diff line is "--- x".
+        let d =
+            "diff --git a/s.sql b/s.sql\n--- a/s.sql\n+++ b/s.sql\n@@ -1,2 +1,1 @@\n--- x\n y\n";
+        let i = parse_diff(d);
+        assert!(has(&i, "s.sql", Side::Left, 1));
+        assert!(has(&i, "s.sql", Side::Left, 2));
+        assert!(has(&i, "s.sql", Side::Right, 1));
+        assert!(!has(&i, "x", Side::Left, 1));
+    }
+
+    #[test]
+    fn default_hunk_counts_are_one() {
+        let d = "diff --git a/o b/o\n--- a/o\n+++ b/o\n@@ -3 +3 @@\n-a\n+b\n";
+        let i = parse_diff(d);
+        assert!(has(&i, "o", Side::Left, 3) && has(&i, "o", Side::Right, 3));
+    }
+}
