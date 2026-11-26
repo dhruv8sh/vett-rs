@@ -193,6 +193,71 @@ pub fn classify_failure(stderr: &str) -> PortError {
     }
 }
 
+/// Like [`classify_failure`], but also reads GitHub's JSON error body from `stdout`, which
+/// `gh api` prints on failure: HTTP 422 (validation failed, e.g. a comment on a line that
+/// is not part of the diff) becomes `Invalid` carrying GitHub's explanation.
+pub fn classify_output_failure(stderr: &str, stdout: &str) -> PortError {
+    if stderr.to_lowercase().contains("http 422") {
+        let detail = github_error_detail(stdout).unwrap_or_else(|| first_line(stderr.trim()));
+        return PortError::new(
+            PortErrorKind::Invalid,
+            format!("GitHub rejected the request: {detail}"),
+        )
+        .with_hint(
+            "fix the draft (a comment's line must be part of the pull request diff) and try again",
+        );
+    }
+    classify_failure(stderr)
+}
+
+/// `message` plus each entry of `errors` (strings or objects with a `message`) of GitHub's
+/// error JSON.
+fn github_error_detail(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let mut parts = Vec::new();
+    if let Some(message) = value.get("message").and_then(|m| m.as_str()) {
+        parts.push(message.to_string());
+    }
+    if let Some(errors) = value.get("errors").and_then(|e| e.as_array()) {
+        for error in errors {
+            let text = error.as_str().map(str::to_string).or_else(|| {
+                error
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            });
+            parts.extend(text);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// Whether a failed `gh api` POST may nevertheless have created the resource: the server
+/// failed after (or while) handling it, or the connection broke mid-request. Definite
+/// refusals (4xx, DNS failure, connection refused) are not ambiguous.
+pub fn post_may_have_succeeded(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    let server_error = ["http 500", "http 502", "http 503", "http 504", "http 52"]
+        .iter()
+        .any(|n| lower.contains(n));
+    server_error
+        || [
+            "timeout",
+            "timed out",
+            "connection reset",
+            "broken pipe",
+            "unexpected eof",
+            "tls",
+            "i/o",
+        ]
+        .iter()
+        .any(|n| lower.contains(n))
+}
+
 fn first_line(text: &str) -> String {
     text.lines()
         .next()

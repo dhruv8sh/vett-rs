@@ -98,13 +98,15 @@ pub trait Vcs: Send + Sync {
     -> Result<(), PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
-    /// Fetches pull request `number` from `origin` into `refs/trd/review/<id>/head` and its
+    /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the
+    /// remote `origin` when none does) into `refs/trd/review/<id>/head` and its
     /// base branch into `refs/trd/review/<id>/base` (refs private to review `id`, so
     /// concurrent reviews never share a moving ref); returns both commit SHAs. `Invalid` when
     /// `base_ref` starts with `-`. Callers serialize git operations per repository.
     async fn fetch_pr(
         &self,
         root: &Path,
+        repo: &RepoSlug,
         id: ReviewId,
         number: u64,
         base_ref: &str,

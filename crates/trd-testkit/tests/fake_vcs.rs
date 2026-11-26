@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use trd_core::project::RepoSlug;
 
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ports::Vcs;
@@ -61,15 +62,24 @@ async fn fake_vcs_fetches_prs_and_adds_detached_worktrees() {
     let wt = Path::new("/data/reviews/1/wt");
     let id = trd_core::ids::ReviewId(uuid::Uuid::from_u128(1));
     assert_eq!(
-        vcs.fetch_pr(root, id, 7, "main").await.unwrap_err().kind,
+        vcs.fetch_pr(root, &RepoSlug::new("acme", "widget"), id, 7, "main")
+            .await
+            .unwrap_err()
+            .kind,
         PortErrorKind::NotFound
     );
     assert_eq!(
-        vcs.fetch_pr(root, id, 7, "-x").await.unwrap_err().kind,
+        vcs.fetch_pr(root, &RepoSlug::new("acme", "widget"), id, 7, "-x")
+            .await
+            .unwrap_err()
+            .kind,
         PortErrorKind::Invalid
     );
     vcs.set_pr_head("/src/widget", 7, "abc123");
-    let fetched = vcs.fetch_pr(root, id, 7, "main").await.unwrap();
+    let fetched = vcs
+        .fetch_pr(root, &RepoSlug::new("acme", "widget"), id, 7, "main")
+        .await
+        .unwrap();
     assert_eq!(fetched.head, "abc123");
     assert_eq!(fetched.base, "base-of-abc123");
     assert_eq!(

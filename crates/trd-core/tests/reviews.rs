@@ -954,3 +954,27 @@ async fn a_failed_bulk_start_names_the_reviews_already_queued() {
     let err = h.start(&[2]).await.unwrap_err().to_string();
     assert!(!err.contains("queued"), "{err}");
 }
+
+#[tokio::test]
+async fn post_needs_a_summary_unless_approving() {
+    let h = harness(1).await;
+    let run = drafted(&h, 8).await;
+    let mut empty = draft();
+    empty.summary = "  \n".into();
+    for verdict in [Verdict::RequestChanges, Verdict::Comment] {
+        empty.verdict = verdict;
+        h.reviews.edit_draft(run.id, empty.clone()).await.unwrap();
+        let err = h.reviews.post(run.id, false).await.unwrap_err();
+        let CoreError::Invalid { message, .. } = err else {
+            panic!("expected Invalid, got {err:?}");
+        };
+        assert!(message.contains("summary"), "{message}");
+        assert_eq!(h.forge.posted().len(), 0, "nothing reached the forge");
+    }
+    empty.verdict = Verdict::Approve;
+    h.reviews.edit_draft(run.id, empty).await.unwrap();
+    assert_eq!(
+        h.reviews.post(run.id, false).await.unwrap().state,
+        ReviewState::Posted
+    );
+}

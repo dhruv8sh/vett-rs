@@ -292,6 +292,10 @@ async fn removal_works_through_a_symlink_or_non_canonical_path() {
 
 /// `(tmp, clone, pr_head)`: a bare "origin" with `main` and a GitHub-style
 /// `refs/pull/1/head` (one commit ahead of main), and a clone of it.
+fn widget() -> RepoSlug {
+    RepoSlug::new("acme", "widget")
+}
+
 fn rid(n: u128) -> ReviewId {
     format!("00000000-0000-7000-8000-{n:012}").parse().unwrap()
 }
@@ -338,18 +342,25 @@ async fn fetch_pr_and_review_in_a_detached_worktree() {
     let base = git_out(&root, &["rev-parse", "origin/main"])
         .trim()
         .to_string();
-    let fetched = vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap();
+    let fetched = vcs
+        .fetch_pr(&root, &widget(), rid(1), 1, "main")
+        .await
+        .unwrap();
     assert_eq!(
         (fetched.head.as_str(), fetched.base.as_str()),
         (head.as_str(), base.as_str())
     );
     // Idempotent; a second review of the same PR has its own refs.
     assert_eq!(
-        vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap(),
+        vcs.fetch_pr(&root, &widget(), rid(1), 1, "main")
+            .await
+            .unwrap(),
         fetched
     );
     assert_eq!(
-        vcs.fetch_pr(&root, rid(2), 1, "main").await.unwrap(),
+        vcs.fetch_pr(&root, &widget(), rid(2), 1, "main")
+            .await
+            .unwrap(),
         fetched
     );
     let refs = git_out(&root, &["for-each-ref", "--format=%(refname)", "refs/trd/"]);
@@ -407,13 +418,19 @@ async fn fetch_pr_rejects_bad_bases_and_missing_pulls() {
     let (_tmp, root, _head) = repo_with_pull();
     let vcs = GitVcs::new("git");
     for base in ["--upload-pack=x", "-x", "a b", "a..b", ""] {
-        let err = vcs.fetch_pr(&root, rid(1), 1, base).await.unwrap_err();
+        let err = vcs
+            .fetch_pr(&root, &widget(), rid(1), 1, base)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Invalid, "{base:?}");
     }
-    let err = vcs.fetch_pr(&root, rid(1), 99, "main").await.unwrap_err();
+    let err = vcs
+        .fetch_pr(&root, &widget(), rid(1), 99, "main")
+        .await
+        .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
     let err = vcs
-        .fetch_pr(&root, rid(1), 1, "no-such-branch")
+        .fetch_pr(&root, &widget(), rid(1), 1, "no-such-branch")
         .await
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
@@ -439,7 +456,9 @@ async fn detached_worktree_refuses_bad_input() {
         PortErrorKind::NotFound
     );
     assert!(!wt.exists());
-    vcs.fetch_pr(&root, rid(1), 1, "main").await.unwrap();
+    vcs.fetch_pr(&root, &widget(), rid(1), 1, "main")
+        .await
+        .unwrap();
     vcs.add_detached_worktree(&root, &wt, &head).await.unwrap();
     assert_eq!(
         vcs.add_detached_worktree(&root, &wt, &head)
@@ -448,4 +467,52 @@ async fn detached_worktree_refuses_bad_input() {
             .kind,
         PortErrorKind::Conflict
     );
+}
+
+#[tokio::test]
+async fn fetch_uses_the_remote_that_names_the_repository() {
+    // origin is a fork without the PR; `upstream` is acme/widget and holds refs/pull/1/head.
+    let (tmp, root, head) = repo_with_pull();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let upstream = base.join("origin.git");
+    let fork = base.join("fork.git");
+    std::fs::create_dir(&fork).unwrap();
+    git(&fork, &["init", "-q", "--bare", "-b", "main"]);
+    git(&root, &["push", "-q", fork.to_str().unwrap(), "main"]);
+    git(&root, &["remote", "rename", "origin", "upstream"]);
+    git(&root, &["remote", "add", "origin", fork.to_str().unwrap()]);
+    let vcs = GitVcs::new("git");
+
+    // `upstream` has a GitHub URL (rewritten to the local bare repository for the fetch);
+    // origin's URL names no GitHub repository.
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "upstream",
+            "git@github.com:Acme/Widget.git",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", upstream.display()),
+            "git@github.com:Acme/Widget.git",
+        ],
+    );
+    let fetched = vcs
+        .fetch_pr(&root, &widget(), rid(1), 1, "main")
+        .await
+        .unwrap();
+    assert_eq!(fetched.head, head);
+
+    // With no matching remote it falls back to origin (the fork), which has no PR ref.
+    let other = RepoSlug::new("someone", "else");
+    let err = vcs
+        .fetch_pr(&root, &other, rid(2), 1, "main")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
 }

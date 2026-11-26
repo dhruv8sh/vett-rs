@@ -394,4 +394,93 @@ mod reviews {
         let gh = fake_gh(dir.path(), "echo '{\"headRefOid\":\"cafe\"}'");
         assert_eq!(GhForge::new(gh).pr_head(&repo(), 1).await.unwrap(), "cafe");
     }
+
+    #[test]
+    fn http_422_is_invalid_with_githubs_explanation() {
+        let stdout = r#"{"message":"Unprocessable Entity","errors":["Line must be part of the diff",{"message":"path is invalid"}]}"#;
+        let err = trd_forge_gh::parse::classify_output_failure(
+            "gh: Validation Failed (HTTP 422)",
+            stdout,
+        );
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(
+            err.message.contains("Line must be part of the diff"),
+            "{err:?}"
+        );
+        assert!(err.message.contains("path is invalid"), "{err:?}");
+        // Without a body it still says why it failed.
+        let err =
+            trd_forge_gh::parse::classify_output_failure("gh: Validation Failed (HTTP 422)", "");
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(err.message.contains("HTTP 422"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn post_422_is_invalid_and_definite() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            "echo '{\"message\":\"Validation Failed\",\"errors\":[\"Line must be part of the diff\"]}'\necho 'gh: Validation Failed (HTTP 422)' >&2\nexit 1",
+        );
+        let err = GhForge::new(gh)
+            .post_review(&repo(), 31, &review())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(
+            err.message.contains("Line must be part of the diff"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_post_may_already_be_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "cat > /dev/null\nsleep 5");
+        let err = GhForge::new(gh)
+            .with_post_timeout(std::time::Duration::from_millis(200))
+            .post_review(&repo(), 31, &review())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.message.contains("may already be posted"), "{err:?}");
+        assert!(err.hint.unwrap().contains("github.com/acme/widget/pull/31"),);
+    }
+
+    #[tokio::test]
+    async fn post_failures_that_may_have_reached_github_are_flagged() {
+        for (stderr, ambiguous) in [
+            ("gh: Bad Gateway (HTTP 502)", true),
+            ("read tcp: connection reset by peer", true),
+            ("gh: Not Found (HTTP 404)", false),
+            ("gh: Forbidden (HTTP 403)", false),
+            ("could not resolve host", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(
+                dir.path(),
+                &format!("cat > /dev/null\necho '{stderr}' >&2\nexit 1"),
+            );
+            let err = GhForge::new(gh)
+                .post_review(&repo(), 31, &review())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.message.contains("may already be posted"),
+                ambiguous,
+                "{stderr}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_success_response_may_already_be_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "cat > /dev/null\necho 'not json'");
+        let err = GhForge::new(gh)
+            .post_review(&repo(), 31, &review())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("may already be posted"), "{err:?}");
+    }
 }

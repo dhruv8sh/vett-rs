@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ids::ReviewId;
 use trd_core::ports::Vcs;
+use trd_core::project::RepoSlug;
 use trd_core::review::FetchedPr;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use trd_proc::{Cmd, ProcOutput};
@@ -52,19 +53,46 @@ impl GitVcs {
         args: &[&str],
         timeout: Duration,
     ) -> Result<ProcOutput, PortError> {
-        GIT_REPO_ENV
+        let mut cmd = GIT_REPO_ENV
             .iter()
             .fold(Cmd::new(&self.bin), Cmd::env_remove)
             // Messages such as "is dirty" are matched in English.
             .env("LC_ALL", "C")
             .env("LANG", "C")
-            .arg("-C")
+            // A daemon must never wait for a password or passphrase.
+            .env("GIT_TERMINAL_PROMPT", "0");
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            cmd = cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        cmd.arg("-C")
             .arg(dir)
             .args(args)
             .timeout(timeout)
             .missing_hint(MISSING_HINT)
             .output()
             .await
+    }
+
+    /// The remote whose URL names `repo` (`origin` first), else `origin`.
+    async fn remote_for(&self, root: &Path, repo: &RepoSlug) -> Result<String, PortError> {
+        let list = self.git(root, &["remote"]).await?;
+        let mut names: Vec<&str> = list.stdout.lines().map(str::trim).collect();
+        names.retain(|n| !n.is_empty());
+        names.sort_by_key(|n| *n != "origin");
+        for name in names {
+            // The configured URL, not `get-url`, which expands `insteadOf` rewrites.
+            let key = format!("remote.{name}.url");
+            let url = self.git(root, &["config", "--get", &key]).await?;
+            if url.success()
+                && parse::parse_github_remote(url.stdout.trim()).is_some_and(|r| {
+                    r.owner.eq_ignore_ascii_case(&repo.owner)
+                        && r.name.eq_ignore_ascii_case(&repo.name)
+                })
+            {
+                return Ok(name.to_string());
+            }
+        }
+        Ok("origin".to_string())
     }
 
     async fn resolve_commit(&self, root: &Path, name: &str) -> Result<String, PortError> {
@@ -294,6 +322,7 @@ impl Vcs for GitVcs {
     async fn fetch_pr(
         &self,
         root: &Path,
+        repo: &RepoSlug,
         id: ReviewId,
         number: u64,
         base_ref: &str,
@@ -321,6 +350,7 @@ impl Vcs for GitVcs {
         let base_ref_name = format!("refs/trd/review/{id}/base");
         let pr_spec = format!("+refs/pull/{number}/head:{head_ref}");
         let base_spec = format!("+{full_base}:{base_ref_name}");
+        let remote = self.remote_for(root, repo).await?;
         let out = self
             .git_timeout(
                 root,
@@ -328,7 +358,7 @@ impl Vcs for GitVcs {
                     "fetch",
                     "--quiet",
                     "--no-tags",
-                    "origin",
+                    &remote,
                     &pr_spec,
                     &base_spec,
                 ],

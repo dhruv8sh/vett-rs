@@ -27,7 +27,7 @@ use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
     Effort, FetchedPr, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest,
-    ReviewRun, ReviewSpec, ReviewState, StartedReview,
+    ReviewRun, ReviewSpec, ReviewState, StartedReview, Verdict,
 };
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
@@ -406,7 +406,7 @@ impl ReviewService {
         let fetched = {
             let _git = git.lock().await;
             self.vcs
-                .fetch_pr(&root, run.id, run.number, &run.base_ref)
+                .fetch_pr(&root, &run.repo, run.id, run.number, &run.base_ref)
                 .await
         };
         let outcome = match fetched {
@@ -423,8 +423,10 @@ impl ReviewService {
     }
 
     fn git_lock(&self, root: &std::path::Path) -> Arc<futures::lock::Mutex<()>> {
+        // Spellings of one repository (symlinks) share a lock.
+        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut locks = self.git_locks.lock().expect("git lock table poisoned");
-        Arc::clone(locks.entry(root.to_path_buf()).or_default())
+        Arc::clone(locks.entry(key).or_default())
     }
 
     async fn review_fetched(
@@ -685,6 +687,21 @@ impl ReviewService {
             message: format!("review {} has no draft", run.id),
             hint: None,
         })?;
+        if draft.verdict != Verdict::Approve && draft.summary.trim().is_empty() {
+            return Err(CoreError::Invalid {
+                message: format!(
+                    "GitHub needs a summary to post a review that {}",
+                    if draft.verdict == Verdict::RequestChanges {
+                        "requests changes"
+                    } else {
+                        "only comments"
+                    }
+                ),
+                hint: Some(
+                    "write a summary (or choose the approve verdict), then post again".to_string(),
+                ),
+            });
+        }
         let head = self.forge.pr_head(&run.repo, run.number).await?;
         if head != run.head_sha && !allow_stale {
             return Err(CoreError::Conflict {

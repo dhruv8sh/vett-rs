@@ -616,6 +616,7 @@ impl Vcs for FakeVcs {
     async fn fetch_pr(
         &self,
         root: &Path,
+        _repo: &RepoSlug,
         _id: ReviewId,
         number: u64,
         base_ref: &str,
