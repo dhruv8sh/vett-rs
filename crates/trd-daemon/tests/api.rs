@@ -1046,3 +1046,17 @@ async fn builds_belong_to_the_registered_project_containing_cwd() {
     let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
     assert_eq!(projects.as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn responses_carry_the_daemon_version() {
+    let h = harness();
+    for uri in ["/v1/health", "/v1/no-such-route"] {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers().get("x-trd-version").unwrap(),
+            trd_api::VERSION,
+            "{uri}"
+        );
+    }
+}

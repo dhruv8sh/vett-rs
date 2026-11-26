@@ -8,6 +8,7 @@ mod cli;
 mod commands;
 mod ctx;
 mod output;
+mod version;
 
 use std::process::ExitCode;
 

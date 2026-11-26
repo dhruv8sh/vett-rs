@@ -61,6 +61,7 @@ pub struct Client {
     autostart: Option<Autostart>,
     connect_timeout: Duration,
     response_timeout: Duration,
+    daemon_version: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Client {
@@ -70,6 +71,7 @@ impl Client {
             autostart: None,
             connect_timeout: CONNECT_TIMEOUT,
             response_timeout: RESPONSE_TIMEOUT,
+            daemon_version: std::sync::Arc::default(),
         }
     }
 
@@ -216,10 +218,29 @@ impl Client {
         let request = builder
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        sender
+        let response = sender
             .send_request(request)
             .await
-            .map_err(|e| self.unavailable(e))
+            .map_err(|e| self.unavailable(e))?;
+        if let Some(v) = response
+            .headers()
+            .get("x-trd-version")
+            .and_then(|v| v.to_str().ok())
+        {
+            *self
+                .daemon_version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v.to_string());
+        }
+        Ok(response)
+    }
+
+    /// The version the daemon reported on the last response, if any.
+    pub fn daemon_version(&self) -> Option<String> {
+        self.daemon_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {

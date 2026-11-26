@@ -16,7 +16,8 @@ pub type CmdResult = Result<(), ErrorBody>;
 
 pub async fn dispatch(cli: Cli) -> CmdResult {
     let ctx = Ctx::new(cli.json)?;
-    match cli.command {
+    let check_version = !matches!(cli.command, Command::Daemon(_));
+    let result = match cli.command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
         Command::Status => status::run(&ctx).await,
         Command::Project { command } => project::run(&ctx, command).await,
@@ -25,7 +26,11 @@ pub async fn dispatch(cli: Cli) -> CmdResult {
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Build { command } => build::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
+    };
+    if check_version {
+        crate::version::check(&ctx).await;
     }
+    result
 }
 
 pub fn cwd() -> Result<std::path::PathBuf, ErrorBody> {

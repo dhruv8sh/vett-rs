@@ -42,6 +42,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::BUILD_LOG, get(builds::log))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::map_response(add_version_header))
         .with_state(state)
 }
 
@@ -92,4 +93,12 @@ pub(crate) async fn resolve_scope(
             Ok(Scope::All)
         }
     }
+}
+
+async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        "x-trd-version",
+        axum::http::HeaderValue::from_static(trd_api::VERSION),
+    );
+    response
 }
