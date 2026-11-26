@@ -139,7 +139,7 @@ impl Cmd {
         for (key, value) in &self.env {
             cmd.env(key, value);
         }
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = spawn_retrying(&mut cmd).await.map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 let err = PortError::new(
                     PortErrorKind::Missing,
@@ -172,6 +172,22 @@ impl Cmd {
                 PortErrorKind::Unavailable,
                 format!("`{name}` timed out after {}s", self.timeout.as_secs_f32()),
             )),
+        }
+    }
+}
+
+/// Spawns `cmd`, retrying briefly while the executable is busy (ETXTBSY): a program that
+/// was just written can stay "busy" while another thread's fork still holds the write
+/// handle it inherited, until that child execs.
+async fn spawn_retrying(cmd: &mut tokio::process::Command) -> io::Result<tokio::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => return other,
         }
     }
 }

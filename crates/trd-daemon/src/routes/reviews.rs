@@ -173,15 +173,34 @@ pub async fn log(
 
 /// A project by name, id or root path, or else by its `owner/name` repository (matched
 /// case-insensitively, like GitHub does; the first by name when several share it).
+/// A project by name, id or root, else by its `owner/repo` slug. A slug that several
+/// projects share is `Invalid`, naming them.
 async fn find_project(s: &AppState, selector: &str) -> Result<Project, ApiError> {
     match s.projects.find(selector).await {
         Err(CoreError::NotFound { what }) => {
-            let mut projects = s.projects.list().await?;
-            projects.sort_by(|a, b| a.name.cmp(&b.name));
-            projects
+            let mut matches: Vec<Project> = s
+                .projects
+                .list()
+                .await?
                 .into_iter()
-                .find(|p| p.repo.to_string().eq_ignore_ascii_case(selector))
-                .ok_or_else(|| ApiError::from(CoreError::NotFound { what }))
+                .filter(|p| p.repo.to_string().eq_ignore_ascii_case(selector))
+                .collect();
+            matches.sort_by(|a, b| a.name.cmp(&b.name));
+            match matches.len() {
+                0 => Err(CoreError::NotFound { what }.into()),
+                1 => Ok(matches.remove(0)),
+                _ => {
+                    let names: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+                    Err(CoreError::Invalid {
+                        message: format!(
+                            "{selector} is registered as several projects: {}",
+                            names.join(", ")
+                        ),
+                        hint: Some("name the project instead".to_string()),
+                    }
+                    .into())
+                }
+            }
         }
         other => Ok(other?),
     }

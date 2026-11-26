@@ -135,8 +135,8 @@ fn classifies_failures() {
 }
 
 /// Writes the script to a temp name, closes it, sets the mode, then renames it into
-/// place. Writing `gh` directly and executing it right away can fail with ETXTBSY on
-/// Linux when another test thread forks while the write handle is still open.
+/// place. Executing it right away can still fail with ETXTBSY on Linux while another test
+/// thread's fork holds the inherited write handle; `trd_proc` retries the spawn then.
 fn fake_gh(dir: &Path, body: &str) -> PathBuf {
     let tmp = dir.join("gh.tmp");
     let path = dir.join("gh");

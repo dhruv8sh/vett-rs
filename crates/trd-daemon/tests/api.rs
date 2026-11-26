@@ -1436,6 +1436,25 @@ async fn review_starts_are_validated() {
 }
 
 #[tokio::test]
+async fn a_repository_registered_twice_is_ambiguous_by_slug() {
+    let h = harness();
+    let first = h.register("/src/widget", "acme/widget").await;
+    let second = h.register("/src/widget-2", "acme/widget").await;
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "acme/widget", "number": 7 }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let message = err["error"]["message"].as_str().unwrap();
+    for p in [first, second] {
+        assert!(message.contains(p["name"].as_str().unwrap()), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn pending_reviews_start_every_old_enough_request() {
     let h = harness();
     h.with_review_request().await;
