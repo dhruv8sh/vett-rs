@@ -109,7 +109,9 @@ pub trait BuildRunner: Send + Sync {
 #[async_trait]
 pub trait BuildStore: Send + Sync {
     async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError>;
-    /// Replaces the row with `job.id`; returns whether it existed.
+    /// Updates only the changeable fields of the row with `job.id`: `priority`, `state`,
+    /// `started_at`, `finished_at`, `exit_code` and `reason`. The rest (command, cwd, requester,
+    /// `queued_at`, log, ...) is immutable and ignored. Returns whether the row existed.
     async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError>;
     async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError>;
     /// Newest `queued_at` first, at most `limit`; every state when `states` is empty.

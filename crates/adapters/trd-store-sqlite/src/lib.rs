@@ -8,10 +8,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use trd_core::Timestamp;
+use trd_core::build::{BuildJob, BuildPriority, BuildState};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, EventKind, NewEvent};
-use trd_core::ids::{ProjectId, TaskId};
-use trd_core::ports::{Store, TaskStore};
+use trd_core::ids::{BuildJobId, ProjectId, TaskId};
+use trd_core::ports::{BuildStore, Store, TaskStore};
 use trd_core::project::{Project, RepoSlug};
 use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
 
@@ -51,6 +52,25 @@ CREATE TABLE tasks (
     updated_at  TEXT NOT NULL,
     UNIQUE (project_id, slug)
 );
+",
+    r"
+CREATE TABLE builds (
+    id           TEXT PRIMARY KEY,
+    project_id   TEXT,
+    task_id      TEXT,
+    command      TEXT NOT NULL,
+    cwd          TEXT NOT NULL,
+    priority     TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    queued_at    TEXT NOT NULL,
+    started_at   TEXT,
+    finished_at  TEXT,
+    exit_code    INTEGER,
+    reason       TEXT,
+    log          TEXT NOT NULL
+);
+CREATE INDEX builds_by_state ON builds (state, queued_at);
 ",
 ];
 
@@ -485,6 +505,168 @@ impl TaskStore for SqliteStore {
                 .query_map([project.map(|p| p.to_string())], raw_task)
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(RawTask::into_task))
+                .collect()
+        })
+        .await
+    }
+}
+
+const BUILD_COLUMNS: &str = "id, project_id, task_id, command, cwd, priority, state, \
+                             requested_by, queued_at, started_at, finished_at, exit_code, \
+                             reason, log";
+
+/// Fixed-width (nine fractional digits) so the text sorts like the instant it names.
+fn build_ts(t: Timestamp) -> String {
+    format!("{t:.9}")
+}
+
+fn path_text(p: &Path, what: &str) -> Result<String, PortError> {
+    p.to_str().map(str::to_string).ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Invalid,
+            format!("{what} path is not valid UTF-8"),
+        )
+    })
+}
+
+fn opt_ts(s: Option<String>) -> Result<Option<Timestamp>, PortError> {
+    s.map(|v| v.parse::<Timestamp>().map_err(corrupt))
+        .transpose()
+}
+
+fn build_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BuildJob, PortError>> {
+    let id: String = row.get(0)?;
+    let project: Option<String> = row.get(1)?;
+    let task: Option<String> = row.get(2)?;
+    let command: String = row.get(3)?;
+    let cwd: String = row.get(4)?;
+    let priority: String = row.get(5)?;
+    let state: String = row.get(6)?;
+    let requested_by: String = row.get(7)?;
+    let queued_at: String = row.get(8)?;
+    let started_at: Option<String> = row.get(9)?;
+    let finished_at: Option<String> = row.get(10)?;
+    let exit_code: Option<i32> = row.get(11)?;
+    let reason: Option<String> = row.get(12)?;
+    let log: String = row.get(13)?;
+    Ok((|| {
+        Ok(BuildJob {
+            id: id.parse::<BuildJobId>().map_err(corrupt)?,
+            project: project
+                .map(|p| p.parse::<ProjectId>().map_err(corrupt))
+                .transpose()?,
+            task: task
+                .map(|t| t.parse::<TaskId>().map_err(corrupt))
+                .transpose()?,
+            command,
+            cwd: PathBuf::from(cwd),
+            priority: BuildPriority::parse(&priority)
+                .ok_or_else(|| corrupt(format!("build priority {priority}")))?,
+            state: BuildState::parse(&state)
+                .ok_or_else(|| corrupt(format!("build state {state}")))?,
+            requested_by,
+            queued_at: queued_at.parse::<Timestamp>().map_err(corrupt)?,
+            started_at: opt_ts(started_at)?,
+            finished_at: opt_ts(finished_at)?,
+            exit_code,
+            reason,
+            log: PathBuf::from(log),
+        })
+    })())
+}
+
+#[async_trait]
+impl BuildStore for SqliteStore {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError> {
+        let j = job.clone();
+        self.call(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO builds ({BUILD_COLUMNS}) VALUES \
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                ),
+                params![
+                    j.id.to_string(),
+                    j.project.map(|p| p.to_string()),
+                    j.task.map(|t| t.to_string()),
+                    j.command,
+                    path_text(&j.cwd, "build directory")?,
+                    j.priority.as_str(),
+                    j.state.as_str(),
+                    j.requested_by,
+                    build_ts(j.queued_at),
+                    j.started_at.map(build_ts),
+                    j.finished_at.map(build_ts),
+                    j.exit_code,
+                    j.reason,
+                    path_text(&j.log, "log")?,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError> {
+        let j = job.clone();
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE builds SET priority = ?2, state = ?3, started_at = ?4, \
+                 finished_at = ?5, exit_code = ?6, reason = ?7 WHERE id = ?1",
+                params![
+                    j.id.to_string(),
+                    j.priority.as_str(),
+                    j.state.as_str(),
+                    j.started_at.map(build_ts),
+                    j.finished_at.map(build_ts),
+                    j.exit_code,
+                    j.reason,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?
+                > 0)
+        })
+        .await
+    }
+
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("SELECT {BUILD_COLUMNS} FROM builds WHERE id = ?1"),
+                [id.to_string()],
+                build_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError> {
+        let states: Vec<&'static str> = states.iter().map(|s| s.as_str()).collect();
+        self.call(move |c| {
+            let filter = if states.is_empty() {
+                String::new()
+            } else {
+                let marks = vec!["?"; states.len()].join(", ");
+                format!("WHERE state IN ({marks})")
+            };
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {BUILD_COLUMNS} FROM builds {filter} \
+                     ORDER BY queued_at DESC, id DESC LIMIT {limit}"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(states.iter()), build_row)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
                 .collect()
         })
         .await

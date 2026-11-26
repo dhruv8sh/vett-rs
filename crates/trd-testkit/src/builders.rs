@@ -96,3 +96,23 @@ pub fn task(n: u128, project: &Project, slug: &str) -> trd_core::task::Task {
         updated_at: ts("2026-11-26T12:00:00Z"),
     }
 }
+
+pub fn build_job(n: u128, command: &str, queued: &str) -> trd_core::build::BuildJob {
+    use trd_core::build::{BuildJob, BuildPriority, BuildState};
+    BuildJob {
+        id: trd_core::ids::BuildJobId(Uuid::from_u128(n)),
+        project: None,
+        task: None,
+        command: command.to_string(),
+        cwd: PathBuf::from("/src/widget"),
+        priority: BuildPriority::Interactive,
+        state: BuildState::Queued,
+        requested_by: "octocat".to_string(),
+        queued_at: ts(queued),
+        started_at: None,
+        finished_at: None,
+        exit_code: None,
+        reason: None,
+        log: PathBuf::from(format!("/logs/{n}.log")),
+    }
+}

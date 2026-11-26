@@ -1,16 +1,19 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jiff::SignedDuration;
 use trd_core::Timestamp;
+use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{Issue, ListQuery, PullRequest};
-use trd_core::ids::{ProjectId, TaskId};
-use trd_core::ports::{Clock, Forge, IdGen, Publisher, Store, TaskStore, Vcs};
+use trd_core::ids::{BuildJobId, ProjectId, TaskId};
+use trd_core::ports::{
+    BuildRunner, BuildStore, Clock, Forge, IdGen, Publisher, Store, SystemLoad, TaskStore, Vcs,
+};
 use trd_core::project::{Project, RepoSlug};
 use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
@@ -72,6 +75,7 @@ pub struct MemStore {
     projects: Mutex<Vec<Project>>,
     events: Mutex<Vec<Event>>,
     tasks: Mutex<Vec<Task>>,
+    builds: Mutex<Vec<BuildJob>>,
 }
 
 #[async_trait]
@@ -436,5 +440,154 @@ impl Vcs for FakeVcs {
             list.retain(|b| b != branch);
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BuildStore for MemStore {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError> {
+        let mut builds = self.builds.lock().unwrap();
+        if builds.iter().any(|b| b.id == job.id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "build id already used",
+            ));
+        }
+        builds.push(job.clone());
+        Ok(())
+    }
+
+    /// Copies only the changeable fields, like the SQLite `UPDATE`.
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError> {
+        let mut builds = self.builds.lock().unwrap();
+        match builds.iter_mut().find(|b| b.id == job.id) {
+            Some(stored) => {
+                stored.priority = job.priority;
+                stored.state = job.state;
+                stored.started_at = job.started_at;
+                stored.finished_at = job.finished_at;
+                stored.exit_code = job.exit_code;
+                stored.reason.clone_from(&job.reason);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError> {
+        Ok(self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.id == id)
+            .cloned())
+    }
+
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError> {
+        let mut out: Vec<BuildJob> = self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| states.is_empty() || states.contains(&b.state))
+            .cloned()
+            .collect();
+        out.sort_by_key(|b| std::cmp::Reverse((b.queued_at, b.id.0)));
+        out.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(out)
+    }
+}
+
+type Running = Vec<(String, futures::channel::oneshot::Sender<BuildOutcome>)>;
+
+/// A `BuildRunner` the test drives: builds run until `finish` or `cancel`.
+#[derive(Default)]
+pub struct FakeRunner {
+    running: Arc<Mutex<Running>>,
+    started: Mutex<Vec<String>>,
+    fail_next: Mutex<Option<PortError>>,
+}
+
+impl FakeRunner {
+    /// Commands in start order (failed starts are not recorded).
+    pub fn started(&self) -> Vec<String> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// Ends the oldest running build with this command. Panics if none is running.
+    pub fn finish(&self, command: &str, outcome: BuildOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(c, _)| c == command)
+            .unwrap_or_else(|| panic!("`{command}` is not running"));
+        let (_, tx) = running.remove(index);
+        let _ = tx.send(outcome);
+    }
+
+    /// The next `start` fails with this error.
+    pub fn fail_next_start(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+#[async_trait]
+impl BuildRunner for FakeRunner {
+    async fn start(
+        &self,
+        command: &str,
+        _cwd: &Path,
+        _log: &Path,
+    ) -> Result<StartedBuild, PortError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.started.lock().unwrap().push(command.to_string());
+        self.running.lock().unwrap().push((command.to_string(), tx));
+        let running = self.running.clone();
+        let cancel_command = command.to_string();
+        Ok(StartedBuild {
+            // Tests use distinct commands, so the command identifies the build.
+            cancel: Box::new(move || {
+                let mut running = running.lock().unwrap();
+                if let Some(i) = running.iter().position(|(c, _)| *c == cancel_command) {
+                    let (_, tx) = running.remove(i);
+                    let _ = tx.send(BuildOutcome::Cancelled);
+                }
+            }),
+            done: Box::pin(async move {
+                rx.await
+                    .unwrap_or_else(|_| BuildOutcome::Error("fake runner dropped".into()))
+            }),
+        })
+    }
+}
+
+pub struct FakeLoad(Mutex<LoadSnapshot>);
+
+impl FakeLoad {
+    /// 16 CPUs, load 0.0, 64 GiB free.
+    pub fn idle() -> Self {
+        Self(Mutex::new(LoadSnapshot {
+            cpus: 16,
+            load1: 0.0,
+            free_mem: 64 * 1024 * 1024 * 1024,
+        }))
+    }
+
+    pub fn set(&self, snapshot: LoadSnapshot) {
+        *self.0.lock().unwrap() = snapshot;
+    }
+}
+
+impl SystemLoad for FakeLoad {
+    fn snapshot(&self) -> LoadSnapshot {
+        self.0.lock().unwrap().clone()
     }
 }

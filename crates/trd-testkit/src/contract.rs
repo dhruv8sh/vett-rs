@@ -4,15 +4,16 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use trd_core::build::{BuildPriority, BuildState};
 use trd_core::error::PortErrorKind;
 use trd_core::event::{EventKind, NewEvent};
 use trd_core::ids::ProjectId;
-use trd_core::ports::{Store, TaskStore};
+use trd_core::ports::{BuildStore, Store, TaskStore};
 use trd_core::project::Project;
 use trd_core::task::{TaskOwner, TaskStatus};
 use uuid::Uuid;
 
-use crate::builders::{project, task, ts};
+use crate::builders::{build_job, project, task, ts};
 
 pub async fn store_contract(make: impl Fn() -> Arc<dyn Store>) {
     projects_round_trip(&*make()).await;
@@ -193,4 +194,90 @@ async fn projects_with_tasks_cannot_be_deleted<S: Store + TaskStore>(store: &S) 
     let err = store.delete_project(widget.id).await.unwrap_err();
     assert_eq!(err.kind, PortErrorKind::Conflict);
     assert!(store.get_project(widget.id).await.unwrap().is_some());
+}
+
+/// Behaviour every `BuildStore` must have. `make` returns an empty store.
+pub async fn build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Arc<S>) {
+    let store = make();
+    let mut a = build_job(1, "make a", "2026-11-26T12:00:00Z");
+    a.project = Some(ProjectId(Uuid::from_u128(7)));
+    a.task = Some(trd_core::ids::TaskId(Uuid::from_u128(8)));
+    a.priority = BuildPriority::Background;
+    let b = build_job(2, "make b", "2026-11-26T12:00:01Z");
+    let c = build_job(3, "make c", "2026-11-26T12:00:02Z");
+    for job in [&a, &b, &c] {
+        store.insert_build(job).await.unwrap();
+    }
+    assert_eq!(store.get_build(a.id).await.unwrap(), Some(a.clone()));
+    let dup = store.insert_build(&a).await.unwrap_err();
+    assert_eq!(dup.kind, PortErrorKind::Conflict);
+
+    let all: Vec<_> = store
+        .list_builds(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(all, vec![c.id, b.id, a.id], "newest first");
+    assert_eq!(store.list_builds(&[], 2).await.unwrap().len(), 2);
+
+    let mut done = b.clone();
+    done.state = BuildState::Failed;
+    done.started_at = Some(ts("2026-11-26T12:00:05Z"));
+    done.finished_at = Some(ts("2026-11-26T12:00:09Z"));
+    done.exit_code = Some(2);
+    done.reason = Some("why".into());
+    assert!(store.update_build(&done).await.unwrap());
+    assert_eq!(store.get_build(b.id).await.unwrap(), Some(done.clone()));
+
+    let queued: Vec<_> = store
+        .list_builds(&[BuildState::Queued], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(queued, vec![c.id, a.id]);
+    let finished = store
+        .list_builds(&[BuildState::Failed, BuildState::Succeeded], 10)
+        .await
+        .unwrap();
+    assert_eq!(finished, vec![done.clone()]);
+
+    let ghost = build_job(99, "x", "2026-11-26T12:00:00Z");
+    assert!(!store.update_build(&ghost).await.unwrap());
+
+    // Only the changeable fields are persisted by `update_build`.
+    let mut tampered = done.clone();
+    tampered.command = "rm -rf /".into();
+    tampered.requested_by = "mallory".into();
+    tampered.queued_at = ts("2030-01-01T00:00:00Z");
+    tampered.reason = Some("changed".into());
+    assert!(store.update_build(&tampered).await.unwrap());
+    let mut expected = done;
+    expected.reason = Some("changed".into());
+    assert_eq!(store.get_build(b.id).await.unwrap(), Some(expected));
+
+    ordering_within_one_second(&*make()).await;
+}
+
+/// Builds queued in the same second, with and without fractions, sort by instant then id.
+async fn ordering_within_one_second<S: BuildStore>(store: &S) {
+    let whole = build_job(10, "w", "2026-11-26T12:00:00Z");
+    let half = build_job(11, "h", "2026-11-26T12:00:00.5Z");
+    let tenth = build_job(12, "t", "2026-11-26T12:00:00.1Z");
+    let tie = build_job(13, "tie", "2026-11-26T12:00:00.5Z");
+    for job in [&whole, &half, &tenth, &tie] {
+        store.insert_build(job).await.unwrap();
+    }
+    let order: Vec<_> = store
+        .list_builds(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(order, vec![tie.id, half.id, tenth.id, whole.id]);
+    assert_eq!(store.get_build(half.id).await.unwrap(), Some(half));
 }

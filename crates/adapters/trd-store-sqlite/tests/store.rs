@@ -66,3 +66,11 @@ async fn version_1_databases_are_migrated() {
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.list_tasks(None).await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn sqlite_store_satisfies_build_store_contract() {
+    trd_testkit::contract::build_store_contract(|| {
+        Arc::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
+}
