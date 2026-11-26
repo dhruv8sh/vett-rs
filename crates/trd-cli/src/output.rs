@@ -264,6 +264,78 @@ pub fn builds(json: bool, builds: &[trd_api::BuildDto]) {
     out!("{t}");
 }
 
+/// Seconds since an RFC 3339 timestamp, 0 when it is in the future or unparseable.
+fn age_secs(rfc3339: &str) -> u64 {
+    rfc3339.parse::<jiff::Timestamp>().map_or(0, |t| {
+        u64::try_from(jiff::Timestamp::now().as_second() - t.as_second()).unwrap_or(0)
+    })
+}
+
+pub fn review_requests(json: bool, list: &ListDto<trd_api::ReviewRequestDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No pull requests are waiting for your review.");
+    }
+    let mut t = table(&["#", "REPO", "TITLE", "AUTHOR", "AGE", "REVIEW"]);
+    for r in &list.items {
+        let title = if r.is_draft {
+            format!("{} (draft PR)", r.title)
+        } else {
+            r.title.clone()
+        };
+        let review = r.review.as_ref().map_or_else(
+            || "-".to_string(),
+            |x| format!("{} {}", x.state, x.short_id),
+        );
+        t.add_row(vec![
+            r.number.to_string(),
+            r.repo.clone(),
+            truncate(&title, 60),
+            r.author.clone(),
+            fmt_uptime(age_secs(&r.updated_at)),
+            review,
+        ]);
+    }
+    out!("{t}");
+}
+
+/// Reviews, for `list` and `start`. `existing` says which rows get a deduplicated note.
+pub fn reviews(
+    json: bool,
+    runs: &[trd_api::ReviewDto],
+    existing: impl Fn(&trd_api::ReviewDto) -> bool,
+) {
+    if json {
+        return print_json(runs);
+    }
+    if runs.is_empty() {
+        return out!("No reviews.");
+    }
+    let mut t = table(&["REVIEW", "PR", "STATE", "EFFORT", "QUEUED", "NOTE"]);
+    for r in runs {
+        let note = if existing(r) {
+            "deduplicated: already exists".to_string()
+        } else {
+            r.reason.clone().unwrap_or_default()
+        };
+        t.add_row(vec![
+            r.short_id.clone(),
+            format!("{}#{}", r.repo, r.number),
+            r.state.clone(),
+            r.effort.clone(),
+            r.queued_at
+                .get(..19)
+                .unwrap_or(&r.queued_at)
+                .replace('T', " "),
+            truncate(&note, 60),
+        ]);
+    }
+    out!("{t}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, truncate, write_outcome};

@@ -1566,6 +1566,7 @@ name = "trd-cli"
 version = "0.2.0"
 dependencies = [
  "assert_cmd",
+ "axum",
  "clap",
  "comfy-table",
  "dialoguer",
@@ -1575,11 +1576,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing-subscriber",
  "trd-api",
  "trd-client",
+ "trd-core",
  "trd-daemon",
  "trd-paths",
+ "trd-testkit",
  "which",
 ]
 

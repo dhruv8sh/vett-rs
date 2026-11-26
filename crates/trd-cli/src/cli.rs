@@ -41,6 +41,11 @@ pub enum Command {
         #[command(subcommand)]
         command: BuildCommand,
     },
+    /// Review pull requests with an agent, then edit and post the drafts
+    Review {
+        #[command(subcommand)]
+        command: ReviewCommand,
+    },
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
@@ -299,5 +304,175 @@ impl BuildPriorityArg {
             Self::Workflow => "workflow",
             Self::Background => "background",
         }
+    }
+}
+
+const REVIEW_KEY_HELP: &str = "Review id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)";
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    /// List pull requests that ask for your review
+    Requests {
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Start agent reviews of pull requests (each one produces a draft you can edit and post)
+    Start(ReviewStartArgs),
+    /// List reviews, newest first
+    List {
+        /// Only these states, comma-separated: queued, running, drafted, posted, failed, cancelled
+        #[arg(long, value_delimiter = ',')]
+        state: Vec<String>,
+        /// Maximum number of reviews
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
+    },
+    /// Show a review and its draft
+    Show {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Edit a draft as TOML in $VISUAL, $EDITOR or vi
+    Edit {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Post a drafted review to GitHub (asks first)
+    Post {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Post without asking (required when there is no terminal)
+        #[arg(long)]
+        yes: bool,
+        /// Post even if the pull request head moved since the draft
+        #[arg(long)]
+        allow_stale: bool,
+    },
+    /// Cancel a queued or running review, or discard a draft
+    Cancel {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Print a review's agent output
+    Log {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Keep printing until the review ends
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewStartArgs {
+    /// Pull requests: `N` (in --project, or the project of the current directory) or `owner/repo#N`
+    #[arg(
+        value_name = "PR",
+        conflicts_with = "pending",
+        required_unless_present = "pending"
+    )]
+    pub prs: Vec<String>,
+    /// Every pull request that asks for your review
+    #[arg(long)]
+    pub pending: bool,
+    /// With --pending: only pull requests not updated for this long (e.g. 30m, 4h, 2d)
+    #[arg(long, value_parser = parse_duration_secs, value_name = "AGE")]
+    pub older_than: Option<u64>,
+    /// How thorough the review is
+    #[arg(long, value_enum, default_value_t = EffortArg::Medium)]
+    pub effort: EffortArg,
+    /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EffortArg {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl EffortArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+/// `30m`, `4h`, `2d`, `1w` or `90s`: a whole number and a unit, as seconds.
+pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("`{text}` needs a unit: s, m, h, d or w (e.g. 4h)"))?;
+    let (digits, unit) = text.split_at(split);
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration like 30m, 4h or 2d"))?;
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => {
+            return Err(format!(
+                "unknown unit `{unit}` in `{text}`: use s, m, h, d or w"
+            ));
+        }
+    };
+    n.checked_mul(per)
+        .ok_or_else(|| format!("`{text}` is too long"))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, ReviewCommand, parse_duration_secs};
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_secs("30m"), Ok(1800));
+        assert_eq!(parse_duration_secs("4h"), Ok(14_400));
+        assert_eq!(parse_duration_secs("2d"), Ok(172_800));
+        assert_eq!(parse_duration_secs("90s"), Ok(90));
+        assert!(parse_duration_secs("4").is_err());
+        assert!(parse_duration_secs("h").is_err());
+        assert!(parse_duration_secs("4x").is_err());
+        assert!(parse_duration_secs("-4h").is_err());
+        assert!(parse_duration_secs("99999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn start_needs_prs_or_pending_but_not_both() {
+        assert!(Cli::try_parse_from(["trd", "review", "start"]).is_err());
+        assert!(Cli::try_parse_from(["trd", "review", "start", "5", "--pending"]).is_err());
+        let cli = Cli::try_parse_from([
+            "trd",
+            "review",
+            "start",
+            "--pending",
+            "--older-than",
+            "4h",
+            "--effort",
+            "high",
+        ])
+        .unwrap();
+        let Command::Review {
+            command: ReviewCommand::Start(args),
+        } = cli.command
+        else {
+            panic!("expected review start")
+        };
+        assert_eq!(args.older_than, Some(14_400));
+        assert!(args.pending);
     }
 }

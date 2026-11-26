@@ -3,6 +3,7 @@ pub mod daemon;
 mod events;
 mod list;
 mod project;
+mod review;
 pub mod setup;
 mod status;
 mod task;
@@ -25,6 +26,7 @@ pub async fn dispatch(cli: Cli) -> CmdResult {
         Command::Setup(args) => setup::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Build { command } => build::run(&ctx, command).await,
+        Command::Review { command } => review::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
     };
     if check_version {
