@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-agent-claude", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-agent-claude", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli", "crates/trd-tui"]
 
 [workspace.package]
 version = "0.2.0"
@@ -40,6 +40,7 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 comfy-table = "7"
+crossterm = { version = "0.29", features = ["event-stream"] }
 dialoguer = "0.11"
 directories = "6"
 futures = "0.3"
@@ -48,6 +49,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "0.2", features = ["serde"] }
 percent-encoding = "2"
+ratatui = "0.30"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }

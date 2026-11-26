@@ -1,0 +1,324 @@
+//! The async loop around the pure app: merges terminal input, a tick and the daemon event
+//! stream into [`Msg`]s, runs [`Effect`]s on spawned tasks, and draws after each message.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use futures::StreamExt;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use trd_api::{
+    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ListDto, ListParams,
+    PullRequestDto, ReviewListParams, ScopeParam, StateParam, StatusDto, TaskDto, TaskQuery,
+    routes,
+};
+use trd_client::{Client, ClientError, Since};
+
+use crate::app::{App, update};
+use crate::effect::Effect;
+use crate::msg::{Connection, Done, Loaded, Msg, Resource};
+use crate::terminal::TerminalGuard;
+use crate::ui;
+
+const TICK: Duration = Duration::from_millis(250);
+const SSE_FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Open PRs per project and list.
+const PR_LIMIT: u32 = 50;
+const BUILD_LIMIT: u32 = 50;
+const REVIEW_LIMIT: u32 = 100;
+
+/// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
+/// and always gives it back, on errors and panics too.
+pub async fn run(client: Client) -> anyhow::Result<()> {
+    let mut guard = TerminalGuard::new()?;
+    let (tx, mut rx) = unbounded_channel::<Msg>();
+    let sse = tokio::spawn(sse_loop(client.clone(), tx.clone()));
+    let result = event_loop(&mut guard, &client, &tx, &mut rx).await;
+    sse.abort();
+    drop(guard);
+    result
+}
+
+async fn event_loop(
+    guard: &mut TerminalGuard,
+    client: &Client,
+    tx: &UnboundedSender<Msg>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
+) -> anyhow::Result<()> {
+    let mut app = App::new(Instant::now(), jiff::Timestamp::now());
+    let mut keys = EventStream::new();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending = app.init();
+    loop {
+        for effect in std::mem::take(&mut pending) {
+            match effect {
+                Effect::Suspend { program, args, tag } => {
+                    // The key reader must not compete with the command for stdin.
+                    drop(keys);
+                    guard.suspend();
+                    let result = run_interactive(&program, &args).await;
+                    guard.resume()?;
+                    keys = EventStream::new();
+                    let _ = tx.send(Msg::Resumed { tag, result });
+                }
+                Effect::Edit {
+                    initial,
+                    suffix,
+                    tag,
+                } => {
+                    drop(keys);
+                    guard.suspend();
+                    let result = edit(&initial, &suffix).await;
+                    guard.resume()?;
+                    keys = EventStream::new();
+                    let _ = tx.send(Msg::Edited { tag, result });
+                }
+                other => spawn_effect(client.clone(), tx.clone(), other),
+            }
+        }
+        guard.terminal.draw(|frame| ui::draw(&app, frame))?;
+        let msg = tokio::select! {
+            input = keys.next() => match input {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Msg::Key(key),
+                Some(Ok(_)) => continue, // resize and the like: just redraw
+                Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),
+                None => return Ok(()),
+            },
+            _ = tick.tick() => Msg::Tick { now: Instant::now(), wall: jiff::Timestamp::now() },
+            Some(msg) = rx.recv() => msg,
+        };
+        pending = update(&mut app, msg);
+        if app.quit {
+            return Ok(());
+        }
+    }
+}
+
+fn error_text(e: &ClientError) -> String {
+    let body = e.body();
+    match body.hint {
+        Some(hint) => format!("{} ({hint})", body.message),
+        None => body.message,
+    }
+}
+
+fn spawn_effect(client: Client, tx: UnboundedSender<Msg>, effect: Effect) {
+    tokio::spawn(async move {
+        if let Some(msg) = execute(&client, effect).await {
+            let _ = tx.send(msg);
+        }
+    });
+}
+
+/// Runs one non-terminal effect and returns the message answering it, if any.
+async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
+    Some(match effect {
+        Effect::Fetch(resource) => match fetch(client, resource).await {
+            Ok(loaded) => Msg::Loaded(loaded),
+            Err(e) => Msg::FetchFailed {
+                resource,
+                error: error_text(&e),
+            },
+        },
+        Effect::FetchBuildLog { id, offset } => {
+            let params = BuildLogParams { offset, max: None };
+            match client
+                .get_query::<_, BuildLogDto>(&routes::build_log(&id), &params)
+                .await
+            {
+                Ok(chunk) => Msg::BuildLog { id, chunk },
+                Err(e) => Msg::BuildLogFailed {
+                    id,
+                    error: error_text(&e),
+                },
+            }
+        }
+        Effect::CancelBuild { id } => {
+            let req = CancelBuildReq {
+                reason: Some("cancelled from the TUI".to_string()),
+            };
+            match client
+                .post::<_, BuildDto>(&routes::build_cancel(&id), &req)
+                .await
+            {
+                Ok(build) => Msg::Done(Done::BuildCancelled(Box::new(build))),
+                Err(e) => Msg::Failed {
+                    what: "cannot cancel the build".to_string(),
+                    error: error_text(&e),
+                },
+            }
+        }
+        Effect::OpenUrl(url) => match open_url(&url).await {
+            Ok(()) => return None,
+            Err(error) => Msg::Failed {
+                what: format!("cannot open {url}"),
+                error,
+            },
+        },
+        Effect::Suspend { tag, .. } | Effect::Edit { tag, .. } => Msg::Failed {
+            what: format!("internal: {tag}"),
+            error: "terminal effects run on the main loop".to_string(),
+        },
+    })
+}
+
+async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientError> {
+    Ok(match resource {
+        Resource::Status => Loaded::Status(client.get::<StatusDto>(routes::STATUS).await?),
+        Resource::Builds => {
+            let params = BuildListParams {
+                all: true,
+                limit: BUILD_LIMIT,
+            };
+            Loaded::Builds(client.get_query(routes::BUILDS, &params).await?)
+        }
+        Resource::Reviews => {
+            let params = ReviewListParams {
+                state: None,
+                limit: REVIEW_LIMIT,
+            };
+            Loaded::Reviews(client.reviews(&params).await?)
+        }
+        Resource::Tasks => Loaded::Tasks(
+            client
+                .get_query::<_, Vec<TaskDto>>(routes::TASKS, &TaskQuery { project: None })
+                .await?,
+        ),
+        Resource::MyPrs => {
+            let params = ListParams {
+                scope: ScopeParam::All,
+                cwd: None,
+                state: StateParam::Open,
+                mine: true,
+                limit: PR_LIMIT,
+            };
+            Loaded::MyPrs(
+                client
+                    .get_query::<_, ListDto<PullRequestDto>>(routes::FORGE_PRS, &params)
+                    .await?,
+            )
+        }
+        Resource::ReviewRequests => Loaded::ReviewRequests(client.review_requests(None).await?),
+    })
+}
+
+/// Opens `url` in the desktop's browser, detached from the terminal. Waits only for the
+/// opener (which hands off to the browser and exits).
+async fn open_url(url: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = tokio::process::Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot run {opener}: {e}"))?;
+    match child.wait().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{opener} exited with {status}")),
+        Err(e) => Err(format!("{opener}: {e}")),
+    }
+}
+
+/// Runs a command on the real terminal (the TUI is suspended).
+async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
+    let status = tokio::process::Command::new(program)
+        .args(args)
+        .status()
+        .await
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
+}
+
+/// `$VISUAL`, else `$EDITOR`, else `vi`.
+fn editor() -> String {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string())
+}
+
+/// Edits `initial` in the user's editor (the TUI is suspended) and returns the result.
+async fn edit(initial: &str, suffix: &str) -> Result<String, String> {
+    let file = tempfile::Builder::new()
+        .prefix("trd-")
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| format!("cannot create a temporary file: {e}"))?;
+    std::fs::write(file.path(), initial)
+        .map_err(|e| format!("cannot write {}: {e}", file.path().display()))?;
+    let editor = editor();
+    // Through the shell so EDITOR may carry arguments (`code --wait`).
+    let script = format!("{editor} \"$1\"");
+    let path: &Path = file.path();
+    run_interactive_sh(&script, path)
+        .await
+        .map_err(|e| format!("editor `{editor}`: {e}"))?;
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+async fn run_interactive_sh(script: &str, arg: &Path) -> Result<(), String> {
+    let status = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(arg)
+        .status()
+        .await
+        .map_err(|e| format!("cannot run sh: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("exited with {status}"))
+    }
+}
+
+/// Follows the daemon's event stream, reconnecting with backoff whenever it ends, and
+/// reports the connection state. Ends when the app is gone.
+async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
+    let mut backoff = SSE_FIRST_BACKOFF;
+    loop {
+        let reason = match client.events(Since::Now).await {
+            Ok(mut stream) => {
+                if tx.send(Msg::Connection(Connection::Connected)).is_err() {
+                    return;
+                }
+                backoff = SSE_FIRST_BACKOFF;
+                let mut last_error = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(event) => {
+                            if tx.send(Msg::Event(event)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => last_error = Some(error_text(&e)),
+                    }
+                }
+                last_error.unwrap_or_else(|| "the daemon stopped".to_string())
+            }
+            Err(e) => error_text(&e),
+        };
+        if tx
+            .send(Msg::Connection(Connection::Disconnected { reason }))
+            .is_err()
+        {
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(SSE_MAX_BACKOFF);
+    }
+}

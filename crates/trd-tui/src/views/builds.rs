@@ -1,0 +1,497 @@
+//! Builds: the queue (running, then queued), recent finished builds, and the selected build's
+//! log tail, polled by offset while selected.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Stylize;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Cell, Paragraph};
+use trd_api::{BuildDto, BuildLogDto};
+
+use crate::app::{Action, App, Data};
+use crate::effect::Effect;
+use crate::fmt;
+use crate::msg::Resource;
+use crate::widgets::{ConfirmDialog, ListSelection, Nav, SelectableTable, TableRow};
+
+pub const SHOWN: &[Resource] = &[Resource::Builds];
+pub const KEYS: &[(&str, &str)] = &[("c", "cancel the selected build (asks first)")];
+
+/// Poll a running build's log this often.
+const LOG_POLL: Duration = Duration::from_secs(1);
+/// Keep at most this much of a log in memory (the tail).
+const LOG_KEEP: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+pub struct BuildsState {
+    /// Over [`ordered`]: queue rows first, then recent ones.
+    pub sel: ListSelection,
+    pub log: Option<LogTail>,
+}
+
+/// The tail of one build's log, read by offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogTail {
+    pub id: String,
+    pub offset: u64,
+    /// Raw log text (at most [`LOG_KEEP`] bytes of the end); sanitized when drawn.
+    pub text: String,
+    /// The build finished and the whole log has been read.
+    pub complete: bool,
+    pub inflight: bool,
+    pub last_poll: Option<Instant>,
+    /// The last chunk had data: there may be more right away.
+    pub more: bool,
+    pub error: Option<String>,
+}
+
+impl LogTail {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            offset: 0,
+            text: String::new(),
+            complete: false,
+            inflight: false,
+            last_poll: None,
+            more: false,
+            error: None,
+        }
+    }
+
+    fn append(&mut self, data: &str) {
+        self.text.push_str(data);
+        if self.text.len() > LOG_KEEP {
+            let cut = self.text.len() - LOG_KEEP;
+            // A newline byte is always a char boundary.
+            let start = self.text.as_bytes()[cut..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(self.text.len(), |i| cut + i + 1);
+            self.text.drain(..start);
+        }
+    }
+}
+
+fn is_active(b: &BuildDto) -> bool {
+    matches!(b.state.as_str(), "queued" | "running")
+}
+
+/// `(queue, recent)`: running then queued (oldest first), and finished builds newest first.
+pub fn split(data: &Data) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
+    let Some(builds) = &data.builds else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut queue: Vec<&BuildDto> = builds.iter().filter(|b| is_active(b)).collect();
+    queue.sort_by(|a, b| {
+        (a.state != "running", &a.queued_at).cmp(&(b.state != "running", &b.queued_at))
+    });
+    let recent = builds.iter().filter(|b| !is_active(b)).collect();
+    (queue, recent)
+}
+
+/// All rows in display order.
+pub fn ordered(data: &Data) -> Vec<&BuildDto> {
+    let (mut queue, recent) = split(data);
+    queue.extend(recent);
+    queue
+}
+
+pub fn selected(app: &App) -> Option<&BuildDto> {
+    let rows = ordered(&app.data);
+    let i = app.builds.sel.selected(rows.len())?;
+    rows.get(i).copied()
+}
+
+pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    match key.code {
+        KeyCode::Char('c') => {
+            let Some(build) = selected(app) else {
+                app.info("no build selected");
+                return Some(Vec::new());
+            };
+            if !is_active(build) {
+                let text = format!("build {} already {}", build.short_id, build.state);
+                app.info(text);
+                return Some(Vec::new());
+            }
+            let dialog = ConfirmDialog::new(
+                format!("Cancel build {}?", build.short_id),
+                vec![
+                    format!("command  {}", build.command),
+                    format!("state    {}", build.state),
+                    format!("cwd      {}", build.cwd),
+                ],
+            );
+            let id = build.id.clone();
+            app.confirm(dialog, Action::CancelBuild { id });
+            Some(Vec::new())
+        }
+        _ => None,
+    }
+}
+
+pub fn nav(app: &mut App, nav: Nav) {
+    let len = ordered(&app.data).len();
+    app.builds.sel.nav(nav, len);
+}
+
+pub fn on_loaded(app: &mut App) {
+    let len = ordered(&app.data).len();
+    app.builds.sel.clamp(len);
+}
+
+/// Follows the selection with the log tail and asks for the next chunk when due.
+pub fn poll(app: &mut App) -> Vec<Effect> {
+    let Some(build) = selected(app) else {
+        app.builds.log = None;
+        return Vec::new();
+    };
+    let id = build.id.clone();
+    let now = app.now;
+    let log = match &mut app.builds.log {
+        Some(log) if log.id == id => log,
+        slot => slot.insert(LogTail::new(&id)),
+    };
+    let due = log
+        .last_poll
+        .is_none_or(|at| log.more || now.saturating_duration_since(at) >= LOG_POLL);
+    if log.inflight || log.complete || !due {
+        return Vec::new();
+    }
+    log.inflight = true;
+    log.last_poll = Some(now);
+    vec![Effect::FetchBuildLog {
+        id,
+        offset: log.offset,
+    }]
+}
+
+pub fn on_log(app: &mut App, id: &str, chunk: &BuildLogDto) {
+    let Some(log) = app.builds.log.as_mut().filter(|l| l.id == id) else {
+        return;
+    };
+    log.inflight = false;
+    log.error = None;
+    if chunk.offset != log.offset {
+        return; // A stale answer; ask again from our offset.
+    }
+    log.append(&chunk.data);
+    log.offset = chunk.next_offset;
+    log.more = !chunk.data.is_empty();
+    log.complete = chunk.finished && chunk.data.is_empty();
+}
+
+pub fn on_log_failed(app: &mut App, id: &str, error: String) {
+    if let Some(log) = app.builds.log.as_mut().filter(|l| l.id == id) {
+        log.inflight = false;
+        log.more = false;
+        log.error = Some(error);
+    }
+}
+
+fn row<'a>(b: &'a BuildDto, app: &App) -> TableRow<'a> {
+    let when = b
+        .finished_at
+        .as_deref()
+        .or(b.started_at.as_deref())
+        .unwrap_or(&b.queued_at);
+    let state = match (b.state.as_str(), b.exit_code) {
+        ("failed", Some(code)) => format!("failed ({code})"),
+        (s, _) => s.to_string(),
+    };
+    let note = b.waiting.as_deref().or(b.reason.as_deref()).unwrap_or("");
+    TableRow::new(
+        b.id.clone(),
+        [
+            Cell::from(b.short_id.as_str()),
+            Cell::from(state).style(fmt::state_style(&b.state)),
+            Cell::from(b.project.as_deref().unwrap_or("-")),
+            Cell::from(b.command.as_str()),
+            Cell::from(fmt::age(when, app.wall)),
+            Cell::from(note).dim(),
+        ],
+    )
+}
+
+const HEADER: &[&str] = &["id", "state", "project", "command", "age", "note"];
+
+fn widths() -> Vec<Constraint> {
+    vec![
+        Constraint::Length(8),
+        Constraint::Length(12),
+        Constraint::Length(14),
+        Constraint::Fill(2),
+        Constraint::Length(5),
+        Constraint::Fill(1),
+    ]
+}
+
+pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
+    let (queue, recent) = split(&app.data);
+    let cursor = app.builds.sel.selected(queue.len() + recent.len());
+    let loading = app.data.builds.is_none();
+    let queue_h = u16::try_from(queue.len().clamp(1, 8)).unwrap_or(8) + 3;
+    let [top, middle, bottom] = Layout::vertical([
+        Constraint::Length(queue_h),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let queue_len = queue.len();
+    SelectableTable::new(
+        format!(" Queue ({queue_len}) "),
+        HEADER,
+        widths(),
+        queue.into_iter().map(|b| row(b, app)).collect(),
+    )
+    .cursor(cursor.filter(|c| *c < queue_len))
+    .empty(if loading {
+        "loading…"
+    } else {
+        "no queued or running builds"
+    })
+    .render(frame, top);
+    SelectableTable::new(
+        format!(" Recent ({}) ", recent.len()),
+        HEADER,
+        widths(),
+        recent.into_iter().map(|b| row(b, app)).collect(),
+    )
+    .cursor(cursor.and_then(|c| c.checked_sub(queue_len)))
+    .empty(if loading {
+        "loading…"
+    } else {
+        "no finished builds"
+    })
+    .render(frame, middle);
+    draw_log(app, frame, bottom);
+}
+
+fn draw_log(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(log) = &app.builds.log else {
+        frame.render_widget(
+            Paragraph::new("select a build to see its log".dim())
+                .block(Block::bordered().title(" Log ")),
+            area,
+        );
+        return;
+    };
+    let short = log
+        .id
+        .get(log.id.len().saturating_sub(8)..)
+        .unwrap_or(&log.id);
+    let mut title = format!(" Log {short} ");
+    if log.complete {
+        title.push_str("(complete) ");
+    } else if log.inflight || log.last_poll.is_some() {
+        title.push_str("(following) ");
+    }
+    let height = usize::from(area.height.saturating_sub(2));
+    let clean = fmt::sanitize(&log.text);
+    let mut lines: Vec<Line> = fmt::tail_lines(&clean, height)
+        .into_iter()
+        .map(|l| Line::from(l.to_string()))
+        .collect();
+    if let Some(e) = &log.error {
+        lines.push(Line::from(format!("cannot read the log: {e}").red()));
+    } else if lines.is_empty() {
+        lines.push(
+            Line::from(if log.complete {
+                "(empty log)"
+            } else {
+                "(no output yet)"
+            })
+            .dim(),
+        );
+    }
+    let skip = lines.len().saturating_sub(height);
+    let lines = lines.split_off(skip);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(title)),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Modal, ViewId, update};
+    use crate::msg::{Done, Loaded, Msg};
+    use crate::testutil::*;
+    use crossterm::event::KeyCode;
+
+    fn on_builds() -> App {
+        let mut app = app();
+        update(&mut app, key('4'));
+        app
+    }
+
+    #[test]
+    fn queue_comes_first_running_before_queued() {
+        let app = on_builds();
+        let ids: Vec<&str> = ordered(&app.data)
+            .iter()
+            .map(|b| b.short_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["run00001", "que00002", "fin00003"]);
+    }
+
+    #[test]
+    fn selection_stays_in_bounds() {
+        let mut app = on_builds();
+        for _ in 0..10 {
+            update(&mut app, key('j'));
+        }
+        assert_eq!(app.builds.sel.cursor(), 2);
+        update(&mut app, key('g'));
+        assert_eq!(app.builds.sel.cursor(), 0);
+        update(&mut app, key('G'));
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::Builds(vec![build("a", "running")])),
+        );
+        assert_eq!(app.builds.sel.cursor(), 0);
+    }
+
+    #[test]
+    fn cancel_asks_first_and_y_cancels() {
+        let mut app = on_builds();
+        let fx = update(&mut app, key('c'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::CancelBuild { .. })));
+        let Some(Modal::Confirm { dialog, .. }) = &app.modal else {
+            panic!("no confirm dialog: {:?}", app.modal);
+        };
+        assert!(dialog.title.contains("run00001"));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::CancelBuild {
+            id: "build-run00001".into()
+        }));
+        assert_eq!(app.modal, None);
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::BuildCancelled(Box::new(build("run00001", "running")))),
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
+    }
+
+    #[test]
+    fn cancel_n_or_esc_does_nothing() {
+        for k in [key('n'), code(KeyCode::Esc)] {
+            let mut app = on_builds();
+            update(&mut app, key('c'));
+            let fx = update(&mut app, k);
+            assert!(!fx.iter().any(|e| matches!(e, Effect::CancelBuild { .. })));
+            assert_eq!(app.modal, None);
+            assert_eq!(app.view, ViewId::Builds);
+        }
+    }
+
+    #[test]
+    fn other_keys_keep_the_dialog_open() {
+        let mut app = on_builds();
+        update(&mut app, key('c'));
+        update(&mut app, key('j'));
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        assert_eq!(app.builds.sel.cursor(), 0);
+    }
+
+    #[test]
+    fn finished_builds_are_not_cancelled() {
+        let mut app = on_builds();
+        update(&mut app, key('G'));
+        update(&mut app, key('c'));
+        assert_eq!(app.modal, None);
+        assert!(app.status.unwrap().text.contains("already"));
+    }
+
+    #[test]
+    fn log_is_polled_by_offset_while_selected() {
+        let mut app = app();
+        let fx = update(&mut app, key('4'));
+        assert!(fx.contains(&Effect::FetchBuildLog {
+            id: "build-run00001".into(),
+            offset: 0
+        }));
+        // In flight: nothing more.
+        assert_eq!(tick(&mut app, Duration::from_secs(5)), vec![]);
+        let fx = update(
+            &mut app,
+            Msg::BuildLog {
+                id: "build-run00001".into(),
+                chunk: log_chunk(0, "hello\n", false),
+            },
+        );
+        assert!(fx.contains(&Effect::FetchBuildLog {
+            id: "build-run00001".into(),
+            offset: 6
+        }));
+        update(
+            &mut app,
+            Msg::BuildLog {
+                id: "build-run00001".into(),
+                chunk: log_chunk(6, "", false),
+            },
+        );
+        // Caught up: wait for the poll interval.
+        assert_eq!(update(&mut app, key('?')), vec![]);
+        update(&mut app, code(KeyCode::Esc));
+        let fx = tick(&mut app, LOG_POLL);
+        assert!(fx.contains(&Effect::FetchBuildLog {
+            id: "build-run00001".into(),
+            offset: 6
+        }));
+        update(
+            &mut app,
+            Msg::BuildLog {
+                id: "build-run00001".into(),
+                chunk: log_chunk(6, "", true),
+            },
+        );
+        assert!(app.builds.log.as_ref().unwrap().complete);
+        assert!(
+            tick(&mut app, LOG_POLL * 3)
+                .iter()
+                .all(|e| !matches!(e, Effect::FetchBuildLog { .. }))
+        );
+        // Moving the cursor follows another build from offset 0.
+        let fx = update(&mut app, key('j'));
+        assert!(fx.contains(&Effect::FetchBuildLog {
+            id: "build-que00002".into(),
+            offset: 0
+        }));
+    }
+
+    #[test]
+    fn renders_queue_recent_and_log() {
+        let mut app = on_builds();
+        update(
+            &mut app,
+            Msg::BuildLog {
+                id: "build-run00001".into(),
+                chunk: log_chunk(0, "compiling foo\n\u{1b}[32mok\u{1b}[0m\n", false),
+            },
+        );
+        let screen = render(&app, 110, 30);
+        assert!(screen.contains("Queue (2)"), "{screen}");
+        assert!(screen.contains("Recent (1)"));
+        assert!(screen.contains("run00001"));
+        assert!(screen.contains("failed (2)"));
+        assert!(screen.contains("cargo test"));
+        assert!(screen.contains("compiling foo"));
+        assert!(screen.contains("Log run00001"));
+        assert!(!screen.contains("[32m"));
+    }
+
+    #[test]
+    fn renders_the_cancel_dialog() {
+        let mut app = on_builds();
+        update(&mut app, key('c'));
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("Cancel build run00001?"), "{screen}");
+        assert!(screen.contains("confirm"));
+    }
+}

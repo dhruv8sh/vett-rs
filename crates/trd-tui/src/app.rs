@@ -1,0 +1,582 @@
+//! The pure application state and its transition function [`update`].
+//!
+//! Nothing here does I/O: input, time and daemon results arrive as [`Msg`]s, and everything
+//! the app wants done is returned as [`Effect`]s for the [runtime](crate::runtime).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use trd_api::{
+    BuildDto, EventDto, ListDto, PullRequestDto, ReviewDto, ReviewRequestDto, StatusDto, TaskDto,
+};
+
+use crate::effect::Effect;
+use crate::msg::{Connection, Done, Loaded, Msg, Resource};
+use crate::refresh::Refresh;
+use crate::views::{self, builds, prs, reviews, tasks};
+use crate::widgets::{ConfirmDialog, Nav, Picker};
+
+/// Events kept for the dashboard (newest first).
+pub const EVENT_HISTORY: usize = 50;
+const INFO_TTL: Duration = Duration::from_secs(6);
+const ERROR_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewId {
+    Dashboard,
+    Reviews,
+    Prs,
+    Builds,
+    Tasks,
+}
+
+impl ViewId {
+    /// In tab order; tab `n` (key `n`) is `ALL[n - 1]`.
+    pub const ALL: [ViewId; 5] = [
+        Self::Dashboard,
+        Self::Reviews,
+        Self::Prs,
+        Self::Builds,
+        Self::Tasks,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Reviews => "Reviews",
+            Self::Prs => "PRs",
+            Self::Builds => "Builds",
+            Self::Tasks => "Tasks",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
+    }
+
+    /// The view of number key `c` (`'1'..='5'`).
+    pub fn from_digit(c: char) -> Option<Self> {
+        let n = c.to_digit(10)? as usize;
+        Self::ALL.get(n.checked_sub(1)?).copied()
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// Everything fetched from the daemon; `None` until first loaded.
+#[derive(Debug, Clone, Default)]
+pub struct Data {
+    pub status: Option<StatusDto>,
+    /// Queued and running builds plus recent finished ones, newest first.
+    pub builds: Option<Vec<BuildDto>>,
+    /// Recent review runs (any state), newest first.
+    pub reviews: Option<Vec<ReviewDto>>,
+    pub tasks: Option<Vec<TaskDto>>,
+    pub my_prs: Option<ListDto<PullRequestDto>>,
+    pub review_requests: Option<ListDto<ReviewRequestDto>>,
+}
+
+impl Data {
+    fn store(&mut self, loaded: Loaded) {
+        match loaded {
+            Loaded::Status(v) => self.status = Some(v),
+            Loaded::Builds(v) => self.builds = Some(v),
+            Loaded::Reviews(v) => self.reviews = Some(v),
+            Loaded::Tasks(v) => self.tasks = Some(v),
+            Loaded::MyPrs(v) => self.my_prs = Some(v),
+            Loaded::ReviewRequests(v) => self.review_requests = Some(v),
+        }
+    }
+}
+
+/// Something the user confirmed in a dialog or chose in a picker. [`perform`] turns it into
+/// effects (or another modal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    CancelBuild { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modal {
+    Help,
+    /// `y` performs `on_yes`.
+    Confirm {
+        dialog: ConfirmDialog,
+        on_yes: Action,
+    },
+    /// `enter` performs `actions[chosen]` (one action per option).
+    Picker {
+        picker: Picker,
+        actions: Vec<Action>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+#[derive(Debug)]
+pub struct App {
+    pub view: ViewId,
+    pub data: Data,
+    pub prs: prs::PrsState,
+    pub builds: builds::BuildsState,
+    pub tasks: tasks::TasksState,
+    pub reviews: reviews::ReviewsState,
+    pub modal: Option<Modal>,
+    pub status: Option<StatusMessage>,
+    pub connection: Connection,
+    /// Daemon events seen, newest first (at most [`EVENT_HISTORY`]).
+    pub events: VecDeque<EventDto>,
+    pub refresh: Refresh,
+    /// Monotonic time of the last tick (for scheduling).
+    pub now: Instant,
+    /// Wall-clock time of the last tick (for ages).
+    pub wall: jiff::Timestamp,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(now: Instant, wall: jiff::Timestamp) -> Self {
+        Self {
+            view: ViewId::Dashboard,
+            data: Data::default(),
+            prs: prs::PrsState::default(),
+            builds: builds::BuildsState::default(),
+            tasks: tasks::TasksState::default(),
+            reviews: reviews::ReviewsState::default(),
+            modal: None,
+            status: None,
+            connection: Connection::Connecting,
+            events: VecDeque::new(),
+            refresh: Refresh::default(),
+            now,
+            wall,
+            quit: false,
+        }
+    }
+
+    /// The first fetches.
+    pub fn init(&mut self) -> Vec<Effect> {
+        poll(self)
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            error: false,
+            at: self.now,
+        });
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            error: true,
+            at: self.now,
+        });
+    }
+
+    /// Opens a confirm dialog that performs `on_yes` on `y`.
+    pub fn confirm(&mut self, dialog: ConfirmDialog, on_yes: Action) {
+        self.modal = Some(Modal::Confirm { dialog, on_yes });
+    }
+
+    /// Opens a picker; choosing option `i` performs `actions[i]`.
+    pub fn pick(&mut self, picker: Picker, actions: Vec<Action>) {
+        debug_assert_eq!(picker.options.len(), actions.len());
+        self.modal = Some(Modal::Picker { picker, actions });
+    }
+
+    /// Fetch `resources` now (those not already in flight).
+    pub fn request(&mut self, resources: &[Resource]) -> Vec<Effect> {
+        resources
+            .iter()
+            .filter(|r| self.refresh.request(**r, self.now))
+            .map(|r| Effect::Fetch(*r))
+            .collect()
+    }
+}
+
+/// Applies `msg` to `app` and returns what the runtime should do next.
+pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
+    let mut effects = handle(app, msg);
+    if !app.quit {
+        effects.extend(poll(app));
+    }
+    effects
+}
+
+fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
+    match msg {
+        Msg::Key(key) => on_key(app, key),
+        Msg::Tick { now, wall } => {
+            app.now = now;
+            app.wall = wall;
+            expire_status(app);
+            Vec::new()
+        }
+        Msg::Event(event) => {
+            for r in Resource::affected_by(&event.kind) {
+                app.refresh.mark_dirty(*r);
+            }
+            app.events.push_front(event);
+            app.events.truncate(EVENT_HISTORY);
+            Vec::new()
+        }
+        Msg::Connection(connection) => {
+            let was_down = matches!(app.connection, Connection::Disconnected { .. });
+            if connection == Connection::Connected && was_down {
+                // Events were missed while disconnected.
+                for r in Resource::ALL {
+                    app.refresh.mark_dirty(r);
+                }
+                app.info("daemon reconnected");
+            }
+            app.connection = connection;
+            Vec::new()
+        }
+        Msg::Loaded(loaded) => {
+            let resource = loaded.resource();
+            app.refresh.done(resource);
+            app.data.store(loaded);
+            views::on_loaded(app, resource);
+            Vec::new()
+        }
+        Msg::FetchFailed { resource, error } => {
+            app.refresh.done(resource);
+            app.error(format!("cannot load {}: {error}", resource.label()));
+            Vec::new()
+        }
+        Msg::BuildLog { id, chunk } => {
+            builds::on_log(app, &id, &chunk);
+            Vec::new()
+        }
+        Msg::BuildLogFailed { id, error } => {
+            builds::on_log_failed(app, &id, error);
+            Vec::new()
+        }
+        Msg::Done(done) => match done {
+            Done::BuildCancelled(build) => {
+                app.info(format!(
+                    "cancelling build {} ({})",
+                    build.short_id, build.command
+                ));
+                app.request(&[Resource::Builds, Resource::Status])
+            }
+        },
+        Msg::Failed { what, error } => {
+            app.error(format!("{what}: {error}"));
+            Vec::new()
+        }
+        Msg::Resumed { tag, result } => match result {
+            Ok(()) => views::on_resumed(app, &tag),
+            Err(e) => {
+                app.error(e);
+                Vec::new()
+            }
+        },
+        Msg::Edited { tag, result } => match result {
+            Ok(text) => views::on_edited(app, &tag, text),
+            Err(e) => {
+                app.error(e);
+                Vec::new()
+            }
+        },
+    }
+}
+
+/// Scheduled fetches and view polling (e.g. a log tail); runs after every message.
+fn poll(app: &mut App) -> Vec<Effect> {
+    let mut effects: Vec<Effect> = app
+        .refresh
+        .due(app.now, views::shown(app.view))
+        .into_iter()
+        .map(Effect::Fetch)
+        .collect();
+    effects.extend(views::poll(app));
+    effects
+}
+
+fn expire_status(app: &mut App) {
+    if let Some(s) = &app.status {
+        let ttl = if s.error { ERROR_TTL } else { INFO_TTL };
+        if app.now.saturating_duration_since(s.at) >= ttl {
+            app.status = None;
+        }
+    }
+}
+
+fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.quit = true;
+        return Vec::new();
+    }
+    if app.modal.is_some() {
+        return modal_key(app, key);
+    }
+    if let Some(effects) = views::on_key(app, key) {
+        return effects;
+    }
+    if let Some(nav) = nav_of(key) {
+        views::nav(app, nav);
+        return Vec::new();
+    }
+    match key.code {
+        KeyCode::Char('q') => app.quit = true,
+        KeyCode::Char('?') => app.modal = Some(Modal::Help),
+        KeyCode::Char('r') => {
+            let mut wanted = views::shown(app.view).to_vec();
+            wanted.push(Resource::Status);
+            let effects = app.request(&wanted);
+            app.info("refreshing…");
+            return effects;
+        }
+        KeyCode::Char(c @ '1'..='9') => {
+            if let Some(view) = ViewId::from_digit(c) {
+                app.view = view;
+            }
+        }
+        KeyCode::Tab => app.view = app.view.next(),
+        KeyCode::BackTab => app.view = app.view.prev(),
+        _ => {}
+    }
+    Vec::new()
+}
+
+/// The movement a key means in a list, if any.
+pub fn nav_of(key: KeyEvent) -> Option<Nav> {
+    Some(match key.code {
+        KeyCode::Char('j') | KeyCode::Down => Nav::Down,
+        KeyCode::Char('k') | KeyCode::Up => Nav::Up,
+        KeyCode::Char('g') | KeyCode::Home => Nav::Top,
+        KeyCode::Char('G') | KeyCode::End => Nav::Bottom,
+        KeyCode::PageUp => Nav::PageUp,
+        KeyCode::PageDown => Nav::PageDown,
+        _ => return None,
+    })
+}
+
+fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    let Some(modal) = app.modal.take() else {
+        return Vec::new();
+    };
+    match modal {
+        Modal::Help => Vec::new(),
+        Modal::Confirm { dialog, on_yes } => match key.code {
+            KeyCode::Char('y' | 'Y') => perform(app, on_yes),
+            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => Vec::new(),
+            _ => {
+                app.modal = Some(Modal::Confirm { dialog, on_yes });
+                Vec::new()
+            }
+        },
+        Modal::Picker {
+            mut picker,
+            mut actions,
+        } => match key.code {
+            KeyCode::Enter => match picker.chosen() {
+                Some(i) if i < actions.len() => perform(app, actions.swap_remove(i)),
+                _ => Vec::new(),
+            },
+            KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
+            _ => {
+                if let Some(nav) = nav_of(key) {
+                    picker.nav(nav);
+                }
+                app.modal = Some(Modal::Picker { picker, actions });
+                Vec::new()
+            }
+        },
+    }
+}
+
+/// Carries out a confirmed or picked [`Action`].
+pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::CancelBuild { id } => {
+            app.info("cancelling build…");
+            vec![Effect::CancelBuild { id }]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    #[test]
+    fn number_keys_and_tab_switch_views() {
+        let mut app = app();
+        update(&mut app, key('4'));
+        assert_eq!(app.view, ViewId::Builds);
+        update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Tasks);
+        update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Dashboard);
+        update(&mut app, code(KeyCode::BackTab));
+        assert_eq!(app.view, ViewId::Tasks);
+        update(&mut app, key('9'));
+        assert_eq!(app.view, ViewId::Tasks);
+        update(&mut app, key('2'));
+        assert_eq!(app.view, ViewId::Reviews);
+    }
+
+    #[test]
+    fn q_and_ctrl_c_quit() {
+        let mut app = app();
+        update(&mut app, key('q'));
+        assert!(app.quit);
+        let mut app = app_with_modal();
+        update(&mut app, ctrl('c'));
+        assert!(app.quit);
+    }
+
+    fn app_with_modal() -> App {
+        let mut app = app();
+        update(&mut app, key('?'));
+        assert_eq!(app.modal, Some(Modal::Help));
+        app
+    }
+
+    #[test]
+    fn help_closes_on_any_key_and_swallows_it() {
+        let mut app = app_with_modal();
+        update(&mut app, key('q'));
+        assert!(!app.quit);
+        assert_eq!(app.modal, None);
+    }
+
+    #[test]
+    fn init_fetches_local_data_but_not_github() {
+        let mut app = app_fresh();
+        let fx = app.init();
+        for r in [
+            Resource::Status,
+            Resource::Builds,
+            Resource::Reviews,
+            Resource::Tasks,
+        ] {
+            assert!(fx.contains(&Effect::Fetch(r)), "{r:?}");
+        }
+        assert!(!fx.contains(&Effect::Fetch(Resource::MyPrs)));
+    }
+
+    #[test]
+    fn switching_to_prs_fetches_github_data_once() {
+        let mut app = app();
+        let fx = update(&mut app, key('3'));
+        assert!(fx.contains(&Effect::Fetch(Resource::MyPrs)));
+        assert!(fx.contains(&Effect::Fetch(Resource::ReviewRequests)));
+        assert_eq!(update(&mut app, key('3')), vec![]);
+    }
+
+    #[test]
+    fn r_refetches_the_views_resources() {
+        let mut app = app();
+        update(&mut app, key('4'));
+        let fx = update(&mut app, key('r'));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)), "{fx:?}");
+        assert!(fx.contains(&Effect::Fetch(Resource::Status)));
+        // Still in flight: a second `r` waits for the answer, then refetches.
+        assert!(!update(&mut app, key('r')).contains(&Effect::Fetch(Resource::Builds)));
+        let fx = update(&mut app, Msg::Loaded(Loaded::Builds(vec![])));
+        assert!(fx.is_empty(), "gap not over yet: {fx:?}");
+        let fx = tick(&mut app, Duration::from_secs(2));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
+    }
+
+    #[test]
+    fn events_mark_affected_resources_for_refetch() {
+        let mut app = app();
+        assert_eq!(tick(&mut app, Duration::from_secs(2)), vec![]);
+        let fx = update(&mut app, Msg::Event(event(7, "build.started")));
+        assert_eq!(app.events.front().map(|e| e.seq), Some(7));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)), "{fx:?}");
+        assert!(fx.contains(&Effect::Fetch(Resource::Status)));
+        // A burst right after is coalesced until the gap has passed.
+        assert_eq!(
+            update(&mut app, Msg::Event(event(8, "build.succeeded"))),
+            vec![]
+        );
+        update(&mut app, Msg::Loaded(Loaded::Builds(vec![])));
+        assert_eq!(tick(&mut app, Duration::from_millis(100)), vec![]);
+        let fx = tick(&mut app, Duration::from_secs(1));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)), "{fx:?}");
+        assert!(!fx.contains(&Effect::Fetch(Resource::Tasks)));
+    }
+
+    #[test]
+    fn reconnect_refetches_everything() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Connection(Connection::Disconnected {
+                reason: "gone".into(),
+            }),
+        );
+        update(&mut app, Msg::Connection(Connection::Connected));
+        let fx = tick(&mut app, Duration::from_secs(2));
+        assert!(fx.contains(&Effect::Fetch(Resource::Tasks)));
+        assert_eq!(app.connection, Connection::Connected);
+    }
+
+    #[test]
+    fn fetch_errors_show_in_the_status_line_and_expire() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::FetchFailed {
+                resource: Resource::Tasks,
+                error: "boom".into(),
+            },
+        );
+        let status = app.status.clone().unwrap();
+        assert!(status.error);
+        assert!(status.text.contains("boom"));
+        tick(&mut app, ERROR_TTL);
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn picker_performs_the_chosen_action() {
+        let mut app = app();
+        app.pick(
+            Picker::new("pick", vec!["a".into(), "b".into()]),
+            vec![
+                Action::CancelBuild { id: "a".into() },
+                Action::CancelBuild { id: "b".into() },
+            ],
+        );
+        update(&mut app, key('j'));
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(fx.contains(&Effect::CancelBuild { id: "b".into() }));
+        assert_eq!(app.modal, None);
+    }
+
+    #[test]
+    fn edited_and_resumed_errors_are_reported() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Edited {
+                tag: "x".into(),
+                result: Err("editor exited with 1".into()),
+            },
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("editor"));
+    }
+}

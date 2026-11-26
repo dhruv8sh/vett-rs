@@ -1,0 +1,249 @@
+//! Fixtures and helpers for unit and rendering tests.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use trd_api::{
+    BuildDto, BuildLogDto, ErrorCode, EventDto, ListDto, PullRequestDto, ReviewDto, ReviewRefDto,
+    ReviewRequestDto, StatusDto, TaskDto, WarningDto,
+};
+
+use crate::app::{App, update};
+use crate::effect::Effect;
+use crate::msg::{Loaded, Msg};
+use crate::ui;
+
+pub const WALL: &str = "2026-11-26T12:00:00Z";
+
+/// An app whose first fetches all answered with the fixtures below, on the dashboard.
+pub fn app() -> App {
+    let mut app = app_fresh();
+    app.init();
+    for loaded in [
+        Loaded::Status(status()),
+        Loaded::Builds(builds()),
+        Loaded::Reviews(reviews()),
+        Loaded::Tasks(tasks()),
+    ] {
+        update(&mut app, Msg::Loaded(loaded));
+    }
+    app
+}
+
+/// An app before anything was fetched.
+pub fn app_fresh() -> App {
+    App::new(Instant::now(), WALL.parse().unwrap())
+}
+
+pub fn key(c: char) -> Msg {
+    code(KeyCode::Char(c))
+}
+
+pub fn code(code: KeyCode) -> Msg {
+    Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+pub fn ctrl(c: char) -> Msg {
+    Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+/// Advances the app's clock by `by`.
+pub fn tick(app: &mut App, by: Duration) -> Vec<Effect> {
+    let now = app.now + by;
+    let wall = app.wall;
+    update(app, Msg::Tick { now, wall })
+}
+
+/// The screen as text, one line per row.
+pub fn render(app: &App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| ui::draw(app, f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn status() -> StatusDto {
+    StatusDto {
+        version: "0.2.0".into(),
+        pid: 42,
+        started_at: "2026-11-26T10:00:00Z".into(),
+        uptime_secs: 7200,
+        projects: 1,
+        socket: "/run/trd.sock".into(),
+        builds_running: 1,
+        builds_queued: 1,
+        reviews_running: 1,
+        reviews_queued: 0,
+        reviews_drafted: 1,
+    }
+}
+
+pub fn build(short: &str, state: &str) -> BuildDto {
+    BuildDto {
+        id: format!("build-{short}"),
+        short_id: short.into(),
+        project: Some("trd".into()),
+        task: None,
+        command: "cargo test".into(),
+        cwd: "/src/trd".into(),
+        priority: "interactive".into(),
+        state: state.into(),
+        requested_by: "cli".into(),
+        queued_at: "2026-11-26T11:50:00Z".into(),
+        started_at: None,
+        finished_at: None,
+        exit_code: None,
+        reason: None,
+        log: format!("/logs/{short}.log"),
+        waiting: None,
+    }
+}
+
+/// Newest first, as the daemon lists them: a finished build, a queued one, a running one.
+pub fn builds() -> Vec<BuildDto> {
+    let mut failed = build("fin00003", "failed");
+    failed.exit_code = Some(2);
+    failed.finished_at = Some("2026-11-26T11:58:00Z".into());
+    let mut queued = build("que00002", "queued");
+    queued.queued_at = "2026-11-26T11:55:00Z".into();
+    queued.waiting = Some("waiting for a slot".into());
+    vec![failed, queued, build("run00001", "running")]
+}
+
+pub fn log_chunk(offset: u64, data: &str, finished: bool) -> BuildLogDto {
+    BuildLogDto {
+        offset,
+        next_offset: offset + data.len() as u64,
+        data: data.into(),
+        finished,
+        state: if finished { "succeeded" } else { "running" }.into(),
+    }
+}
+
+pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
+    ReviewDto {
+        id: format!("review-{short}"),
+        short_id: short.into(),
+        project: "trd".into(),
+        project_id: "p1".into(),
+        repo: repo.into(),
+        number,
+        title: format!("PR {number}"),
+        author: "alice".into(),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        base_ref: "main".into(),
+        head_sha: "abc".into(),
+        effort: "medium".into(),
+        state: state.into(),
+        reason: None,
+        queued_at: "2026-11-26T11:00:00Z".into(),
+        started_at: None,
+        finished_at: None,
+        posted_at: None,
+        log: String::new(),
+        draft: None,
+    }
+}
+
+pub fn reviews() -> Vec<ReviewDto> {
+    vec![
+        review("rev00001", "drafted", "o/b", 7),
+        review("rev00002", "running", "o/a", 3),
+        review("rev00003", "posted", "o/a", 1),
+    ]
+}
+
+pub fn task(slug: &str, status: &str) -> TaskDto {
+    TaskDto {
+        id: format!("task-{slug}"),
+        project: "trd".into(),
+        project_id: "p1".into(),
+        name: slug.into(),
+        slug: slug.into(),
+        kind: "dev".into(),
+        owner: None,
+        branch: format!("trd/{slug}"),
+        base: "main".into(),
+        worktree: format!("/wt/{slug}"),
+        owned_paths: vec![],
+        status: status.into(),
+        created_at: "2026-11-26T10:00:00Z".into(),
+        updated_at: "2026-11-26T10:00:00Z".into(),
+    }
+}
+
+pub fn tasks() -> Vec<TaskDto> {
+    vec![task("fix-login", "in_progress"), task("docs", "planned")]
+}
+
+pub fn my_prs() -> ListDto<PullRequestDto> {
+    ListDto {
+        items: vec![PullRequestDto {
+            repo: "o/a".into(),
+            number: 1,
+            title: "Add a thing".into(),
+            author: "me".into(),
+            state: trd_api::ItemStateDto::Open,
+            draft: false,
+            url: "https://github.com/o/a/pull/1".into(),
+            head_ref: "add-thing".into(),
+            updated_at: "2026-11-26T11:00:00Z".into(),
+        }],
+        warnings: vec![],
+    }
+}
+
+pub fn request(repo: &str, number: u64, title: &str) -> ReviewRequestDto {
+    ReviewRequestDto {
+        project: "trd".into(),
+        project_id: "p1".into(),
+        repo: repo.into(),
+        number,
+        title: title.into(),
+        author: "bob".into(),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        base_ref: "main".into(),
+        head_ref: "fix".into(),
+        head_sha: "abc".into(),
+        updated_at: "2026-11-25T12:00:00Z".into(),
+        is_draft: false,
+        review: None,
+    }
+}
+
+pub fn requests() -> ListDto<ReviewRequestDto> {
+    let mut first = request("o/b", 7, "Fix the bug");
+    first.review = Some(ReviewRefDto {
+        id: "review-rev00001".into(),
+        short_id: "rev00001".into(),
+        state: "drafted".into(),
+    });
+    ListDto {
+        items: vec![first, request("o/b", 8, "Another one")],
+        warnings: vec![WarningDto {
+            repo: "o/c".into(),
+            code: ErrorCode::Unavailable,
+            message: "gh failed".into(),
+            hint: None,
+        }],
+    }
+}
+
+pub fn event(seq: u64, kind: &str) -> EventDto {
+    EventDto {
+        seq,
+        at: "2026-11-26T11:59:00Z".into(),
+        kind: kind.into(),
+        project: Some("trd".into()),
+        payload: serde_json::json!({}),
+    }
+}
