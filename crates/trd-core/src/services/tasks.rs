@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, PortError};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, IdGen, Store, TaskStore, Vcs};
@@ -57,6 +57,11 @@ impl TaskService {
         }
     }
 
+    /// Creates the branch, worktree and row, then emits `worktree.created` and `task.created`.
+    ///
+    /// A failure before the row is inserted is rolled back completely. An `Err` returned after
+    /// the row was inserted (event emission failed) means the task, branch and worktree all
+    /// exist; retrying the same name then returns `Conflict`.
     pub async fn create(&self, new: NewTask) -> CoreResult<Task> {
         let project = self.project(new.project).await?;
         let slug = slugify(&new.name)?;
@@ -105,7 +110,8 @@ impl TaskService {
         self.emit(
             EventKind::TaskCreated,
             &task,
-            serde_json::to_value(&task).unwrap_or_default(),
+            serde_json::to_value(&task)
+                .map_err(|e| PortError::internal(format!("serializing task: {e}")))?,
         )
         .await?;
         Ok(task)
@@ -166,7 +172,11 @@ impl TaskService {
                 .remove_worktree(&project.root, &task.worktree, force)
                 .await?;
         }
-        self.tasks.update_task(&task).await?;
+        if !self.tasks.update_task(&task).await? {
+            return Err(CoreError::NotFound {
+                what: format!("task {id}"),
+            });
+        }
         self.emit(
             EventKind::TaskUpdated,
             &task,

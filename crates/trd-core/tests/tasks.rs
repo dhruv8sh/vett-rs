@@ -254,3 +254,52 @@ async fn abandon_keeps_or_removes_the_worktree_and_keeps_the_branch() {
         ]
     );
 }
+
+/// A store whose task update finds no row, as if it was deleted after the task was read.
+struct VanishingTasks(Arc<MemStore>);
+
+#[async_trait::async_trait]
+impl TaskStore for VanishingTasks {
+    async fn insert_task(&self, t: &trd_core::task::Task) -> Result<(), PortError> {
+        self.0.insert_task(t).await
+    }
+    async fn update_task(&self, _: &trd_core::task::Task) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    async fn get_task(
+        &self,
+        id: trd_core::ids::TaskId,
+    ) -> Result<Option<trd_core::task::Task>, PortError> {
+        self.0.get_task(id).await
+    }
+    async fn list_tasks(
+        &self,
+        p: Option<ProjectId>,
+    ) -> Result<Vec<trd_core::task::Task>, PortError> {
+        self.0.list_tasks(p).await
+    }
+}
+
+#[tokio::test]
+async fn abandon_of_a_vanished_row_is_not_found() {
+    let h = harness().await;
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let tasks = TaskService::new(
+        h.store.clone(),
+        Arc::new(VanishingTasks(h.store.clone())),
+        h.vcs.clone(),
+        clock.clone(),
+        Arc::new(SeqIds::default()),
+        Arc::new(EventLog::new(h.store.clone(), clock, publisher.clone())),
+        PathBuf::from("/data/worktrees"),
+    );
+    let task = tasks.create(new(h.widget, "gone")).await.unwrap();
+    let err = tasks.abandon(task.id, false, false).await.unwrap_err();
+    assert!(matches!(err, CoreError::NotFound { .. }), "{err:?}");
+    assert_eq!(
+        publisher.events().len(),
+        2,
+        "no task.updated for a missing row"
+    );
+}
