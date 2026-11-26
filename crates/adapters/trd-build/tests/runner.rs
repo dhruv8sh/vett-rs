@@ -29,6 +29,19 @@ async fn exit_codes_and_combined_output() {
     );
 }
 
+/// Build output may contain secrets: only the owner can read the log.
+#[tokio::test]
+async fn log_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    run("echo secret", dir.path()).await;
+    let mode = std::fs::metadata(dir.path().join("out.log"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
 #[tokio::test]
 async fn output_without_trailing_newline_is_logged_whole() {
     let dir = tempfile::tempdir().unwrap();

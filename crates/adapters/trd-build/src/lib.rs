@@ -1,6 +1,7 @@
 //! Runs build commands locally: `sh -c` in a new process group, output appended to a log file.
 
 use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -53,9 +54,11 @@ impl BuildRunner for LocalRunner {
                 PortError::internal(format!("cannot create {}: {e}", dir.display()))
             })?;
         }
+        // Build output may contain secrets: owner-only.
         let out = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(log)
             .map_err(|e| PortError::internal(format!("cannot open {}: {e}", log.display())))?;
         let err = out
