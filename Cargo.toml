@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,7 @@ trd-core = { path = "crates/trd-core" }
 trd-testkit = { path = "crates/trd-testkit" }
 trd-proc = { path = "crates/trd-proc" }
 trd-paths = { path = "crates/trd-paths" }
+trd-build = { path = "crates/adapters/trd-build" }
 trd-system = { path = "crates/adapters/trd-system" }
 trd-store-sqlite = { path = "crates/adapters/trd-store-sqlite" }
 trd-forge-gh = { path = "crates/adapters/trd-forge-gh" }
@@ -51,6 +52,7 @@ rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
