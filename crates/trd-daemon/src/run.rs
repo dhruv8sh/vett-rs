@@ -45,10 +45,7 @@ struct Started {
 pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     let paths = opts.paths;
     let started = match start(&paths).await {
-        Ok(started) => {
-            let _ = fs::remove_file(paths.startup_error_file());
-            started
-        }
+        Ok(started) => started,
         Err(e) => {
             record_startup_error(&paths, &e);
             return Err(e);
@@ -103,6 +100,9 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     }
 
     let lock = InstanceLock::acquire(&paths.pid_file())?;
+    // The previous start's error is stale now. Removed before the socket appears, so a
+    // client that sees the socket never reads it; a failure below records a new one.
+    let _ = fs::remove_file(paths.startup_error_file());
 
     let config = Config::load(&paths.config_file()).map_err(|e| ConfigError(format!("{e:#}")))?;
     let store = Arc::new(SqliteStore::open(&paths.db_file())?);
