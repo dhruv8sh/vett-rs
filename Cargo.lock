@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "trd-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "trd-build"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "trd-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "trd-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "trd-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "trd-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "trd-forge-gh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "jiff",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "trd-paths"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "rustix",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "trd-proc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "tokio",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "trd-store-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "trd-system"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "sysinfo",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "trd-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "trd-vcs-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "tempfile",

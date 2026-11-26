@@ -38,6 +38,19 @@ const GIT_REPO_ENV: &[&str] = &[
 ];
 pub use sse::{EventStream, Since};
 
+/// What the daemon said about its version on the last response this client received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DaemonVersion {
+    /// No response yet (or none at all: the daemon was never reached).
+    #[default]
+    NotSeen,
+    /// The daemon answered without an `x-trd-version` header: it predates the version
+    /// handshake, so it is older than any binary that has one.
+    Unreported,
+    /// The `x-trd-version` header of the last response.
+    Reported(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Autostart {
     pub program: PathBuf,
@@ -61,7 +74,7 @@ pub struct Client {
     autostart: Option<Autostart>,
     connect_timeout: Duration,
     response_timeout: Duration,
-    daemon_version: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    daemon_version: std::sync::Arc<std::sync::Mutex<DaemonVersion>>,
 }
 
 impl Client {
@@ -222,21 +235,19 @@ impl Client {
             .send_request(request)
             .await
             .map_err(|e| self.unavailable(e))?;
-        if let Some(v) = response
-            .headers()
-            .get("x-trd-version")
-            .and_then(|v| v.to_str().ok())
-        {
-            *self
-                .daemon_version
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v.to_string());
-        }
+        let seen = match response.headers().get("x-trd-version") {
+            Some(v) => DaemonVersion::Reported(String::from_utf8_lossy(v.as_bytes()).into_owned()),
+            None => DaemonVersion::Unreported,
+        };
+        *self
+            .daemon_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
         Ok(response)
     }
 
-    /// The version the daemon reported on the last response, if any.
-    pub fn daemon_version(&self) -> Option<String> {
+    /// What the daemon reported about its version on the last response.
+    pub fn daemon_version(&self) -> DaemonVersion {
         self.daemon_version
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

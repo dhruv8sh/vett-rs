@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use futures::StreamExt;
 use trd_api::{ErrorBody, ErrorCode, ErrorEnvelope, HealthDto};
-use trd_client::{Autostart, Client, ClientError};
+use trd_client::{Autostart, Client, ClientError, DaemonVersion};
 
 /// The client only talks to sockets in private (0700) directories.
 fn private_tempdir() -> tempfile::TempDir {
@@ -56,6 +56,39 @@ async fn decodes_success() {
     let client = Client::new(serve(dir.path(), app()));
     let health: HealthDto = client.get("/v1/health").await.unwrap();
     assert_eq!(health.version, "9.9.9");
+}
+
+#[tokio::test]
+async fn records_what_the_daemon_said_about_its_version() {
+    let dir = private_tempdir();
+    let versioned = app().layer(axum::middleware::map_response(
+        |mut resp: axum::response::Response| async move {
+            resp.headers_mut().insert(
+                "x-trd-version",
+                axum::http::HeaderValue::from_static("9.9.9"),
+            );
+            resp
+        },
+    ));
+    let client = Client::new(serve(dir.path(), versioned));
+    assert_eq!(client.daemon_version(), DaemonVersion::NotSeen);
+    let _: HealthDto = client.get("/v1/health").await.unwrap();
+    assert_eq!(
+        client.daemon_version(),
+        DaemonVersion::Reported("9.9.9".into())
+    );
+
+    // A pre-handshake daemon answers without the header.
+    let dir = private_tempdir();
+    let client = Client::new(serve(dir.path(), app()));
+    let _: HealthDto = client.get("/v1/health").await.unwrap();
+    assert_eq!(client.daemon_version(), DaemonVersion::Unreported);
+
+    // No answer at all leaves it unseen.
+    let dir = private_tempdir();
+    let client = Client::new(dir.path().join("missing.sock"));
+    let _ = client.get::<HealthDto>("/v1/health").await;
+    assert_eq!(client.daemon_version(), DaemonVersion::NotSeen);
 }
 
 #[tokio::test]
