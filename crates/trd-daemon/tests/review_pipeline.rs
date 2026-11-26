@@ -50,15 +50,9 @@ fn write_script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[tokio::test]
-async fn a_hostile_pull_request_cannot_redirect_the_review() {
-    let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
-    let secret = base.join("secret.txt");
-    std::fs::write(&secret, "TOP SECRET\n").unwrap();
-    let victim = base.join("victim");
-    std::fs::create_dir(&victim).unwrap();
-
+/// `<base>/widget`, a clone of an origin whose pull request #1 adds symlinks to `secret`
+/// and `victim` (as `.trd-review` and `input/diff.patch`) and changes `a.txt`.
+fn hostile_repo(base: &Path, secret: &Path, victim: &Path) -> PathBuf {
     // origin with main and a pull request that adds symlinks out of the checkout.
     let origin = base.join("origin.git");
     std::fs::create_dir(&origin).unwrap();
@@ -76,16 +70,16 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     git(&seed, &["push", "-q", "origin", "main"]);
     git(&seed, &["checkout", "-q", "-b", "evil"]);
     std::fs::write(seed.join("a.txt"), "one\ntwo\n").unwrap();
-    std::os::unix::fs::symlink(&secret, seed.join("leak")).unwrap();
-    std::os::unix::fs::symlink(&victim, seed.join(".trd-review")).unwrap();
+    std::os::unix::fs::symlink(secret, seed.join("leak")).unwrap();
+    std::os::unix::fs::symlink(victim, seed.join(".trd-review")).unwrap();
     std::fs::create_dir(seed.join("input")).unwrap();
-    std::os::unix::fs::symlink(&victim, seed.join("input/diff.patch")).unwrap();
+    std::os::unix::fs::symlink(victim, seed.join("input/diff.patch")).unwrap();
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "-q", "-m", "evil"]);
     git(&seed, &["push", "-q", "origin", "evil:refs/pull/1/head"]);
     let root = base.join("widget");
     git(
-        &base,
+        base,
         &[
             "clone",
             "-q",
@@ -94,8 +88,22 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
         ],
     );
 
+    root
+}
+
+#[tokio::test]
+async fn a_hostile_pull_request_cannot_redirect_the_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let secret = base.join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET\n").unwrap();
+    let victim = base.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+
+    let root = hostile_repo(&base, &secret, &victim);
+
     // A fake claude that reports what it finds in the checkout.
-    let seen = base.join("seen.txt");
+    let report_file = base.join("seen.txt");
     let claude = base.join("claude");
     write_script(
         &claude,
@@ -105,7 +113,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
              printf '%s' '{{\"is_error\":false,\"structured_output\":{{\"verdict\":\"comment\",\
              \"summary\":\"ok\",\"comments\":[{{\"path\":\"a.txt\",\"line\":2,\"side\":\"right\",\
              \"severity\":\"nit\",\"body\":\"two?\"}}]}}}}'",
-            seen = seen.display()
+            seen = report_file.display()
         ),
     );
 
@@ -153,19 +161,22 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     let run = reviews.get(run.id).await.unwrap();
     assert_eq!(run.state, ReviewState::Drafted, "{:?}", run.reason);
     assert_eq!(run.draft.unwrap().comments.len(), 1, "anchored to the diff");
-    let seen = std::fs::read_to_string(&seen).unwrap();
-    assert!(!seen.contains("is-a-link"), "symlinks checked out: {seen}");
-    assert!(!seen.contains("TOP SECRET"), "{seen}");
-    assert!(seen.contains(&secret.display().to_string()), "{seen}");
+    let report = std::fs::read_to_string(&report_file).unwrap();
     assert!(
-        seen.contains(
+        !report.contains("is-a-link"),
+        "symlinks checked out: {report}"
+    );
+    assert!(!report.contains("TOP SECRET"), "{report}");
+    assert!(report.contains(&secret.display().to_string()), "{report}");
+    assert!(
+        report.contains(
             &work_dir
                 .join(run.id.to_string())
                 .join("wt")
                 .display()
                 .to_string()
         ),
-        "{seen}"
+        "{report}"
     );
     assert_eq!(
         std::fs::read_dir(&victim).unwrap().count(),

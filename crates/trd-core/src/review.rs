@@ -227,12 +227,11 @@ impl ReviewDraft {
             return None;
         }
         match self.verdict {
-            Verdict::Approve => None,
             Verdict::RequestChanges => Some("requests changes"),
             Verdict::Comment if self.included().next().is_none() => {
                 Some("only comments and has no included comments")
             }
-            Verdict::Comment => None,
+            Verdict::Approve | Verdict::Comment => None,
         }
     }
 

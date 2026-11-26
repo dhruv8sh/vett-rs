@@ -1052,8 +1052,10 @@ async fn a_slow_agent_start_does_not_block_the_service_and_honours_a_cancel() {
     until(|| h.agent.held_starts() == 1).await;
 
     // While the agent is starting, the service still answers.
-    use futures::FutureExt as _;
-    assert_eq!(h.reviews.running_count().now_or_never(), Some(1));
+    assert_eq!(
+        futures::FutureExt::now_or_never(h.reviews.running_count()),
+        Some(1)
+    );
     let cancelled = tokio::time::timeout(
         Duration::from_secs(5),
         h.reviews.cancel(run.id, "stop".into()),
@@ -1075,5 +1077,5 @@ async fn a_slow_agent_start_does_not_block_the_service_and_honours_a_cancel() {
     let run = h.get(&run).await;
     assert_eq!(run.state, ReviewState::Cancelled);
     assert_eq!(run.reason.as_deref(), Some("stop"));
-    assert!(h.agent.running().is_empty());
+    assert_eq!(h.agent.running(), Vec::<String>::new());
 }

@@ -1,6 +1,8 @@
 //! Showing untrusted text (agent drafts, PR titles) on a terminal without letting it hide
 //! or rewrite anything.
 
+use std::fmt::Write as _;
+
 /// Whether `c` changes how text is displayed without being visible itself: a control
 /// character other than newline and tab, or a bidirectional or invisible formatting
 /// character. Matches `trd_core::review::is_hidden_char`.
@@ -27,7 +29,9 @@ pub fn visible(text: &str) -> String {
                 out.push(char::from_u32(0x2400 + u32::from(c)).unwrap_or('\u{fffd}'));
             }
             '\u{7f}' => out.push('\u{2421}'),
-            c => out.push_str(&format!("\\u{{{:04x}}}", u32::from(c))),
+            c => {
+                let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+            }
         }
     }
     out

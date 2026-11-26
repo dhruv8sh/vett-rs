@@ -506,6 +506,45 @@ async fn terminate(child: &mut tokio::process::Child, pgid: Option<Pid>) {
     signal_group(pgid, Signal::KILL);
 }
 
+impl ClaudeReviewAgent {
+    /// Computes the diff (with a timeout) and writes the handoff. The inner `Err` is a reason
+    /// the review fails without running claude.
+    async fn hand_over_diff(
+        &self,
+        spec: &ReviewSpec,
+    ) -> Result<Result<(DiffInfo, Handoff, PathBuf), String>, PortError> {
+        let diff = tokio::time::timeout(
+            self.diff_timeout,
+            run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev),
+        )
+        .await;
+        // On a timeout the dropped future kills git.
+        let diff_text = match diff {
+            Ok(Ok(t)) => t,
+            Ok(Err(DiffError::TooLarge(n))) => {
+                return Ok(Err(format!(
+                    "diff too large to review ({} MiB)",
+                    n.div_ceil(1024 * 1024)
+                )));
+            }
+            Ok(Err(DiffError::Failed(m))) => return Err(PortError::internal(m)),
+            Err(_) => {
+                return Ok(Err(format!(
+                    "git diff timed out after {} s",
+                    self.diff_timeout.as_secs()
+                )));
+            }
+        };
+        let diff_info = parse_diff(&diff_text);
+        let input = std::path::absolute(&spec.input).map_err(|e| {
+            PortError::internal(format!("cannot resolve {}: {e}", spec.input.display()))
+        })?;
+        let handoff = Handoff::create(&input, &diff_text, &diff_info)
+            .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
+        Ok(Ok((diff_info, handoff, input)))
+    }
+}
+
 #[async_trait]
 impl ReviewAgent for ClaudeReviewAgent {
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
@@ -520,38 +559,15 @@ impl ReviewAgent for ClaudeReviewAgent {
                 PortError::internal(format!("cannot create {}: {e}", dir.display()))
             })?;
         }
-        let failed = |reason: String| StartedReview {
-            cancel: Box::new(|| {}),
-            done: async move { ReviewOutcome::Failed(reason) }.boxed(),
-        };
-        let diff = tokio::time::timeout(
-            self.diff_timeout,
-            run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev),
-        )
-        .await;
-        // On a timeout the dropped future kills git.
-        let diff_text = match diff {
-            Ok(Ok(t)) => t,
-            Ok(Err(DiffError::TooLarge(n))) => {
-                return Ok(failed(format!(
-                    "diff too large to review ({} MiB)",
-                    n.div_ceil(1024 * 1024)
-                )));
-            }
-            Ok(Err(DiffError::Failed(m))) => return Err(PortError::internal(m)),
-            Err(_) => {
-                return Ok(failed(format!(
-                    "git diff timed out after {} s",
-                    self.diff_timeout.as_secs()
-                )));
+        let (diff_info, handoff, input) = match self.hand_over_diff(spec).await? {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                return Ok(StartedReview {
+                    cancel: Box::new(|| {}),
+                    done: async move { ReviewOutcome::Failed(reason) }.boxed(),
+                });
             }
         };
-        let diff_info = parse_diff(&diff_text);
-        let input = std::path::absolute(&spec.input).map_err(|e| {
-            PortError::internal(format!("cannot resolve {}: {e}", spec.input.display()))
-        })?;
-        let handoff = Handoff::create(&input, &diff_text, &diff_info)
-            .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
         let log_err = |e: std::io::Error| {
             PortError::internal(format!("cannot open {}: {e}", spec.log.display()))
         };
