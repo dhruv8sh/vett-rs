@@ -516,3 +516,32 @@ async fn fetch_uses_the_remote_that_names_the_repository() {
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
 }
+
+#[tokio::test]
+async fn detached_worktree_checks_out_symlinks_as_plain_files() {
+    let (tmp, root) = repo();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::write(base.join("secret"), "top secret\n").unwrap();
+    std::os::unix::fs::symlink(base.join("secret"), root.join("leak")).unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("../../..", root.join("dir/up")).unwrap();
+    std::os::unix::fs::symlink("../outside", root.join(".trd-review")).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "links"]);
+    let head = git_out(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    let wt = base.join("wt");
+    GitVcs::new("git")
+        .add_detached_worktree(&root, &wt, &head)
+        .await
+        .unwrap();
+    for (name, target) in [
+        ("leak", base.join("secret").display().to_string()),
+        ("dir/up", "../../..".to_string()),
+        (".trd-review", "../outside".to_string()),
+    ] {
+        let p = wt.join(name);
+        let meta = std::fs::symlink_metadata(&p).unwrap();
+        assert!(meta.is_file(), "{name} was checked out as a symlink");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), target, "{name}");
+    }
+}

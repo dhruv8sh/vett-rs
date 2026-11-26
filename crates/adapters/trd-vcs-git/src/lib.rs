@@ -16,6 +16,8 @@ use trd_proc::{Cmd, ProcOutput};
 
 /// Fetching talks to the network.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Checking out a large repository for a review can take a while.
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(300);
 
 const MISSING_HINT: &str = "install git from https://git-scm.com/downloads";
 
@@ -53,6 +55,16 @@ impl GitVcs {
         args: &[&str],
         timeout: Duration,
     ) -> Result<ProcOutput, PortError> {
+        self.git_env(dir, args, timeout, &[]).await
+    }
+
+    async fn git_env(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        timeout: Duration,
+        env: &[(&str, &str)],
+    ) -> Result<ProcOutput, PortError> {
         let mut cmd = GIT_REPO_ENV
             .iter()
             .fold(Cmd::new(&self.bin), Cmd::env_remove)
@@ -63,6 +75,9 @@ impl GitVcs {
             .env("GIT_TERMINAL_PROMPT", "0");
         if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
             cmd = cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        for (k, v) in env {
+            cmd = cmd.env(k, v);
         }
         cmd.arg("-C")
             .arg(dir)
@@ -470,8 +485,25 @@ impl Vcs for GitVcs {
                 format!("revision `{rev}` does not exist in {}", root.display()),
             ));
         }
+        // The checkout is untrusted: symlinks become plain files holding their target, so
+        // nothing written or read through the tree can reach outside it. LFS objects are not
+        // needed for a review, and smudging would read the PR's `.lfsconfig`.
         let out = self
-            .git(root, &["worktree", "add", "-q", "--detach", path_str, rev])
+            .git_env(
+                root,
+                &[
+                    "-c",
+                    "core.symlinks=false",
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    path_str,
+                    rev,
+                ],
+                CHECKOUT_TIMEOUT,
+                &[("GIT_LFS_SKIP_SMUDGE", "1")],
+            )
             .await?;
         if out.success() {
             Ok(())
