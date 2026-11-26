@@ -18,10 +18,10 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::AppState;
 
-const DEFAULT_CHUNK: u32 = 64 * 1024;
-const MAX_CHUNK: u32 = 1024 * 1024;
+pub(super) const DEFAULT_CHUNK: u32 = 64 * 1024;
+pub(super) const MAX_CHUNK: u32 = 1024 * 1024;
 /// The longest UTF-8 sequence: a smaller chunk could never return a multi-byte character.
-const MIN_CHUNK: u32 = 4;
+pub(super) const MIN_CHUNK: u32 = 4;
 
 pub async fn list(
     State(s): State<AppState>,
@@ -162,7 +162,7 @@ pub async fn log(
     }))
 }
 
-async fn read_from(path: &Path, offset: u64, max: u32) -> Result<Vec<u8>, ApiError> {
+pub(super) async fn read_from(path: &Path, offset: u64, max: u32) -> Result<Vec<u8>, ApiError> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         // Not started yet, or failed before writing anything.

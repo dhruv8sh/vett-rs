@@ -21,6 +21,13 @@ pub struct StatusDto {
     pub builds_running: usize,
     #[serde(default)]
     pub builds_queued: usize,
+    #[serde(default)]
+    pub reviews_running: usize,
+    #[serde(default)]
+    pub reviews_queued: usize,
+    /// Drafted reviews waiting to be posted (or discarded).
+    #[serde(default)]
+    pub reviews_drafted: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +299,7 @@ impl Default for BuildListParams {
 /// Query for `POST /v1/daemon/shutdown`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ShutdownParams {
-    /// Refuse (409 `conflict`) unless no build is queued or running.
+    /// Refuse (409 `conflict`) unless no build and no review is queued or running.
     #[serde(default)]
     pub if_idle: bool,
 }
@@ -322,3 +329,203 @@ pub struct BuildLogDto {
     pub finished: bool,
     pub state: String,
 }
+
+/// Review verdicts, as `ReviewDraftDto::verdict` spells them.
+pub const REVIEW_VERDICTS: &[&str] = &["approve", "request_changes", "comment"];
+/// Comment severities, as `DraftCommentDto::severity` spells them.
+pub const REVIEW_SEVERITIES: &[&str] = &["blocker", "major", "minor", "nit"];
+/// Diff sides, as `DraftCommentDto::side` spells them.
+pub const REVIEW_SIDES: &[&str] = &["left", "right"];
+/// Agent effort levels, as `StartReviewsRequest::effort` and `ReviewDto::effort` spell them.
+pub const REVIEW_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Review states, as `ReviewDto::state` spells them. `posted`, `failed` and `cancelled` are
+/// final.
+pub const REVIEW_STATES: &[&str] = &[
+    "queued",
+    "running",
+    "drafted",
+    "posted",
+    "failed",
+    "cancelled",
+];
+
+fn default_side() -> String {
+    "right".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One inline comment of a review draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftCommentDto {
+    /// File path relative to the repository root.
+    pub path: String,
+    /// Line number (1-based) in the diff side's version of the file.
+    pub line: u32,
+    /// `left` (the base) or `right` (the head, default).
+    #[serde(default = "default_side")]
+    pub side: String,
+    pub body: String,
+    /// `blocker`, `major`, `minor` or `nit`.
+    pub severity: String,
+    /// Only included comments are posted (default true).
+    #[serde(default = "default_true")]
+    pub included: bool,
+}
+
+/// What the agent proposes to post; editable until posted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDraftDto {
+    /// `approve`, `request_changes` or `comment`.
+    pub verdict: String,
+    /// The review body. Required (non-blank) to post `request_changes` or `comment`.
+    pub summary: String,
+    #[serde(default)]
+    pub comments: Vec<DraftCommentDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDto {
+    pub id: String,
+    /// Last 8 characters of `id`; accepted wherever a review id is.
+    pub short_id: String,
+    /// Project name.
+    pub project: String,
+    pub project_id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub base_ref: String,
+    /// The PR head commit reviewed (or to be reviewed).
+    pub head_sha: String,
+    /// `low`, `medium`, `high` or `xhigh`.
+    pub effort: String,
+    /// One of [`REVIEW_STATES`].
+    pub state: String,
+    /// Why it failed or was cancelled.
+    pub reason: Option<String>,
+    pub queued_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub posted_at: Option<String>,
+    /// The agent's log file.
+    pub log: String,
+    /// Set once drafted (kept when a drafted review is cancelled, i.e. discarded).
+    pub draft: Option<ReviewDraftDto>,
+}
+
+/// The newest review run of a review request's current head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRefDto {
+    pub id: String,
+    pub short_id: String,
+    pub state: String,
+}
+
+/// An open pull request awaiting the current user's review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequestDto {
+    /// Project name.
+    pub project: String,
+    pub project_id: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub updated_at: String,
+    pub is_draft: bool,
+    /// The newest review run (any state) of this exact head, if any.
+    pub review: Option<ReviewRefDto>,
+}
+
+/// Query for `GET /v1/reviews/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReviewRequestsParams {
+    /// Project name, id, root path or `owner/name` repository; every project when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// A pull request to review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewPrRef {
+    /// Project name, id, root path or `owner/name` repository.
+    pub project: String,
+    pub number: u64,
+}
+
+/// Body of `POST /v1/reviews/start`: either `prs` (non-empty), or `pending: true` (with
+/// `prs` empty) to review every non-draft pull request awaiting your review, optionally only
+/// those last updated at least `older_than_secs` ago and only in `project`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StartReviewsRequest {
+    #[serde(default)]
+    pub prs: Vec<ReviewPrRef>,
+    #[serde(default)]
+    pub pending: bool,
+    /// Only with `pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_than_secs: Option<u64>,
+    /// Only with `pending`: project name, id, root path or `owner/name` repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// `low`, `medium` (default), `high` or `xhigh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+fn default_review_limit() -> u32 {
+    20
+}
+
+/// Query for `GET /v1/reviews`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewListParams {
+    /// Comma-separated states (see [`REVIEW_STATES`]); every state when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Newest first; clamped to 1..=500.
+    #[serde(default = "default_review_limit")]
+    pub limit: u32,
+}
+
+impl Default for ReviewListParams {
+    fn default() -> Self {
+        Self {
+            state: None,
+            limit: default_review_limit(),
+        }
+    }
+}
+
+/// Body of `POST /v1/reviews/{id}/post`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PostReviewRequest {
+    /// Post even though the pull request's head moved since the draft (the review is still
+    /// posted against the reviewed commit).
+    #[serde(default)]
+    pub allow_stale: bool,
+}
+
+/// Body of `POST /v1/reviews/{id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CancelReviewReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Query for `GET /v1/reviews/{id}/log`; same as a build log's.
+pub type ReviewLogParams = BuildLogParams;
+
+/// A slice of a review agent's log; same semantics as [`BuildLogDto`]. `finished` is true
+/// once the agent no longer runs (any state but `queued` and `running`).
+pub type ReviewLogDto = BuildLogDto;

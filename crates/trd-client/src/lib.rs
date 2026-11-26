@@ -1,6 +1,7 @@
 //! Typed client for the trd daemon's Unix-socket API.
 
 mod error;
+mod reviews;
 mod sse;
 
 use std::fs::OpenOptions;
@@ -147,6 +148,15 @@ impl Client {
         self.post(&full, body).await
     }
 
+    pub async fn put<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let bytes = serde_json::to_vec(body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.call(Method::PUT, path, Some(bytes)).await
+    }
+
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         self.call(Method::POST, path, None).await
     }
@@ -162,10 +172,22 @@ impl Client {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<T, ClientError> {
-        let answered = async { decode(self.send(method, path, body).await?).await };
-        tokio::time::timeout(self.response_timeout, answered)
+        self.call_within(self.response_timeout, method, path, body)
             .await
-            .map_err(|_| self.not_responding(self.response_timeout))?
+    }
+
+    /// One request, answered in full within `limit`.
+    async fn call_within<T: DeserializeOwned>(
+        &self,
+        limit: Duration,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<T, ClientError> {
+        let answered = async { decode(self.send(method, path, body).await?).await };
+        tokio::time::timeout(limit, answered)
+            .await
+            .map_err(|_| self.not_responding(limit))?
     }
 
     fn not_responding(&self, waited: Duration) -> ClientError {

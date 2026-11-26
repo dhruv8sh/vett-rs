@@ -144,3 +144,114 @@ pub fn build(
             .flatten(),
     }
 }
+
+fn short_id(id: &str) -> String {
+    // The end of the id: UUIDv7's leading characters are a timestamp.
+    id[id.len().saturating_sub(8)..].to_string()
+}
+
+pub fn draft(d: &trd_core::review::ReviewDraft) -> trd_api::ReviewDraftDto {
+    trd_api::ReviewDraftDto {
+        verdict: d.verdict.as_str().to_string(),
+        summary: d.summary.clone(),
+        comments: d
+            .comments
+            .iter()
+            .map(|c| trd_api::DraftCommentDto {
+                path: c.path.clone(),
+                line: c.line,
+                side: c.side.as_str().to_string(),
+                body: c.body.clone(),
+                severity: c.severity.as_str().to_string(),
+                included: c.included,
+            })
+            .collect(),
+    }
+}
+
+/// `Invalid` for an unknown verdict, side or severity (the message lists the valid ones).
+pub fn draft_from(
+    d: trd_api::ReviewDraftDto,
+) -> Result<trd_core::review::ReviewDraft, crate::error::ApiError> {
+    use trd_core::review::{DraftComment, ReviewDraft};
+    let invalid =
+        |e: trd_core::review::ParseNameError| crate::error::ApiError::invalid(e.to_string());
+    let comments = d
+        .comments
+        .into_iter()
+        .map(|c| {
+            Ok(DraftComment {
+                path: c.path,
+                line: c.line,
+                side: c.side.parse().map_err(invalid)?,
+                body: c.body,
+                severity: c.severity.parse().map_err(invalid)?,
+                included: c.included,
+            })
+        })
+        .collect::<Result<Vec<_>, crate::error::ApiError>>()?;
+    Ok(ReviewDraft {
+        verdict: d.verdict.parse().map_err(invalid)?,
+        summary: d.summary,
+        comments,
+    })
+}
+
+pub fn review(
+    r: &trd_core::review::ReviewRun,
+    project: &str,
+    log: &std::path::Path,
+) -> trd_api::ReviewDto {
+    let id = r.id.to_string();
+    trd_api::ReviewDto {
+        short_id: short_id(&id),
+        id,
+        project: project.to_string(),
+        project_id: r.project.to_string(),
+        repo: r.repo.to_string(),
+        number: r.number,
+        title: r.title.clone(),
+        author: r.author.clone(),
+        url: r.url.clone(),
+        base_ref: r.base_ref.clone(),
+        head_sha: r.head_sha.clone(),
+        effort: r.effort.as_str().to_string(),
+        state: r.state.as_str().to_string(),
+        reason: r.reason.clone(),
+        queued_at: r.queued_at.to_string(),
+        started_at: r.started_at.map(|t| t.to_string()),
+        finished_at: r.finished_at.map(|t| t.to_string()),
+        posted_at: r.posted_at.map(|t| t.to_string()),
+        log: log.display().to_string(),
+        draft: r.draft.as_ref().map(draft),
+    }
+}
+
+pub fn review_request(
+    project: &Project,
+    r: trd_core::review::ReviewRequest,
+    review: Option<&trd_core::review::ReviewRun>,
+) -> trd_api::ReviewRequestDto {
+    trd_api::ReviewRequestDto {
+        project: project.name.clone(),
+        project_id: project.id.to_string(),
+        repo: r.repo.to_string(),
+        number: r.number,
+        title: r.title,
+        author: r.author,
+        url: r.url,
+        base_ref: r.base_ref,
+        head_ref: r.head_ref,
+        head_sha: r.head_sha,
+        updated_at: r.updated_at.to_string(),
+        is_draft: r.is_draft,
+        review: review.map(|run| {
+            let id = run.id.to_string();
+            trd_api::ReviewRefDto {
+                short_id: short_id(&id),
+                id,
+                state: run.state.as_str().to_string(),
+            }
+        }),
+    }
+}

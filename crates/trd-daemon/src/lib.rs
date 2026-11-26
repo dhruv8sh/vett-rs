@@ -1,5 +1,6 @@
 //! The trd daemon: composition root, HTTP API, event bus.
 
+pub mod agent;
 pub mod bus;
 pub mod config;
 mod convert;

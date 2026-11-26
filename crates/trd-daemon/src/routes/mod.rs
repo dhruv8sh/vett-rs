@@ -2,6 +2,7 @@ mod builds;
 mod events;
 mod forge;
 mod projects;
+mod reviews;
 mod setup;
 mod system;
 mod tasks;
@@ -11,7 +12,7 @@ use std::path::Path;
 
 use axum::Router;
 use axum::http::{Method, Uri};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use trd_api::{ErrorBody, ErrorCode, ScopeParam, routes};
 use trd_core::services::forge_query::Scope;
 
@@ -40,6 +41,14 @@ pub fn app(state: AppState) -> Router {
         .route(routes::BUILD, get(builds::show))
         .route(routes::BUILD_CANCEL, post(builds::cancel))
         .route(routes::BUILD_LOG, get(builds::log))
+        .route(routes::REVIEWS, get(reviews::list))
+        .route(routes::REVIEW_REQUESTS, get(reviews::requests))
+        .route(routes::REVIEWS_START, post(reviews::start))
+        .route(routes::REVIEW, get(reviews::show))
+        .route(routes::REVIEW_DRAFT, put(reviews::edit_draft))
+        .route(routes::REVIEW_POST, post(reviews::post))
+        .route(routes::REVIEW_CANCEL, post(reviews::cancel))
+        .route(routes::REVIEW_LOG, get(reviews::log))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(axum::middleware::map_response(add_version_header))

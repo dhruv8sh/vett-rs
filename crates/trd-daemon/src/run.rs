@@ -15,6 +15,7 @@ use trd_store_sqlite::SqliteStore;
 use trd_system::{SystemClock, UuidV7Ids};
 use trd_vcs_git::GitVcs;
 
+use crate::agent::ClaudeLocator;
 use crate::config::{Config, ConfigError};
 use crate::error::startup_error_body;
 use crate::listener::PeerCheckedListener;
@@ -73,8 +74,8 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         // Ends open SSE streams so graceful shutdown can finish.
         shutdown_state.request_shutdown();
         tracing::info!("trd daemon shutting down");
-        // Requests keep being served meanwhile, so clients can follow running builds.
-        shutdown_state.stop_builds().await;
+        // Requests keep being served meanwhile, so clients can follow running builds and reviews.
+        shutdown_state.stop_work().await;
     };
 
     let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
@@ -95,6 +96,8 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         &paths.config_dir,
         &paths.log_dir(),
         &paths.log_dir().join("builds"),
+        &paths.log_dir().join("reviews"),
+        &paths.data_dir.join("reviews"),
     ] {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
@@ -106,7 +109,11 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
-        builds: store,
+        builds: store.clone(),
+        reviews: store,
+        agent: Arc::new(ClaudeLocator {
+            configured: config.agents.claude.clone(),
+        }),
         runner: Arc::new(trd_build::LocalRunner::new()),
         load: Arc::new(trd_system::SysinfoLoad::new()),
         forge: Arc::new(GhForge::new(config.tools.gh.clone())),
@@ -142,6 +149,13 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
             leftover,
             "cancelled builds left over by the previous daemon"
         );
+    }
+    let failed = state.start_reviews().await?;
+    if failed > 0 {
+        tracing::info!(failed, "failed reviews left running by the previous daemon");
+    }
+    if let Err(e) = state.agent.locate() {
+        tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }
     Ok(Started {
         _lock: lock,

@@ -3,9 +3,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use trd_api::{ErrorBody, ErrorCode, HealthDto, ShutdownParams, StatusDto, VERSION};
 
+use trd_core::review::ReviewState;
+
 use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::state::AppState;
+
+/// Drafted reviews counted by `/v1/status` (more is not a number anyone reads exactly).
+const DRAFTED_WINDOW: u32 = 10_000;
 
 pub async fn health() -> Json<HealthDto> {
     Json(HealthDto {
@@ -26,6 +31,13 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         socket: s.paths.socket().display().to_string(),
         builds_running: s.builds.running_count().await,
         builds_queued: s.builds.queued_count().await?,
+        reviews_running: s.reviews.running_count().await,
+        reviews_queued: s.reviews.queued_count().await?,
+        reviews_drafted: s
+            .reviews
+            .list(&[ReviewState::Drafted], DRAFTED_WINDOW)
+            .await?
+            .len(),
     }))
 }
 
@@ -33,10 +45,19 @@ pub async fn shutdown(
     State(s): State<AppState>,
     ApiQuery(q): ApiQuery<ShutdownParams>,
 ) -> Result<StatusCode, ApiError> {
-    if q.if_idle && s.builds.running_count().await + s.builds.queued_count().await? > 0 {
+    if q.if_idle
+        && s.builds.running_count().await
+            + s.builds.queued_count().await?
+            + s.reviews.running_count().await
+            + s.reviews.queued_count().await?
+            > 0
+    {
         return Err(ApiError(
-            ErrorBody::new(ErrorCode::Conflict, "builds are queued or running")
-                .with_hint("wait for them to finish, or stop the daemon with `trd daemon stop`"),
+            ErrorBody::new(
+                ErrorCode::Conflict,
+                "builds or reviews are queued or running",
+            )
+            .with_hint("wait for them to finish, or stop the daemon with `trd daemon stop`"),
         ));
     }
     s.request_shutdown();

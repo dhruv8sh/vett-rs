@@ -15,6 +15,7 @@ pub struct Config {
     pub user: UserConfig,
     pub tools: ToolsConfig,
     pub builds: BuildsConfig,
+    pub agents: AgentsConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +99,37 @@ impl BuildsConfig {
 
     pub fn stop_grace(&self) -> Duration {
         Duration::from_secs(self.stop_grace_secs)
+    }
+}
+
+/// Bounds for `agents.max_review`; values outside are clamped.
+pub const MAX_REVIEW_RANGE: std::ops::RangeInclusive<usize> = 1..=16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// How many agent reviews run at once (default 2; clamped to 1..=16).
+    pub max_review: usize,
+    /// The Claude Code binary (a path, or a name looked up on `PATH`). Default: `claude`
+    /// on the daemon's `PATH`, looked up when a review starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude: Option<PathBuf>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            max_review: 2,
+            claude: None,
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// `max_review` clamped to [`MAX_REVIEW_RANGE`].
+    pub fn max_review(&self) -> usize {
+        self.max_review
+            .clamp(*MAX_REVIEW_RANGE.start(), *MAX_REVIEW_RANGE.end())
     }
 }
 
@@ -212,6 +244,24 @@ mod tests {
         let cfg: Config = toml::from_str("[builds]\nstop_grace_secs = 3601\n").unwrap();
         let err = cfg.builds.limits(8).unwrap_err();
         assert!(err.to_string().contains("stop_grace_secs"), "{err}");
+    }
+
+    #[test]
+    fn agents_section_defaults_and_clamps() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.agents.max_review(), 2);
+        assert_eq!(cfg.agents.claude, None);
+        let cfg: Config =
+            toml::from_str("[agents]\nmax_review = 0\nclaude = \"/opt/claude/bin/claude\"\n")
+                .unwrap();
+        assert_eq!(cfg.agents.max_review(), 1);
+        assert_eq!(
+            cfg.agents.claude.as_deref(),
+            Some(Path::new("/opt/claude/bin/claude"))
+        );
+        let cfg: Config = toml::from_str("[agents]\nmax_review = 99\n").unwrap();
+        assert_eq!(cfg.agents.max_review(), 16);
+        assert!(toml::from_str::<Config>("[agents]\nmax_reviews = 3\n").is_err());
     }
 
     #[test]

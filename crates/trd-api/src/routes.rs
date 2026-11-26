@@ -3,7 +3,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 pub const HEALTH: &str = "/v1/health";
 pub const STATUS: &str = "/v1/status";
 pub const SHUTDOWN: &str = "/v1/daemon/shutdown";
-/// [`SHUTDOWN`], refused with 409 unless no build is queued or running.
+/// [`SHUTDOWN`], refused with 409 unless no build and no review is queued or running.
 pub const SHUTDOWN_IF_IDLE: &str = "/v1/daemon/shutdown?if_idle=true";
 pub const PROJECTS: &str = "/v1/projects";
 /// axum route pattern; build concrete paths with [`project`].
@@ -56,4 +56,38 @@ pub fn build_cancel(key: &str) -> String {
 
 pub fn build_log(key: &str) -> String {
     format!("{}/log", build(key))
+}
+
+pub const REVIEWS: &str = "/v1/reviews";
+pub const REVIEW_REQUESTS: &str = "/v1/reviews/requests";
+pub const REVIEWS_START: &str = "/v1/reviews/start";
+/// axum route pattern; build concrete paths with [`review`].
+pub const REVIEW: &str = "/v1/reviews/{key}";
+/// axum route pattern; build concrete paths with [`review_draft`].
+pub const REVIEW_DRAFT: &str = "/v1/reviews/{key}/draft";
+/// axum route pattern; build concrete paths with [`review_post`].
+pub const REVIEW_POST: &str = "/v1/reviews/{key}/post";
+/// axum route pattern; build concrete paths with [`review_cancel`].
+pub const REVIEW_CANCEL: &str = "/v1/reviews/{key}/cancel";
+/// axum route pattern; build concrete paths with [`review_log`].
+pub const REVIEW_LOG: &str = "/v1/reviews/{key}/log";
+
+pub fn review(key: &str) -> String {
+    format!("/v1/reviews/{}", utf8_percent_encode(key, NON_ALPHANUMERIC))
+}
+
+pub fn review_draft(key: &str) -> String {
+    format!("{}/draft", review(key))
+}
+
+pub fn review_post(key: &str) -> String {
+    format!("{}/post", review(key))
+}
+
+pub fn review_cancel(key: &str) -> String {
+    format!("{}/cancel", review(key))
+}
+
+pub fn review_log(key: &str) -> String {
+    format!("{}/log", review(key))
 }

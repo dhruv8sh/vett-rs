@@ -1623,6 +1623,7 @@ name = "trd-daemon"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "futures",
@@ -1639,6 +1640,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "trd-agent-claude",
  "trd-api",
  "trd-build",
  "trd-client",
@@ -1649,6 +1651,7 @@ dependencies = [
  "trd-system",
  "trd-testkit",
  "trd-vcs-git",
+ "which",
 ]
 
 [[package]]

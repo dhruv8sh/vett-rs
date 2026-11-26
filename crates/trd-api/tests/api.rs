@@ -95,3 +95,53 @@ fn build_outcome_codes_have_their_own_exit_codes() {
     assert_eq!(trd_api::ErrorCode::BuildFailed.as_str(), "build_failed");
     assert_eq!(trd_api::ErrorCode::ALL.len(), 14);
 }
+
+#[test]
+fn review_routes_encode_the_key() {
+    assert_eq!(routes::review("abcd1234"), "/v1/reviews/abcd1234");
+    assert_eq!(routes::review_draft("a/b"), "/v1/reviews/a%2Fb/draft");
+    assert_eq!(routes::review_post("abcd"), "/v1/reviews/abcd/post");
+    assert_eq!(routes::review_cancel("abcd"), "/v1/reviews/abcd/cancel");
+    assert_eq!(routes::review_log("abcd"), "/v1/reviews/abcd/log");
+}
+
+#[test]
+fn draft_comments_default_to_the_right_side_and_included() {
+    let draft: trd_api::ReviewDraftDto = serde_json::from_value(serde_json::json!({
+        "verdict": "comment",
+        "summary": "looks fine",
+        "comments": [{ "path": "src/a.rs", "line": 3, "body": "nit", "severity": "nit" }]
+    }))
+    .unwrap();
+    assert_eq!(draft.comments[0].side, "right");
+    assert!(draft.comments[0].included);
+    let empty: trd_api::ReviewDraftDto =
+        serde_json::from_value(serde_json::json!({ "verdict": "approve", "summary": "" })).unwrap();
+    assert_eq!(empty.comments, Vec::new());
+}
+
+#[test]
+fn review_params_round_trip_and_default() {
+    let p = trd_api::ReviewListParams {
+        state: Some("queued,running".into()),
+        limit: 7,
+    };
+    let qs = serde_urlencoded::to_string(&p).unwrap();
+    assert_eq!(
+        serde_urlencoded::from_str::<trd_api::ReviewListParams>(&qs).unwrap(),
+        p
+    );
+    assert_eq!(
+        serde_urlencoded::from_str::<trd_api::ReviewListParams>("").unwrap(),
+        trd_api::ReviewListParams::default()
+    );
+    let start: trd_api::StartReviewsRequest =
+        serde_json::from_value(serde_json::json!({ "pending": true })).unwrap();
+    assert_eq!((start.prs, start.effort), (Vec::new(), None));
+    // Old status bodies (without review counts) still decode.
+    let status: trd_api::StatusDto = serde_json::from_value(serde_json::json!({
+        "version": "0", "pid": 1, "started_at": "x", "uptime_secs": 0, "projects": 0, "socket": "s"
+    }))
+    .unwrap();
+    assert_eq!(status.reviews_drafted, 0);
+}

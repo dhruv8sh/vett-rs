@@ -1,0 +1,99 @@
+//! Typed calls for agent reviews (`/v1/reviews...`).
+
+use std::time::Duration;
+
+use hyper::Method;
+use trd_api::{
+    CancelReviewReq, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto, ReviewListParams,
+    ReviewLogDto, ReviewLogParams, ReviewRequestDto, ReviewRequestsParams, StartReviewsRequest,
+    routes,
+};
+
+use crate::{Client, ClientError};
+
+/// How long posting a review may take: longer than the daemon's own limit on talking to
+/// GitHub, so the client does not give up on a post that may still succeed.
+pub const POST_REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl Client {
+    /// `GET /v1/reviews/requests`: open PRs awaiting your review (oldest update first), in
+    /// every project or in `project` (name, id, root path or `owner/name`).
+    pub async fn review_requests(
+        &self,
+        project: Option<&str>,
+    ) -> Result<ListDto<ReviewRequestDto>, ClientError> {
+        let params = ReviewRequestsParams {
+            project: project.map(str::to_string),
+        };
+        self.get_query(routes::REVIEW_REQUESTS, &params).await
+    }
+
+    /// `POST /v1/reviews/start`: queues reviews (existing ones of the same head are returned
+    /// instead of new ones), in request order.
+    pub async fn start_reviews(
+        &self,
+        request: &StartReviewsRequest,
+    ) -> Result<Vec<ReviewDto>, ClientError> {
+        self.post(routes::REVIEWS_START, request).await
+    }
+
+    /// `GET /v1/reviews`: newest first.
+    pub async fn reviews(&self, params: &ReviewListParams) -> Result<Vec<ReviewDto>, ClientError> {
+        self.get_query(routes::REVIEWS, params).await
+    }
+
+    /// `GET /v1/reviews/{key}`: a full id, or a unique prefix or suffix of at least 4
+    /// characters.
+    pub async fn review(&self, key: &str) -> Result<ReviewDto, ClientError> {
+        self.get(&routes::review(key)).await
+    }
+
+    /// `PUT /v1/reviews/{key}/draft`: replaces the draft of a drafted review.
+    pub async fn edit_review_draft(
+        &self,
+        key: &str,
+        draft: &ReviewDraftDto,
+    ) -> Result<ReviewDto, ClientError> {
+        self.put(&routes::review_draft(key), draft).await
+    }
+
+    /// `POST /v1/reviews/{key}/post`: posts the draft to GitHub. Refused (`conflict`) when
+    /// the PR head moved since the draft, unless `allow_stale`.
+    pub async fn post_review(
+        &self,
+        key: &str,
+        allow_stale: bool,
+    ) -> Result<ReviewDto, ClientError> {
+        let body = serde_json::to_vec(&PostReviewRequest { allow_stale })
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.call_within(
+            self.response_timeout.max(POST_REVIEW_TIMEOUT),
+            Method::POST,
+            &routes::review_post(key),
+            Some(body),
+        )
+        .await
+    }
+
+    /// `POST /v1/reviews/{key}/cancel`: a queued review is cancelled, a drafted one discarded,
+    /// a running one asked to stop (its state changes once the agent stopped).
+    pub async fn cancel_review(
+        &self,
+        key: &str,
+        reason: Option<&str>,
+    ) -> Result<ReviewDto, ClientError> {
+        let body = CancelReviewReq {
+            reason: reason.map(str::to_string),
+        };
+        self.post(&routes::review_cancel(key), &body).await
+    }
+
+    /// `GET /v1/reviews/{key}/log`: a chunk of the agent's log from `params.offset`.
+    pub async fn review_log(
+        &self,
+        key: &str,
+        params: &ReviewLogParams,
+    ) -> Result<ReviewLogDto, ClientError> {
+        self.get_query(&routes::review_log(key), params).await
+    }
+}

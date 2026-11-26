@@ -8,16 +8,18 @@ use tokio::sync::{broadcast, watch};
 use trd_core::Timestamp;
 use trd_core::event::Event;
 use trd_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use trd_core::services::builds::{BuildService, Pumped};
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_query::ForgeQueryService;
 use trd_core::services::projects::ProjectService;
+use trd_core::services::reviews::{self, ReviewPaths, ReviewService};
 use trd_core::services::tasks::TaskService;
 use trd_core::services::worktrees::WorktreeService;
 use trd_paths::Paths;
 
+use crate::agent::{AgentLocator, LocatedAgent};
 use crate::bus::BroadcastPublisher;
 use crate::config::Config;
 
@@ -25,6 +27,9 @@ pub struct Ports {
     pub store: Arc<dyn Store>,
     pub tasks: Arc<dyn TaskStore>,
     pub builds: Arc<dyn BuildStore>,
+    pub reviews: Arc<dyn ReviewStore>,
+    /// Looked up at every review start; reviews fail as `dependency_missing` without one.
+    pub agent: Arc<dyn AgentLocator>,
     pub runner: Arc<dyn BuildRunner>,
     pub load: Arc<dyn SystemLoad>,
     pub forge: Arc<dyn Forge>,
@@ -39,6 +44,8 @@ pub struct Inner {
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
     pub builds: Arc<BuildService>,
+    pub reviews: Arc<ReviewService>,
+    pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
     last_seq: Arc<AtomicU64>,
@@ -113,6 +120,28 @@ impl AppState {
             limits,
         ));
 
+        // git reports canonical paths: create review worktrees under the canonical directory.
+        let review_work = paths.data_dir.join("reviews");
+        let _ = std::fs::create_dir_all(&review_work);
+        let review_work = std::fs::canonicalize(&review_work).unwrap_or(review_work);
+        let review_logs = paths.log_dir().join("reviews");
+        let _ = std::fs::create_dir_all(&review_logs);
+        let reviews = Arc::new(ReviewService::new(
+            ports.reviews.clone(),
+            ports.store.clone(),
+            ports.forge.clone(),
+            ports.vcs.clone(),
+            Arc::new(LocatedAgent(ports.agent.clone())),
+            ports.clock.clone(),
+            ports.ids.clone(),
+            events.clone(),
+            ReviewPaths {
+                work_dir: review_work,
+                log_dir: review_logs,
+            },
+            config.agents.max_review(),
+        ));
+
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
             projects,
@@ -120,6 +149,8 @@ impl AppState {
             worktrees,
             tasks,
             builds,
+            reviews,
+            agent: ports.agent,
             events,
             bus,
             last_seq,
@@ -200,6 +231,108 @@ impl AppState {
         Ok(leftover)
     }
 
+    /// Starts every review the queue admits now (in the background); each started review,
+    /// when it ends, pumps again. Starts nothing once the daemon is stopping.
+    pub fn pump_reviews(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let reviews::Pumped { started, error } = state.reviews.pump().await;
+            if let Some(e) = error {
+                // The ticker retries.
+                tracing::warn!(%e, "review queue pump failed");
+            }
+            for done in started {
+                let state = state.clone();
+                // Polled to completion: it records the outcome and frees the review's slot.
+                tokio::spawn(async move {
+                    if let Err(e) = done.await {
+                        tracing::error!(%e, "could not record how a review ended");
+                    }
+                    state.pump_reviews();
+                });
+            }
+        });
+    }
+
+    /// Fails reviews a previous daemon left running (queued ones stay queued and start
+    /// now), then re-checks the queue every 5 s so a failed pump is retried. Returns how
+    /// many reviews were failed.
+    pub async fn start_reviews(&self) -> anyhow::Result<usize> {
+        let leftover = self.reviews.recover().await?;
+        self.pump_reviews();
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    _ = tick.tick() => state.pump_reviews(),
+                }
+            }
+        });
+        Ok(leftover)
+    }
+
+    /// Stops builds and reviews together: both get the same `builds.stop_grace_secs`.
+    pub async fn stop_work(&self) {
+        tokio::join!(self.stop_builds(), self.stop_reviews());
+    }
+
+    /// Like [`Self::stop_builds`] for reviews: closes the review queue and cancels queued
+    /// reviews (drafts are kept), lets running ones finish for up to
+    /// `builds.stop_grace_secs`, then cancels them and waits for their ends to be recorded.
+    pub async fn stop_reviews(&self) {
+        if let Err(e) = self.reviews.shutdown().await {
+            tracing::warn!(%e, "cancelling queued reviews failed");
+        }
+        if self.wait_for_running_reviews(self.stop_grace()).await {
+            return;
+        }
+        match self
+            .reviews
+            .cancel_running("daemon stopped".to_string())
+            .await
+        {
+            Ok(n) => tracing::info!(n, "cancelled reviews still running at shutdown"),
+            Err(e) => tracing::warn!(%e, "cancelling running reviews failed"),
+        }
+        if !self
+            .wait_for_running_reviews(trd_agent_claude::KILL_GRACE + Duration::from_secs(2))
+            .await
+        {
+            tracing::warn!("reviews were still running when the daemon stopped");
+        }
+    }
+
+    fn stop_grace(&self) -> Duration {
+        self.config
+            .read()
+            .map_or(Duration::from_secs(30), |c| c.builds.stop_grace())
+    }
+
+    /// Whether every running review's end was recorded within `limit`.
+    async fn wait_for_running_reviews(&self, limit: Duration) -> bool {
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(limit)
+            .unwrap_or_else(|| now + Duration::from_secs(86_400));
+        loop {
+            if self.reviews.running_count().await == 0 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Spec §6.1: closes the queue (later submissions are refused, nothing new starts) and
     /// cancels queued builds; lets running builds finish for up to `builds.stop_grace_secs`,
     /// then cancels them and waits up to `KILL_GRACE + 2 s` for their ends to be recorded.
@@ -207,11 +340,7 @@ impl AppState {
         if let Err(e) = self.builds.shutdown().await {
             tracing::warn!(%e, "cancelling queued builds failed");
         }
-        let grace = self
-            .config
-            .read()
-            .map_or(Duration::from_secs(30), |c| c.builds.stop_grace());
-        if self.wait_for_running_builds(grace).await {
+        if self.wait_for_running_builds(self.stop_grace()).await {
             return;
         }
         match self

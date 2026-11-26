@@ -8,11 +8,14 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::ItemState;
+use trd_daemon::agent::{AgentLocator, FixedAgent};
 use trd_daemon::config::Config;
 use trd_daemon::state::{AppState, Ports};
 use trd_paths::Paths;
 use trd_testkit::builders::{pr, repo_info};
-use trd_testkit::fakes::{FakeForge, FakeLoad, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds};
+use trd_testkit::fakes::{
+    FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
+};
 
 pub struct Harness {
     _home: tempfile::TempDir,
@@ -22,6 +25,7 @@ pub struct Harness {
     pub vcs: Arc<FakeVcs>,
     pub store: Arc<MemStore>,
     pub runner: Arc<FakeRunner>,
+    pub agent: Arc<FakeReviewAgent>,
 }
 
 pub fn harness() -> Harness {
@@ -31,7 +35,14 @@ pub fn harness() -> Harness {
 }
 
 pub fn harness_with(config: Config) -> Harness {
+    harness_with_agent(config, None)
+}
+
+/// `locator` replaces the fake agent (which is then never started).
+pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>) -> Harness {
     let home = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeReviewAgent::default());
+    let locator = locator.unwrap_or_else(|| Arc::new(FixedAgent(agent.clone())));
     let forge = Arc::new(FakeForge::with_user("octocat"));
     let vcs = Arc::new(FakeVcs::default());
     let store = Arc::new(MemStore::default());
@@ -40,6 +51,8 @@ pub fn harness_with(config: Config) -> Harness {
         store: store.clone(),
         tasks: store.clone(),
         builds: store.clone(),
+        reviews: store.clone(),
+        agent: locator,
         runner: runner.clone(),
         load: Arc::new(FakeLoad::idle()),
         forge: forge.clone(),
@@ -57,6 +70,7 @@ pub fn harness_with(config: Config) -> Harness {
         vcs,
         store,
         runner,
+        agent,
     }
 }
 
@@ -1141,4 +1155,607 @@ async fn shutdown_if_idle_is_refused_while_builds_are_active() {
             .await
             .is_err()
     );
+}
+
+// ---- reviews ----
+
+use trd_core::review::{DraftComment, ReviewDraft, ReviewOutcome, Severity, Side, Verdict};
+use trd_testkit::builders::review_request;
+
+const PR7: &str = "https://github.com/acme/widget/pull/7";
+
+async fn wait_for_review(app: &Router, id: &str, want: &str) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let (_, run) = call(app, "GET", &format!("/v1/reviews/{id}"), None).await;
+        if run["state"] == want {
+            return run;
+        }
+        last = run;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("review {id} never reached {want}; last {last}");
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+    for _ in 0..200 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn draft() -> ReviewDraft {
+    ReviewDraft {
+        verdict: Verdict::RequestChanges,
+        summary: "Two problems.".into(),
+        comments: vec![
+            DraftComment {
+                path: "src/lib.rs".into(),
+                line: 3,
+                side: Side::Right,
+                body: "This panics on empty input.".into(),
+                severity: Severity::Major,
+                included: true,
+            },
+            DraftComment {
+                path: "src/lib.rs".into(),
+                line: 9,
+                side: Side::Right,
+                body: "Typo.".into(),
+                severity: Severity::Nit,
+                included: true,
+            },
+        ],
+    }
+}
+
+impl Harness {
+    /// Registers acme/widget at /src/widget with PR #7 awaiting review at `head-7`.
+    async fn with_review_request(&self) {
+        self.register("/src/widget", "acme/widget").await;
+        self.forge
+            .add_review_request(review_request("acme/widget", 7, "2026-11-20T00:00:00Z"));
+        self.vcs.set_pr_head("/src/widget", 7, "head-7");
+    }
+
+    async fn start_review(&self, body: Value) -> Value {
+        let (status, runs) = call(&self.app, "POST", "/v1/reviews/start", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{runs}");
+        runs[0].clone()
+    }
+
+    /// Starts a review of PR #7 and lets the fake agent draft it.
+    async fn drafted_review(&self) -> String {
+        let run = self
+            .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+            .await;
+        let id = run["id"].as_str().unwrap().to_string();
+        wait_for_review(&self.app, &id, "running").await;
+        let agent = self.agent.clone();
+        wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+        self.agent.finish(PR7, ReviewOutcome::Drafted(draft()));
+        wait_for_review(&self.app, &id, "drafted").await;
+        id
+    }
+}
+
+#[tokio::test]
+async fn reviews_are_requested_started_drafted_edited_and_posted() {
+    let h = harness();
+    h.with_review_request().await;
+
+    let (status, requests) = call(&h.app, "GET", "/v1/reviews/requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{requests}");
+    let pr = &requests["items"][0];
+    assert_eq!(
+        (&pr["project"], &pr["repo"], &pr["number"], &pr["head_sha"]),
+        (
+            &json!("widget"),
+            &json!("acme/widget"),
+            &json!(7),
+            &json!("head-7")
+        )
+    );
+    assert!(pr["review"].is_null(), "{pr}");
+
+    let run = h
+        .start_review(
+            json!({ "prs": [{ "project": "acme/widget", "number": 7 }], "effort": "high" }),
+        )
+        .await;
+    assert_eq!(run["state"], "queued");
+    assert_eq!(run["effort"], "high");
+    assert_eq!(run["project"], "widget");
+    assert_eq!(run["short_id"].as_str().unwrap().len(), 8);
+    assert!(run["draft"].is_null());
+    let id = run["id"].as_str().unwrap().to_string();
+    wait_for_review(&h.app, &id, "running").await;
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+    assert_eq!(h.agent.started()[0].effort, trd_core::review::Effort::High);
+
+    let (_, status_dto) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status_dto["reviews_running"], 1);
+    assert_eq!(status_dto["reviews_queued"], 0);
+
+    h.agent.finish(PR7, ReviewOutcome::Drafted(draft()));
+    let drafted = wait_for_review(&h.app, &id, "drafted").await;
+    assert_eq!(drafted["draft"]["verdict"], "request_changes");
+    assert_eq!(drafted["draft"]["comments"][1]["severity"], "nit");
+    assert_eq!(drafted["draft"]["comments"][1]["side"], "right");
+    // The slot is freed once the outcome is recorded.
+    let state = h.state.clone();
+    for _ in 0..200 {
+        if state.reviews.running_count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (_, status_dto) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(
+        (
+            &status_dto["reviews_running"],
+            &status_dto["reviews_drafted"]
+        ),
+        (&json!(0), &json!(1))
+    );
+
+    // The request now points at the drafted review; starting again returns it.
+    let (_, requests) = call(&h.app, "GET", "/v1/reviews/requests?project=widget", None).await;
+    assert_eq!(requests["items"][0]["review"]["id"], id.as_str());
+    assert_eq!(requests["items"][0]["review"]["state"], "drafted");
+    let again = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    assert_eq!(again["id"], id.as_str());
+}
+
+#[tokio::test]
+async fn drafted_reviews_are_edited_and_posted() {
+    let h = harness();
+    h.with_review_request().await;
+    let id = h.drafted_review().await;
+    let (_, drafted) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
+
+    // Edit: drop the nit, comment only.
+    let mut edited = drafted["draft"].clone();
+    edited["verdict"] = json!("comment");
+    edited["comments"][1]["included"] = json!(false);
+    let short = drafted["short_id"].as_str().unwrap();
+    let (status, after) = call(
+        &h.app,
+        "PUT",
+        &format!("/v1/reviews/{short}/draft"),
+        Some(edited.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["draft"]["verdict"], "comment");
+    assert_eq!(after["draft"]["comments"][1]["included"], false);
+    let mut bad = edited.clone();
+    bad["verdict"] = json!("lgtm");
+    let (status, err) = call(&h.app, "PUT", &format!("/v1/reviews/{id}/draft"), Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("approve"),
+        "{err}"
+    );
+    let mut bad = edited.clone();
+    bad["comments"][0]["line"] = json!(0);
+    let (status, _) = call(&h.app, "PUT", &format!("/v1/reviews/{id}/draft"), Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // The head moved: refused unless allow_stale.
+    h.forge.set_pr_head("acme/widget", 7, "head-8");
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/reviews/{id}/post"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "conflict");
+    assert!(
+        err["error"]["hint"].as_str().unwrap().contains("head-7"),
+        "{err}"
+    );
+    let (status, posted) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/reviews/{id}/post"),
+        Some(json!({ "allow_stale": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["state"], "posted");
+    assert!(posted["posted_at"].is_string());
+    let sent = h.forge.posted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].2.commit_id, "head-7");
+    assert_eq!(
+        sent[0].2.comments.len(),
+        1,
+        "only included comments are posted"
+    );
+
+    // Posting twice is refused.
+    let (status, err) = call(&h.app, "POST", &format!("/v1/reviews/{id}/post"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "refused");
+
+    let (_, listed) = call(&h.app, "GET", "/v1/reviews?state=posted", None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (_, none) = call(&h.app, "GET", "/v1/reviews?state=queued,running", None).await;
+    assert_eq!(none.as_array().unwrap().len(), 0);
+    let (status, _) = call(&h.app, "GET", "/v1/reviews?state=done", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn review_starts_are_validated() {
+    let h = harness();
+    h.with_review_request().await;
+    for (body, want) in [
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({ "pending": true, "prs": [{ "project": "widget", "number": 7 }] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "prs": [{ "project": "widget", "number": 7 }], "older_than_secs": 60 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "prs": [{ "project": "widget", "number": 7 }], "effort": "max" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "prs": [{ "project": "gizmo", "number": 7 }] }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "prs": [{ "project": "widget", "number": 99 }] }),
+            StatusCode::NOT_FOUND,
+        ),
+        (json!({ "prs": "seven" }), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, err) = call(&h.app, "POST", "/v1/reviews/start", Some(body.clone())).await;
+        assert_eq!(status, want, "{body} -> {err}");
+    }
+    let (status, err) = call(&h.app, "GET", "/v1/reviews/nope-not-there", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    let (status, _) = call(&h.app, "GET", "/v1/reviews/requests?project=gizmo", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pending_reviews_start_every_old_enough_request() {
+    let h = harness();
+    h.with_review_request().await;
+    let mut recent = review_request("acme/widget", 8, "2099-01-01T00:00:00Z");
+    recent.title = "too new".into();
+    h.forge.add_review_request(recent);
+    let mut wip = review_request("acme/widget", 9, "2026-11-01T00:00:00Z");
+    wip.is_draft = true;
+    h.forge.add_review_request(wip);
+
+    let (status, runs) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "pending": true, "older_than_secs": 3600, "project": "widget", "effort": "low" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{runs}");
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["number"], &runs[0]["effort"]),
+        (&json!(7), &json!("low"))
+    );
+}
+
+#[tokio::test]
+async fn without_an_agent_the_daemon_serves_but_starting_reviews_is_dependency_missing() {
+    use trd_core::ports::ReviewStore;
+    use trd_daemon::agent::{MissingAgent, missing_claude};
+    let h = harness_with_agent(
+        Config::default(),
+        Some(Arc::new(MissingAgent(missing_claude(None)))),
+    );
+    h.with_review_request().await;
+    let (status, requests) = call(&h.app, "GET", "/v1/reviews/requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{requests}");
+
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }] })),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 424, "{err}");
+    assert_eq!(err["error"]["code"], "dependency_missing");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("install Claude Code"),
+        "{err}"
+    );
+    let (_, listed) = call(&h.app, "GET", "/v1/reviews", None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 0, "nothing was queued");
+
+    // A review queued earlier (e.g. by a daemon that had the agent) fails with the reason.
+    let mut queued = trd_testkit::builders::review_run(700, 7, "2026-11-25T10:00:00Z");
+    queued.project = h.state.projects.list().await.unwrap()[0].id;
+    h.store.insert_review(&queued).await.unwrap();
+    h.state.pump_reviews();
+    let failed = wait_for_review(&h.app, &queued.id.to_string(), "failed").await;
+    assert!(
+        failed["reason"].as_str().unwrap().contains("Claude Code"),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
+async fn review_log_is_read_by_offset() {
+    let h = harness();
+    h.with_review_request().await;
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    let id = run["id"].as_str().unwrap().to_string();
+    let log = std::path::PathBuf::from(run["log"].as_str().unwrap());
+    assert!(
+        log.ends_with(format!("logs/reviews/{id}.log")),
+        "{}",
+        log.display()
+    );
+    let (_, empty) = call(&h.app, "GET", &format!("/v1/reviews/{id}/log"), None).await;
+    assert_eq!(
+        (&empty["data"], &empty["next_offset"]),
+        (&json!(""), &json!(0))
+    );
+    std::fs::write(&log, "line one\nline €\n").unwrap();
+
+    let (status, chunk) = call(&h.app, "GET", &format!("/v1/reviews/{id}/log?max=9"), None).await;
+    assert_eq!(status, StatusCode::OK, "{chunk}");
+    assert_eq!(chunk["data"], "line one\n");
+    assert_eq!(chunk["next_offset"], 9);
+    assert_eq!(chunk["finished"], false);
+    // A chunk ending inside the euro sign stops before it.
+    let (_, part) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/reviews/{id}/log?offset=9&max=6"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (&part["data"], &part["next_offset"]),
+        (&json!("line "), &json!(14))
+    );
+
+    wait_for_review(&h.app, &id, "running").await;
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+    h.agent
+        .finish(PR7, ReviewOutcome::Failed("agent crashed".into()));
+    let failed = wait_for_review(&h.app, &id, "failed").await;
+    assert_eq!(failed["reason"], "agent crashed");
+    let (_, rest) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/reviews/{id}/log?offset=14"),
+        None,
+    )
+    .await;
+    assert_eq!(rest["data"], "€\n");
+    assert_eq!(rest["finished"], true);
+    assert_eq!(rest["state"], "failed");
+}
+
+#[tokio::test]
+async fn reviews_are_cancelled_and_discarded() {
+    let mut config = Config::default();
+    config.agents.max_review = 1;
+    let h = harness_with(config);
+    h.with_review_request().await;
+    h.forge
+        .add_review_request(review_request("acme/widget", 8, "2026-11-21T00:00:00Z"));
+    h.vcs.set_pr_head("/src/widget", 8, "head-8");
+    let (_, runs) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }, { "project": "widget", "number": 8 }] })),
+    )
+    .await;
+    let a = runs[0]["id"].as_str().unwrap().to_string();
+    let b = runs[1]["id"].as_str().unwrap().to_string();
+    wait_for_review(&h.app, &a, "running").await;
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+
+    // Queued: cancelled at once, with the default reason.
+    let (status, cancelled) = call(&h.app, "POST", &format!("/v1/reviews/{b}/cancel"), None).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["reason"], "cancelled");
+    // Running: the agent is stopped and the reason kept.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/reviews/{a}/cancel"),
+        Some(json!({ "reason": "not needed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let a_run = wait_for_review(&h.app, &a, "cancelled").await;
+    assert_eq!(a_run["reason"], "not needed");
+    let (status, err) = call(&h.app, "POST", &format!("/v1/reviews/{a}/cancel"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "refused");
+
+    // Drafted: discarded, draft kept.
+    let c = h.drafted_review().await;
+    let (_, discarded) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/reviews/{c}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(discarded["state"], "cancelled");
+    assert!(discarded["draft"].is_object());
+}
+
+#[tokio::test]
+async fn reviews_left_running_fail_on_startup_and_queued_ones_start() {
+    use trd_core::ports::ReviewStore;
+    use trd_core::review::ReviewState;
+    let h = harness();
+    h.with_review_request().await;
+    let project = h.state.projects.list().await.unwrap()[0].id;
+    let mut left = trd_testkit::builders::review_run(500, 6, "2026-11-25T10:00:00Z");
+    left.project = project;
+    left.state = ReviewState::Running;
+    h.store.insert_review(&left).await.unwrap();
+    let mut queued = trd_testkit::builders::review_run(501, 7, "2026-11-25T11:00:00Z");
+    queued.project = project;
+    h.store.insert_review(&queued).await.unwrap();
+
+    assert_eq!(h.state.start_reviews().await.unwrap(), 1);
+    let failed = wait_for_review(&h.app, &left.id.to_string(), "failed").await;
+    assert_eq!(failed["reason"], "daemon restarted");
+    wait_for_review(&h.app, &queued.id.to_string(), "running").await;
+}
+
+#[tokio::test]
+async fn stopping_cancels_queued_reviews_and_running_ones_after_the_grace() {
+    let mut config = Config::default();
+    config.agents.max_review = 1;
+    config.builds.stop_grace_secs = 0;
+    let h = harness_with(config);
+    h.with_review_request().await;
+    h.forge
+        .add_review_request(review_request("acme/widget", 8, "2026-11-21T00:00:00Z"));
+    let (_, runs) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }, { "project": "widget", "number": 8 }] })),
+    )
+    .await;
+    let a = runs[0]["id"].as_str().unwrap().to_string();
+    let b = runs[1]["id"].as_str().unwrap().to_string();
+    wait_for_review(&h.app, &a, "running").await;
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), h.state.stop_work())
+        .await
+        .expect("stop returns once the cancelled review was recorded");
+    for id in [&a, &b] {
+        let (_, run) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
+        assert_eq!(run["state"], "cancelled", "{run}");
+        assert_eq!(run["reason"], "daemon stopped", "{run}");
+    }
+    let (status, refused) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+}
+
+#[tokio::test]
+async fn shutdown_if_idle_is_refused_while_reviews_are_active() {
+    let h = harness();
+    h.with_review_request().await;
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    wait_for_review(&h.app, run["id"].as_str().unwrap(), "running").await;
+    let (status, body) = call(&h.app, "POST", "/v1/daemon/shutdown?if_idle=true", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reviews")
+    );
+}
+
+#[tokio::test]
+async fn review_events_reach_the_event_stream() {
+    let h = harness();
+    h.with_review_request().await;
+    let resp = h.app.clone().oneshot(sse_request(None)).await.unwrap();
+    let mut body = resp.into_body();
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    let seen = read_until(&mut body, "event: review.started").await;
+    assert!(seen.contains("event: review.queued"), "{seen}");
+    assert!(seen.contains(run["id"].as_str().unwrap()), "{seen}");
+}
+
+#[tokio::test]
+async fn client_review_methods_work_against_the_daemon() {
+    let h = harness();
+    h.with_review_request().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = trd_client::Client::new(serve_on_socket(&h, dir.path()));
+
+    let requests = client.review_requests(None).await.unwrap();
+    assert_eq!(requests.items[0].number, 7);
+    let started = client
+        .start_reviews(&trd_api::StartReviewsRequest {
+            prs: vec![trd_api::ReviewPrRef {
+                project: "widget".into(),
+                number: 7,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = started[0].short_id.clone();
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+    h.agent.finish(PR7, ReviewOutcome::Drafted(draft()));
+    wait_for_review(&h.app, &started[0].id, "drafted").await;
+
+    let shown = client.review(&key).await.unwrap();
+    let mut draft = shown.draft.unwrap();
+    draft.comments.truncate(1);
+    let edited = client.edit_review_draft(&key, &draft).await.unwrap();
+    assert_eq!(edited.draft.unwrap().comments.len(), 1);
+    let listed = client
+        .reviews(&trd_api::ReviewListParams {
+            state: Some("drafted".into()),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    let chunk = client
+        .review_log(&key, &trd_api::ReviewLogParams::default())
+        .await
+        .unwrap();
+    assert!(chunk.finished);
+    let posted = client.post_review(&key, false).await.unwrap();
+    assert_eq!(posted.state, "posted");
+    let err = client.cancel_review(&key, None).await.unwrap_err();
+    assert_eq!(err.body().code, trd_api::ErrorCode::Refused);
 }
