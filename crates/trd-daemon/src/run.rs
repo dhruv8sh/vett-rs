@@ -95,8 +95,10 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     let lock = InstanceLock::acquire(&paths.pid_file())?;
 
     let config = Config::load(&paths.config_file()).map_err(|e| ConfigError(format!("{e:#}")))?;
+    let store = Arc::new(SqliteStore::open(&paths.db_file())?);
     let ports = Ports {
-        store: Arc::new(SqliteStore::open(&paths.db_file())?),
+        store: store.clone(),
+        tasks: store,
         forge: Arc::new(GhForge::new(config.tools.gh.clone())),
         vcs: Arc::new(GitVcs::new(config.tools.git.clone())),
         clock: Arc::new(SystemClock),

@@ -1,0 +1,118 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, State};
+use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery};
+use trd_core::ids::ProjectId;
+use trd_core::services::tasks::NewTask;
+use trd_core::task::{Task, TaskKind};
+
+use super::not_a_project;
+use crate::convert;
+use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiQuery};
+use crate::state::AppState;
+
+pub async fn list(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+) -> Result<Json<Vec<TaskDto>>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let tasks = s.tasks.list(project).await?;
+    dtos(&s, &tasks).await.map(Json)
+}
+
+pub async fn create(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CreateTaskReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = match (&req.project, &req.cwd) {
+        (Some(selector), _) => s.projects.find(selector).await?,
+        (None, Some(cwd)) => s
+            .projects
+            .resolve_current(Path::new(cwd))
+            .await
+            .map_err(|e| not_a_project(ApiError::from(e)))?,
+        (None, None) => {
+            return Err(ApiError::usage(
+                "pass `project`, or a `cwd` inside a registered repository",
+            ));
+        }
+    };
+    let kind = match req.kind.as_deref() {
+        None => TaskKind::default(),
+        Some(k) => TaskKind::parse(k).ok_or_else(|| {
+            ApiError::invalid(format!(
+                "unknown task kind `{k}`; use dev, review, triage or custom"
+            ))
+        })?,
+    };
+    let task = s
+        .tasks
+        .create(NewTask {
+            project: project.id,
+            name: req.name,
+            kind,
+            base: req.base,
+            owned_paths: req.owned_paths,
+        })
+        .await?;
+    Ok(Json(convert::task(&task, &project.name)))
+}
+
+pub async fn show(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    one(&s, &task).await.map(Json)
+}
+
+pub async fn abandon(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<AbandonTaskReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s
+        .tasks
+        .abandon(task.id, req.remove_worktree, req.force)
+        .await?;
+    one(&s, &task).await.map(Json)
+}
+
+async fn project_filter(
+    s: &AppState,
+    selector: Option<&str>,
+) -> Result<Option<ProjectId>, ApiError> {
+    match selector {
+        Some(sel) => Ok(Some(s.projects.find(sel).await?.id)),
+        None => Ok(None),
+    }
+}
+
+async fn one(s: &AppState, task: &Task) -> Result<TaskDto, ApiError> {
+    Ok(dtos(s, std::slice::from_ref(task)).await?.remove(0))
+}
+
+async fn dtos(s: &AppState, tasks: &[Task]) -> Result<Vec<TaskDto>, ApiError> {
+    let names: HashMap<ProjectId, String> = s
+        .projects
+        .list()
+        .await?
+        .into_iter()
+        .map(|p| (p.id, p.name))
+        .collect();
+    Ok(tasks
+        .iter()
+        .map(|t| {
+            let name = names.get(&t.project).map_or("?", String::as_str);
+            convert::task(t, name)
+        })
+        .collect())
+}

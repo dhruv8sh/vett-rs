@@ -21,3 +21,17 @@ pub fn project(selector: &str) -> String {
         utf8_percent_encode(selector, NON_ALPHANUMERIC)
     )
 }
+
+pub const TASKS: &str = "/v1/tasks";
+/// axum route pattern; build concrete paths with [`task`].
+pub const TASK: &str = "/v1/tasks/{key}";
+/// axum route pattern; build concrete paths with [`task_abandon`].
+pub const TASK_ABANDON: &str = "/v1/tasks/{key}/abandon";
+
+pub fn task(key: &str) -> String {
+    format!("/v1/tasks/{}", utf8_percent_encode(key, NON_ALPHANUMERIC))
+}
+
+pub fn task_abandon(key: &str) -> String {
+    format!("{}/abandon", task(key))
+}

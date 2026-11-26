@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::ProjectId;
 use crate::ports::{Clock, IdGen, Store, Vcs};
@@ -110,7 +110,16 @@ impl ProjectService {
     pub async fn remove(&self, selector: &str) -> CoreResult<Project> {
         let _guard = self.write_lock.lock().await;
         let project = self.find(selector).await?;
-        self.store.delete_project(project.id).await?;
+        self.store.delete_project(project.id).await.map_err(|e| {
+            if e.kind == PortErrorKind::Conflict {
+                CoreError::Conflict {
+                    message: format!("project `{}` still has tasks", project.name),
+                    hint: Some("projects with tasks cannot be removed yet".to_string()),
+                }
+            } else {
+                e.into()
+            }
+        })?;
         self.events
             .emit(NewEvent {
                 kind: EventKind::ProjectRemoved,

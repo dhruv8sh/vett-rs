@@ -6,10 +6,11 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, watch};
 use trd_core::Timestamp;
 use trd_core::event::Event;
-use trd_core::ports::{Clock, Forge, IdGen, Store, Vcs};
+use trd_core::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_query::ForgeQueryService;
 use trd_core::services::projects::ProjectService;
+use trd_core::services::tasks::TaskService;
 use trd_core::services::worktrees::WorktreeService;
 use trd_paths::Paths;
 
@@ -18,6 +19,7 @@ use crate::config::Config;
 
 pub struct Ports {
     pub store: Arc<dyn Store>,
+    pub tasks: Arc<dyn TaskStore>,
     pub forge: Arc<dyn Forge>,
     pub vcs: Arc<dyn Vcs>,
     pub clock: Arc<dyn Clock>,
@@ -28,6 +30,7 @@ pub struct Inner {
     pub projects: ProjectService,
     pub forge_query: ForgeQueryService,
     pub worktrees: WorktreeService,
+    pub tasks: TaskService,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
     last_seq: Arc<AtomicU64>,
@@ -70,16 +73,31 @@ impl AppState {
             events.clone(),
         );
         let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone());
+        // git reports canonical paths; compare and create under the canonical root.
+        let worktree_root = paths.managed_worktrees();
+        let _ = std::fs::create_dir_all(&worktree_root);
+        let worktree_root = std::fs::canonicalize(&worktree_root).unwrap_or(worktree_root);
         let worktrees = WorktreeService::new(
             ports.store.clone(),
             ports.vcs.clone(),
-            paths.managed_worktrees(),
+            worktree_root.clone(),
         );
+        let tasks = TaskService::new(
+            ports.store.clone(),
+            ports.tasks.clone(),
+            ports.vcs.clone(),
+            ports.clock.clone(),
+            ports.ids.clone(),
+            events.clone(),
+            worktree_root,
+        );
+
         let (shutdown, _) = watch::channel(false);
         Self(Arc::new(Inner {
             projects,
             forge_query,
             worktrees,
+            tasks,
             events,
             bus,
             last_seq,

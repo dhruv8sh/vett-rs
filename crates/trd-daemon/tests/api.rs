@@ -26,8 +26,10 @@ pub fn harness() -> Harness {
     let home = tempfile::tempdir().unwrap();
     let forge = Arc::new(FakeForge::with_user("octocat"));
     let vcs = Arc::new(FakeVcs::default());
+    let store = Arc::new(MemStore::default());
     let ports = Ports {
-        store: Arc::new(MemStore::default()),
+        store: store.clone(),
+        tasks: store,
         forge: forge.clone(),
         vcs: vcs.clone(),
         clock: Arc::new(FixedClock::default()),
@@ -640,4 +642,126 @@ async fn refused_runtime_dir_gets_no_error_file_and_symlinks_are_not_followed() 
     );
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     assert!(!paths.startup_error_file().exists());
+}
+
+#[tokio::test]
+async fn task_lifecycle_over_http() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "Fix login", "project": "widget", "owned_paths": ["src/**"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["slug"], "fix-login");
+    assert_eq!(task["project"], "widget");
+    assert_eq!(task["status"], "planned");
+    assert_eq!(task["branch"], "trd/fix-login");
+    assert_eq!(task["owned_paths"], json!(["src/**"]));
+    assert!(
+        task["worktree"]
+            .as_str()
+            .unwrap()
+            .ends_with("worktrees/widget/fix-login"),
+        "{task}"
+    );
+
+    let (status, list) = call(&h.app, "GET", "/v1/tasks", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, shown) = call(&h.app, "GET", "/v1/tasks/fix-login", None).await;
+    assert_eq!(shown, task);
+    let by_id = format!("/v1/tasks/{}", task["id"].as_str().unwrap());
+    assert_eq!(call(&h.app, "GET", &by_id, None).await.1, task);
+
+    let (status, abandoned) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/abandon",
+        Some(json!({ "remove_worktree": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{abandoned}");
+    assert_eq!(abandoned["status"], "abandoned");
+
+    let (status, again) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/abandon",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["error"]["code"], "refused");
+}
+
+#[tokio::test]
+async fn task_create_uses_cwd_and_reports_errors() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "a", "cwd": "/src/widget/src" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["project"], "widget");
+
+    let (status, dup) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "A", "project": "widget" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "conflict");
+    assert!(dup["error"]["hint"].is_string());
+
+    let (status, neither) = call(&h.app, "POST", "/v1/tasks", Some(json!({ "name": "b" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{neither}");
+    assert_eq!(neither["error"]["code"], "usage");
+
+    let (status, kind) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "c", "project": "widget", "kind": "nonsense" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
+
+    let (status, missing) = call(&h.app, "GET", "/v1/tasks/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+
+    let (status, gone) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "d", "cwd": "/elsewhere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+}
+
+#[tokio::test]
+async fn removing_a_project_with_tasks_is_refused() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "a", "project": "widget" })),
+    )
+    .await;
+    let (status, body) = call(&h.app, "DELETE", "/v1/projects/widget", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }

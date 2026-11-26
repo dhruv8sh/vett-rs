@@ -170,3 +170,56 @@ pub struct EventsParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tail: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDto {
+    pub id: String,
+    /// Project name.
+    pub project: String,
+    pub project_id: String,
+    pub name: String,
+    pub slug: String,
+    pub kind: String,
+    /// The owner's login, or `agent`.
+    pub owner: Option<String>,
+    pub branch: String,
+    pub base: String,
+    pub worktree: String,
+    pub owned_paths: Vec<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// The project is `project` (name or id), or else the one containing `cwd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskReq {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `dev` (default), `review`, `triage` or `custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Defaults to the project's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub owned_paths: Vec<String>,
+}
+
+/// Narrows task lookups to one project (name or id).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TaskQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AbandonTaskReq {
+    #[serde(default)]
+    pub remove_worktree: bool,
+    #[serde(default)]
+    pub force: bool,
+}

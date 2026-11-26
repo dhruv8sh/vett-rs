@@ -3,6 +3,7 @@ mod forge;
 mod projects;
 mod setup;
 mod system;
+mod tasks;
 mod worktrees;
 
 use std::path::Path;
@@ -31,6 +32,9 @@ pub fn app(state: AppState) -> Router {
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
+        .route(routes::TASKS, get(tasks::list).post(tasks::create))
+        .route(routes::TASK, get(tasks::show))
+        .route(routes::TASK_ABANDON, post(tasks::abandon))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)

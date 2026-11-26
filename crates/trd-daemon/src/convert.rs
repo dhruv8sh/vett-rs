@@ -92,3 +92,26 @@ pub fn event(e: &Event) -> EventDto {
         payload: e.payload.clone(),
     }
 }
+
+pub fn task(t: &trd_core::task::Task, project: &str) -> trd_api::TaskDto {
+    use trd_core::task::TaskOwner;
+    trd_api::TaskDto {
+        id: t.id.to_string(),
+        project: project.to_string(),
+        project_id: t.project.to_string(),
+        name: t.name.clone(),
+        slug: t.slug.clone(),
+        kind: t.kind.as_str().to_string(),
+        owner: t.owner.as_ref().map(|o| match o {
+            TaskOwner::Human { login } => login.clone(),
+            TaskOwner::Agent => "agent".to_string(),
+        }),
+        branch: t.branch.clone(),
+        base: t.base.clone(),
+        worktree: t.worktree.display().to_string(),
+        owned_paths: t.owned_paths.clone(),
+        status: t.status.as_str().to_string(),
+        created_at: t.created_at.to_string(),
+        updated_at: t.updated_at.to_string(),
+    }
+}
