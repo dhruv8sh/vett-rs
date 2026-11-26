@@ -30,3 +30,12 @@ id_type!(
     /// Identifies a registered project.
     ProjectId
 );
+
+id_type!(
+    /// Identifies a task (one branch + worktree).
+    TaskId
+);
+id_type!(
+    /// Identifies a build job in the build queue.
+    BuildJobId
+);

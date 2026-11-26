@@ -1,0 +1,151 @@
+use std::path::PathBuf;
+
+use trd_core::error::CoreError;
+use trd_core::event::EventKind;
+use trd_core::ids::{ProjectId, TaskId};
+use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus, branch_for, slugify};
+use trd_testkit::builders::ts;
+use uuid::Uuid;
+
+#[test]
+fn slugify_keeps_ascii_letters_and_digits() {
+    assert_eq!(
+        slugify("Fix the Login page!").unwrap(),
+        "fix-the-login-page"
+    );
+    assert_eq!(slugify("  --CI  flake #42-- ").unwrap(), "ci-flake-42");
+    assert_eq!(slugify("café au lait").unwrap(), "caf-au-lait");
+    let long = slugify(&"word ".repeat(20)).unwrap();
+    assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
+}
+
+#[test]
+fn slugify_rejects_names_without_letters_or_digits() {
+    match slugify("!!! ---").unwrap_err() {
+        CoreError::Invalid { message, hint } => {
+            assert!(message.contains("!!! ---"));
+            assert!(hint.is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn branch_names_are_namespaced() {
+    assert_eq!(branch_for("fix-login"), "trd/fix-login");
+}
+
+#[test]
+fn status_transitions_follow_the_state_machine() {
+    use TaskStatus::*;
+    let allowed = [
+        (Planned, Claimed),
+        (Claimed, InProgress),
+        (InProgress, InReview),
+        (InReview, Done),
+        (Planned, Blocked),
+        (InProgress, Abandoned),
+        (Blocked, Claimed),
+        (Blocked, InProgress),
+        (Blocked, InReview),
+        (Blocked, Abandoned),
+    ];
+    for (from, to) in allowed {
+        assert!(from.can_move_to(to), "{from} -> {to} should be allowed");
+    }
+    let refused = [
+        (Planned, InProgress),
+        (Claimed, Done),
+        (Done, Blocked),
+        (Abandoned, Planned),
+        (InReview, Planned),
+        (Blocked, Done),
+        (Claimed, Claimed),
+    ];
+    for (from, to) in refused {
+        assert!(!from.can_move_to(to), "{from} -> {to} should be refused");
+    }
+    assert!(Done.is_terminal() && Abandoned.is_terminal() && !Blocked.is_terminal());
+}
+
+fn task() -> Task {
+    Task {
+        id: TaskId(Uuid::from_u128(1)),
+        project: ProjectId(Uuid::from_u128(2)),
+        name: "Fix login".into(),
+        slug: "fix-login".into(),
+        kind: TaskKind::Dev,
+        owner: None,
+        branch: "trd/fix-login".into(),
+        base: "main".into(),
+        worktree: PathBuf::from("/data/worktrees/widget/fix-login"),
+        owned_paths: vec!["src/login/**".into()],
+        status: TaskStatus::Planned,
+        created_at: ts("2026-11-26T12:00:00Z"),
+        updated_at: ts("2026-11-26T12:00:00Z"),
+    }
+}
+
+#[test]
+fn move_to_updates_status_and_time_or_explains_the_refusal() {
+    let mut t = task();
+    t.move_to(TaskStatus::Claimed, ts("2026-11-26T13:00:00Z"))
+        .unwrap();
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(t.updated_at, ts("2026-11-26T13:00:00Z"));
+
+    let err = t
+        .move_to(TaskStatus::Done, ts("2026-11-26T14:00:00Z"))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cannot move task `fix-login` from claimed to done"
+    );
+    assert!(matches!(err, CoreError::InvalidTransition { .. }));
+    assert_eq!(
+        t.status,
+        TaskStatus::Claimed,
+        "a refused move changes nothing"
+    );
+}
+
+#[test]
+fn task_serde_uses_snake_case_names() {
+    let mut t = task();
+    t.owner = Some(TaskOwner::Human {
+        login: "octocat".into(),
+    });
+    t.status = TaskStatus::InReview;
+    let json = serde_json::to_value(&t).unwrap();
+    assert_eq!(json["status"], "in_review");
+    assert_eq!(json["kind"], "dev");
+    assert_eq!(
+        json["owner"],
+        serde_json::json!({"type": "human", "login": "octocat"})
+    );
+    let back: Task = serde_json::from_value(json).unwrap();
+    assert_eq!(back, t);
+    for status in TaskStatus::ALL {
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            format!("\"{}\"", status.as_str())
+        );
+        assert_eq!(TaskStatus::parse(status.as_str()), Some(status));
+    }
+}
+
+#[test]
+fn every_event_kind_round_trips_by_its_name() {
+    let mut names: Vec<&str> = EventKind::ALL.iter().map(|k| k.as_str()).collect();
+    for kind in EventKind::ALL {
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("\"{}\"", kind.as_str())
+        );
+        assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), EventKind::ALL.len(), "duplicate event names");
+    assert!(EventKind::parse("build.failed").is_some());
+}

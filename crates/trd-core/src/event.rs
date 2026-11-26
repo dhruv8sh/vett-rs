@@ -11,13 +11,40 @@ pub enum EventKind {
     ProjectRegistered,
     #[serde(rename = "project.removed")]
     ProjectRemoved,
+    #[serde(rename = "task.created")]
+    TaskCreated,
+    #[serde(rename = "task.updated")]
+    TaskUpdated,
+    #[serde(rename = "worktree.created")]
+    WorktreeCreated,
+    #[serde(rename = "worktree.removed")]
+    WorktreeRemoved,
+    #[serde(rename = "build.queued")]
+    BuildQueued,
+    #[serde(rename = "build.started")]
+    BuildStarted,
+    #[serde(rename = "build.succeeded")]
+    BuildSucceeded,
+    #[serde(rename = "build.failed")]
+    BuildFailed,
+    #[serde(rename = "build.cancelled")]
+    BuildCancelled,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 3] = [
+    pub const ALL: [EventKind; 12] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
+        Self::TaskCreated,
+        Self::TaskUpdated,
+        Self::WorktreeCreated,
+        Self::WorktreeRemoved,
+        Self::BuildQueued,
+        Self::BuildStarted,
+        Self::BuildSucceeded,
+        Self::BuildFailed,
+        Self::BuildCancelled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -25,6 +52,15 @@ impl EventKind {
             Self::DaemonStarted => "daemon.started",
             Self::ProjectRegistered => "project.registered",
             Self::ProjectRemoved => "project.removed",
+            Self::TaskCreated => "task.created",
+            Self::TaskUpdated => "task.updated",
+            Self::WorktreeCreated => "worktree.created",
+            Self::WorktreeRemoved => "worktree.removed",
+            Self::BuildQueued => "build.queued",
+            Self::BuildStarted => "build.started",
+            Self::BuildSucceeded => "build.succeeded",
+            Self::BuildFailed => "build.failed",
+            Self::BuildCancelled => "build.cancelled",
         }
     }
 

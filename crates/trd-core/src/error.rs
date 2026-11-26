@@ -57,6 +57,17 @@ pub enum CoreError {
         message: String,
         hint: Option<String>,
     },
+    #[error("{message}")]
+    Conflict {
+        message: String,
+        hint: Option<String>,
+    },
+    #[error("cannot move {what} from {from} to {to}")]
+    InvalidTransition {
+        what: String,
+        from: String,
+        to: String,
+    },
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
