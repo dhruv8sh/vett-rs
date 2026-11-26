@@ -23,6 +23,8 @@ pub struct WorktreeService {
 }
 
 impl WorktreeService {
+    /// `managed_root` must be canonical (symlinks resolved), because git reports canonical
+    /// paths and the `managed` flag is a prefix comparison. The API layer canonicalizes it.
     pub fn new(store: Arc<dyn Store>, vcs: Arc<dyn Vcs>, managed_root: PathBuf) -> Self {
         Self {
             store,
