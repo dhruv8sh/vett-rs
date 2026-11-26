@@ -1,0 +1,573 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use trd_core::Timestamp;
+use trd_core::build::{BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot};
+use trd_core::error::{CoreError, PortError, PortErrorKind};
+use trd_core::event::{Event, EventKind, NewEvent};
+use trd_core::ids::ProjectId;
+use trd_core::ports::{BuildStore, Store};
+use trd_core::project::Project;
+use trd_core::services::builds::{BuildService, NewBuild, Pumped};
+use trd_core::services::events::EventLog;
+use trd_testkit::builders::build_job;
+use trd_testkit::fakes::{FakeLoad, FakeRunner, FixedClock, MemStore, RecordingPublisher, SeqIds};
+
+/// Event store that fails the n-th `build.started` append (1-based; 0 = never).
+#[derive(Default)]
+struct FlakyEvents {
+    inner: MemStore,
+    fail_started: AtomicUsize,
+    started_seen: AtomicUsize,
+}
+
+#[async_trait]
+impl Store for FlakyEvents {
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
+        self.inner.insert_project(project).await
+    }
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
+        self.inner.list_projects().await
+    }
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
+        self.inner.get_project(id).await
+    }
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        self.inner.delete_project(id).await
+    }
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
+        if event.kind == EventKind::BuildStarted {
+            let seen = self.started_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == self.fail_started.load(Ordering::SeqCst) {
+                return Err(PortError::internal("event log is full"));
+            }
+        }
+        self.inner.append_event(at, event).await
+    }
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
+        self.inner.events_since(after_seq, limit).await
+    }
+}
+
+struct H {
+    store: Arc<MemStore>,
+    event_store: Arc<FlakyEvents>,
+    runner: Arc<FakeRunner>,
+    load: Arc<FakeLoad>,
+    publisher: Arc<RecordingPublisher>,
+    builds: Arc<BuildService>,
+}
+
+fn harness(max: usize) -> H {
+    let store = Arc::new(MemStore::default());
+    let event_store = Arc::new(FlakyEvents::default());
+    let runner = Arc::new(FakeRunner::default());
+    let load = Arc::new(FakeLoad::idle());
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(
+        event_store.clone(),
+        clock.clone(),
+        publisher.clone(),
+    ));
+    let mut limits = BuildLimits::for_cpus(16);
+    limits.max_concurrent = max;
+    let builds = Arc::new(BuildService::new(
+        store.clone(),
+        runner.clone(),
+        load.clone(),
+        clock,
+        Arc::new(SeqIds::default()),
+        events,
+        PathBuf::from("/logs"),
+        limits,
+    ));
+    H {
+        store,
+        event_store,
+        runner,
+        load,
+        publisher,
+        builds,
+    }
+}
+
+fn new(command: &str, priority: BuildPriority) -> NewBuild {
+    NewBuild {
+        project: None,
+        task: None,
+        command: command.to_string(),
+        cwd: PathBuf::from("/src/widget"),
+        priority,
+        requested_by: "octocat".to_string(),
+    }
+}
+
+fn kinds(h: &H) -> Vec<EventKind> {
+    h.publisher.events().iter().map(|e| e.kind).collect()
+}
+
+/// Pumps and expects no error.
+async fn pump(h: &H) -> Vec<BoxFuture<'static, ()>> {
+    let Pumped { started, error } = h.builds.pump().await;
+    assert_eq!(error, None);
+    started
+}
+
+#[tokio::test]
+async fn second_build_waits_for_the_slot() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("make a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let b = h
+        .builds
+        .submit(new("make b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    assert_eq!(a.log, PathBuf::from(format!("/logs/{}.log", a.id)));
+
+    let running = pump(&h).await;
+    assert_eq!(running.len(), 1);
+    assert_eq!(h.runner.started(), vec!["make a"]);
+    assert_eq!(h.builds.get(a.id).await.unwrap().state, BuildState::Running);
+    assert_eq!(h.builds.get(b.id).await.unwrap().state, BuildState::Queued);
+    assert_eq!(
+        h.builds.wait_reason().as_deref(),
+        Some("all 1 build slots are busy")
+    );
+    assert_eq!(
+        (
+            h.builds.running_count().await,
+            h.builds.queued_count().await.unwrap()
+        ),
+        (1, 1)
+    );
+    assert!(pump(&h).await.is_empty(), "the slot is still taken");
+
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    h.runner.finish("make a", BuildOutcome::Exited(0));
+    task.await.unwrap();
+    let a = h.builds.get(a.id).await.unwrap();
+    assert_eq!(a.state, BuildState::Succeeded);
+    assert_eq!(a.exit_code, Some(0));
+    assert!(a.finished_at.is_some());
+    assert_eq!(h.builds.running_count().await, 0);
+
+    let second = pump(&h).await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(h.runner.started(), vec!["make a", "make b"]);
+    assert_eq!(h.builds.get(b.id).await.unwrap().state, BuildState::Running);
+    assert_eq!(h.builds.wait_reason(), None);
+
+    let task = tokio::spawn(second.into_iter().next().unwrap());
+    h.runner.finish("make b", BuildOutcome::Exited(3));
+    task.await.unwrap();
+    let b = h.builds.get(b.id).await.unwrap();
+    assert_eq!((b.state, b.exit_code), (BuildState::Failed, Some(3)));
+    assert_eq!(
+        kinds(&h),
+        vec![
+            EventKind::BuildQueued,
+            EventKind::BuildQueued,
+            EventKind::BuildStarted,
+            EventKind::BuildSucceeded,
+            EventKind::BuildStarted,
+            EventKind::BuildFailed,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn interactive_builds_jump_the_queue() {
+    let h = harness(1);
+    h.builds
+        .submit(new("background", BuildPriority::Background))
+        .await
+        .unwrap();
+    h.builds
+        .submit(new("interactive", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    pump(&h).await;
+    assert_eq!(h.runner.started(), vec!["interactive"]);
+}
+
+#[tokio::test]
+async fn load_guard_holds_back_only_the_second_build() {
+    let h = harness(4);
+    h.load.set(LoadSnapshot {
+        cpus: 4,
+        load1: 10.0,
+        free_mem: 64 << 30,
+    });
+    h.builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    h.builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    assert_eq!(pump(&h).await.len(), 1, "nothing running: load ignored");
+    assert!(
+        h.builds
+            .wait_reason()
+            .unwrap()
+            .starts_with("system load 10.0")
+    );
+}
+
+#[tokio::test]
+async fn failures_are_recorded_with_reasons() {
+    let h = harness(4);
+    let exit = h
+        .builds
+        .submit(new("exit", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let sig = h
+        .builds
+        .submit(new("sig", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let futures = pump(&h).await;
+    let handles: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    h.runner.finish("exit", BuildOutcome::Exited(2));
+    h.runner.finish("sig", BuildOutcome::Signalled(9));
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let exit = h.builds.get(exit.id).await.unwrap();
+    assert_eq!((exit.state, exit.exit_code), (BuildState::Failed, Some(2)));
+    let sig = h.builds.get(sig.id).await.unwrap();
+    assert_eq!(sig.state, BuildState::Failed);
+    assert_eq!(sig.reason.as_deref(), Some("killed by signal 9"));
+
+    h.runner
+        .fail_next_start(PortError::internal("cannot start sh"));
+    let broken = h
+        .builds
+        .submit(new("broken", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let next = h
+        .builds
+        .submit(new("next", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    // A start failure stops this round (controller ruling 2); the next pump carries on.
+    let Pumped { started, error } = h.builds.pump().await;
+    assert!(started.is_empty());
+    assert_eq!(error.unwrap().to_string(), "cannot start sh");
+    let broken = h.builds.get(broken.id).await.unwrap();
+    assert_eq!(broken.state, BuildState::Failed);
+    assert_eq!(broken.reason.as_deref(), Some("cannot start sh"));
+    assert_eq!(broken.started_at, None);
+    assert!(broken.finished_at.is_some());
+    assert_eq!(
+        h.builds.get(next.id).await.unwrap().state,
+        BuildState::Queued
+    );
+    assert_eq!(pump(&h).await.len(), 1);
+    assert_eq!(
+        h.builds.get(next.id).await.unwrap().state,
+        BuildState::Running
+    );
+}
+
+#[tokio::test]
+async fn a_failure_mid_pump_keeps_the_builds_already_started() {
+    let h = harness(4);
+    h.event_store.fail_started.store(2, Ordering::SeqCst);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let b = h
+        .builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let c = h
+        .builds
+        .submit(new("c", BuildPriority::Interactive))
+        .await
+        .unwrap();
+
+    let Pumped { started, error } = h.builds.pump().await;
+    assert!(error.is_some(), "the failed emit is reported");
+    assert_eq!(
+        started.len(),
+        2,
+        "a's future, and b's so b's stop is awaited"
+    );
+    assert_eq!(h.runner.started(), vec!["a", "b"]);
+    assert_eq!(
+        h.builds.get(c.id).await.unwrap().state,
+        BuildState::Queued,
+        "admission stopped for this round"
+    );
+    let b_now = h.builds.get(b.id).await.unwrap();
+    assert_eq!(b_now.state, BuildState::Failed);
+    assert!(b_now.reason.unwrap().contains("event log is full"));
+
+    let handles: Vec<_> = started.into_iter().map(tokio::spawn).collect();
+    h.runner.finish("a", BuildOutcome::Exited(0));
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        h.builds.get(a.id).await.unwrap().state,
+        BuildState::Succeeded
+    );
+    assert_eq!(
+        h.builds.get(b.id).await.unwrap().state,
+        BuildState::Failed,
+        "b stays failed after its cancelled run ends"
+    );
+    assert_eq!(h.builds.running_count().await, 0, "no slot leaked");
+    assert_eq!(pump(&h).await.len(), 1, "c runs next round");
+}
+
+#[tokio::test]
+async fn cancel_queued_running_and_finished() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let b = h
+        .builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let running = pump(&h).await;
+
+    let b = h
+        .builds
+        .cancel(b.id, "cancelled by octocat".into())
+        .await
+        .unwrap();
+    assert_eq!(b.state, BuildState::Cancelled);
+    assert_eq!(b.reason.as_deref(), Some("cancelled by octocat"));
+    assert!(b.finished_at.is_some());
+
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    let pending = h.builds.cancel(a.id, "interrupted".into()).await.unwrap();
+    assert_eq!(
+        pending.state,
+        BuildState::Running,
+        "the runner records the end"
+    );
+    task.await.unwrap();
+    let a = h.builds.get(a.id).await.unwrap();
+    assert_eq!(a.state, BuildState::Cancelled);
+    assert_eq!(a.reason.as_deref(), Some("interrupted"));
+    assert_eq!(h.builds.running_count().await, 0);
+
+    assert!(matches!(
+        h.builds.cancel(a.id, "again".into()).await.unwrap_err(),
+        CoreError::InvalidTransition { .. }
+    ));
+    assert_eq!(
+        kinds(&h)[2..],
+        [
+            EventKind::BuildStarted,
+            EventKind::BuildCancelled,
+            EventKind::BuildCancelled
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recover_cancels_leftover_builds() {
+    let h = harness(1);
+    let mut running = build_job(1, "was running", "2026-11-26T11:00:00Z");
+    running.state = BuildState::Running;
+    let queued = build_job(2, "was queued", "2026-11-26T11:00:01Z");
+    let mut done = build_job(3, "was done", "2026-11-26T11:00:02Z");
+    done.state = BuildState::Succeeded;
+    for job in [&running, &queued, &done] {
+        h.store.insert_build(job).await.unwrap();
+    }
+    assert_eq!(h.builds.recover().await.unwrap(), 2);
+    for id in [running.id, queued.id] {
+        let job = h.builds.get(id).await.unwrap();
+        assert_eq!(job.state, BuildState::Cancelled);
+        assert_eq!(job.reason.as_deref(), Some("daemon restarted"));
+        assert!(job.finished_at.is_some());
+    }
+    assert_eq!(
+        h.builds.get(done.id).await.unwrap().state,
+        BuildState::Succeeded
+    );
+    assert!(pump(&h).await.is_empty(), "nothing is restarted");
+    assert_eq!(h.runner.started(), Vec::<String>::new());
+    assert_eq!(
+        h.builds
+            .list(&[BuildState::Queued, BuildState::Running], 100)
+            .await
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        kinds(&h),
+        vec![EventKind::BuildCancelled, EventKind::BuildCancelled]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_queued_then_running_on_request() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let b = h
+        .builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let task = tokio::spawn(pump(&h).await.into_iter().next().unwrap());
+    h.builds.shutdown().await.unwrap();
+    let b = h.builds.get(b.id).await.unwrap();
+    assert_eq!(b.state, BuildState::Cancelled);
+    assert_eq!(b.reason.as_deref(), Some("daemon stopped"));
+    assert_eq!(
+        h.builds.get(a.id).await.unwrap().state,
+        BuildState::Running,
+        "shutdown leaves running builds alone"
+    );
+    assert_eq!(h.builds.running_count().await, 1);
+
+    assert_eq!(
+        h.builds
+            .cancel_running("daemon stopped".into())
+            .await
+            .unwrap(),
+        1
+    );
+    task.await.unwrap();
+    let a = h.builds.get(a.id).await.unwrap();
+    assert_eq!(a.state, BuildState::Cancelled);
+    assert_eq!(a.reason.as_deref(), Some("daemon stopped"));
+    assert_eq!(h.builds.running_count().await, 0);
+    assert_eq!(h.builds.cancel_running("again".into()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn after_shutdown_nothing_new_starts_but_running_builds_finish() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let running = pump(&h).await;
+    h.builds.shutdown().await.unwrap();
+
+    let err = h
+        .builds
+        .submit(new("late", BuildPriority::Interactive))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Unavailable),
+        "{err:?}"
+    );
+    assert_eq!(h.builds.queued_count().await.unwrap(), 0);
+
+    // A row queued behind the service's back (e.g. by a racing writer) is not started either.
+    h.store
+        .insert_build(&build_job(99, "sneaky", "2026-11-26T11:00:00Z"))
+        .await
+        .unwrap();
+    let Pumped { started, error } = h.builds.pump().await;
+    assert!(started.is_empty());
+    assert_eq!(error, None);
+
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    h.runner.finish("a", BuildOutcome::Exited(0));
+    task.await.unwrap();
+    assert_eq!(
+        h.builds.get(a.id).await.unwrap().state,
+        BuildState::Succeeded
+    );
+    assert_eq!(h.runner.started(), vec!["a"]);
+}
+
+#[tokio::test]
+async fn resolve_by_prefix_and_reject_empty_commands() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let full = a.id.to_string();
+    assert_eq!(h.builds.resolve(&full).await.unwrap().id, a.id);
+    // SeqIds ids differ only in the last digit; while `a` is the only build, a prefix is unique.
+    assert_eq!(
+        h.builds.resolve(&full[..full.len() - 1]).await.unwrap().id,
+        a.id
+    );
+    h.builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.builds.resolve(&full[..8]).await.unwrap_err(),
+        CoreError::Invalid { .. }
+    ));
+    assert!(matches!(
+        h.builds.resolve("abc").await.unwrap_err(),
+        CoreError::Invalid { .. }
+    ));
+    assert!(matches!(
+        h.builds.resolve("ffffffff").await.unwrap_err(),
+        CoreError::NotFound { .. }
+    ));
+    assert!(matches!(
+        h.builds
+            .submit(new("   ", BuildPriority::Interactive))
+            .await
+            .unwrap_err(),
+        CoreError::Invalid { .. }
+    ));
+}
+
+#[tokio::test]
+async fn resolve_by_suffix_when_prefixes_collide() {
+    // Like UUIDv7 ids made in the same minute, SeqIds ids share their leading characters.
+    let h = harness(1);
+    let mut jobs = Vec::new();
+    for c in ["a", "b", "c"] {
+        jobs.push(
+            h.builds
+                .submit(new(c, BuildPriority::Interactive))
+                .await
+                .unwrap(),
+        );
+    }
+    let ids: Vec<String> = jobs.iter().map(|j| j.id.to_string()).collect();
+    assert!(ids.iter().all(|id| id[..8] == ids[0][..8]));
+    for job in &jobs {
+        let id = job.id.to_string();
+        let short = &id[id.len() - 8..];
+        assert_eq!(h.builds.resolve(short).await.unwrap().id, job.id, "{short}");
+    }
+    // Every id ends in "0000000x", so a 4-char suffix of zeros matches all three.
+    assert!(matches!(
+        h.builds.resolve("0000").await.unwrap_err(),
+        CoreError::Invalid { .. }
+    ));
+}

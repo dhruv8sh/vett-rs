@@ -127,6 +127,10 @@ impl BuildJob {
     }
 
     /// `Running` → `Succeeded` (exit 0), `Failed` (other exit, signal or error) or `Cancelled`.
+    ///
+    /// `Cancelled` keeps the reason recorded when the cancel was requested (default
+    /// `cancelled`); every other outcome replaces it, so a cancel request that lost the race
+    /// against a normal exit leaves no stale reason.
     pub fn finish(&mut self, at: Timestamp, outcome: &BuildOutcome) -> CoreResult<()> {
         let (to, exit_code, reason) = match outcome {
             BuildOutcome::Exited(0) => (BuildState::Succeeded, Some(0), None),
@@ -136,16 +140,22 @@ impl BuildJob {
                 None,
                 Some(format!("killed by signal {sig}")),
             ),
-            BuildOutcome::Cancelled => (BuildState::Cancelled, None, None),
+            BuildOutcome::Cancelled => (
+                BuildState::Cancelled,
+                None,
+                Some(
+                    self.reason
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".to_string()),
+                ),
+            ),
             BuildOutcome::Error(message) => (BuildState::Failed, None, Some(message.clone())),
         };
         self.check_move(to)?;
         self.state = to;
         self.finished_at = Some(at);
         self.exit_code = exit_code;
-        if reason.is_some() {
-            self.reason = reason;
-        }
+        self.reason = reason;
         Ok(())
     }
 

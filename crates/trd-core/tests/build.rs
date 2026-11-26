@@ -252,3 +252,26 @@ fn refused_moves_leave_the_job_unchanged() {
     assert!(running.start(at).is_err());
     assert_eq!(running, before);
 }
+
+#[test]
+fn cancelled_outcome_keeps_the_requested_reason_or_says_cancelled() {
+    let at = ts("2026-11-26T13:00:00Z");
+    let mut j = job(1, BuildPriority::Interactive, "2026-11-26T12:00:00Z");
+    j.start(at).unwrap();
+    j.finish(at, &BuildOutcome::Cancelled).unwrap();
+    assert_eq!(j.state, BuildState::Cancelled);
+    assert_eq!(j.reason.as_deref(), Some("cancelled"));
+
+    let mut j = job(2, BuildPriority::Interactive, "2026-11-26T12:00:00Z");
+    j.start(at).unwrap();
+    j.reason = Some("interrupted".into());
+    j.finish(at, &BuildOutcome::Cancelled).unwrap();
+    assert_eq!(j.reason.as_deref(), Some("interrupted"));
+
+    // A cancel request that lost the race against a normal exit leaves no stale reason.
+    let mut j = job(3, BuildPriority::Interactive, "2026-11-26T12:00:00Z");
+    j.start(at).unwrap();
+    j.reason = Some("interrupted".into());
+    j.finish(at, &BuildOutcome::Exited(0)).unwrap();
+    assert_eq!((j.state, j.reason), (BuildState::Succeeded, None));
+}
