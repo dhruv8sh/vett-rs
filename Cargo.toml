@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
+members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-agent-claude", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -25,6 +25,7 @@ trd-testkit = { path = "crates/trd-testkit" }
 trd-proc = { path = "crates/trd-proc" }
 trd-paths = { path = "crates/trd-paths" }
 trd-build = { path = "crates/adapters/trd-build" }
+trd-agent-claude = { path = "crates/adapters/trd-agent-claude" }
 trd-system = { path = "crates/adapters/trd-system" }
 trd-store-sqlite = { path = "crates/adapters/trd-store-sqlite" }
 trd-forge-gh = { path = "crates/adapters/trd-forge-gh" }

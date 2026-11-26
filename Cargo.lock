@@ -1525,6 +1525,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "trd-agent-claude"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "jiff",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "trd-core",
+ "which",
+]
+
+[[package]]
 name = "trd-api"
 version = "0.2.0"
 dependencies = [
