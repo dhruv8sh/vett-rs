@@ -223,6 +223,47 @@ pub fn task(json: bool, task: &trd_api::TaskDto) {
     out!("  id:       {}", task.id);
 }
 
+/// Writes text to stdout as-is (no newline added). A closed pipe is a quiet success.
+pub fn emit_raw(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let result = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    if let Some(code) = write_outcome(&result) {
+        std::process::exit(code);
+    }
+}
+
+pub fn builds(json: bool, builds: &[trd_api::BuildDto]) {
+    if json {
+        return print_json(builds);
+    }
+    if builds.is_empty() {
+        return out!("No builds.");
+    }
+    let mut t = table(&[
+        "BUILD", "STATE", "PRIORITY", "PROJECT", "QUEUED", "COMMAND", "NOTE",
+    ]);
+    for b in builds {
+        let note = match (b.state.as_str(), b.exit_code) {
+            ("queued", _) => b.waiting.clone().unwrap_or_default(),
+            (_, Some(code)) if code != 0 => format!("exit {code}"),
+            _ => b.reason.clone().unwrap_or_default(),
+        };
+        t.add_row(vec![
+            b.short_id.clone(),
+            b.state.clone(),
+            b.priority.clone(),
+            b.project.clone().unwrap_or_else(|| "-".to_string()),
+            b.queued_at.get(11..19).unwrap_or(&b.queued_at).to_string(),
+            truncate(&b.command, 50),
+            note,
+        ]);
+    }
+    out!("{t}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, truncate, write_outcome};

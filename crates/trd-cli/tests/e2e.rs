@@ -945,3 +945,164 @@ fn task_outside_a_project_exits_3() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
 }
+
+impl Env {
+    fn write_config(&self, text: &str) {
+        let dir = self.home.path().join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    }
+}
+
+fn ts(v: &Value) -> jiff::Timestamp {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn build_run_streams_output_and_reports_failure() {
+    let env = Env::new();
+    env.trd().args(["project", "add"]).assert().success();
+    let out = env
+        .trd()
+        .args([
+            "build",
+            "run",
+            "--",
+            "echo hello from the build; printf 'no newline'",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("hello from the build\nno newline"),
+        "{stdout}"
+    );
+
+    let (code, body) = env.json(&["build", "run", "--", "echo failing; exit 3"]);
+    assert_eq!(code, 10, "{body}");
+    assert_eq!(body["error"]["code"], "build_failed");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exit code 3"),
+        "{body}"
+    );
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("trd build log"),
+        "{body}"
+    );
+
+    let (code, ok) = env.json(&["build", "run", "--", "true"]);
+    assert_eq!(code, 0, "{ok}");
+    assert_eq!(ok["state"], "succeeded");
+    assert_eq!(ok["project"], "widget");
+
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    assert_eq!(all.as_array().unwrap().len(), 3, "{all}");
+    let failed = &all.as_array().unwrap()[1];
+    let log = env
+        .trd()
+        .args(["build", "log", failed["short_id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(log.stdout).unwrap(), "failing\n");
+}
+
+#[test]
+fn two_builds_share_one_slot() {
+    let env = Env::new();
+    env.write_config("[builds]\nmax_concurrent = 1\n");
+    env.trd().args(["daemon", "--detach"]).assert().success();
+    let spawn = || {
+        env.std_trd()
+            .args(["--json", "build", "run", "--", "sleep 1; echo done"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn(), spawn());
+    for child in [a, b] {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+    }
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    let mut jobs: Vec<&Value> = all.as_array().unwrap().iter().collect();
+    jobs.sort_by_key(|j| ts(&j["started_at"]));
+    assert_eq!(jobs.len(), 2);
+    assert!(
+        ts(&jobs[1]["started_at"]) >= ts(&jobs[0]["finished_at"]),
+        "builds overlapped: {all}"
+    );
+}
+
+#[test]
+fn ctrl_c_cancels_the_build() {
+    let env = Env::new();
+    let marker = env.home.path().join("started");
+    let cmd = format!("touch {}; sleep 300", marker.display());
+    let mut child = env
+        .std_trd()
+        .args(["build", "run", "--", &cmd])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "build never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let killed = StdCommand::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "trd did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    assert_eq!(all[0]["state"], "cancelled", "{all}");
+    assert_eq!(all[0]["reason"], "interrupted", "{all}");
+}
+
+#[test]
+fn build_cancel_and_unknown_ids() {
+    let env = Env::new();
+    let (code, queued) = env.json(&["build", "run", "--detach", "--", "sleep 300"]);
+    assert_eq!(code, 0, "{queued}");
+    let short = queued["short_id"].as_str().unwrap().to_string();
+    let (code, cancelled) = env.json(&["build", "cancel", &short]);
+    assert_eq!(code, 0, "{cancelled}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, job) = env.json(&["build", "list", "--all"]);
+        if job[0]["state"] == "cancelled" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{job}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (code, body) = env.json(&["build", "cancel", "ffffffff"]);
+    assert_eq!(code, 3, "{body}");
+    let (code, body) = env.json(&["build", "cancel", "abc"]);
+    assert_eq!(code, 2, "{body}");
+}

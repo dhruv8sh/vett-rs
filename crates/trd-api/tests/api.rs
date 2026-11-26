@@ -87,3 +87,11 @@ fn every_error_code_round_trips_by_its_name() {
         assert_eq!(back, code);
     }
 }
+
+#[test]
+fn build_outcome_codes_have_their_own_exit_codes() {
+    assert_eq!(trd_api::ErrorCode::BuildFailed.exit_code(), 10);
+    assert_eq!(trd_api::ErrorCode::Interrupted.exit_code(), 130);
+    assert_eq!(trd_api::ErrorCode::BuildFailed.as_str(), "build_failed");
+    assert_eq!(trd_api::ErrorCode::ALL.len(), 14);
+}

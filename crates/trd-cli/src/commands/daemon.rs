@@ -41,8 +41,9 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
 
 /// How long `daemon stop` waits for the shutdown request to be answered.
 const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long it waits for the daemon to exit, after asking and again after SIGTERM.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long it waits for the daemon to exit, after asking and again after SIGTERM. The daemon
+/// gives running builds up to 7 seconds to stop before it exits.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// Asks the daemon to shut down. If it does not answer or does not exit, and it still holds
 /// the instance lock, sends it SIGTERM (and SIGCONT). "Stopped" means the process released

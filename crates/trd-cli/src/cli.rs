@@ -36,6 +36,11 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Run builds through the machine-wide build queue
+    Build {
+        #[command(subcommand)]
+        command: BuildCommand,
+    },
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
@@ -239,5 +244,60 @@ mod tests {
         assert_eq!(args.name, "Fix login");
         assert_eq!(args.owns, vec!["src/**", "Cargo.toml"]);
         assert!(matches!(args.kind, super::TaskKindArg::Review));
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BuildCommand {
+    /// Queue a build in the current directory and stream its output until it ends
+    Run(BuildRunArgs),
+    /// List queued and running builds
+    List {
+        /// Recent finished builds too
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print a build's output
+    Log {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Keep printing until the build ends
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Cancel a queued or running build
+    Cancel {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BuildRunArgs {
+    /// Default: workflow inside an agent session (`TRD_SESSION_ID` set), else interactive
+    #[arg(long, value_enum)]
+    pub priority: Option<BuildPriorityArg>,
+    /// Queue the build and return without waiting
+    #[arg(long)]
+    pub detach: bool,
+    /// The command; a single argument is run as a shell command line
+    #[arg(last = true, required = true, num_args = 1..)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BuildPriorityArg {
+    Interactive,
+    Workflow,
+    Background,
+}
+
+impl BuildPriorityArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Workflow => "workflow",
+            Self::Background => "background",
+        }
     }
 }

@@ -15,12 +15,16 @@ pub enum ErrorCode {
     DaemonUnavailable,
     Unavailable,
     RateLimited,
+    /// A build run by the CLI ended unsuccessfully (never sent by the daemon).
+    BuildFailed,
+    /// The user pressed Ctrl-C while the CLI waited on a build (never sent by the daemon).
+    Interrupted,
     /// A code this version of trd does not know.
     Unknown,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 12] = [
+    pub const ALL: [ErrorCode; 14] = [
         Self::Internal,
         Self::Usage,
         Self::Invalid,
@@ -32,6 +36,8 @@ impl ErrorCode {
         Self::DaemonUnavailable,
         Self::Unavailable,
         Self::RateLimited,
+        Self::BuildFailed,
+        Self::Interrupted,
         Self::Unknown,
     ];
 
@@ -49,6 +55,8 @@ impl ErrorCode {
             Self::DaemonUnavailable => "daemon_unavailable",
             Self::Unavailable => "unavailable",
             Self::RateLimited => "rate_limited",
+            Self::BuildFailed => "build_failed",
+            Self::Interrupted => "interrupted",
             Self::Unknown => "unknown",
         }
     }
@@ -63,14 +71,16 @@ impl ErrorCode {
             Self::DependencyMissing | Self::Auth => 5,
             Self::DaemonUnavailable => 6,
             Self::Unavailable | Self::RateLimited => 7,
+            Self::BuildFailed => 10,
+            Self::Interrupted => 130,
         }
     }
 
     pub fn http_status(self) -> u16 {
         match self {
             Self::Internal | Self::Unknown => 500,
-            Self::Usage => 400,
-            Self::Invalid => 422,
+            Self::Usage | Self::Interrupted => 400,
+            Self::Invalid | Self::BuildFailed => 422,
             Self::NotFound => 404,
             Self::Refused | Self::Conflict => 409,
             Self::DependencyMissing | Self::Auth => 424,
