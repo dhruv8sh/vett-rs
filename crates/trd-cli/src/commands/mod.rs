@@ -4,6 +4,7 @@ mod list;
 mod project;
 pub mod setup;
 mod status;
+mod task;
 
 use trd_api::ErrorBody;
 
@@ -20,6 +21,7 @@ pub async fn dispatch(cli: Cli) -> CmdResult {
         Command::Project { command } => project::run(&ctx, command).await,
         Command::List(args) => list::run(&ctx, args).await,
         Command::Setup(args) => setup::run(&ctx, args).await,
+        Command::Task { command } => task::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
     }
 }

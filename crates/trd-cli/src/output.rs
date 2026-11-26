@@ -185,6 +185,44 @@ pub fn projects(json: bool, projects: &[ProjectDto]) {
     out!("{t}");
 }
 
+pub fn tasks(json: bool, tasks: &[trd_api::TaskDto]) {
+    if json {
+        return print_json(tasks);
+    }
+    if tasks.is_empty() {
+        return out!("No tasks. Create one with `trd task new <name>`.");
+    }
+    let mut t = table(&["PROJECT", "TASK", "STATUS", "KIND", "BRANCH", "CREATED"]);
+    for task in tasks {
+        t.add_row(vec![
+            task.project.clone(),
+            task.slug.clone(),
+            task.status.clone(),
+            task.kind.clone(),
+            task.branch.clone(),
+            day(&task.created_at).to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn task(json: bool, task: &trd_api::TaskDto) {
+    if json {
+        return print_json(task);
+    }
+    out!("{} ({})", task.name, task.slug);
+    out!("  project:  {}", task.project);
+    out!("  status:   {}", task.status);
+    out!("  kind:     {}", task.kind);
+    out!("  owner:    {}", task.owner.as_deref().unwrap_or("-"));
+    out!("  branch:   {} (from {})", task.branch, task.base);
+    out!("  worktree: {}", task.worktree);
+    if !task.owned_paths.is_empty() {
+        out!("  owns:     {}", task.owned_paths.join(", "));
+    }
+    out!("  id:       {}", task.id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, truncate, write_outcome};

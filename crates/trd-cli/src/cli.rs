@@ -31,6 +31,11 @@ pub enum Command {
     List(ListArgs),
     /// First-run setup: check tools, record your GitHub login, register this repo
     Setup(SetupArgs),
+    /// Create and manage tasks (one branch and worktree each)
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
@@ -95,6 +100,74 @@ pub struct SetupArgs {
     pub yes: bool,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Create a task: a branch `trd/<slug>` and a worktree for it
+    New(TaskNewArgs),
+    /// List tasks
+    List {
+        /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Show one task
+    Show {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Mark a task abandoned (its branch is kept)
+    Abandon {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Also remove the task's worktree
+        #[arg(long)]
+        remove_worktree: bool,
+        /// Remove the worktree even if it has local changes (they are lost)
+        #[arg(long, requires = "remove_worktree")]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNewArgs {
+    /// What the task is, e.g. "Fix login"
+    pub name: String,
+    /// Project name or id (default: the project containing the current directory)
+    #[arg(long)]
+    pub project: Option<String>,
+    #[arg(long, value_enum, default_value_t = TaskKindArg::Dev)]
+    pub kind: TaskKindArg,
+    /// Branch, tag or commit to start from (default: the project's default branch)
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Paths (globs) this task is expected to change; repeatable
+    #[arg(long = "owns", value_name = "GLOB")]
+    pub owns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TaskKindArg {
+    Dev,
+    Review,
+    Triage,
+    Custom,
+}
+
+impl TaskKindArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Review => "review",
+            Self::Triage => "triage",
+            Self::Custom => "custom",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
@@ -140,5 +213,31 @@ mod tests {
     #[test]
     fn rejects_zero_limit() {
         assert!(Cli::try_parse_from(["trd", "list", "prs", "--limit", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_task_new_with_repeated_owns() {
+        let cli = Cli::try_parse_from([
+            "trd",
+            "task",
+            "new",
+            "Fix login",
+            "--owns",
+            "src/**",
+            "--owns",
+            "Cargo.toml",
+            "--kind",
+            "review",
+        ])
+        .unwrap();
+        let Command::Task {
+            command: super::TaskCommand::New(args),
+        } = cli.command
+        else {
+            panic!("expected task new")
+        };
+        assert_eq!(args.name, "Fix login");
+        assert_eq!(args.owns, vec!["src/**", "Cargo.toml"]);
+        assert!(matches!(args.kind, super::TaskKindArg::Review));
     }
 }

@@ -835,3 +835,113 @@ fn project_remove_unregisters_by_name() {
     assert_eq!(code, 3, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
 }
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn task_new_creates_branch_and_worktree() {
+    let env = Env::new();
+    let (code, task) = env.json(&["task", "new", "Fix login", "--owns", "src/**"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["slug"], "fix-login");
+    assert_eq!(task["project"], "widget");
+    let wt = PathBuf::from(task["worktree"].as_str().unwrap());
+    assert!(wt.join("README.md").exists(), "{}", wt.display());
+    assert!(wt.starts_with(std::fs::canonicalize(env.home.path()).unwrap()));
+    assert_eq!(
+        git_stdout(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "trd/fix-login"
+    );
+
+    let (_, listed) = env.json(&["list", "worktrees"]);
+    let managed: Vec<&Value> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["managed"] == true)
+        .collect();
+    assert_eq!(managed.len(), 1, "{listed}");
+
+    let out = env.trd().args(["task", "list"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("fix-login") && text.contains("planned"),
+        "{text}"
+    );
+
+    let (code, shown) = env.json(&["task", "show", "fix-login"]);
+    assert_eq!(code, 0);
+    assert_eq!(shown["id"], task["id"]);
+}
+
+#[test]
+fn duplicate_task_is_refused_and_leaves_nothing() {
+    let env = Env::new();
+    git(&env.repo, &["branch", "trd/taken"]);
+    let (code, body) = env.json(&["task", "new", "taken"]);
+    assert_eq!(code, 4, "{body}");
+    assert_eq!(body["error"]["code"], "conflict");
+    assert!(body["error"]["hint"].is_string(), "{body}");
+    let (_, tasks) = env.json(&["task", "list"]);
+    assert_eq!(tasks.as_array().unwrap().len(), 0);
+    assert!(!env.home.path().join("data/worktrees/widget/taken").exists());
+
+    env.json(&["task", "new", "fresh"]);
+    let (code, again) = env.json(&["task", "new", "Fresh!"]);
+    assert_eq!(code, 4, "{again}");
+    assert!(again["error"]["hint"].is_string(), "{again}");
+    // Exactly one task row, one task branch besides the pre-existing one, one extra worktree.
+    let (_, tasks) = env.json(&["task", "list"]);
+    assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
+    let branches = git_stdout(&env.repo, &["branch", "--list", "trd/*"]);
+    assert_eq!(branches.lines().count(), 2, "{branches}");
+    let worktrees = git_stdout(&env.repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(worktrees.matches("worktree ").count(), 2, "{worktrees}");
+}
+
+#[test]
+fn abandon_can_remove_the_worktree_but_keeps_the_branch() {
+    let env = Env::new();
+    let (_, task) = env.json(&["task", "new", "scratch"]);
+    let wt = PathBuf::from(task["worktree"].as_str().unwrap());
+    std::fs::write(wt.join("wip.txt"), "work in progress\n").unwrap();
+
+    let (code, refused) = env.json(&["task", "abandon", "scratch", "--remove-worktree"]);
+    assert_eq!(code, 4, "{refused}");
+    assert!(
+        refused["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--force")
+    );
+    assert!(wt.exists());
+
+    let (code, done) = env.json(&["task", "abandon", "scratch", "--remove-worktree", "--force"]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["status"], "abandoned");
+    assert!(!wt.exists());
+    assert!(git_stdout(&env.repo, &["branch", "--list", "trd/scratch"]).contains("trd/scratch"));
+}
+
+#[test]
+fn task_outside_a_project_exits_3() {
+    let env = Env::new();
+    let outside = env.home.path().join("user");
+    let out = env
+        .trd()
+        .current_dir(&outside)
+        .args(["--json", "task", "new", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}

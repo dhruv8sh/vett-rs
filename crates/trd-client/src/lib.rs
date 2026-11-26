@@ -116,6 +116,22 @@ impl Client {
         self.call(Method::POST, path, Some(bytes)).await
     }
 
+    pub async fn post_query<Q: Serialize, B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Q,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let qs =
+            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let full = if qs.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{qs}")
+        };
+        self.post(&full, body).await
+    }
+
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         self.call(Method::POST, path, None).await
     }
