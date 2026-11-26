@@ -213,6 +213,39 @@ async fn missing_base_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_base_that_looks_like_an_option_is_invalid() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = tmp.path().join("x");
+    for base in ["-x", "--orphan", "--detach"] {
+        let err = vcs
+            .create_worktree(&root, &wt, "trd/x", base)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid, "{base}: {err:?}");
+        assert!(err.hint.is_some(), "{err:?}");
+    }
+    assert!(!wt.exists());
+    assert!(!vcs.branch_exists(&root, "trd/x").await.unwrap());
+}
+
+/// Git's messages are matched in English, so every invocation runs in the C locale.
+#[tokio::test]
+async fn git_runs_in_the_c_locale() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("git");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf 'worktree /%s-%s\\nHEAD x\\n' \"$LC_ALL\" \"$LANG\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let entries = GitVcs::new(&fake).list_worktrees(dir.path()).await.unwrap();
+    assert_eq!(entries[0].path, PathBuf::from("/C-C"));
+}
+
+#[tokio::test]
 async fn dirty_worktree_needs_force() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");

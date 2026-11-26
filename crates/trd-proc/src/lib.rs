@@ -14,6 +14,7 @@ pub struct Cmd {
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
     env_remove: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
     timeout: Duration,
     missing_hint: Option<String>,
 }
@@ -38,6 +39,7 @@ impl Cmd {
             args: Vec::new(),
             cwd: None,
             env_remove: Vec::new(),
+            env: Vec::new(),
             timeout: Duration::from_secs(60),
             missing_hint: None,
         }
@@ -69,6 +71,13 @@ impl Cmd {
     #[must_use]
     pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
         self.env_remove.push(key.into());
+        self
+    }
+
+    /// Sets `key` for the program (after any [`Cmd::env_remove`]).
+    #[must_use]
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
         self
     }
 
@@ -112,6 +121,9 @@ impl Cmd {
         }
         for key in &self.env_remove {
             cmd.env_remove(key);
+        }
+        for (key, value) in &self.env {
+            cmd.env(key, value);
         }
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -182,6 +194,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stdout, "unset\n");
+    }
+
+    #[tokio::test]
+    async fn sets_requested_env_vars() {
+        let out = Cmd::new("sh")
+            .args(["-c", "echo \"$TRD_PROC_TEST\""])
+            .env_remove("TRD_PROC_TEST")
+            .env("TRD_PROC_TEST", "set")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "set\n");
     }
 
     #[tokio::test]

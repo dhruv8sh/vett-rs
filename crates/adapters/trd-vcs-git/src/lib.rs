@@ -41,6 +41,9 @@ impl GitVcs {
         GIT_REPO_ENV
             .iter()
             .fold(Cmd::new(&self.bin), Cmd::env_remove)
+            // Messages such as "is dirty" are matched in English.
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -148,6 +151,14 @@ impl Vcs for GitVcs {
         branch: &str,
         base: &str,
     ) -> Result<(), PortError> {
+        // Git would read it as an option (`--orphan`, `-x`...).
+        if base.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("base `{base}` cannot start with `-`"),
+            )
+            .with_hint("pass a branch, tag or commit as the base"));
+        }
         if self.branch_exists(root, branch).await? {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
