@@ -1,14 +1,15 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use trd_core::Timestamp;
+use trd_core::build::BuildJob;
 use trd_core::build::{BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot};
-use trd_core::error::{CoreError, PortError, PortErrorKind};
+use trd_core::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use trd_core::event::{Event, EventKind, NewEvent};
-use trd_core::ids::ProjectId;
+use trd_core::ids::{BuildJobId, ProjectId};
 use trd_core::ports::{BuildStore, Store};
 use trd_core::project::Project;
 use trd_core::services::builds::{BuildService, NewBuild, Pumped};
@@ -52,8 +53,48 @@ impl Store for FlakyEvents {
     }
 }
 
+/// Build store whose `update_build` fails once for each listed target state.
+#[derive(Default)]
+struct FlakyBuilds {
+    inner: MemStore,
+    fail_writes: Mutex<Vec<BuildState>>,
+}
+
+impl FlakyBuilds {
+    fn fail_writes(&self, states: &[BuildState]) {
+        self.fail_writes.lock().unwrap().extend_from_slice(states);
+    }
+}
+
+#[async_trait]
+impl BuildStore for FlakyBuilds {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError> {
+        self.inner.insert_build(job).await
+    }
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError> {
+        {
+            let mut fail = self.fail_writes.lock().unwrap();
+            if let Some(i) = fail.iter().position(|s| *s == job.state) {
+                fail.remove(i);
+                return Err(PortError::internal("disk is full"));
+            }
+        }
+        self.inner.update_build(job).await
+    }
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError> {
+        self.inner.get_build(id).await
+    }
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError> {
+        self.inner.list_builds(states, limit).await
+    }
+}
+
 struct H {
-    store: Arc<MemStore>,
+    store: Arc<FlakyBuilds>,
     event_store: Arc<FlakyEvents>,
     runner: Arc<FakeRunner>,
     load: Arc<FakeLoad>,
@@ -62,7 +103,7 @@ struct H {
 }
 
 fn harness(max: usize) -> H {
-    let store = Arc::new(MemStore::default());
+    let store = Arc::new(FlakyBuilds::default());
     let event_store = Arc::new(FlakyEvents::default());
     let runner = Arc::new(FakeRunner::default());
     let load = Arc::new(FakeLoad::idle());
@@ -111,7 +152,7 @@ fn kinds(h: &H) -> Vec<EventKind> {
 }
 
 /// Pumps and expects no error.
-async fn pump(h: &H) -> Vec<BoxFuture<'static, ()>> {
+async fn pump(h: &H) -> Vec<BoxFuture<'static, CoreResult<()>>> {
     let Pumped { started, error } = h.builds.pump().await;
     assert_eq!(error, None);
     started
@@ -152,7 +193,7 @@ async fn second_build_waits_for_the_slot() {
 
     let task = tokio::spawn(running.into_iter().next().unwrap());
     h.runner.finish("make a", BuildOutcome::Exited(0));
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     let a = h.builds.get(a.id).await.unwrap();
     assert_eq!(a.state, BuildState::Succeeded);
     assert_eq!(a.exit_code, Some(0));
@@ -167,7 +208,7 @@ async fn second_build_waits_for_the_slot() {
 
     let task = tokio::spawn(second.into_iter().next().unwrap());
     h.runner.finish("make b", BuildOutcome::Exited(3));
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     let b = h.builds.get(b.id).await.unwrap();
     assert_eq!((b.state, b.exit_code), (BuildState::Failed, Some(3)));
     assert_eq!(
@@ -241,7 +282,7 @@ async fn failures_are_recorded_with_reasons() {
     h.runner.finish("exit", BuildOutcome::Exited(2));
     h.runner.finish("sig", BuildOutcome::Signalled(9));
     for handle in handles {
-        handle.await.unwrap();
+        handle.await.unwrap().unwrap();
     }
     let exit = h.builds.get(exit.id).await.unwrap();
     assert_eq!((exit.state, exit.exit_code), (BuildState::Failed, Some(2)));
@@ -321,7 +362,7 @@ async fn a_failure_mid_pump_keeps_the_builds_already_started() {
     let handles: Vec<_> = started.into_iter().map(tokio::spawn).collect();
     h.runner.finish("a", BuildOutcome::Exited(0));
     for handle in handles {
-        handle.await.unwrap();
+        handle.await.unwrap().unwrap();
     }
     assert_eq!(
         h.builds.get(a.id).await.unwrap().state,
@@ -367,7 +408,7 @@ async fn cancel_queued_running_and_finished() {
         BuildState::Running,
         "the runner records the end"
     );
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     let a = h.builds.get(a.id).await.unwrap();
     assert_eq!(a.state, BuildState::Cancelled);
     assert_eq!(a.reason.as_deref(), Some("interrupted"));
@@ -456,7 +497,7 @@ async fn shutdown_cancels_queued_then_running_on_request() {
             .unwrap(),
         1
     );
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     let a = h.builds.get(a.id).await.unwrap();
     assert_eq!(a.state, BuildState::Cancelled);
     assert_eq!(a.reason.as_deref(), Some("daemon stopped"));
@@ -497,7 +538,7 @@ async fn after_shutdown_nothing_new_starts_but_running_builds_finish() {
 
     let task = tokio::spawn(running.into_iter().next().unwrap());
     h.runner.finish("a", BuildOutcome::Exited(0));
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     assert_eq!(
         h.builds.get(a.id).await.unwrap().state,
         BuildState::Succeeded
@@ -570,4 +611,102 @@ async fn resolve_by_suffix_when_prefixes_collide() {
         h.builds.resolve("0000").await.unwrap_err(),
         CoreError::Invalid { .. }
     ));
+}
+
+#[tokio::test]
+async fn an_outcome_that_cannot_be_recorded_marks_the_build_failed() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let task = tokio::spawn(pump(&h).await.into_iter().next().unwrap());
+    h.store.fail_writes(&[BuildState::Succeeded]);
+    h.runner.finish("a", BuildOutcome::Exited(0));
+    task.await.unwrap().unwrap();
+    let a = h.builds.get(a.id).await.unwrap();
+    assert_eq!(a.state, BuildState::Failed);
+    assert_eq!(
+        a.reason.as_deref(),
+        Some("could not record outcome: disk is full")
+    );
+    assert_eq!(h.builds.running_count().await, 0);
+    assert_eq!(kinds(&h).last(), Some(&EventKind::BuildFailed));
+}
+
+#[tokio::test]
+async fn when_no_outcome_can_be_recorded_the_future_reports_it() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let task = tokio::spawn(pump(&h).await.into_iter().next().unwrap());
+    h.store
+        .fail_writes(&[BuildState::Succeeded, BuildState::Failed]);
+    h.runner.finish("a", BuildOutcome::Exited(0));
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.to_string(), "disk is full");
+    assert_eq!(h.builds.get(a.id).await.unwrap().state, BuildState::Running);
+    assert_eq!(h.builds.running_count().await, 0, "the slot is freed");
+}
+
+#[tokio::test]
+async fn a_build_whose_start_was_never_recorded_is_not_started_again() {
+    let h = harness(1);
+    let a = h
+        .builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    // The `running` write fails, and so does marking the build failed.
+    h.store
+        .fail_writes(&[BuildState::Running, BuildState::Failed]);
+    let Pumped { started, error } = h.builds.pump().await;
+    assert!(error.is_some());
+    assert_eq!(
+        h.builds.wait_reason(),
+        None,
+        "no stale reason after an error"
+    );
+    assert_eq!(h.builds.get(a.id).await.unwrap().state, BuildState::Queued);
+    for future in started {
+        // The build was stopped; its future records the row as failed.
+        tokio::spawn(future).await.unwrap().unwrap();
+    }
+    let a = h.builds.get(a.id).await.unwrap();
+    assert_eq!(a.state, BuildState::Failed);
+    assert!(a.reason.unwrap().contains("start was not recorded"));
+    assert!(pump(&h).await.is_empty(), "never started twice");
+    assert_eq!(h.runner.started(), vec!["a"]);
+}
+
+#[tokio::test]
+async fn wait_reason_says_the_daemon_is_stopping() {
+    let h = harness(1);
+    h.builds
+        .submit(new("a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    h.builds
+        .submit(new("b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let _running = pump(&h).await;
+    assert_eq!(
+        h.builds.wait_reason().as_deref(),
+        Some("all 1 build slots are busy")
+    );
+    h.builds.shutdown().await.unwrap();
+    assert_eq!(
+        h.builds.wait_reason().as_deref(),
+        Some("the daemon is stopping")
+    );
+    assert!(pump(&h).await.is_empty());
+    assert_eq!(
+        h.builds.wait_reason().as_deref(),
+        Some("the daemon is stopping")
+    );
 }

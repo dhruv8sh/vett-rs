@@ -46,8 +46,12 @@ pub struct NewBuild {
 /// records the outcome. Dropping one leaves the build running and its slot leaked.
 #[must_use = "every started future must be spawned"]
 pub struct Pumped {
-    /// One per build started this round (also returned when `error` is set).
-    pub started: Vec<BoxFuture<'static, ()>>,
+    /// One per build started this round (also returned when `error` is set). Each resolves
+    /// once its build ended and the slot is free. When the outcome could not be recorded, the
+    /// build is marked failed with reason `could not record outcome: <error>`; `Err` only when
+    /// that also failed (the row may then still say `running`; log it, `recover` fixes it on
+    /// the next start).
+    pub started: Vec<BoxFuture<'static, CoreResult<()>>>,
     /// Why admission stopped early. The job it concerned was marked failed (best effort);
     /// builds started before it are unaffected. Call `pump` again later to carry on.
     pub error: Option<CoreError>,
@@ -152,7 +156,11 @@ impl BuildService {
             match self.admit_one(&mut running, &mut started).await {
                 Ok(true) => {}
                 Ok(false) => break None,
-                Err(e) => break Some(e),
+                Err(e) => {
+                    // Whatever the queue was waiting for is unknown until the next round.
+                    self.set_wait_reason(None);
+                    break Some(e);
+                }
             }
         };
         Pumped { started, error }
@@ -162,7 +170,7 @@ impl BuildService {
     async fn admit_one(
         self: &Arc<Self>,
         running: &mut HashMap<BuildJobId, Stop>,
-        started: &mut Vec<BoxFuture<'static, ()>>,
+        started: &mut Vec<BoxFuture<'static, CoreResult<()>>>,
     ) -> CoreResult<bool> {
         let mut queued = self
             .store
@@ -221,13 +229,11 @@ impl BuildService {
         self: &Arc<Self>,
         id: BuildJobId,
         done: BoxFuture<'static, BuildOutcome>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> BoxFuture<'static, CoreResult<()>> {
         let this = Arc::clone(self);
         async move {
             let outcome = done.await;
-            // Nothing above the service can act on a failure to record it; `recover` cleans
-            // up the row after the next restart.
-            let _ = this.finish(id, outcome).await;
+            this.finish(id, outcome).await
         }
         .boxed()
     }
@@ -236,14 +242,35 @@ impl BuildService {
         let mut running = self.running.lock().await;
         running.remove(&id);
         let mut job = self.get(id).await?;
-        // Refused when the row was already marked failed because its start was not recorded.
-        job.finish(self.clock.now(), &outcome)?;
-        let kind = match job.state {
+        let now = self.clock.now();
+        match job.state {
+            // Its `running` write failed and so did marking it failed: record it failed now,
+            // so the next `pump` cannot start it again.
+            BuildState::Queued => {
+                return self
+                    .record_failure(
+                        &mut job,
+                        "the build ran but its start was not recorded".to_string(),
+                    )
+                    .await;
+            }
+            // Already marked failed because its start was not recorded.
+            state if state.is_finished() => return Ok(()),
+            _ => {}
+        }
+        let mut ended = job.clone();
+        ended.finish(now, &outcome)?;
+        if let Err(e) = self.save(&ended).await {
+            // A row left `running` would keep `trd build run` waiting forever.
+            job.fail(now, format!("could not record outcome: {e}"))?;
+            return self.record(EventKind::BuildFailed, &job).await;
+        }
+        let kind = match ended.state {
             BuildState::Succeeded => EventKind::BuildSucceeded,
             BuildState::Cancelled => EventKind::BuildCancelled,
             _ => EventKind::BuildFailed,
         };
-        self.record(kind, &job).await
+        self.emit(kind, &ended).await
     }
 
     /// Queued: cancelled now. Running: asks the runner to stop and keeps `reason` for the
@@ -350,8 +377,12 @@ impl BuildService {
             .len())
     }
 
-    /// Why the head of the queue is not running, as of the last `pump`.
+    /// Why the head of the queue is not running, as of the last `pump`; `the daemon is
+    /// stopping` after `shutdown`.
     pub fn wait_reason(&self) -> Option<String> {
+        if self.is_closed() {
+            return Some("the daemon is stopping".to_string());
+        }
         self.wait_reason
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
