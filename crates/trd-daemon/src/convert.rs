@@ -1,7 +1,7 @@
 use trd_api::{
     EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto, ItemUpdateDto,
-    LabelDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto, PullRequestDto, WarningDto,
-    WorktreeDto,
+    LabelDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto, PullRequestDto,
+    WarningDto, WorktreeDto,
 };
 use trd_core::event::Event;
 use trd_core::forge::{
@@ -117,6 +117,18 @@ pub fn forge_item(i: ForgeItem) -> ForgeItemDto {
         milestone: i.milestone,
         labels: i.labels,
         updated_at: i.updated_at.to_string(),
+        body: i.body,
+        linked_prs: i
+            .linked_prs
+            .into_iter()
+            .map(|p| LinkedPrDto {
+                number: p.number,
+                title: p.title,
+                author: p.author,
+                state: state(p.state),
+                url: p.url,
+            })
+            .collect(),
     }
 }
 

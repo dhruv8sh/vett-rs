@@ -718,6 +718,22 @@ pub struct ForgeItemDto {
     pub milestone: Option<String>,
     pub labels: Vec<String>,
     pub updated_at: String,
+    /// The description (empty when none).
+    #[serde(default)]
+    pub body: String,
+    /// Issues only: the pull requests that close it, any state.
+    #[serde(default)]
+    pub linked_prs: Vec<LinkedPrDto>,
+}
+
+/// A pull request linked to (closing) an issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPrDto {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub state: ItemStateDto,
+    pub url: String,
 }
 
 /// Query of `GET /v1/forge/milestones` and `GET /v1/forge/labels`. The repositories asked

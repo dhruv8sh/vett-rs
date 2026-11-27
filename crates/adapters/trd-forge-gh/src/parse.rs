@@ -1,11 +1,13 @@
 //! Decodes `gh --json` output and classifies `gh` failures.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, ItemState, Label, Milestone, MilestoneState, PullRequest,
+    ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr, Milestone, MilestoneState, PullRequest,
 };
 use trd_core::project::RepoSlug;
 use trd_core::review::ReviewRequest;
@@ -247,6 +249,8 @@ struct GhRestIssue {
     #[serde(default)]
     milestone: Option<GhMilestoneRef>,
     updated_at: Timestamp,
+    #[serde(default)]
+    body: Option<String>,
     /// Present on pull requests only.
     #[serde(default)]
     pull_request: Option<GhRestPull>,
@@ -283,9 +287,93 @@ pub fn parse_milestone_items(repo: &RepoSlug, json: &str) -> Result<Vec<ForgeIte
                 milestone: milestone_title(i.milestone),
                 labels: label_names(i.labels),
                 updated_at: i.updated_at,
+                body: i.body.unwrap_or_default(),
+                linked_prs: Vec::new(),
             }
         })
         .collect())
+}
+
+#[derive(Deserialize)]
+struct GqlPage {
+    data: GqlData,
+}
+
+#[derive(Deserialize)]
+struct GqlData {
+    repository: Option<GqlRepository>,
+}
+
+#[derive(Deserialize)]
+struct GqlRepository {
+    milestone: Option<GqlMilestone>,
+}
+
+#[derive(Deserialize)]
+struct GqlMilestone {
+    issues: GqlNodes<GqlIssue>,
+}
+
+#[derive(Deserialize)]
+struct GqlNodes<T> {
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlIssue {
+    number: u64,
+    closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
+}
+
+#[derive(Deserialize)]
+struct GqlPr {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    author: Option<GhUser>,
+}
+
+/// Output of `gh api graphql --paginate --slurp` with
+/// [`LINKED_PRS_QUERY`](crate::args::LINKED_PRS_QUERY): an array of pages. Issues without
+/// linked PRs are left out. `NotFound` when the repository or milestone does not exist.
+pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError> {
+    let pages: Vec<GqlPage> = decode(json)?;
+    let mut linked = HashMap::new();
+    for page in pages {
+        let Some(milestone) = page.data.repository.and_then(|r| r.milestone) else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "repository or milestone not found",
+            ));
+        };
+        for issue in milestone.issues.nodes.into_iter().flatten() {
+            let prs: Vec<LinkedPr> = issue
+                .closed_by_pull_requests_references
+                .map(|r| r.nodes)
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .map(|p| LinkedPr {
+                    number: p.number,
+                    title: p.title,
+                    author: login(p.author),
+                    state: match p.state.as_str() {
+                        "MERGED" => ItemState::Merged,
+                        "OPEN" => ItemState::Open,
+                        _ => ItemState::Closed,
+                    },
+                    url: p.url,
+                })
+                .collect();
+            if !prs.is_empty() {
+                linked.insert(issue.number, prs);
+            }
+        }
+    }
+    Ok(linked)
 }
 
 #[derive(Deserialize)]

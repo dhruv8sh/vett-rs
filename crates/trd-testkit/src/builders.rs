@@ -210,5 +210,7 @@ pub fn forge_item(
         milestone: None,
         labels: Vec::new(),
         updated_at: ts(updated),
+        body: String::new(),
+        linked_prs: Vec::new(),
     }
 }

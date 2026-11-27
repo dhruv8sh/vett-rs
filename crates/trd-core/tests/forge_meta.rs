@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use trd_core::error::{CoreError, PortError, PortErrorKind};
 use trd_core::event::EventKind;
-use trd_core::forge::{ItemKind, ItemState, LabelEdit, MilestoneState};
+use trd_core::forge::{ItemKind, ItemState, LabelEdit, LinkedPr, MilestoneState};
 use trd_core::ports::Store;
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_meta::{ForgeMetaService, ItemChange};
@@ -117,6 +117,47 @@ async fn milestone_items_are_open_first_then_newest() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::NotFound { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn milestone_items_carry_the_prs_linked_to_each_issue() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));
+    for (kind, n) in [
+        (ItemKind::Issue, 1),
+        (ItemKind::Issue, 2),
+        (ItemKind::Pr, 9),
+    ] {
+        let mut item = forge_item("acme/widget", kind, n, "2026-11-20T00:00:00Z");
+        item.milestone = Some("v2.1".into());
+        w.forge.add_item(item);
+    }
+    let pr = LinkedPr {
+        number: 9,
+        title: "Fix".into(),
+        author: "bob".into(),
+        state: ItemState::Open,
+        url: "https://github.com/acme/widget/pull/9".into(),
+    };
+    w.forge.link_pr("acme/widget", 1, pr.clone());
+    let repo = slug("acme/widget");
+    let items = w.service.milestone_items(&repo, 3).await.unwrap();
+    let linked = |n: u64| {
+        items
+            .iter()
+            .find(|i| i.number == n)
+            .unwrap()
+            .linked_prs
+            .clone()
+    };
+    assert_eq!(linked(1), [pr]);
+    assert!(linked(2).is_empty());
+    assert!(linked(9).is_empty());
+
+    w.forge.fail_linked_prs();
+    let items = w.service.milestone_items(&repo, 3).await.unwrap();
+    assert_eq!(items.len(), 3, "items still load without their linked PRs");
+    assert!(items.iter().all(|i| i.linked_prs.is_empty()));
 }
 
 #[tokio::test]

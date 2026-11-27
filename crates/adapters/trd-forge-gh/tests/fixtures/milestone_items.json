@@ -2,7 +2,8 @@
   [
     {"number": 40, "title": "Crash on start", "user": {"login": "octocat"}, "state": "open",
      "html_url": "https://github.com/acme/widget/issues/40", "labels": [{"name": "bug", "color": "d73a4a"}],
-     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-20T10:00:00Z"},
+     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-20T10:00:00Z",
+     "body": "It crashes when started."},
     {"number": 41, "title": "Fix crash", "user": null, "state": "closed",
      "html_url": "https://github.com/acme/widget/pull/41", "labels": [],
      "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-21T10:00:00Z",

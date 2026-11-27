@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
-use trd_api::{ForgeMetaParams, ItemChangeDto, ItemKindDto, ListParams};
+use trd_api::{ForgeMetaParams, ItemChangeDto, ItemKindDto, ItemStateDto, ListParams};
 use trd_client::Client;
 
 type Seen = Arc<Mutex<Vec<(Method, String, String)>>>;
@@ -45,6 +45,12 @@ async fn handler(
             "repo": "acme/widget", "kind": "pr", "number": 7, "title": "Fix", "author": "bob",
             "state": "merged", "url": "u", "milestone": "v2.1", "labels": ["bug"],
             "updated_at": "2026-11-26T00:00:00Z"
+        }, {
+            "repo": "acme/widget", "kind": "issue", "number": 5, "title": "Bug", "author": "al",
+            "state": "open", "url": "i", "milestone": "v2.1", "labels": [],
+            "updated_at": "2026-11-25T00:00:00Z", "body": "broken",
+            "linked_prs": [{"number": 7, "title": "Fix", "author": "bob", "state": "merged",
+                            "url": "u"}]
         }])),
         ("GET", "/v1/forge/labels") => list(json!([{
             "repo": "acme/widget", "name": "bug", "color": "d73a4a", "description": "broken"
@@ -100,6 +106,13 @@ async fn forge_methods_call_their_routes() {
     let items = client.milestone_items("acme/widget", 3).await.unwrap();
     assert_eq!(items.items[0].kind, ItemKindDto::Pr);
     assert_eq!(items.items[0].labels, ["bug"]);
+    assert!(
+        items.items[0].linked_prs.is_empty(),
+        "absent fields default"
+    );
+    assert_eq!(items.items[1].body, "broken");
+    assert_eq!(items.items[1].linked_prs[0].number, 7);
+    assert_eq!(items.items[1].linked_prs[0].state, ItemStateDto::Merged);
 
     let labels = client
         .labels(&ForgeMetaParams {

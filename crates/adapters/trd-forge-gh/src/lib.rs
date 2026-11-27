@@ -3,14 +3,15 @@
 pub mod args;
 pub mod parse;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit, ListQuery, Milestone, PullRequest,
-    StateFilter,
+    ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit, LinkedPr, ListQuery, Milestone,
+    PullRequest, StateFilter,
 };
 use trd_core::ports::Forge;
 use trd_core::project::RepoSlug;
@@ -156,6 +157,17 @@ impl Forge for GhForge {
     ) -> Result<Vec<ForgeItem>, PortError> {
         let json = self.gh(args::milestone_items_args(repo, number)).await?;
         parse::parse_milestone_items(repo, &json)
+    }
+
+    async fn milestone_linked_prs(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError> {
+        let json = self
+            .gh(args::milestone_linked_prs_args(repo, number))
+            .await?;
+        parse::parse_linked_prs(&json)
     }
 
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {

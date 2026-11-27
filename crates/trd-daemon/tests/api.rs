@@ -2113,7 +2113,19 @@ mod milestones_and_labels {
         let mut item = forge_item("acme/widget", ItemKind::Issue, 1613, "2026-11-20T00:00:00Z");
         item.milestone = Some("v2.1".into());
         item.labels = vec!["wip".into()];
+        item.body = "It crashes.".into();
         h.forge.add_item(item);
+        h.forge.link_pr(
+            "acme/widget",
+            1613,
+            trd_core::forge::LinkedPr {
+                number: 1700,
+                title: "Fix the crash".into(),
+                author: "bob".into(),
+                state: trd_core::forge::ItemState::Merged,
+                url: "https://github.com/acme/widget/pull/1700".into(),
+            },
+        );
         h
     }
 
@@ -2178,6 +2190,12 @@ mod milestones_and_labels {
         assert_eq!(body["items"][0]["kind"], "issue");
         assert_eq!(body["items"][0]["milestone"], "v2.1");
         assert_eq!(body["items"][0]["labels"], json!(["wip"]));
+        assert_eq!(body["items"][0]["body"], "It crashes.");
+        assert_eq!(
+            body["items"][0]["linked_prs"],
+            json!([{"number": 1700, "title": "Fix the crash", "author": "bob",
+                    "state": "merged", "url": "https://github.com/acme/widget/pull/1700"}])
+        );
         let (status, _) = call(
             &h.app,
             "GET",

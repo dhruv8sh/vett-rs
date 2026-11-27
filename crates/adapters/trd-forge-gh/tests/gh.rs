@@ -498,9 +498,12 @@ mod reviews {
 mod milestones_and_labels {
     use trd_core::forge::{ItemKind, LabelEdit, MilestoneState};
     use trd_forge_gh::args::{
-        edit_labels_args, labels_args, milestone_items_args, milestones_args, set_milestone_args,
+        LINKED_PRS_QUERY, edit_labels_args, labels_args, milestone_items_args,
+        milestone_linked_prs_args, milestones_args, set_milestone_args,
     };
-    use trd_forge_gh::parse::{parse_labels, parse_milestone_items, parse_milestones};
+    use trd_forge_gh::parse::{
+        parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
+    };
 
     use super::*;
 
@@ -523,6 +526,59 @@ mod milestones_and_labels {
                 "--slurp",
             ]
         );
+    }
+
+    #[test]
+    fn linked_prs_args_are_one_paginated_graphql_query() {
+        let args = milestone_linked_prs_args(&repo(), 3);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={LINKED_PRS_QUERY}"),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+                "-F",
+                "number=3",
+            ]
+        );
+        for part in [
+            "$endCursor: String",
+            "pageInfo { hasNextPage endCursor }",
+            "milestone(number: $number)",
+            "closedByPullRequestsReferences(first: 20, includeClosedPrs: true)",
+            "author { login }",
+        ] {
+            assert!(LINKED_PRS_QUERY.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn parses_linked_prs_across_pages() {
+        let linked = parse_linked_prs(&read("milestone_linked_prs.json")).unwrap();
+        assert_eq!(linked.len(), 2, "issues without PRs are left out");
+        let prs = &linked[&40];
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].number, 41);
+        assert_eq!(prs[0].title, "Fix crash");
+        assert_eq!(prs[0].state, ItemState::Merged);
+        assert_eq!(prs[0].author, "octocat");
+        assert_eq!(prs[0].url, "https://github.com/acme/widget/pull/41");
+        assert_eq!(prs[1].state, ItemState::Open);
+        assert_eq!(prs[1].author, "ghost");
+        assert_eq!(linked[&44][0].state, ItemState::Closed);
+        let missing = r#"[{"data": {"repository": {"milestone": null}}}]"#;
+        assert_eq!(
+            parse_linked_prs(missing).unwrap_err().kind,
+            PortErrorKind::NotFound
+        );
+        assert!(parse_linked_prs("{}").is_err());
     }
 
     #[test]
@@ -619,7 +675,10 @@ mod milestones_and_labels {
         assert_eq!(items[0].state, ItemState::Open);
         assert_eq!(items[0].labels, ["bug"]);
         assert_eq!(items[0].milestone.as_deref(), Some("v2.1"));
+        assert_eq!(items[0].body, "It crashes when started.");
+        assert!(items[0].linked_prs.is_empty());
         assert_eq!(items[1].kind, ItemKind::Pr);
+        assert_eq!(items[1].body, "");
         assert_eq!(items[1].state, ItemState::Merged);
         assert_eq!(items[1].author, "ghost");
         assert_eq!(items[2].kind, ItemKind::Pr);
@@ -643,15 +702,20 @@ mod milestones_and_labels {
         let dir = tempfile::tempdir().unwrap();
         let args_file = dir.path().join("args");
         let script = format!(
-            "printf '%s\\n' \"$@\" > '{args}'\ncase \"$1 $2\" in\n  'label list') cat '{labels}' ;;\n  api*) case \"$2\" in *milestones*) cat '{ms}' ;; *) cat '{items}' ;; esac ;;\n  *) : ;;\nesac",
+            "printf '%s\\n' \"$@\" > '{args}'\ncase \"$1 $2\" in\n  'label list') cat '{labels}' ;;\n  api*) case \"$2\" in graphql) cat '{linked}' ;; *milestones*) cat '{ms}' ;; *) cat '{items}' ;; esac ;;\n  *) : ;;\nesac",
             args = args_file.display(),
             labels = fixture("labels.json").display(),
             ms = fixture("milestones.json").display(),
             items = fixture("milestone_items.json").display(),
+            linked = fixture("milestone_linked_prs.json").display(),
         );
         let forge = GhForge::new(fake_gh(dir.path(), &script));
         assert_eq!(forge.list_milestones(&repo()).await.unwrap().len(), 2);
         assert_eq!(forge.milestone_items(&repo(), 3).await.unwrap().len(), 3);
+        assert_eq!(
+            forge.milestone_linked_prs(&repo(), 3).await.unwrap()[&40].len(),
+            2
+        );
         assert_eq!(forge.list_labels(&repo()).await.unwrap().len(), 3);
         forge
             .set_milestone(&repo(), ItemKind::Issue, 5, None)

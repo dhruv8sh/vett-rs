@@ -10,7 +10,7 @@ use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedB
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, ListQuery, Milestone, PullRequest,
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, PullRequest,
 };
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
@@ -260,6 +260,8 @@ struct ForgeData {
     milestones: Vec<Milestone>,
     labels: Vec<Label>,
     items: Vec<ForgeItem>,
+    linked: HashMap<(RepoSlug, u64), Vec<LinkedPr>>,
+    fail_linked: bool,
     edits: Vec<ForgeEdit>,
 }
 
@@ -343,6 +345,20 @@ impl FakeForge {
     /// `set_milestone`/`edit_labels` change.
     pub fn add_item(&self, item: ForgeItem) {
         self.0.lock().unwrap().items.push(item);
+    }
+    /// A pull request that `milestone_linked_prs` lists as closing issue `issue` of `repo`.
+    pub fn link_pr(&self, repo: &str, issue: u64, pr: LinkedPr) {
+        self.0
+            .lock()
+            .unwrap()
+            .linked
+            .entry((slug(repo), issue))
+            .or_default()
+            .push(pr);
+    }
+    /// Every later `milestone_linked_prs` fails.
+    pub fn fail_linked_prs(&self) {
+        self.0.lock().unwrap().fail_linked = true;
     }
     pub fn items(&self) -> Vec<ForgeItem> {
         self.0.lock().unwrap().items.clone()
@@ -509,6 +525,28 @@ impl Forge for FakeForge {
             .iter()
             .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
             .cloned()
+            .collect())
+    }
+
+    async fn milestone_linked_prs(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError> {
+        let issues: Vec<u64> = self
+            .milestone_items(repo, number)
+            .await?
+            .into_iter()
+            .filter(|i| i.kind == ItemKind::Issue)
+            .map(|i| i.number)
+            .collect();
+        let data = self.0.lock().unwrap();
+        if data.fail_linked {
+            return Err(PortError::new(PortErrorKind::Unavailable, "graphql down"));
+        }
+        Ok(issues
+            .into_iter()
+            .filter_map(|n| data.linked.get(&(repo.clone(), n)).map(|p| (n, p.clone())))
             .collect())
     }
 

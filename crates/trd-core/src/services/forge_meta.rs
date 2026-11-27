@@ -84,14 +84,26 @@ impl ForgeMetaService {
     }
 
     /// The issues and pull requests in milestone `number` of `repo`: open first, then most
-    /// recently updated. `NotFound` when `repo` is not a registered project's.
+    /// recently updated, each issue with the pull requests that close it. `NotFound` when
+    /// `repo` is not a registered project's. The linked PRs are a best effort: when they
+    /// cannot be fetched the items come without them.
     pub async fn milestone_items(
         &self,
         repo: &RepoSlug,
         number: u64,
     ) -> CoreResult<Vec<ForgeItem>> {
         self.project_of(repo).await?;
-        let mut items = self.forge.milestone_items(repo, number).await?;
+        let (items, linked) = futures::join!(
+            self.forge.milestone_items(repo, number),
+            self.forge.milestone_linked_prs(repo, number)
+        );
+        let mut items = items?;
+        let mut linked = linked.unwrap_or_default();
+        for item in &mut items {
+            if item.kind == ItemKind::Issue {
+                item.linked_prs = linked.remove(&item.number).unwrap_or_default();
+            }
+        }
         items.sort_by_key(|i| (i.state != ItemState::Open, Reverse(i.updated_at)));
         Ok(items)
     }

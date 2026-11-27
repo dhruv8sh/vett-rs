@@ -424,6 +424,8 @@ pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
         milestone: Some("v2.1".into()),
         labels: labels.iter().map(ToString::to_string).collect(),
         updated_at: "2026-11-26T11:00:00Z".into(),
+        body: String::new(),
+        linked_prs: Vec::new(),
     };
     vec![
         item(

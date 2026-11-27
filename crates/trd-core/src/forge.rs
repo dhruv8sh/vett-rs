@@ -139,6 +139,23 @@ pub struct ForgeItem {
     pub milestone: Option<String>,
     pub labels: Vec<String>,
     pub updated_at: Timestamp,
+    /// The description, as written (empty when none).
+    #[serde(default)]
+    pub body: String,
+    /// Issues only: the pull requests that close this issue (`closedByPullRequestsReferences`),
+    /// any state. Always empty for pull requests.
+    #[serde(default)]
+    pub linked_prs: Vec<LinkedPr>,
+}
+
+/// A pull request linked to an issue (one that closes it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPr {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub state: ItemState,
+    pub url: String,
 }
 
 /// Labels to add to and remove from an item. Never both for one name.

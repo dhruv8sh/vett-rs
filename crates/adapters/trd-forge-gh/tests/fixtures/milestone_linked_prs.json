@@ -1,0 +1,18 @@
+[
+  {"data": {"repository": {"milestone": {"issues": {
+    "pageInfo": {"hasNextPage": true, "endCursor": "Y3Vyc29yOjE="},
+    "nodes": [
+      {"number": 40, "closedByPullRequestsReferences": {"nodes": [
+        {"number": 41, "title": "Fix crash", "state": "MERGED", "url": "https://github.com/acme/widget/pull/41", "author": {"login": "octocat"}},
+        {"number": 50, "title": "Another try", "state": "OPEN", "url": "https://github.com/acme/widget/pull/50", "author": null}
+      ]}},
+      {"number": 43, "closedByPullRequestsReferences": {"nodes": []}}
+    ]}}}}},
+  {"data": {"repository": {"milestone": {"issues": {
+    "pageInfo": {"hasNextPage": false, "endCursor": null},
+    "nodes": [
+      {"number": 44, "closedByPullRequestsReferences": {"nodes": [
+        {"number": 51, "title": "Abandoned", "state": "CLOSED", "url": "https://github.com/acme/widget/pull/51", "author": {"login": "hubot"}}
+      ]}}
+    ]}}}}}
+]

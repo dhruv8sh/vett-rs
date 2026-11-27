@@ -1,5 +1,6 @@
 //! Traits the core calls. Adapters implement them; `trd-testkit` provides fakes.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, ListQuery, Milestone, PullRequest,
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -111,6 +112,13 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<Vec<ForgeItem>, PortError>;
+    /// The pull requests linked to (closing) each issue of milestone `number` of `repo`,
+    /// fetched in one go: issue number to its PRs. Issues without any may be absent.
+    async fn milestone_linked_prs(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
