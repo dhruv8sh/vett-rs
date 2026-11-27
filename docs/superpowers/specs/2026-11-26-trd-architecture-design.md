@@ -600,11 +600,44 @@ From highest to lowest: CLI flags > environment variables (`TRD_*`) > `<repo>/.t
 
 ```toml
 [terminal]
-command = "kitty"   # or a path; used by `trd task launch` and the TUI launch form
+command = "kitty"   # or a path: the global layer of the `apps.terminal` setting (§18.1)
 
 [projects."acme/widget"]
 board = 3           # or "Roadmap": the GitHub Projects board whose Status to show
 ```
+
+### 18.1 Settings (`trd config`, the TUI Settings tab)
+
+User-editable settings resolve **project → global → system default**, and every value reports where it came from (`source`: `system`, `global` or `project`; `from_config` when the global value comes from `config.toml`). They are edited with `trd config list|get|set|unset [--project P] [--json]` and in the TUI Settings tab (key 7). The model is pure and lives in `trd-core::settings` (`SETTINGS`: key, section, type, default, description); `SettingsService` validates and stores; the daemon serves `GET /v1/settings[?project=P]`, `PUT /v1/settings/{key}[?project=P]` (body `{"value": …}`; a string is converted to the setting's type, so `"12"`, `"true"`, `"a.md,b.md"` work) and `DELETE /v1/settings/{key}[?project=P]`.
+
+**Where values live.** UI-editable settings are stored in SQLite (`settings(scope, key, value JSON)`, scope `global` or a project id; migration 5 also moved the remembered review guide into `context.review` and dropped `project_settings`). `config.toml` keeps everything that only the daemon reads (`[agents] max_review|claude|claude_user_settings`, `[builds]`, `[tools]`, `[user]`, `[projects] board`) and supplies the global layer of one setting: `[terminal] command` is `apps.terminal` (shown as `config`; a stored global value wins). The daemon reads the config file at start; the CLI reads `[terminal]` fresh when it launches.
+
+| Key | Type | Default |
+|---|---|---|
+| `context.{review,planning,pr_create,issue_create,launch,address_review}` | files | none |
+| `agent.{review,planning,pr_issue,launch,helper}.agent` | `claude` | `claude` |
+| `agent.{class}.model` | word | agent default |
+| `agent.review.effort` / `agent.helper.effort` | low…max | `medium` / `low` |
+| `agent.{planning,pr_issue,launch}.effort` | low…max or agent default | agent default |
+| `agent.launch.permission_mode` | plan, default, acceptEdits, auto, dontAsk, bypassPermissions | `default` |
+| `apps.editor` | command | `$VISUAL`, `$EDITOR`, `vi` |
+| `apps.browser` | command | `xdg-open` (`open` on macOS) |
+| `apps.terminal` | command | `$TERMINAL`, then the first known terminal found |
+| `open_in_browser.{on_create_issue,on_create_pr,after_review_post}` | bool | off |
+| `refresh.forge_secs` / `refresh.reviews_secs` | 5–3600 / 2–3600 | 30 / 10 |
+| `confirm.bulk` | bool | on |
+| `notifications.enabled` | bool | off |
+| `review.allow_stale_post` | bool | off |
+| `review.max_comments` | 1–200 | 30 |
+
+**Rules.**
+- Files are checked like review guides: at a project scope each must be a regular UTF-8 file inside the project's own clone (not trd's directories), within the size cap, stored relative to the root; at the global scope they must be relative paths without `..` and are checked per project when used. Invalid stored values are ignored (the next layer applies).
+- Commands are split into words like a shell would (quotes, backslashes) and never run by one; the file or URL is appended as one more word. Environment-dependent defaults are `null` in the API with a `default_hint`; the client resolves them from its own environment.
+- Agent profiles: a request's `agent`/`model`/`effort` override the project's profile, which overrides the global one. The review agent gets `--model`/`--effort`; the base advisor runs the `helper` profile (`low` effort by default); `trd task launch` and the TUI launch form use the `launch` profile and attach `context.launch` (removable per launch; `--no-context`). `trd task new --base auto` passes its `--agent/--model/--effort` to both the base pick and the launch.
+- Review context: `context.review` is the review guide. One file is used as it is; several are joined (frontmatter stripped, each under a `### path` heading) and capped together at the guide size cap. It is still read from the clone at start, snapshotted per run and passed as a system-prompt file. `trd review guide set|never|forget` and the first-use "always use this?" question write this setting.
+- `review.max_comments` is enforced by the agent adapter: the most severe comments are kept inline, the rest are listed in the summary (like comments outside the diff). The verdict policy is fixed and not a setting.
+- `review.allow_stale_post` lets a post go through on a moved head without `--allow-stale`. `confirm.bulk` off skips the TUI's bulk post confirmation; the bypassPermissions confirmation is never configurable. `open_in_browser.after_review_post` opens a posted review's PR (bulk: one question for all, on a terminal only).
+- Other `context.*` actions, `open_in_browser.on_create_*` and `notifications.enabled` are stored and editable only, for the features that will read them.
 
 ## 19. Error handling
 
