@@ -52,6 +52,9 @@ pub const EDITOR_KEYS: &[(&str, &str)] = &[
     ("esc, q", "back (asks if there are unsaved changes)"),
 ];
 
+/// Width of the PR column of both panes (`fmt::pr_label` fits `owner/repo#N` into it).
+const PR_WIDTH: u16 = 18;
+
 /// Characters of a comment body shown in a one-line preview.
 const PREVIEW: usize = 60;
 
@@ -1088,7 +1091,7 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
             TableRow::new(
                 request_key(r),
                 [
-                    Cell::from(format!("{}#{}", r.repo, r.number)),
+                    Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH))),
                     Cell::from(one_line(&r.title)),
                     Cell::from(one_line(&r.author)),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
@@ -1102,7 +1105,7 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
         title,
         &["PR", "title", "author", "age", "draft", "review"],
         vec![
-            Constraint::Length(18),
+            Constraint::Length(PR_WIDTH),
             Constraint::Fill(1),
             Constraint::Length(14),
             Constraint::Length(5),
@@ -1138,7 +1141,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                 r.id.clone(),
                 [
                     Cell::from(r.short_id.as_str()),
-                    Cell::from(format!("{}#{}", r.repo, r.number)),
+                    Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH))),
                     state_cell(r),
                     Cell::from(r.effort.as_str()),
                     guide_cell(r.guide.as_ref()),
@@ -1161,7 +1164,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         ],
         vec![
             Constraint::Length(8),
-            Constraint::Length(18),
+            Constraint::Length(PR_WIDTH),
             Constraint::Length(9),
             Constraint::Length(6),
             Constraint::Length(16),
@@ -2344,6 +2347,22 @@ mod tests {
         let (line, fg) = marker(&app);
         assert!(line.contains("verdict ✔ approve"), "{line}");
         assert_eq!(fg, [Color::Green]);
+    }
+
+    #[test]
+    fn long_repo_names_keep_the_pr_number_visible() {
+        let mut app = on_reviews();
+        let mut runs = reviews();
+        runs[0].repo = "IABTechLab/trusted-server".into();
+        runs[0].number = 1613;
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        let mut list = request_list();
+        list.items[0].repo = "IABTechLab/trusted-server".into();
+        list.items[0].number = 1614;
+        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(list)));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("…usted-server#1613"), "runs: {screen}");
+        assert!(screen.contains("…usted-server#1614"), "requests: {screen}");
     }
 
     #[test]

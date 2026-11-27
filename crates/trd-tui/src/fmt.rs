@@ -54,6 +54,29 @@ pub fn run_verdict_marker(run: &ReviewDto) -> Option<Span<'static>> {
     verdict_marker(&run.draft.as_ref()?.verdict)
 }
 
+/// `owner/repo#N` fitted to `width` characters, never losing the number: the full form if it
+/// fits, else without the owner (`repo#N`), else the repo name cut from the left
+/// (`…po#N`), else just `#N` (even if that is wider).
+pub fn pr_label(repo: &str, number: u64, width: usize) -> String {
+    let full = format!("{repo}#{number}");
+    if full.chars().count() <= width {
+        return full;
+    }
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let short = format!("{name}#{number}");
+    if short.chars().count() <= width {
+        return short;
+    }
+    let suffix = format!("#{number}");
+    let room = width.saturating_sub(suffix.chars().count() + 1);
+    if room == 0 {
+        return suffix;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(room)..].iter().collect();
+    format!("…{tail}{suffix}")
+}
+
 /// A colour for a build/review/task state.
 pub fn state_style(state: &str) -> Style {
     match state {
@@ -135,6 +158,25 @@ pub fn tail_lines(text: &str, max: usize) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_labels_always_keep_the_number() {
+        let repo = "IABTechLab/trusted-server";
+        assert_eq!(pr_label("o/b", 7, 18), "o/b#7");
+        assert_eq!(pr_label(repo, 1613, 30), "IABTechLab/trusted-server#1613");
+        assert_eq!(pr_label(repo, 1613, 29), "trusted-server#1613");
+        assert_eq!(pr_label(repo, 1613, 19), "trusted-server#1613");
+        assert_eq!(pr_label(repo, 1613, 18), "…usted-server#1613");
+        assert_eq!(pr_label(repo, 1613, 15), "…ed-server#1613");
+        assert_eq!(pr_label(repo, 1613, 7), "…r#1613");
+        assert_eq!(pr_label(repo, 1613, 6), "#1613");
+        assert_eq!(pr_label(repo, 1613, 3), "#1613");
+        for w in 0..40 {
+            let l = pr_label(repo, 1613, w);
+            assert!(l.ends_with("#1613"), "{w}: {l}");
+            assert!(l.chars().count() <= w.max(5), "{w}: {l}");
+        }
+    }
 
     #[test]
     fn ages() {
