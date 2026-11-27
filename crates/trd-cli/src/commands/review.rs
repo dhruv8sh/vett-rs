@@ -264,7 +264,7 @@ fn editor() -> String {
     configured_editor().unwrap_or_else(|| "vi".to_string())
 }
 
-fn run_editor(path: &std::path::Path) -> Result<(), ErrorBody> {
+pub(crate) fn run_editor(path: &std::path::Path) -> Result<(), ErrorBody> {
     let editor = editor();
     // Through `sh` so that `EDITOR="code -w"` works, as git does.
     let status = Process::new("sh")

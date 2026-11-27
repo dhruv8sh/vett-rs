@@ -17,6 +17,7 @@ trd-client.workspace = true
 trd-daemon.workspace = true
 trd-paths.workspace = true
 trd-tui.workspace = true
+trd-launch.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 dialoguer.workspace = true

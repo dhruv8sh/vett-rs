@@ -1,6 +1,7 @@
 mod build;
 pub mod daemon;
 mod events;
+mod launch;
 mod list;
 mod project;
 mod review;

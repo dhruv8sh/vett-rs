@@ -138,6 +138,9 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Open an interactive Claude Code session for a task in a new terminal window
+    #[command(after_help = LAUNCH_HELP)]
+    Launch(TaskLaunchArgs),
     /// Mark a task abandoned (its branch is kept)
     Abandon {
         /// Task slug or id
@@ -168,7 +171,69 @@ pub struct TaskNewArgs {
     /// Paths (globs) this task is expected to change; repeatable
     #[arg(long = "owns", value_name = "GLOB")]
     pub owns: Vec<String>,
+    /// Then open a Claude Code session for it (see `trd task launch --help`)
+    #[arg(long)]
+    pub launch: bool,
+    #[command(flatten)]
+    pub launch_opts: LaunchArgs,
 }
+
+pub const LAUNCH_HELP: &str = "\
+The window runs `claude` in the task's worktree. Files become `@path` references in the
+prompt (as in Claude Code); files outside the worktree also get `--add-dir`. Without -p or
+--prompt-file, a terminal opens $EDITOR for the prompt.
+
+The terminal is `command` under `[terminal]` in the config file, else $TERMINAL, else the first
+found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm.
+
+--mode bypassPermissions lets claude run any command without asking: on a terminal you must
+type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
+
+#[derive(Debug, Args)]
+pub struct TaskLaunchArgs {
+    /// Task slug or id
+    pub task: String,
+    #[arg(long)]
+    pub project: Option<String>,
+    #[command(flatten)]
+    pub opts: LaunchArgs,
+}
+
+#[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
+pub struct LaunchArgs {
+    /// The prompt; may contain `@path` references
+    #[arg(short = 'p', long, value_name = "TEXT", conflicts_with = "prompt_file")]
+    pub prompt: Option<String>,
+    /// Read the prompt from FILE
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
+    /// Put this file or directory in context as an `@` reference; repeatable
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// Permission mode
+    #[arg(long, value_name = "MODE", value_parser = clap::builder::PossibleValuesParser::new(MODES))]
+    pub mode: Option<String>,
+    /// Effort level
+    #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(EFFORTS))]
+    pub effort: Option<String>,
+    /// Do not ask before launching (bypassPermissions still asks on a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Allow --mode bypassPermissions without typing `yes`
+    #[arg(long)]
+    pub i_understand_bypass: bool,
+}
+
+/// Permission modes, as `claude --permission-mode` names them (`default` passes none).
+pub const MODES: [&str; 6] = [
+    "plan",
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum TaskKindArg {

@@ -2584,6 +2584,7 @@ dependencies = [
  "trd-client",
  "trd-core",
  "trd-daemon",
+ "trd-launch",
  "trd-paths",
  "trd-testkit",
  "trd-tui",

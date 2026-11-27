@@ -1179,3 +1179,175 @@ fn build_cancel_and_unknown_ids() {
     let (code, body) = env.json(&["build", "cancel", "abc"]);
     assert_eq!(code, 2, "{body}");
 }
+
+/// A fake `kitty` that records its working directory and arguments (NUL-separated) instead of
+/// opening a window, configured as `[terminal] command`.
+fn fake_terminal(env: &Env) -> PathBuf {
+    let dir = env.home.path().join("term");
+    std::fs::create_dir_all(&dir).unwrap();
+    let kitty = dir.join("kitty");
+    let record = dir.join("argv");
+    std::fs::write(
+        &kitty,
+        format!(
+            "#!/bin/sh\n{{ printf '%s\\0' \"$PWD\" \"$@\"; }} > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = env.home.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!("[terminal]\ncommand = \"{}\"\n", kitty.display()),
+    )
+    .unwrap();
+    record
+}
+
+fn recorded_argv(record: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !record.exists() {
+        assert!(Instant::now() < deadline, "the fake terminal never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let bytes = std::fs::read(record).unwrap();
+    std::fs::remove_file(record).unwrap();
+    bytes
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
+#[test]
+fn task_launch_opens_claude_in_the_configured_terminal() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "Fix login"]);
+    assert_eq!(code, 0, "{task}");
+    let worktree = task["worktree"].as_str().unwrap().to_string();
+    let hostile = "fix @README.md and @nope.rs; $(touch pwned) 'q' \"d\"";
+    let (code, launched) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "-p",
+        hostile,
+        "--file",
+        "README.md",
+        "--mode",
+        "plan",
+        "--effort",
+        "high",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["terminal"], "kitty");
+    assert_eq!(launched["mode"], "plan");
+    assert_eq!(
+        launched["files"],
+        serde_json::json!([format!("@{}", env.repo.join("README.md").display())])
+    );
+    let warnings = launched["warnings"].to_string();
+    assert!(warnings.contains("@nope.rs"), "{warnings}");
+    assert!(!warnings.contains("README"), "{warnings}");
+
+    let argv = recorded_argv(&record);
+    assert_eq!(argv[0], worktree, "the terminal runs in the worktree");
+    let expected_prompt = format!("{hostile}\n\n@{}", env.repo.join("README.md").display());
+    assert_eq!(
+        argv[1..],
+        [
+            "--title",
+            "trd: fix-login",
+            "--directory",
+            &worktree,
+            "--",
+            "claude",
+            "--permission-mode",
+            "plan",
+            "--effort",
+            "high",
+            "--add-dir",
+            &env.repo.display().to_string(),
+            "--",
+            &expected_prompt,
+        ]
+    );
+    assert!(!Path::new(&worktree).join("pwned").exists());
+    assert!(!env.repo.join("pwned").exists());
+
+    // Without a terminal: --yes is required, and is not enough for bypass.
+    let (code, err) = env.json(&["task", "launch", "fix-login", "-p", "x"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err["error"]["message"].as_str().unwrap().contains("--yes"));
+    let (code, err) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "-p",
+        "x",
+        "--mode",
+        "bypassPermissions",
+        "--yes",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--i-understand-bypass")
+    );
+    let (code, ok) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "--mode",
+        "bypassPermissions",
+        "--yes",
+        "--i-understand-bypass",
+    ]);
+    assert_eq!(code, 0, "{ok}");
+    let argv = recorded_argv(&record);
+    assert_eq!(argv[6..], ["claude", "--dangerously-skip-permissions"]);
+}
+
+#[test]
+fn task_new_launch_and_terminal_errors() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, launched) = env.json(&["task", "new", "Quick fix", "--launch", "-p", "go", "--yes"]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["task"], "quick-fix");
+    let argv = recorded_argv(&record);
+    assert_eq!(argv.last().unwrap(), "go");
+    assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["claude", "--"]);
+
+    let (code, err) = env.json(&["task", "new", "other", "-p", "go"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--launch")
+    );
+
+    std::fs::remove_file(env.home.path().join("config/config.toml")).unwrap();
+    let out = env
+        .trd()
+        .env("TERMINAL", "st")
+        .args(["--json", "task", "launch", "quick-fix", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(err["error"]["message"].as_str().unwrap().contains("st"));
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("[terminal]")
+    );
+}
