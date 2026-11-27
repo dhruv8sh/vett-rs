@@ -17,6 +17,7 @@ use trd_core::services::forge_meta::ForgeMetaService;
 use trd_core::services::forge_query::ForgeQueryService;
 use trd_core::services::projects::ProjectService;
 use trd_core::services::reviews::{self, ReviewPaths, ReviewService};
+use trd_core::services::settings::SettingsService;
 use trd_core::services::tasks::TaskService;
 use trd_core::services::worktrees::WorktreeService;
 use trd_paths::Paths;
@@ -49,6 +50,7 @@ pub struct Inner {
     pub base: BaseService,
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
+    pub settings: Arc<SettingsService>,
     pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
@@ -69,6 +71,30 @@ impl Deref for AppState {
     fn deref(&self) -> &Inner {
         &self.0
     }
+}
+
+/// Where reviews work and log, created. git reports canonical paths: review worktrees go
+/// under the canonical directory.
+fn review_paths(paths: &Paths) -> ReviewPaths {
+    let work_dir = paths.data_dir.join("reviews");
+    let _ = std::fs::create_dir_all(&work_dir);
+    let work_dir = std::fs::canonicalize(&work_dir).unwrap_or(work_dir);
+    let log_dir = paths.log_dir().join("reviews");
+    let _ = std::fs::create_dir_all(&log_dir);
+    ReviewPaths { work_dir, log_dir }
+}
+
+/// The settings, with `config.toml`'s global layer.
+fn settings_service(
+    ports: &Ports,
+    guides: Arc<crate::guides::FsGuides>,
+    config: &Config,
+) -> anyhow::Result<Arc<SettingsService>> {
+    Ok(Arc::new(
+        SettingsService::new(ports.store.clone(), guides)
+            .with_config(&config.settings_layer())
+            .map_err(|e| crate::config::ConfigError(format!("invalid config file: {e}")))?,
+    ))
 }
 
 impl AppState {
@@ -131,30 +157,24 @@ impl AppState {
             limits,
         ));
 
-        // git reports canonical paths: create review worktrees under the canonical directory.
-        let review_work = paths.data_dir.join("reviews");
-        let _ = std::fs::create_dir_all(&review_work);
-        let review_work = std::fs::canonicalize(&review_work).unwrap_or(review_work);
-        let review_logs = paths.log_dir().join("reviews");
-        let _ = std::fs::create_dir_all(&review_logs);
+        let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
+        let settings = settings_service(&ports, guides.clone(), &config)?;
         let reviews = Arc::new(
             ReviewService::new(
                 ports.reviews.clone(),
                 ports.store.clone(),
-                Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()])),
+                guides,
                 ports.forge.clone(),
                 ports.vcs.clone(),
                 Arc::new(LocatedAgent(ports.agent.clone())),
                 ports.clock.clone(),
                 ports.ids.clone(),
                 events.clone(),
-                ReviewPaths {
-                    work_dir: review_work,
-                    log_dir: review_logs,
-                },
+                review_paths(&paths),
                 config.agents.max_review(),
             )
-            .with_board_prefs(boards),
+            .with_board_prefs(boards)
+            .with_settings(settings.clone()),
         );
 
         let (shutdown, _) = watch::channel(false);
@@ -167,6 +187,7 @@ impl AppState {
             base,
             builds,
             reviews,
+            settings,
             agent: ports.agent,
             events,
             bus,

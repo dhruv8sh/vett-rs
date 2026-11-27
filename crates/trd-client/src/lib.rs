@@ -3,6 +3,7 @@
 mod error;
 mod forge;
 mod reviews;
+mod settings;
 mod sse;
 mod tasks;
 

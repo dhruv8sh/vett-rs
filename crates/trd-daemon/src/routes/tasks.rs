@@ -10,6 +10,7 @@ use trd_api::{
 use trd_core::ids::ProjectId;
 use trd_core::project::{ParseSlugError, Project, RepoSlug};
 use trd_core::services::tasks::{Launch, NewTask};
+use trd_core::settings::{AgentClass, ProfileOverride};
 use trd_core::task::{Task, TaskKind};
 
 use super::not_a_project;
@@ -70,10 +71,22 @@ pub async fn suggest_base(
         }
         None => None,
     };
+    // The project's helper profile with this request's overrides, checked first.
+    let over = ProfileOverride {
+        agent: req.agent,
+        model: req.model,
+        effort: req.effort,
+    };
+    let profile = s
+        .settings
+        .profile(Some(project.id), AgentClass::Helper)
+        .await?
+        .with(AgentClass::Helper, &over)
+        .map_err(ApiError::invalid)?;
     // Before gathering anything: without an agent there is nothing to ask.
     let advisor = s.agent.advisor()?;
     let (_, ctx) = s.base.context(project.id, issue).await?;
-    let suggestion = s.base.suggest(advisor.as_ref(), &ctx).await?;
+    let suggestion = s.base.suggest(advisor.as_ref(), &ctx, &profile).await?;
     Ok(Json(SuggestBaseDto {
         base: suggestion.base,
         reason: suggestion.reason,

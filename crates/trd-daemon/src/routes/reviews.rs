@@ -11,8 +11,9 @@ use trd_api::{
 use trd_core::error::CoreError;
 use trd_core::ids::ProjectId;
 use trd_core::project::Project;
-use trd_core::review::{Effort, ReviewRun, ReviewState};
+use trd_core::review::{ReviewRun, ReviewState};
 use trd_core::services::reviews::{GuidePlan, StartReview};
+use trd_core::settings::ProfileOverride;
 
 use super::builds::{DEFAULT_CHUNK, MAX_CHUNK, MIN_CHUNK, decode_chunk, read_from};
 use crate::convert;
@@ -46,11 +47,10 @@ pub async fn start(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<StartReviewsRequest>,
 ) -> Result<Json<Vec<ReviewDto>>, ApiError> {
-    let effort = match req.effort.as_deref() {
-        None => Effort::default(),
-        Some(e) => e
-            .parse::<Effort>()
-            .map_err(|e| ApiError::invalid(e.to_string()))?,
+    let profile = ProfileOverride {
+        agent: req.agent.clone(),
+        model: req.model.clone(),
+        effort: req.effort.clone(),
     };
     if req.pending {
         if !req.prs.is_empty() {
@@ -83,7 +83,7 @@ pub async fn start(
             .start_pending(
                 project,
                 req.older_than_secs.map(Duration::from_secs),
-                effort,
+                &profile,
                 &guides,
             )
             .await?
@@ -95,7 +95,7 @@ pub async fn start(
         s.reviews
             .start(StartReview {
                 items,
-                effort,
+                profile,
                 guides,
             })
             .await?

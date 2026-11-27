@@ -273,6 +273,13 @@ pub struct SuggestBaseReq {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<IssueRef>,
+    /// Override the project's `agent.helper.*` profile for this suggestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The checked suggestion: `base` is a known branch (else the default branch, and `reason`
@@ -413,7 +420,7 @@ pub const REVIEW_SEVERITIES: &[&str] = &["blocker", "major", "minor", "nit"];
 /// Diff sides, as `DraftCommentDto::side` spells them.
 pub const REVIEW_SIDES: &[&str] = &["left", "right"];
 /// Agent effort levels, as `StartReviewsRequest::effort` and `ReviewDto::effort` spell them.
-pub const REVIEW_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+pub const REVIEW_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Review states, as `ReviewDto::state` spells them. `posted`, `failed` and `cancelled` are
 /// final.
 pub const REVIEW_STATES: &[&str] = &[
@@ -479,8 +486,11 @@ pub struct ReviewDto {
     pub base_ref: String,
     /// The PR head commit reviewed (or to be reviewed).
     pub head_sha: String,
-    /// `low`, `medium`, `high` or `xhigh`.
+    /// `low`, `medium`, `high`, `xhigh` or `max`.
     pub effort: String,
+    /// The model the agent runs with; `null`: the agent's default.
+    #[serde(default)]
+    pub model: Option<String>,
     /// One of [`REVIEW_STATES`].
     pub state: String,
     /// Why it failed or was cancelled.
@@ -658,9 +668,16 @@ pub struct StartReviewsRequest {
     /// Only with `pending`: project name, id, root path or `owner/name` repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// `low`, `medium` (default), `high` or `xhigh`.
+    /// `low`, `medium`, `high`, `xhigh` or `max`; default: each project's
+    /// `agent.review.effort` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The model; default: each project's `agent.review.model` (`""`: the agent's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The agent (only `claude`); default: each project's `agent.review.agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// The review guide of every project started (default `"default"`). A `{"path"}` is
     /// read from each project it applies to; one that lacks it fails the whole start
     /// (nothing is queued). A run deduplicated to an existing one keeps that run's guide.
@@ -864,4 +881,104 @@ pub struct ItemUpdateDto {
     pub number: u64,
     #[serde(flatten)]
     pub change: ItemChangeDto,
+}
+
+/// Sections of [`SettingDto::section`], in display order.
+pub const SETTING_SECTIONS: &[&str] = &["context", "agents", "apps", "toggles", "reviews"];
+/// Where a setting's value came from, as [`SettingDto::source`] spells it.
+pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
+
+/// One setting, resolved for a scope (global, or a project).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingDto {
+    /// E.g. `agent.review.model`.
+    pub key: String,
+    /// One of [`SETTING_SECTIONS`].
+    pub section: String,
+    /// `bool`, `int`, `enum`, `text`, `command` or `files`.
+    pub kind: String,
+    /// The effective value. `null` for an app whose system default depends on the client's
+    /// environment (see `default_hint`).
+    pub value: serde_json::Value,
+    /// One of [`SETTING_SOURCES`].
+    pub source: String,
+    /// The global value comes from the config file, not from `trd config set`.
+    #[serde(default)]
+    pub from_config: bool,
+    /// What unsetting it in this scope would leave, and where that comes from.
+    pub inherited: serde_json::Value,
+    pub inherited_source: String,
+    /// The system default (`null`: see `default_hint`).
+    pub default: serde_json::Value,
+    /// For environment-dependent defaults, what the default is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_hint: Option<String>,
+    /// For `enum`: the allowed values (`""` means the agent's default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// For `int`: the allowed range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    pub description: String,
+}
+
+impl SettingDto {
+    pub fn as_bool(&self) -> Option<bool> {
+        self.value.as_bool()
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        self.value.as_i64()
+    }
+
+    /// A text value; `None` when empty or not a string.
+    pub fn as_text(&self) -> Option<&str> {
+        self.value.as_str().filter(|s| !s.is_empty())
+    }
+
+    /// A file list (empty when not a list).
+    pub fn files(&self) -> Vec<String> {
+        self.value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+/// `GET /v1/settings`: every setting of a scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsDto {
+    /// `global`, or the project's name.
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// The project's root, for completing file paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    pub settings: Vec<SettingDto>,
+}
+
+impl SettingsDto {
+    pub fn get(&self, key: &str) -> Option<&SettingDto> {
+        self.settings.iter().find(|s| s.key == key)
+    }
+}
+
+/// Query of the settings routes: the project (name, id, root or `owner/name`); the global
+/// scope when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SettingsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Body of `PUT /v1/settings/{key}`. A string is accepted for any type and converted (`true`,
+/// `12`, `a.md,b.md`), as the command line sends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSettingReq {
+    pub value: serde_json::Value,
 }

@@ -37,6 +37,26 @@ pub struct RepoConfig {
 }
 
 impl Config {
+    /// The settings this file supplies as their global layer (see `trd_core::settings`):
+    /// `[terminal] command` is `apps.terminal`. Everything else here is daemon-only.
+    pub fn settings_layer(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut layer = BTreeMap::new();
+        if let Some(command) = self
+            .terminal
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            // One program, as it always was: a path with spaces stays one word.
+            layer.insert(
+                "apps.terminal".to_string(),
+                serde_json::Value::from(trd_core::settings::quote_word(command)),
+            );
+        }
+        layer
+    }
+
     /// The configured board of each repository. Fails on a key that is not `owner/name`.
     pub fn board_prefs(&self) -> Result<BoardPrefs, ConfigError> {
         let mut prefs = BoardPrefs::new();
@@ -325,6 +345,19 @@ mod tests {
         let cfg: Config = toml::from_str("[agents]\nmax_review = 99\n").unwrap();
         assert_eq!(cfg.agents.max_review(), 16);
         assert!(toml::from_str::<Config>("[agents]\nmax_reviews = 3\n").is_err());
+    }
+
+    #[test]
+    fn terminal_command_is_the_global_terminal_setting() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.settings_layer().is_empty());
+        let cfg: Config = toml::from_str("[terminal]\ncommand = \"/opt/My Term/kitty\"\n").unwrap();
+        let layer = cfg.settings_layer();
+        let value = layer["apps.terminal"].as_str().unwrap();
+        assert_eq!(
+            trd_core::settings::split_command(value).unwrap(),
+            ["/opt/My Term/kitty"]
+        );
     }
 
     #[test]

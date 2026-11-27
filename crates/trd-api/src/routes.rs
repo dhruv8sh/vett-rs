@@ -64,6 +64,18 @@ pub fn review_guide(selector: &str) -> String {
     format!("{}/review-guide", project(selector))
 }
 
+pub const SETTINGS: &str = "/v1/settings";
+/// axum route pattern; build concrete paths with [`setting`].
+pub const SETTING: &str = "/v1/settings/{key}";
+
+/// One setting (`PUT` sets it, `DELETE` unsets it; `?project=` for a project's).
+pub fn setting(key: &str) -> String {
+    format!(
+        "/v1/settings/{}",
+        utf8_percent_encode(key, NON_ALPHANUMERIC)
+    )
+}
+
 pub const TASKS: &str = "/v1/tasks";
 /// Suggests a new task's base branch (`POST`).
 pub const TASKS_SUGGEST_BASE: &str = "/v1/tasks/suggest-base";

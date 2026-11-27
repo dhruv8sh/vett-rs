@@ -3,6 +3,7 @@ mod events;
 mod forge;
 mod projects;
 mod reviews;
+mod settings;
 mod setup;
 mod system;
 mod tasks;
@@ -34,6 +35,8 @@ pub fn app(state: AppState) -> Router {
             routes::REVIEW_GUIDE,
             put(reviews::set_guide).delete(reviews::forget_guide),
         )
+        .route(routes::SETTINGS, get(settings::list))
+        .route(routes::SETTING, put(settings::set).delete(settings::unset))
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))

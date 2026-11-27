@@ -333,6 +333,7 @@ pub fn review(
         posted_at: r.posted_at.map(|t| t.to_string()),
         log: log.display().to_string(),
         draft: r.draft.as_ref().map(draft),
+        model: r.model.clone(),
         guide: r.guide.as_ref().map(|g| trd_api::ReviewGuideDto {
             path: g.path.clone(),
             size: g.size(),
@@ -411,5 +412,46 @@ pub fn review_request(
                 state: run.state.as_str().to_string(),
             }
         }),
+    }
+}
+
+pub fn setting(r: &trd_core::settings::Resolved) -> trd_api::SettingDto {
+    use trd_core::settings::Kind;
+    let (choices, min, max) = match r.def.kind {
+        Kind::Enum(choices) => (
+            choices.iter().map(|c| (*c).to_string()).collect(),
+            None,
+            None,
+        ),
+        Kind::Int { min, max } => (Vec::new(), Some(min), Some(max)),
+        _ => (Vec::new(), None, None),
+    };
+    trd_api::SettingDto {
+        key: r.def.key.to_string(),
+        section: r.def.section.as_str().to_string(),
+        kind: r.def.kind.name().to_string(),
+        value: r.value.clone(),
+        source: r.source.as_str().to_string(),
+        from_config: r.from_config,
+        inherited: r.inherited.clone(),
+        inherited_source: r.inherited_source.as_str().to_string(),
+        default: r.def.default.value(),
+        default_hint: r.def.default.env_hint().map(str::to_string),
+        choices,
+        min,
+        max,
+        description: r.def.description.to_string(),
+    }
+}
+
+pub fn settings(s: &trd_core::services::settings::ScopeSettings) -> trd_api::SettingsDto {
+    trd_api::SettingsDto {
+        scope: s
+            .project
+            .as_ref()
+            .map_or_else(|| "global".to_string(), |p| p.name.clone()),
+        project_id: s.project.as_ref().map(|p| p.id.to_string()),
+        project_root: s.project.as_ref().map(|p| p.root.display().to_string()),
+        settings: s.settings.iter().map(setting).collect(),
     }
 }

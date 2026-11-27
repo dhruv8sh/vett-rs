@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use trd_agent_claude::ClaudeReviewAgent;
 use trd_core::ports::Store;
-use trd_core::review::{Effort, ReviewState};
+use trd_core::review::ReviewState;
 use trd_core::services::events::EventLog;
 use trd_core::services::reviews::{ReviewPaths, ReviewService, StartReview};
 use trd_testkit::builders::{project, review_request};
@@ -148,7 +148,10 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     let run = reviews
         .start(StartReview {
             items: vec![(widget.id, 1)],
-            effort: Effort::Low,
+            profile: trd_core::settings::ProfileOverride {
+                effort: Some("low".into()),
+                ..Default::default()
+            },
             guides: trd_core::services::reviews::GuidePlan::default(),
         })
         .await

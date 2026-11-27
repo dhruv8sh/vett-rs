@@ -1562,7 +1562,7 @@ async fn review_starts_are_validated() {
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
-            json!({ "prs": [{ "project": "widget", "number": 7 }], "effort": "max" }),
+            json!({ "prs": [{ "project": "widget", "number": 7 }], "effort": "huge" }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -2553,4 +2553,213 @@ async fn suggest_base_without_claude_is_dependency_missing() {
             .unwrap()
             .contains("install Claude Code")
     );
+}
+
+#[tokio::test]
+async fn settings_resolve_project_then_global_then_system_and_report_the_source() {
+    let mut config = Config::default();
+    config.terminal.command = Some("/opt/My Term/kitty".into());
+    let h = harness_with(config);
+    h.register("/src/widget", "acme/widget").await;
+
+    let (status, all) = call(&h.app, "GET", "/v1/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["scope"], "global");
+    let find = |doc: &Value, key: &str| -> Value {
+        doc["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["key"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("{key} missing"))
+    };
+    let max = find(&all, "review.max_comments");
+    assert_eq!(
+        (&max["value"], &max["source"]),
+        (&json!(30), &json!("system"))
+    );
+    assert_eq!((&max["min"], &max["max"]), (&json!(1), &json!(200)));
+    let terminal = find(&all, "apps.terminal");
+    assert_eq!(terminal["source"], "global");
+    assert_eq!(terminal["from_config"], true);
+    assert_eq!(terminal["value"], "'/opt/My Term/kitty'");
+    let editor = find(&all, "apps.editor");
+    assert!(editor["value"].is_null());
+    assert!(editor["default_hint"].as_str().unwrap().contains("VISUAL"));
+    assert_eq!(
+        find(&all, "agent.review.effort")["choices"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+
+    // Global, then the project overrides it, then unsetting falls back again.
+    let (status, set) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/review.max_comments",
+        Some(json!({ "value": "12" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        (&set["value"], &set["source"]),
+        (&json!(12), &json!("global"))
+    );
+    let (status, set) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/review.max_comments?project=widget",
+        Some(json!({ "value": 5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        (&set["value"], &set["source"]),
+        (&json!(5), &json!("project"))
+    );
+    assert_eq!(
+        (&set["inherited"], &set["inherited_source"]),
+        (&json!(12), &json!("global"))
+    );
+    let (_, project) = call(&h.app, "GET", "/v1/settings?project=acme/widget", None).await;
+    assert_eq!(project["scope"], "widget");
+    assert_eq!(project["project_root"], "/src/widget");
+    assert_eq!(find(&project, "review.max_comments")["value"], 5);
+    let (status, unset) = call(
+        &h.app,
+        "DELETE",
+        "/v1/settings/review.max_comments?project=widget",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unset}");
+    assert_eq!(
+        (&unset["value"], &unset["source"]),
+        (&json!(12), &json!("global"))
+    );
+}
+
+#[tokio::test]
+async fn settings_are_validated_before_they_are_stored() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    for (uri, body, want) in [
+        (
+            "/v1/settings/nope",
+            json!({"value": 1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/settings/review.max_comments",
+            json!({"value": 0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/settings/agent.review.effort",
+            json!({"value": "huge"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/settings/apps.editor",
+            json!({"value": "'unclosed"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/settings/context.review",
+            json!({"value": ["../outside.md"]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Project files are checked in its clone: this one does not exist.
+        (
+            "/v1/settings/context.review?project=widget",
+            json!({"value": ["missing.md"]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/settings/confirm.bulk?project=gizmo",
+            json!({"value": true}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, err) = call(&h.app, "PUT", uri, Some(body.clone())).await;
+        assert_eq!(status, want, "{uri} {body} -> {err}");
+    }
+}
+
+#[tokio::test]
+async fn the_review_profile_sets_effort_and_model_and_the_request_overrides_it() {
+    let h = harness();
+    h.with_review_request().await;
+    for (key, value) in [
+        ("agent.review.model", "opus"),
+        ("agent.review.effort", "max"),
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "PUT",
+            &format!("/v1/settings/{key}?project=widget"),
+            Some(json!({ "value": value })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    assert_eq!(
+        (&run["effort"], &run["model"]),
+        (&json!("max"), &json!("opus"))
+    );
+    let agent = h.agent.clone();
+    wait_until(|| !agent.started().is_empty(), "the agent to start").await;
+    let spec = &h.agent.started()[0];
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert_eq!(spec.effort, trd_core::review::Effort::Max);
+    assert_eq!(spec.max_comments, 30);
+
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }], "agent": "codex" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+}
+
+#[tokio::test]
+async fn suggest_base_runs_the_helper_profile_with_the_request_overrides() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    h.vcs.set_remote_branches("/src/widget", &["main"]);
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/agent.helper.model",
+        Some(json!({ "value": "haiku" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.advisor.answer("main", "default");
+    for body in [
+        json!({"project": "widget"}),
+        json!({"project": "widget", "model": "sonnet", "effort": "high"}),
+    ] {
+        let (status, out) = call(&h.app, "POST", "/v1/tasks/suggest-base", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+    let profiles = h.advisor.profiles();
+    assert_eq!(profiles[0].model.as_deref(), Some("haiku"));
+    assert_eq!(profiles[0].effort.as_deref(), Some("low"));
+    assert_eq!(profiles[1].model.as_deref(), Some("sonnet"));
+    assert_eq!(profiles[1].effort.as_deref(), Some("high"));
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget", "effort": "huge"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(h.advisor.profiles().len(), 2, "a bad override asks nothing");
 }

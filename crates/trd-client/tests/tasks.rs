@@ -62,6 +62,7 @@ async fn suggest_base_posts_the_project_and_issue() {
             repo: "acme/widget".into(),
             number: 40,
         }),
+        ..SuggestBaseReq::default()
     };
     let s = client.suggest_base(&req).await.unwrap();
     assert_eq!(
