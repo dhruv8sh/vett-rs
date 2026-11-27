@@ -1320,9 +1320,30 @@ async fn drafted_reviews_are_edited_and_posted() {
     let id = h.drafted_review().await;
     let (_, drafted) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
 
-    // Edit: drop the nit, comment only.
+    // The comment verdict is never allowed, on save or on post.
+    let mut legacy = drafted["draft"].clone();
+    legacy["verdict"] = json!("comment");
+    let (status, err) = call(
+        &h.app,
+        "PUT",
+        &format!("/v1/reviews/{id}/draft"),
+        Some(legacy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(
+        err["error"]["message"],
+        "a review must approve or request changes; the comment verdict is not allowed"
+    );
+    let (_, still) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
+    assert_eq!(
+        still["draft"]["verdict"], "request_changes",
+        "draft unchanged"
+    );
+
+    // Edit: drop the nit, approve.
     let mut edited = drafted["draft"].clone();
-    edited["verdict"] = json!("comment");
+    edited["verdict"] = json!("approve");
     edited["comments"][1]["included"] = json!(false);
     let short = drafted["short_id"].as_str().unwrap();
     let (status, after) = call(
@@ -1333,7 +1354,7 @@ async fn drafted_reviews_are_edited_and_posted() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{after}");
-    assert_eq!(after["draft"]["verdict"], "comment");
+    assert_eq!(after["draft"]["verdict"], "approve");
     assert_eq!(after["draft"]["comments"][1]["included"], false);
     let mut bad = edited.clone();
     bad["verdict"] = json!("lgtm");

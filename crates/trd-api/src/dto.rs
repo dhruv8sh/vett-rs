@@ -330,8 +330,9 @@ pub struct BuildLogDto {
     pub state: String,
 }
 
-/// Review verdicts, as `ReviewDraftDto::verdict` spells them.
-pub const REVIEW_VERDICTS: &[&str] = &["approve", "request_changes", "comment"];
+/// Review verdicts a draft may carry, as `ReviewDraftDto::verdict` spells them. Old rows and
+/// clients may still hold `comment`, which the daemon refuses to save or post.
+pub const REVIEW_VERDICTS: &[&str] = &["approve", "request_changes"];
 /// Comment severities, as `DraftCommentDto::severity` spells them.
 pub const REVIEW_SEVERITIES: &[&str] = &["blocker", "major", "minor", "nit"];
 /// Diff sides, as `DraftCommentDto::side` spells them.
@@ -378,9 +379,9 @@ pub struct DraftCommentDto {
 /// What the agent proposes to post; editable until posted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDraftDto {
-    /// `approve`, `request_changes` or `comment`.
+    /// `approve` or `request_changes` (a legacy `comment` is refused on save and post).
     pub verdict: String,
-    /// The review body. Required (non-blank) to post `request_changes` or `comment`.
+    /// The review body. Required (non-blank) to post `request_changes`.
     pub summary: String,
     #[serde(default)]
     pub comments: Vec<DraftCommentDto>,
