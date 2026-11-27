@@ -8,6 +8,8 @@ use trd_testkit::fakes::{FakeForge, FakeReviewAgent};
 
 fn spec(url: &str) -> ReviewSpec {
     ReviewSpec {
+        model: None,
+        max_comments: 30,
         cwd: PathBuf::from("/wt"),
         input: PathBuf::from("/input"),
         base_rev: "refs/trd/base/main".into(),

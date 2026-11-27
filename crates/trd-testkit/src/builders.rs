@@ -164,6 +164,7 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> trd_core::review::Revie
         finished_at: None,
         posted_at: None,
         guide: None,
+        model: None,
     }
 }
 

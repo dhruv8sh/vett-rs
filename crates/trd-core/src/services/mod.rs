@@ -6,5 +6,6 @@ pub mod forge_meta;
 pub mod forge_query;
 pub mod projects;
 pub mod reviews;
+pub mod settings;
 pub mod tasks;
 pub mod worktrees;

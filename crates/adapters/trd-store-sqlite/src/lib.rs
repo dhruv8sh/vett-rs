@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use trd_core::Timestamp;
 use trd_core::build::{BuildJob, BuildPriority, BuildState};
 use trd_core::error::{PortError, PortErrorKind};
@@ -14,7 +15,10 @@ use trd_core::event::{Event, EventKind, NewEvent};
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::{Project, RepoSlug};
-use trd_core::review::{Effort, GuideChoice, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
+
+use serde_json::Value;
+use trd_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
+use trd_core::settings::Scope;
 use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
 
 const MIGRATIONS: &[&str] = &[
@@ -103,6 +107,24 @@ CREATE TABLE project_settings (
 );
 ALTER TABLE reviews ADD COLUMN guide_path TEXT;
 ALTER TABLE reviews ADD COLUMN guide_content TEXT;
+",
+    // Settings: one typed key per row, the value as JSON, per scope (`global` or a project
+    // id). The remembered review guide becomes the project's `context.review` files.
+    r"
+CREATE TABLE settings (
+    scope TEXT NOT NULL,
+    key   TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+INSERT INTO settings (scope, key, value)
+    SELECT project_id, 'context.review',
+           CASE review_guide_mode WHEN 'always' THEN json_array(review_guide_path) ELSE '[]' END
+    FROM project_settings
+    WHERE review_guide_mode = 'never'
+       OR (review_guide_mode = 'always' AND review_guide_path IS NOT NULL);
+DROP TABLE project_settings;
+ALTER TABLE reviews ADD COLUMN model TEXT;
 ",
 ];
 
@@ -314,79 +336,79 @@ impl Store for SqliteStore {
                     "the project still has tasks",
                 ));
             }
-            // `project_settings` rows go with it (ON DELETE CASCADE).
-            Ok(
-                c.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
-                    .map_err(|e| sql_err(&e))?
-                    > 0,
-            )
-        })
-        .await
-    }
-
-    async fn review_guide_choice(
-        &self,
-        project: ProjectId,
-    ) -> Result<Option<GuideChoice>, PortError> {
-        self.call(move |c| {
-            let row: Option<(String, Option<String>)> = c
-                .query_row(
-                    "SELECT review_guide_mode, review_guide_path FROM project_settings \
-                     WHERE project_id = ?1",
-                    [project.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            match row {
-                None => Ok(None),
-                Some((mode, path)) => match (mode.as_str(), path) {
-                    ("always", Some(path)) => Ok(Some(GuideChoice::Always(path))),
-                    ("never", _) => Ok(Some(GuideChoice::Never)),
-                    _ => Err(corrupt(format!("review guide mode {mode}"))),
-                },
-            }
-        })
-        .await
-    }
-
-    async fn set_review_guide_choice(
-        &self,
-        project: ProjectId,
-        choice: Option<&GuideChoice>,
-    ) -> Result<(), PortError> {
-        let choice = choice.cloned();
-        self.call(move |c| {
-            let id = project.to_string();
-            let exists: bool = c
-                .query_row("SELECT 1 FROM projects WHERE id = ?1", [&id], |_| Ok(()))
-                .optional()
+            let deleted = c
+                .execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
                 .map_err(|e| sql_err(&e))?
-                .is_some();
-            if !exists {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("project {project} not found"),
-                ));
+                > 0;
+            c.execute("DELETE FROM settings WHERE scope = ?1", [id.to_string()])
+                .map_err(|e| sql_err(&e))?;
+            Ok(deleted)
+        })
+        .await
+    }
+
+    async fn settings(&self, scope: Scope) -> Result<BTreeMap<String, Value>, PortError> {
+        self.call(move |c| {
+            let mut stmt = c
+                .prepare("SELECT key, value FROM settings WHERE scope = ?1")
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([scope.key()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (key, text) = row.map_err(|e| sql_err(&e))?;
+                let value = serde_json::from_str(&text)
+                    .map_err(|e| corrupt(format!("setting {key}: {e}")))?;
+                out.insert(key, value);
             }
-            let (mode, path) = match &choice {
-                None => {
-                    c.execute("DELETE FROM project_settings WHERE project_id = ?1", [&id])
-                        .map_err(|e| sql_err(&e))?;
-                    return Ok(());
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn set_setting(&self, scope: Scope, key: &str, value: &Value) -> Result<(), PortError> {
+        let (key, text) = (key.to_string(), value.to_string());
+        self.call(move |c| {
+            if let Scope::Project(project) = scope {
+                let exists = c
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id = ?1",
+                        [project.to_string()],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| sql_err(&e))?
+                    .is_some();
+                if !exists {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("project {project} not found"),
+                    ));
                 }
-                Some(GuideChoice::Always(path)) => ("always", Some(path.as_str())),
-                Some(GuideChoice::Never) => ("never", None),
-            };
+            }
             c.execute(
-                "INSERT INTO project_settings (project_id, review_guide_mode, review_guide_path) \
-                 VALUES (?1, ?2, ?3) ON CONFLICT (project_id) DO UPDATE SET \
-                 review_guide_mode = excluded.review_guide_mode, \
-                 review_guide_path = excluded.review_guide_path",
-                params![id, mode, path],
+                "INSERT INTO settings (scope, key, value) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value",
+                params![scope.key(), key, text],
             )
             .map_err(|e| sql_err(&e))?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError> {
+        let key = key.to_string();
+        self.call(move |c| {
+            Ok(c.execute(
+                "DELETE FROM settings WHERE scope = ?1 AND key = ?2",
+                params![scope.key(), key],
+            )
+            .map_err(|e| sql_err(&e))?
+                > 0)
         })
         .await
     }
@@ -775,7 +797,7 @@ impl BuildStore for SqliteStore {
 
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
-                              finished_at, posted_at, guide_path, guide_content";
+                              finished_at, posted_at, guide_path, guide_content, model";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -797,6 +819,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let posted_at: Option<String> = row.get(16)?;
     let guide_path: Option<String> = row.get(17)?;
     let guide_content: Option<String> = row.get(18)?;
+    let model: Option<String> = row.get(19)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -825,6 +848,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
                 (None, None) => None,
                 _ => return Err(corrupt("a review guide without its path or content")),
             },
+            model,
         })
     })())
 }
@@ -848,7 +872,7 @@ impl ReviewStore for SqliteStore {
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19)"
+                     ?18, ?19, ?20)"
                 ),
                 params![
                     r.id.to_string(),
@@ -871,6 +895,7 @@ impl ReviewStore for SqliteStore {
                     r.posted_at.map(build_ts),
                     r.guide.as_ref().map(|g| g.path.as_str()),
                     r.guide.as_ref().map(|g| g.content.as_str()),
+                    r.model.as_deref(),
                 ],
             )
             .map_err(|e| sql_err(&e))?;

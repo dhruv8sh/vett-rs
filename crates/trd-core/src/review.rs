@@ -71,6 +71,7 @@ pub enum Effort {
     Medium,
     High,
     Xhigh,
+    Max,
 }
 
 named_enum!(Effort, "effort", {
@@ -78,6 +79,7 @@ named_enum!(Effort, "effort", {
     Medium => "medium",
     High => "high",
     Xhigh => "xhigh",
+    Max => "max",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -304,6 +306,9 @@ pub struct ReviewRun {
     /// The review guide given to the agent, as read when the review was started.
     #[serde(default)]
     pub guide: Option<ReviewGuide>,
+    /// The model the agent runs with; `None`: the agent's default.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl ReviewRun {
@@ -530,6 +535,10 @@ pub struct ReviewSpec {
     pub pr_title: String,
     pub pr_url: String,
     pub effort: Effort,
+    /// `None`: the agent's default model.
+    pub model: Option<String>,
+    /// Most inline comments the draft keeps (the most severe); the rest go in the summary.
+    pub max_comments: usize,
     /// Where the agent's output stream is appended.
     pub log: PathBuf,
     /// The project's review guide, trusted (it comes from the user's own clone, never from

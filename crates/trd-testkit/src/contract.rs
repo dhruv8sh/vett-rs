@@ -11,8 +11,9 @@ use trd_core::ids::ProjectId;
 use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::Project;
 use trd_core::review::{
-    DraftComment, GuideChoice, ReviewDraft, ReviewGuide, ReviewState, Severity, Side, Verdict,
+    DraftComment, ReviewDraft, ReviewGuide, ReviewState, Severity, Side, Verdict,
 };
+use trd_core::settings::Scope;
 use trd_core::task::{TaskOwner, TaskStatus};
 use uuid::Uuid;
 
@@ -23,64 +24,66 @@ pub async fn store_contract(make: impl Fn() -> Arc<dyn Store>) {
     duplicates_conflict(&*make()).await;
     reinsert_after_delete(&*make()).await;
     events_are_sequenced(&*make()).await;
-    review_guide_choices(&*make()).await;
+    settings_round_trip(&*make()).await;
 }
 
-async fn review_guide_choices(store: &dyn Store) {
+async fn settings_round_trip(store: &dyn Store) {
     let widget = project(1, "widget", "/src/widget", "acme/widget");
     let gadget = project(2, "gadget", "/src/gadget", "acme/gadget");
     store.insert_project(&widget).await.unwrap();
     store.insert_project(&gadget).await.unwrap();
-    assert_eq!(store.review_guide_choice(widget.id).await.unwrap(), None);
+    let (global, w, g) = (
+        Scope::Global,
+        Scope::Project(widget.id),
+        Scope::Project(gadget.id),
+    );
+    assert!(store.settings(global).await.unwrap().is_empty());
+    assert!(store.settings(w).await.unwrap().is_empty());
 
-    let always = GuideChoice::Always(".claude/agents/pr-reviewer.md".into());
+    let files = json!([".claude/agents/pr-reviewer.md", "docs/review guide ü.md"]);
     store
-        .set_review_guide_choice(widget.id, Some(&always))
+        .set_setting(w, "context.review", &files)
         .await
         .unwrap();
     store
-        .set_review_guide_choice(gadget.id, Some(&GuideChoice::Never))
+        .set_setting(global, "confirm.bulk", &json!(false))
+        .await
+        .unwrap();
+    store
+        .set_setting(g, "review.max_comments", &json!(12))
+        .await
+        .unwrap();
+    assert_eq!(store.settings(w).await.unwrap()["context.review"], files);
+    assert_eq!(
+        store.settings(global).await.unwrap()["confirm.bulk"],
+        json!(false)
+    );
+    assert_eq!(store.settings(g).await.unwrap().len(), 1);
+
+    // Replaced, then removed (twice: the second removes nothing).
+    store
+        .set_setting(w, "context.review", &json!([]))
         .await
         .unwrap();
     assert_eq!(
-        store.review_guide_choice(widget.id).await.unwrap(),
-        Some(always)
+        store.settings(w).await.unwrap()["context.review"],
+        json!([])
     );
-    assert_eq!(
-        store.review_guide_choice(gadget.id).await.unwrap(),
-        Some(GuideChoice::Never)
-    );
+    assert!(store.delete_setting(w, "context.review").await.unwrap());
+    assert!(!store.delete_setting(w, "context.review").await.unwrap());
+    assert!(store.settings(w).await.unwrap().is_empty());
 
-    // Replaced, then forgotten.
-    let other = GuideChoice::Always("docs/review guide ü.md".into());
-    store
-        .set_review_guide_choice(widget.id, Some(&other))
-        .await
-        .unwrap();
-    assert_eq!(
-        store.review_guide_choice(widget.id).await.unwrap(),
-        Some(other.clone())
-    );
-    store
-        .set_review_guide_choice(widget.id, None)
-        .await
-        .unwrap();
-    assert_eq!(store.review_guide_choice(widget.id).await.unwrap(), None);
-    store
-        .set_review_guide_choice(widget.id, None)
-        .await
-        .unwrap();
-
-    // Unknown projects are refused; a deleted project's choice goes with it.
-    let ghost = ProjectId(Uuid::from_u128(99));
+    // Unknown projects are refused; a deleted project's settings go with it.
+    let ghost = Scope::Project(ProjectId(Uuid::from_u128(99)));
     let err = store
-        .set_review_guide_choice(ghost, Some(&other))
+        .set_setting(ghost, "confirm.bulk", &json!(true))
         .await
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::NotFound);
     assert!(store.delete_project(gadget.id).await.unwrap());
     store.insert_project(&gadget).await.unwrap();
-    assert_eq!(store.review_guide_choice(gadget.id).await.unwrap(), None);
+    assert!(store.settings(g).await.unwrap().is_empty());
+    assert_eq!(store.settings(global).await.unwrap().len(), 1);
 }
 
 async fn projects_round_trip(store: &dyn Store) {

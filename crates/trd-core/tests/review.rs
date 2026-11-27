@@ -25,9 +25,13 @@ fn names_round_trip() {
     }
     assert_eq!(
         Effort::ALL.iter().map(|e| e.as_str()).collect::<Vec<_>>(),
-        ["low", "medium", "high", "xhigh"]
+        ["low", "medium", "high", "xhigh", "max"]
     );
-    let err = "max".parse::<Effort>().unwrap_err();
+    assert_eq!(
+        Effort::ALL.iter().map(|e| e.as_str()).collect::<Vec<_>>(),
+        trd_core::settings::EFFORTS
+    );
+    let err = "huge".parse::<Effort>().unwrap_err();
     assert!(
         err.to_string().contains("low, medium, high, xhigh"),
         "{err}"

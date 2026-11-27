@@ -5,6 +5,7 @@ use trd_core::forge::{ItemKind, ItemState, LinkedPr};
 use trd_core::ports::Store;
 use trd_core::project::RepoSlug;
 use trd_core::services::base::BaseService;
+use trd_core::settings::AgentProfile;
 use trd_testkit::builders::{forge_item, milestone, pr, project};
 use trd_testkit::fakes::{FakeBaseAdvisor, FakeForge, FakeVcs, MemStore};
 
@@ -123,13 +124,26 @@ async fn suggest_validates_the_answer() {
     let (_, ctx) = w.service.context(w.project.id, None).await.unwrap();
     let advisor = FakeBaseAdvisor::default();
     advisor.answer("release/2.1", "the release line");
-    let s = w.service.suggest(&advisor, &ctx).await.unwrap();
+    let s = w
+        .service
+        .suggest(&advisor, &ctx, &AgentProfile::default())
+        .await
+        .unwrap();
     assert_eq!(s.base, "release/2.1");
     advisor.answer("nope", "x");
-    let s = w.service.suggest(&advisor, &ctx).await.unwrap();
+    let s = w
+        .service
+        .suggest(&advisor, &ctx, &AgentProfile::default())
+        .await
+        .unwrap();
     assert_eq!(s.base, "main");
     assert!(s.reason.contains("not a known branch"));
     advisor.fail(PortError::new(PortErrorKind::Missing, "no claude"));
-    assert!(w.service.suggest(&advisor, &ctx).await.is_err());
+    assert!(
+        w.service
+            .suggest(&advisor, &ctx, &AgentProfile::default())
+            .await
+            .is_err()
+    );
     assert_eq!(advisor.asked().len(), 3);
 }

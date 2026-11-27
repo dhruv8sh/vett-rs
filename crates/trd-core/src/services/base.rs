@@ -9,6 +9,7 @@ use crate::forge::{ListQuery, StateFilter};
 use crate::ids::ProjectId;
 use crate::ports::{BaseAdvisor, Forge, Store, Vcs};
 use crate::project::{Project, RepoSlug};
+use crate::settings::AgentProfile;
 
 /// How many open pull requests are looked at for the milestone's bases.
 const PR_LIMIT: u32 = 200;
@@ -79,13 +80,15 @@ impl BaseService {
         Ok((project, ctx))
     }
 
-    /// Asks `advisor` and checks its pick against `ctx` (see `base::validate`).
+    /// Asks `advisor` (running as `profile`) and checks its pick against `ctx` (see
+    /// `base::validate`).
     pub async fn suggest(
         &self,
         advisor: &dyn BaseAdvisor,
         ctx: &BaseContext,
+        profile: &AgentProfile,
     ) -> CoreResult<BaseSuggestion> {
-        let raw = advisor.suggest_base(ctx).await?;
+        let raw = advisor.suggest_base(ctx, profile).await?;
         Ok(base::validate(ctx, raw))
     }
 }

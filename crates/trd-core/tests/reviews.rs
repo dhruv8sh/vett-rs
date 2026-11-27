@@ -15,6 +15,7 @@ use trd_core::review::{
 };
 use trd_core::services::events::EventLog;
 use trd_core::services::reviews::{GuidePlan, Pumped, ReviewPaths, ReviewService, StartReview};
+use trd_core::settings::{ProfileOverride, Scope};
 use trd_testkit::builders::{project, review_request, review_run, slug};
 use trd_testkit::fakes::{
     FakeForge, FakeGuides, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher,
@@ -22,6 +23,14 @@ use trd_testkit::fakes::{
 };
 
 const ROOT: &str = "/src/widget";
+
+/// A start's profile override that only sets the effort.
+fn over(effort: &str) -> ProfileOverride {
+    ProfileOverride {
+        effort: Some(effort.to_string()),
+        ..ProfileOverride::default()
+    }
+}
 
 /// Review store whose `update_review` fails for the next `fail_posted` writes that set
 /// `Posted`.
@@ -145,7 +154,7 @@ impl H {
         self.reviews
             .start(StartReview {
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
-                effort: Effort::High,
+                profile: over("high"),
                 guides: GuidePlan::default(),
             })
             .await
@@ -275,7 +284,7 @@ async fn start_refuses_unknown_prs_and_projects() {
         .reviews
         .start(StartReview {
             items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
-            effort: Effort::Low,
+            profile: over("low"),
             guides: GuidePlan::default(),
         })
         .await
@@ -775,7 +784,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
         .start_pending(
             None,
             Some(Duration::from_secs(4 * 3600)),
-            Effort::Low,
+            &over("low"),
             &GuidePlan::default(),
         )
         .await
@@ -785,7 +794,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
 
     let all = h
         .reviews
-        .start_pending(Some(h.widget.id), None, Effort::Low, &GuidePlan::default())
+        .start_pending(Some(h.widget.id), None, &over("low"), &GuidePlan::default())
         .await
         .unwrap();
     assert_eq!(all.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1, 2]);
@@ -797,7 +806,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
         .start_pending(
             None,
             Some(Duration::from_secs(365 * 86_400)),
-            Effort::Low,
+            &over("low"),
             &GuidePlan::default(),
         )
         .await
@@ -1117,7 +1126,7 @@ impl H {
         self.reviews
             .start(StartReview {
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
-                effort: Effort::High,
+                profile: over("high"),
                 guides,
             })
             .await
@@ -1248,7 +1257,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
         .reviews
         .start(StartReview {
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
-            effort: Effort::Low,
+            profile: over("low"),
             guides: path(GUIDE),
         })
         .await
@@ -1263,7 +1272,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
         .reviews
         .start(StartReview {
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
-            effort: Effort::Low,
+            profile: over("low"),
             guides: plan,
         })
         .await
@@ -1279,7 +1288,7 @@ async fn start_pending_reads_guides_per_project() {
     h.request(1, "2026-11-26T08:00:00Z");
     let runs = h
         .reviews
-        .start_pending(None, None, Effort::Low, &path(GUIDE))
+        .start_pending(None, None, &over("low"), &path(GUIDE))
         .await
         .unwrap();
     assert_eq!(runs[0].guide.as_ref().unwrap().path, GUIDE);
@@ -1307,9 +1316,12 @@ async fn remembered_choices_are_validated_listed_and_forgotten() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Port(ref e) if e.kind == PortErrorKind::NotFound));
-    assert_eq!(
-        h.store.review_guide_choice(h.widget.id).await.unwrap(),
-        None
+    assert!(
+        h.store
+            .settings(Scope::Project(h.widget.id))
+            .await
+            .unwrap()
+            .is_empty()
     );
 
     // Stored relative to the root, whichever way it was named.
@@ -1332,4 +1344,197 @@ async fn remembered_choices_are_validated_listed_and_forgotten() {
         h.reviews.guides(missing).await,
         Err(CoreError::NotFound { .. })
     ));
+}
+
+// ---- settings ----
+
+impl H {
+    async fn set(&self, scope: Scope, key: &str, value: serde_json::Value) {
+        self.store.set_setting(scope, key, &value).await.unwrap();
+    }
+
+    /// Starts PR `number` with `profile` and returns the spec the agent got.
+    async fn spec_of(&self, number: u64, profile: ProfileOverride) -> (ReviewRun, ReviewSpec) {
+        self.request(number, "2026-11-26T08:00:00Z");
+        let run = self
+            .reviews
+            .start(StartReview {
+                items: vec![(self.widget.id, number)],
+                profile,
+                guides: GuidePlan::default(),
+            })
+            .await
+            .unwrap()
+            .remove(0);
+        let tasks: Vec<_> = pump(self).await.into_iter().map(tokio::spawn).collect();
+        until(|| self.agent.running().contains(&url(number))).await;
+        let spec = self
+            .agent
+            .started()
+            .into_iter()
+            .find(|s| s.pr_url == url(number))
+            .unwrap();
+        self.agent
+            .finish(&url(number), ReviewOutcome::Drafted(draft()));
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        (run, spec)
+    }
+}
+
+#[tokio::test]
+async fn the_review_profile_sets_effort_and_model_unless_the_start_overrides_them() {
+    let h = harness(1).await;
+    // System defaults: medium, the agent's model, 30 comments.
+    let (run, spec) = h.spec_of(1, ProfileOverride::default()).await;
+    assert_eq!((run.effort, run.model.clone()), (Effort::Medium, None));
+    assert_eq!(
+        (spec.effort, spec.model, spec.max_comments),
+        (Effort::Medium, None, 30)
+    );
+
+    // Global, then project values win in turn.
+    h.set(Scope::Global, "agent.review.effort", "max".into())
+        .await;
+    h.set(Scope::Global, "agent.review.model", "opus".into())
+        .await;
+    h.set(
+        Scope::Project(h.widget.id),
+        "agent.review.model",
+        "sonnet".into(),
+    )
+    .await;
+    h.set(Scope::Project(h.widget.id), "review.max_comments", 5.into())
+        .await;
+    let (run, spec) = h.spec_of(2, ProfileOverride::default()).await;
+    assert_eq!(run.effort, Effort::Max);
+    assert_eq!(run.model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        (spec.model.as_deref(), spec.max_comments),
+        (Some("sonnet"), 5)
+    );
+
+    // The start's own values win over every layer.
+    let over = ProfileOverride {
+        agent: Some("claude".into()),
+        model: Some("haiku".into()),
+        effort: Some("low".into()),
+    };
+    let (run, spec) = h.spec_of(3, over).await;
+    assert_eq!(
+        (run.effort, spec.model.as_deref()),
+        (Effort::Low, Some("haiku"))
+    );
+
+    // A bad override fails the start before anything is queued.
+    h.request(4, "2026-11-26T08:00:00Z");
+    for bad in [
+        ProfileOverride {
+            agent: Some("codex".into()),
+            ..ProfileOverride::default()
+        },
+        over_effort("huge"),
+        ProfileOverride {
+            model: Some("-rf".into()),
+            ..ProfileOverride::default()
+        },
+    ] {
+        let err = h
+            .reviews
+            .start(StartReview {
+                items: vec![(h.widget.id, 4)],
+                profile: bad,
+                guides: GuidePlan::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Invalid { .. }), "{err}");
+    }
+    assert_eq!(h.reviews.list(&[], 10).await.unwrap().len(), 3);
+}
+
+fn over_effort(e: &str) -> ProfileOverride {
+    over(e)
+}
+
+#[tokio::test]
+async fn several_review_context_files_are_joined_and_global_ones_apply_everywhere() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    // Set globally (relative paths), read from each project's clone.
+    h.set(
+        Scope::Global,
+        "context.review",
+        serde_json::json!([GUIDE, "docs/style.md"]),
+    )
+    .await;
+    let run = h
+        .start_with(&[1], GuidePlan::default())
+        .await
+        .unwrap()
+        .remove(0);
+    let guide = run.guide.unwrap();
+    assert_eq!(guide.path, format!("{GUIDE}, docs/style.md"));
+    assert_eq!(
+        guide.content,
+        format!("### {GUIDE}\n\n# Standards\nBe strict.\n\n### docs/style.md\n\nUse tabs.")
+    );
+    // The remembered choice the guide routes show is the first file.
+    assert_eq!(
+        h.reviews.guides(h.widget.id).await.unwrap().remembered,
+        Some(GuideChoice::Always(GUIDE.into()))
+    );
+    // Too much together is refused.
+    let big = "x".repeat(200 * 1024);
+    h.guides.add(ROOT, "docs/style.md", &big);
+    h.guides.add(ROOT, GUIDE, &big);
+    let err = h.start_with(&[2], GuidePlan::default()).await.unwrap_err();
+    assert!(err.to_string().contains("together"), "{err}");
+}
+
+#[tokio::test]
+async fn remembering_a_guide_writes_the_review_context_setting() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Always(GUIDE.into()))
+        .await
+        .unwrap();
+    let stored = h.store.settings(Scope::Project(h.widget.id)).await.unwrap();
+    assert_eq!(stored["context.review"], serde_json::json!([GUIDE]));
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Never)
+        .await
+        .unwrap();
+    let stored = h.store.settings(Scope::Project(h.widget.id)).await.unwrap();
+    assert_eq!(stored["context.review"], serde_json::json!([]));
+    h.reviews.forget_guide(h.widget.id).await.unwrap();
+    assert!(
+        h.store
+            .settings(Scope::Project(h.widget.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn allow_stale_post_lets_a_stale_draft_post() {
+    let h = harness(1).await;
+    let run = drafted(&h, 7).await;
+    h.forge.set_pr_head("acme/widget", 7, "force-pushed");
+    let err = h.reviews.post(run.id, false, None).await.unwrap_err();
+    assert!(matches!(err, CoreError::Conflict { .. }), "{err}");
+    h.set(
+        Scope::Project(h.widget.id),
+        "review.allow_stale_post",
+        true.into(),
+    )
+    .await;
+    let posted = h.reviews.post(run.id, false, None).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
 }

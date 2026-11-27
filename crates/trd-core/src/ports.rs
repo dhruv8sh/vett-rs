@@ -1,9 +1,10 @@
 //! Traits the core calls. Adapters implement them; `trd-testkit` provides fakes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::Timestamp;
@@ -18,9 +19,10 @@ use crate::forge::{
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
 use crate::review::{
-    FetchedPr, GuideCandidate, GuideChoice, PostReview, ReviewGuide, ReviewRequest, ReviewRun,
-    ReviewSpec, ReviewState, StartedReview,
+    FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewRequest, ReviewRun, ReviewSpec,
+    ReviewState, StartedReview,
 };
+use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
 
@@ -48,18 +50,13 @@ pub trait Store: Send + Sync {
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError>;
     /// Events with `seq > after_seq`, oldest first, at most `limit`.
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError>;
-    /// The review guide choice remembered for `project`; `None` when nothing is.
-    async fn review_guide_choice(
-        &self,
-        project: ProjectId,
-    ) -> Result<Option<GuideChoice>, PortError>;
-    /// Remembers `choice` for `project`, replacing any earlier one, or forgets it (`None`).
-    /// `NotFound` when the project does not exist. Deleting the project forgets it too.
-    async fn set_review_guide_choice(
-        &self,
-        project: ProjectId,
-        choice: Option<&GuideChoice>,
-    ) -> Result<(), PortError>;
+    /// The settings stored in `scope` (key to JSON value). An unknown project has none.
+    async fn settings(&self, scope: Scope) -> Result<BTreeMap<String, Value>, PortError>;
+    /// Stores `value` for `key` in `scope`, replacing any earlier one. `NotFound` when the
+    /// scope's project does not exist. Deleting the project deletes its settings too.
+    async fn set_setting(&self, scope: Scope, key: &str, value: &Value) -> Result<(), PortError>;
+    /// Removes `key` from `scope`; returns whether it was stored.
+    async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError>;
 }
 
 /// Review guides in a project's own clone (its registered root, never a pull request
@@ -280,5 +277,9 @@ pub trait ReviewStore: Send + Sync {
 pub trait BaseAdvisor: Send + Sync {
     /// The agent's pick, unchecked: callers validate it with `base::validate`. `Missing`
     /// when the agent is not installed.
-    async fn suggest_base(&self, ctx: &BaseContext) -> Result<BaseSuggestion, PortError>;
+    async fn suggest_base(
+        &self,
+        ctx: &BaseContext,
+        profile: &AgentProfile,
+    ) -> Result<BaseSuggestion, PortError>;
 }

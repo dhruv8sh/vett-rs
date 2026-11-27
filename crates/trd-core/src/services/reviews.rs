@@ -26,13 +26,15 @@ use crate::ids::{ProjectId, ReviewId};
 use crate::ports::{Clock, Forge, GuideFiles, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
-    Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, PostComment, PostReview,
-    ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
-    StartedReview, strip_frontmatter,
+    Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, MAX_GUIDE_BYTES, PostComment,
+    PostReview, ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec,
+    ReviewState, StartedReview, strip_frontmatter,
 };
 use crate::services::boards::{BoardPrefs, Boards};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
+use crate::services::settings::SettingsService;
+use crate::settings::{AgentClass, ProfileOverride, Scope, Source};
 
 /// More active reviews than this is not a queue any more; `pump` and dedup look at this many.
 const QUEUE_WINDOW: u32 = 10_000;
@@ -70,11 +72,18 @@ impl ReviewPaths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartReview {
     pub items: Vec<(ProjectId, u64)>,
-    pub effort: Effort,
+    /// Overrides each project's review profile (`agent.review.*`) for this start.
+    pub profile: ProfileOverride,
     pub guides: GuidePlan,
 }
 
-/// Which review guide each project of a start uses: `projects` overrides `default`. A
+/// The review context files the default selection uses when nothing is stored.
+const REVIEW_CONTEXT: &str = "review";
+/// Default most inline comments a draft keeps.
+const MAX_COMMENTS: i64 = 30;
+
+/// Which review guide each project of a start uses: `projects` overrides `default`. The
+/// default selection uses the project's `context.review` files. A
 /// `Path` selection is resolved against every project it applies to; one whose guide cannot
 /// be read fails the whole start before anything is queued.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -146,6 +155,7 @@ pub struct ReviewService {
     paths: ReviewPaths,
     max_running: usize,
     boards: Boards,
+    settings: Arc<SettingsService>,
     /// Reviews being driven. Held while admitting, cancelling and finishing, so those never
     /// interleave; never held across an agent start or a git command.
     running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
@@ -177,7 +187,9 @@ impl ReviewService {
         max_running: usize,
     ) -> Self {
         let boards = Boards::new(forge.clone(), BoardPrefs::new());
+        let settings = Arc::new(SettingsService::new(projects.clone(), guides.clone()));
         Self {
+            settings,
             store,
             projects,
             guides,
@@ -202,6 +214,14 @@ impl ReviewService {
     #[must_use]
     pub fn with_board_prefs(mut self, prefs: BoardPrefs) -> Self {
         self.boards = Boards::new(self.forge.clone(), prefs);
+        self
+    }
+
+    /// Reads profiles, context files and review rules from `settings` (by default: the
+    /// project store without `config.toml` values).
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<SettingsService>) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -297,7 +317,7 @@ impl ReviewService {
             };
             targets.push((project.clone(), request));
         }
-        self.enqueue(targets, start.effort, &start.guides).await
+        self.enqueue(targets, &start.profile, &start.guides).await
     }
 
     /// Queues a review of every non-draft PR awaiting the current user's review whose last
@@ -307,7 +327,7 @@ impl ReviewService {
         &self,
         project: Option<ProjectId>,
         older_than: Option<Duration>,
-        effort: Effort,
+        profile: &ProfileOverride,
         guides: &GuidePlan,
     ) -> CoreResult<Vec<ReviewRun>> {
         let listing = self.requests(project).await?;
@@ -325,7 +345,7 @@ impl ReviewService {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.enqueue(targets, effort, guides).await
+        self.enqueue(targets, profile, guides).await
     }
 
     /// The guide of every project among `targets`, read now.
@@ -355,14 +375,23 @@ impl ReviewService {
         match selection {
             GuideSelection::None => Ok(None),
             GuideSelection::Path(path) => self.read_guide(project, path).await.map(Some),
-            GuideSelection::Default => match self.projects.review_guide_choice(project.id).await? {
-                Some(GuideChoice::Always(path)) => match self.read_guide(project, &path).await {
-                    Ok(guide) => Ok(Some(guide)),
+            GuideSelection::Default => {
+                let (files, source) = self
+                    .settings
+                    .context_files(project.id, REVIEW_CONTEXT)
+                    .await?;
+                match self.read_context(project, &files).await {
                     Err(CoreError::Port(mut e)) => {
+                        let scope = if source == Source::Project {
+                            project.name.as_str()
+                        } else {
+                            "every project (set globally)"
+                        };
                         let remembered = format!(
-                            "it is the remembered guide of {}: fix the file, or change it with \
-                             `trd review guide set <path>` or `trd review guide forget`",
-                            project.name
+                            "it is the remembered guide of {scope} (context.review): fix the \
+                             file, or change it \
+                             with `trd config set context.review` or `trd review guide set \
+                             <path>`, or `trd review guide forget`"
                         );
                         e.hint = Some(match e.hint.take() {
                             Some(hint) => format!("{hint}; {remembered}"),
@@ -370,10 +399,55 @@ impl ReviewService {
                         });
                         Err(e.into())
                     }
-                    Err(e) => Err(e),
-                },
-                Some(GuideChoice::Never) | None => Ok(None),
-            },
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// The review context files `paths` of `project`, read now: one file as it is, several
+    /// joined (each without its frontmatter, under a heading naming it), at most
+    /// [`MAX_GUIDE_BYTES`] together. `None` without files.
+    async fn read_context(
+        &self,
+        project: &Project,
+        paths: &[String],
+    ) -> CoreResult<Option<ReviewGuide>> {
+        match paths {
+            [] => Ok(None),
+            [one] => self.read_guide(project, one).await.map(Some),
+            many => {
+                let mut names = Vec::with_capacity(many.len());
+                let mut parts = Vec::with_capacity(many.len());
+                for path in many {
+                    let guide = self.read_guide(project, path).await?;
+                    parts.push(format!(
+                        "### {}\n\n{}",
+                        guide.path,
+                        strip_frontmatter(&guide.content).trim_end()
+                    ));
+                    names.push(guide.path);
+                }
+                let content = parts.join("\n\n");
+                if content.len() as u64 > MAX_GUIDE_BYTES {
+                    return Err(PortError::new(
+                        PortErrorKind::Invalid,
+                        format!(
+                            "review guide of {}: the review context files are {} bytes \
+                             together; at most {} KiB are given to the agent",
+                            project.name,
+                            content.len(),
+                            MAX_GUIDE_BYTES / 1024
+                        ),
+                    )
+                    .with_hint("list fewer or smaller files in context.review")
+                    .into());
+                }
+                Ok(Some(ReviewGuide {
+                    path: names.join(", "),
+                    content,
+                }))
+            }
         }
     }
 
@@ -392,7 +466,15 @@ impl ReviewService {
     pub async fn guides(&self, project: ProjectId) -> CoreResult<GuideInfo> {
         let project = self.project(project).await?;
         let candidates = self.guides.candidates(&project.root).await?;
-        let remembered = self.projects.review_guide_choice(project.id).await?;
+        let (files, source) = self
+            .settings
+            .context_files(project.id, REVIEW_CONTEXT)
+            .await?;
+        let remembered = match (source, files.into_iter().next()) {
+            (Source::System, _) => None,
+            (_, Some(first)) => Some(GuideChoice::Always(first)),
+            (_, None) => Some(GuideChoice::Never),
+        };
         Ok(GuideInfo {
             project,
             candidates,
@@ -408,14 +490,16 @@ impl ReviewService {
         choice: GuideChoice,
     ) -> CoreResult<GuideInfo> {
         let found = self.project(project).await?;
-        let choice = match choice {
-            GuideChoice::Always(path) => {
-                GuideChoice::Always(self.read_guide(&found, &path).await?.path)
-            }
-            GuideChoice::Never => GuideChoice::Never,
+        let files = match choice {
+            GuideChoice::Always(path) => vec![self.read_guide(&found, &path).await?.path],
+            GuideChoice::Never => Vec::new(),
         };
-        self.projects
-            .set_review_guide_choice(project, Some(&choice))
+        self.settings
+            .set(
+                Scope::Project(project),
+                &format!("context.{REVIEW_CONTEXT}"),
+                serde_json::Value::from(files),
+            )
             .await?;
         self.guides(project).await
     }
@@ -423,19 +507,55 @@ impl ReviewService {
     /// Forgets `project`'s remembered choice: the next start asks again.
     pub async fn forget_guide(&self, project: ProjectId) -> CoreResult<GuideInfo> {
         self.project(project).await?;
-        self.projects.set_review_guide_choice(project, None).await?;
+        self.settings
+            .unset(
+                Scope::Project(project),
+                &format!("context.{REVIEW_CONTEXT}"),
+            )
+            .await?;
         self.guides(project).await
     }
 
     /// Queues `targets`, deduplicated against active runs. Guides are read only for the
     /// projects of runs that will be queued; one that cannot be read fails the start before
     /// anything is queued.
+    /// The effort and model of `project`'s review profile with `over` applied.
+    async fn review_profile(
+        &self,
+        project: ProjectId,
+        over: &ProfileOverride,
+    ) -> CoreResult<(Effort, Option<String>)> {
+        let invalid = |message: String| CoreError::Invalid {
+            message,
+            hint: None,
+        };
+        let profile = self
+            .settings
+            .profile(Some(project), AgentClass::Review)
+            .await?
+            .with(AgentClass::Review, over)
+            .map_err(invalid)?;
+        let effort = match profile.effort.as_deref() {
+            Some(e) => e.parse::<Effort>().map_err(|e| invalid(e.to_string()))?,
+            None => Effort::default(),
+        };
+        Ok((effort, profile.model))
+    }
+
     async fn enqueue(
         &self,
         targets: Vec<(Project, ReviewRequest)>,
-        effort: Effort,
+        over: &ProfileOverride,
         plan: &GuidePlan,
     ) -> CoreResult<Vec<ReviewRun>> {
+        // Each project's profile, with the start's overrides; checked before anything is
+        // queued.
+        let mut profiles: HashMap<ProjectId, (Effort, Option<String>)> = HashMap::new();
+        for (project, _) in &targets {
+            if let Entry::Vacant(slot) = profiles.entry(project.id) {
+                slot.insert(self.review_profile(project.id, over).await?);
+            }
+        }
         // Holding the lock orders this against `shutdown` and against concurrent starts.
         let _running = self.running.lock().await;
         if self.is_closed() {
@@ -471,6 +591,7 @@ impl ReviewService {
                 out.push(existing.clone());
                 continue;
             }
+            let (effort, model) = profiles[&project.id].clone();
             let run = ReviewRun {
                 id: ReviewId(self.ids.new_uuid()),
                 project: project.id,
@@ -490,6 +611,7 @@ impl ReviewService {
                 finished_at: None,
                 posted_at: None,
                 guide: guides.get(&project.id).cloned().flatten(),
+                model,
             };
             let queued = async {
                 self.store.insert_review(&run).await?;
@@ -638,7 +760,14 @@ impl ReviewService {
             let _ = self.vcs.remove_worktree(root, &worktree, true).await;
             return ReviewOutcome::Failed(format!("could not check out the pull request: {e}"));
         }
+        let max_comments = self
+            .settings
+            .int(Some(run.project), "review.max_comments")
+            .await
+            .unwrap_or(MAX_COMMENTS);
         let spec = ReviewSpec {
+            model: run.model.clone(),
+            max_comments: usize::try_from(max_comments).unwrap_or(1).max(1),
             cwd: worktree.clone(),
             input: self.paths.input(run.id),
             base_rev: base,
@@ -874,7 +1003,7 @@ impl ReviewService {
 
     /// Posts the draft of a `drafted` review: verdict, summary as the body, and only the
     /// included comments, against the reviewed commit. `Conflict` when the PR head moved
-    /// since, unless `allow_stale`. Marks it `posted` and emits `review.posted` (with the
+    /// since, unless `allow_stale` (or the project's `review.allow_stale_post`). Marks it `posted` and emits `review.posted` (with the
     /// review's `url`). `expected`, when given, must equal the stored draft (checked under
     /// the draft lock) or the post is a `Conflict`: what a client showed is what gets posted.
     pub async fn post(
@@ -911,6 +1040,11 @@ impl ReviewService {
                 ),
             });
         }
+        let allow_stale = allow_stale
+            || self
+                .settings
+                .flag(Some(run.project), "review.allow_stale_post")
+                .await?;
         let head = self.forge.pr_head(&run.repo, run.number).await?;
         if head != run.head_sha && !allow_stale {
             return Err(CoreError::Conflict {

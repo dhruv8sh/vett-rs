@@ -10,6 +10,7 @@ pub mod ports;
 pub mod project;
 pub mod review;
 pub mod services;
+pub mod settings;
 pub mod task;
 pub mod vcs;
 

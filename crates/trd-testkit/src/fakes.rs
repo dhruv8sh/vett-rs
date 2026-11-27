@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jiff::SignedDuration;
+use serde_json::Value;
 use trd_core::Timestamp;
 use trd_core::base::{BaseContext, BaseSuggestion};
 use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
@@ -21,9 +22,10 @@ use trd_core::ports::{
 };
 use trd_core::project::{Project, RepoSlug};
 use trd_core::review::{
-    FetchedPr, GuideCandidate, GuideChoice, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest,
-    ReviewRun, ReviewSpec, ReviewState, StartedReview,
+    FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun,
+    ReviewSpec, ReviewState, StartedReview,
 };
+use trd_core::settings::{AgentProfile, Scope};
 use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
 use uuid::Uuid;
@@ -86,7 +88,7 @@ pub struct MemStore {
     tasks: Mutex<Vec<Task>>,
     builds: Mutex<Vec<BuildJob>>,
     reviews: Mutex<Vec<ReviewRun>>,
-    guide_choices: Mutex<HashMap<ProjectId, GuideChoice>>,
+    settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
 }
 
 #[async_trait]
@@ -184,44 +186,50 @@ impl Store for MemStore {
         let mut projects = self.projects.lock().unwrap();
         let before = projects.len();
         projects.retain(|p| p.id != id);
-        self.guide_choices.lock().unwrap().remove(&id);
+        self.settings.lock().unwrap().remove(&Scope::Project(id));
         Ok(projects.len() != before)
     }
 
-    async fn review_guide_choice(
-        &self,
-        project: ProjectId,
-    ) -> Result<Option<GuideChoice>, PortError> {
-        Ok(self.guide_choices.lock().unwrap().get(&project).cloned())
-    }
-
-    async fn set_review_guide_choice(
-        &self,
-        project: ProjectId,
-        choice: Option<&GuideChoice>,
-    ) -> Result<(), PortError> {
-        if !self
-            .projects
+    async fn settings(&self, scope: Scope) -> Result<BTreeMap<String, Value>, PortError> {
+        Ok(self
+            .settings
             .lock()
             .unwrap()
-            .iter()
-            .any(|p| p.id == project)
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn set_setting(&self, scope: Scope, key: &str, value: &Value) -> Result<(), PortError> {
+        if let Scope::Project(project) = scope
+            && !self
+                .projects
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == project)
         {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("project {project} not found"),
             ));
         }
-        let mut choices = self.guide_choices.lock().unwrap();
-        match choice {
-            Some(choice) => {
-                choices.insert(project, choice.clone());
-            }
-            None => {
-                choices.remove(&project);
-            }
-        }
+        self.settings
+            .lock()
+            .unwrap()
+            .entry(scope)
+            .or_default()
+            .insert(key.to_string(), value.clone());
         Ok(())
+    }
+
+    async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError> {
+        Ok(self
+            .settings
+            .lock()
+            .unwrap()
+            .get_mut(&scope)
+            .is_some_and(|m| m.remove(key).is_some()))
     }
 
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
@@ -1498,9 +1506,14 @@ impl GuideFiles for FakeGuides {
 pub struct FakeBaseAdvisor {
     answer: Mutex<Option<Result<BaseSuggestion, PortError>>>,
     asked: Mutex<Vec<BaseContext>>,
+    profiles: Mutex<Vec<AgentProfile>>,
 }
 
 impl FakeBaseAdvisor {
+    /// The profile of every call, in order.
+    pub fn profiles(&self) -> Vec<AgentProfile> {
+        self.profiles.lock().unwrap().clone()
+    }
     pub fn answer(&self, base: &str, reason: &str) {
         *self.answer.lock().unwrap() = Some(Ok(BaseSuggestion {
             base: base.to_string(),
@@ -1517,8 +1530,13 @@ impl FakeBaseAdvisor {
 
 #[async_trait]
 impl BaseAdvisor for FakeBaseAdvisor {
-    async fn suggest_base(&self, ctx: &BaseContext) -> Result<BaseSuggestion, PortError> {
+    async fn suggest_base(
+        &self,
+        ctx: &BaseContext,
+        profile: &AgentProfile,
+    ) -> Result<BaseSuggestion, PortError> {
         self.asked.lock().unwrap().push(ctx.clone());
+        self.profiles.lock().unwrap().push(profile.clone());
         self.answer.lock().unwrap().clone().unwrap_or_else(|| {
             Ok(BaseSuggestion {
                 base: ctx.default_branch.clone(),

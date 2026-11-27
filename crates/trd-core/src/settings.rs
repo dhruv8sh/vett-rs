@@ -1,0 +1,763 @@
+//! User settings: one typed key per setting, resolved in layers. Each value comes from the
+//! first layer that has it, looking from the most specific:
+//!
+//! 1. the project (stored per project),
+//! 2. global (stored globally; `config.toml` supplies this layer for keys it maps, when
+//!    nothing is stored),
+//! 3. the system default.
+//!
+//! Every resolved value says which layer it came from ([`Source`]). This module is pure: the
+//! definitions, validation and the layering. Storage is the `Store` port; file checks are the
+//! `GuideFiles` port; [`crate::services::settings`] puts them together.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids::ProjectId;
+use crate::review::{ParseNameError, is_hidden_char};
+
+/// Where a setting is stored: globally, or for one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Scope {
+    Global,
+    Project(ProjectId),
+}
+
+impl Scope {
+    /// The storage key: `global`, or the project id.
+    pub fn key(self) -> String {
+        match self {
+            Self::Global => "global".to_string(),
+            Self::Project(id) => id.to_string(),
+        }
+    }
+
+    pub fn project(self) -> Option<ProjectId> {
+        match self {
+            Self::Global => None,
+            Self::Project(id) => Some(id),
+        }
+    }
+}
+
+/// Which layer a resolved value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    System,
+    Global,
+    Project,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+}
+
+/// The groups settings are shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    Context,
+    Agents,
+    Apps,
+    Toggles,
+    Reviews,
+}
+
+impl Section {
+    pub const ALL: [Section; 5] = [
+        Self::Context,
+        Self::Agents,
+        Self::Apps,
+        Self::Toggles,
+        Self::Reviews,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Context => "context",
+            Self::Agents => "agents",
+            Self::Apps => "apps",
+            Self::Toggles => "toggles",
+            Self::Reviews => "reviews",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Context => "Context files",
+            Self::Agents => "Agents",
+            Self::Apps => "Apps",
+            Self::Toggles => "Toggles",
+            Self::Reviews => "Reviews",
+        }
+    }
+}
+
+/// The type of a setting's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    /// An integer in `min..=max`.
+    Int {
+        min: i64,
+        max: i64,
+    },
+    /// One of the strings; `""` among them means "the agent's own default".
+    Enum(&'static [&'static str]),
+    /// One line of text; `""` means "the agent's own default".
+    Text,
+    /// A command line, split shell-style into a program and its arguments (never run through
+    /// a shell).
+    Command,
+    /// Files relative to the project root, in order.
+    Files,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int { .. } => "int",
+            Self::Enum(_) => "enum",
+            Self::Text => "text",
+            Self::Command => "command",
+            Self::Files => "files",
+        }
+    }
+}
+
+/// A setting's system default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultValue {
+    Bool(bool),
+    Int(i64),
+    Str(&'static str),
+    /// An empty list.
+    NoFiles,
+    /// Depends on the environment of the process that uses it (the CLI or TUI, not the
+    /// daemon): the value is `null`, and the string says what the default is.
+    Env(&'static str),
+}
+
+impl DefaultValue {
+    pub fn value(self) -> Value {
+        match self {
+            Self::Bool(b) => Value::Bool(b),
+            Self::Int(n) => Value::from(n),
+            Self::Str(s) => Value::from(s),
+            Self::NoFiles => Value::Array(Vec::new()),
+            Self::Env(_) => Value::Null,
+        }
+    }
+
+    /// What an environment-dependent default is, e.g. `$VISUAL, then $EDITOR, then vi`.
+    pub fn env_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Env(hint) => Some(hint),
+            _ => None,
+        }
+    }
+}
+
+/// One setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingDef {
+    pub key: &'static str,
+    pub section: Section,
+    pub kind: Kind,
+    pub default: DefaultValue,
+    pub description: &'static str,
+}
+
+/// The actions that take context files.
+pub const CONTEXT_ACTIONS: [&str; 6] = [
+    "review",
+    "planning",
+    "pr_create",
+    "issue_create",
+    "launch",
+    "address_review",
+];
+
+/// The agents trd can run. Only Claude Code today.
+pub const AGENTS: &[&str] = &["claude"];
+/// `claude --effort` levels.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Effort levels where `""` (pass none: the agent's default) is allowed.
+const EFFORTS_OR_DEFAULT: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
+/// The permission modes an interactive session can start in, as `trd-launch` knows them
+/// (`default` passes none). A test in the CLI keeps the two lists equal.
+pub const PERMISSION_MODES: &[&str] = &[
+    "plan",
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+
+/// Most files one action may list.
+pub const MAX_FILES: usize = 32;
+
+/// What an agent is used for; each class has its own profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentClass {
+    Review,
+    Planning,
+    /// Making pull requests and issues.
+    PrIssue,
+    Launch,
+    /// The base advisor and other small calls.
+    Helper,
+}
+
+impl AgentClass {
+    pub const ALL: [AgentClass; 5] = [
+        Self::Review,
+        Self::Planning,
+        Self::PrIssue,
+        Self::Launch,
+        Self::Helper,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Planning => "planning",
+            Self::PrIssue => "pr_issue",
+            Self::Launch => "launch",
+            Self::Helper => "helper",
+        }
+    }
+}
+
+impl FromStr for AgentClass {
+    type Err = ParseNameError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.as_str() == s)
+            .ok_or_else(|| ParseNameError {
+                what: "agent class",
+                value: s.to_string(),
+                expected: Self::ALL.map(Self::as_str).join(", "),
+            })
+    }
+}
+
+impl fmt::Display for AgentClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+macro_rules! def {
+    ($key:expr, $section:ident, $kind:expr, $default:expr, $desc:literal) => {
+        SettingDef {
+            key: $key,
+            section: Section::$section,
+            kind: $kind,
+            default: $default,
+            description: $desc,
+        }
+    };
+}
+
+macro_rules! profile {
+    ($class:literal, $effort_kind:expr, $effort:literal) => {
+        [
+            def!(
+                concat!("agent.", $class, ".agent"),
+                Agents,
+                Kind::Enum(AGENTS),
+                DefaultValue::Str("claude"),
+                "The agent that runs this kind of work"
+            ),
+            def!(
+                concat!("agent.", $class, ".model"),
+                Agents,
+                Kind::Text,
+                DefaultValue::Str(""),
+                "Model: an alias (opus, sonnet, haiku) or a full id; empty: the agent's default"
+            ),
+            def!(
+                concat!("agent.", $class, ".effort"),
+                Agents,
+                Kind::Enum($effort_kind),
+                DefaultValue::Str($effort),
+                "How hard the agent thinks (low, medium, high, xhigh, max)"
+            ),
+        ]
+    };
+}
+
+const fn files(key: &'static str, description: &'static str) -> SettingDef {
+    SettingDef {
+        key,
+        section: Section::Context,
+        kind: Kind::Files,
+        default: DefaultValue::NoFiles,
+        description,
+    }
+}
+
+const REVIEW_PROFILE: [SettingDef; 3] = profile!("review", EFFORTS, "medium");
+const PLANNING_PROFILE: [SettingDef; 3] = profile!("planning", EFFORTS_OR_DEFAULT, "");
+const PR_ISSUE_PROFILE: [SettingDef; 3] = profile!("pr_issue", EFFORTS_OR_DEFAULT, "");
+const LAUNCH_PROFILE: [SettingDef; 3] = profile!("launch", EFFORTS_OR_DEFAULT, "");
+const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
+
+/// Every setting, in display order.
+pub const SETTINGS: &[SettingDef] = &[
+    files(
+        "context.review",
+        "Files given to the review agent as the project's review guide (from your clone, never the PR)",
+    ),
+    files(
+        "context.planning",
+        "Files for planning (stored for a later version)",
+    ),
+    files(
+        "context.pr_create",
+        "Files for making pull requests (stored for a later version)",
+    ),
+    files(
+        "context.issue_create",
+        "Files for making issues (stored for a later version)",
+    ),
+    files(
+        "context.launch",
+        "Files attached to every launched session (removable per launch)",
+    ),
+    files(
+        "context.address_review",
+        "Files for addressing review comments (stored for a later version)",
+    ),
+    REVIEW_PROFILE[0],
+    REVIEW_PROFILE[1],
+    REVIEW_PROFILE[2],
+    PLANNING_PROFILE[0],
+    PLANNING_PROFILE[1],
+    PLANNING_PROFILE[2],
+    PR_ISSUE_PROFILE[0],
+    PR_ISSUE_PROFILE[1],
+    PR_ISSUE_PROFILE[2],
+    LAUNCH_PROFILE[0],
+    LAUNCH_PROFILE[1],
+    LAUNCH_PROFILE[2],
+    def!(
+        "agent.launch.permission_mode",
+        Agents,
+        Kind::Enum(PERMISSION_MODES),
+        DefaultValue::Str("default"),
+        "The permission mode launched sessions start in (bypass always asks first)"
+    ),
+    HELPER_PROFILE[0],
+    HELPER_PROFILE[1],
+    HELPER_PROFILE[2],
+    def!(
+        "apps.editor",
+        Apps,
+        Kind::Command,
+        DefaultValue::Env("$VISUAL, then $EDITOR, then vi"),
+        "Editor for drafts, comments and prompts (split like a shell, never run by one)"
+    ),
+    def!(
+        "apps.browser",
+        Apps,
+        Kind::Command,
+        DefaultValue::Env("xdg-open (open on macOS)"),
+        "Opens pull requests and issues; gets the URL as its last argument"
+    ),
+    def!(
+        "apps.terminal",
+        Apps,
+        Kind::Command,
+        DefaultValue::Env(
+            "$TERMINAL, then the first found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
+        ),
+        "Terminal for launched sessions; one of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
+    ),
+    def!(
+        "open_in_browser.on_create_issue",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Open an issue trd creates in the browser (stored for a later version)"
+    ),
+    def!(
+        "open_in_browser.on_create_pr",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Open a pull request trd creates in the browser (stored for a later version)"
+    ),
+    def!(
+        "open_in_browser.after_review_post",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Open the pull request after posting its review (asks once for several)"
+    ),
+    def!(
+        "refresh.forge_secs",
+        Toggles,
+        Kind::Int { min: 5, max: 3600 },
+        DefaultValue::Int(30),
+        "How often the TUI refetches GitHub data on screen, in seconds"
+    ),
+    def!(
+        "refresh.reviews_secs",
+        Toggles,
+        Kind::Int { min: 2, max: 3600 },
+        DefaultValue::Int(10),
+        "How often the TUI refetches review runs, in seconds"
+    ),
+    def!(
+        "confirm.bulk",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Ask before bulk actions (bypassPermissions always asks)"
+    ),
+    def!(
+        "notifications.enabled",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Desktop notifications (stored for a later version)"
+    ),
+    def!(
+        "review.allow_stale_post",
+        Reviews,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Post a draft even when the pull request head moved since it was written"
+    ),
+    def!(
+        "review.max_comments",
+        Reviews,
+        Kind::Int { min: 1, max: 200 },
+        DefaultValue::Int(30),
+        "Most inline comments a review keeps (the most severe); the rest go in the summary"
+    ),
+];
+
+/// The setting named `key`.
+pub fn def(key: &str) -> Option<&'static SettingDef> {
+    SETTINGS.iter().find(|d| d.key == key)
+}
+
+/// The setting named `key`, or an error listing the keys.
+pub fn find(key: &str) -> Result<&'static SettingDef, String> {
+    def(key).ok_or_else(|| format!("unknown setting `{key}` (see `trd config list`)"))
+}
+
+/// A string for `kind` given as text (from the command line): `true`/`false`, a number, a
+/// comma-separated or JSON list. Anything already typed passes through.
+pub fn coerce(kind: Kind, value: Value) -> Result<Value, String> {
+    let Value::String(text) = &value else {
+        return Ok(value);
+    };
+    let text = text.trim();
+    match kind {
+        Kind::Bool => match text.to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => Ok(Value::Bool(true)),
+            "false" | "off" | "no" | "0" => Ok(Value::Bool(false)),
+            _ => Err(format!("`{text}` is not true or false")),
+        },
+        Kind::Int { .. } => text
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| format!("`{text}` is not a whole number")),
+        Kind::Files => {
+            if text.starts_with('[') {
+                serde_json::from_str(text).map_err(|e| format!("not a JSON list of files: {e}"))
+            } else {
+                Ok(Value::Array(
+                    text.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Value::from)
+                        .collect(),
+                ))
+            }
+        }
+        Kind::Enum(_) | Kind::Text | Kind::Command => Ok(value),
+    }
+}
+
+fn hidden(text: &str) -> bool {
+    text.chars()
+        .any(|c| is_hidden_char(c) || c == '\n' || c == '\r')
+}
+
+/// Checks `value` for `def` and returns it normalized. File lists are only checked for
+/// shape here; whether each file exists and may be read is checked against the project.
+pub fn validate(def: &SettingDef, value: Value) -> Result<Value, String> {
+    let value = coerce(def.kind, value)?;
+    let key = def.key;
+    match def.kind {
+        Kind::Bool => match value {
+            Value::Bool(_) => Ok(value),
+            _ => Err(format!("{key} is true or false")),
+        },
+        Kind::Int { min, max } => match value.as_i64() {
+            Some(n) if (min..=max).contains(&n) => Ok(Value::from(n)),
+            Some(n) => Err(format!("{key} must be between {min} and {max}, not {n}")),
+            None => Err(format!("{key} is a whole number")),
+        },
+        Kind::Enum(choices) => match value.as_str() {
+            Some(s) if choices.contains(&s) => Ok(value),
+            Some(s) => Err(format!(
+                "`{s}` is not a valid {key} (expected one of: {})",
+                choices
+                    .iter()
+                    .map(|c| if c.is_empty() { "\"\" (default)" } else { c })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None => Err(format!("{key} is a string")),
+        },
+        Kind::Text => {
+            let Some(s) = value.as_str() else {
+                return Err(format!("{key} is a string"));
+            };
+            let s = s.trim();
+            if s.len() > 200 || s.chars().any(char::is_whitespace) || hidden(s) {
+                return Err(format!(
+                    "{key} must be one word without spaces (e.g. sonnet, or a full model id)"
+                ));
+            }
+            if s.starts_with('-') {
+                return Err(format!("{key} may not start with `-`"));
+            }
+            Ok(Value::from(s))
+        }
+        Kind::Command => {
+            let Some(s) = value.as_str() else {
+                return Err(format!("{key} is a command line (a string)"));
+            };
+            split_command(s).map_err(|e| format!("{key}: {e}"))?;
+            Ok(Value::from(s.trim()))
+        }
+        Kind::Files => {
+            let Value::Array(items) = value else {
+                return Err(format!("{key} is a list of files"));
+            };
+            if items.len() > MAX_FILES {
+                return Err(format!("{key} may list at most {MAX_FILES} files"));
+            }
+            let mut out: Vec<Value> = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(path) = item.as_str().map(str::trim) else {
+                    return Err(format!("{key}: every file is a string"));
+                };
+                if path.is_empty() || hidden(path) || path.contains('\0') {
+                    return Err(format!("{key}: `{path}` is not a usable file path"));
+                }
+                let v = Value::from(path);
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+            Ok(Value::Array(out))
+        }
+    }
+}
+
+/// A file path that names a file in any project: relative, without `..`. Global file lists
+/// may only hold these (there is no project root to resolve others against).
+pub fn check_relative(key: &str, path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{key}: `{path}` must be relative to the project root, without `..`, when set globally"
+        ));
+    }
+    Ok(())
+}
+
+/// Splits a command line like a POSIX shell would split words (quotes and backslashes), but
+/// expands nothing: no variables, globs or command substitution. Fails on unbalanced quotes
+/// or an empty command.
+pub fn split_command(command: &str) -> Result<Vec<String>, String> {
+    let words = shlex::split(command)
+        .ok_or_else(|| format!("`{command}` has unbalanced quotes or a trailing backslash"))?;
+    if words.first().is_none_or(String::is_empty) {
+        return Err("the command is empty".to_string());
+    }
+    Ok(words)
+}
+
+/// `word` quoted so that [`split_command`] gives it back as one word.
+pub fn quote_word(word: &str) -> String {
+    shlex::try_quote(word).map_or_else(|_| word.to_string(), std::borrow::Cow::into_owned)
+}
+
+/// The stored layers of one setting, most general first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Layers {
+    /// From `config.toml`, part of the global layer.
+    pub config: Option<Value>,
+    pub global: Option<Value>,
+    pub project: Option<Value>,
+}
+
+/// A setting's effective value and where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub def: &'static SettingDef,
+    /// `null` for an environment-dependent default (see [`DefaultValue::Env`]).
+    pub value: Value,
+    pub source: Source,
+    /// The global value came from `config.toml`, not the database.
+    pub from_config: bool,
+    /// What unsetting it in the scope asked about would leave.
+    pub inherited: Value,
+    pub inherited_source: Source,
+}
+
+/// The value of `def` in `scope`: project (only for a project scope), else global (stored,
+/// else `config.toml`), else the system default.
+pub fn resolve(def: &'static SettingDef, layers: &Layers, project_scope: bool) -> Resolved {
+    let system = (def.default.value(), Source::System, false);
+    let global = layers
+        .global
+        .clone()
+        .map(|v| (v, Source::Global, false))
+        .or_else(|| layers.config.clone().map(|v| (v, Source::Global, true)));
+    let below = global.unwrap_or(system);
+    let top = if project_scope {
+        layers.project.clone().map(|v| (v, Source::Project, false))
+    } else {
+        None
+    };
+    let (inherited, inherited_source) = if project_scope {
+        (below.0.clone(), below.1)
+    } else {
+        (def.default.value(), Source::System)
+    };
+    let (value, source, from_config) = top.unwrap_or(below);
+    Resolved {
+        def,
+        value,
+        source,
+        from_config,
+        inherited,
+        inherited_source,
+    }
+}
+
+/// The stored values of every setting, by scope; values that are no longer valid (a newer or
+/// older trd wrote them) are left out.
+pub fn layers_of(
+    config: &BTreeMap<String, Value>,
+    global: &BTreeMap<String, Value>,
+    project: Option<&BTreeMap<String, Value>>,
+    def: &SettingDef,
+) -> Layers {
+    let valid =
+        |m: &BTreeMap<String, Value>| m.get(def.key).and_then(|v| validate(def, v.clone()).ok());
+    Layers {
+        config: valid(config),
+        global: valid(global),
+        project: project.and_then(valid),
+    }
+}
+
+/// An agent profile: who runs a class of work, and how.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentProfile {
+    /// One of [`AGENTS`].
+    pub agent: String,
+    /// `None`: the agent's default model.
+    pub model: Option<String>,
+    /// `None`: the agent's default effort.
+    pub effort: Option<String>,
+    /// Launch only: the permission mode.
+    pub permission_mode: Option<String>,
+}
+
+/// Per-run overrides of a profile (a request's or a command line's).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProfileOverride {
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl AgentProfile {
+    /// The profile with `over` applied, each value checked like the setting it overrides.
+    pub fn with(mut self, class: AgentClass, over: &ProfileOverride) -> Result<Self, String> {
+        let key = |field: &str| format!("agent.{}.{field}", class.as_str());
+        if let Some(agent) = &over.agent {
+            let def = find(&key("agent"))?;
+            self.agent = validate(def, Value::from(agent.as_str()))?
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+        if let Some(model) = &over.model {
+            let def = find(&key("model"))?;
+            let model = validate(def, Value::from(model.as_str()))?;
+            self.model = model.as_str().filter(|m| !m.is_empty()).map(str::to_string);
+        }
+        if let Some(effort) = &over.effort {
+            let def = find(&key("effort"))?;
+            let effort = validate(def, Value::from(effort.as_str()))?;
+            self.effort = effort
+                .as_str()
+                .filter(|e| !e.is_empty())
+                .map(str::to_string);
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_unique_and_profiles_complete() {
+        let mut keys: Vec<&str> = SETTINGS.iter().map(|d| d.key).collect();
+        keys.sort_unstable();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+        for class in AgentClass::ALL {
+            for field in ["agent", "model", "effort"] {
+                assert!(def(&format!("agent.{class}.{field}")).is_some());
+            }
+        }
+        for action in CONTEXT_ACTIONS {
+            assert_eq!(def(&format!("context.{action}")).unwrap().kind, Kind::Files);
+        }
+        for d in SETTINGS {
+            if d.default.env_hint().is_none() {
+                assert_eq!(
+                    validate(d, d.default.value()),
+                    Ok(d.default.value()),
+                    "{}",
+                    d.key
+                );
+            }
+        }
+    }
+}

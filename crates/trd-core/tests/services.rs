@@ -107,18 +107,26 @@ impl Store for YieldingStore {
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.0.events_since(after_seq, limit).await
     }
-    async fn review_guide_choice(
+    async fn settings(
         &self,
-        project: ProjectId,
-    ) -> Result<Option<trd_core::review::GuideChoice>, PortError> {
-        self.0.review_guide_choice(project).await
+        scope: trd_core::settings::Scope,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, PortError> {
+        self.0.settings(scope).await
     }
-    async fn set_review_guide_choice(
+    async fn set_setting(
         &self,
-        project: ProjectId,
-        choice: Option<&trd_core::review::GuideChoice>,
+        scope: trd_core::settings::Scope,
+        key: &str,
+        value: &serde_json::Value,
     ) -> Result<(), PortError> {
-        self.0.set_review_guide_choice(project, choice).await
+        self.0.set_setting(scope, key, value).await
+    }
+    async fn delete_setting(
+        &self,
+        scope: trd_core::settings::Scope,
+        key: &str,
+    ) -> Result<bool, PortError> {
+        self.0.delete_setting(scope, key).await
     }
 }
 
@@ -527,18 +535,26 @@ impl Store for SlowFirstAppend {
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.0.events_since(after_seq, limit).await
     }
-    async fn review_guide_choice(
+    async fn settings(
         &self,
-        project: ProjectId,
-    ) -> Result<Option<trd_core::review::GuideChoice>, PortError> {
-        self.0.review_guide_choice(project).await
+        scope: trd_core::settings::Scope,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, PortError> {
+        self.0.settings(scope).await
     }
-    async fn set_review_guide_choice(
+    async fn set_setting(
         &self,
-        project: ProjectId,
-        choice: Option<&trd_core::review::GuideChoice>,
+        scope: trd_core::settings::Scope,
+        key: &str,
+        value: &serde_json::Value,
     ) -> Result<(), PortError> {
-        self.0.set_review_guide_choice(project, choice).await
+        self.0.set_setting(scope, key, value).await
+    }
+    async fn delete_setting(
+        &self,
+        scope: trd_core::settings::Scope,
+        key: &str,
+    ) -> Result<bool, PortError> {
+        self.0.delete_setting(scope, key).await
     }
 }
 

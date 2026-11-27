@@ -138,5 +138,71 @@ async fn version_4_reviews_migrate_without_a_guide() {
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].guide, None);
-    assert_eq!(store.review_guide_choice(run.project).await.unwrap(), None);
+    assert_eq!(run.model, None);
+    assert!(
+        store
+            .settings(trd_core::settings::Scope::Project(run.project))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Version 5 remembered review guides in `project_settings`; they become each project's
+/// `context.review` files (`never` an empty list), and the table goes.
+#[tokio::test]
+async fn version_5_guide_choices_migrate_to_review_context_files() {
+    use trd_core::settings::Scope;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trd.db");
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE settings;
+         ALTER TABLE reviews DROP COLUMN model;
+         CREATE TABLE project_settings (
+            project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            review_guide_mode TEXT NOT NULL, review_guide_path TEXT);
+         INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'widget', '/w',
+            'acme', 'widget', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000002', 'gadget', '/g',
+            'acme', 'gadget', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000003', 'other', '/o',
+            'acme', 'other', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'always',
+            '.claude/agents/pr-reviewer.md');
+         INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000002', 'never',
+            NULL);
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let scope = |n: u8| {
+        Scope::Project(
+            format!("0192aaaa-bbbb-7ccc-8ddd-00000000000{n}")
+                .parse()
+                .unwrap(),
+        )
+    };
+    let widget = store.settings(scope(1)).await.unwrap();
+    assert_eq!(
+        widget["context.review"],
+        serde_json::json!([".claude/agents/pr-reviewer.md"])
+    );
+    let gadget = store.settings(scope(2)).await.unwrap();
+    assert_eq!(gadget["context.review"], serde_json::json!([]));
+    assert!(store.settings(scope(3)).await.unwrap().is_empty());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'project_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }
