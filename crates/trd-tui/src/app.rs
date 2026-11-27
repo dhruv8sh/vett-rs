@@ -283,21 +283,22 @@ impl App {
     /// line (the rows show their GitHub state instead). `fetched` (some row has a board
     /// Status) shows the fetch works again, so a later failure is said again.
     pub fn note_board_warnings(&mut self, warnings: &[WarningDto], fetched: bool) {
-        match warnings.iter().find(|w| w.board) {
-            Some(w) if !self.board_warned => {
-                self.board_warned = true;
-                let hint = w
-                    .hint
-                    .as_deref()
-                    .map_or(String::new(), |h| format!(" ({h})"));
-                self.info(format!(
-                    "⚠ {}: {}; showing the GitHub state{hint}",
-                    w.repo, w.message
-                ));
+        let Some(w) = warnings.iter().find(|w| w.board) else {
+            if fetched {
+                self.board_warned = false;
             }
-            Some(_) => {}
-            None if fetched => self.board_warned = false,
-            None => {}
+            return;
+        };
+        if !self.board_warned {
+            self.board_warned = true;
+            let hint = w
+                .hint
+                .as_deref()
+                .map_or(String::new(), |h| format!(" ({h})"));
+            self.info(format!(
+                "⚠ {}: {}; showing the GitHub state{hint}",
+                w.repo, w.message
+            ));
         }
     }
 
@@ -394,17 +395,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         Msg::Loaded(loaded) => {
             let resource = loaded.resource();
             app.refresh.done(resource);
-            match &loaded {
-                Loaded::MyPrs(l) => {
-                    let fetched = l.items.iter().any(|p| p.board_status.is_some());
-                    app.note_board_warnings(&l.warnings, fetched);
-                }
-                Loaded::ReviewRequests(l) => {
-                    let fetched = l.items.iter().any(|r| r.board_status.is_some());
-                    app.note_board_warnings(&l.warnings, fetched);
-                }
-                _ => {}
-            }
+            note_board(app, &loaded);
             app.data.store(loaded);
             views::on_loaded(app, resource);
             Vec::new()
@@ -548,6 +539,21 @@ fn poll(app: &mut App) -> Vec<Effect> {
         .collect();
     effects.extend(views::poll(app));
     effects
+}
+
+/// A board Status failure in a loaded PR list is said in the status line.
+fn note_board(app: &mut App, loaded: &Loaded) {
+    match loaded {
+        Loaded::MyPrs(l) => {
+            let fetched = l.items.iter().any(|p| p.board_status.is_some());
+            app.note_board_warnings(&l.warnings, fetched);
+        }
+        Loaded::ReviewRequests(l) => {
+            let fetched = l.items.iter().any(|r| r.board_status.is_some());
+            app.note_board_warnings(&l.warnings, fetched);
+        }
+        _ => {}
+    }
 }
 
 fn expire_status(app: &mut App) {

@@ -86,10 +86,14 @@ pub enum ProjectCommand {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ListWhat {
+    /// Pull requests, with their GitHub Projects board Status (STATUS, `-` on no board)
     Prs,
+    /// Issues, with their GitHub Projects board Status (STATUS, `-` on no board)
     Issues,
     Worktrees,
+    /// Your pull requests, with their board Status
     MyPrs,
+    /// Issues assigned to you, with their board Status
     MyIssues,
     /// Milestones (open and closed) of the registered repositories
     Milestones,

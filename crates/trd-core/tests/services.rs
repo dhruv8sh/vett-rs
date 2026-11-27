@@ -596,7 +596,7 @@ async fn listed_prs_and_issues_carry_the_preferred_board_status_in_one_batch_per
     let prefs = HashMap::from([(slug("o/a"), BoardRef::Title("Roadmap".into()))]);
     let service = w.forge_query().with_board_prefs(prefs);
     let prs = service.list_prs(Scope::All, query).await.unwrap();
-    assert!(prs.warnings.is_empty());
+    assert!(prs.warnings.is_empty(), "{:?}", prs.warnings);
     let status: Vec<(u64, Option<String>)> = prs
         .items
         .iter()

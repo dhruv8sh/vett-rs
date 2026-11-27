@@ -100,17 +100,7 @@ async fn forge_methods_call_their_routes() {
         mine: true,
         limit: 5,
     };
-    let prs = client.prs(&list).await.unwrap();
-    let status = prs.items[0].board_status.as_ref().unwrap();
-    assert_eq!(
-        (
-            status.project.as_str(),
-            status.name.as_str(),
-            status.color.as_str()
-        ),
-        ("Roadmap", "In Review", "PURPLE")
-    );
-    assert!(prs.warnings[0].board);
+    assert_eq!(client.prs(&list).await.unwrap().items.len(), 1);
     assert_eq!(client.issues(&list).await.unwrap().items.len(), 0);
 
     let milestones = client
@@ -128,18 +118,6 @@ async fn forge_methods_call_their_routes() {
     assert!(
         items.items[0].linked_prs.is_empty() && items.items[0].board_status.is_none(),
         "absent fields default"
-    );
-    assert_eq!(
-        items.items[1].board_status.as_ref().unwrap().name,
-        "Backlog"
-    );
-    assert_eq!(
-        items.items[1].linked_prs[0]
-            .board_status
-            .as_ref()
-            .unwrap()
-            .color,
-        "GREEN"
     );
     assert_eq!(items.items[1].body, "broken");
     assert_eq!(items.items[1].linked_prs[0].number, 7);
@@ -215,5 +193,42 @@ async fn forge_methods_call_their_routes() {
     assert_eq!(
         serde_json::from_str::<Value>(&seen[7].2).unwrap(),
         json!({"kind": "pr", "add": ["bug"], "remove": ["wip"]})
+    );
+}
+
+#[tokio::test]
+async fn board_status_and_board_warnings_come_through() {
+    let dir = private_tempdir();
+    let client = Client::new(serve(dir.path(), Seen::default()));
+    let list = ListParams {
+        scope: trd_api::ScopeParam::All,
+        cwd: None,
+        state: trd_api::StateParam::Open,
+        mine: false,
+        limit: 5,
+    };
+    let prs = client.prs(&list).await.unwrap();
+    let status = prs.items[0].board_status.as_ref().unwrap();
+    assert_eq!(
+        (
+            status.project.as_str(),
+            status.name.as_str(),
+            status.color.as_str()
+        ),
+        ("Roadmap", "In Review", "PURPLE")
+    );
+    assert!(prs.warnings[0].board);
+    let items = client.milestone_items("acme/widget", 3).await.unwrap();
+    assert_eq!(
+        items.items[1].board_status.as_ref().unwrap().name,
+        "Backlog"
+    );
+    assert_eq!(
+        items.items[1].linked_prs[0]
+            .board_status
+            .as_ref()
+            .unwrap()
+            .color,
+        "GREEN"
     );
 }
