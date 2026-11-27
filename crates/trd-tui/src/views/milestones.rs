@@ -1,5 +1,7 @@
 //! Milestones: every milestone of every project, with its progress. `enter` lists the
 //! milestone's issues and PRs, each issue followed by the PRs that close it (`↳` rows).
+//! Each row shows its GitHub state as a marker (`●` open, `◆` merged, `✕` closed) and its
+//! GitHub Projects board Status in the board's colour (`-` on no board).
 //! There `m`/`L` change an item's milestone or labels, and `l` on an issue starts a task
 //! for it (or offers its existing one) and opens the launch form with the issue as the
 //! prompt. `l` works on issues only: a PR already has a branch and usually a task.
@@ -13,7 +15,8 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
 use trd_api::{
-    ForgeItemDto, ItemKindDto, ItemStateDto, LinkedPrDto, MilestoneDto, MilestoneStateDto, TaskDto,
+    ForgeItemDto, ItemKindDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto,
+    TaskDto,
 };
 
 use crate::app::{Action, App, Modal};
@@ -42,7 +45,15 @@ pub const KEYS: &[(&str, &str)] = &[
     ("m", "items: set the milestone (asks first)"),
     ("L", "items: add / remove labels (asks first)"),
     ("esc", "items: back to the milestones"),
+    (
+        "status",
+        "the GitHub Projects board column (- on no board; colour from the board)",
+    ),
+    ("● ◆ ✕", "GitHub state: open, merged, closed"),
 ];
+
+/// Width of the board Status column (`In Progress` and most custom names fit).
+pub const STATUS_WIDTH: u16 = 14;
 
 /// The issue body is cut to this many characters in the launch prompt.
 pub const PROMPT_BODY_CHARS: usize = 2000;
@@ -117,15 +128,6 @@ fn item_state_text(state: ItemStateDto) -> &'static str {
     }
 }
 
-fn state_span(state: ItemStateDto) -> Span<'static> {
-    let text = item_state_text(state);
-    match state {
-        ItemStateDto::Open => Span::from(text).green(),
-        ItemStateDto::Closed => Span::from(text).dim(),
-        ItemStateDto::Merged => Span::from(text).magenta(),
-    }
-}
-
 impl OpenMilestone {
     fn all_items(&self) -> &[ForgeItemDto] {
         match &self.items {
@@ -134,8 +136,9 @@ impl OpenMilestone {
         }
     }
 
-    /// The items the filter shows: matched on their columns (but the relative age), labels,
-    /// milestone and the number, title and author of their linked PRs.
+    /// The items the filter shows: matched on their columns (but the relative age), GitHub
+    /// state, board Status, labels, milestone and the number, title, author and board Status
+    /// of their linked PRs.
     pub(crate) fn items(&self) -> Vec<&ForgeItemDto> {
         self.all_items()
             .iter()
@@ -151,13 +154,18 @@ impl OpenMilestone {
                     &number,
                     &i.title,
                     item_state_text(i.state),
+                    fmt::board_text(i.board_status.as_ref()),
                     &i.author,
                 ];
                 fields.extend(i.labels.iter().map(String::as_str));
                 fields.extend(i.milestone.as_deref());
                 fields.extend(linked.iter().map(String::as_str));
                 for p in &i.linked_prs {
-                    fields.extend([p.title.as_str(), p.author.as_str()]);
+                    fields.extend([
+                        p.title.as_str(),
+                        p.author.as_str(),
+                        fmt::board_text(p.board_status.as_ref()),
+                    ]);
                 }
                 self.filter.matches(fields)
             })
@@ -497,9 +505,18 @@ pub fn remember(app: &mut App) {
     }
 }
 
-/// The open milestone's items arrived.
-pub fn on_items(app: &mut App, repo: &str, number: u64, result: Result<Vec<ForgeItemDto>, String>) {
+/// The open milestone's items arrived. A board Status failure is said in the status line.
+pub fn on_items(
+    app: &mut App,
+    repo: &str,
+    number: u64,
+    result: Result<ListDto<ForgeItemDto>, String>,
+) {
     let now = app.now;
+    if let Ok(list) = &result {
+        let fetched = list.items.iter().any(|i| i.board_status.is_some());
+        app.note_board_warnings(&list.warnings, fetched);
+    }
     let Some(open) = app.milestones.open.as_mut() else {
         return;
     };
@@ -508,7 +525,7 @@ pub fn on_items(app: &mut App, repo: &str, number: u64, result: Result<Vec<Forge
     }
     open.loading = false;
     open.fetched_at = Some(now);
-    open.items = Some(result);
+    open.items = Some(result.map(|l| l.items));
     follow_items(open);
 }
 
@@ -661,8 +678,9 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
                 [
                     Cell::from(kind_text(i.kind)),
                     Cell::from(format!("#{}", i.number)),
+                    Cell::from(fmt::state_marker(i.state)),
                     Cell::from(i.title.as_str()),
-                    Cell::from(state_span(i.state)),
+                    Cell::from(fmt::board_span(i.board_status.as_ref())),
                     Cell::from(i.labels.join(", ")),
                     Cell::from(i.author.as_str()),
                     Cell::from(fmt::age(&i.updated_at, app.wall)),
@@ -673,12 +691,12 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
                 [
                     Cell::from("  ↳").dim(),
                     Cell::from(format!("#{}", pr.number)),
+                    Cell::from(fmt::state_marker(pr.state)),
                     Cell::from(Line::from(vec![
-                        Span::from(format!("{} (", pr.title)),
-                        state_span(pr.state),
-                        Span::from(format!(", {})", pr.author)),
+                        Span::from(pr.title.clone()),
+                        Span::from(format!(" ({})", pr.author)).dim(),
                     ])),
-                    Cell::from(""),
+                    Cell::from(fmt::board_span(pr.board_status.as_ref())),
                     Cell::from(""),
                     Cell::from(""),
                     Cell::from(""),
@@ -701,12 +719,15 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
     };
     SelectableTable::new(
         title,
-        &["", "#", "title", "state", "labels", "author", "updated"],
+        &[
+            "", "#", "", "title", "status", "labels", "author", "updated",
+        ],
         vec![
             Constraint::Length(5),
             Constraint::Length(7),
+            Constraint::Length(1),
             Constraint::Fill(3),
-            Constraint::Length(6),
+            Constraint::Length(STATUS_WIDTH),
             Constraint::Fill(1),
             Constraint::Length(12),
             Constraint::Length(7),
@@ -729,6 +750,8 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use ratatui::style::Color;
 
     use super::*;
     use crate::app::update;
@@ -758,7 +781,7 @@ mod tests {
             Msg::MilestoneItems {
                 repo: "o/a".into(),
                 number: 3,
-                result: Ok(milestone_items()),
+                result: Ok(items_list(milestone_items())),
             },
         );
         app
@@ -808,7 +831,10 @@ mod tests {
         let screen = render(&app, 120, 20);
         assert!(screen.contains("o/a · v2.1 (2)"), "{screen}");
         assert!(screen.contains("Crash on start"));
-        assert!(screen.contains("merged"));
+        assert!(
+            screen.contains("◆ Fix the crash"),
+            "merged marker: {screen}"
+        );
         assert!(screen.contains("wip"));
         assert!(screen.contains("esc back"));
     }
@@ -861,7 +887,7 @@ mod tests {
             Msg::MilestoneItems {
                 repo: "o/a".into(),
                 number: 3,
-                result: Ok(vec![]),
+                result: Ok(items_list(vec![])),
             },
         );
         let fx = tick(&mut app, FORGE_INTERVAL);
@@ -899,7 +925,7 @@ mod tests {
                 author: "dave".into(),
                 state: ItemStateDto::Open,
                 url: "https://github.com/o/a/pull/20".into(),
-                board_status: None,
+                board_status: Some(board("In Review", "PURPLE")),
             },
             LinkedPrDto {
                 number: 9,
@@ -922,7 +948,7 @@ mod tests {
             Msg::MilestoneItems {
                 repo: "o/a".into(),
                 number: 3,
-                result: Ok(linked_items()),
+                result: Ok(items_list(linked_items())),
             },
         );
         app
@@ -948,8 +974,8 @@ mod tests {
         let app = with_linked(vec![]);
         let screen = render(&app, 120, 20);
         let issue = row_of(&screen, "Crash on start");
-        let first = row_of(&screen, "Guard the start (open, dave)");
-        let second = row_of(&screen, "Fix the crash (merged, carol)");
+        let first = row_of(&screen, "● Guard the start (dave)");
+        let second = row_of(&screen, "◆ Fix the crash (carol)");
         assert_eq!((first, second), (issue + 1, issue + 2), "{screen}");
         assert!(screen.lines().nth(first).unwrap().contains("↳"), "{screen}");
         assert!(
@@ -1141,6 +1167,95 @@ mod tests {
         let prompt = issue_prompt("o/a", &issue);
         assert_eq!(prompt.matches('é').count(), PROMPT_BODY_CHARS);
         assert!(prompt.ends_with("(the issue goes on; see the URL)"));
+    }
+
+    #[test]
+    fn items_and_linked_prs_show_their_board_status_in_its_colour_at_120_columns() {
+        let app = with_linked(vec![]);
+        let buffer = render_buffer(&app, 120, 20);
+        let header = find_text(&buffer, "status").unwrap();
+        let (x, y) = find_text(&buffer, "In Progress").unwrap();
+        assert_eq!(x, header.0, "under the status header");
+        let screen = render(&app, 120, 20);
+        let row = screen.lines().nth(usize::from(y)).unwrap();
+        assert!(row.contains("● Crash on start"), "open marker: {row}");
+        // Every column still fits: labels, author and age.
+        for text in ["wip", "carol", "1h"] {
+            assert!(row.contains(text), "{text}: {row}");
+        }
+        assert_eq!(fg_of(&buffer, "In Progress"), Color::Yellow);
+        assert_eq!(fg_of(&buffer, "In Review"), Color::Magenta);
+        let linked = row_of(&screen, "Guard the start");
+        assert!(
+            screen.lines().nth(linked).unwrap().contains("In Review"),
+            "{screen}"
+        );
+        // On no board: `-`.
+        let pr = screen
+            .lines()
+            .find(|l| l.contains("PR ") && l.contains("Fix the crash"))
+            .unwrap();
+        assert!(pr.contains(" - "), "{pr}");
+    }
+
+    #[test]
+    fn the_filter_matches_the_board_status() {
+        let mut app = with_linked(vec![]);
+        update(&mut app, key('/'));
+        type_text(&mut app, "in progress");
+        let open = app.milestones.open.as_ref().unwrap();
+        let numbers: Vec<u64> = open.items().iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [1613]);
+        update(&mut app, code(KeyCode::Esc));
+        update(&mut app, key('/'));
+        // A linked PR's Status finds its issue.
+        type_text(&mut app, "in review");
+        let open = app.milestones.open.as_ref().unwrap();
+        let numbers: Vec<u64> = open.items().iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [1613]);
+    }
+
+    #[test]
+    fn a_failed_board_fetch_shows_the_state_and_one_status_line_warning() {
+        let mut app = on_milestones();
+        update(&mut app, code(KeyCode::Enter));
+        let mut items = milestone_items();
+        for item in &mut items {
+            item.board_status = None;
+        }
+        let list = ListDto {
+            items,
+            warnings: vec![board_warning("o/a")],
+        };
+        update(
+            &mut app,
+            Msg::MilestoneItems {
+                repo: "o/a".into(),
+                number: 3,
+                result: Ok(list.clone()),
+            },
+        );
+        let status = app.status.clone().unwrap();
+        assert!(
+            status.text.contains("board status unavailable")
+                && status.text.contains("read:project"),
+            "{status:?}"
+        );
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("● Crash on start"), "{screen}");
+        assert!(screen.contains("◆ Fix the crash"), "{screen}");
+        assert!(screen.contains("board status unavailable"), "{screen}");
+        // Said once: a refetch with the same failure does not repeat it.
+        app.status = None;
+        update(
+            &mut app,
+            Msg::MilestoneItems {
+                repo: "o/a".into(),
+                number: 3,
+                result: Ok(list),
+            },
+        );
+        assert_eq!(app.status, None);
     }
 
     #[test]

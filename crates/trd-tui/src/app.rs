@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use trd_api::{
     BuildDto, EventDto, ListDto, MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto,
-    ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto,
+    ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto, WarningDto,
 };
 
 use crate::effect::{Effect, ItemRef};
@@ -237,6 +237,9 @@ pub struct App {
     pub hits: HitMap,
     /// The last row clicked and when, to tell a double click.
     pub last_click: Option<(PaneId, usize, Instant)>,
+    /// The status line said the board Status is unavailable; not repeated until a list
+    /// loads with it again.
+    pub board_warned: bool,
 }
 
 impl App {
@@ -259,6 +262,7 @@ impl App {
             quit: false,
             hits: HitMap::default(),
             last_click: None,
+            board_warned: false,
         }
     }
 
@@ -273,6 +277,28 @@ impl App {
             error: false,
             at: self.now,
         });
+    }
+
+    /// A list arrived with these warnings: a board Status failure is said once in the status
+    /// line (the rows show their GitHub state instead). `fetched` (some row has a board
+    /// Status) shows the fetch works again, so a later failure is said again.
+    pub fn note_board_warnings(&mut self, warnings: &[WarningDto], fetched: bool) {
+        match warnings.iter().find(|w| w.board) {
+            Some(w) if !self.board_warned => {
+                self.board_warned = true;
+                let hint = w
+                    .hint
+                    .as_deref()
+                    .map_or(String::new(), |h| format!(" ({h})"));
+                self.info(format!(
+                    "⚠ {}: {}; showing the GitHub state{hint}",
+                    w.repo, w.message
+                ));
+            }
+            Some(_) => {}
+            None if fetched => self.board_warned = false,
+            None => {}
+        }
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
@@ -368,6 +394,17 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         Msg::Loaded(loaded) => {
             let resource = loaded.resource();
             app.refresh.done(resource);
+            match &loaded {
+                Loaded::MyPrs(l) => {
+                    let fetched = l.items.iter().any(|p| p.board_status.is_some());
+                    app.note_board_warnings(&l.warnings, fetched);
+                }
+                Loaded::ReviewRequests(l) => {
+                    let fetched = l.items.iter().any(|r| r.board_status.is_some());
+                    app.note_board_warnings(&l.warnings, fetched);
+                }
+                _ => {}
+            }
             app.data.store(loaded);
             views::on_loaded(app, resource);
             Vec::new()

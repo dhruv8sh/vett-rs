@@ -226,7 +226,7 @@ pub enum Msg {
     MilestoneItems {
         repo: String,
         number: u64,
-        result: Result<Vec<ForgeItemDto>, String>,
+        result: Result<ListDto<ForgeItemDto>, String>,
     },
     /// The answer to `Effect::LoadMilestoneChoices`: every milestone of the item's repo.
     MilestoneChoices {

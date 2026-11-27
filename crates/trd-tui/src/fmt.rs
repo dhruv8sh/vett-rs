@@ -1,8 +1,8 @@
 //! Small text helpers for display.
 
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Span;
-use trd_api::ReviewDto;
+use trd_api::{BoardStatusDto, ItemStateDto, ReviewDto};
 
 /// How long ago `at` (RFC 3339) was, compactly: `42s`, `5m`, `3h`, `2d`. `?` if unparsable.
 pub fn age(at: &str, now: jiff::Timestamp) -> String {
@@ -75,6 +75,53 @@ pub fn pr_label(repo: &str, number: u64, width: usize) -> String {
     let chars: Vec<char> = name.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(room)..].iter().collect();
     format!("…{tail}{suffix}")
+}
+
+/// The terminal colour of a GitHub Projects option colour (`GRAY`, `BLUE`, `GREEN`,
+/// `YELLOW`, `ORANGE`, `RED`, `PINK`, `PURPLE`); `None` for anything else.
+pub fn board_color(github: &str) -> Option<Color> {
+    Some(match github.to_ascii_uppercase().as_str() {
+        "GRAY" => Color::Gray,
+        "BLUE" => Color::Blue,
+        "GREEN" => Color::Green,
+        "YELLOW" => Color::Yellow,
+        // 256-colour orange; terminals without it pick the nearest.
+        "ORANGE" => Color::Indexed(208),
+        "RED" => Color::Red,
+        "PINK" => Color::LightMagenta,
+        "PURPLE" => Color::Magenta,
+        _ => return None,
+    })
+}
+
+/// The status column: the board Status in its option's colour, or a dim `-` when the item
+/// is on no board.
+pub fn board_span(status: Option<&BoardStatusDto>) -> Span<'static> {
+    match status {
+        None => Span::from("-").dim(),
+        Some(s) => {
+            let span = Span::from(s.name.clone());
+            match board_color(&s.color) {
+                Some(color) => span.fg(color),
+                None => span,
+            }
+        }
+    }
+}
+
+/// The board Status text the `/` filter matches (empty when on no board).
+pub fn board_text(status: Option<&BoardStatusDto>) -> &str {
+    status.map_or("", |s| s.name.as_str())
+}
+
+/// GitHub's open/closed/merged state as one coloured character: green `●` open, magenta
+/// `◆` merged, dim `✕` closed.
+pub fn state_marker(state: ItemStateDto) -> Span<'static> {
+    match state {
+        ItemStateDto::Open => "●".green(),
+        ItemStateDto::Merged => "◆".magenta(),
+        ItemStateDto::Closed => "✕".dim(),
+    }
 }
 
 /// A colour for a build/review/task state.
@@ -176,6 +223,34 @@ mod tests {
             assert!(l.ends_with("#1613"), "{w}: {l}");
             assert!(l.chars().count() <= w.max(5), "{w}: {l}");
         }
+    }
+
+    #[test]
+    fn board_colours_map_githubs_names() {
+        for (name, color) in [
+            ("GRAY", Color::Gray),
+            ("BLUE", Color::Blue),
+            ("GREEN", Color::Green),
+            ("YELLOW", Color::Yellow),
+            ("ORANGE", Color::Indexed(208)),
+            ("RED", Color::Red),
+            ("PINK", Color::LightMagenta),
+            ("PURPLE", Color::Magenta),
+            ("purple", Color::Magenta),
+        ] {
+            assert_eq!(board_color(name), Some(color), "{name}");
+        }
+        assert_eq!(board_color(""), None);
+        assert_eq!(board_color("TEAL"), None);
+        let status = BoardStatusDto {
+            project: "Roadmap".into(),
+            name: "In Review".into(),
+            color: "PURPLE".into(),
+        };
+        let span = board_span(Some(&status));
+        assert_eq!(span.content, "In Review");
+        assert_eq!(span.style.fg, Some(Color::Magenta));
+        assert_eq!(board_span(None).content, "-");
     }
 
     #[test]

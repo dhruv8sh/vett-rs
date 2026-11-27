@@ -441,7 +441,6 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
             let result = client
                 .milestone_items(&repo, number)
                 .await
-                .map(|l| l.items)
                 .map_err(|e| error_text(&e));
             Msg::MilestoneItems {
                 repo,

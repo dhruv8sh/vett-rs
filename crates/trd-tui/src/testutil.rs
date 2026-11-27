@@ -101,6 +101,12 @@ pub fn find_text(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u
     })
 }
 
+/// The foreground colour where `text` first shows on screen.
+pub fn fg_of(buffer: &ratatui::buffer::Buffer, text: &str) -> ratatui::style::Color {
+    let (x, y) = find_text(buffer, text).unwrap_or_else(|| panic!("{text} not on screen"));
+    buffer[(x, y)].fg
+}
+
 /// Types `text` key by key.
 pub fn type_text(app: &mut App, text: &str) {
     for c in text.chars() {
@@ -320,9 +326,29 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             milestone: Some("v2.1".into()),
             labels: vec!["bug".into()],
             updated_at: "2026-11-26T11:00:00Z".into(),
-            board_status: None,
+            board_status: Some(board("In Review", "PURPLE")),
         }],
         warnings: vec![],
+    }
+}
+
+/// A board Status on the `Roadmap` project.
+pub fn board(name: &str, color: &str) -> trd_api::BoardStatusDto {
+    trd_api::BoardStatusDto {
+        project: "Roadmap".into(),
+        name: name.into(),
+        color: color.into(),
+    }
+}
+
+/// A warning that the board Status of `repo` could not be fetched.
+pub fn board_warning(repo: &str) -> WarningDto {
+    WarningDto {
+        repo: repo.into(),
+        code: ErrorCode::Internal,
+        message: "board status unavailable: gh failed: INSUFFICIENT_SCOPES".into(),
+        hint: Some("run `gh auth refresh -s read:project`".into()),
+        board: true,
     }
 }
 
@@ -354,6 +380,7 @@ pub fn requests() -> ListDto<ReviewRequestDto> {
         short_id: "rev00001".into(),
         state: "drafted".into(),
     });
+    first.board_status = Some(board("Backlog", "GREEN"));
     ListDto {
         items: vec![first, request("o/b", 8, "Another one")],
         warnings: vec![WarningDto {
@@ -415,7 +442,8 @@ pub fn milestones() -> ListDto<trd_api::MilestoneDto> {
     }
 }
 
-/// The items of `o/a` milestone 3: issue #1613 (labels wip) and merged PR #9.
+/// The items of `o/a` milestone 3: issue #1613 (labels wip, `In Progress` on the board) and
+/// merged PR #9 (on no board).
 pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
     let item = |kind, number: u64, title: &str, state, labels: &[&str]| trd_api::ForgeItemDto {
         repo: "o/a".into(),
@@ -432,14 +460,16 @@ pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
         linked_prs: Vec::new(),
         board_status: None,
     };
+    let mut issue = item(
+        trd_api::ItemKindDto::Issue,
+        1613,
+        "Crash on start",
+        trd_api::ItemStateDto::Open,
+        &["wip"],
+    );
+    issue.board_status = Some(board("In Progress", "YELLOW"));
     vec![
-        item(
-            trd_api::ItemKindDto::Issue,
-            1613,
-            "Crash on start",
-            trd_api::ItemStateDto::Open,
-            &["wip"],
-        ),
+        issue,
         item(
             trd_api::ItemKindDto::Pr,
             9,
@@ -448,6 +478,14 @@ pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
             &[],
         ),
     ]
+}
+
+/// `items` as the milestone items route returns them, without warnings.
+pub fn items_list(items: Vec<trd_api::ForgeItemDto>) -> ListDto<trd_api::ForgeItemDto> {
+    ListDto {
+        items,
+        warnings: vec![],
+    }
 }
 
 /// Labels of `o/a`.

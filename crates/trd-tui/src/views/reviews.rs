@@ -233,7 +233,7 @@ fn review_text(data: &Data, r: &ReviewRequestDto) -> Option<(String, String)> {
 }
 
 /// The requests the pane's filter shows: matched on the columns (but the relative age),
-/// labels and milestone.
+/// board Status, labels and milestone.
 pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
     let filter = &app.reviews.requests_filter;
     requests(&app.data)
@@ -246,6 +246,7 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
             let mut fields = vec![
                 pr.as_str(),
                 &r.title,
+                fmt::board_text(r.board_status.as_ref()),
                 &r.author,
                 if r.is_draft { "draft" } else { "" },
                 &review,
@@ -1559,11 +1560,13 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
     );
     title.push_str(&selected_note(&app.reviews.requests, &keys));
     title.push(')');
-    if let Some(list) = &app.data.review_requests
-        && !list.warnings.is_empty()
-    {
-        let repos: Vec<&str> = list.warnings.iter().map(|w| w.repo.as_str()).collect();
-        let _ = write!(title, " · cannot list {}", repos.join(", "));
+    if let Some(list) = &app.data.review_requests {
+        let repos: Vec<&str> = crate::views::prs::repo_warnings(&list.warnings)
+            .map(|w| w.repo.as_str())
+            .collect();
+        if !repos.is_empty() {
+            let _ = write!(title, " · cannot list {}", repos.join(", "));
+        }
     }
     title.push_str(&filter.suffix());
     title.push(' ');
@@ -1576,6 +1579,7 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
                 [
                     Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH))),
                     Cell::from(one_line(&r.title)),
+                    Cell::from(fmt::board_span(r.board_status.as_ref())),
                     Cell::from(one_line(&r.author)),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
                     Cell::from(if r.is_draft { "draft" } else { "" }).dim(),
@@ -1586,10 +1590,11 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
         .collect();
     SelectableTable::new(
         title,
-        &["PR", "title", "author", "age", "draft", "review"],
+        &["PR", "title", "status", "author", "age", "draft", "review"],
         vec![
             Constraint::Length(PR_WIDTH),
             Constraint::Fill(1),
+            Constraint::Length(crate::views::milestones::STATUS_WIDTH),
             Constraint::Length(14),
             Constraint::Length(5),
             Constraint::Length(5),
@@ -1888,6 +1893,39 @@ mod tests {
             Msg::Loaded(Loaded::ReviewRequests(request_list())),
         );
         app
+    }
+
+    #[test]
+    fn requests_show_the_board_status_in_its_colour_and_filter_on_it_at_120_columns() {
+        let mut app = on_reviews();
+        let buffer = render_buffer(&app, 120, 30);
+        let header = find_text(&buffer, "status").unwrap();
+        let (x, _) = find_text(&buffer, "Backlog").unwrap();
+        assert_eq!(x, header.0, "under the status header");
+        assert_eq!(fg_of(&buffer, "Backlog"), ratatui::style::Color::Green);
+        let screen = render(&app, 120, 30);
+        let row = screen.lines().find(|l| l.contains("Fix the bug")).unwrap();
+        for text in ["o/b#7", "Backlog", "bob", "rev00001"] {
+            assert!(row.contains(text), "{text}: {row}");
+        }
+        let other = screen.lines().find(|l| l.contains("Another one")).unwrap();
+        assert!(other.contains(" - "), "on no board: {other}");
+
+        update(&mut app, key('/'));
+        type_text(&mut app, "backlog");
+        let shown: Vec<u64> = visible_requests(&app).iter().map(|r| r.number).collect();
+        assert_eq!(shown, [7]);
+    }
+
+    #[test]
+    fn a_board_warning_is_not_a_repo_that_cannot_be_listed() {
+        let mut app = on_reviews();
+        let mut list = request_list();
+        list.warnings = vec![board_warning("o/b")];
+        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(list)));
+        let screen = render(&app, 120, 30);
+        assert!(!screen.contains("cannot list"), "{screen}");
+        assert!(screen.contains("board status unavailable"), "{screen}");
     }
 
     #[test]

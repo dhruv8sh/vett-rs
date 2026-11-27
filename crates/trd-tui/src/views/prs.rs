@@ -1,5 +1,6 @@
 //! PRs: open pull requests you authored and those awaiting your review, across projects.
-//! One cursor runs over both sections; `o` opens the selected PR in the browser.
+//! One cursor runs over both sections; `o` opens the selected PR in the browser. The status
+//! column is the PR's GitHub Projects board Status (`-` on no board).
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -14,12 +15,17 @@ use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::item_edit;
+use crate::views::milestones::STATUS_WIDTH;
 use crate::widgets::filter::NO_MATCH;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::MyPrs, Resource::ReviewRequests];
 pub const KEYS: &[(&str, &str)] = &[
     ("o", "open the selected PR in the browser"),
+    (
+        "status",
+        "the GitHub Projects board column (- on no board; colour from the board)",
+    ),
     ("m", "set the selected PR's milestone (asks first)"),
     ("L", "add / remove the selected PR's labels (asks first)"),
 ];
@@ -75,8 +81,8 @@ fn review_text(r: &ReviewRequestDto) -> String {
 }
 
 impl Entry<'_> {
-    /// Whether `/` lets the PR through: its columns (but its relative age), labels and
-    /// milestone.
+    /// Whether `/` lets the PR through: its columns (but its relative age), board Status,
+    /// labels and milestone.
     fn matches(&self, filter: &Filter) -> bool {
         let number = match self {
             Self::Mine(pr) => format!("#{}", pr.number),
@@ -89,6 +95,7 @@ impl Entry<'_> {
                     pr.repo.clone(),
                     pr.title.clone(),
                     (if pr.draft { "draft" } else { "ready" }).to_string(),
+                    fmt::board_text(pr.board_status.as_ref()).to_string(),
                     pr.head_ref.clone(),
                 ]);
                 (&pr.milestone, &pr.labels)
@@ -98,6 +105,7 @@ impl Entry<'_> {
                     r.repo.clone(),
                     r.title.clone(),
                     r.author.clone(),
+                    fmt::board_text(r.board_status.as_ref()).to_string(),
                     review_text(r),
                 ]);
                 (&r.milestone, &r.labels)
@@ -193,19 +201,25 @@ pub fn remember(app: &mut App) {
     app.prs.sel.remember(key.as_deref());
 }
 
+/// The warnings about repositories that could not be listed (a board Status failure is
+/// said in the status line instead).
+pub fn repo_warnings(warnings: &[WarningDto]) -> impl Iterator<Item = &WarningDto> {
+    warnings.iter().filter(|w| !w.board)
+}
+
 fn title(name: &str, list: Option<&ListDto<impl Sized>>, shown: usize, filter: &Filter) -> String {
+    let warned = list.map_or(0, |l| repo_warnings(&l.warnings).count());
     match list {
         None => format!(" {name}{} ", filter.suffix()),
-        Some(l) if l.warnings.is_empty() => format!(
+        Some(l) if warned == 0 => format!(
             " {name} ({}){} ",
             filter.count(shown, l.items.len()),
             filter.suffix()
         ),
         Some(l) => format!(
-            " {name} ({}, {} warning{}){} ",
+            " {name} ({}, {warned} warning{}){} ",
             filter.count(shown, l.items.len()),
-            l.warnings.len(),
-            if l.warnings.len() == 1 { "" } else { "s" },
+            if warned == 1 { "" } else { "s" },
             filter.suffix()
         ),
     }
@@ -232,8 +246,12 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let warnings: Vec<&WarningDto> = data
         .my_prs
         .iter()
-        .flat_map(|l| &l.warnings)
-        .chain(data.review_requests.iter().flat_map(|l| &l.warnings))
+        .flat_map(|l| repo_warnings(&l.warnings))
+        .chain(
+            data.review_requests
+                .iter()
+                .flat_map(|l| repo_warnings(&l.warnings)),
+        )
         .collect();
     let warn_h = u16::try_from(warnings.len().min(3)).unwrap_or(3);
     let [top, bottom, warn] = Layout::vertical([
@@ -273,6 +291,7 @@ fn draw_mine(
                     Cell::from(format!("#{}", pr.number)),
                     Cell::from(pr.title.as_str()),
                     Cell::from(if pr.draft { "draft" } else { "ready" }),
+                    Cell::from(fmt::board_span(pr.board_status.as_ref())),
                     Cell::from(pr.head_ref.as_str()),
                     Cell::from(fmt::age(&pr.updated_at, app.wall)),
                 ],
@@ -281,12 +300,13 @@ fn draw_mine(
         .collect();
     SelectableTable::new(
         title("Mine", data.my_prs.as_ref(), mine.len(), filter),
-        &["repo", "#", "title", "", "branch", "updated"],
+        &["repo", "#", "title", "", "status", "branch", "updated"],
         vec![
             Constraint::Fill(1),
             Constraint::Length(6),
             Constraint::Fill(3),
             Constraint::Length(5),
+            Constraint::Length(STATUS_WIDTH),
             Constraint::Fill(1),
             Constraint::Length(7),
         ],
@@ -324,6 +344,7 @@ fn draw_requested(
                     Cell::from(r.repo.as_str()),
                     Cell::from(format!("#{}", r.number)),
                     Cell::from(r.title.as_str()),
+                    Cell::from(fmt::board_span(r.board_status.as_ref())),
                     Cell::from(r.author.as_str()),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
                     Cell::from(review),
@@ -338,11 +359,14 @@ fn draw_requested(
             requested.len(),
             filter,
         ),
-        &["repo", "#", "title", "author", "updated", "review"],
+        &[
+            "repo", "#", "title", "status", "author", "updated", "review",
+        ],
         vec![
             Constraint::Fill(1),
             Constraint::Length(6),
             Constraint::Fill(3),
+            Constraint::Length(STATUS_WIDTH),
             Constraint::Length(12),
             Constraint::Length(7),
             Constraint::Length(18),
@@ -363,6 +387,8 @@ fn draw_requested(
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
     use super::*;
     use crate::app::update;
     use crate::msg::{Loaded, Msg};
@@ -407,6 +433,69 @@ mod tests {
         assert!(screen.contains("Fix the bug"));
         assert!(screen.contains("rev00001 drafted"));
         assert!(screen.contains("o/c: gh failed"));
+    }
+
+    #[test]
+    fn both_sections_show_the_board_status_in_its_colour_at_120_columns() {
+        let app = on_prs();
+        let buffer = render_buffer(&app, 120, 24);
+        assert_eq!(fg_of(&buffer, "In Review"), Color::Magenta);
+        assert_eq!(fg_of(&buffer, "Backlog"), Color::Green);
+        let screen = render(&app, 120, 24);
+        let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
+        for text in ["o/a", "#1", "ready", "In Review", "add-thing", "1h"] {
+            assert!(mine.contains(text), "{text}: {mine}");
+        }
+        let fixed = screen.lines().find(|l| l.contains("Fix the bug")).unwrap();
+        for text in ["o/b", "#7", "Backlog", "bob", "rev00001 drafted"] {
+            assert!(fixed.contains(text), "{text}: {fixed}");
+        }
+        let other = screen.lines().find(|l| l.contains("Another one")).unwrap();
+        assert!(other.contains(" - "), "on no board: {other}");
+    }
+
+    #[test]
+    fn the_filter_matches_the_board_status() {
+        let mut app = on_prs();
+        update(&mut app, key('/'));
+        type_text(&mut app, "in review");
+        let shown: Vec<String> = entries(&app).iter().map(Entry::key).collect();
+        assert_eq!(shown, ["mine https://github.com/o/a/pull/1"]);
+        update(&mut app, code(crossterm::event::KeyCode::Esc));
+        update(&mut app, key('/'));
+        type_text(&mut app, "backlog");
+        let shown: Vec<String> = entries(&app).iter().map(Entry::key).collect();
+        assert_eq!(shown, ["requested https://github.com/o/b/pull/7"]);
+    }
+
+    #[test]
+    fn a_board_warning_goes_to_the_status_line_once_not_the_pane() {
+        let mut app = app();
+        update(&mut app, key('3'));
+        let mut mine = my_prs();
+        mine.items[0].board_status = None;
+        mine.warnings = vec![board_warning("o/a")];
+        let mut reqs = requests();
+        reqs.items[0].board_status = None;
+        reqs.warnings.push(board_warning("o/b"));
+        update(&mut app, Msg::Loaded(Loaded::MyPrs(mine)));
+        let said = app.status.clone().unwrap();
+        assert!(
+            said.text.contains("⚠ o/a: board status unavailable"),
+            "{said:?}"
+        );
+        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(reqs)));
+        assert_eq!(app.status, Some(said), "one warning, not one per list");
+        let screen = render(&app, 120, 24);
+        assert!(screen.contains("Mine (1)"), "{screen}");
+        assert!(
+            screen.contains("Review requested (2, 1 warning)"),
+            "{screen}"
+        );
+        assert!(screen.contains("o/c: gh failed"), "{screen}");
+        assert!(!screen.contains("⚠ o/b"), "{screen}");
+        let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
+        assert!(mine.contains("ready") && mine.contains(" - "), "{mine}");
     }
 
     #[test]
