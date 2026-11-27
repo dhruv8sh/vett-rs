@@ -4,7 +4,7 @@ use trd_testkit::builders::{review_run, ts};
 
 fn draft() -> ReviewDraft {
     ReviewDraft {
-        verdict: Verdict::Comment,
+        verdict: Verdict::Approve,
         summary: "Looks fine.".into(),
         comments: vec![DraftComment {
             path: "src/lib.rs".into(),
@@ -73,6 +73,27 @@ fn drafts_are_validated() {
     let mut bad = draft();
     bad.comments[0].body = String::new();
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn a_comment_verdict_is_refused() {
+    let mut bad = draft();
+    bad.verdict = Verdict::Comment;
+    let CoreError::Invalid { message, .. } = bad.validate().unwrap_err() else {
+        panic!("expected Invalid");
+    };
+    assert_eq!(
+        message,
+        "a review must approve or request changes; the comment verdict is not allowed"
+    );
+    // Both allowed verdicts validate; the legacy variant still deserializes.
+    for v in [Verdict::Approve, Verdict::RequestChanges] {
+        let mut ok = draft();
+        ok.verdict = v;
+        assert!(ok.validate().is_ok());
+    }
+    let old: ReviewDraft = serde_json::from_str(r#"{"verdict":"comment","summary":"s"}"#).unwrap();
+    assert_eq!(old.verdict, Verdict::Comment);
 }
 
 #[test]

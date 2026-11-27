@@ -1006,32 +1006,14 @@ async fn post_needs_a_summary_unless_approving() {
     let run = drafted(&h, 8).await;
     let mut empty = draft();
     empty.summary = "  \n".into();
-    let mut no_comments = empty.clone();
-    no_comments
-        .comments
-        .iter_mut()
-        .for_each(|c| c.included = false);
-    for (verdict, draft) in [
-        (Verdict::RequestChanges, &empty),
-        (Verdict::Comment, &no_comments),
-    ] {
-        let mut draft = draft.clone();
-        draft.verdict = verdict;
-        h.reviews.edit_draft(run.id, draft).await.unwrap();
-        let err = h.reviews.post(run.id, false, None).await.unwrap_err();
-        let CoreError::Invalid { message, .. } = err else {
-            panic!("expected Invalid, got {err:?}");
-        };
-        assert!(message.contains("summary"), "{message}");
-        assert_eq!(h.forge.posted().len(), 0, "nothing reached the forge");
-    }
-    // GitHub takes a comment-only review with inline comments and no body.
-    empty.verdict = Verdict::Comment;
+    empty.verdict = Verdict::RequestChanges;
     h.reviews.edit_draft(run.id, empty.clone()).await.unwrap();
-    assert_eq!(
-        h.reviews.post(run.id, false, None).await.unwrap().state,
-        ReviewState::Posted
-    );
+    let err = h.reviews.post(run.id, false, None).await.unwrap_err();
+    let CoreError::Invalid { message, .. } = err else {
+        panic!("expected Invalid, got {err:?}");
+    };
+    assert!(message.contains("summary"), "{message}");
+    assert_eq!(h.forge.posted().len(), 0, "nothing reached the forge");
     let run = drafted(&h, 9).await;
     empty.verdict = Verdict::Approve;
     h.reviews.edit_draft(run.id, empty).await.unwrap();
@@ -1039,6 +1021,34 @@ async fn post_needs_a_summary_unless_approving() {
         h.reviews.post(run.id, false, None).await.unwrap().state,
         ReviewState::Posted
     );
+}
+
+#[tokio::test]
+async fn a_comment_verdict_is_refused_on_save_and_on_post() {
+    let h = harness(1).await;
+    let run = drafted(&h, 8).await;
+    let mut legacy = draft();
+    legacy.verdict = Verdict::Comment;
+    let want = "a review must approve or request changes; the comment verdict is not allowed";
+    let err = h
+        .reviews
+        .edit_draft(run.id, legacy.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Invalid { message, .. } if message == want),
+        "{err:?}"
+    );
+    // A legacy stored row (written before the rule) is still refused at post time.
+    let mut stored = h.get(&run).await;
+    stored.draft = Some(legacy);
+    h.store.update_review(&stored).await.unwrap();
+    let err = h.reviews.post(run.id, false, None).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Invalid { message, .. } if message == want),
+        "{err:?}"
+    );
+    assert_eq!(h.forge.posted().len(), 0);
 }
 
 #[tokio::test]

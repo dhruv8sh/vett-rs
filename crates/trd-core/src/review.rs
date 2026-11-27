@@ -180,9 +180,18 @@ fn hidden_char_in(text: &str) -> Option<char> {
 }
 
 impl ReviewDraft {
-    /// `Invalid` when a comment has an empty path or body, or line 0, or when any text holds
+    /// `Invalid` when the verdict is `comment` (kept in the enum only so old rows and clients
+    /// still deserialize), when a comment has an empty path or body, or line 0, or when any text holds
     /// a hidden character (see [`is_hidden_char`]).
     pub fn validate(&self) -> CoreResult<()> {
+        if self.verdict == Verdict::Comment {
+            return Err(CoreError::Invalid {
+                message:
+                    "a review must approve or request changes; the comment verdict is not allowed"
+                        .to_string(),
+                hint: Some("choose the approve or request_changes verdict".to_string()),
+            });
+        }
         if let Some(c) = hidden_char_in(&self.summary) {
             return Err(hidden_error("the summary", c));
         }
@@ -210,16 +219,13 @@ impl ReviewDraft {
     }
 
     /// Why GitHub would refuse this draft's review body, if it would: a review that requests
-    /// changes needs a summary, and so does a comment-only review without inline comments.
+    /// changes needs a summary.
     pub fn missing_summary(&self) -> Option<&'static str> {
         if !self.summary.trim().is_empty() {
             return None;
         }
         match self.verdict {
             Verdict::RequestChanges => Some("requests changes"),
-            Verdict::Comment if self.included().next().is_none() => {
-                Some("only comments and has no included comments")
-            }
             Verdict::Approve | Verdict::Comment => None,
         }
     }
