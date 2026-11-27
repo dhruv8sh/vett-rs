@@ -545,3 +545,72 @@ async fn detached_worktree_checks_out_symlinks_as_plain_files() {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), target, "{name}");
     }
 }
+
+/// Points `refs/remotes/origin/<name>` at a new commit made at `date`.
+fn remote_branch(root: &Path, name: &str, date: &str) {
+    let tree = git_out(root, &["rev-parse", "HEAD^{tree}"]);
+    let out = Command::new("git")
+        .args(["-C"])
+        .arg(root)
+        .args(["commit-tree", tree.trim(), "-p", "HEAD", "-m", name])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let commit = String::from_utf8(out.stdout).unwrap();
+    git(
+        root,
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{name}"),
+            commit.trim(),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn remote_branches_are_newest_first_capped_and_without_head() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    assert!(vcs.remote_branches(&root, 10).await.unwrap().is_empty());
+    remote_branch(&root, "main", "2026-01-01T00:00:00Z");
+    remote_branch(&root, "release/2.1", "2026-03-01T00:00:00Z");
+    remote_branch(&root, "old", "2025-01-01T00:00:00Z");
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert_eq!(
+        vcs.remote_branches(&root, 10).await.unwrap(),
+        ["release/2.1", "main", "old"]
+    );
+    assert_eq!(
+        vcs.remote_branches(&root, 2).await.unwrap(),
+        ["release/2.1", "main"]
+    );
+}
+
+#[tokio::test]
+async fn a_base_only_on_origin_starts_from_the_remote_branch() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    remote_branch(&root, "release/2.1", "2026-03-01T00:00:00Z");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt/rel");
+    vcs.create_worktree(&root, &wt, "trd/rel", "release/2.1")
+        .await
+        .unwrap();
+    assert_eq!(
+        git_out(&wt, &["rev-parse", "HEAD"]),
+        git_out(&root, &["rev-parse", "refs/remotes/origin/release/2.1"])
+    );
+}

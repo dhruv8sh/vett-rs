@@ -157,8 +157,13 @@ pub trait Vcs: Send + Sync {
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
+    /// the `origin/` prefix and without `HEAD`), most recently committed to first, at most
+    /// `limit`. Empty when there is no such remote.
+    async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError>;
     /// Creates `branch` from `base` and checks it out in a new worktree at `path`, creating
-    /// missing parent directories. `Conflict` when the branch or a non-empty `path` already
+    /// missing parent directories. A `base` that is no local ref but a branch of `origin`
+    /// (`refs/remotes/origin/<base>`) starts from that remote branch. `Conflict` when the branch or a non-empty `path` already
     /// exists, `NotFound` when `base` does not exist. On failure nothing is left behind.
     async fn create_worktree(
         &self,

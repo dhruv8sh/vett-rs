@@ -45,6 +45,15 @@ impl GitVcs {
         Self { bin: bin.into() }
     }
 
+    /// Whether `rev` names a commit in the repository at `root`.
+    async fn resolves(&self, root: &Path, rev: &str) -> Result<bool, PortError> {
+        let commit = format!("{rev}^{{commit}}");
+        Ok(self
+            .git(root, &["rev-parse", "--verify", "--quiet", &commit])
+            .await?
+            .success())
+    }
+
     async fn git(&self, dir: &Path, args: &[&str]) -> Result<ProcOutput, PortError> {
         self.git_timeout(dir, args, Duration::from_secs(15)).await
     }
@@ -214,6 +223,38 @@ impl Vcs for GitVcs {
         Ok(out.success())
     }
 
+    async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError> {
+        const PREFIX: &str = "refs/remotes/origin/";
+        // One more than asked for: `origin/HEAD` may be among them.
+        let count = format!("--count={}", limit.saturating_add(1));
+        let out = self
+            .git(
+                root,
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    &count,
+                    "--format=%(refname)",
+                    PREFIX,
+                ],
+            )
+            .await?;
+        if !out.success() {
+            return Err(PortError::internal(format!(
+                "git for-each-ref failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix(PREFIX))
+            .filter(|b| !b.is_empty() && *b != "HEAD")
+            .take(limit)
+            .map(str::to_string)
+            .collect())
+    }
+
     async fn create_worktree(
         &self,
         root: &Path,
@@ -244,12 +285,12 @@ impl Vcs for GitVcs {
             )
             .with_hint("pick another task name, or remove that directory"));
         }
-        let base_commit = format!("{base}^{{commit}}");
-        if !self
-            .git(root, &["rev-parse", "--verify", "--quiet", &base_commit])
-            .await?
-            .success()
-        {
+        let remote_base = format!("refs/remotes/origin/{base}");
+        let mut base = base;
+        if !self.resolves(root, base).await? && self.resolves(root, &remote_base).await? {
+            base = &remote_base;
+        }
+        if !self.resolves(root, base).await? {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("base `{base}` does not exist in {}", root.display()),

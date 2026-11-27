@@ -682,6 +682,7 @@ pub struct FakeVcs {
     repos: Mutex<Vec<(PathBuf, RepoInfo)>>,
     worktrees: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, PortError>>>,
     branches: Mutex<HashMap<PathBuf, Vec<String>>>,
+    remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
@@ -717,6 +718,13 @@ impl FakeVcs {
         if !list.iter().any(|b| b == branch) {
             list.push(branch.to_string());
         }
+    }
+    /// What `remote_branches` reports for `root`, newest first.
+    pub fn set_remote_branches(&self, root: &str, branches: &[&str]) {
+        self.remote_branches.lock().unwrap().insert(
+            PathBuf::from(root),
+            branches.iter().map(|b| (*b).to_string()).collect(),
+        );
     }
     pub fn branches(&self, root: &str) -> Vec<String> {
         self.branches
@@ -822,6 +830,18 @@ impl Vcs for FakeVcs {
             .unwrap()
             .get(root)
             .is_some_and(|list| list.iter().any(|b| b == branch)))
+    }
+
+    async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError> {
+        let mut list = self
+            .remote_branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .cloned()
+            .unwrap_or_default();
+        list.truncate(limit);
+        Ok(list)
     }
 
     async fn create_worktree(
