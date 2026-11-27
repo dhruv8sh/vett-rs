@@ -1,5 +1,8 @@
 //! Milestones: every milestone of every project, with its progress. `enter` lists the
-//! milestone's issues and PRs, where `m`/`L` change an item's milestone or labels.
+//! milestone's issues and PRs, each issue followed by the PRs that close it (`↳` rows).
+//! There `m`/`L` change an item's milestone or labels, and `l` on an issue starts a task
+//! for it (or offers its existing one) and opens the launch form with the issue as the
+//! prompt. `l` works on issues only: a PR already has a branch and usually a task.
 
 use std::time::Instant;
 
@@ -7,27 +10,71 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
-use trd_api::{ForgeItemDto, ItemKindDto, ItemStateDto, MilestoneDto, MilestoneStateDto};
+use trd_api::{
+    ForgeItemDto, ItemKindDto, ItemStateDto, LinkedPrDto, MilestoneDto, MilestoneStateDto, TaskDto,
+};
 
-use crate::app::App;
+use crate::app::{Action, App, Modal};
 use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
 use crate::refresh::FORGE_INTERVAL;
 use crate::views::item_edit;
+use crate::views::new_task::NewTaskForm;
 use crate::widgets::filter::NO_MATCH;
+use crate::widgets::modal::ConfirmDialog;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
-pub const SHOWN: &[Resource] = &[Resource::Milestones];
+/// Tasks too: `l` offers an issue's existing task.
+pub const SHOWN: &[Resource] = &[Resource::Milestones, Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[
-    ("enter", "list the milestone's issues and PRs"),
-    ("o", "open the milestone (or item) in the browser"),
+    (
+        "enter",
+        "list the milestone's issues and PRs (↳: PRs closing an issue)",
+    ),
+    ("o", "open the milestone (or item, or ↳ PR) in the browser"),
+    (
+        "l",
+        "items: start a task for the issue and launch claude on it",
+    ),
     ("m", "items: set the milestone (asks first)"),
     ("L", "items: add / remove labels (asks first)"),
     ("esc", "items: back to the milestones"),
 ];
+
+/// The issue body is cut to this many characters in the launch prompt.
+pub const PROMPT_BODY_CHARS: usize = 2000;
+/// The slug part of an issue task's name is cut to this many characters.
+const NAME_SLUG_CHARS: usize = 32;
+
+/// A row of the items table: an item, or a PR linked to the issue above it.
+#[derive(Debug, Clone, Copy)]
+pub enum Row<'a> {
+    Item(&'a ForgeItemDto),
+    Linked {
+        issue: &'a ForgeItemDto,
+        pr: &'a LinkedPrDto,
+    },
+}
+
+impl Row<'_> {
+    /// Unique among the rows (a PR can close several issues).
+    fn key(&self) -> String {
+        match self {
+            Row::Item(i) => i.url.clone(),
+            Row::Linked { issue, pr } => format!("{} ↳ {}", issue.url, pr.url),
+        }
+    }
+
+    fn url(&self) -> &str {
+        match self {
+            Row::Item(i) => &i.url,
+            Row::Linked { pr, .. } => &pr.url,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct MilestonesState {
@@ -70,6 +117,15 @@ fn item_state_text(state: ItemStateDto) -> &'static str {
     }
 }
 
+fn state_span(state: ItemStateDto) -> Span<'static> {
+    let text = item_state_text(state);
+    match state {
+        ItemStateDto::Open => Span::from(text).green(),
+        ItemStateDto::Closed => Span::from(text).dim(),
+        ItemStateDto::Merged => Span::from(text).magenta(),
+    }
+}
+
 impl OpenMilestone {
     fn all_items(&self) -> &[ForgeItemDto] {
         match &self.items {
@@ -78,13 +134,18 @@ impl OpenMilestone {
         }
     }
 
-    /// The items the filter shows: matched on their columns (but the relative age), labels
-    /// and milestone.
+    /// The items the filter shows: matched on their columns (but the relative age), labels,
+    /// milestone and the number, title and author of their linked PRs.
     pub(crate) fn items(&self) -> Vec<&ForgeItemDto> {
         self.all_items()
             .iter()
             .filter(|i| {
                 let number = format!("#{}", i.number);
+                let linked: Vec<String> = i
+                    .linked_prs
+                    .iter()
+                    .map(|p| format!("#{}", p.number))
+                    .collect();
                 let mut fields = vec![
                     kind_text(i.kind),
                     &number,
@@ -94,14 +155,42 @@ impl OpenMilestone {
                 ];
                 fields.extend(i.labels.iter().map(String::as_str));
                 fields.extend(i.milestone.as_deref());
+                fields.extend(linked.iter().map(String::as_str));
+                for p in &i.linked_prs {
+                    fields.extend([p.title.as_str(), p.author.as_str()]);
+                }
                 self.filter.matches(fields)
             })
             .collect()
     }
 
-    fn selected(&self) -> Option<&ForgeItemDto> {
-        let items = self.items();
-        self.sel.selected(items.len()).map(|i| items[i])
+    /// The table's rows: each shown item, an issue followed by its linked PRs.
+    pub(crate) fn rows(&self) -> Vec<Row<'_>> {
+        let mut rows = Vec::new();
+        for item in self.items() {
+            rows.push(Row::Item(item));
+            if item.kind == ItemKindDto::Issue {
+                rows.extend(
+                    item.linked_prs
+                        .iter()
+                        .map(|pr| Row::Linked { issue: item, pr }),
+                );
+            }
+        }
+        rows
+    }
+
+    fn selected(&self) -> Option<Row<'_>> {
+        let rows = self.rows();
+        self.sel.selected(rows.len()).map(|i| rows[i])
+    }
+
+    /// The selected row's item, for `m`/`L` (not a linked PR's row).
+    fn selected_item(&self) -> Option<&ForgeItemDto> {
+        match self.selected()? {
+            Row::Item(i) => Some(i),
+            Row::Linked { .. } => None,
+        }
     }
 }
 
@@ -192,6 +281,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 .map(|i| list[i].url.clone());
             Some(open_url(app, url))
         }
+        KeyCode::Char('l') => {
+            app.info("open a milestone (enter) and select an issue to launch it");
+            Some(Vec::new())
+        }
         _ => None,
     }
 }
@@ -204,8 +297,23 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Some(Vec::new())
         }
         KeyCode::Char('o') | KeyCode::Enter => {
-            let url = open.selected().map(|i| i.url.clone());
+            let url = open.selected().map(|r| r.url().to_string());
             Some(open_url(app, url))
+        }
+        KeyCode::Char('l') => {
+            let repo = open.repo.clone();
+            let issue = match open.selected() {
+                Some(Row::Item(i)) if i.kind == ItemKindDto::Issue => i.clone(),
+                Some(_) => {
+                    app.info("launch works on issues: select an issue row");
+                    return Some(Vec::new());
+                }
+                None => {
+                    app.info("no issue selected");
+                    return Some(Vec::new());
+                }
+            };
+            Some(launch_issue(app, &repo, &issue))
         }
         KeyCode::Char('r') => {
             open.stale = true;
@@ -213,16 +321,137 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info("refreshing…");
             Some(effects)
         }
+        KeyCode::Char('m' | 'L') if matches!(open.selected(), Some(Row::Linked { .. })) => {
+            app.info("a ↳ row is a linked PR: edit it from its own row, if it is in the milestone");
+            Some(Vec::new())
+        }
         KeyCode::Char('m') => {
-            let item = open.selected().map(item_ref);
+            let item = open.selected_item().map(item_ref);
             Some(item_edit::pick_milestone(app, item))
         }
         KeyCode::Char('L') => {
-            let item = open.selected().map(item_ref);
+            let item = open.selected_item().map(item_ref);
             Some(item_edit::pick_labels(app, item))
         }
         _ => None,
     }
+}
+
+/// `<number>-<slug of the title>`, the slug cut at a word to [`NAME_SLUG_CHARS`].
+pub fn issue_task_name(number: u64, title: &str) -> String {
+    let mut slug = String::new();
+    for word in title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let word = word.to_lowercase();
+        let extra = usize::from(!slug.is_empty()) + word.chars().count();
+        if slug.chars().count() + extra > NAME_SLUG_CHARS {
+            if slug.is_empty() {
+                slug = word.chars().take(NAME_SLUG_CHARS).collect();
+            }
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(&word);
+    }
+    if slug.is_empty() {
+        number.to_string()
+    } else {
+        format!("{number}-{slug}")
+    }
+}
+
+/// The launch prompt for an issue: what to work on, its URL and its body (cut to
+/// [`PROMPT_BODY_CHARS`]).
+pub fn issue_prompt(repo: &str, issue: &ForgeItemDto) -> String {
+    let mut prompt = format!(
+        "Work on {repo}#{}: {}\n\n{}",
+        issue.number, issue.title, issue.url
+    );
+    let body = issue.body.trim();
+    if !body.is_empty() {
+        prompt.push_str("\n\n");
+        if body.chars().count() > PROMPT_BODY_CHARS {
+            prompt.extend(body.chars().take(PROMPT_BODY_CHARS));
+            prompt.push_str("\n\n(the issue goes on; see the URL)");
+        } else {
+            prompt.push_str(body);
+        }
+    }
+    prompt
+}
+
+/// The live tasks of `repo` whose name or slug starts with `<number>-`.
+fn issue_tasks<'a>(app: &'a App, repo: &str, number: u64) -> Vec<&'a TaskDto> {
+    let prefix = format!("{number}-");
+    app.data
+        .tasks
+        .iter()
+        .flatten()
+        .filter(|t| {
+            t.repo.eq_ignore_ascii_case(repo)
+                && t.status != "abandoned"
+                && (t.slug.starts_with(&prefix) || t.name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// `l` on an issue: the new task form, prefilled, or, when the issue already has a task,
+/// a question: launch that one, or create a new one anyway.
+fn launch_issue(app: &mut App, repo: &str, issue: &ForgeItemDto) -> Vec<Effect> {
+    let prompt = issue_prompt(repo, issue);
+    let existing: Vec<TaskDto> = issue_tasks(app, repo, issue.number)
+        .into_iter()
+        .cloned()
+        .collect();
+    // The project's name when a task of the issue (else of the repo) shows it, else the
+    // repo (the daemon resolves `owner/name` to its registered project).
+    let project = existing
+        .first()
+        .or_else(|| {
+            app.data
+                .tasks
+                .iter()
+                .flatten()
+                .find(|t| t.repo.eq_ignore_ascii_case(repo))
+        })
+        .map_or_else(|| repo.to_string(), |t| t.project.clone());
+    let form = NewTaskForm {
+        name: issue_task_name(issue.number, &issue.title),
+        project,
+        base: String::new(),
+        launch: true,
+        focus: 0,
+        prompt: Some(prompt.clone()),
+        from: Some(format!("{repo}#{}", issue.number)),
+    };
+    let Some(task) = existing.first() else {
+        app.modal = Some(Modal::NewTask(form));
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = existing
+        .iter()
+        .map(|t| format!("{} ({}, {})", t.slug, t.project, t.status.replace('_', " ")))
+        .collect();
+    lines.push(format!(
+        "l launches {} with the issue as the prompt",
+        task.slug
+    ));
+    let dialog = ConfirmDialog::new(format!("{repo}#{} already has a task", issue.number), lines)
+        .with_key('l', "launch it")
+        .with_no("new task");
+    app.confirm_or(
+        dialog,
+        Action::LaunchTask {
+            task: Box::new(task.clone()),
+            prompt,
+        },
+        Action::OpenNewTask(Box::new(form)),
+    );
+    Vec::new()
 }
 
 fn open_url(app: &mut App, url: Option<String>) -> Vec<Effect> {
@@ -237,7 +466,7 @@ fn open_url(app: &mut App, url: Option<String>) -> Vec<Effect> {
 
 pub fn nav(app: &mut App, nav: Nav) {
     if let Some(open) = app.milestones.open.as_mut() {
-        let len = open.items().len();
+        let len = open.rows().len();
         open.sel.nav(nav, len);
     } else {
         let len = listed(app).len();
@@ -263,7 +492,7 @@ pub fn remember(app: &mut App) {
         .map(|i| key_of(list[i]));
     app.milestones.sel.remember(key.as_deref());
     if let Some(open) = app.milestones.open.as_mut() {
-        let key = open.selected().map(|i| i.url.clone());
+        let key = open.selected().map(|r| r.key());
         open.sel.remember(key.as_deref());
     }
 }
@@ -284,7 +513,7 @@ pub fn on_items(app: &mut App, repo: &str, number: u64, result: Result<Vec<Forge
 }
 
 fn follow_items(open: &mut OpenMilestone) {
-    let keys: Vec<String> = open.items().iter().map(|i| i.url.clone()).collect();
+    let keys: Vec<String> = open.rows().iter().map(Row::key).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     open.sel.follow(&keys);
 }
@@ -423,27 +652,38 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
 fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
     let [table, foot] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
     let items = open.items();
-    let rows = items
+    let shown = open.rows();
+    let rows = shown
         .iter()
-        .map(|i| {
-            let kind = kind_text(i.kind);
-            let state = match i.state {
-                ItemStateDto::Open => Cell::from("open").green(),
-                ItemStateDto::Closed => Cell::from("closed").dim(),
-                ItemStateDto::Merged => Cell::from("merged").magenta(),
-            };
-            TableRow::new(
-                i.url.clone(),
+        .map(|row| match row {
+            Row::Item(i) => TableRow::new(
+                row.key(),
                 [
-                    Cell::from(kind),
+                    Cell::from(kind_text(i.kind)),
                     Cell::from(format!("#{}", i.number)),
                     Cell::from(i.title.as_str()),
-                    state,
+                    Cell::from(state_span(i.state)),
                     Cell::from(i.labels.join(", ")),
                     Cell::from(i.author.as_str()),
                     Cell::from(fmt::age(&i.updated_at, app.wall)),
                 ],
-            )
+            ),
+            Row::Linked { pr, .. } => TableRow::new(
+                row.key(),
+                [
+                    Cell::from("  ↳").dim(),
+                    Cell::from(format!("#{}", pr.number)),
+                    Cell::from(Line::from(vec![
+                        Span::from(format!("{} (", pr.title)),
+                        state_span(pr.state),
+                        Span::from(format!(", {})", pr.author)),
+                    ])),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                ],
+            ),
         })
         .collect();
     let title = format!(
@@ -473,13 +713,14 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
         ],
         rows,
     )
-    .cursor(open.sel.selected(items.len()))
+    .cursor(open.sel.selected(shown.len()))
     .record(&app.hits, PaneId::MilestoneItems, 0)
     .empty(&empty)
     .render(frame, table);
     frame.render_widget(
         Paragraph::new(
-            " esc back · enter/o open · m milestone · L labels · / filter · r refresh".dim(),
+            " esc back · enter/o open · l launch issue · m milestone · L labels · / filter · r refresh"
+                .dim(),
         ),
         foot,
     );
@@ -491,7 +732,7 @@ mod tests {
 
     use super::*;
     use crate::app::update;
-    use crate::msg::{Loaded, Msg};
+    use crate::msg::{Done, Loaded, Msg};
     use crate::testutil::*;
 
     fn on_milestones() -> App {
@@ -644,6 +885,260 @@ mod tests {
             }),
             "{fx:?}"
         );
+    }
+
+    /// [`milestone_items`] with a body on issue #1613, which PRs #20 (open) and #9 (merged,
+    /// also an item) close.
+    fn linked_items() -> Vec<ForgeItemDto> {
+        let mut items = milestone_items();
+        items[0].body = "  It crashes.\n".into();
+        items[0].linked_prs = vec![
+            LinkedPrDto {
+                number: 20,
+                title: "Guard the start".into(),
+                author: "dave".into(),
+                state: ItemStateDto::Open,
+                url: "https://github.com/o/a/pull/20".into(),
+            },
+            LinkedPrDto {
+                number: 9,
+                title: "Fix the crash".into(),
+                author: "carol".into(),
+                state: ItemStateDto::Merged,
+                url: "https://github.com/o/a/pull/9".into(),
+            },
+        ];
+        items
+    }
+
+    fn with_linked(tasks: Vec<TaskDto>) -> App {
+        let mut app = on_milestones();
+        update(&mut app, Msg::Loaded(Loaded::Tasks(tasks)));
+        update(&mut app, code(KeyCode::Enter));
+        update(
+            &mut app,
+            Msg::MilestoneItems {
+                repo: "o/a".into(),
+                number: 3,
+                result: Ok(linked_items()),
+            },
+        );
+        app
+    }
+
+    fn row_of(screen: &str, text: &str) -> usize {
+        screen
+            .lines()
+            .position(|l| l.contains(text))
+            .unwrap_or_else(|| panic!("{text}: {screen}"))
+    }
+
+    #[test]
+    fn the_view_keeps_tasks_fresh() {
+        assert!(
+            SHOWN.contains(&Resource::Tasks),
+            "`l` looks for existing tasks"
+        );
+    }
+
+    #[test]
+    fn linked_prs_render_under_their_issue_and_a_milestone_pr_also_on_its_own_row() {
+        let app = with_linked(vec![]);
+        let screen = render(&app, 120, 20);
+        let issue = row_of(&screen, "Crash on start");
+        let first = row_of(&screen, "Guard the start (open, dave)");
+        let second = row_of(&screen, "Fix the crash (merged, carol)");
+        assert_eq!((first, second), (issue + 1, issue + 2), "{screen}");
+        assert!(screen.lines().nth(first).unwrap().contains("↳"), "{screen}");
+        assert!(
+            screen.lines().nth(first).unwrap().contains("#20"),
+            "{screen}"
+        );
+        // PR #9 is an item too: its own row follows the issue's linked rows.
+        let own = screen
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("Fix the crash"))
+            .count();
+        assert_eq!(own, 2, "{screen}");
+        assert!(screen.contains("o/a · v2.1 (2)"), "{screen}");
+        assert!(screen.contains("l launch issue"), "{screen}");
+    }
+
+    #[test]
+    fn linked_rows_are_selectable_and_open_their_pr() {
+        let mut app = with_linked(vec![]);
+        update(&mut app, key('j'));
+        let fx = update(&mut app, key('o'));
+        assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/20".into())));
+        update(&mut app, key('j'));
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/9".into())));
+        let fx = update(&mut app, key('L'));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(app.modal, None);
+        update(&mut app, key('j'));
+        let fx = update(&mut app, key('o'));
+        assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/issues/9".into())));
+        // Filtering on a linked PR keeps its issue.
+        update(&mut app, key('/'));
+        type_text(&mut app, "dave");
+        update(&mut app, code(KeyCode::Enter));
+        let open = app.milestones.open.as_ref().unwrap();
+        let titles: Vec<u64> = open.items().iter().map(|i| i.number).collect();
+        assert_eq!(titles, [1613]);
+        assert_eq!(open.rows().len(), 3);
+    }
+
+    #[test]
+    fn l_on_an_issue_prefills_the_new_task_form_then_the_launch_prompt() {
+        let mut app = with_linked(vec![]);
+        let fx = update(&mut app, key('l'));
+        assert!(fx.is_empty(), "{fx:?}");
+        let Some(Modal::NewTask(form)) = &app.modal else {
+            panic!("no form: {:?}", app.modal);
+        };
+        assert_eq!(form.name, "1613-crash-on-start");
+        assert_eq!(form.project, "o/a", "no task shows the project's name");
+        assert_eq!(form.base, "", "the project's default branch");
+        assert!(form.launch);
+        let prompt =
+            "Work on o/a#1613: Crash on start\n\nhttps://github.com/o/a/issues/1613\n\nIt crashes.";
+        assert_eq!(form.prompt.as_deref(), Some(prompt));
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("prefilled from o/a#1613"), "{screen}");
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.contains(&Effect::CreateTask {
+                name: "1613-crash-on-start".into(),
+                project: Some("o/a".into()),
+                base: None,
+                launch: true,
+                prompt: Some(prompt.into()),
+            }),
+            "{fx:?}"
+        );
+        let created = task("1613-crash-on-start", "planned");
+        update(
+            &mut app,
+            Msg::Done(Done::TaskCreated {
+                task: Box::new(created),
+                launch: true,
+                prompt: Some(prompt.into()),
+            }),
+        );
+        let Some(Modal::Launch(form)) = &app.modal else {
+            panic!("no launch form: {:?}", app.modal);
+        };
+        assert_eq!(form.prompt, prompt);
+        assert_eq!(form.slug, "1613-crash-on-start");
+        // The existing flow: still editable, then the confirmation.
+        type_text(&mut app, " now");
+        let Some(Modal::Launch(form)) = &app.modal else {
+            panic!("form closed");
+        };
+        assert!(form.prompt.ends_with("It crashes. now"));
+    }
+
+    #[test]
+    fn an_existing_task_for_the_issue_is_offered_instead() {
+        let mut existing = task("1613-crash-on-start", "in_progress");
+        existing.project = "alpha".into();
+        let mut app = with_linked(vec![task("docs", "planned"), existing]);
+        update(&mut app, key('l'));
+        let Some(Modal::Confirm { dialog, .. }) = &app.modal else {
+            panic!("no confirm: {:?}", app.modal);
+        };
+        assert_eq!(dialog.title, "o/a#1613 already has a task");
+        assert_eq!(dialog.lines[0], "1613-crash-on-start (alpha, in progress)");
+        let fx = update(&mut app, key('l'));
+        assert!(fx.contains(&Effect::ListFiles {
+            worktree: "/wt/1613-crash-on-start".into()
+        }));
+        let Some(Modal::Launch(form)) = &app.modal else {
+            panic!("no launch form: {:?}", app.modal);
+        };
+        assert!(form.prompt.starts_with("Work on o/a#1613: Crash on start"));
+
+        // `n`: a new task anyway, in the project the existing task names.
+        app.modal = None;
+        update(&mut app, key('l'));
+        update(&mut app, key('n'));
+        let Some(Modal::NewTask(form)) = &app.modal else {
+            panic!("no form: {:?}", app.modal);
+        };
+        assert_eq!(form.project, "alpha");
+    }
+
+    #[test]
+    fn abandoned_and_other_repo_tasks_do_not_count() {
+        let mut other = task("1613-crash-on-start", "in_progress");
+        other.repo = "o/b".into();
+        let gone = task("1613-old", "abandoned");
+        let mut app = with_linked(vec![other, gone]);
+        update(&mut app, key('l'));
+        assert!(
+            matches!(app.modal, Some(Modal::NewTask(_))),
+            "{:?}",
+            app.modal
+        );
+    }
+
+    #[test]
+    fn l_on_a_pr_row_or_the_milestone_list_only_hints() {
+        let mut app = on_milestones();
+        assert_eq!(update(&mut app, key('l')), []);
+        assert_eq!(app.modal, None);
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("select an issue")
+        );
+        let mut app = with_linked(vec![]);
+        for _ in 0..3 {
+            update(&mut app, key('j'));
+        }
+        // the merged PR item, then its linked row above it
+        for _ in 0..2 {
+            assert_eq!(update(&mut app, key('l')), []);
+            assert_eq!(app.modal, None);
+            assert!(
+                app.status
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .contains("launch works on issues")
+            );
+            update(&mut app, key('k'));
+        }
+    }
+
+    #[test]
+    fn task_names_and_prompts() {
+        assert_eq!(issue_task_name(7, "Crash on start!"), "7-crash-on-start");
+        assert_eq!(
+            issue_task_name(
+                12,
+                "Make the TUI's milestone view launch tasks for its issues"
+            ),
+            "12-make-the-tui-s-milestone-view"
+        );
+        assert_eq!(issue_task_name(3, "???"), "3");
+        assert_eq!(
+            issue_task_name(4, &"x".repeat(50)).len(),
+            2 + NAME_SLUG_CHARS
+        );
+        let mut issue = milestone_items().remove(0);
+        assert_eq!(
+            issue_prompt("o/a", &issue),
+            "Work on o/a#1613: Crash on start\n\nhttps://github.com/o/a/issues/1613"
+        );
+        issue.body = "é".repeat(PROMPT_BODY_CHARS + 5);
+        let prompt = issue_prompt("o/a", &issue);
+        assert_eq!(prompt.matches('é').count(), PROMPT_BODY_CHARS);
+        assert!(prompt.ends_with("(the issue goes on; see the URL)"));
     }
 
     #[test]

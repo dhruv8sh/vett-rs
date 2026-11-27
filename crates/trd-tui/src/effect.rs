@@ -88,6 +88,8 @@ pub enum Effect {
         base: Option<String>,
         /// Open the launch form for it once created.
         launch: bool,
+        /// The launch form's prompt, prefilled (e.g. from an issue).
+        prompt: Option<String>,
     },
     /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
     OpenUrl(String),

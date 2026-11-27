@@ -188,11 +188,17 @@ impl LaunchForm {
 
 /// `l`: the launch form for `task`, and the listing of its worktree's files.
 pub fn open(app: &mut App, task: &TaskDto) -> Vec<Effect> {
+    open_with_prompt(app, task, String::new())
+}
+
+/// [`open`] with the prompt prefilled (still editable).
+pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Effect> {
     if task.status == "abandoned" {
         app.error(format!("{} is abandoned", task.slug));
         return Vec::new();
     }
-    let form = LaunchForm::new(task);
+    let mut form = LaunchForm::new(task);
+    form.prompt = prompt;
     let worktree = form.worktree.clone();
     app.modal = Some(Modal::Launch(Box::new(form)));
     vec![Effect::ListFiles { worktree }]

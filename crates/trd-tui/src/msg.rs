@@ -150,6 +150,8 @@ pub enum Done {
     TaskCreated {
         task: Box<TaskDto>,
         launch: bool,
+        /// The launch form's prompt, prefilled.
+        prompt: Option<String>,
     },
 }
 

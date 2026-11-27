@@ -24,6 +24,10 @@ pub struct NewTaskForm {
     pub launch: bool,
     /// 0 name, 1 project, 2 base, 3 launch.
     pub focus: usize,
+    /// The launch form's prompt, prefilled (from an issue); shown as `from`.
+    pub prompt: Option<String>,
+    /// Where the prompt comes from, e.g. `o/a#12`.
+    pub from: Option<String>,
 }
 
 const FIELDS: usize = 4;
@@ -36,6 +40,8 @@ pub fn open(app: &mut App, project: Option<String>) {
         base: String::new(),
         launch: true,
         focus: 0,
+        prompt: None,
+        from: None,
     }));
 }
 
@@ -57,6 +63,7 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
                 project: some(&form.project),
                 base: some(&form.base),
                 launch: form.launch,
+                prompt: form.prompt.clone(),
             }];
         }
         KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % FIELDS,
@@ -88,20 +95,30 @@ fn text_mut(form: &mut NewTaskForm) -> Option<&mut String> {
 }
 
 /// The task was created: refresh the list, and open the launch form if asked.
-pub fn on_created(app: &mut App, task: &TaskDto, launch: bool) -> Vec<Effect> {
+pub fn on_created(
+    app: &mut App,
+    task: &TaskDto,
+    launch: bool,
+    prompt: Option<String>,
+) -> Vec<Effect> {
     app.info(format!(
         "created task {} on branch {}",
         task.slug, task.branch
     ));
     let mut effects = app.request(&[Resource::Tasks]);
     if launch {
-        effects.extend(super::launch::open(app, task));
+        effects.extend(super::launch::open_with_prompt(
+            app,
+            task,
+            prompt.unwrap_or_default(),
+        ));
     }
     effects
 }
 
 pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
-    let area = centered(frame.area(), 64, 8);
+    let height = if form.from.is_some() { 9 } else { 8 };
+    let area = centered(frame.area(), 64, height);
     frame.render_widget(Clear, area);
     let field = |i: usize, label: &str, value: &str, placeholder: &str| {
         let focused = form.focus == i;
@@ -129,7 +146,7 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
         },
         Span::from(format!("{check} open the launch form when created (space)")),
     ]);
-    let lines = vec![
+    let mut lines = vec![
         field(0, "name", &form.name, "what the task is, e.g. Fix login"),
         field(
             1,
@@ -140,6 +157,12 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
         field(2, "base", &form.base, "the project's default branch"),
         launch,
     ];
+    if let Some(from) = &form.from {
+        lines.push(Line::from(vec![
+            Span::from(format!("{:<9}", "prompt")).dim(),
+            Span::from(format!("prefilled from {from}")).cyan(),
+        ]));
+    }
     let (hint, places) = buttons_line(&[
         Button::new("enter", "create", KeyCode::Enter, Style::new().green()),
         Button::new("tab", "next", KeyCode::Tab, Style::new().cyan()),
@@ -185,6 +208,7 @@ mod tests {
                 project: Some("trd".into()),
                 base: Some("dev".into()),
                 launch: true,
+                prompt: None,
             }),
             "{fx:?}"
         );
@@ -194,6 +218,7 @@ mod tests {
             Msg::Done(Done::TaskCreated {
                 task: Box::new(task("fix-it", "planned")),
                 launch: true,
+                prompt: None,
             }),
         );
         assert!(fx.contains(&Effect::Fetch(Resource::Tasks)), "{fx:?}");

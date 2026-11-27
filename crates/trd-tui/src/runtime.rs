@@ -312,6 +312,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         project,
         base,
         launch,
+        prompt,
     } = effect
     else {
         return Msg::Failed {
@@ -337,6 +338,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         Ok(task) => Msg::Done(Done::TaskCreated {
             task: Box::new(task),
             launch,
+            prompt,
         }),
         Err(e) => Msg::Failed {
             what: "cannot create the task".to_string(),

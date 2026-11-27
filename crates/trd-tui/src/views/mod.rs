@@ -130,7 +130,7 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
         PaneId::Builds => builds::ordered(app).len(),
         PaneId::Tasks => tasks::visible(app).len(),
         PaneId::Milestones => milestones::listed(app).len(),
-        PaneId::MilestoneItems => app.milestones.open.as_ref().map_or(0, |o| o.items().len()),
+        PaneId::MilestoneItems => app.milestones.open.as_ref().map_or(0, |o| o.rows().len()),
         PaneId::Requests => reviews::visible_requests(app).len(),
         PaneId::Runs => reviews::visible_runs(app).len(),
         PaneId::Comments => app

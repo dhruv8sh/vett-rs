@@ -166,6 +166,13 @@ pub enum Action {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// Open the launch form of `task` with `prompt` prefilled.
+    LaunchTask {
+        task: Box<TaskDto>,
+        prompt: String,
+    },
+    /// Open the new task form as given (prefilled).
+    OpenNewTask(Box<new_task::NewTaskForm>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,7 +462,11 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Done::TaskCreated { task, launch } => new_task::on_created(app, &task, launch),
+        Done::TaskCreated {
+            task,
+            launch,
+            prompt,
+        } => new_task::on_created(app, &task, launch, prompt),
         other => reviews::on_done(app, other),
     }
 }
@@ -806,6 +817,11 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         Action::EditLabels { item, add, remove } => {
             app.info(format!("changing the labels of {}…", item.label()));
             vec![Effect::EditLabels { item, add, remove }]
+        }
+        Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
+        Action::OpenNewTask(form) => {
+            app.modal = Some(Modal::NewTask(*form));
+            Vec::new()
         }
     }
 }
