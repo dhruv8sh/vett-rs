@@ -62,7 +62,7 @@ pub fn is_deduplicated(run: &ReviewDto, requested_at_secs: i64) -> bool {
 
 const TOML_HEADER: &str = "\
 # Edit the review draft, save and quit. Quitting without changes posts nothing.
-#   verdict:  approve | request_changes | comment
+#   verdict:  approve | request_changes   (a review never just comments)
 #   side:     left (the old file) | right (the new file)
 #   severity: blocker | major | minor | nit
 #   included: false keeps a comment out of the review that is posted
@@ -172,6 +172,13 @@ fn unwrap_text(mut text: String) -> String {
 /// Parses and validates an edited draft. The error text is meant for the user.
 pub fn draft_from_toml(text: &str) -> Result<ReviewDraftDto, String> {
     let doc: DraftDoc = toml::from_str(text).map_err(|e| e.to_string())?;
+    if doc.verdict == "comment" {
+        return Err(
+            "a review must approve or request changes; the comment verdict is not allowed \
+             (set verdict to approve or request_changes)"
+                .to_string(),
+        );
+    }
     one_of("verdict", &doc.verdict, REVIEW_VERDICTS)?;
     let mut comments = Vec::with_capacity(doc.comments.len());
     for (i, c) in doc.comments.into_iter().enumerate() {
@@ -406,6 +413,10 @@ mod tests {
             (
                 "verdict = \"approve\"\n[[comments]]\npath = \"a\"\nline = 1\nseverity = \"nit\"\nbody = \" \"\n",
                 "body is empty",
+            ),
+            (
+                "verdict = \"comment\"\n",
+                "a review must approve or request changes; the comment verdict is not allowed",
             ),
             ("verdict = \"approve\n", "TOML"),
         ] {

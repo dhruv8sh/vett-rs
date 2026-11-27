@@ -446,7 +446,7 @@ fn edit_prefers_visual_over_editor() {
     let visual = script(
         f.home.path(),
         "visual.sh",
-        r#"sed -i 's/^verdict = .*/verdict = "comment"/' "$1""#,
+        r#"sed -i 's/^verdict = .*/verdict = "approve"/' "$1""#,
     );
     let editor = script(f.home.path(), "editor.sh", "exit 1");
     let out = f
@@ -463,7 +463,50 @@ fn edit_prefers_visual_over_editor() {
     );
     assert_eq!(
         f.json(&["review", "show", &id]).1["draft"]["verdict"],
-        "comment"
+        "approve"
+    );
+}
+
+#[test]
+fn edit_with_a_comment_verdict_exits_2_and_keeps_a_copy() {
+    let f = fixture();
+    let id = f.drafted();
+    let editor = script(
+        f.home.path(),
+        "editor.sh",
+        r#"sed -i 's/^verdict = .*/verdict = "comment"/' "$1""#,
+    );
+    let out = f
+        .trd()
+        .env("EDITOR", &editor)
+        .args(["review", "edit", &id])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("the edited draft is invalid"), "{err}");
+    assert!(
+        err.contains(
+            "a review must approve or request changes; the comment verdict is not allowed"
+        ),
+        "{err}"
+    );
+    let kept = err
+        .split("kept at ")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .and_then(|s| s.lines().next())
+        .unwrap_or_else(|| panic!("no kept path in {err}"))
+        .trim();
+    assert!(
+        std::fs::read_to_string(kept)
+            .unwrap()
+            .contains("verdict = \"comment\"")
+    );
+    let _ = std::fs::remove_file(kept);
+    assert_eq!(
+        f.json(&["review", "show", &id]).1["draft"]["verdict"],
+        "request_changes"
     );
 }
 

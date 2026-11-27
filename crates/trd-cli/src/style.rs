@@ -11,7 +11,7 @@ pub fn color() -> bool {
 }
 
 /// The symbol of a review verdict and its colour: `✔` approve (green), `✘` request changes
-/// (red), `●` comment (yellow).
+/// (red), `●` legacy comment (yellow; shown, never produced).
 pub fn verdict_symbol(verdict: &str) -> Option<(&'static str, comfy_table::Color)> {
     use comfy_table::Color;
     Some(match verdict {
