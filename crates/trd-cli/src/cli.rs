@@ -383,7 +383,7 @@ pub struct ReviewGuideArgs {
 pub enum GuideAction {
     /// Always use this guide for reviews in the project
     Set {
-        /// A .md file in the project's clone (relative to the current directory or the project root)
+        /// A .md file in the project's clone, read as it is on disk there (relative to the project root; typed inside the project, relative to the current directory)
         path: String,
     },
     /// Never use a guide in the project, and do not ask again
@@ -413,7 +413,7 @@ pub struct ReviewStartArgs {
     /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
     #[arg(long)]
     pub project: Option<String>,
-    /// Review guide for every project started: a .md file in the project's clone (relative to the current directory or the project root)
+    /// Review guide for every project started: a .md file in each project's clone, read as it is on disk there (relative to each project root; typed inside a project, relative to the current directory there)
     #[arg(long, value_name = "PATH", conflicts_with = "no_guide")]
     pub guide: Option<String>,
     /// Use no review guide, even a remembered one

@@ -178,12 +178,31 @@ async fn choose_guides(
     request: &mut StartReviewsRequest,
 ) -> CmdResult {
     let flag = review_guide::flag(args.guide.as_deref(), args.no_guide);
+    let interactive = review_guide::interactive(ctx.json);
+    // A relative path typed inside a project is rebased onto that project's root; in the
+    // others it is relative to their roots.
+    let here = match &flag {
+        GuideFlag::Path(typed) if !std::path::Path::new(typed).is_absolute() => {
+            review_guide::Here::locate(ctx).await?
+        }
+        GuideFlag::Unset if interactive => review_guide::Here::locate(ctx).await?,
+        _ => None,
+    };
     match &flag {
-        GuideFlag::Path(path) => request.guide = GuideSelectionDto::Path(path.clone()),
+        GuideFlag::Path(path) => {
+            request.guide = GuideSelectionDto::Path(path.clone());
+            if let Some(here) = &here {
+                let rebased = here.guide_path(&here.project_id, path);
+                if &rebased != path {
+                    request
+                        .guides
+                        .insert(here.project_id.clone(), GuideSelectionDto::Path(rebased));
+                }
+            }
+        }
         GuideFlag::NoGuide => request.guide = GuideSelectionDto::None,
         GuideFlag::Unset => {}
     }
-    let interactive = review_guide::interactive(ctx.json);
     if flag == GuideFlag::NoGuide || (!interactive && flag != GuideFlag::Unset) {
         return Ok(());
     }
@@ -204,7 +223,8 @@ async fn choose_guides(
     } else {
         request.prs.iter().map(|p| p.project.clone()).collect()
     };
-    request.guides = review_guide::choose(ctx, &projects, &flag, interactive).await?;
+    let chosen = review_guide::choose(ctx, &projects, &flag, interactive, here.as_ref()).await?;
+    request.guides.extend(chosen);
     Ok(())
 }
 

@@ -276,8 +276,7 @@ impl ReviewService {
             };
             targets.push((project.clone(), request));
         }
-        let guides = self.resolve_guides(&targets, &start.guides).await?;
-        self.enqueue(targets, start.effort, &guides).await
+        self.enqueue(targets, start.effort, &start.guides).await
     }
 
     /// Queues a review of every non-draft PR awaiting the current user's review whose last
@@ -305,18 +304,17 @@ impl ReviewService {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let guides = self.resolve_guides(&targets, guides).await?;
-        self.enqueue(targets, effort, &guides).await
+        self.enqueue(targets, effort, guides).await
     }
 
     /// The guide of every project among `targets`, read now.
     async fn resolve_guides(
         &self,
-        targets: &[(Project, ReviewRequest)],
+        targets: &[&(Project, ReviewRequest)],
         plan: &GuidePlan,
     ) -> CoreResult<HashMap<ProjectId, Option<ReviewGuide>>> {
         let mut guides = HashMap::new();
-        for (project, _) in targets {
+        for (project, _) in targets.iter().copied() {
             if let Entry::Vacant(slot) = guides.entry(project.id) {
                 let guide = self
                     .guide_for(project, plan.for_project(project.id))
@@ -340,11 +338,15 @@ impl ReviewService {
                 Some(GuideChoice::Always(path)) => match self.read_guide(project, &path).await {
                     Ok(guide) => Ok(Some(guide)),
                     Err(CoreError::Port(mut e)) => {
-                        e.hint = Some(format!(
+                        let remembered = format!(
                             "it is the remembered guide of {}: fix the file, or change it with \
                              `trd review guide set <path>` or `trd review guide forget`",
                             project.name
-                        ));
+                        );
+                        e.hint = Some(match e.hint.take() {
+                            Some(hint) => format!("{hint}; {remembered}"),
+                            None => remembered,
+                        });
                         Err(e.into())
                     }
                     Err(e) => Err(e),
@@ -404,11 +406,14 @@ impl ReviewService {
         self.guides(project).await
     }
 
+    /// Queues `targets`, deduplicated against active runs. Guides are read only for the
+    /// projects of runs that will be queued; one that cannot be read fails the start before
+    /// anything is queued.
     async fn enqueue(
         &self,
         targets: Vec<(Project, ReviewRequest)>,
         effort: Effort,
-        guides: &HashMap<ProjectId, Option<ReviewGuide>>,
+        plan: &GuidePlan,
     ) -> CoreResult<Vec<ReviewRun>> {
         // Holding the lock orders this against `shutdown` and against concurrent starts.
         let _running = self.running.lock().await;
@@ -426,14 +431,22 @@ impl ReviewService {
                 QUEUE_WINDOW,
             )
             .await?;
-        let mut out = Vec::with_capacity(targets.len());
-        let total = targets.len();
-        for (project, request) in targets {
-            if let Some(existing) = active.iter().find(|r| {
+        let is_active = |active: &[ReviewRun], request: &ReviewRequest| {
+            active.iter().position(|r| {
                 r.repo == request.repo
                     && r.number == request.number
                     && r.head_sha == request.head_sha
-            }) {
+            })
+        };
+        let fresh: Vec<_> = targets
+            .iter()
+            .filter(|(_, request)| is_active(&active, request).is_none())
+            .collect();
+        let guides = self.resolve_guides(&fresh, plan).await?;
+        let mut out = Vec::with_capacity(targets.len());
+        let total = targets.len();
+        for (project, request) in targets {
+            if let Some(existing) = is_active(&active, &request).map(|i| &active[i]) {
                 out.push(existing.clone());
                 continue;
             }

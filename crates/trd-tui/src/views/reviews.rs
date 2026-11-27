@@ -1526,7 +1526,7 @@ mod tests {
         }));
         assert_eq!(start_effect(&fx).unwrap()["p1"], GuideSelectionDto::None);
 
-        // Esc cancels the start.
+        // Esc on the "always use it?" question cancels the start.
         let mut app = on_reviews();
         start_highlighted(&mut app);
         answer_guides(&mut app, guides_info(None, 1));
@@ -1534,6 +1534,15 @@ mod tests {
         let fx = update(&mut app, code(KeyCode::Esc));
         assert!(start_effect(&fx).is_none());
         assert!(!app.reviews.starting);
+        assert!(app.reviews.plan.is_none(), "the cancelled plan lingers");
+
+        // So does Esc on the guide picker itself.
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        answer_guides(&mut app, guides_info(None, 1));
+        let fx = update(&mut app, code(KeyCode::Esc));
+        assert!(start_effect(&fx).is_none());
+        assert!(app.reviews.plan.is_none(), "the cancelled plan lingers");
     }
 
     #[test]

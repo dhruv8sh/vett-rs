@@ -2,9 +2,12 @@
 //! project when `trd review start` runs.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use trd_api::{ErrorBody, GuideChoiceDto, GuideSelectionDto, ReviewGuidesDto, ReviewRequestDto};
+use trd_api::{
+    ErrorBody, GuideChoiceDto, GuideSelectionDto, ProjectDto, ReviewGuidesDto, ReviewRequestDto,
+    routes,
+};
 
 use super::CmdResult;
 use crate::cli::{GuideAction, ReviewGuideArgs};
@@ -45,24 +48,100 @@ pub fn guide_step(flag: &GuideFlag, info: &ReviewGuidesDto, interactive: bool) -
     }
 }
 
-/// A path the user typed: relative to the current directory when it names a file there
-/// (made absolute; the daemon checks it is inside the project), else as given (relative to
-/// the project root).
-pub fn path_arg(path: &str) -> String {
-    let given = Path::new(path);
-    if given.is_relative()
-        && let Ok(cwd) = std::env::current_dir()
-        && cwd.join(given).is_file()
-    {
-        return cwd.join(given).display().to_string();
+/// A guide path the user typed, for the project at `root`, as the daemon takes it: an
+/// absolute path as is; a relative one relative to the project root, except that one typed
+/// from inside the project (`cwd` under `root`) is rebased from there onto the root. A path
+/// that so leaves the project comes back absolute, for the daemon to reject.
+pub fn rebase(typed: &str, cwd: &Path, root: &Path) -> String {
+    use std::path::Component;
+    let given = Path::new(typed);
+    let Ok(sub) = cwd.strip_prefix(root) else {
+        return typed.to_string();
+    };
+    if given.is_absolute() {
+        return typed.to_string();
     }
-    path.to_string()
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in sub.components().chain(given.components()) {
+        match c {
+            Component::Normal(p) => parts.push(p),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    // Leaves the project: let the daemon say so.
+                    return std::path::absolute(cwd.join(given))
+                        .map_or_else(|_| typed.to_string(), |p| normalized(&p));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.iter().collect::<PathBuf>().display().to_string()
+}
+
+/// `path` with `.` and `..` resolved lexically.
+fn normalized(path: &Path) -> String {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out.display().to_string()
+}
+
+/// The registered project the current directory is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Here {
+    pub project_id: String,
+    pub root: PathBuf,
+    pub cwd: PathBuf,
+}
+
+impl Here {
+    /// The registered project containing the current directory (the innermost), if any.
+    pub async fn locate(ctx: &Ctx) -> Result<Option<Self>, ErrorBody> {
+        let cwd = super::cwd()?;
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let projects: Vec<ProjectDto> = ctx.client.get(routes::PROJECTS).await?;
+        Ok(projects
+            .into_iter()
+            .map(|p| {
+                let root = PathBuf::from(&p.root);
+                (p.id, std::fs::canonicalize(&root).unwrap_or(root))
+            })
+            .filter(|(_, root)| cwd.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+            .map(|(project_id, root)| Self {
+                project_id,
+                root,
+                cwd,
+            }))
+    }
+
+    /// `typed` for `project_id`: rebased when that is this project, else as typed.
+    pub fn guide_path(&self, project_id: &str, typed: &str) -> String {
+        if project_id == self.project_id {
+            rebase(typed, &self.cwd, &self.root)
+        } else {
+            typed.to_string()
+        }
+    }
+}
+
+/// `typed` for `project_id`, rebased when the current directory is inside that project.
+pub fn guide_path(here: Option<&Here>, project_id: &str, typed: &str) -> String {
+    here.map_or_else(|| typed.to_string(), |h| h.guide_path(project_id, typed))
 }
 
 pub fn flag(guide: Option<&str>, no_guide: bool) -> GuideFlag {
     match (guide, no_guide) {
         (_, true) => GuideFlag::NoGuide,
-        (Some(path), false) => GuideFlag::Path(path_arg(path)),
+        (Some(path), false) => GuideFlag::Path(path.to_string()),
         (None, false) => GuideFlag::Unset,
     }
 }
@@ -90,11 +169,13 @@ pub fn pending_projects(
 
 /// Per-project guide selections for a start, after asking where needed. `projects` are
 /// selectors as the request names them; each distinct project is handled once.
+/// `here`: the project the current directory is in, against which typed paths are rebased.
 pub async fn choose(
     ctx: &Ctx,
     projects: &[String],
     flag: &GuideFlag,
     interactive: bool,
+    here: Option<&Here>,
 ) -> Result<BTreeMap<String, GuideSelectionDto>, ErrorBody> {
     let mut chosen = BTreeMap::new();
     let mut seen = Vec::new();
@@ -104,7 +185,11 @@ pub async fn choose(
             continue;
         }
         seen.push(info.project_id.clone());
-        match guide_step(flag, &info, interactive) {
+        let flag = match flag {
+            GuideFlag::Path(typed) => GuideFlag::Path(guide_path(here, &info.project_id, typed)),
+            other => other.clone(),
+        };
+        match guide_step(&flag, &info, interactive) {
             GuideStep::Nothing => {}
             GuideStep::Remembered(path) => eprintln!(
                 "using review guide {path} for {} (remembered; change with trd review guide)",
@@ -119,7 +204,11 @@ pub async fn choose(
                 }
             }
             GuideStep::Pick => {
-                let selection = pick(&info)?;
+                // Esc: no guide this time, and nothing to remember.
+                let Some(selection) = pick(&info, here)? else {
+                    chosen.insert(info.project_id.clone(), GuideSelectionDto::None);
+                    continue;
+                };
                 let (question, choice) = match &selection {
                     GuideSelectionDto::Path(path) => (
                         format!("Always use {path} for reviews in {}?", info.project),
@@ -159,8 +248,11 @@ fn confirm(question: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Asks which guide to use: a candidate, none, or another path. Esc means none.
-fn pick(info: &ReviewGuidesDto) -> Result<GuideSelectionDto, ErrorBody> {
+/// Asks which guide to use: a candidate, none, or another path; `None` on Esc.
+fn pick(
+    info: &ReviewGuidesDto,
+    here: Option<&Here>,
+) -> Result<Option<GuideSelectionDto>, ErrorBody> {
     let mut items: Vec<String> = info
         .candidates
         .iter()
@@ -175,19 +267,24 @@ fn pick(info: &ReviewGuidesDto) -> Result<GuideSelectionDto, ErrorBody> {
         .interact_opt()
         .map_err(|e| ErrorBody::internal(format!("cannot ask for a review guide: {e}")))?;
     let n = info.candidates.len();
-    Ok(match picked {
+    Ok(Some(match picked {
+        None => return Ok(None),
         Some(i) if i < n => GuideSelectionDto::Path(info.candidates[i].path.clone()),
         Some(i) if i == n + 1 => {
             let path: String = dialoguer::Input::new()
-                .with_prompt(
-                    "Path to the guide (relative to the current directory or the project root)",
-                )
+                .with_prompt(format!(
+                    "Path to the guide (relative to {})",
+                    match here {
+                        Some(h) if h.project_id == info.project_id => "the current directory",
+                        _ => "the project root",
+                    }
+                ))
                 .interact_text()
                 .map_err(|e| ErrorBody::internal(format!("cannot ask for a path: {e}")))?;
-            GuideSelectionDto::Path(path_arg(path.trim()))
+            GuideSelectionDto::Path(guide_path(here, &info.project_id, path.trim()))
         }
-        _ => GuideSelectionDto::None,
-    })
+        Some(_) => GuideSelectionDto::None,
+    }))
 }
 
 /// `12.3 KiB`, or bytes below 1 KiB.
@@ -252,13 +349,14 @@ pub async fn run(ctx: &Ctx, args: ReviewGuideArgs) -> CmdResult {
     let info = match args.action {
         None => ctx.client.review_guides(&project).await?,
         Some(GuideAction::Set { path }) => {
+            let path = if Path::new(&path).is_absolute() {
+                path
+            } else {
+                let id = ctx.client.review_guides(&project).await?.project_id;
+                guide_path(Here::locate(ctx).await?.as_ref(), &id, &path)
+            };
             ctx.client
-                .set_review_guide(
-                    &project,
-                    &GuideChoiceDto::Always {
-                        path: path_arg(&path),
-                    },
-                )
+                .set_review_guide(&project, &GuideChoiceDto::Always { path })
                 .await?
         }
         Some(GuideAction::Never) => {
@@ -359,6 +457,47 @@ mod tests {
             guide_step(&none, &info(always("g.md"), 3), true),
             GuideStep::Nothing
         );
+    }
+
+    #[test]
+    fn typed_paths_are_relative_to_the_project_root_unless_absolute() {
+        let root = Path::new("/r/widget");
+        // At the root, or outside the project: as typed, relative to the root.
+        assert_eq!(rebase("g.md", Path::new("/r/widget"), root), "g.md");
+        assert_eq!(rebase("a/g.md", Path::new("/elsewhere"), root), "a/g.md");
+        assert_eq!(rebase("a/g.md", Path::new("/r/widgets"), root), "a/g.md");
+        // From a subdirectory: rebased onto the root, `.` and `..` resolved.
+        assert_eq!(
+            rebase("../.claude/agents/r.md", Path::new("/r/widget/src"), root),
+            ".claude/agents/r.md"
+        );
+        assert_eq!(
+            rebase("./x/../g.md", Path::new("/r/widget/src/deep"), root),
+            "src/deep/g.md"
+        );
+        // Leaving the project: absolute, so the daemon rejects it as outside.
+        assert_eq!(
+            rebase("../../o.md", Path::new("/r/widget/src"), root),
+            "/r/o.md"
+        );
+        // Absolute stays absolute.
+        assert_eq!(
+            rebase("/abs/g.md", Path::new("/r/widget/src"), root),
+            "/abs/g.md"
+        );
+    }
+
+    #[test]
+    fn here_rebases_only_for_its_own_project() {
+        let here = Here {
+            project_id: "p1".into(),
+            root: "/r/widget".into(),
+            cwd: "/r/widget/src".into(),
+        };
+        assert_eq!(here.guide_path("p1", "../g.md"), "g.md");
+        assert_eq!(here.guide_path("p2", "../g.md"), "../g.md");
+        let none: Option<&Here> = None;
+        assert_eq!(guide_path(none, "p1", "../g.md"), "../g.md");
     }
 
     #[test]

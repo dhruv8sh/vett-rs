@@ -1,5 +1,9 @@
 //! Review guides read from a project's own clone (its registered root). Never from a pull
 //! request checkout: a guide is trusted configuration, so it must come from the user.
+//!
+//! The file is read as it is on disk, whatever is checked out there: if the user has the
+//! pull request itself checked out in their clone, the guide is the PR's version. trd's
+//! own review worktrees and handoffs are refused (see [`FsGuides::new`]).
 
 use std::fs;
 use std::io::Read as _;
@@ -17,18 +21,34 @@ const AGENTS_DIR: &str = ".claude/agents";
 const TRD_GUIDE: &str = ".trd/prompts/review.md";
 
 /// [`GuideFiles`] on the local file system.
-pub struct FsGuides;
+pub struct FsGuides {
+    /// trd's own directories (canonical): no guide is read from under them, even when a
+    /// project root contains them, since review worktrees and handoffs hold PR content.
+    own: Vec<PathBuf>,
+}
+
+impl FsGuides {
+    /// `own`: trd's data directory and any other directory of its own.
+    pub fn new(own: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            own: own
+                .into_iter()
+                .map(|dir| fs::canonicalize(&dir).unwrap_or(dir))
+                .collect(),
+        }
+    }
+}
 
 #[async_trait]
 impl GuideFiles for FsGuides {
     async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
-        let root = root.to_path_buf();
-        blocking(move || candidates(&root)).await
+        let (root, own) = (root.to_path_buf(), self.own.clone());
+        blocking(move || candidates_except(&root, &own)).await
     }
 
     async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError> {
-        let (root, path) = (root.to_path_buf(), path.to_string());
-        blocking(move || read(&root, &path)).await
+        let (root, path, own) = (root.to_path_buf(), path.to_string(), self.own.clone());
+        blocking(move || read_except(&root, &path, &own)).await
     }
 }
 
@@ -56,9 +76,14 @@ fn canonical_root(root: &Path) -> Result<PathBuf, PortError> {
     })
 }
 
+#[cfg(test)]
+fn candidates(root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
+    candidates_except(root, &[])
+}
+
 /// Guides under `root` (see [`GuideFiles::candidates`]). Files that would not pass
-/// [`read`]'s checks (outside the root, too large, not regular) are left out.
-pub fn candidates(root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
+/// [`read_except`]'s checks (outside the root, too large, not regular) are left out.
+fn candidates_except(root: &Path, own: &[PathBuf]) -> Result<Vec<GuideCandidate>, PortError> {
     let root = canonical_root(root)?;
     let mut names = Vec::new();
     if let Ok(entries) = fs::read_dir(root.join(AGENTS_DIR)) {
@@ -76,7 +101,7 @@ pub fn candidates(root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
     names.push(TRD_GUIDE.to_string());
     let mut out: Vec<GuideCandidate> = names
         .iter()
-        .filter_map(|name| locate(&root, name).ok())
+        .filter_map(|name| locate(&root, name, own).ok())
         .map(|found| GuideCandidate {
             path: found.relative,
             size: found.size,
@@ -98,8 +123,9 @@ struct Located {
 }
 
 /// Resolves `path` (relative to `root`, or absolute) and checks that it is a regular file
-/// inside `root` (symlinks followed) of at most [`MAX_GUIDE_BYTES`].
-fn locate(root: &Path, path: &str) -> Result<Located, PortError> {
+/// inside `root` (symlinks followed), not under any of `own`, of at most
+/// [`MAX_GUIDE_BYTES`].
+fn locate(root: &Path, path: &str, own: &[PathBuf]) -> Result<Located, PortError> {
     if path.trim().is_empty() {
         return Err(invalid("the review guide path is empty".to_string()));
     }
@@ -127,6 +153,14 @@ fn locate(root: &Path, path: &str) -> Result<Located, PortError> {
         ))
         .with_hint("review guides must live in the project's own clone"));
     };
+    if let Some(dir) = own.iter().find(|dir| canonical.starts_with(dir)) {
+        return Err(invalid(format!(
+            "the review guide `{path}` is in trd's own directory {} (it resolves to {})",
+            dir.display(),
+            canonical.display()
+        ))
+        .with_hint("review worktrees and handoffs hold pull request content, not guides"));
+    }
     let relative = rest
         .components()
         .map(|c| match c {
@@ -163,10 +197,15 @@ fn too_large(path: &str, size: u64) -> PortError {
     ))
 }
 
-/// Reads the guide at `path` (see [`GuideFiles::read`]).
-pub fn read(root: &Path, path: &str) -> Result<ReviewGuide, PortError> {
+#[cfg(test)]
+fn read(root: &Path, path: &str) -> Result<ReviewGuide, PortError> {
+    read_except(root, path, &[])
+}
+
+/// Reads the guide at `path` (see [`GuideFiles::read`]), not from under any of `own`.
+fn read_except(root: &Path, path: &str, own: &[PathBuf]) -> Result<ReviewGuide, PortError> {
     let root = canonical_root(root)?;
-    let found = locate(&root, path)?;
+    let found = locate(&root, path, own)?;
     let file = fs::File::open(&found.canonical)
         .map_err(|e| invalid(format!("cannot open the review guide `{path}`: {e}")))?;
     // The file checked must be the file read.
@@ -315,6 +354,56 @@ mod tests {
                 (".claude/agents/pr-reviewer.md", 5),
                 (".trd/prompts/review.md", 3),
             ]
+        );
+    }
+
+    #[test]
+    fn guides_under_trds_own_directories_are_invalid_even_inside_the_project() {
+        let (_dir, root) = project();
+        // A project whose root contains trd's data directory (say, a dotfiles repo).
+        let data = root.join(".local/share/trd");
+        write(&data, "reviews/0192/input/review.md", b"PR content");
+        write(
+            &data,
+            "reviews/0192/work/.claude/agents/review.md",
+            b"PR content",
+        );
+        write(&root, ".claude/agents/pr-reviewer.md", b"ok");
+        let guides = FsGuides::new([data.clone()]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for path in [
+            ".local/share/trd/reviews/0192/input/review.md",
+            &data
+                .join("reviews/0192/work/.claude/agents/review.md")
+                .display()
+                .to_string(),
+        ] {
+            let e = rt.block_on(guides.read(&root, path)).unwrap_err();
+            assert_eq!(e.kind, PortErrorKind::Invalid, "{e}");
+            assert!(e.message.contains("trd's own directory"), "{e}");
+        }
+        // A symlink into it from a candidate location is refused too.
+        symlink(
+            data.join("reviews/0192/input/review.md"),
+            root.join(".claude/agents/review.md"),
+        )
+        .unwrap();
+        let e = rt
+            .block_on(guides.read(&root, ".claude/agents/review.md"))
+            .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::Invalid, "{e}");
+        let found = rt.block_on(guides.candidates(&root)).unwrap();
+        assert_eq!(
+            found.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            vec![".claude/agents/pr-reviewer.md"]
+        );
+        assert_eq!(
+            rt.block_on(guides.read(&root, ".claude/agents/pr-reviewer.md"))
+                .unwrap()
+                .content,
+            "ok"
         );
     }
 

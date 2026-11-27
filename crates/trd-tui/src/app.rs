@@ -455,7 +455,13 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         } => match key.code {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
             KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
-            KeyCode::Char('q') | KeyCode::Esc => Vec::new(),
+            KeyCode::Char('q') | KeyCode::Esc => {
+                // Cancelling a guide question cancels the review start it belongs to.
+                if on_no == Some(Action::ContinueStart) {
+                    app.reviews.plan = None;
+                }
+                Vec::new()
+            }
             _ => {
                 let mut dialog = dialog;
                 if let Some(nav) = nav_of(key) {
@@ -477,7 +483,15 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 Some(i) if i < actions.len() => perform(app, actions.swap_remove(i)),
                 _ => Vec::new(),
             },
-            KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if actions
+                    .iter()
+                    .any(|a| matches!(a, Action::ChooseGuide { .. }))
+                {
+                    app.reviews.plan = None;
+                }
+                Vec::new()
+            }
             _ => {
                 if let Some(nav) = nav_of(key) {
                     picker.nav(nav);

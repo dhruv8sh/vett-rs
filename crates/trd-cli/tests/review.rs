@@ -30,6 +30,7 @@ struct Fixture {
     client: trd_client::Client,
     forge: Arc<FakeForge>,
     agent: Arc<FakeReviewAgent>,
+    vcs: Arc<FakeVcs>,
 }
 
 fn fixture() -> Fixture {
@@ -97,6 +98,7 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
         client,
         forge,
         agent,
+        vcs,
     }
 }
 
@@ -601,6 +603,103 @@ impl Fixture {
                 .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
         }
     }
+}
+
+impl Fixture {
+    /// A second registered project, `acme/gadget`, with its own guide (32 bytes; widget's
+    /// is 28) and a pending PR 21. Returns its root.
+    fn gadget(&self) -> PathBuf {
+        let repo = self.repo.parent().unwrap().join("gadget");
+        std::fs::create_dir_all(repo.join(".claude/agents")).unwrap();
+        std::fs::write(repo.join(GUIDE), "# Gadget standards, much longer\n").unwrap();
+        let repo_str = repo.display().to_string();
+        self.vcs
+            .add_repo(&repo_str, repo_info(&repo_str, Some("acme/gadget")));
+        self.vcs.set_pr_head(&repo_str, 21, "head-21");
+        self.forge
+            .add_review_request(review_request("acme/gadget", 21, "2026-11-20T00:00:00Z"));
+        let _: trd_api::ProjectDto = self
+            .rt
+            .block_on(self.client.post(
+                routes::PROJECTS,
+                &trd_api::RegisterProjectReq { path: repo_str },
+            ))
+            .unwrap();
+        repo
+    }
+
+    fn json_in(&self, dir: &Path, args: &[&str]) -> (i32, Value) {
+        let out = self
+            .trd()
+            .current_dir(dir)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not one JSON document ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        (out.status.code().unwrap(), value)
+    }
+}
+
+#[test]
+fn a_relative_guide_is_read_from_each_project_root_in_a_bulk_start() {
+    let f = fixture();
+    f.with_guide();
+    f.gadget();
+    // From inside widget, the same relative path names each project's own guide.
+    let (code, runs) = f.json(&["review", "start", "--pending", "--guide", GUIDE]);
+    assert_eq!(code, 0, "{runs}");
+    let runs = runs.as_array().unwrap();
+    let size = |repo: &str| {
+        runs.iter()
+            .find(|r| r["repo"] == repo)
+            .unwrap_or_else(|| panic!("no run for {repo}: {runs:?}"))["guide"]
+            .clone()
+    };
+    assert_eq!(size("acme/widget"), json!({ "path": GUIDE, "size": 28 }));
+    assert_eq!(size("acme/gadget"), json!({ "path": GUIDE, "size": 32 }));
+}
+
+#[test]
+fn a_relative_guide_typed_in_a_subdirectory_is_rebased_to_the_project_root() {
+    let f = fixture();
+    f.with_guide();
+    let gadget = f.gadget();
+    let src = f.repo.join("src");
+    std::fs::create_dir(&src).unwrap();
+    let typed = format!("../{GUIDE}");
+    let (code, runs) = f.json_in(&src, &["review", "start", "8", "--guide", &typed]);
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 28 }));
+    // Another project's PR: relative to that project's root, not rebased.
+    let (code, runs) = f.json_in(
+        &src,
+        &["review", "start", "acme/gadget#21", "--guide", GUIDE],
+    );
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 32 }));
+    // `guide set` from a subdirectory remembers the root-relative path.
+    let (code, doc) = f.json_in(&src, &["review", "guide", "set", &typed]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(
+        doc["remembered"],
+        json!({ "mode": "always", "path": GUIDE })
+    );
+    // ... and from another project's directory with --project, as typed.
+    let (code, doc) = f.json_in(
+        &gadget,
+        &["review", "guide", "set", GUIDE, "--project", "acme/widget"],
+    );
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(
+        doc["remembered"],
+        json!({ "mode": "always", "path": GUIDE })
+    );
 }
 
 #[test]

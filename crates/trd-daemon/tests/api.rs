@@ -1883,7 +1883,7 @@ async fn review_guides_are_listed_remembered_and_forgotten() {
 #[tokio::test]
 async fn reviews_start_with_the_default_none_or_a_path_guide() {
     let h = harness();
-    let (_dir, _root) = guided(&h).await;
+    let (_dir, root) = guided(&h).await;
     for n in 9..=11 {
         h.forge
             .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
@@ -1956,6 +1956,40 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
         listed.as_array().unwrap().len(),
         4,
         "nothing queued for #11"
+    );
+
+    // A start deduplicated to an existing run reads no guide, so a bad one does not fail it.
+    let body = json!({ "prs": [{ "project": "widget", "number": 10 }], "guide": { "path": "missing.md" } });
+    let (status, runs) = call(&h.app, "POST", "/v1/reviews/start", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{runs}");
+    assert_eq!(runs[0]["guide"]["path"], ".trd/prompts/review.md");
+
+    // A remembered guide that went bad: the port's hint stays, the remembered one follows.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/review-guide",
+        Some(json!({ "mode": "always", "path": ".claude/agents/pr-reviewer.md" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    std::fs::remove_file(root.join(".claude/agents/pr-reviewer.md")).unwrap();
+    std::os::unix::fs::symlink(
+        root.parent().unwrap().join("outside.md"),
+        root.join(".claude/agents/pr-reviewer.md"),
+    )
+    .unwrap();
+    let body = json!({ "prs": [{ "project": "widget", "number": 11 }] });
+    let (status, err) = call(&h.app, "POST", "/v1/reviews/start", Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let hint = err["error"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("review guides must live in the project's own clone"),
+        "{err}"
+    );
+    assert!(
+        hint.contains("it is the remembered guide of widget"),
+        "{err}"
     );
 }
 

@@ -324,14 +324,22 @@ pub fn reviews_table(
     existing: impl Fn(&trd_api::ReviewDto) -> bool,
     color: bool,
 ) -> String {
+    reviews_table_of(runs, existing, color).to_string()
+}
+
+/// The table, fitted to the terminal's width like the others; without `color` no cell has
+/// a colour, so nothing is styled even on a terminal.
+fn reviews_table_of(
+    runs: &[trd_api::ReviewDto],
+    existing: impl Fn(&trd_api::ReviewDto) -> bool,
+    color: bool,
+) -> Table {
     use comfy_table::Cell;
     let mut t = table(&[
         "REVIEW", "PR", "STATE", "", "EFFORT", "GUIDE", "QUEUED", "NOTE",
     ]);
     if color {
-        t.force_no_tty().enforce_styling();
-    } else {
-        t.force_no_tty();
+        t.enforce_styling();
     }
     for r in runs {
         let note = if existing(r) {
@@ -340,7 +348,8 @@ pub fn reviews_table(
             r.reason.clone().unwrap_or_default()
         };
         let verdict = match crate::style::run_verdict(r) {
-            Some((symbol, fg)) => Cell::new(symbol).fg(fg),
+            Some((symbol, fg)) if color => Cell::new(symbol).fg(fg),
+            Some((symbol, _)) => Cell::new(symbol),
             None => Cell::new(""),
         };
         t.add_row(vec![
@@ -359,7 +368,7 @@ pub fn reviews_table(
             Cell::new(truncate(&note, 60)),
         ]);
     }
-    t.to_string()
+    t
 }
 
 /// A run's guide in a table: its file name, or `-`.
@@ -423,6 +432,18 @@ mod tests {
         let yellow = line(&colored, "cccccccc");
         assert!(yellow.contains("\u{1b}[38;5;11m"), "{yellow:?}");
         assert!(!line(&colored, "dddddddd").contains('\u{1b}'));
+
+        // Width detection stays on, and without colour nothing is styled even where
+        // comfy-table would style (a terminal; forced here).
+        let mut t = super::reviews_table_of(&runs, |_| false, false);
+        // comfy-table has no getter for `force_no_tty`; its Debug shows the flag.
+        assert!(
+            format!("{t:?}").contains("no_tty: false"),
+            "width detection disabled"
+        );
+        let text = t.enforce_styling().to_string();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(line(&text, "aaaaaaaa").contains('✘'));
     }
 
     #[test]
