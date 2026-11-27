@@ -49,10 +49,16 @@ pub enum EventKind {
     /// An issue's or pull request's milestone or labels were changed.
     #[serde(rename = "forge.item_updated")]
     ForgeItemUpdated,
+    /// trd opened a pull request for a task's branch.
+    #[serde(rename = "pr.created")]
+    PrCreated,
+    /// trd created an issue.
+    #[serde(rename = "issue.created")]
+    IssueCreated,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 21] = [
+    pub const ALL: [EventKind; 23] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -74,6 +80,8 @@ impl EventKind {
         Self::ReviewPosted,
         Self::ReviewEdited,
         Self::ForgeItemUpdated,
+        Self::PrCreated,
+        Self::IssueCreated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -99,6 +107,8 @@ impl EventKind {
             Self::ReviewPosted => "review.posted",
             Self::ReviewEdited => "review.edited",
             Self::ForgeItemUpdated => "forge.item_updated",
+            Self::PrCreated => "pr.created",
+            Self::IssueCreated => "issue.created",
         }
     }
 

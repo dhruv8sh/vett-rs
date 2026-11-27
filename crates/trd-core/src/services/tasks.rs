@@ -96,6 +96,7 @@ impl TaskService {
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
+            pr_number: None,
             created_at: now,
             updated_at: now,
         };

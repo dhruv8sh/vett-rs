@@ -26,7 +26,7 @@ const ADVISE_STDOUT_CAP: u64 = 1024 * 1024;
 /// How much stderr is kept for an error message.
 const STDERR_CAP: u64 = 16 * 1024;
 /// Denied as well, in case `--tools ""` ever stops applying.
-const DENIED: [&str; 10] = [
+pub(crate) const DENIED: [&str; 10] = [
     "Bash",
     "Edit",
     "Write",
@@ -132,12 +132,14 @@ pub(crate) fn advise_prompt(ctx: &BaseContext) -> String {
     )
 }
 
-/// Turns claude's stdout into a raw suggestion.
-pub(crate) fn parse_suggestion(
+/// claude's structured answer (an object) from its stdout, or why there is none (`what`
+/// names what was asked for).
+pub(crate) fn parse_answer(
     stdout: &str,
     exit_ok: bool,
     stderr: &str,
-) -> Result<BaseSuggestion, PortError> {
+    what: &str,
+) -> Result<Value, PortError> {
     let fail = |m: String| {
         let stderr = stderr.trim();
         PortError::new(
@@ -173,16 +175,23 @@ pub(crate) fn parse_suggestion(
             .and_then(Value::as_str)
             .and_then(parse_draft_text),
     };
-    let Some(answer) = answer else {
-        return Err(fail("claude returned no base branch".to_string()));
-    };
+    answer.ok_or_else(|| fail(format!("claude returned no {what}")))
+}
+
+/// Turns claude's stdout into a raw suggestion.
+pub(crate) fn parse_suggestion(
+    stdout: &str,
+    exit_ok: bool,
+    stderr: &str,
+) -> Result<BaseSuggestion, PortError> {
+    let answer = parse_answer(stdout, exit_ok, stderr, "base branch")?;
     let field = |k: &str| answer.get(k).and_then(Value::as_str).map(str::to_string);
     match (field("base"), field("reason")) {
         (Some(base), reason) => Ok(BaseSuggestion {
             base,
             reason: reason.unwrap_or_default(),
         }),
-        (None, _) => Err(fail("claude's answer has no `base`".to_string())),
+        (None, _) => Err(PortError::internal("claude's answer has no `base`")),
     }
 }
 
@@ -202,19 +211,24 @@ impl BaseAdvisor for ClaudeReviewAgent {
         ctx: &BaseContext,
         profile: &AgentProfile,
     ) -> Result<BaseSuggestion, PortError> {
-        // An empty directory of its own, so nothing around claude is read as project memory.
-        let scratch = std::env::temp_dir().join(format!(
-            "trd-advise-{}-{}",
-            std::process::id(),
-            rand_suffix()
-        ));
-        std::fs::create_dir_all(&scratch).map_err(|e| {
-            PortError::internal(format!("cannot create {}: {e}", scratch.display()))
-        })?;
+        let scratch = scratch_dir("advise")?;
         let result = self.run_advise(ctx, profile, &scratch).await;
         let _ = std::fs::remove_dir_all(&scratch);
         result
     }
+}
+
+/// An empty directory of its own for one claude run, so nothing around claude is read as
+/// project memory. The caller removes it.
+pub(crate) fn scratch_dir(kind: &str) -> Result<std::path::PathBuf, PortError> {
+    let scratch = std::env::temp_dir().join(format!(
+        "trd-{kind}-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    std::fs::create_dir_all(&scratch)
+        .map_err(|e| PortError::internal(format!("cannot create {}: {e}", scratch.display())))?;
+    Ok(scratch)
 }
 
 fn rand_suffix() -> u128 {
@@ -235,8 +249,25 @@ impl ClaudeReviewAgent {
             self.user_settings,
             profile,
         );
+        let (ok, out, err) = self
+            .run_once(&args, advise_prompt(ctx), cwd, self.advise_timeout, "pick a base branch")
+            .await?;
+        parse_suggestion(&out, ok, &err)
+    }
+
+    /// Runs claude once with `args` in `cwd`, `prompt` on stdin, killing its whole process
+    /// group when it ends or after `timeout` (`Unavailable`: claude did not `what` in time).
+    /// Returns whether it succeeded, its stdout and its stderr (both capped).
+    pub(crate) async fn run_once(
+        &self,
+        args: &[String],
+        prompt: String,
+        cwd: &std::path::Path,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(bool, String, String), PortError> {
         let mut cmd = tokio::process::Command::new(&self.binary);
-        cmd.args(&args)
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -257,7 +288,6 @@ impl ClaudeReviewAgent {
             .and_then(Pid::from_raw);
         let mut guard = GroupGuard(pgid);
         if let Some(mut stdin) = child.stdin.take() {
-            let prompt = advise_prompt(ctx);
             tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
                 let _ = stdin.shutdown().await;
@@ -283,25 +313,22 @@ impl ClaudeReviewAgent {
             let (status, out, err) = tokio::join!(child.wait(), read_out, read_err);
             (status, out, err)
         };
-        let Ok((status, out, err)) = tokio::time::timeout(self.advise_timeout, run).await else {
+        let Ok((status, out, err)) = tokio::time::timeout(timeout, run).await else {
             signal_group(pgid, Signal::KILL);
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
-                format!(
-                    "claude did not pick a base branch within {} s",
-                    self.advise_timeout.as_secs()
-                ),
+                format!("claude did not {what} within {} s", timeout.as_secs()),
             ));
         };
         // Anything claude left behind goes too.
         signal_group(pgid, Signal::KILL);
         guard.disarm();
         let status = status.map_err(|e| PortError::internal(format!("waiting for claude: {e}")))?;
-        parse_suggestion(
-            &String::from_utf8_lossy(&out),
+        Ok((
             status.success(),
-            &String::from_utf8_lossy(&err),
-        )
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        ))
     }
 }
 

@@ -128,6 +128,9 @@ pub struct Task {
     /// Globs (relative to the worktree) the task is expected to change.
     pub owned_paths: Vec<String>,
     pub status: TaskStatus,
+    /// The pull request trd opened for the task's branch, if any.
+    #[serde(default)]
+    pub pr_number: Option<u64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

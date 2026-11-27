@@ -1,3 +1,4 @@
+mod authoring;
 mod builds;
 mod events;
 mod forge;
@@ -52,6 +53,11 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASK, get(tasks::show))
         .route(routes::TASK_ABANDON, post(tasks::abandon))
         .route(routes::TASK_LAUNCHED, post(tasks::launched))
+        .route(routes::TASK_PR_DRAFT, post(authoring::pr_draft))
+        .route(routes::TASK_PR, post(authoring::create_pr))
+        .route(routes::ISSUES_DRAFT, post(authoring::issue_draft))
+        .route(routes::ISSUES, post(authoring::create_issue))
+        .route(routes::PROJECT_BOARD, get(authoring::board))
         .route(routes::BUILDS, get(builds::list).post(builds::submit))
         .route(routes::BUILD, get(builds::show))
         .route(routes::BUILD_CANCEL, post(builds::cancel))

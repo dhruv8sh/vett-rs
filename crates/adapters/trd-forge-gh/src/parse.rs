@@ -7,8 +7,8 @@ use serde::de::DeserializeOwned;
 use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr, Milestone, MilestoneState, ProjectItem,
-    PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr,
+    Milestone, MilestoneState, ProjectItem, PullRequest,
 };
 use trd_core::project::RepoSlug;
 use trd_core::review::ReviewRequest;
@@ -597,4 +597,186 @@ fn first_line(text: &str) -> String {
         .filter(|l| !l.is_empty())
         .unwrap_or("no error output")
         .to_string()
+}
+
+#[derive(Deserialize)]
+struct GhCreatedRef {
+    number: u64,
+    url: String,
+}
+
+/// Output of [`crate::args::pr_for_head_args`]: the open pull request, if any.
+pub fn parse_pr_for_head(json: &str) -> Result<Option<Created>, PortError> {
+    let found: Vec<GhCreatedRef> = decode(json)?;
+    Ok(found.into_iter().next().map(|p| Created {
+        number: p.number,
+        url: p.url,
+    }))
+}
+
+/// The last `https://github.com/.../pull/N` (or `/issues/N`) URL `gh pr|issue create`
+/// printed, and its number.
+pub fn parse_created(stdout: &str, kind: ItemKind) -> Result<Created, PortError> {
+    let segment = match kind {
+        ItemKind::Pr => "/pull/",
+        ItemKind::Issue => "/issues/",
+    };
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|line| {
+            let (_, tail) = line.rsplit_once(segment)?;
+            let number = tail.trim_end_matches('/').parse().ok()?;
+            line.starts_with("https://").then(|| Created {
+                number,
+                url: line.to_string(),
+            })
+        })
+        .ok_or_else(|| {
+            PortError::internal(format!(
+                "gh did not print the new {}'s URL: {}",
+                kind.as_str(),
+                first_line(stdout.trim())
+            ))
+        })
+}
+
+/// The URL of the open pull request `gh pr create` names when one already exists for the
+/// head (`a pull request for branch "x" into branch "y" already exists:` then the URL).
+pub fn already_exists_url(stderr: &str) -> Option<String> {
+    let lower = stderr.to_lowercase();
+    if !lower.contains("already exists") {
+        return None;
+    }
+    stderr
+        .split_whitespace()
+        .find(|w| w.starts_with("https://") && w.contains("/pull/"))
+        .map(|w| w.trim_end_matches(['.', ',']).to_string())
+}
+
+/// A board as the GraphQL query returns it, with the ids `gh project item-edit` needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardDetail {
+    pub id: String,
+    pub info: BoardInfo,
+    /// The Status field's id and options (id, name), if the board has one.
+    pub status_field: Option<(String, Vec<(String, String)>)>,
+}
+
+#[derive(Deserialize)]
+struct GqlBoards {
+    data: Option<GqlBoardsData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlBoardsData {
+    repository: Option<GqlProjects>,
+    repository_owner: Option<GqlProjects>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlProjects {
+    #[serde(default)]
+    projects_v2: Option<GqlBoardNodes>,
+}
+
+#[derive(Deserialize)]
+struct GqlBoardNodes {
+    #[serde(default)]
+    nodes: Vec<Option<GqlBoard>>,
+}
+
+#[derive(Deserialize)]
+struct GqlBoard {
+    id: String,
+    number: u64,
+    title: String,
+    #[serde(default)]
+    owner: Option<GqlLogin>,
+    #[serde(default)]
+    field: Option<GqlField>,
+}
+
+#[derive(Deserialize)]
+struct GqlLogin {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GqlField {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    options: Vec<GqlOption>,
+}
+
+#[derive(Deserialize)]
+struct GqlOption {
+    id: String,
+    name: String,
+}
+
+/// Output of [`crate::args::boards_args`]: the board `board` names (by number, or by title
+/// ignoring case; the repository's linked boards first). `NotFound` when none matches.
+pub fn parse_board(json: &str, repo: &RepoSlug, board: &BoardRef) -> Result<BoardDetail, PortError> {
+    let raw: GqlBoards = decode(json)?;
+    let data = raw.data.ok_or_else(|| PortError::internal("GitHub returned no board data"))?;
+    let nodes = [data.repository, data.repository_owner]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.projects_v2)
+        .flat_map(|n| n.nodes)
+        .flatten();
+    for b in nodes {
+        let hit = match board {
+            BoardRef::Number(n) => b.number == *n,
+            BoardRef::Title(t) => b.title.eq_ignore_ascii_case(t),
+        };
+        if !hit {
+            continue;
+        }
+        let status_field = b.field.and_then(|f| {
+            let id = f.id?;
+            Some((id, f.options.into_iter().map(|o| (o.id, o.name)).collect::<Vec<_>>()))
+        });
+        return Ok(BoardDetail {
+            id: b.id,
+            info: BoardInfo {
+                number: b.number,
+                title: b.title,
+                owner: b
+                    .owner
+                    .and_then(|o| o.login)
+                    .unwrap_or_else(|| repo.owner.clone()),
+                statuses: status_field
+                    .as_ref()
+                    .map(|(_, o)| o.iter().map(|(_, n)| n.clone()).collect())
+                    .unwrap_or_default(),
+            },
+            status_field,
+        });
+    }
+    let name = match board {
+        BoardRef::Number(n) => format!("#{n}"),
+        BoardRef::Title(t) => format!("`{t}`"),
+    };
+    Err(PortError::new(
+        PortErrorKind::NotFound,
+        format!("no GitHub Projects board {name} for {repo}"),
+    )
+    .with_hint("check `board` under [projects] in the trd config (gh needs the `read:project` scope: `gh auth refresh -s project`)"))
+}
+
+#[derive(Deserialize)]
+struct GhProjectItem {
+    id: String,
+}
+
+/// Output of `gh project item-add --format json`: the new item's id.
+pub fn parse_item_add(json: &str) -> Result<String, PortError> {
+    Ok(decode::<GhProjectItem>(json)?.id)
 }

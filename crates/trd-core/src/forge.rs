@@ -316,3 +316,41 @@ mod tests {
         assert_eq!(t, BoardRef::Title("Roadmap".into()));
     }
 }
+
+/// A pull request to open. The head is a branch of the same repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewPr {
+    pub base: String,
+    pub head: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// An issue to create. Its milestone and labels must exist in the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NewIssue {
+    pub title: String,
+    pub body: String,
+    /// A milestone title.
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+}
+
+/// An issue or pull request the forge just created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Created {
+    pub number: u64,
+    pub url: String,
+}
+
+/// A GitHub Projects board and the options of its Status field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardInfo {
+    pub number: u64,
+    pub title: String,
+    /// The owner (user or organization) the board belongs to.
+    pub owner: String,
+    /// The Status options, in the board's order (empty without a Status field).
+    pub statuses: Vec<String>,
+}

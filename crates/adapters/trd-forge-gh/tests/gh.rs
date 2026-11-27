@@ -883,3 +883,268 @@ mod milestones_and_labels {
         assert_eq!(err.kind, PortErrorKind::NotFound);
     }
 }
+
+mod create {
+    use trd_core::forge::{BoardRef, ItemKind, NewIssue, NewPr};
+    use trd_forge_gh::args::{
+        create_issue_args, create_pr_args, item_add_args, item_edit_args, pr_for_head_args,
+    };
+    use trd_forge_gh::parse::{
+        already_exists_url, parse_board, parse_created, parse_item_add, parse_pr_for_head,
+    };
+
+    use super::*;
+
+    fn new_pr(draft: bool) -> NewPr {
+        NewPr {
+            base: "main".into(),
+            head: "trd/42-fix".into(),
+            title: "-Fix login".into(),
+            body: "Closes #42".into(),
+            draft,
+        }
+    }
+
+    fn new_issue() -> NewIssue {
+        NewIssue {
+            title: "Crash".into(),
+            body: "b".into(),
+            milestone: Some("v2.1".into()),
+            labels: vec!["bug".into(), "p1".into()],
+        }
+    }
+
+    #[test]
+    fn pr_create_argv_joins_values_and_reads_the_body_from_stdin() {
+        assert_eq!(
+            create_pr_args(&repo(), &new_pr(true)),
+            [
+                "pr",
+                "create",
+                "--repo",
+                "acme/widget",
+                "--base=main",
+                "--head=trd/42-fix",
+                "--title=-Fix login",
+                "--body-file",
+                "-",
+                "--draft",
+            ]
+        );
+        assert!(!create_pr_args(&repo(), &new_pr(false)).contains(&"--draft".to_string()));
+        assert_eq!(
+            pr_for_head_args(&repo(), "trd/x"),
+            [
+                "pr",
+                "list",
+                "--repo",
+                "acme/widget",
+                "--head=trd/x",
+                "--state",
+                "open",
+                "--json",
+                "number,url",
+                "--limit",
+                "1",
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_create_and_board_argv() {
+        assert_eq!(
+            create_issue_args(&repo(), &new_issue()),
+            [
+                "issue",
+                "create",
+                "--repo",
+                "acme/widget",
+                "--title=Crash",
+                "--body-file",
+                "-",
+                "--milestone=v2.1",
+                "--label=bug",
+                "--label=p1",
+            ]
+        );
+        assert_eq!(
+            item_add_args(3, "acme", "https://github.com/acme/widget/issues/5"),
+            [
+                "project",
+                "item-add",
+                "3",
+                "--owner=acme",
+                "--url=https://github.com/acme/widget/issues/5",
+                "--format",
+                "json",
+            ]
+        );
+        assert_eq!(
+            item_edit_args("I", "P", "F", "O"),
+            [
+                "project",
+                "item-edit",
+                "--id=I",
+                "--project-id=P",
+                "--field-id=F",
+                "--single-select-option-id=O",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_created_urls_and_the_already_exists_message() {
+        let c = parse_created(
+            "Creating pull request for trd/x into main in acme/widget\n\nhttps://github.com/acme/widget/pull/57\n",
+            ItemKind::Pr,
+        )
+        .unwrap();
+        assert_eq!((c.number, c.url.as_str()), (57, "https://github.com/acme/widget/pull/57"));
+        let c = parse_created("https://github.com/acme/widget/issues/9\n", ItemKind::Issue).unwrap();
+        assert_eq!(c.number, 9);
+        assert!(parse_created("nothing here", ItemKind::Issue).is_err());
+        assert!(parse_created("https://github.com/acme/widget/pull/9", ItemKind::Issue).is_err());
+        let stderr = "a pull request for branch \"trd/x\" into branch \"main\" already exists:\nhttps://github.com/acme/widget/pull/12\n";
+        assert_eq!(
+            already_exists_url(stderr).as_deref(),
+            Some("https://github.com/acme/widget/pull/12")
+        );
+        assert_eq!(already_exists_url("HTTP 422: Validation Failed"), None);
+        let open = parse_pr_for_head(
+            &std::fs::read_to_string(fixture("pr_for_head.json")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(open.number, 12);
+        assert_eq!(parse_pr_for_head("[]").unwrap(), None);
+        assert_eq!(parse_item_add(r#"{"id":"PVTI_1","title":"x"}"#).unwrap(), "PVTI_1");
+    }
+
+    #[test]
+    fn parses_boards_by_number_or_title() {
+        let json = std::fs::read_to_string(fixture("boards.json")).unwrap();
+        let b = parse_board(&json, &repo(), &BoardRef::Title("roadmap".into())).unwrap();
+        assert_eq!(b.id, "PVT_repo");
+        assert_eq!(b.info.number, 3);
+        assert_eq!(b.info.statuses, ["Todo", "In Progress", "Done"]);
+        let (field, options) = b.status_field.unwrap();
+        assert_eq!(field, "PVTSSF_status");
+        assert_eq!(options[1], ("o2".to_string(), "In Progress".to_string()));
+        let t = parse_board(&json, &repo(), &BoardRef::Number(7)).unwrap();
+        assert_eq!(t.info.title, "Triage");
+        assert!(t.status_field.is_none() && t.info.statuses.is_empty());
+        let e = parse_board(&json, &repo(), &BoardRef::Number(99)).unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::NotFound);
+    }
+
+    /// A fake gh that records each call's argv (one file per call) and stdin, and answers
+    /// per subcommand.
+    fn recording_gh(dir: &Path, answers: &str) -> PathBuf {
+        fake_gh(
+            dir,
+            &format!(
+                "n=$(ls '{d}' | grep -c '^call') ; printf '%s\\n' \"$@\" > '{d}/call'$n\n\
+                 cat > '{d}/stdin'$n\n{answers}",
+                d = dir.display()
+            ),
+        )
+    }
+
+    fn call(dir: &Path, n: usize) -> Vec<String> {
+        std::fs::read_to_string(dir.join(format!("call{n}")))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn create_pr_sends_the_body_on_stdin_and_reports_an_existing_pr() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = recording_gh(
+            dir.path(),
+            "echo 'https://github.com/acme/widget/pull/57'",
+        );
+        let created = GhForge::new(gh).create_pr(&repo(), &new_pr(false)).await.unwrap();
+        assert_eq!(created.number, 57);
+        assert_eq!(call(dir.path(), 0)[..2], ["pr", "create"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stdin0")).unwrap(),
+            "Closes #42"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = recording_gh(
+            dir.path(),
+            "printf 'a pull request for branch \"trd/42-fix\" into branch \"main\" already exists:\\nhttps://github.com/acme/widget/pull/12\\n' >&2\nexit 1",
+        );
+        let e = GhForge::new(gh).create_pr(&repo(), &new_pr(false)).await.unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::Conflict);
+        assert_eq!(e.hint.as_deref(), Some("https://github.com/acme/widget/pull/12"));
+    }
+
+    #[tokio::test]
+    async fn create_issue_returns_the_new_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = recording_gh(dir.path(), "echo 'https://github.com/acme/widget/issues/88'");
+        let created = GhForge::new(gh).create_issue(&repo(), &new_issue()).await.unwrap();
+        assert_eq!(created.number, 88);
+        assert!(call(dir.path(), 0).contains(&"--label=p1".to_string()));
+        let mut bad = new_issue();
+        bad.labels = vec!["a,b".into()];
+        let e = GhForge::new("/nonexistent/gh")
+            .create_issue(&repo(), &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn add_to_board_adds_then_sets_the_status_by_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = recording_gh(
+            dir.path(),
+            &format!(
+                "case \"$1 $2\" in\n\
+                   'api graphql') cat '{}' ;;\n\
+                   'project item-add') echo '{{\"id\":\"PVTI_9\"}}' ;;\n\
+                   'project item-edit') echo ok ;;\n\
+                 esac",
+                fixture("boards.json").display()
+            ),
+        );
+        GhForge::new(gh)
+            .add_to_board(
+                &repo(),
+                &BoardRef::Title("Roadmap".into()),
+                "https://github.com/acme/widget/issues/5",
+                Some("In Progress"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call(dir.path(), 1)[..3], ["project", "item-add", "3"]);
+        assert_eq!(
+            call(dir.path(), 2),
+            [
+                "project",
+                "item-edit",
+                "--id=PVTI_9",
+                "--project-id=PVT_repo",
+                "--field-id=PVTSSF_status",
+                "--single-select-option-id=o2",
+            ]
+        );
+        // An unknown status adds nothing.
+        let dir2 = tempfile::tempdir().unwrap();
+        let gh = recording_gh(
+            dir2.path(),
+            &format!("cat '{}'", fixture("boards.json").display()),
+        );
+        let e = GhForge::new(gh)
+            .add_to_board(&repo(), &BoardRef::Number(3), "u", Some("Nope"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::Invalid);
+        assert!(!dir2.path().join("call1").exists());
+    }
+}

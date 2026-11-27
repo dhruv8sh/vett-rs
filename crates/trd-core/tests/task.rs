@@ -81,6 +81,7 @@ fn task() -> Task {
         worktree: PathBuf::from("/data/worktrees/widget/fix-login"),
         owned_paths: vec!["src/login/**".into()],
         status: TaskStatus::Planned,
+        pr_number: None,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
     }

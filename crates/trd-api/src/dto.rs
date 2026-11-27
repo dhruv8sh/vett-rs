@@ -230,6 +230,9 @@ pub struct TaskDto {
     pub worktree: String,
     pub owned_paths: Vec<String>,
     pub status: String,
+    /// The pull request trd opened for the branch (absent from older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -981,4 +984,202 @@ pub struct SettingsParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSettingReq {
     pub value: serde_json::Value,
+}
+
+/// `POST /v1/tasks/{key}/pr/draft`: checks the task's branch has commits ahead of the base
+/// and drafts the pull request (the agent writes what is not given). Changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrDraftReq {
+    /// Default: the task's base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Override the project's `agent.pr_issue.*` profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// The issue a task is for (its name starts with the number), as the forge has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedIssueDto {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDraftDto {
+    pub task: TaskDto,
+    /// `owner/name`.
+    pub repo: String,
+    pub base: String,
+    pub head: String,
+    /// Commits on the branch the base does not have.
+    pub ahead: u32,
+    pub title: String,
+    pub body: String,
+    /// Whether an agent wrote (part of) it.
+    pub generated: bool,
+    /// The pull request template the agent was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<LinkedIssueDto>,
+}
+
+/// `POST /v1/tasks/{key}/pr`: pushes the branch (never forced) and opens the pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CreatePrReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub draft: bool,
+    /// Set after opening it (e.g. the linked issue's); failures are warnings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCreatedDto {
+    pub task: TaskDto,
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub base: String,
+    pub head: String,
+    pub draft: bool,
+    /// The remote the branch was pushed to.
+    pub remote: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// `open_in_browser.on_create_pr` of the task's project.
+    #[serde(default)]
+    pub open_in_browser: bool,
+}
+
+/// A comment of a review run's draft (`comment` is 1-based, as listed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFindingRef {
+    /// The run's id or short id.
+    pub review: String,
+    pub comment: usize,
+}
+
+/// `POST /v1/issues/draft`: drafts an issue. With a rough `description` (or a review
+/// comment), the agent writes what is not given. Changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IssueDraftReq {
+    /// The project (default: the review's, else the one containing `cwd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_review: Option<ReviewFindingRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Override the project's `agent.pr_issue.*` profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueDraftDto {
+    /// Project name.
+    pub project: String,
+    pub project_id: String,
+    pub repo: String,
+    pub title: String,
+    pub body: String,
+    pub generated: bool,
+    /// The issue templates the agent was given.
+    #[serde(default)]
+    pub templates: Vec<String>,
+    /// Where the description came from (a review comment's PR and `path:line`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// `POST /v1/issues`: creates an issue; its milestone, labels and board Status must exist.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CreateIssueReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The Status to set on the project's configured board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// How adding the new issue to the configured board went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardOutcomeDto {
+    pub board: String,
+    pub status: Option<String>,
+    /// Why it was not added (the issue exists regardless).
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueCreatedDto {
+    pub project: String,
+    pub project_id: String,
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardOutcomeDto>,
+    /// `open_in_browser.on_create_issue` of the project.
+    #[serde(default)]
+    pub open_in_browser: bool,
+}
+
+/// `GET /v1/projects/{selector}/board`: the board new issues go on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardDto {
+    /// Whether `[projects."owner/name"] board` is set for the project's repository.
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub statuses: Vec<String>,
 }

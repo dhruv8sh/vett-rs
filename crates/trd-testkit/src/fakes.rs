@@ -7,17 +7,18 @@ use async_trait::async_trait;
 use jiff::SignedDuration;
 use serde_json::Value;
 use trd_core::Timestamp;
+use trd_core::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use trd_core::base::{BaseContext, BaseSuggestion};
 use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, ProjectItem,
-    PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
+    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
 };
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
-    BaseAdvisor, BuildRunner, BuildStore, Clock, Forge, GuideFiles, IdGen, Publisher, ReviewAgent,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen, Publisher, ReviewAgent,
     ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use trd_core::project::{Project, RepoSlug};
@@ -117,6 +118,7 @@ impl TaskStore for MemStore {
         stored.owner.clone_from(&task.owner);
         stored.owned_paths.clone_from(&task.owned_paths);
         stored.status = task.status;
+        stored.pr_number = task.pr_number;
         stored.updated_at = task.updated_at;
         Ok(true)
     }
@@ -277,6 +279,15 @@ struct ForgeData {
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
     edits: Vec<ForgeEdit>,
+    /// Open pull requests by head branch.
+    open_heads: HashMap<(RepoSlug, String), Created>,
+    created_prs: Vec<(RepoSlug, NewPr)>,
+    created_issues: Vec<(RepoSlug, NewIssue)>,
+    fail_next_create: Option<PortError>,
+    next_number: u64,
+    boards: Vec<(RepoSlug, BoardInfo)>,
+    board_adds: Vec<(RepoSlug, String, Option<String>)>,
+    fail_board_add: Option<PortError>,
 }
 
 /// A mutation the fake forge applied, in order.
@@ -413,6 +424,63 @@ impl FakeForge {
     pub fn fail_next_post(&self, error: PortError) {
         self.0.lock().unwrap().fail_next_post = Some(error);
     }
+    /// An open pull request with head `head` that `pr_for_head` reports.
+    pub fn open_pr_for(&self, repo: &str, head: &str, number: u64) {
+        let repo = slug(repo);
+        let url = format!("https://github.com/{repo}/pull/{number}");
+        self.0
+            .lock()
+            .unwrap()
+            .open_heads
+            .insert((repo, head.to_string()), Created { number, url });
+    }
+    /// Pull requests created so far, in order.
+    pub fn created_prs(&self) -> Vec<(RepoSlug, NewPr)> {
+        self.0.lock().unwrap().created_prs.clone()
+    }
+    /// Issues created so far, in order.
+    pub fn created_issues(&self) -> Vec<(RepoSlug, NewIssue)> {
+        self.0.lock().unwrap().created_issues.clone()
+    }
+    /// The next `create_pr` or `create_issue` fails with `error`.
+    pub fn fail_next_create(&self, error: PortError) {
+        self.0.lock().unwrap().fail_next_create = Some(error);
+    }
+    /// A board of `repo` that `board` finds by number or title.
+    pub fn add_board(&self, repo: &str, number: u64, title: &str, statuses: &[&str]) {
+        let repo = slug(repo);
+        let owner = repo.owner.clone();
+        self.0.lock().unwrap().boards.push((
+            repo,
+            BoardInfo {
+                number,
+                title: title.to_string(),
+                owner,
+                statuses: statuses.iter().map(|s| (*s).to_string()).collect(),
+            },
+        ));
+    }
+    /// Items added to boards so far: repo, URL, Status set.
+    pub fn board_adds(&self) -> Vec<(RepoSlug, String, Option<String>)> {
+        self.0.lock().unwrap().board_adds.clone()
+    }
+    /// Every later `add_to_board` fails with `error`.
+    pub fn fail_board_add(&self, error: PortError) {
+        self.0.lock().unwrap().fail_board_add = Some(error);
+    }
+}
+
+fn find_board(data: &ForgeData, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError> {
+    data.boards
+        .iter()
+        .filter(|(r, _)| r == repo)
+        .map(|(_, b)| b)
+        .find(|b| match board {
+            BoardRef::Number(n) => b.number == *n,
+            BoardRef::Title(t) => b.title.eq_ignore_ascii_case(t),
+        })
+        .cloned()
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such board"))
 }
 
 #[async_trait]
@@ -706,6 +774,85 @@ impl Forge for FakeForge {
         });
         Ok(())
     }
+
+    async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data.open_heads.get(&(repo.clone(), head.to_string())).cloned())
+    }
+
+    async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        if let Some(err) = data.fail_next_create.take() {
+            return Err(err);
+        }
+        if let Some(open) = data.open_heads.get(&(repo.clone(), pr.head.clone())) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("a pull request for branch \"{}\" already exists", pr.head),
+            )
+            .with_hint(open.url.clone()));
+        }
+        data.next_number += 1;
+        let number = 100 + data.next_number;
+        let created = Created {
+            number,
+            url: format!("https://github.com/{repo}/pull/{number}"),
+        };
+        data.open_heads
+            .insert((repo.clone(), pr.head.clone()), created.clone());
+        data.created_prs.push((repo.clone(), pr.clone()));
+        Ok(created)
+    }
+
+    async fn create_issue(&self, repo: &RepoSlug, issue: &NewIssue) -> Result<Created, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        if let Some(err) = data.fail_next_create.take() {
+            return Err(err);
+        }
+        data.next_number += 1;
+        let number = 100 + data.next_number;
+        data.created_issues.push((repo.clone(), issue.clone()));
+        Ok(Created {
+            number,
+            url: format!("https://github.com/{repo}/issues/{number}"),
+        })
+    }
+
+    async fn board(&self, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError> {
+        let data = self.0.lock().unwrap();
+        find_board(&data, repo, board)
+    }
+
+    async fn add_to_board(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+        url: &str,
+        status: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.fail_board_add.clone() {
+            return Err(err);
+        }
+        let info = find_board(&data, repo, board)?;
+        if let Some(s) = status
+            && !info.statuses.iter().any(|x| x == s)
+        {
+            return Err(PortError::new(PortErrorKind::Invalid, format!("no status {s}")));
+        }
+        data.board_adds
+            .push((repo.clone(), url.to_string(), status.map(str::to_string)));
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -723,9 +870,41 @@ pub struct FakeVcs {
     git_in_flight: Mutex<(usize, usize)>,
     fail_next_fetch: Mutex<Option<PortError>>,
     fail_next_detached: Mutex<Option<PortError>>,
+    comparisons: Mutex<HashMap<(PathBuf, String), Comparison>>,
+    pushes: Mutex<Vec<(PathBuf, String)>>,
+    fail_next_push: Mutex<Option<PortError>>,
+    files: Mutex<HashMap<(PathBuf, String), Vec<RepoFile>>>,
 }
 
 impl FakeVcs {
+    /// What `compare` reports for `branch` of `root` (whatever the base). Without one, an
+    /// existing branch is 0 commits ahead and a missing one is `NotFound`.
+    pub fn set_comparison(&self, root: &str, branch: &str, cmp: Comparison) {
+        self.comparisons
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), cmp);
+    }
+    /// Branches pushed so far: root, branch.
+    pub fn pushes(&self) -> Vec<(PathBuf, String)> {
+        self.pushes.lock().unwrap().clone()
+    }
+    /// The next `push_branch` fails with `error`.
+    pub fn fail_next_push(&self, error: PortError) {
+        *self.fail_next_push.lock().unwrap() = Some(error);
+    }
+    /// A file `files_at` finds at `branch` of `root`.
+    pub fn add_file(&self, root: &str, branch: &str, path: &str, content: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .entry((PathBuf::from(root), branch.to_string()))
+            .or_default()
+            .push(RepoFile {
+                path: path.to_string(),
+                content: content.to_string(),
+            });
+    }
     /// Any path under `dir` discovers `info`. The repository starts with its default branch.
     pub fn add_repo(&self, dir: &str, info: RepoInfo) {
         self.add_branch(dir, &info.default_branch);
@@ -979,6 +1158,90 @@ impl Vcs for FakeVcs {
     async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError> {
         self.removed_dirs.lock().unwrap().push(path.to_path_buf());
         Ok(())
+    }
+
+    async fn compare(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        _base: &str,
+        branch: &str,
+        _max_diff: usize,
+    ) -> Result<Comparison, PortError> {
+        if let Some(c) = self
+            .comparisons
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+        {
+            return Ok(c.clone());
+        }
+        let exists = self
+            .branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|b| b.iter().any(|x| x == branch));
+        if !exists {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("branch {branch} does not exist"),
+            ));
+        }
+        Ok(Comparison {
+            base_rev: "base-sha".to_string(),
+            ahead: 0,
+            stat: String::new(),
+            diff: String::new(),
+            diff_truncated: false,
+            commits: Vec::new(),
+        })
+    }
+
+    async fn push_branch(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<String, PortError> {
+        if let Some(e) = self.fail_next_push.lock().unwrap().take() {
+            return Err(e);
+        }
+        self.pushes
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), branch.to_string()));
+        Ok("origin".to_string())
+    }
+
+    async fn files_at(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+        paths: &[&str],
+        dirs: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<RepoFile>, PortError> {
+        let files = self
+            .files
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        Ok(files
+            .into_iter()
+            .filter(|f| f.content.len() <= max_bytes)
+            .filter(|f| {
+                paths.contains(&f.path.as_str())
+                    || dirs.iter().any(|d| {
+                        f.path
+                            .strip_prefix(&format!("{d}/"))
+                            .is_some_and(|rest| !rest.contains('/'))
+                    })
+            })
+            .collect())
     }
 
     async fn add_detached_worktree(
@@ -1541,6 +1804,51 @@ impl BaseAdvisor for FakeBaseAdvisor {
             Ok(BaseSuggestion {
                 base: ctx.default_branch.clone(),
                 reason: "the default branch".to_string(),
+            })
+        })
+    }
+}
+
+/// A `DraftWriter` that answers with a set draft (default: a title naming what was asked)
+/// or error, and records every request, its guidance and profile.
+#[derive(Default)]
+pub struct FakeDraftWriter {
+    answer: Mutex<Option<Result<Draft, PortError>>>,
+    asked: Mutex<Vec<(DraftRequest, Vec<ReviewGuide>, AgentProfile)>>,
+}
+
+impl FakeDraftWriter {
+    pub fn answer(&self, title: &str, body: &str) {
+        *self.answer.lock().unwrap() = Some(Ok(Draft {
+            title: title.to_string(),
+            body: body.to_string(),
+        }));
+    }
+    pub fn fail(&self, error: PortError) {
+        *self.answer.lock().unwrap() = Some(Err(error));
+    }
+    /// Every request, with its guidance files and profile, in order.
+    pub fn asked(&self) -> Vec<(DraftRequest, Vec<ReviewGuide>, AgentProfile)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl DraftWriter for FakeDraftWriter {
+    async fn write_draft(
+        &self,
+        request: &DraftRequest,
+        guidance: &[ReviewGuide],
+        profile: &AgentProfile,
+    ) -> Result<Draft, PortError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((request.clone(), guidance.to_vec(), profile.clone()));
+        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+            Ok(Draft {
+                title: format!("A generated {}", request.what()),
+                body: "Generated body.".to_string(),
             })
         })
     }

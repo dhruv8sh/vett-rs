@@ -1,5 +1,6 @@
 //! Typed client for the trd daemon's Unix-socket API.
 
+mod authoring;
 mod error;
 mod forge;
 mod reviews;

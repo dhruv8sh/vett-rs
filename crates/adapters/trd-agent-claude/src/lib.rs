@@ -10,9 +10,11 @@
 //! header go to the review log.
 
 mod advise;
+mod author;
 mod diff;
 
 pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
+pub use author::{AUTHOR_TIMEOUT, draft_text_schema};
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -71,6 +73,7 @@ pub struct ClaudeReviewAgent {
     binary: PathBuf,
     diff_timeout: Duration,
     advise_timeout: Duration,
+    author_timeout: Duration,
     user_settings: bool,
 }
 
@@ -80,6 +83,7 @@ impl ClaudeReviewAgent {
             binary,
             diff_timeout: DIFF_TIMEOUT,
             advise_timeout: ADVISE_TIMEOUT,
+            author_timeout: AUTHOR_TIMEOUT,
             user_settings: false,
         }
     }

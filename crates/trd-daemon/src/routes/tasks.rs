@@ -95,7 +95,7 @@ pub async fn suggest_base(
 }
 
 /// `project` (a selector), else the project containing `cwd`.
-async fn target_project(
+pub(crate) async fn target_project(
     s: &AppState,
     project: Option<&str>,
     cwd: Option<&str>,
@@ -161,7 +161,7 @@ pub async fn launched(
     one(&s, &task).await.map(Json)
 }
 
-async fn project_filter(
+pub(crate) async fn project_filter(
     s: &AppState,
     selector: Option<&str>,
 ) -> Result<Option<ProjectId>, ApiError> {
@@ -171,7 +171,7 @@ async fn project_filter(
     }
 }
 
-async fn one(s: &AppState, task: &Task) -> Result<TaskDto, ApiError> {
+pub(crate) async fn one(s: &AppState, task: &Task) -> Result<TaskDto, ApiError> {
     Ok(dtos(s, std::slice::from_ref(task)).await?.remove(0))
 }
 

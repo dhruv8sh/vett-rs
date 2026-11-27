@@ -14,7 +14,7 @@ use trd_daemon::state::{AppState, Ports};
 use trd_paths::Paths;
 use trd_testkit::builders::{pr, repo_info};
 use trd_testkit::fakes::{
-    FakeBaseAdvisor, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock,
+    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock,
     MemStore, SeqIds,
 };
 
@@ -28,6 +28,7 @@ pub struct Harness {
     pub runner: Arc<FakeRunner>,
     pub agent: Arc<FakeReviewAgent>,
     pub advisor: Arc<FakeBaseAdvisor>,
+    pub writer: Arc<FakeDraftWriter>,
 }
 
 pub fn harness() -> Harness {
@@ -45,10 +46,12 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let home = tempfile::tempdir().unwrap();
     let agent = Arc::new(FakeReviewAgent::default());
     let advisor = Arc::new(FakeBaseAdvisor::default());
+    let writer = Arc::new(FakeDraftWriter::default());
     let locator = locator.unwrap_or_else(|| {
         Arc::new(FixedAgents {
             review: agent.clone(),
             advisor: advisor.clone(),
+            writer: writer.clone(),
         })
     });
     let forge = Arc::new(FakeForge::with_user("octocat"));
@@ -80,6 +83,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         runner,
         agent,
         advisor,
+        writer,
     }
 }
 

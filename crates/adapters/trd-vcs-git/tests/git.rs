@@ -615,3 +615,187 @@ async fn a_base_only_on_origin_starts_from_the_remote_branch() {
         git_out(&root, &["rev-parse", "refs/remotes/origin/release/2.1"])
     );
 }
+
+fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
+    if let Some(parent) = Path::new(name).parent() {
+        std::fs::create_dir_all(dir.join(parent)).unwrap();
+    }
+    std::fs::write(dir.join(name), content).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", message]);
+}
+
+/// `repo()` whose GitHub origin is really a local bare repository (via `insteadOf`, so the
+/// configured URL still names acme/widget), with `main` pushed to it.
+fn repo_with_remote() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (tmp, root) = repo();
+    let bare = root.parent().unwrap().join("remote.git");
+    let ok = Command::new("git")
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(&bare)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let key = format!("url.{}.insteadOf", bare.display());
+    git(&root, &["config", &key, "git@github.com:acme/widget.git"]);
+    git(&root, &["push", "-q", "origin", "main"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    (tmp, root, bare)
+}
+
+
+#[tokio::test]
+async fn compare_counts_commits_ahead_of_the_remote_base_and_caps_the_diff() {
+    let (_tmp, root, _bare) = repo_with_remote();
+    let vcs = GitVcs::new("git");
+    git(&root, &["checkout", "-q", "-b", "trd/fix"]);
+    commit_file(&root, "src/a.rs", &"x\n".repeat(500), "Add a\n\nWith a body.");
+    commit_file(&root, "src/b.rs", "b\n", "Add b");
+    let c = vcs
+        .compare(&root, &widget(), "main", "trd/fix", 100_000)
+        .await
+        .unwrap();
+    assert_eq!(c.ahead, 2);
+    assert_eq!(c.commits, ["Add a\n\nWith a body.", "Add b"]);
+    assert!(c.stat.contains("src/a.rs"), "{}", c.stat);
+    assert!(c.diff.contains("+++ b/src/b.rs"));
+    assert!(!c.diff_truncated);
+    let c = vcs
+        .compare(&root, &widget(), "main", "trd/fix", 200)
+        .await
+        .unwrap();
+    assert!(c.diff_truncated && c.diff.len() <= 200);
+    // The local main moved on, but the remote-tracking one is the base.
+    git(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "local.txt", "l\n", "local only");
+    let c = vcs
+        .compare(&root, &widget(), "main", "trd/fix", 1000)
+        .await
+        .unwrap();
+    assert_eq!(c.ahead, 2);
+    let none = vcs
+        .compare(&root, &widget(), "trd/fix", "trd/fix", 1000)
+        .await
+        .unwrap();
+    assert_eq!(none.ahead, 0);
+}
+
+#[tokio::test]
+async fn compare_reports_missing_branches_and_bad_names() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let e = vcs
+        .compare(&root, &widget(), "main", "trd/nope", 10)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::NotFound);
+    let e = vcs
+        .compare(&root, &widget(), "nope", "main", 10)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::NotFound);
+    let e = vcs
+        .compare(&root, &widget(), "--upload-pack=x", "main", 10)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::Invalid);
+}
+
+#[tokio::test]
+async fn push_sets_upstream_and_a_diverged_remote_is_a_conflict_never_forced() {
+    let (tmp, root, bare) = repo_with_remote();
+    let vcs = GitVcs::new("git");
+    git(&root, &["checkout", "-q", "-b", "trd/fix"]);
+    commit_file(&root, "f.txt", "1\n", "one");
+    assert_eq!(
+        vcs.push_branch(&root, &widget(), "trd/fix").await.unwrap(),
+        "origin"
+    );
+    let upstream = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "--abbrev-ref", "trd/fix@{upstream}"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin/trd/fix");
+    // Someone else pushes to the branch; the local one diverges.
+    let other = tmp.path().join("other");
+    let ok = Command::new("git")
+        .args(["clone", "-q", "-b", "trd/fix"])
+        .arg(&bare)
+        .arg(&other)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    commit_file(&other, "g.txt", "2\n", "theirs");
+    git(&other, &["push", "-q", "origin", "trd/fix"]);
+    commit_file(&root, "h.txt", "3\n", "mine");
+    let e = vcs.push_branch(&root, &widget(), "trd/fix").await.unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::Conflict, "{e}");
+    // The remote still has their commit.
+    let log = Command::new("git")
+        .arg("-C")
+        .arg(&bare)
+        .args(["log", "--format=%s", "-1", "trd/fix"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "theirs");
+    let e = vcs.push_branch(&root, &widget(), "trd/none").await.unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::NotFound);
+}
+
+#[test]
+fn push_failures_are_classified() {
+    use trd_vcs_git::classify_push_failure;
+    let k = |s: &str| classify_push_failure("b", s).kind;
+    assert_eq!(
+        k("! [rejected]        b -> b (non-fast-forward)\nerror: failed to push some refs"),
+        PortErrorKind::Conflict
+    );
+    assert_eq!(k("! [remote rejected] b -> b (pre-receive hook declined)"), PortErrorKind::Conflict);
+    assert_eq!(k("fatal: Authentication failed for 'https://github.com/a/b'"), PortErrorKind::Auth);
+    assert_eq!(k("fatal: unable to access 'https://github.com/': Could not resolve host"), PortErrorKind::Unavailable);
+    assert_eq!(k("weird"), PortErrorKind::Internal);
+}
+
+#[tokio::test]
+async fn files_at_reads_the_base_commit_not_the_checkout() {
+    let (_tmp, root, _bare) = repo_with_remote();
+    let vcs = GitVcs::new("git");
+    commit_file(&root, ".github/pull_request_template.md", "base template\n", "tpl");
+    commit_file(&root, ".github/ISSUE_TEMPLATE/bug.md", "bug\n", "issue tpl");
+    commit_file(&root, ".github/ISSUE_TEMPLATE/deep/x.md", "deep\n", "deep");
+    commit_file(&root, ".github/ISSUE_TEMPLATE/big.md", &"b".repeat(5000), "big");
+    git(&root, &["push", "-q", "origin", "main"]);
+    // Changed afterwards, only locally and in the working tree.
+    commit_file(&root, ".github/pull_request_template.md", "local\n", "local");
+    std::fs::write(root.join(".github/pull_request_template.md"), "dirty\n").unwrap();
+    git(&root, &["fetch", "-q", "origin"]);
+    let files = vcs
+        .files_at(
+            &root,
+            &widget(),
+            "main",
+            &[".github/pull_request_template.md", "missing.md"],
+            &[".github/ISSUE_TEMPLATE"],
+            1000,
+        )
+        .await
+        .unwrap();
+    let got: Vec<(&str, &str)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.content.as_str()))
+        .collect();
+    assert!(got.contains(&(".github/pull_request_template.md", "base template\n")), "{got:?}");
+    assert!(got.contains(&(".github/ISSUE_TEMPLATE/bug.md", "bug\n")), "{got:?}");
+    assert_eq!(got.len(), 2, "no deep, big or missing files: {got:?}");
+    let none = vcs
+        .files_at(&root, &widget(), "nope", &["README.md"], &[], 1000)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}

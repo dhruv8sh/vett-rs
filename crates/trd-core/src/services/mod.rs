@@ -1,3 +1,4 @@
+pub mod authoring;
 pub mod base;
 pub mod boards;
 pub mod builds;

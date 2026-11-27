@@ -10,6 +10,7 @@ use trd_core::event::Event;
 use trd_core::ports::{
     BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
+use trd_core::services::authoring::AuthoringService;
 use trd_core::services::base::BaseService;
 use trd_core::services::builds::{BuildService, Pumped};
 use trd_core::services::events::EventLog;
@@ -48,6 +49,7 @@ pub struct Inner {
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
     pub base: BaseService,
+    pub authoring: AuthoringService,
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
     pub settings: Arc<SettingsService>,
@@ -159,6 +161,17 @@ impl AppState {
 
         let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
         let settings = settings_service(&ports, guides.clone(), &config)?;
+        let authoring = AuthoringService::new(
+            ports.store.clone(),
+            ports.tasks.clone(),
+            ports.forge.clone(),
+            ports.vcs.clone(),
+            guides.clone(),
+            settings.clone(),
+            ports.clock.clone(),
+            events.clone(),
+        )
+        .with_board_prefs(boards.clone());
         let reviews = Arc::new(
             ReviewService::new(
                 ports.reviews.clone(),
@@ -185,6 +198,7 @@ impl AppState {
             worktrees,
             tasks,
             base,
+            authoring,
             builds,
             reviews,
             settings,

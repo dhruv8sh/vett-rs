@@ -1,6 +1,6 @@
 //! Argument vectors for the `gh` subcommands the adapter runs.
 
-use trd_core::forge::{ItemKind, LabelEdit, ListQuery, StateFilter};
+use trd_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFilter};
 use trd_core::project::RepoSlug;
 use trd_core::review::PostReview;
 
@@ -262,4 +262,111 @@ pub fn edit_labels_args(
         args.extend(["--remove-label".into(), name.clone()]);
     }
     args
+}
+
+/// The open pull request whose head is `head`.
+pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "list".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--head={head}"),
+        "--state".into(),
+        "open".into(),
+        "--json".into(),
+        "number,url".into(),
+        "--limit".into(),
+        "1".into(),
+    ]
+}
+
+/// `gh pr create`; the body is sent on stdin (`--body-file -`). Values are joined to their
+/// flags (`--title=…`), so one starting with `-` is never read as a flag.
+pub fn create_pr_args(repo: &RepoSlug, pr: &NewPr) -> Vec<String> {
+    let mut args = vec![
+        "pr".into(),
+        "create".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--base={}", pr.base),
+        format!("--head={}", pr.head),
+        format!("--title={}", pr.title),
+        "--body-file".into(),
+        "-".into(),
+    ];
+    if pr.draft {
+        args.push("--draft".into());
+    }
+    args
+}
+
+/// `gh issue create`; the body is sent on stdin. `gh` splits `--label` values on commas,
+/// so callers must refuse label names containing one.
+pub fn create_issue_args(repo: &RepoSlug, issue: &NewIssue) -> Vec<String> {
+    let mut args = vec![
+        "issue".into(),
+        "create".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--title={}", issue.title),
+        "--body-file".into(),
+        "-".into(),
+    ];
+    if let Some(m) = &issue.milestone {
+        args.push(format!("--milestone={m}"));
+    }
+    for l in &issue.labels {
+        args.push(format!("--label={l}"));
+    }
+    args
+}
+
+/// The fragment of [`BOARDS_QUERY`]: a board with its id, owner and Status field options.
+pub const BOARD_FRAGMENT: &str = "fragment F on ProjectV2 { id number title owner { ... on Organization { login } ... on User { login } } field(name: \"Status\") { ... on ProjectV2SingleSelectField { id options { id name } } } }";
+
+/// The boards linked to the repository and those of its owner, each with its Status field.
+pub fn boards_query() -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ projectsV2(first: 50) {{ nodes {{ ...F }} }} }} repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectsV2(first: 100) {{ nodes {{ ...F }} }} }} }} }} {BOARD_FRAGMENT}"
+    )
+}
+
+/// One GraphQL query for the boards [`boards_query`] lists.
+pub fn boards_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", boards_query()),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+/// Adds the item at `url` to board `number` of `owner`; prints the new item as JSON.
+pub fn item_add_args(number: u64, owner: &str, url: &str) -> Vec<String> {
+    vec![
+        "project".into(),
+        "item-add".into(),
+        number.to_string(),
+        format!("--owner={owner}"),
+        format!("--url={url}"),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+/// Sets the single-select field `field` of board item `item` to option `option`.
+pub fn item_edit_args(item: &str, project: &str, field: &str, option: &str) -> Vec<String> {
+    vec![
+        "project".into(),
+        "item-edit".into(),
+        format!("--id={item}"),
+        format!("--project-id={project}"),
+        format!("--field-id={field}"),
+        format!("--single-select-option-id={option}"),
+    ]
 }

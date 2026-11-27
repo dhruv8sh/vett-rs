@@ -219,6 +219,7 @@ async fn tasks_round_trip<S: Store + TaskStore>(store: &S) {
     a.status = TaskStatus::Claimed;
     a.owner = Some(TaskOwner::Agent);
     a.owned_paths.clear();
+    a.pr_number = Some(42);
     a.updated_at = ts("2026-11-26T14:00:00Z");
     assert!(store.update_task(&a).await.unwrap());
     assert_eq!(store.get_task(a.id).await.unwrap(), Some(a.clone()));

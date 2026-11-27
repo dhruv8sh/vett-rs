@@ -126,6 +126,10 @@ INSERT INTO settings (scope, key, value)
 DROP TABLE project_settings;
 ALTER TABLE reviews ADD COLUMN model TEXT;
 ",
+    // The pull request trd opened for a task's branch.
+    r"
+ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
+",
 ];
 
 const PROJECT_COLUMNS: &str = "id, name, root, owner, repo, default_branch, registered_at";
@@ -473,9 +477,9 @@ impl Store for SqliteStore {
 }
 
 const TASK_COLUMNS: &str = "id, project_id, name, slug, kind, owner, branch, base, worktree, \
-                            owned_paths, status, created_at, updated_at";
+                            owned_paths, status, created_at, updated_at, pr_number";
 
-struct RawTask([String; 13], Option<String>);
+struct RawTask([String; 13], Option<String>, Option<i64>);
 
 fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
     Ok(RawTask(
@@ -495,6 +499,7 @@ fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
             row.get(12)?,
         ],
         row.get(5)?,
+        row.get(13)?,
     ))
 }
 
@@ -517,6 +522,7 @@ impl RawTask {
                 updated,
             ],
             owner,
+            pr_number,
         ) = self;
         Ok(Task {
             id: id.parse::<TaskId>().map_err(corrupt)?,
@@ -534,6 +540,10 @@ impl RawTask {
             owned_paths: serde_json::from_str(&paths_json).map_err(corrupt)?,
             status: TaskStatus::parse(&status)
                 .ok_or_else(|| corrupt(format!("task status {status}")))?,
+            pr_number: pr_number
+                .map(u64::try_from)
+                .transpose()
+                .map_err(corrupt)?,
             created_at: created.parse::<Timestamp>().map_err(corrupt)?,
             updated_at: updated.parse::<Timestamp>().map_err(corrupt)?,
         })
@@ -555,7 +565,7 @@ impl TaskStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO tasks ({TASK_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
                 ),
                 params![
                     t.id.to_string(),
@@ -571,6 +581,7 @@ impl TaskStore for SqliteStore {
                     t.status.as_str(),
                     t.created_at.to_string(),
                     t.updated_at.to_string(),
+                    t.pr_number.map(i64::try_from).transpose().map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -584,7 +595,7 @@ impl TaskStore for SqliteStore {
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE tasks SET kind = ?2, owner = ?3, owned_paths = ?4, status = ?5, \
-                 updated_at = ?6 WHERE id = ?1",
+                 updated_at = ?6, pr_number = ?7 WHERE id = ?1",
                 params![
                     t.id.to_string(),
                     t.kind.as_str(),
@@ -592,6 +603,7 @@ impl TaskStore for SqliteStore {
                     json_text(&t.owned_paths)?,
                     t.status.as_str(),
                     t.updated_at.to_string(),
+                    t.pr_number.map(i64::try_from).transpose().map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?

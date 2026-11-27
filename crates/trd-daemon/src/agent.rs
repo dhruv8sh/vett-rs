@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use trd_agent_claude::ClaudeReviewAgent;
 use trd_core::error::{PortError, PortErrorKind};
-use trd_core::ports::{BaseAdvisor, ReviewAgent};
+use trd_core::ports::{BaseAdvisor, DraftWriter, ReviewAgent};
 use trd_core::review::{ReviewSpec, StartedReview};
 
 /// Finds the agent to run a review with.
@@ -16,6 +16,11 @@ pub trait AgentLocator: Send + Sync {
     fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError>;
     /// The agent that suggests base branches, or why there is none. None by default.
     fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Err(missing_claude(None))
+    }
+    /// The agent that writes pull request and issue texts, or why there is none. None by
+    /// default.
+    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
         Err(missing_claude(None))
     }
 }
@@ -29,10 +34,11 @@ impl AgentLocator for FixedAgent {
     }
 }
 
-/// Fixed agents for reviews and for base suggestions (tests).
+/// Fixed agents for reviews, base suggestions and texts (tests).
 pub struct FixedAgents {
     pub review: Arc<dyn ReviewAgent>,
     pub advisor: Arc<dyn BaseAdvisor>,
+    pub writer: Arc<dyn DraftWriter>,
 }
 
 impl AgentLocator for FixedAgents {
@@ -41,6 +47,9 @@ impl AgentLocator for FixedAgents {
     }
     fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
         Ok(self.advisor.clone())
+    }
+    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
+        Ok(self.writer.clone())
     }
 }
 
@@ -52,6 +61,9 @@ impl AgentLocator for MissingAgent {
         Err(self.0.clone())
     }
     fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Err(self.0.clone())
+    }
+    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
         Err(self.0.clone())
     }
 }
@@ -69,6 +81,9 @@ impl AgentLocator for ClaudeLocator {
         Ok(Arc::new(self.claude()?))
     }
     fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Ok(Arc::new(self.claude()?))
+    }
+    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
         Ok(Arc::new(self.claude()?))
     }
 }

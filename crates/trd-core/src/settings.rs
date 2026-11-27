@@ -331,11 +331,11 @@ pub const SETTINGS: &[SettingDef] = &[
     ),
     files(
         "context.pr_create",
-        "Files for making pull requests (stored for a later version)",
+        "Files that guide the agent writing pull request titles and bodies (from your clone)",
     ),
     files(
         "context.issue_create",
-        "Files for making issues (stored for a later version)",
+        "Files that guide the agent writing issue titles and bodies (from your clone)",
     ),
     files(
         "context.launch",
@@ -395,14 +395,14 @@ pub const SETTINGS: &[SettingDef] = &[
         Toggles,
         Kind::Bool,
         DefaultValue::Bool(false),
-        "Open an issue trd creates in the browser (stored for a later version)"
+        "Open an issue trd creates in the browser"
     ),
     def!(
         "open_in_browser.on_create_pr",
         Toggles,
         Kind::Bool,
         DefaultValue::Bool(false),
-        "Open a pull request trd creates in the browser (stored for a later version)"
+        "Open a pull request trd creates in the browser"
     ),
     def!(
         "open_in_browser.after_review_post",

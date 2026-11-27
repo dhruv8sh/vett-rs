@@ -310,6 +310,27 @@ After each agent turn, the daemon diffs the worktree against the task's base. A 
   - If the PR head moved since the draft, posting is refused unless `--allow-stale`.
 - **Draft/ready:** `trd pr draft|ready <pr>` and TUI actions use `gh pr ready [--undo]`.
 
+### 9.1 Authored pull requests and issues
+
+Authoring is deliberately a two-step operation: a **draft** is read-only and returns editable
+GitHub Markdown; **create** is the explicit remote side effect. This is shared infrastructure
+for task completion, review findings, and later workflows.
+
+- `POST /v1/tasks/{key}/pr/draft` checks that the task is live and has commits ahead of its
+  base, then returns a title/body. The configured `agent.pr_issue` profile writes only fields
+  the caller did not supply. Its input is the diff/stat, bounded commits, an issue inferred from
+  a leading task number when available, one PR template, and `context.pr_create` guidance.
+- `POST /v1/tasks/{key}/pr` rechecks the branch, refuses an already-open head, pushes without
+  force, opens the PR, records its number on the task, and emits `pr.created`. Milestone/label
+  failures after creation are response warnings, not a failed creation.
+- `POST /v1/issues/draft` turns either a rough description or one numbered review finding into
+  editable text, using issue templates and `context.issue_create` guidance. `POST /v1/issues`
+  validates existing milestones, labels, and configured-board Status before it creates an issue
+  and emits `issue.created`; a subsequent board-add failure is reported in the successful result.
+- Agent input from repositories is untrusted. The one-shot writer runs without tools, MCP,
+  slash commands, or a checkout, and returns schema-validated JSON. The full contract and
+  completion plan are in `2026-11-28-trd-authoring-design.md` and its paired plan.
+
 ## 10. Admin panel, collaborators, GitHub Project boards
 
 - **Collaborator roster:**

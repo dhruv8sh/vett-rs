@@ -220,6 +220,7 @@ pub fn task(
         worktree: t.worktree.display().to_string(),
         owned_paths: t.owned_paths.clone(),
         status: t.status.as_str().to_string(),
+        pr_number: t.pr_number,
         created_at: t.created_at.to_string(),
         updated_at: t.updated_at.to_string(),
     }

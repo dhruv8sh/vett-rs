@@ -8,13 +8,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::Timestamp;
+use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, ProjectItem,
-    PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
+    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -148,6 +149,25 @@ pub trait Forge: Send + Sync {
         number: u64,
         edit: &LabelEdit,
     ) -> Result<(), PortError>;
+    /// The open pull request whose head is branch `head` of `repo`, if any.
+    async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError>;
+    /// Opens a pull request. `Conflict` when one already exists for the head (its URL is
+    /// the hint, when the forge says it).
+    async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError>;
+    /// Creates an issue (with an existing milestone and labels only).
+    async fn create_issue(&self, repo: &RepoSlug, issue: &NewIssue) -> Result<Created, PortError>;
+    /// The board `board` of `repo`'s owner (or of the repository) and its Status options.
+    /// `NotFound` when there is no such board.
+    async fn board(&self, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError>;
+    /// Adds the issue or pull request at `url` to `board` and, with `status`, sets its
+    /// Status field to that option (which must exist).
+    async fn add_to_board(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+        url: &str,
+        status: Option<&str>,
+    ) -> Result<(), PortError>;
 }
 
 #[async_trait]
@@ -205,13 +225,48 @@ pub trait Vcs: Send + Sync {
         path: &Path,
         rev: &str,
     ) -> Result<(), PortError>;
+    /// Compares local branch `branch` with `base`: the remote-tracking branch of the remote
+    /// whose URL names `repo` (`origin` when none does) when it exists, else the local
+    /// branch `base`. The diff is cut to `max_diff` bytes. `NotFound` when either is
+    /// missing.
+    async fn compare(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        base: &str,
+        branch: &str,
+        max_diff: usize,
+    ) -> Result<Comparison, PortError>;
+    /// Pushes local branch `branch` to the branch of the same name on the remote whose URL
+    /// names `repo` (`origin` when none does), setting it as upstream. Never forces:
+    /// `Conflict` when the remote rejects it. Returns the remote's name.
+    async fn push_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<String, PortError>;
+    /// Files at the tip of `branch` (resolved like `compare`'s base): each of `paths` that
+    /// exists and the files directly in each of `dirs`, read from git's object store (never
+    /// a checkout). Files that are not UTF-8 or larger than `max_bytes` are skipped; so is
+    /// everything when `branch` does not resolve.
+    async fn files_at(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+        paths: &[&str],
+        dirs: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<RepoFile>, PortError>;
 }
 
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// `Conflict` when the id, or the slug within the project, is already used.
     async fn insert_task(&self, task: &Task) -> Result<(), PortError>;
-    /// Replaces the mutable fields of the task with `task.id`. Returns whether it existed.
+    /// Replaces the mutable fields of the task with `task.id` (kind, owner, owned paths,
+    /// status, `pr_number`, `updated_at`). Returns whether it existed.
     async fn update_task(&self, task: &Task) -> Result<bool, PortError>;
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
@@ -282,4 +337,18 @@ pub trait BaseAdvisor: Send + Sync {
         ctx: &BaseContext,
         profile: &AgentProfile,
     ) -> Result<BaseSuggestion, PortError>;
+}
+
+/// Writes the title and body of a pull request or an issue with an agent.
+#[async_trait]
+pub trait DraftWriter: Send + Sync {
+    /// The agent's draft, unchecked: callers clean it with `authoring::clean_draft`.
+    /// `guidance` are the user's context files (trusted configuration), `request` the
+    /// untrusted data. `Missing` when the agent is not installed.
+    async fn write_draft(
+        &self,
+        request: &DraftRequest,
+        guidance: &[ReviewGuide],
+        profile: &AgentProfile,
+    ) -> Result<Draft, PortError>;
 }

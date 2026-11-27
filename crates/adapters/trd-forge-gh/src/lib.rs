@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit, LinkedPr, ListQuery, Milestone,
-    ProjectItem, PullRequest, StateFilter,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest, StateFilter,
 };
 use trd_core::ports::Forge;
 use trd_core::project::RepoSlug;
@@ -228,6 +228,131 @@ impl Forge for GhForge {
             .await?;
         Ok(())
     }
+
+    async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {
+        let json = self.gh(args::pr_for_head_args(repo, head)).await?;
+        parse::parse_pr_for_head(&json)
+    }
+
+    async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError> {
+        let out = self
+            .create(args::create_pr_args(repo, pr), &pr.body, repo, "pull request")
+            .await?;
+        if !out.success() {
+            if let Some(url) = parse::already_exists_url(&out.stderr) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("a pull request for {} already exists: {url}", pr.head),
+                )
+                .with_hint(url));
+            }
+            return Err(self.create_failure(&out, repo, "pull request"));
+        }
+        parse::parse_created(&out.stdout, ItemKind::Pr)
+    }
+
+    async fn create_issue(&self, repo: &RepoSlug, issue: &NewIssue) -> Result<Created, PortError> {
+        if let Some(name) = issue.labels.iter().find(|n| n.contains(',')) {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("cannot add label `{name}`: gh splits label names on commas"),
+            ));
+        }
+        let out = self
+            .create(args::create_issue_args(repo, issue), &issue.body, repo, "issue")
+            .await?;
+        if !out.success() {
+            return Err(self.create_failure(&out, repo, "issue"));
+        }
+        parse::parse_created(&out.stdout, ItemKind::Issue)
+    }
+
+    async fn board(&self, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError> {
+        let json = self.gh(args::boards_args(repo)).await?;
+        Ok(parse::parse_board(&json, repo, board)?.info)
+    }
+
+    async fn add_to_board(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+        url: &str,
+        status: Option<&str>,
+    ) -> Result<(), PortError> {
+        let json = self.gh(args::boards_args(repo)).await?;
+        let detail = parse::parse_board(&json, repo, board)?;
+        // Checked before the item is added, so a bad Status adds nothing.
+        let option = match status {
+            None => None,
+            Some(wanted) => {
+                let Some((field, options)) = &detail.status_field else {
+                    return Err(PortError::new(
+                        PortErrorKind::Invalid,
+                        format!("board {} has no Status field", detail.info.title),
+                    ));
+                };
+                let Some((option, _)) = options.iter().find(|(_, n)| n == wanted) else {
+                    return Err(PortError::new(
+                        PortErrorKind::Invalid,
+                        format!("board {} has no Status `{wanted}`", detail.info.title),
+                    ));
+                };
+                Some((field.clone(), option.clone()))
+            }
+        };
+        let added = self
+            .gh(args::item_add_args(detail.info.number, &detail.info.owner, url))
+            .await?;
+        let item = parse::parse_item_add(&added)?;
+        if let Some((field, option)) = option {
+            self.gh(args::item_edit_args(&item, &detail.id, &field, &option))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl GhForge {
+    /// Runs a creating `gh` command with `body` on stdin. A timeout while it may have been
+    /// sent is reported as maybe created.
+    async fn create(
+        &self,
+        args: Vec<String>,
+        body: &str,
+        repo: &RepoSlug,
+        what: &str,
+    ) -> Result<trd_proc::ProcOutput, PortError> {
+        let cmd = Cmd::new(&self.bin)
+            .args(args)
+            .stdin(body.as_bytes().to_vec())
+            .timeout(self.post_timeout)
+            .missing_hint(MISSING_HINT);
+        match cmd.output().await {
+            Ok(out) => Ok(out),
+            Err(e) if e.kind == PortErrorKind::Unavailable => {
+                Err(maybe_created(repo, what, &e.message))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn create_failure(&self, out: &trd_proc::ProcOutput, repo: &RepoSlug, what: &str) -> PortError {
+        if parse::post_may_have_succeeded(&out.stderr) {
+            return maybe_created(repo, what, out.stderr.trim());
+        }
+        parse::classify_output_failure(&out.stderr, &out.stdout)
+    }
+}
+
+/// An error for a creation whose outcome is unknown (kind `Unavailable`).
+fn maybe_created(repo: &RepoSlug, what: &str, cause: &str) -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        format!("the {what} may already be created on GitHub ({cause})"),
+    )
+    .with_hint(format!(
+        "check https://github.com/{repo} before trying again"
+    ))
 }
 
 /// An error for a post whose outcome is unknown. Kind `Unavailable`; the message starts

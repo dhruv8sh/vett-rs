@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use trd_core::authoring::{self, Comparison, MAX_COMMITS, RepoFile};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ids::ReviewId;
 use trd_core::ports::Vcs;
@@ -18,6 +19,8 @@ use trd_proc::{Cmd, ProcOutput};
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Checking out a large repository for a review can take a while.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Diffing a large branch can take a while.
+const DIFF_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MISSING_HINT: &str = "install git from https://git-scm.com/downloads";
 
@@ -117,6 +120,46 @@ impl GitVcs {
             }
         }
         Ok("origin".to_string())
+    }
+
+    /// `branch` as a full ref: the remote-tracking branch of the remote that names `repo`
+    /// when it exists, else the local branch; `None` when neither does.
+    async fn tracking_or_local(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<Option<String>, PortError> {
+        check_branch_name(self, root, branch).await?;
+        let remote = self.remote_for(root, repo).await?;
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        if self.resolves(root, &tracking).await? {
+            return Ok(Some(tracking));
+        }
+        let local = format!("refs/heads/{branch}");
+        if self.resolves(root, &local).await? {
+            return Ok(Some(local));
+        }
+        Ok(None)
+    }
+
+    /// Runs git and returns its stdout, or an `Internal` error naming `what`.
+    async fn stdout(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+        what: &str,
+    ) -> Result<String, PortError> {
+        let out = self.git_timeout(root, args, timeout).await?;
+        if out.success() {
+            Ok(out.stdout)
+        } else {
+            Err(PortError::internal(format!(
+                "{what} failed: {}",
+                out.stderr.trim()
+            )))
+        }
     }
 
     async fn resolve_commit(&self, root: &Path, name: &str) -> Result<String, PortError> {
@@ -490,6 +533,171 @@ impl Vcs for GitVcs {
         }
     }
 
+    async fn compare(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        base: &str,
+        branch: &str,
+        max_diff: usize,
+    ) -> Result<Comparison, PortError> {
+        let Some(base_ref) = self.tracking_or_local(root, repo, base).await? else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("base branch `{base}` does not exist"),
+            )
+            .with_hint("fetch it (`git fetch`), or pick another base"));
+        };
+        check_branch_name(self, root, branch).await?;
+        let head_ref = format!("refs/heads/{branch}");
+        if !self.resolves(root, &head_ref).await? {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("branch `{branch}` does not exist"),
+            ));
+        }
+        let base_rev = self.resolve_commit(root, &base_ref).await?;
+        let range = format!("{base_ref}..{head_ref}");
+        let count = self
+            .stdout(root, &["rev-list", "--count", &range], DIFF_TIMEOUT, "git rev-list")
+            .await?;
+        let ahead = count.trim().parse().unwrap_or(0);
+        let merge_base = self
+            .git(root, &["merge-base", &base_ref, &head_ref])
+            .await?;
+        let from = if merge_base.success() {
+            merge_base.stdout.trim().to_string()
+        } else {
+            base_rev.clone()
+        };
+        let diff_args = |stat: bool| {
+            let mut a = vec![
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+            ];
+            if stat {
+                a.push("--stat=120");
+            }
+            a
+        };
+        let mut args = diff_args(true);
+        args.extend([from.as_str(), head_ref.as_str()]);
+        let stat = self.stdout(root, &args, DIFF_TIMEOUT, "git diff --stat").await?;
+        let mut args = diff_args(false);
+        args.extend([from.as_str(), head_ref.as_str()]);
+        let diff = self.stdout(root, &args, DIFF_TIMEOUT, "git diff").await?;
+        let (diff, diff_truncated) = authoring::cap_bytes(&diff, max_diff);
+        let max = format!("--max-count={MAX_COMMITS}");
+        let log = self
+            .stdout(
+                root,
+                &["log", "--no-color", &max, "--format=%B%x00", &range],
+                DIFF_TIMEOUT,
+                "git log",
+            )
+            .await?;
+        let mut commits: Vec<String> = log
+            .split('\0')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .collect();
+        commits.reverse();
+        Ok(Comparison {
+            base_rev,
+            ahead,
+            stat: stat.trim_end().to_string(),
+            diff,
+            diff_truncated,
+            commits,
+        })
+    }
+
+    async fn push_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<String, PortError> {
+        check_branch_name(self, root, branch).await?;
+        let local = format!("refs/heads/{branch}");
+        if !self.resolves(root, &local).await? {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("branch `{branch}` does not exist"),
+            ));
+        }
+        let remote = self.remote_for(root, repo).await?;
+        // No `+` in the refspec and no --force: a push that is not a fast-forward is refused.
+        let spec = format!("{local}:{local}");
+        let out = self
+            .git_timeout(
+                root,
+                &["push", "--porcelain", "--set-upstream", &remote, &spec],
+                FETCH_TIMEOUT,
+            )
+            .await?;
+        if out.success() {
+            Ok(remote)
+        } else {
+            let mut text = out.stderr.clone();
+            // --porcelain reports a rejected ref on stdout.
+            text.push('\n');
+            text.push_str(&out.stdout);
+            Err(classify_push_failure(branch, &text))
+        }
+    }
+
+    async fn files_at(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+        paths: &[&str],
+        dirs: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<RepoFile>, PortError> {
+        let Some(rev) = self.tracking_or_local(root, repo, branch).await? else {
+            return Ok(Vec::new());
+        };
+        let mut args = vec!["ls-tree", "-z", "--long", "--full-name", rev.as_str()];
+        let dir_specs: Vec<String> = dirs
+            .iter()
+            .map(|d| format!("{}/", d.trim_end_matches('/')))
+            .collect();
+        let specs: Vec<&str> = paths
+            .iter()
+            .copied()
+            .chain(dir_specs.iter().map(String::as_str))
+            .filter(|p| !p.is_empty() && !p.starts_with('-') && !p.starts_with(':'))
+            .collect();
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        args.extend(specs);
+        let listing = self
+            .stdout(root, &args, Duration::from_secs(15), "git ls-tree")
+            .await?;
+        let mut out = Vec::new();
+        for (oid, size, path) in parse_ls_tree(&listing) {
+            if usize::try_from(size).map_or(true, |s| s > max_bytes) {
+                continue;
+            }
+            let blob = self.git(root, &["cat-file", "blob", &oid]).await?;
+            if !blob.success() || blob.stdout.contains('\u{FFFD}') {
+                continue;
+            }
+            out.push(RepoFile {
+                path,
+                content: blob.stdout,
+            });
+        }
+        Ok(out)
+    }
+
     async fn add_detached_worktree(
         &self,
         root: &Path,
@@ -555,6 +763,70 @@ impl Vcs for GitVcs {
             )))
         }
     }
+}
+
+/// `Invalid` unless `branch` is a valid branch name that cannot be read as an option.
+async fn check_branch_name(git: &GitVcs, root: &Path, branch: &str) -> Result<(), PortError> {
+    let full = format!("refs/heads/{branch}");
+    if branch.starts_with('-') || !git.git(root, &["check-ref-format", &full]).await?.success() {
+        return Err(PortError::new(
+            PortErrorKind::Invalid,
+            format!("`{branch}` is not a valid branch name"),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps a failed `git push`'s stderr to an error. A rejection (the remote has commits the
+/// branch lacks, or a hook refused it) is `Conflict`.
+pub fn classify_push_failure(branch: &str, stderr: &str) -> PortError {
+    let text = stderr.trim();
+    let kind = if text.contains("[rejected]")
+        || text.contains("[remote rejected]")
+        || text.contains("non-fast-forward")
+        || text.contains("fetch first")
+        || text.contains("failed to push some refs")
+    {
+        PortErrorKind::Conflict
+    } else if text.contains("Authentication failed")
+        || text.contains("Permission denied")
+        || text.contains("could not read Username")
+        || text.contains("403")
+    {
+        PortErrorKind::Auth
+    } else if text.contains("Could not resolve host")
+        || text.contains("unable to access")
+        || text.contains("Connection")
+        || text.contains("timed out")
+    {
+        PortErrorKind::Unavailable
+    } else {
+        PortErrorKind::Internal
+    };
+    let detail = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("; ");
+    PortError::new(kind, format!("git push of {branch} failed: {detail}"))
+}
+
+/// The blobs of `git ls-tree -z --long` output: (object id, size, path). Symlinks,
+/// submodules and trees are left out.
+pub fn parse_ls_tree(text: &str) -> Vec<(String, u64, String)> {
+    text.split('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next()?;
+            let kind = parts.next()?;
+            let oid = parts.next()?;
+            let size = parts.next()?.parse().ok()?;
+            (kind == "blob" && (mode == "100644" || mode == "100755"))
+                .then(|| (oid.to_string(), size, path.to_string()))
+        })
+        .collect()
 }
 
 fn path_arg(path: &Path) -> Result<&str, PortError> {

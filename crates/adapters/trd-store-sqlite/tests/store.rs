@@ -163,6 +163,7 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
     conn.execute_batch(
         "DROP TABLE settings;
          ALTER TABLE reviews DROP COLUMN model;
+         ALTER TABLE tasks DROP COLUMN pr_number;
          CREATE TABLE project_settings (
             project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
             review_guide_mode TEXT NOT NULL, review_guide_path TEXT);
@@ -205,4 +206,35 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
         )
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Version 6 tasks have no pull request number; they migrate without one.
+#[tokio::test]
+async fn version_6_tasks_migrate_without_a_pull_request() {
+    use trd_core::ports::TaskStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trd.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN pr_number;
+         INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'widget', '/w',
+            'acme', 'widget', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO tasks (id, project_id, name, slug, kind, owner, branch, base, worktree,
+            owned_paths, status, created_at, updated_at)
+         VALUES ('0192aaaa-bbbb-7ccc-8ddd-0000000000a1', '0192aaaa-bbbb-7ccc-8ddd-000000000001',
+            'fix', 'fix', 'dev', NULL, 'trd/fix', 'main', '/wt/fix', '[]', 'planned',
+            '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z');
+         PRAGMA user_version = 6;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let tasks = store.list_tasks(None).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].pr_number, None);
+    let mut t = tasks[0].clone();
+    t.pr_number = Some(12);
+    assert!(store.update_task(&t).await.unwrap());
+    assert_eq!(store.get_task(t.id).await.unwrap().unwrap().pr_number, Some(12));
 }

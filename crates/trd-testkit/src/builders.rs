@@ -98,6 +98,7 @@ pub fn task(n: u128, project: &Project, slug: &str) -> trd_core::task::Task {
         worktree: PathBuf::from(format!("/data/worktrees/{}/{slug}", project.name)),
         owned_paths: Vec::new(),
         status: TaskStatus::Planned,
+        pr_number: None,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
     }

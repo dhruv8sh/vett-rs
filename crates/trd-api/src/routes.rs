@@ -100,6 +100,34 @@ pub fn task_launched(key: &str) -> String {
     format!("{}/launched", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_pr_draft`].
+pub const TASK_PR_DRAFT: &str = "/v1/tasks/{key}/pr/draft";
+/// axum route pattern; build concrete paths with [`task_pr`].
+pub const TASK_PR: &str = "/v1/tasks/{key}/pr";
+
+/// Drafts the task's pull request (`POST`; changes nothing).
+pub fn task_pr_draft(key: &str) -> String {
+    format!("{}/pr/draft", task(key))
+}
+
+/// Pushes the task's branch and opens its pull request (`POST`).
+pub fn task_pr(key: &str) -> String {
+    format!("{}/pr", task(key))
+}
+
+/// Creates an issue (`POST`).
+pub const ISSUES: &str = "/v1/issues";
+/// Drafts an issue (`POST`; changes nothing).
+pub const ISSUES_DRAFT: &str = "/v1/issues/draft";
+
+/// axum route pattern; build concrete paths with [`project_board`].
+pub const PROJECT_BOARD: &str = "/v1/projects/{selector}/board";
+
+/// The board a project's new issues go on, with its Status options (`GET`).
+pub fn project_board(selector: &str) -> String {
+    format!("{}/board", project(selector))
+}
+
 pub const BUILDS: &str = "/v1/builds";
 /// axum route pattern; build concrete paths with [`build`].
 pub const BUILD: &str = "/v1/builds/{key}";
