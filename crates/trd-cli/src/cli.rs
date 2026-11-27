@@ -313,6 +313,19 @@ impl BuildPriorityArg {
 
 const REVIEW_KEY_HELP: &str = "Review id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)";
 
+const REVIEW_KEYS_HELP: &str = "Review ids, or unique prefixes or suffixes of at least 4 characters (the 8-character short ids work); several are posted one after another";
+
+const POST_AFTER_HELP: &str = "\
+Several reviews (several ids, or --all) are previewed together, confirmed once and posted one
+after another; a failure skips that review and the rest are still posted. Ctrl-C stops before
+the next post (never during one).
+
+Exit code with several reviews: 0 when all were posted; else 7 if any may already be posted
+(ambiguous) or GitHub was unavailable; else the code of the first other error (e.g. 1, 5, 6);
+else 4 (stale or refused). 130 after Ctrl-C. With --json: one document
+{\"results\": [{\"id\", \"pr\", \"outcome\", \"url\"?, \"error\"?}]}, outcome one of posted, stale,
+refused, ambiguous, error.";
+
 #[derive(Debug, Subcommand)]
 pub enum ReviewCommand {
     /// List pull requests that ask for your review
@@ -342,10 +355,22 @@ pub enum ReviewCommand {
         #[arg(help = REVIEW_KEY_HELP)]
         review: String,
     },
-    /// Post a drafted review to GitHub (asks first)
+    /// Post drafted reviews to GitHub (asks first, once for all of them)
+    #[command(after_help = POST_AFTER_HELP)]
     Post {
-        #[arg(help = REVIEW_KEY_HELP)]
-        review: String,
+        #[arg(
+            value_name = "REVIEW",
+            help = REVIEW_KEYS_HELP,
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        review: Vec<String>,
+        /// Every drafted review
+        #[arg(long)]
+        all: bool,
+        /// With --all: only this project (name, id, root path or owner/repo)
+        #[arg(long, requires = "all")]
+        project: Option<String>,
         /// Post without asking (required when there is no terminal)
         #[arg(long)]
         yes: bool,

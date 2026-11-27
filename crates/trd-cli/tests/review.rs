@@ -846,3 +846,399 @@ fn start_with_guide_no_guide_and_without_a_terminal() {
         "{text}"
     );
 }
+
+// ---- bulk post ----
+
+impl Fixture {
+    /// Starts `acme/widget#n` (a pending PR at `head-n`) and lets the fake agent draft it.
+    fn drafted_pr(&self, n: u64) -> String {
+        self.drafted_in("acme/widget", n, &self.repo)
+    }
+
+    fn drafted_in(&self, repo: &str, n: u64, dir: &Path) -> String {
+        if !(repo == "acme/widget" && n == 7) {
+            self.forge
+                .add_review_request(review_request(repo, n, "2026-11-20T00:00:00Z"));
+            self.vcs
+                .set_pr_head(&dir.display().to_string(), n, &format!("head-{n}"));
+        }
+        let (code, runs) = self.json(&["review", "start", &format!("{repo}#{n}")]);
+        assert_eq!(code, 0, "{runs}");
+        let id = runs[0]["id"].as_str().unwrap().to_string();
+        self.wait_state(&id, "running");
+        let url = format!("https://github.com/{repo}/pull/{n}");
+        let agent = self.agent.clone();
+        let wanted = url.clone();
+        self.rt.block_on(async move {
+            for _ in 0..500 {
+                if agent.running().contains(&wanted) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the agent never started {wanted}");
+        });
+        self.agent.finish(&url, ReviewOutcome::Drafted(draft()));
+        self.wait_state(&id, "drafted");
+        id
+    }
+
+    fn posted_numbers(&self) -> Vec<u64> {
+        let mut n: Vec<u64> = self.forge.posted().iter().map(|p| p.1).collect();
+        n.sort_unstable();
+        n
+    }
+}
+
+fn result_of<'a>(doc: &'a Value, pr: &str) -> &'a Value {
+    doc["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no results: {doc}"))
+        .iter()
+        .find(|r| r["pr"] == pr)
+        .unwrap_or_else(|| panic!("no result for {pr}: {doc}"))
+}
+
+#[test]
+fn bulk_post_of_several_ids_posts_each_as_one_json_document() {
+    let f = fixture();
+    let a = f.drafted_pr(7);
+    let b = f.drafted_pr(8);
+    let (code, doc) = f.json(&["review", "post", &a, &b[b.len() - 8..], "--yes"]);
+    assert_eq!(code, 0, "{doc}");
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    assert_eq!(doc.as_object().unwrap().len(), 1, "only results: {doc}");
+    for (r, (id, pr)) in results
+        .iter()
+        .zip([(&a, "acme/widget#7"), (&b, "acme/widget#8")])
+    {
+        assert_eq!(r["id"], id.as_str(), "{doc}");
+        assert_eq!(r["pr"], pr, "{doc}");
+        assert_eq!(r["outcome"], "posted", "{doc}");
+        assert!(r["url"].as_str().unwrap().starts_with("https://"), "{doc}");
+        assert!(r.get("error").is_none(), "{doc}");
+    }
+    assert_eq!(f.posted_numbers(), [7, 8]);
+    // Only the included comment of each draft.
+    assert!(f.forge.posted().iter().all(|p| p.2.comments.len() == 1));
+}
+
+#[test]
+fn bulk_post_human_output_previews_each_review_compactly_then_reports() {
+    let f = fixture();
+    let a = f.drafted_pr(7);
+    let b = f.drafted_pr(8);
+    let out = f
+        .trd()
+        .args(["review", "post", &a, &b, "--yes"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("About to post 2 reviews"), "{text}");
+    for n in [7, 8] {
+        assert!(text.contains(&format!("acme/widget#{n}  PR {n}")), "{text}");
+    }
+    assert!(text.contains("✘ request_changes"), "{text}");
+    assert!(text.contains("1 included comment"), "{text}");
+    assert!(text.contains("Two problems."), "{text}");
+    // Compact: no comment bodies.
+    assert!(!text.contains("This panics on empty input."), "{text}");
+    assert!(text.contains("trd review show"), "{text}");
+    assert!(
+        !text.contains('\u{1b}'),
+        "no colour off a terminal: {text:?}"
+    );
+    assert!(text.contains("posted"), "{text}");
+    assert!(text.contains("Posted 2 of 2"), "{text}");
+}
+
+#[test]
+fn bulk_post_all_posts_every_drafted_run_and_project_narrows_it() {
+    let f = fixture();
+    let gadget = f.gadget();
+    f.drafted_pr(7);
+    f.drafted_pr(8);
+    let g = f.drafted_in("acme/gadget", 21, &gadget);
+    // A queued run is not part of --all.
+    f.forge
+        .add_review_request(review_request("acme/widget", 9, "2026-11-20T00:00:00Z"));
+    let (code, _) = f.json(&["review", "start", "acme/widget#9"]);
+    assert_eq!(code, 0);
+
+    let (code, doc) = f.json(&[
+        "review",
+        "post",
+        "--all",
+        "--project",
+        "acme/gadget",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{doc}");
+    assert_eq!(results[0]["id"], g.as_str());
+    assert_eq!(f.posted_numbers(), [21]);
+
+    let (code, doc) = f.json(&["review", "post", "--all", "--yes"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["results"].as_array().unwrap().len(), 2, "{doc}");
+    assert_eq!(f.posted_numbers(), [7, 8, 21]);
+
+    // Nothing left: an empty report, success.
+    let (code, doc) = f.json(&["review", "post", "--all", "--yes"]);
+    assert_eq!((code, &doc), (0, &json!({ "results": [] })));
+    let out = f
+        .trd()
+        .args(["review", "post", "--all", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No drafted reviews"));
+
+    // An unknown project is not found.
+    let (code, doc) = f.json(&["review", "post", "--all", "--project", "nope", "--yes"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
+}
+
+#[test]
+fn bulk_post_skips_a_stale_review_and_posts_the_others() {
+    let f = fixture();
+    let ids: Vec<String> = [7, 8, 9].iter().map(|n| f.drafted_pr(*n)).collect();
+    f.forge.set_pr_head("acme/widget", 8, "head-8b");
+    let mut args = vec!["review", "post", "--yes"];
+    args.extend(ids.iter().map(String::as_str));
+    let (code, doc) = f.json(&args);
+    assert_eq!(code, 4, "{doc}");
+    assert_eq!(result_of(&doc, "acme/widget#7")["outcome"], "posted");
+    assert_eq!(result_of(&doc, "acme/widget#9")["outcome"], "posted");
+    let stale = result_of(&doc, "acme/widget#8");
+    assert_eq!(stale["outcome"], "stale", "{doc}");
+    assert!(stale.get("url").is_none(), "{doc}");
+    assert_eq!(stale["error"]["code"], "conflict", "{doc}");
+    assert!(
+        stale["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-stale"),
+        "{doc}"
+    );
+    assert_eq!(f.posted_numbers(), [7, 9]);
+    assert_eq!(f.wait_state(&ids[1], "drafted")["state"], "drafted");
+
+    // Human: the stale one is named with its way out.
+    f.forge.set_pr_head("acme/widget", 8, "head-8c");
+    let out = f
+        .trd()
+        .args(["review", "post", "--yes", &ids[1], &ids[1]])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("stale"), "{text}");
+    assert!(text.contains("--allow-stale"), "{text}");
+    assert!(
+        text.contains("About to post 1 review"),
+        "same id once: {text}"
+    );
+
+    // A posted review named again: refused before anything is posted.
+    let (code, doc) = f.json(&["review", "post", "--yes", &ids[1], &ids[0]]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    // --allow-stale posts it.
+    let (code, doc) = f.json(&["review", "post", "--yes", "--allow-stale", "--all"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(result_of(&doc, "acme/widget#8")["outcome"], "posted");
+    assert_eq!(f.posted_numbers(), [7, 8, 9]);
+}
+
+fn maybe_posted() -> trd_core::error::PortError {
+    trd_core::error::PortError::new(
+        trd_core::error::PortErrorKind::Unavailable,
+        "the review may already be posted on GitHub (timeout)",
+    )
+    .with_hint("check the PR")
+}
+
+#[test]
+fn bulk_post_reports_an_ambiguous_post_prominently_and_exits_7() {
+    let f = fixture();
+    // All drafted first: a human-mode `trd` stops the fixture daemon's workers afterwards
+    // (it is a different build), so no review could be drafted later.
+    let ids: Vec<String> = (7..=11).map(|n| f.drafted_pr(n)).collect();
+    f.forge.fail_next_post(maybe_posted());
+    let (code, doc) = f.json(&["review", "post", "--yes", &ids[0], &ids[1]]);
+    assert_eq!(code, 7, "{doc}");
+    let r = result_of(&doc, "acme/widget#7");
+    assert_eq!(r["outcome"], "ambiguous", "{doc}");
+    assert!(r.get("url").is_none(), "{doc}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("THE REVIEW MAY ALREADY BE POSTED"),
+        "{doc}"
+    );
+    assert_eq!(result_of(&doc, "acme/widget#8")["outcome"], "posted");
+    assert_eq!(f.posted_numbers(), [8], "never retried");
+
+    // One id: the single post's error envelope, as before.
+    f.forge.fail_next_post(maybe_posted());
+    let (code, doc) = f.json(&["review", "post", "--yes", &ids[2]]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (7, &json!("unavailable")),
+        "{doc}"
+    );
+
+    // Human: a line per review, then the ambiguous one again on stderr.
+    f.forge.fail_next_post(maybe_posted());
+    let out = f
+        .trd()
+        .args(["review", "post", "--yes", &ids[3], &ids[4]])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("AMBIGUOUS"), "{text}");
+    assert!(text.contains("1 may already be posted"), "{text}");
+    assert!(err.contains("THE REVIEW MAY ALREADY BE POSTED"), "{err}");
+    assert!(err.contains("acme/widget#10"), "{err}");
+    assert_eq!(f.posted_numbers(), [8, 11]);
+}
+
+#[test]
+fn bulk_post_refuses_without_yes_when_there_is_no_terminal() {
+    let f = fixture();
+    let a = f.drafted_pr(7);
+    let b = f.drafted_pr(8);
+    let out = f.trd().args(["review", "post", &a, &b]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("needs confirmation") && err.contains("--yes"),
+        "{err}"
+    );
+    let (code, doc) = f.json(&["review", "post", "--all"]);
+    assert_eq!((code, &doc["error"]["code"]), (2, &json!("usage")), "{doc}");
+    assert!(f.forge.posted().is_empty(), "nothing may be posted");
+}
+
+#[test]
+fn bulk_post_checks_every_target_before_posting_anything() {
+    let f = fixture();
+    let a = f.drafted_pr(7);
+    let (_, runs) = f.json(&["review", "start", "acme/widget#7", "--no-guide"]);
+    assert_eq!(runs[0]["id"], a.as_str(), "deduplicated");
+    f.forge
+        .add_review_request(review_request("acme/widget", 9, "2026-11-20T00:00:00Z"));
+    let (_, runs) = f.json(&["review", "start", "acme/widget#9"]);
+    let queued = runs[0]["id"].as_str().unwrap().to_string();
+    let (code, doc) = f.json(&["review", "post", "--yes", &a, &queued]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    let (code, doc) = f.json(&["review", "post", "--yes", &a, "deadbeef"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
+    assert_eq!(f.forge.posted().len(), 0);
+}
+
+#[test]
+fn bulk_post_usage_errors() {
+    let f = fixture();
+    for args in [
+        &["review", "post"][..],
+        &["review", "post", "abcd", "--all"],
+        &["review", "post", "abcd", "--project", "widget"],
+    ] {
+        let (code, doc) = f.json(args);
+        assert_eq!(
+            (code, &doc["error"]["code"]),
+            (2, &json!("usage")),
+            "{args:?}: {doc}"
+        );
+    }
+}
+
+/// Runs `trd args...` on a pseudo-terminal (util-linux `script`), typing `input`.
+fn on_a_terminal(f: &Fixture, args: &[&str], input: &str) -> Option<(i32, String)> {
+    if std::process::Command::new("script")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: no `script` to provide a terminal");
+        return None;
+    }
+    let bin = assert_cmd::cargo::cargo_bin("trd");
+    let line = std::iter::once(bin.display().to_string())
+        .chain(args.iter().map(|a| (*a).to_string()))
+        .map(|a| format!("'{a}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The answer is typed once the prompt is up.
+    let shell = format!("(sleep 2; printf '{input}') | script -qec \"{line}\" /dev/null");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(shell)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("TRD_HOME", f.home.path())
+        .env("HOME", f.home.path().join("user"))
+        .env("TRD_NO_AUTOSTART", "1")
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .current_dir(&f.repo)
+        .output()
+        .unwrap();
+    Some((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+#[test]
+fn bulk_post_asks_once_and_declining_posts_nothing() {
+    let f = fixture();
+    let a = f.drafted_pr(7);
+    let b = f.drafted_pr(8);
+    let Some((code, text)) = on_a_terminal(&f, &["review", "post", &a, &b], "n") else {
+        return;
+    };
+    assert!(text.contains("Post 2 reviews to GitHub?"), "{text}");
+    assert!(text.contains("declined"), "{text}");
+    assert_eq!(code, 4, "{text}");
+    assert_eq!(f.forge.posted().len(), 0);
+
+    let Some((code, text)) = on_a_terminal(&f, &["review", "post", "--all"], "y") else {
+        return;
+    };
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.matches("About to post").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("to GitHub? [y/N]").count(),
+        1,
+        "one question: {text}"
+    );
+    assert_eq!(f.posted_numbers(), [7, 8]);
+}

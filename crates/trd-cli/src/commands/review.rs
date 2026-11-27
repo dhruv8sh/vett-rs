@@ -1,8 +1,11 @@
 use std::io::IsTerminal;
+
+use futures::FutureExt;
 use std::process::Command as Process;
 use std::time::Duration;
 
 use serde::Serialize;
+use trd_api::posting::{self, PostOutcome};
 use trd_api::{
     ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto, RegisterProjectReq,
     ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef,
@@ -15,8 +18,8 @@ use crate::cli::{ReviewCommand, ReviewStartArgs};
 use crate::ctx::Ctx;
 use crate::output;
 use crate::review_fmt::{
-    draft_from_toml, draft_to_toml, is_deduplicated, parse_pr_ref, render_post_preview,
-    render_review_styled,
+    draft_from_toml, draft_to_toml, is_deduplicated, parse_pr_ref, render_bulk_preview,
+    render_post_preview, render_review_styled,
 };
 
 const POLL: Duration = Duration::from_millis(200);
@@ -50,9 +53,28 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
         ReviewCommand::Edit { review } => edit(ctx, &review).await?,
         ReviewCommand::Post {
             review,
+            all,
+            project,
             yes,
             allow_stale,
-        } => post(ctx, &review, yes, allow_stale).await?,
+        } => match review.as_slice() {
+            // clap's `requires` does not see an unset --all as missing.
+            _ if project.is_some() && !all => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Usage,
+                    "--project only applies together with --all",
+                ));
+            }
+            [one] if !all => post(ctx, one, yes, allow_stale).await?,
+            _ => {
+                let targets = if all {
+                    Targets::All { project }
+                } else {
+                    Targets::Keys(review)
+                };
+                bulk_post(ctx, targets, yes, allow_stale).await?;
+            }
+        },
         ReviewCommand::Cancel { review } => {
             let run = ctx
                 .client
@@ -447,6 +469,343 @@ async fn post(ctx: &Ctx, key: &str, yes: bool, allow_stale: bool) -> CmdResult {
     Ok(())
 }
 
+// ---- bulk post ----
+
+/// What `trd review post` posts when it is more than one id.
+enum Targets {
+    Keys(Vec<String>),
+    All { project: Option<String> },
+}
+
+/// The drafted runs to post, each with the draft that is shown (and must still be stored when
+/// it is posted). Every named review must exist and be drafted, or nothing is posted.
+async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, ErrorBody> {
+    let runs = match targets {
+        Targets::Keys(keys) => {
+            let mut runs: Vec<ReviewDto> = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let run = ctx.client.review(key).await?;
+                if run.state != "drafted" || run.draft.is_none() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Refused,
+                        format!(
+                            "review {} cannot be posted (state: {}); only a drafted review can; nothing was posted",
+                            run.short_id, run.state
+                        ),
+                    ));
+                }
+                if !runs.iter().any(|r| r.id == run.id) {
+                    runs.push(run);
+                }
+            }
+            runs
+        }
+        Targets::All { project } => {
+            let project_id = match project {
+                Some(selector) => Some(project_id(ctx, &selector).await?),
+                None => None,
+            };
+            let mut runs = ctx
+                .client
+                .reviews(&ReviewListParams {
+                    state: Some("drafted".to_string()),
+                    limit: 500,
+                })
+                .await?;
+            runs.retain(|r| {
+                r.state == "drafted"
+                    && r.draft.is_some()
+                    && project_id.as_ref().is_none_or(|p| &r.project_id == p)
+            });
+            // Oldest first: the order they were drafted in.
+            runs.reverse();
+            runs
+        }
+    };
+    Ok(runs)
+}
+
+/// The id of a registered project named by its name, id, root path or `owner/repo`.
+async fn project_id(ctx: &Ctx, selector: &str) -> Result<String, ErrorBody> {
+    let projects: Vec<ProjectDto> = ctx.client.get(routes::PROJECTS).await?;
+    let path = std::fs::canonicalize(selector)
+        .ok()
+        .map(|p| p.display().to_string());
+    projects
+        .into_iter()
+        .find(|p| {
+            [&p.name, &p.id, &p.repo, &p.root].contains(&&selector.to_string())
+                || path.as_ref() == Some(&p.root)
+        })
+        .map(|p| p.id)
+        .ok_or_else(|| {
+            ErrorBody::new(ErrorCode::NotFound, format!("no project `{selector}`"))
+                .with_hint("see the registered projects with `trd project list`")
+        })
+}
+
+/// One review's outcome in `trd review post --json` with several reviews.
+#[derive(Debug, Serialize)]
+struct BulkResult {
+    id: String,
+    pr: String,
+    outcome: PostOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+}
+
+#[derive(Debug, Serialize)]
+struct BulkDoc {
+    results: Vec<BulkResult>,
+    /// Set after Ctrl-C: these were not attempted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_attempted: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    interrupted: bool,
+}
+
+/// The exit code of a bulk post (see `trd review post --help`): 0 when all were posted; else 7
+/// if any is ambiguous or failed as unavailable; else the first other error's code; else 4
+/// (only stale or refused ones).
+fn bulk_exit_code(results: &[BulkResult]) -> u8 {
+    let failed: Vec<&BulkResult> = results
+        .iter()
+        .filter(|r| r.outcome != PostOutcome::Posted)
+        .collect();
+    if failed.is_empty() {
+        return 0;
+    }
+    let code = |r: &BulkResult| r.error.as_ref().map_or(1, |e| e.code.exit_code());
+    if failed
+        .iter()
+        .any(|r| r.outcome == PostOutcome::Ambiguous || code(r) == 7)
+    {
+        return 7;
+    }
+    failed
+        .iter()
+        .find(|r| r.outcome == PostOutcome::Error)
+        .map_or(4, |r| code(r))
+}
+
+async fn bulk_post(ctx: &Ctx, targets: Targets, yes: bool, allow_stale: bool) -> CmdResult {
+    let all = matches!(targets, Targets::All { .. });
+    if !yes && (ctx.json || !should_prompt()) {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "posting to GitHub needs confirmation, and there is no terminal to ask on",
+        )
+        .with_hint("review them with `trd review show <id>`, then pass --yes"));
+    }
+    let runs = bulk_targets(ctx, targets).await?;
+    if runs.is_empty() {
+        if ctx.json {
+            output::print_json(&BulkDoc {
+                results: Vec::new(),
+                not_attempted: Vec::new(),
+                interrupted: false,
+            });
+        } else {
+            out!("No drafted reviews to post.");
+        }
+        return Ok(());
+    }
+    let items: Vec<(&ReviewDto, &ReviewDraftDto)> = runs
+        .iter()
+        .filter_map(|r| Some((r, r.draft.as_ref()?)))
+        .collect();
+    if !ctx.json {
+        output::emit_raw(&render_bulk_preview(&items, crate::style::color()));
+    }
+    if !yes {
+        let n = items.len();
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt(format!(
+                "Post {n} review{} to GitHub?",
+                if n == 1 { "" } else { "s" }
+            ))
+            .default(false)
+            .interact_opt()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !confirmed {
+            return Err(ErrorBody::new(ErrorCode::Refused, "not posted: declined"));
+        }
+    }
+    let (results, interrupted) = post_each(ctx, &items, allow_stale).await?;
+    let not_attempted: Vec<String> = items[results.len()..]
+        .iter()
+        .map(|(r, _)| r.id.clone())
+        .collect();
+    let code = if interrupted {
+        ErrorCode::Interrupted.exit_code()
+    } else {
+        bulk_exit_code(&results)
+    };
+    if ctx.json {
+        output::print_json(&BulkDoc {
+            results,
+            not_attempted,
+            interrupted,
+        });
+    } else {
+        report_summary(&results, &items[results.len()..], interrupted, all);
+    }
+    output::set_exit_code(code);
+    Ok(())
+}
+
+/// Posts `items` one after another, each expecting the draft that was shown, reporting each
+/// as it ends. Ctrl-C only stops the batch before the next post: a post in flight is never
+/// interrupted (it may be on GitHub already). Returns the results and whether it stopped.
+async fn post_each(
+    ctx: &Ctx,
+    items: &[(&ReviewDto, &ReviewDraftDto)],
+    allow_stale: bool,
+) -> Result<(Vec<BulkResult>, bool), ErrorBody> {
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?;
+    if !ctx.json {
+        out!("");
+    }
+    let mut results: Vec<BulkResult> = Vec::with_capacity(items.len());
+    for (run, draft) in items {
+        if sigint.recv().now_or_never().is_some() {
+            return Ok((results, true));
+        }
+        let result = post_one(ctx, run, draft, allow_stale).await;
+        if !ctx.json {
+            report_one(&result);
+        }
+        results.push(result);
+    }
+    Ok((results, false))
+}
+
+async fn post_one(
+    ctx: &Ctx,
+    run: &ReviewDto,
+    draft: &ReviewDraftDto,
+    allow_stale: bool,
+) -> BulkResult {
+    let mut result = BulkResult {
+        id: run.id.clone(),
+        pr: format!("{}#{}", run.repo, run.number),
+        outcome: PostOutcome::Posted,
+        url: None,
+        error: None,
+    };
+    match ctx
+        .client
+        .post_review_expecting(&run.id, allow_stale, Some(draft))
+        .await
+    {
+        Ok(posted) => result.url = Some(posted.url),
+        Err(e) => {
+            let body = ErrorBody::from(e);
+            result.outcome = posting::classify_post_error(&body);
+            let mut body = explain_post_error(body, &run.short_id, allow_stale);
+            if result.outcome == PostOutcome::Stale && !allow_stale {
+                body.hint = Some(format!(
+                    "{}, or re-run the review with `trd review start {}#{}`",
+                    body.hint.unwrap_or_default(),
+                    run.repo,
+                    run.number
+                ));
+            }
+            result.error = Some(body);
+        }
+    }
+    result
+}
+
+/// One line per review as it is posted; an ambiguous one also on stderr, loudly.
+fn report_one(r: &BulkResult) {
+    let detail = match (&r.url, &r.error) {
+        (Some(url), _) => url.clone(),
+        (None, Some(e)) => match &e.hint {
+            Some(hint) => format!("{} ({hint})", e.message),
+            None => e.message.clone(),
+        },
+        (None, None) => String::new(),
+    };
+    let label = match r.outcome {
+        PostOutcome::Posted => "posted",
+        PostOutcome::Stale => "stale, skipped",
+        PostOutcome::Refused => "refused",
+        PostOutcome::Ambiguous => "AMBIGUOUS",
+        PostOutcome::Error => "error",
+    };
+    out!("  {label:<14} {}  {detail}", r.pr);
+}
+
+fn report_summary(
+    results: &[BulkResult],
+    left: &[(&ReviewDto, &ReviewDraftDto)],
+    interrupted: bool,
+    all: bool,
+) {
+    let count = |o: PostOutcome| results.iter().filter(|r| r.outcome == o).count();
+    let total = results.len() + left.len();
+    let mut line = format!("\nPosted {} of {total}", count(PostOutcome::Posted));
+    let mut parts = Vec::new();
+    for (o, what) in [
+        (PostOutcome::Stale, "stale (skipped)"),
+        (PostOutcome::Refused, "refused"),
+        (PostOutcome::Ambiguous, "may already be posted"),
+        (PostOutcome::Error, "failed"),
+    ] {
+        let n = count(o);
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    }
+    if !left.is_empty() {
+        parts.push(format!("{} not attempted", left.len()));
+    }
+    if !parts.is_empty() {
+        line.push_str(": ");
+        line.push_str(&parts.join(", "));
+    }
+    line.push('.');
+    out!("{line}");
+    if count(PostOutcome::Stale) > 0 {
+        out!(
+            "Stale reviews were written for an older commit: post them anyway with `--allow-stale`, or re-run them."
+        );
+    }
+    for r in results.iter().filter(|r| {
+        r.outcome == PostOutcome::Ambiguous
+            || r.error.as_ref().is_some_and(posting::is_posted_unrecorded)
+    }) {
+        let message = r.error.as_ref().map_or("", |e| e.message.as_str());
+        eprintln!("\n{} ({}): {message}", r.pr, r.id);
+        if let Some(hint) = r.error.as_ref().and_then(|e| e.hint.as_ref()) {
+            eprintln!("  hint: {hint}");
+        }
+    }
+    if interrupted {
+        eprintln!(
+            "\ninterrupted: stopped before posting {} more review(s){}",
+            left.len(),
+            if all {
+                "; run it again to post the rest"
+            } else {
+                ""
+            }
+        );
+        for (run, _) in left {
+            eprintln!(
+                "  not posted: {}#{} ({})",
+                run.repo, run.number, run.short_id
+            );
+        }
+    }
+}
+
 // ---- log ----
 
 /// `trd review log --json`: the whole output as one document.
@@ -522,6 +881,53 @@ async fn log(ctx: &Ctx, key: &str, follow: bool) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn result(outcome: PostOutcome, code: Option<ErrorCode>) -> BulkResult {
+        BulkResult {
+            id: "id".into(),
+            pr: "o/r#1".into(),
+            outcome,
+            url: None,
+            error: code.map(|c| ErrorBody::new(c, "x")),
+        }
+    }
+
+    #[test]
+    fn bulk_exit_code_is_the_most_severe_outcome() {
+        use ErrorCode::{Auth, Conflict, DaemonUnavailable, Internal, Refused, Unavailable};
+        use PostOutcome::{Ambiguous, Error, Posted, Stale};
+        let code = |rs: Vec<BulkResult>| bulk_exit_code(&rs);
+        assert_eq!(code(vec![]), 0);
+        assert_eq!(code(vec![result(Posted, None), result(Posted, None)]), 0);
+        assert_eq!(
+            code(vec![result(Posted, None), result(Stale, Some(Conflict))]),
+            4
+        );
+        assert_eq!(code(vec![result(PostOutcome::Refused, Some(Refused))]), 4);
+        assert_eq!(
+            code(vec![
+                result(Stale, Some(Conflict)),
+                result(Error, Some(Auth)),
+                result(Error, Some(Internal)),
+            ]),
+            5,
+            "the first error"
+        );
+        assert_eq!(
+            code(vec![
+                result(Error, Some(DaemonUnavailable)),
+                result(Ambiguous, Some(Unavailable)),
+            ]),
+            7
+        );
+        assert_eq!(
+            code(vec![
+                result(Stale, Some(Conflict)),
+                result(Error, Some(Unavailable))
+            ]),
+            7
+        );
+    }
 
     #[test]
     fn a_recorded_failure_after_posting_says_it_is_posted() {

@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use comfy_table::{ContentArrangement, Table, presets};
 use serde::Serialize;
@@ -6,6 +7,19 @@ use trd_api::{
     ErrorBody, ErrorEnvelope, IssueDto, ItemStateDto, ListDto, ProjectDto, PullRequestDto,
     WarningDto, WorktreeDto,
 };
+
+/// The exit code of a command that reported its own outcome (e.g. a bulk post's results
+/// document) and still did not fully succeed; 0 unless set.
+static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
+
+/// Makes a successful return exit with `code`: the command already printed what happened.
+pub fn set_exit_code(code: u8) {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+}
+
+pub fn exit_code() -> u8 {
+    EXIT_CODE.load(Ordering::Relaxed)
+}
 
 /// Writes one line to stdout. A closed pipe (`| head`) is a quiet success.
 pub fn emit(line: &str) {

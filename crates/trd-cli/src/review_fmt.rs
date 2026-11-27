@@ -341,6 +341,59 @@ pub fn render_post_preview(r: &ReviewDto, draft: &ReviewDraftDto) -> String {
     out
 }
 
+/// The first line of a summary for a one-line preview (hidden characters shown), with `…`
+/// when there is more; `(no summary)` when empty.
+pub fn summary_first_line(summary: &str) -> String {
+    let text = visible(summary);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return "(no summary)".to_string();
+    };
+    let first = first.trim();
+    let cut = crate::output::truncate(first, 100);
+    if cut != first || lines.next().is_none() {
+        cut
+    } else {
+        format!("{cut} …")
+    }
+}
+
+/// What a post of several reviews will send, compactly: one block per review with its PR,
+/// verdict (marker coloured when `color`), included comment count and the first line of its
+/// summary.
+pub fn render_bulk_preview(items: &[(&ReviewDto, &ReviewDraftDto)], color: bool) -> String {
+    let mut out = String::new();
+    let n = items.len();
+    let _ = writeln!(
+        out,
+        "About to post {n} review{} to GitHub as you:",
+        if n == 1 { "" } else { "s" }
+    );
+    for (run, draft) in items {
+        let marker = crate::style::verdict_symbol(&draft.verdict).map_or_else(
+            || "?".to_string(),
+            |(symbol, fg)| crate::style::paint(symbol, fg, color),
+        );
+        let included = draft.comments.iter().filter(|c| c.included).count();
+        let _ = writeln!(
+            out,
+            "\n  {marker} {}#{}  {}",
+            run.repo,
+            run.number,
+            visible(&run.title).replace('\n', " ")
+        );
+        let _ = writeln!(
+            out,
+            "      {marker} {} · {included} included comment(s) · review {}",
+            visible(&draft.verdict),
+            run.short_id
+        );
+        let _ = writeln!(out, "      {}", summary_first_line(&draft.summary));
+    }
+    let _ = writeln!(out, "\nThe full text of each: `trd review show <id>`.");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +587,44 @@ mod tests {
         assert!(text.contains("src/lib.rs:3 (right)"));
         assert!(!text.contains("weird"), "{text}");
         assert!(text.contains("1 inline comment(s) (1 left out)"), "{text}");
+    }
+
+    #[test]
+    fn bulk_preview_is_one_compact_block_per_review() {
+        let d = draft();
+        let mut other = review(Some(&d));
+        other.number = 8;
+        other.short_id = "abcdef12".into();
+        let mut approve = d.clone();
+        approve.verdict = "approve".into();
+        approve.summary = String::new();
+        let a = review(Some(&d));
+        let text = render_bulk_preview(&[(&a, &d), (&other, &approve)], false);
+        assert!(text.starts_with("About to post 2 reviews"), "{text}");
+        assert!(
+            text.contains("  ✘ acme/widget#7  Teach trd to fly"),
+            "{text}"
+        );
+        assert!(
+            text.contains("      ✘ request_changes · 1 included comment(s) · review 456789ab"),
+            "{text}"
+        );
+        assert!(text.contains("      Two things. …"), "{text}");
+        assert!(text.contains("  ✔ acme/widget#8"), "{text}");
+        assert!(text.contains("(no summary)"), "{text}");
+        assert!(!text.contains("Panics on empty input"), "{text}");
+        assert!(text.contains("`trd review show <id>`"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+        let colored = render_bulk_preview(&[(&a, &d), (&other, &approve)], true);
+        assert!(
+            colored.contains("\u{1b}[31m✘\u{1b}[0m acme/widget#7"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[32m✔\u{1b}[0m acme/widget#8"),
+            "{colored:?}"
+        );
+        assert!(render_bulk_preview(&[(&a, &d)], false).starts_with("About to post 1 review to"));
     }
 
     #[test]

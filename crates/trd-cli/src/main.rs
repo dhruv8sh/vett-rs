@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         }
     };
     match runtime.block_on(commands::dispatch(json, command)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(output::exit_code()),
         Err(body) => {
             output::print_error(&body, json);
             ExitCode::from(body.code.exit_code())
