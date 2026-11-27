@@ -92,6 +92,71 @@ async fn records_what_the_daemon_said_about_its_version() {
 }
 
 #[tokio::test]
+async fn records_the_daemon_build_fingerprint() {
+    let dir = private_tempdir();
+    let built = app().layer(axum::middleware::map_response(
+        |mut resp: axum::response::Response| async move {
+            resp.headers_mut().insert(
+                "x-trd-build",
+                axum::http::HeaderValue::from_static("abc123"),
+            );
+            resp
+        },
+    ));
+    let client = Client::new(serve(dir.path(), built));
+    assert_eq!(client.daemon_build(), None);
+    let _: HealthDto = client.get("/v1/health").await.unwrap();
+    assert_eq!(client.daemon_build().as_deref(), Some("abc123"));
+
+    let dir = private_tempdir();
+    let client = Client::new(serve(dir.path(), app()));
+    let _: HealthDto = client.get("/v1/health").await.unwrap();
+    assert_eq!(client.daemon_build(), None);
+}
+
+#[tokio::test]
+async fn an_unknown_endpoint_means_an_older_daemon() {
+    let dir = private_tempdir();
+    let old = Router::new().fallback(|| async {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorEnvelope {
+                error: ErrorBody::new(ErrorCode::NotFound, "no such endpoint: GET /v1/x"),
+            }),
+        )
+            .into_response()
+    });
+    let client = Client::new(serve(dir.path(), old));
+    let err = client.get::<HealthDto>("/v1/x").await.unwrap_err();
+    assert!(matches!(err, ClientError::DaemonOlder(_)), "{err:?}");
+    let body = err.body();
+    assert_eq!(body.code, ErrorCode::NotFound);
+    assert!(
+        body.message
+            .contains("the running daemon is older than this trd; run `trd daemon stop` and retry"),
+        "{}",
+        body.message
+    );
+
+    // A real not-found (a missing project, say) keeps its own message.
+    let dir = private_tempdir();
+    let other = Router::new().fallback(|| async {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorEnvelope {
+                error: ErrorBody::new(ErrorCode::NotFound, "no such project"),
+            }),
+        )
+            .into_response()
+    });
+    let client = Client::new(serve(dir.path(), other));
+    match client.get::<HealthDto>("/v1/x").await.unwrap_err() {
+        ClientError::Api(b) => assert_eq!(b.message, "no such project"),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[tokio::test]
 async fn decodes_error_envelope() {
     let dir = private_tempdir();
     let client = Client::new(serve(dir.path(), app()));

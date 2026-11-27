@@ -1,5 +1,6 @@
 //! The daemon's HTTP contract: request/response types, error envelope, routes and exit codes.
 
+pub mod build;
 mod dto;
 mod error;
 pub mod routes;

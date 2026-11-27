@@ -110,9 +110,13 @@ pub(crate) async fn resolve_scope(
 }
 
 async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         "x-trd-version",
         axum::http::HeaderValue::from_static(trd_api::VERSION),
     );
+    if let Ok(build) = axum::http::HeaderValue::from_str(trd_api::build::fingerprint()) {
+        headers.insert(trd_api::build::BUILD_HEADER, build);
+    }
     response
 }

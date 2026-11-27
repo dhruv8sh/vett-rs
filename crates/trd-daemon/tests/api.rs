@@ -1128,6 +1128,11 @@ async fn responses_carry_the_daemon_version() {
             trd_api::VERSION,
             "{uri}"
         );
+        assert_eq!(
+            resp.headers().get("x-trd-build").unwrap(),
+            trd_api::build::fingerprint(),
+            "{uri}"
+        );
     }
 }
 

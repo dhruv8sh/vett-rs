@@ -12,6 +12,9 @@ pub enum ClientError {
     },
     #[error("{}", .0.message)]
     Api(ErrorBody),
+    /// The daemon does not know a route this client uses: it is an older build.
+    #[error("the running daemon is older than this trd; run `trd daemon stop` and retry ({0})")]
+    DaemonOlder(String),
     #[error("unexpected response from the daemon: {0}")]
     Protocol(String),
 }
@@ -26,6 +29,8 @@ impl ClientError {
                 )
             }
             Self::Api(body) => body.clone(),
+            Self::DaemonOlder(_) => ErrorBody::new(ErrorCode::NotFound, self.to_string())
+                .with_hint("run `trd daemon stop` and retry"),
             Self::Protocol(message) => ErrorBody::internal(message.clone()),
         }
     }

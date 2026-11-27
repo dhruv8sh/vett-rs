@@ -76,6 +76,7 @@ pub struct Client {
     connect_timeout: Duration,
     response_timeout: Duration,
     daemon_version: std::sync::Arc<std::sync::Mutex<DaemonVersion>>,
+    daemon_build: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Client {
@@ -86,6 +87,7 @@ impl Client {
             connect_timeout: CONNECT_TIMEOUT,
             response_timeout: RESPONSE_TIMEOUT,
             daemon_version: std::sync::Arc::default(),
+            daemon_build: std::sync::Arc::default(),
         }
     }
 
@@ -246,7 +248,8 @@ impl Client {
             .method(method)
             .uri(path)
             .header(HOST, "trd")
-            .header("x-trd-version", VERSION);
+            .header("x-trd-version", VERSION)
+            .header(trd_api::build::BUILD_HEADER, trd_api::build::fingerprint());
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
@@ -265,12 +268,27 @@ impl Client {
             .daemon_version
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
+        *self
+            .daemon_build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = response
+            .headers()
+            .get(trd_api::build::BUILD_HEADER)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
         Ok(response)
     }
 
     /// What the daemon reported about its version on the last response.
     pub fn daemon_version(&self) -> DaemonVersion {
         self.daemon_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The `x-trd-build` fingerprint of the last response, if it had one.
+    pub fn daemon_build(&self) -> Option<String> {
+        self.daemon_build
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -434,6 +452,11 @@ async fn error_from(resp: Response<Incoming>) -> ClientError {
     match read_body(resp).await {
         Ok((status, bytes)) => {
             if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(&bytes) {
+                if envelope.error.code == ErrorCode::NotFound
+                    && envelope.error.message.starts_with("no such endpoint")
+                {
+                    return ClientError::DaemonOlder(envelope.error.message);
+                }
                 return ClientError::Api(envelope.error);
             }
             let code = if status.is_client_error() {

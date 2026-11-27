@@ -17,6 +17,8 @@ pub enum WarnReason {
     Newer,
     /// One of the versions is not dotted numbers.
     Unparsable,
+    /// Same version, different build, and builds are queued or running.
+    DifferentBuild,
 }
 
 use std::cmp::Ordering;
@@ -69,7 +71,18 @@ fn compare(a: &Parsed<'_>, b: &Parsed<'_>) -> Ordering {
 /// answered without a version predates the handshake, so it is older. A newer or
 /// unrecognisable one is left alone: an older binary must not stop a daemon whose database
 /// it cannot read.
-pub fn decide(daemon: &DaemonVersion, ours: &str, busy: bool) -> VersionAction {
+/// `same_build` is whether the daemon's build fingerprint is ours; an equal version with a
+/// different (or missing) fingerprint is treated like an older daemon.
+pub fn decide(daemon: &DaemonVersion, ours: &str, busy: bool, same_build: bool) -> VersionAction {
+    let other_build = |busy: bool| {
+        if same_build {
+            VersionAction::Nothing
+        } else if busy {
+            VersionAction::Warn(WarnReason::DifferentBuild)
+        } else {
+            VersionAction::Restart
+        }
+    };
     let theirs = match daemon {
         DaemonVersion::NotSeen => return VersionAction::Nothing,
         DaemonVersion::Unreported if busy => return VersionAction::Warn(WarnReason::Busy),
@@ -77,13 +90,13 @@ pub fn decide(daemon: &DaemonVersion, ours: &str, busy: bool) -> VersionAction {
         DaemonVersion::Reported(v) => v.as_str(),
     };
     if theirs == ours {
-        return VersionAction::Nothing;
+        return other_build(busy);
     }
     let (Some(theirs), Some(ours)) = (parse(theirs), parse(ours)) else {
         return VersionAction::Warn(WarnReason::Unparsable);
     };
     match compare(&theirs, &ours) {
-        Ordering::Equal => VersionAction::Nothing,
+        Ordering::Equal => other_build(busy),
         Ordering::Less if busy => VersionAction::Warn(WarnReason::Busy),
         Ordering::Less => VersionAction::Restart,
         Ordering::Greater => VersionAction::Warn(WarnReason::Newer),
@@ -101,6 +114,9 @@ fn warn(theirs: &str, reason: WarnReason) {
             "trd: this trd ({VERSION}) is older than the running daemon ({theirs}); \
              upgrade trd"
         ),
+        WarnReason::DifferentBuild => eprintln!(
+            "trd: the running daemon is a different build; run `trd daemon stop` when it is idle"
+        ),
         WarnReason::Unparsable => {
             eprintln!(
                 "trd: cannot compare the daemon version ({theirs}) with this trd ({VERSION})"
@@ -113,9 +129,14 @@ fn warn(theirs: &str, reason: WarnReason) {
 /// Only an idle daemon is restarted, so this never waits for a build's stop grace.
 pub async fn check(ctx: &Ctx) {
     let seen = ctx.client.daemon_version();
+    let same_build = trd_api::build::same_build(
+        trd_api::build::fingerprint(),
+        ctx.client.daemon_build().as_deref(),
+    );
     let theirs = match &seen {
         DaemonVersion::NotSeen => return,
-        DaemonVersion::Reported(v) if v == VERSION => return,
+        DaemonVersion::Reported(v) if v == VERSION && same_build => return,
+        DaemonVersion::Reported(v) if v == VERSION => format!("a different build of trd {v}"),
         DaemonVersion::Reported(v) => format!("trd {v}"),
         // A pre-handshake daemon (M1) does not report its version.
         DaemonVersion::Unreported => "an older trd".to_string(),
@@ -130,7 +151,7 @@ pub async fn check(ctx: &Ctx) {
         Ok(s) => s.builds_running + s.builds_queued > 0,
         Err(_) => return,
     };
-    match decide(&seen, VERSION, busy) {
+    match decide(&seen, VERSION, busy, same_build) {
         VersionAction::Nothing => {}
         VersionAction::Warn(reason) => warn(&theirs, reason),
         VersionAction::Restart => {
@@ -172,75 +193,113 @@ mod tests {
     fn a_daemon_without_a_version_header_is_older() {
         // Pre-handshake (M1) daemons answer without `x-trd-version`.
         assert_eq!(
-            decide(&DaemonVersion::Unreported, "0.2.0", false),
+            decide(&DaemonVersion::Unreported, "0.2.0", false, true),
             VersionAction::Restart
         );
         assert_eq!(
-            decide(&DaemonVersion::Unreported, "0.2.0", true),
+            decide(&DaemonVersion::Unreported, "0.2.0", true, true),
             VersionAction::Warn(WarnReason::Busy)
         );
         // No response at all: nothing to compare.
         assert_eq!(
-            decide(&DaemonVersion::NotSeen, "0.2.0", true),
+            decide(&DaemonVersion::NotSeen, "0.2.0", true, true),
             VersionAction::Nothing
         );
     }
 
     #[test]
     fn restarts_only_an_idle_older_daemon() {
-        assert_eq!(decide(&r("0.1.0"), "0.1.0", false), VersionAction::Nothing);
         assert_eq!(
-            decide(&DaemonVersion::NotSeen, "0.2.0", false),
+            decide(&r("0.1.0"), "0.1.0", false, true),
             VersionAction::Nothing
         );
-        assert_eq!(decide(&r("0.1.0"), "0.2.0", false), VersionAction::Restart);
         assert_eq!(
-            decide(&r("0.1.0"), "0.2.0", true),
+            decide(&DaemonVersion::NotSeen, "0.2.0", false, true),
+            VersionAction::Nothing
+        );
+        assert_eq!(
+            decide(&r("0.1.0"), "0.2.0", false, true),
+            VersionAction::Restart
+        );
+        assert_eq!(
+            decide(&r("0.1.0"), "0.2.0", true, true),
             VersionAction::Warn(WarnReason::Busy)
         );
         // A newer daemon is never replaced by an older binary.
         assert_eq!(
-            decide(&r("0.3.0"), "0.2.0", false),
+            decide(&r("0.3.0"), "0.2.0", false, true),
             VersionAction::Warn(WarnReason::Newer)
         );
         assert_eq!(
-            decide(&r("0.3.0"), "0.2.0", true),
+            decide(&r("0.3.0"), "0.2.0", true, true),
             VersionAction::Warn(WarnReason::Newer)
         );
-        assert_eq!(decide(&r("0.3.0"), "0.3.0", true), VersionAction::Nothing);
+        assert_eq!(
+            decide(&r("0.3.0"), "0.3.0", true, true),
+            VersionAction::Nothing
+        );
         // Components compare numerically, not as text.
-        assert_eq!(decide(&r("0.9.0"), "0.10.0", false), VersionAction::Restart);
         assert_eq!(
-            decide(&r("0.10.0"), "0.9.0", false),
+            decide(&r("0.9.0"), "0.10.0", false, true),
+            VersionAction::Restart
+        );
+        assert_eq!(
+            decide(&r("0.10.0"), "0.9.0", false, true),
             VersionAction::Warn(WarnReason::Newer)
         );
         // Unparsable versions are reported, never acted on.
         assert_eq!(
-            decide(&r("banana"), "0.2.0", false),
+            decide(&r("banana"), "0.2.0", false, true),
             VersionAction::Warn(WarnReason::Unparsable)
         );
         assert_eq!(
-            decide(&r("0.2.0"), "x.y", false),
+            decide(&r("0.2.0"), "x.y", false, true),
             VersionAction::Warn(WarnReason::Unparsable)
         );
         // A pre-release sorts before its release.
         assert_eq!(
-            decide(&r("0.2.0-rc1"), "0.2.0", false),
+            decide(&r("0.2.0-rc1"), "0.2.0", false, true),
             VersionAction::Restart
         );
         assert_eq!(
-            decide(&r("0.2.0"), "0.2.0-rc1", false),
+            decide(&r("0.2.0"), "0.2.0-rc1", false, true),
+            VersionAction::Warn(WarnReason::Newer)
+        );
+    }
+
+    #[test]
+    fn a_different_build_of_the_same_version_is_treated_as_older() {
+        let v = r("0.2.0");
+        assert_eq!(decide(&v, "0.2.0", false, true), VersionAction::Nothing);
+        assert_eq!(decide(&v, "0.2.0", true, true), VersionAction::Nothing);
+        assert_eq!(decide(&v, "0.2.0", false, false), VersionAction::Restart);
+        assert_eq!(
+            decide(&v, "0.2.0", true, false),
+            VersionAction::Warn(WarnReason::DifferentBuild)
+        );
+        // A newer daemon is still never replaced.
+        assert_eq!(
+            decide(&r("0.3.0"), "0.2.0", false, false),
             VersionAction::Warn(WarnReason::Newer)
         );
     }
 
     #[test]
     fn missing_components_count_as_zero() {
-        assert_eq!(decide(&r("0.2"), "0.2.0", false), VersionAction::Nothing);
-        assert_eq!(decide(&r("0.2.0"), "0.2", true), VersionAction::Nothing);
-        assert_eq!(decide(&r("0.2"), "0.2.1", false), VersionAction::Restart);
         assert_eq!(
-            decide(&r("0.2.1"), "0.2", false),
+            decide(&r("0.2"), "0.2.0", false, true),
+            VersionAction::Nothing
+        );
+        assert_eq!(
+            decide(&r("0.2.0"), "0.2", true, true),
+            VersionAction::Nothing
+        );
+        assert_eq!(
+            decide(&r("0.2"), "0.2.1", false, true),
+            VersionAction::Restart
+        );
+        assert_eq!(
+            decide(&r("0.2.1"), "0.2", false, true),
             VersionAction::Warn(WarnReason::Newer)
         );
     }
