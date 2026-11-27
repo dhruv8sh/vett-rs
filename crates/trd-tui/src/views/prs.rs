@@ -7,16 +7,21 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph};
-use trd_api::{ListDto, PullRequestDto, ReviewRequestDto, WarningDto};
+use trd_api::{ItemKindDto, ListDto, PullRequestDto, ReviewRequestDto, WarningDto};
 
 use crate::app::{App, Data};
-use crate::effect::Effect;
+use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
+use crate::views::item_edit;
 use crate::widgets::{ListSelection, Nav, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::MyPrs, Resource::ReviewRequests];
-pub const KEYS: &[(&str, &str)] = &[("o", "open the selected PR in the browser")];
+pub const KEYS: &[(&str, &str)] = &[
+    ("o", "open the selected PR in the browser"),
+    ("m", "set the selected PR's milestone (asks first)"),
+    ("L", "add / remove the selected PR's labels (asks first)"),
+];
 
 #[derive(Debug, Default)]
 pub struct PrsState {
@@ -36,6 +41,21 @@ impl Entry<'_> {
         match self {
             Self::Mine(pr) => &pr.url,
             Self::Requested(r) => &r.url,
+        }
+    }
+
+    /// The PR as the milestone and label pickers need it.
+    pub fn item(&self) -> ItemRef {
+        let (repo, number, milestone, labels) = match self {
+            Self::Mine(pr) => (&pr.repo, pr.number, &pr.milestone, &pr.labels),
+            Self::Requested(r) => (&r.repo, r.number, &r.milestone, &r.labels),
+        };
+        ItemRef {
+            repo: repo.clone(),
+            kind: ItemKindDto::Pr,
+            number,
+            milestone: milestone.clone(),
+            labels: labels.clone(),
         }
     }
 }
@@ -73,8 +93,24 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 Some(Vec::new())
             }
         }
+        KeyCode::Char('m') => {
+            let item = selected_item(app);
+            Some(item_edit::pick_milestone(app, item))
+        }
+        KeyCode::Char('L') => {
+            let item = selected_item(app);
+            Some(item_edit::pick_labels(app, item))
+        }
         _ => None,
     }
+}
+
+fn selected_item(app: &App) -> Option<ItemRef> {
+    let entries = entries(&app.data);
+    app.prs
+        .sel
+        .selected(entries.len())
+        .map(|i| entries[i].item())
 }
 
 pub fn nav(app: &mut App, nav: Nav) {

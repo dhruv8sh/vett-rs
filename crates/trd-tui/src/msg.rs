@@ -6,9 +6,11 @@ use std::time::Instant;
 use crossterm::event::KeyEvent;
 
 use crate::effect::EditTarget;
+use crate::effect::ItemRef;
 use trd_api::{
-    BuildDto, BuildLogDto, ErrorBody, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto,
-    ReviewGuidesDto, ReviewLogDto, ReviewRequestDto, StatusDto, TaskDto,
+    BuildDto, BuildLogDto, ErrorBody, EventDto, ForgeItemDto, ItemUpdateDto, LabelDto, ListDto,
+    MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewGuidesDto, ReviewLogDto,
+    ReviewRequestDto, StatusDto, TaskDto,
 };
 
 /// A piece of daemon data the TUI fetches as a whole and keeps in
@@ -23,21 +25,24 @@ pub enum Resource {
     MyPrs,
     /// Open PRs awaiting the current user's review, across projects (asks GitHub).
     ReviewRequests,
+    /// Milestones (open and closed) of every project (asks GitHub).
+    Milestones,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 6] = [
+    pub const ALL: [Resource; 7] = [
         Self::Status,
         Self::Builds,
         Self::Reviews,
         Self::Tasks,
         Self::MyPrs,
         Self::ReviewRequests,
+        Self::Milestones,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
     pub fn is_forge(self) -> bool {
-        matches!(self, Self::MyPrs | Self::ReviewRequests)
+        matches!(self, Self::MyPrs | Self::ReviewRequests | Self::Milestones)
     }
 
     pub fn label(self) -> &'static str {
@@ -48,6 +53,7 @@ impl Resource {
             Self::Tasks => "tasks",
             Self::MyPrs => "my PRs",
             Self::ReviewRequests => "review requests",
+            Self::Milestones => "milestones",
         }
     }
 
@@ -64,6 +70,8 @@ impl Resource {
             // longer gap, and the Reviews view shows run states from `Reviews` meanwhile.
             "review" => &[Self::Reviews, Self::Status, Self::ReviewRequests],
             "task" | "worktree" => &[Self::Tasks],
+            // A milestone or label change: PR rows and milestone counts show it.
+            "forge" => &[Self::MyPrs, Self::ReviewRequests, Self::Milestones],
             "project" | "daemon" => &Self::ALL,
             _ => &[],
         }
@@ -79,6 +87,7 @@ pub enum Loaded {
     Tasks(Vec<TaskDto>),
     MyPrs(ListDto<PullRequestDto>),
     ReviewRequests(ListDto<ReviewRequestDto>),
+    Milestones(ListDto<MilestoneDto>),
 }
 
 impl Loaded {
@@ -90,6 +99,7 @@ impl Loaded {
             Self::Tasks(_) => Resource::Tasks,
             Self::MyPrs(_) => Resource::MyPrs,
             Self::ReviewRequests(_) => Resource::ReviewRequests,
+            Self::Milestones(_) => Resource::Milestones,
         }
     }
 }
@@ -127,6 +137,8 @@ pub enum Done {
     ReviewPosted(Box<ReviewDto>),
     /// A project's remembered review guide choice was saved.
     GuideRemembered(Box<ReviewGuidesDto>),
+    /// An item's milestone or labels were changed on GitHub.
+    ItemUpdated(Box<ItemUpdateDto>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +203,22 @@ pub enum Msg {
         error: Option<ErrorBody>,
     },
     Done(Done),
+    /// The answer to `Effect::FetchMilestoneItems`.
+    MilestoneItems {
+        repo: String,
+        number: u64,
+        result: Result<Vec<ForgeItemDto>, String>,
+    },
+    /// The answer to `Effect::LoadMilestoneChoices`: every milestone of the item's repo.
+    MilestoneChoices {
+        item: ItemRef,
+        result: Result<Vec<MilestoneDto>, ErrorBody>,
+    },
+    /// The answer to `Effect::LoadLabelChoices`: every label of the item's repo.
+    LabelChoices {
+        item: ItemRef,
+        result: Result<Vec<LabelDto>, ErrorBody>,
+    },
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {
         what: String,

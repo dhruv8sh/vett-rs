@@ -10,6 +10,8 @@
 
 pub mod builds;
 pub mod dashboard;
+pub mod item_edit;
+pub mod milestones;
 pub mod prs;
 pub mod reviews;
 pub mod tasks;
@@ -31,6 +33,7 @@ pub fn shown(view: ViewId) -> &'static [Resource] {
         ViewId::Prs => prs::SHOWN,
         ViewId::Builds => builds::SHOWN,
         ViewId::Tasks => tasks::SHOWN,
+        ViewId::Milestones => milestones::SHOWN,
     }
 }
 
@@ -51,6 +54,7 @@ fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
         ViewId::Prs => prs::KEYS,
         ViewId::Builds => builds::KEYS,
         ViewId::Tasks => tasks::KEYS,
+        ViewId::Milestones => milestones::KEYS,
     }
 }
 
@@ -60,6 +64,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Reviews => reviews::on_key(app, key),
         ViewId::Prs => prs::on_key(app, key),
         ViewId::Builds => builds::on_key(app, key),
+        ViewId::Milestones => milestones::on_key(app, key),
         ViewId::Dashboard | ViewId::Tasks => None,
     }
 }
@@ -71,6 +76,7 @@ pub fn nav(app: &mut App, nav: Nav) {
         ViewId::Prs => prs::nav(app, nav),
         ViewId::Builds => builds::nav(app, nav),
         ViewId::Tasks => tasks::nav(app, nav),
+        ViewId::Milestones => milestones::nav(app, nav),
     }
 }
 
@@ -80,6 +86,7 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         Resource::Builds => builds::on_loaded(app),
         Resource::Tasks => tasks::on_loaded(app),
         Resource::MyPrs | Resource::ReviewRequests => prs::on_loaded(app),
+        Resource::Milestones => milestones::on_loaded(app),
         Resource::Status | Resource::Reviews => {}
     }
     reviews::on_loaded(app, resource);
@@ -92,6 +99,7 @@ pub fn remember(app: &mut App) {
     prs::remember(app);
     tasks::remember(app);
     reviews::remember(app);
+    milestones::remember(app);
 }
 
 /// Per-view polling after every message (e.g. the selected build's log).
@@ -99,6 +107,7 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
     match app.view {
         ViewId::Builds => builds::poll(app),
         ViewId::Reviews => reviews::poll(app),
+        ViewId::Milestones => milestones::poll(app),
         _ => Vec::new(),
     }
 }
@@ -124,5 +133,6 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         ViewId::Prs => prs::draw(app, frame, area),
         ViewId::Builds => builds::draw(app, frame, area),
         ViewId::Tasks => tasks::draw(app, frame, area),
+        ViewId::Milestones => milestones::draw(app, frame, area),
     }
 }

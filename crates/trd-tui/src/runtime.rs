@@ -11,8 +11,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use trd_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
-    ListDto, ListParams, PullRequestDto, ReviewListParams, ReviewLogParams, ScopeParam,
-    StartReviewsRequest, StateParam, StatusDto, TaskDto, TaskQuery, routes,
+    ForgeMetaParams, ListDto, ListParams, PullRequestDto, ReviewListParams, ReviewLogParams,
+    ScopeParam, StartReviewsRequest, StateParam, StatusDto, TaskDto, TaskQuery, routes,
 };
 use trd_client::{Client, ClientError, Since};
 
@@ -188,6 +188,11 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::PostReview { .. } => "a review post",
         Effect::PostReviews { .. } => "a bulk review post",
         Effect::OpenUrl(_) => "a browser open",
+        Effect::FetchMilestoneItems { .. } => "a milestone fetch",
+        Effect::LoadMilestoneChoices { .. } | Effect::LoadLabelChoices { .. } => {
+            "a milestone or label lookup"
+        }
+        Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
         Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
     }
 }
@@ -248,6 +253,11 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, effect: Effect) -> 
         Effect::PostReviews { items, allow_stale } => {
             post_reviews(client, tx, items, allow_stale).await
         }
+        forge @ (Effect::FetchMilestoneItems { .. }
+        | Effect::LoadMilestoneChoices { .. }
+        | Effect::LoadLabelChoices { .. }
+        | Effect::SetMilestone { .. }
+        | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
         Effect::OpenUrl(url) => match open_url(&url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
@@ -283,6 +293,68 @@ async fn post_reviews(
         });
     }
     Msg::BulkPostFinished { error: None }
+}
+
+/// The milestone and label effects of [`execute`].
+async fn execute_forge(client: &Client, effect: Effect) -> Msg {
+    let only = |item: &crate::effect::ItemRef| ForgeMetaParams {
+        repo: Some(item.repo.clone()),
+        ..ForgeMetaParams::default()
+    };
+    match effect {
+        Effect::FetchMilestoneItems { repo, number } => {
+            let result = client
+                .milestone_items(&repo, number)
+                .await
+                .map(|l| l.items)
+                .map_err(|e| error_text(&e));
+            Msg::MilestoneItems {
+                repo,
+                number,
+                result,
+            }
+        }
+        Effect::LoadMilestoneChoices { item } => {
+            let result = client
+                .milestones(&only(&item))
+                .await
+                .map(|l| l.items)
+                .map_err(|e| e.body());
+            Msg::MilestoneChoices { item, result }
+        }
+        Effect::LoadLabelChoices { item } => {
+            let result = client
+                .labels(&only(&item))
+                .await
+                .map(|l| l.items)
+                .map_err(|e| e.body());
+            Msg::LabelChoices { item, result }
+        }
+        Effect::SetMilestone { item, milestone } => match client
+            .set_milestone(&item.repo, item.kind, item.number, milestone.as_deref())
+            .await
+        {
+            Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
+            Err(e) => Msg::Failed {
+                what: format!("cannot set the milestone of {}", item.label()),
+                error: e.body(),
+            },
+        },
+        Effect::EditLabels { item, add, remove } => match client
+            .edit_labels(&item.repo, item.kind, item.number, &add, &remove)
+            .await
+        {
+            Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
+            Err(e) => Msg::Failed {
+                what: format!("cannot change the labels of {}", item.label()),
+                error: e.body(),
+            },
+        },
+        other => Msg::Failed {
+            what: format!("internal: {other:?}"),
+            error: ErrorBody::internal("not a forge effect"),
+        },
+    }
 }
 
 /// The review effects of [`execute`].
@@ -411,6 +483,9 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
             )
         }
         Resource::ReviewRequests => Loaded::ReviewRequests(client.review_requests(None).await?),
+        Resource::Milestones => {
+            Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
+        }
     })
 }
 

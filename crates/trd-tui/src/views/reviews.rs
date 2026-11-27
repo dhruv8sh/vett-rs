@@ -43,6 +43,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("c", "cancel the highlighted run (asks first)"),
     ("l", "show / hide the highlighted run's log"),
     ("o", "open the PR in the browser"),
+    ("m", "requests: set the PR's milestone (asks first)"),
+    ("L", "requests: add / remove the PR's labels (asks first)"),
 ];
 pub const EDITOR_KEYS: &[(&str, &str)] = &[
     ("space", "include / exclude the comment"),
@@ -245,6 +247,20 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('K') => {
             app.reviews.focus = Pane::Requests;
             Vec::new()
+        }
+        KeyCode::Char(c @ ('m' | 'L')) if app.reviews.focus == Pane::Requests => {
+            let item = highlighted_request(app).map(|r| crate::effect::ItemRef {
+                repo: r.repo.clone(),
+                kind: trd_api::ItemKindDto::Pr,
+                number: r.number,
+                milestone: r.milestone.clone(),
+                labels: r.labels.clone(),
+            });
+            if c == 'm' {
+                super::item_edit::pick_milestone(app, item)
+            } else {
+                super::item_edit::pick_labels(app, item)
+            }
         }
         KeyCode::Char(' ') => {
             match app.reviews.focus {
@@ -1129,7 +1145,7 @@ pub fn remember(app: &mut App) {
 /// Results of review effects (`Done` variants other than builds').
 pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
     match done {
-        Done::BuildCancelled(_) => Vec::new(),
+        Done::BuildCancelled(_) | Done::ItemUpdated(_) => Vec::new(),
         Done::ReviewsStarted { runs, requested_at } => {
             app.reviews.starting = false;
             let existing = runs
@@ -1761,6 +1777,28 @@ mod tests {
             Msg::Loaded(Loaded::ReviewRequests(request_list())),
         );
         app
+    }
+
+    #[test]
+    fn m_and_l_on_a_request_load_its_repo_choices() {
+        let mut app = on_reviews();
+        let fx = update(&mut app, key('L'));
+        assert!(
+            matches!(&fx[..], [Effect::LoadLabelChoices { item }] if item.kind == trd_api::ItemKindDto::Pr),
+            "{fx:?}"
+        );
+        let fx = update(&mut app, key('m'));
+        assert!(
+            matches!(&fx[..], [Effect::LoadMilestoneChoices { .. }]),
+            "{fx:?}"
+        );
+        update(&mut app, key('J'));
+        let fx = update(&mut app, key('m'));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::LoadMilestoneChoices { .. })),
+            "not on the runs pane: {fx:?}"
+        );
     }
 
     /// The draft editor of `rev00001`.

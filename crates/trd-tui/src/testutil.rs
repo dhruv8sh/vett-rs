@@ -312,3 +312,89 @@ pub fn event(seq: u64, kind: &str) -> EventDto {
         payload: serde_json::json!({}),
     }
 }
+
+pub fn milestone(
+    repo: &str,
+    number: u64,
+    title: &str,
+    open: u64,
+    closed: u64,
+) -> trd_api::MilestoneDto {
+    let total = open + closed;
+    trd_api::MilestoneDto {
+        repo: repo.into(),
+        number,
+        title: title.into(),
+        description: String::new(),
+        state: trd_api::MilestoneStateDto::Open,
+        due_on: Some("2026-12-15T08:00:00Z".into()),
+        open_issues: open,
+        closed_issues: closed,
+        percent_complete: (closed * 100)
+            .checked_div(total)
+            .map_or(0, |p| u8::try_from(p).unwrap()),
+        url: format!("https://github.com/{repo}/milestone/{number}"),
+    }
+}
+
+/// `o/a`: v2.1 (open, 25%), v2.2 (open), v1.0 (closed).
+pub fn milestones() -> ListDto<trd_api::MilestoneDto> {
+    let mut old = milestone("o/a", 1, "v1.0", 0, 4);
+    old.state = trd_api::MilestoneStateDto::Closed;
+    old.due_on = None;
+    ListDto {
+        items: vec![
+            milestone("o/a", 3, "v2.1", 3, 1),
+            milestone("o/a", 4, "v2.2", 0, 0),
+            old,
+        ],
+        warnings: vec![],
+    }
+}
+
+/// The items of `o/a` milestone 3: issue #1613 (labels wip) and merged PR #9.
+pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
+    let item = |kind, number: u64, title: &str, state, labels: &[&str]| trd_api::ForgeItemDto {
+        repo: "o/a".into(),
+        kind,
+        number,
+        title: title.into(),
+        author: "carol".into(),
+        state,
+        url: format!("https://github.com/o/a/issues/{number}"),
+        milestone: Some("v2.1".into()),
+        labels: labels.iter().map(ToString::to_string).collect(),
+        updated_at: "2026-11-26T11:00:00Z".into(),
+    };
+    vec![
+        item(
+            trd_api::ItemKindDto::Issue,
+            1613,
+            "Crash on start",
+            trd_api::ItemStateDto::Open,
+            &["wip"],
+        ),
+        item(
+            trd_api::ItemKindDto::Pr,
+            9,
+            "Fix the crash",
+            trd_api::ItemStateDto::Merged,
+            &[],
+        ),
+    ]
+}
+
+/// Labels of `o/a`.
+pub fn labels() -> Vec<trd_api::LabelDto> {
+    let label = |name: &str, color: &str, description: &str| trd_api::LabelDto {
+        repo: "o/a".into(),
+        name: name.into(),
+        color: color.into(),
+        description: description.into(),
+    };
+    vec![
+        label("bug", "d73a4a", "Something is broken"),
+        label("docs", "0075ca", ""),
+        label("wip", "fbca04", "Work in progress"),
+    ]
+}

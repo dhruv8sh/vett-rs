@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use trd_api::{GuideChoiceDto, GuideSelectionDto, ReviewDraftDto, ReviewPrRef};
+use trd_api::{GuideChoiceDto, GuideSelectionDto, ItemKindDto, ReviewDraftDto, ReviewPrRef};
 
 use crate::msg::Resource;
 
@@ -53,6 +53,28 @@ pub enum Effect {
         items: Vec<BulkPostItem>,
         allow_stale: bool,
     },
+    /// The issues and PRs of milestone `number` of `repo`; answered with
+    /// `Msg::MilestoneItems`.
+    FetchMilestoneItems { repo: String, number: u64 },
+    /// Every milestone of `item`'s repo, for the milestone picker; answered with
+    /// `Msg::MilestoneChoices`.
+    LoadMilestoneChoices { item: ItemRef },
+    /// Every label of `item`'s repo, for the label picker; answered with
+    /// `Msg::LabelChoices`.
+    LoadLabelChoices { item: ItemRef },
+    /// Move the item into `milestone` (`None`: out of its milestone) on GitHub; answered
+    /// with `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    SetMilestone {
+        item: ItemRef,
+        milestone: Option<String>,
+    },
+    /// Add and remove labels of the item on GitHub, in one call; answered with
+    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    EditLabels {
+        item: ItemRef,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
     /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
     OpenUrl(String),
     /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,
@@ -70,6 +92,24 @@ pub enum Effect {
         suffix: String,
         target: EditTarget,
     },
+}
+
+/// An issue or pull request whose milestone or labels may be changed, with what it has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRef {
+    /// `owner/name`.
+    pub repo: String,
+    pub kind: ItemKindDto,
+    pub number: u64,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+}
+
+impl ItemRef {
+    /// `owner/name#N`.
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.repo, self.number)
+    }
 }
 
 /// One review of a bulk post: the drafted run and the stored draft that was shown.

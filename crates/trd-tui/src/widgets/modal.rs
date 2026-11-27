@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
@@ -352,6 +352,121 @@ impl Picker {
     }
 }
 
+/// One option of a [`ChecklistPicker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistItem {
+    /// What the option stands for (e.g. a label name); also how it is checked.
+    pub key: String,
+    /// A colour swatch drawn before the text, if any.
+    pub swatch: Option<Color>,
+    pub text: String,
+    /// Dimmed text after `text` (e.g. a description).
+    pub detail: String,
+}
+
+/// Check any number of options: j/k move, `space` toggles, `enter` confirms, `esc` cancels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistPicker {
+    pub title: String,
+    pub items: Vec<ChecklistItem>,
+    pub selection: ListSelection,
+}
+
+impl ChecklistPicker {
+    /// Starts with the options whose keys are in `checked` checked.
+    pub fn new<'a>(
+        title: impl Into<String>,
+        items: Vec<ChecklistItem>,
+        checked: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut selection = ListSelection::default();
+        for key in checked {
+            if items.iter().any(|i| i.key == key) && !selection.is_checked(key) {
+                selection.toggle(key);
+            }
+        }
+        Self {
+            title: title.into(),
+            items,
+            selection,
+        }
+    }
+
+    pub fn nav(&mut self, nav: Nav) {
+        self.selection.nav(nav, self.items.len());
+    }
+
+    /// Checks or unchecks the highlighted option.
+    pub fn toggle(&mut self) {
+        if let Some(i) = self.selection.selected(self.items.len()) {
+            let key = self.items[i].key.clone();
+            self.selection.toggle(&key);
+        }
+    }
+
+    /// Keys of the checked options, in option order.
+    pub fn checked(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| self.selection.is_checked(&i.key))
+            .map(|i| i.key.clone())
+            .collect()
+    }
+
+    pub fn render(&self, frame: &mut Frame) {
+        let screen = frame.area();
+        let height = u16::try_from(self.items.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2)
+            .min(screen.height.saturating_sub(2).max(3));
+        let width = screen.width.saturating_sub(8).clamp(20, 80);
+        let area = centered(screen, width, height);
+        frame.render_widget(Clear, area);
+        let block = Block::bordered()
+            .title(format!(" {} ", self.title))
+            .title_bottom(" space toggle · enter apply · esc cancel ")
+            .border_style(Style::new().yellow());
+        let items: Vec<ListItem> = self
+            .items
+            .iter()
+            .map(|item| {
+                let mark = if self.selection.is_checked(&item.key) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
+                let mut spans = vec![Span::from(mark)];
+                if let Some(color) = item.swatch {
+                    spans.push(Span::styled("██", Style::new().fg(color)));
+                    spans.push(Span::from(" "));
+                }
+                spans.push(Span::from(item.text.clone()));
+                if !item.detail.is_empty() {
+                    spans.push(Span::from(format!("  {}", item.detail)).dim());
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("› ");
+        let mut state =
+            ListState::default().with_selected(self.selection.selected(self.items.len()));
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+}
+
+/// `rrggbb` (an optional leading `#`) as a colour.
+pub fn hex_color(hex: &str) -> Option<Color> {
+    let hex = hex.trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(Color::Rgb(byte(0)?, byte(2)?, byte(4)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +503,30 @@ mod tests {
         // Scrolling never runs past the end.
         dialog.scroll.nav(Nav::PageDown);
         assert_eq!(screen(&dialog, 60, 20), last);
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(hex_color("d73a4a"), Some(Color::Rgb(0xd7, 0x3a, 0x4a)));
+        assert_eq!(hex_color("#00ff10"), Some(Color::Rgb(0, 0xff, 0x10)));
+        assert_eq!(hex_color("nope"), None);
+        assert_eq!(hex_color("éééé"), None);
+    }
+
+    #[test]
+    fn checklist_starts_with_known_keys_checked_and_toggles() {
+        let item = |k: &str| ChecklistItem {
+            key: k.into(),
+            swatch: None,
+            text: k.into(),
+            detail: String::new(),
+        };
+        let mut p = ChecklistPicker::new("t", vec![item("a"), item("b")], ["b", "gone"]);
+        assert_eq!(p.checked(), ["b"]);
+        p.toggle();
+        p.nav(Nav::Down);
+        p.toggle();
+        assert_eq!(p.checked(), ["a"]);
     }
 
     #[test]

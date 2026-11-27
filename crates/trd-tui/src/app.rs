@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use trd_api::{
-    BuildDto, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewPrRef,
-    ReviewRequestDto, StatusDto, TaskDto,
+    BuildDto, EventDto, ListDto, MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto,
+    ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto,
 };
 
-use crate::effect::Effect;
+use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
-use crate::views::{self, builds, prs, reviews, tasks};
-use crate::widgets::{ConfirmDialog, Nav, Notice, Picker};
+use crate::views::{self, builds, item_edit, milestones, prs, reviews, tasks};
+use crate::widgets::{ChecklistPicker, ConfirmDialog, Nav, Notice, Picker};
 
 /// Events kept for the dashboard (newest first).
 pub const EVENT_HISTORY: usize = 50;
@@ -30,16 +30,18 @@ pub enum ViewId {
     Prs,
     Builds,
     Tasks,
+    Milestones,
 }
 
 impl ViewId {
     /// In tab order; tab `n` (key `n`) is `ALL[n - 1]`.
-    pub const ALL: [ViewId; 5] = [
+    pub const ALL: [ViewId; 6] = [
         Self::Dashboard,
         Self::Reviews,
         Self::Prs,
         Self::Builds,
         Self::Tasks,
+        Self::Milestones,
     ];
 
     pub fn title(self) -> &'static str {
@@ -49,6 +51,7 @@ impl ViewId {
             Self::Prs => "PRs",
             Self::Builds => "Builds",
             Self::Tasks => "Tasks",
+            Self::Milestones => "Milestones",
         }
     }
 
@@ -56,7 +59,7 @@ impl ViewId {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
 
-    /// The view of number key `c` (`'1'..='5'`).
+    /// The view of number key `c` (`'1'..='6'`).
     pub fn from_digit(c: char) -> Option<Self> {
         let n = c.to_digit(10)? as usize;
         Self::ALL.get(n.checked_sub(1)?).copied()
@@ -84,6 +87,7 @@ pub struct Data {
     pub tasks: Option<Vec<TaskDto>>,
     pub my_prs: Option<ListDto<PullRequestDto>>,
     pub review_requests: Option<ListDto<ReviewRequestDto>>,
+    pub milestones: Option<ListDto<MilestoneDto>>,
 }
 
 impl Data {
@@ -95,6 +99,7 @@ impl Data {
             Loaded::Tasks(v) => self.tasks = Some(v),
             Loaded::MyPrs(v) => self.my_prs = Some(v),
             Loaded::ReviewRequests(v) => self.review_requests = Some(v),
+            Loaded::Milestones(v) => self.milestones = Some(v),
         }
     }
 }
@@ -140,6 +145,22 @@ pub enum Action {
     },
     /// Close the draft editor, dropping unsaved changes.
     DiscardDraft,
+    /// Ask before moving `item` into `milestone` (`None`: out of its milestone).
+    ConfirmMilestone {
+        item: ItemRef,
+        milestone: Option<String>,
+    },
+    /// Move `item` into `milestone` on GitHub (confirmed).
+    SetMilestone {
+        item: ItemRef,
+        milestone: Option<String>,
+    },
+    /// Add and remove labels of `item` on GitHub (confirmed).
+    EditLabels {
+        item: ItemRef,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +182,11 @@ pub enum Modal {
     },
     /// Must be acknowledged with `enter`/`esc`.
     Notice(Notice),
+    /// Check the labels `item` should have; `enter` asks to apply the difference.
+    LabelPicker {
+        item: ItemRef,
+        picker: ChecklistPicker,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +204,7 @@ pub struct App {
     pub builds: builds::BuildsState,
     pub tasks: tasks::TasksState,
     pub reviews: reviews::ReviewsState,
+    pub milestones: milestones::MilestonesState,
     pub modal: Option<Modal>,
     pub status: Option<StatusMessage>,
     pub connection: Connection,
@@ -200,6 +227,7 @@ impl App {
             builds: builds::BuildsState::default(),
             tasks: tasks::TasksState::default(),
             reviews: reviews::ReviewsState::default(),
+            milestones: milestones::MilestonesState::default(),
             modal: None,
             status: None,
             connection: Connection::Connecting,
@@ -298,11 +326,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Event(event) => {
-            for r in Resource::affected_by(&event.kind) {
-                app.refresh.mark_dirty(*r);
-            }
-            app.events.push_front(event);
-            app.events.truncate(EVENT_HISTORY);
+            on_event(app, event);
             Vec::new()
         }
         Msg::Connection(connection) => {
@@ -345,8 +369,12 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 ));
                 app.request(&[Resource::Builds, Resource::Status])
             }
+            Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
             other => reviews::on_done(app, other),
         },
+        msg @ (Msg::MilestoneItems { .. }
+        | Msg::MilestoneChoices { .. }
+        | Msg::LabelChoices { .. }) => handle_forge(app, msg),
         msg @ (Msg::ReviewLog { .. } | Msg::ReviewLogFailed { .. }) => {
             reviews::on_log_msg(app, msg);
             Vec::new()
@@ -387,6 +415,36 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+    }
+}
+
+fn on_event(app: &mut App, event: EventDto) {
+    for r in Resource::affected_by(&event.kind) {
+        app.refresh.mark_dirty(*r);
+    }
+    if event.kind.starts_with("forge.") {
+        milestones::mark_items_stale(app);
+    }
+    app.events.push_front(event);
+    app.events.truncate(EVENT_HISTORY);
+}
+
+/// Answers to the milestone and label effects.
+fn handle_forge(app: &mut App, msg: Msg) -> Vec<Effect> {
+    match msg {
+        Msg::MilestoneItems {
+            repo,
+            number,
+            result,
+        } => {
+            milestones::on_items(app, &repo, number, result);
+            Vec::new()
+        }
+        Msg::MilestoneChoices { item, result } => {
+            item_edit::on_milestone_choices(app, &item, result)
+        }
+        Msg::LabelChoices { item, result } => item_edit::on_label_choices(app, item, result),
+        _ => Vec::new(),
     }
 }
 
@@ -524,6 +582,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 Vec::new()
             }
         },
+        Modal::LabelPicker { item, picker } => item_edit::label_picker_key(app, item, picker, key),
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -566,6 +625,17 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("discarded the unsaved changes");
             Vec::new()
         }
+        Action::ConfirmMilestone { item, milestone } => {
+            item_edit::confirm_milestone(app, item, milestone)
+        }
+        Action::SetMilestone { item, milestone } => {
+            app.info(format!("setting the milestone of {}…", item.label()));
+            vec![Effect::SetMilestone { item, milestone }]
+        }
+        Action::EditLabels { item, add, remove } => {
+            app.info(format!("changing the labels of {}…", item.label()));
+            vec![Effect::EditLabels { item, add, remove }]
+        }
     }
 }
 
@@ -582,11 +652,15 @@ mod tests {
         update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Tasks);
         update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Milestones);
+        update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Dashboard);
         update(&mut app, code(KeyCode::BackTab));
-        assert_eq!(app.view, ViewId::Tasks);
+        assert_eq!(app.view, ViewId::Milestones);
         update(&mut app, key('9'));
-        assert_eq!(app.view, ViewId::Tasks);
+        assert_eq!(app.view, ViewId::Milestones);
+        update(&mut app, key('6'));
+        assert_eq!(app.view, ViewId::Milestones);
         update(&mut app, key('2'));
         assert_eq!(app.view, ViewId::Reviews);
     }

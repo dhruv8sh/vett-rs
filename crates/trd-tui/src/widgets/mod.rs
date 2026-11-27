@@ -8,6 +8,6 @@ pub mod modal;
 pub mod selection;
 pub mod table;
 
-pub use modal::{ConfirmDialog, Notice, Picker, Scroll};
+pub use modal::{ChecklistItem, ChecklistPicker, ConfirmDialog, Notice, Picker, Scroll};
 pub use selection::{ListSelection, Nav};
 pub use table::{SelectableTable, TableRow};

@@ -13,7 +13,7 @@ use crate::widgets::modal::render_modal;
 
 /// Global keys, for the help overlay.
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
-    ("1-5", "switch view (tab / shift-tab cycle)"),
+    ("1-6", "switch view (tab / shift-tab cycle)"),
     ("j/k ↑/↓", "move"),
     ("g/G", "first / last"),
     ("r", "refresh this view"),
@@ -46,6 +46,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Confirm { dialog, .. }) => dialog.render(frame),
         Some(Modal::Picker { picker, .. }) => picker.render(frame),
         Some(Modal::Notice(notice)) => notice.render(frame),
+        Some(Modal::LabelPicker { picker, .. }) => picker.render(frame),
     }
 }
 
@@ -115,7 +116,14 @@ mod tests {
         let mut app = app();
         update(&mut app, Msg::Connection(Connection::Connected));
         let screen = render(&app, 100, 20);
-        for t in ["1 Dashboard", "2 Reviews", "3 PRs", "4 Builds", "5 Tasks"] {
+        for t in [
+            "1 Dashboard",
+            "2 Reviews",
+            "3 PRs",
+            "4 Builds",
+            "5 Tasks",
+            "6 Milestones",
+        ] {
             assert!(screen.contains(t), "{t}: {screen}");
         }
         assert!(screen.contains("● connected"));
