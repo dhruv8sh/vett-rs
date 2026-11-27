@@ -3,9 +3,9 @@ use std::path::Path;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
-use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery};
+use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskLaunchedReq, TaskQuery};
 use trd_core::ids::ProjectId;
-use trd_core::services::tasks::NewTask;
+use trd_core::services::tasks::{Launch, NewTask};
 use trd_core::task::{Task, TaskKind};
 
 use super::not_a_project;
@@ -82,6 +82,29 @@ pub async fn abandon(
     let task = s
         .tasks
         .abandon(task.id, req.remove_worktree, req.force)
+        .await?;
+    one(&s, &task).await.map(Json)
+}
+
+/// Records a launched Claude Code session (`task.launched`); the client opened the window.
+pub async fn launched(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<TaskLaunchedReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s
+        .tasks
+        .record_launch(
+            task.id,
+            Launch {
+                mode: req.mode,
+                effort: req.effort,
+                terminal: req.terminal,
+            },
+        )
         .await?;
     one(&s, &task).await.map(Json)
 }

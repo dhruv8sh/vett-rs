@@ -23,6 +23,16 @@ pub struct NewTask {
     pub owned_paths: Vec<String>,
 }
 
+/// What a launched Claude Code session was started with. The prompt is deliberately not
+/// part of it: events are visible to every client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub mode: String,
+    pub effort: Option<String>,
+    /// The terminal program that opened the window, e.g. `kitty`.
+    pub terminal: String,
+}
+
 pub struct TaskService {
     store: Arc<dyn Store>,
     tasks: Arc<dyn TaskStore>,
@@ -191,6 +201,31 @@ impl TaskService {
             )
             .await?;
         }
+        Ok(task)
+    }
+
+    /// Records that a Claude Code session was launched for the task: emits `task.launched`.
+    /// An abandoned task is refused with `Invalid`.
+    pub async fn record_launch(&self, id: TaskId, launch: Launch) -> CoreResult<Task> {
+        let task = self.get(id).await?;
+        if task.status == TaskStatus::Abandoned {
+            return Err(CoreError::Invalid {
+                message: format!("task `{}` is abandoned", task.slug),
+                hint: Some("create a new task with `trd task new`".to_string()),
+            });
+        }
+        self.emit(
+            EventKind::TaskLaunched,
+            &task,
+            json!({
+                "task": task.id,
+                "slug": task.slug,
+                "mode": launch.mode,
+                "effort": launch.effort,
+                "terminal": launch.terminal,
+            }),
+        )
+        .await?;
         Ok(task)
     }
 

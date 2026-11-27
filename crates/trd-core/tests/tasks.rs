@@ -303,3 +303,45 @@ async fn abandon_of_a_vanished_row_is_not_found() {
         "no task.updated for a missing row"
     );
 }
+
+#[tokio::test]
+async fn record_launch_emits_task_launched_without_the_prompt() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "launch me")).await.unwrap();
+    h.tasks
+        .record_launch(
+            task.id,
+            trd_core::services::tasks::Launch {
+                mode: "plan".into(),
+                effort: Some("high".into()),
+                terminal: "kitty".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let events = h.publisher.events();
+    let last = events.last().unwrap();
+    assert_eq!(last.kind, EventKind::TaskLaunched);
+    assert_eq!(last.project, Some(h.widget));
+    assert_eq!(last.payload["task"], serde_json::json!(task.id));
+    assert_eq!(last.payload["slug"], "launch-me");
+    assert_eq!(last.payload["mode"], "plan");
+    assert_eq!(last.payload["effort"], "high");
+    assert_eq!(last.payload["terminal"], "kitty");
+    assert!(last.payload.get("prompt").is_none());
+
+    let abandoned = h.tasks.abandon(task.id, false, false).await.unwrap();
+    let err = h
+        .tasks
+        .record_launch(
+            abandoned.id,
+            trd_core::services::tasks::Launch {
+                mode: "plan".into(),
+                effort: None,
+                terminal: "kitty".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+}

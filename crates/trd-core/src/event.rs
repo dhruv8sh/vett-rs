@@ -15,6 +15,9 @@ pub enum EventKind {
     TaskCreated,
     #[serde(rename = "task.updated")]
     TaskUpdated,
+    /// A Claude Code session was launched for a task (from the CLI or TUI).
+    #[serde(rename = "task.launched")]
+    TaskLaunched,
     #[serde(rename = "worktree.created")]
     WorktreeCreated,
     #[serde(rename = "worktree.removed")]
@@ -49,12 +52,13 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 20] = [
+    pub const ALL: [EventKind; 21] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
         Self::TaskCreated,
         Self::TaskUpdated,
+        Self::TaskLaunched,
         Self::WorktreeCreated,
         Self::WorktreeRemoved,
         Self::BuildQueued,
@@ -79,6 +83,7 @@ impl EventKind {
             Self::ProjectRemoved => "project.removed",
             Self::TaskCreated => "task.created",
             Self::TaskUpdated => "task.updated",
+            Self::TaskLaunched => "task.launched",
             Self::WorktreeCreated => "worktree.created",
             Self::WorktreeRemoved => "worktree.removed",
             Self::BuildQueued => "build.queued",

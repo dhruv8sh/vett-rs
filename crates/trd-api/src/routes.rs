@@ -78,6 +78,14 @@ pub fn task_abandon(key: &str) -> String {
     format!("{}/abandon", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_launched`].
+pub const TASK_LAUNCHED: &str = "/v1/tasks/{key}/launched";
+
+/// Records that a Claude Code session was launched for the task (`task.launched`).
+pub fn task_launched(key: &str) -> String {
+    format!("{}/launched", task(key))
+}
+
 pub const BUILDS: &str = "/v1/builds";
 /// axum route pattern; build concrete paths with [`build`].
 pub const BUILD: &str = "/v1/builds/{key}";

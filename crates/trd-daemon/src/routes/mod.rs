@@ -47,6 +47,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASKS, get(tasks::list).post(tasks::create))
         .route(routes::TASK, get(tasks::show))
         .route(routes::TASK_ABANDON, post(tasks::abandon))
+        .route(routes::TASK_LAUNCHED, post(tasks::launched))
         .route(routes::BUILDS, get(builds::list).post(builds::submit))
         .route(routes::BUILD, get(builds::show))
         .route(routes::BUILD_CANCEL, post(builds::cancel))

@@ -706,6 +706,24 @@ async fn task_lifecycle_over_http() {
     let by_id = format!("/v1/tasks/{}", task["id"].as_str().unwrap());
     assert_eq!(call(&h.app, "GET", &by_id, None).await.1, task);
 
+    let (status, launched) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launched",
+        Some(json!({ "mode": "plan", "effort": "high", "terminal": "kitty" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    assert_eq!(launched["slug"], "fix-login");
+    let (status, bad) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launched",
+        Some(json!({ "effort": "high" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
     let (status, abandoned) = call(
         &h.app,
         "POST",
@@ -715,6 +733,16 @@ async fn task_lifecycle_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK, "{abandoned}");
     assert_eq!(abandoned["status"], "abandoned");
+
+    let (status, refused) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launched",
+        Some(json!({ "mode": "plan", "terminal": "kitty" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid");
 
     let (status, again) = call(
         &h.app,
