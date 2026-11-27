@@ -22,6 +22,17 @@ pub fn clock(at: &str) -> String {
         .map_or_else(|_| at.to_string(), |t| t.strftime("%H:%M:%S").to_string())
 }
 
+/// `12.3 KiB`, or bytes below 1 KiB.
+pub fn size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let kib = bytes as f64 / 1024.0;
+        format!("{kib:.1} KiB")
+    }
+}
+
 /// A colour for a build/review/task state.
 pub fn state_style(state: &str) -> Style {
     match state {

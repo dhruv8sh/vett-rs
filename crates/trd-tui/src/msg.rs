@@ -8,7 +8,7 @@ use crossterm::event::KeyEvent;
 use crate::effect::EditTarget;
 use trd_api::{
     BuildDto, BuildLogDto, ErrorBody, EventDto, ListDto, PullRequestDto, ReviewDraftDto, ReviewDto,
-    ReviewLogDto, ReviewRequestDto, StatusDto, TaskDto,
+    ReviewGuidesDto, ReviewLogDto, ReviewRequestDto, StatusDto, TaskDto,
 };
 
 /// A piece of daemon data the TUI fetches as a whole and keeps in
@@ -125,6 +125,8 @@ pub enum Done {
     ReviewCancelled(Box<ReviewDto>),
     DraftSaved(Box<ReviewDto>),
     ReviewPosted(Box<ReviewDto>),
+    /// A project's remembered review guide choice was saved.
+    GuideRemembered(Box<ReviewGuidesDto>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +167,10 @@ pub enum Msg {
     },
     ReviewsStartFailed {
         error: ErrorBody,
+    },
+    /// The answer to `Effect::FetchReviewGuides`: per project id, in the order asked.
+    ReviewGuides {
+        results: Vec<(String, Result<ReviewGuidesDto, ErrorBody>)>,
     },
     /// Posting failed; carries the attempt so a stale-head refusal can be retried with
     /// `allow_stale`.

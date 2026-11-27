@@ -3,6 +3,7 @@
 //! (toggle and edit comments, verdict, summary, save, post after a confirm listing exactly
 //! what will be posted).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -12,8 +13,9 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
 use trd_api::{
-    DraftCommentDto, ErrorBody, ErrorCode, REVIEW_EFFORTS, REVIEW_VERDICTS, ReviewDraftDto,
-    ReviewDto, ReviewLogDto, ReviewPrRef, ReviewRequestDto,
+    DraftCommentDto, ErrorBody, ErrorCode, GuideChoiceDto, GuideSelectionDto, REVIEW_EFFORTS,
+    REVIEW_VERDICTS, ReviewDraftDto, ReviewDto, ReviewGuideDto, ReviewGuidesDto, ReviewLogDto,
+    ReviewPrRef, ReviewRequestDto,
 };
 
 use crate::app::{Action, App, Data, Modal};
@@ -74,8 +76,23 @@ pub struct ReviewsState {
     pub editor: Option<DraftEditor>,
     /// Editor sessions opened so far (an edit result applies only to its own session).
     pub sessions: u64,
-    /// A bulk start is in flight; `s` waits for it.
+    /// A bulk start (or the guide lookup before it) is in flight; `s` waits for it.
     pub starting: bool,
+    /// The start being planned: its review guides are being chosen.
+    pub plan: Option<StartPlan>,
+}
+
+/// A start whose review guides are being chosen, project by project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartPlan {
+    pub prs: Vec<ReviewPrRef>,
+    pub effort: String,
+    /// Projects (with no remembered choice and some candidates) still to ask about.
+    pub ask: VecDeque<ReviewGuidesDto>,
+    /// Project names by id, for the questions.
+    pub names: BTreeMap<String, String>,
+    /// Chosen so far, by project id. Projects not in it use their remembered choice.
+    pub guides: BTreeMap<String, GuideSelectionDto>,
 }
 
 /// A daemon call the editor waits for; editing keys are refused meanwhile.
@@ -94,6 +111,8 @@ pub struct DraftEditor {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// The review guide the agent was given.
+    pub guide: Option<ReviewGuideDto>,
     /// The run's state (it can change under the editor: posted, cancelled elsewhere).
     pub state: String,
     pub saved: ReviewDraftDto,
@@ -116,6 +135,7 @@ impl DraftEditor {
             number: run.number,
             title: run.title.clone(),
             url: run.url.clone(),
+            guide: run.guide.clone(),
             state: run.state.clone(),
             saved: draft.clone(),
             draft,
@@ -282,6 +302,149 @@ fn start(app: &mut App) {
         .position(|e| *e == "medium")
         .unwrap_or(0);
     app.pick(Picker::new(title, options).with_cursor(medium), actions);
+}
+
+/// After the effort picker: looks up each project's review guides first.
+pub fn plan_start(app: &mut App, prs: Vec<ReviewPrRef>, effort: String) -> Vec<Effect> {
+    let mut projects: Vec<String> = Vec::new();
+    for pr in &prs {
+        if !projects.contains(&pr.project) {
+            projects.push(pr.project.clone());
+        }
+    }
+    app.reviews.plan = Some(StartPlan {
+        prs,
+        effort,
+        ask: VecDeque::new(),
+        names: BTreeMap::new(),
+        guides: BTreeMap::new(),
+    });
+    app.reviews.starting = true;
+    app.info("checking review guides…");
+    vec![Effect::FetchReviewGuides { projects }]
+}
+
+/// The projects' guides arrived: ask about those with candidates and nothing remembered.
+pub fn on_guides(
+    app: &mut App,
+    results: Vec<(String, Result<ReviewGuidesDto, ErrorBody>)>,
+) -> Vec<Effect> {
+    app.reviews.starting = false;
+    let Some(plan) = app.reviews.plan.as_mut() else {
+        return Vec::new();
+    };
+    for (project, result) in results {
+        match result {
+            Ok(info) => {
+                plan.names
+                    .insert(info.project_id.clone(), info.project.clone());
+                if info.remembered.is_none() && !info.candidates.is_empty() {
+                    plan.ask.push_back(info);
+                }
+            }
+            Err(error) => {
+                app.reviews.plan = None;
+                app.error(format!(
+                    "cannot start the reviews: cannot read the review guides of {project}: {}",
+                    describe(&error)
+                ));
+                return Vec::new();
+            }
+        }
+    }
+    continue_start(app)
+}
+
+/// The next guide picker, or, when every project is settled, the start itself.
+pub fn continue_start(app: &mut App) -> Vec<Effect> {
+    let Some(plan) = app.reviews.plan.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(info) = plan.ask.pop_front() {
+        let mut options: Vec<String> = info
+            .candidates
+            .iter()
+            .map(|c| format!("{} ({})", c.path, fmt::size(c.size)))
+            .collect();
+        options.push("none".to_string());
+        let mut actions: Vec<Action> = info
+            .candidates
+            .iter()
+            .map(|c| Action::ChooseGuide {
+                project: info.project_id.clone(),
+                path: Some(c.path.clone()),
+            })
+            .collect();
+        actions.push(Action::ChooseGuide {
+            project: info.project_id.clone(),
+            path: None,
+        });
+        app.pick(
+            Picker::new(format!("Review guide for {}", info.project), options),
+            actions,
+        );
+        return Vec::new();
+    }
+    let Some(plan) = app.reviews.plan.take() else {
+        return Vec::new();
+    };
+    app.reviews.starting = true;
+    app.info(format!(
+        "starting {} review(s) at {} effort…",
+        plan.prs.len(),
+        plan.effort
+    ));
+    vec![Effect::StartReviews {
+        prs: plan.prs,
+        effort: plan.effort,
+        guides: plan.guides,
+    }]
+}
+
+/// A guide was picked for `project`: use it, then ask whether to always use it.
+pub fn choose_guide(app: &mut App, project: String, path: Option<String>) -> Vec<Effect> {
+    let Some(plan) = app.reviews.plan.as_mut() else {
+        return Vec::new();
+    };
+    let name = plan.names.get(&project).cloned().unwrap_or(project.clone());
+    let (selection, dialog, choice) = match path {
+        Some(path) => (
+            GuideSelectionDto::Path(path.clone()),
+            ConfirmDialog::new(
+                format!("Always use {path} for reviews in {name}?"),
+                vec![
+                    "y: every review in this project uses it, without asking again".to_string(),
+                    "n: only this time".to_string(),
+                    "(change it later with `trd review guide`)".to_string(),
+                ],
+            )
+            .with_key('y', "always")
+            .with_no("this time only"),
+            GuideChoiceDto::Always { path },
+        ),
+        None => (
+            GuideSelectionDto::None,
+            ConfirmDialog::new(
+                format!("Never ask again for {name}?"),
+                vec![
+                    "y: reviews in this project use no guide, and trd does not ask again"
+                        .to_string(),
+                    "n: no guide this time; ask next time".to_string(),
+                    "(change it later with `trd review guide`)".to_string(),
+                ],
+            )
+            .with_key('y', "never ask")
+            .with_no("ask next time"),
+            GuideChoiceDto::Never,
+        ),
+    };
+    plan.guides.insert(project.clone(), selection);
+    app.confirm_or(
+        dialog,
+        Action::RememberGuide { project, choice },
+        Action::ContinueStart,
+    );
+    Vec::new()
 }
 
 fn open_editor(app: &mut App) {
@@ -634,6 +797,19 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             }
             app.request(&[Resource::Reviews])
         }
+        Done::GuideRemembered(info) => {
+            let text = match &info.remembered {
+                Some(GuideChoiceDto::Always { path }) => {
+                    format!("reviews in {} will always use {path}", info.project)
+                }
+                Some(GuideChoiceDto::Never) => {
+                    format!("reviews in {} use no guide; not asking again", info.project)
+                }
+                None => format!("forgot the review guide of {}", info.project),
+            };
+            app.info(text);
+            Vec::new()
+        }
         Done::ReviewPosted(run) => {
             if let Some(ed) = app.reviews.editor.as_mut().filter(|e| e.id == run.id) {
                 ed.busy = None;
@@ -956,6 +1132,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(format!("{}#{}", r.repo, r.number)),
                     Cell::from(r.state.as_str()).style(fmt::state_style(&r.state)),
                     Cell::from(r.effort.as_str()),
+                    guide_cell(r.guide.as_ref()),
                     Cell::from(fmt::age(when, app.wall)),
                     Cell::from(one_line(note)).dim(),
                 ],
@@ -964,12 +1141,21 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         .collect();
     SelectableTable::new(
         format!(" Review runs ({}) ", runs.len()),
-        &["id", "PR", "state", "effort", "age", "title / reason"],
+        &[
+            "id",
+            "PR",
+            "state",
+            "effort",
+            "guide",
+            "age",
+            "title / reason",
+        ],
         vec![
             Constraint::Length(8),
             Constraint::Length(18),
             Constraint::Length(9),
             Constraint::Length(6),
+            Constraint::Length(16),
             Constraint::Length(5),
             Constraint::Fill(1),
         ],
@@ -983,6 +1169,14 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         "no review runs yet: select requests above and press s"
     })
     .render(frame, area);
+}
+
+/// A run's guide in the runs pane: its file name, or a dim `-`.
+fn guide_cell(guide: Option<&ReviewGuideDto>) -> Cell<'static> {
+    match guide {
+        Some(g) => Cell::from(one_line(g.path.rsplit('/').next().unwrap_or(&g.path))).cyan(),
+        None => Cell::from("-").dim(),
+    }
 }
 
 /// Summary lines shown in the editor header (the rest is cut with `…`).
@@ -1028,6 +1222,10 @@ fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
     }
     if ed.state == "posted" {
         status.push(Span::from("   posted to GitHub").green().bold());
+    }
+    if let Some(g) = &ed.guide {
+        status.push(Span::from("   guide ").dim());
+        status.push(Span::from(format!("{} ({})", one_line(&g.path), fmt::size(g.size))).cyan());
     }
     let mut lines = vec![
         Line::from(status),
@@ -1167,9 +1365,202 @@ mod tests {
 
     fn confirm_dialog(app: &App) -> (&ConfirmDialog, &Action) {
         match &app.modal {
-            Some(Modal::Confirm { dialog, on_yes }) => (dialog, on_yes),
+            Some(Modal::Confirm { dialog, on_yes, .. }) => (dialog, on_yes),
             other => panic!("no confirm dialog: {other:?}"),
         }
+    }
+
+    fn guides_info(remembered: Option<GuideChoiceDto>, candidates: usize) -> ReviewGuidesDto {
+        ReviewGuidesDto {
+            project: "trd".into(),
+            project_id: "p1".into(),
+            candidates: (0..candidates)
+                .map(|i| trd_api::GuideCandidateDto {
+                    path: format!(".claude/agents/review-{i}.md"),
+                    size: 2048,
+                })
+                .collect(),
+            remembered,
+        }
+    }
+
+    /// Answers the guide lookup of the start being planned (project `p1`).
+    fn answer_guides(app: &mut App, info: ReviewGuidesDto) -> Vec<Effect> {
+        update(
+            app,
+            Msg::ReviewGuides {
+                results: vec![("p1".into(), Ok(info))],
+            },
+        )
+    }
+
+    /// `s` on the highlighted request (#7), effort medium.
+    fn start_highlighted(app: &mut App) {
+        update(app, key('s'));
+        let fx = update(app, code(KeyCode::Enter));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::FetchReviewGuides { .. })),
+            "{fx:?}"
+        );
+    }
+
+    fn start_effect(fx: &[Effect]) -> Option<&BTreeMap<String, GuideSelectionDto>> {
+        fx.iter().find_map(|e| match e {
+            Effect::StartReviews { guides, .. } => Some(guides),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_guide_picker_is_shown_only_without_a_remembered_choice_and_with_candidates() {
+        // Remembered: straight to the start.
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        let always = GuideChoiceDto::Always {
+            path: "g.md".into(),
+        };
+        let fx = answer_guides(&mut app, guides_info(Some(always), 2));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(start_effect(&fx), Some(&BTreeMap::new()));
+
+        // No candidates: no question either.
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        let fx = answer_guides(&mut app, guides_info(None, 0));
+        assert!(app.modal.is_none());
+        assert!(start_effect(&fx).is_some());
+
+        // Nothing remembered, candidates: the picker, with "none" last.
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        let fx = answer_guides(&mut app, guides_info(None, 2));
+        assert!(start_effect(&fx).is_none(), "{fx:?}");
+        let Some(Modal::Picker { picker, .. }) = &app.modal else {
+            panic!("no guide picker: {:?}", app.modal);
+        };
+        assert_eq!(picker.title, "Review guide for trd");
+        assert_eq!(
+            picker.options,
+            [
+                ".claude/agents/review-0.md (2.0 KiB)",
+                ".claude/agents/review-1.md (2.0 KiB)",
+                "none"
+            ]
+        );
+    }
+
+    #[test]
+    fn always_yes_remembers_the_guide_and_starts_with_it() {
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        answer_guides(&mut app, guides_info(None, 2));
+        update(&mut app, key('j'));
+        assert_eq!(update(&mut app, code(KeyCode::Enter)), vec![]);
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(
+            dialog.title,
+            "Always use .claude/agents/review-1.md for reviews in trd?"
+        );
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::RememberGuide {
+                project: "p1".into(),
+                choice: GuideChoiceDto::Always {
+                    path: ".claude/agents/review-1.md".into()
+                },
+            }),
+            "{fx:?}"
+        );
+        assert_eq!(
+            start_effect(&fx).unwrap()["p1"],
+            GuideSelectionDto::Path(".claude/agents/review-1.md".into())
+        );
+        update(
+            &mut app,
+            Msg::Done(Done::GuideRemembered(Box::new(guides_info(
+                Some(GuideChoiceDto::Always {
+                    path: ".claude/agents/review-1.md".into(),
+                }),
+                2,
+            )))),
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("always use"));
+    }
+
+    #[test]
+    fn no_uses_the_guide_this_time_only_and_none_can_mean_never_ask() {
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        answer_guides(&mut app, guides_info(None, 1));
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, key('n'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::RememberGuide { .. })));
+        assert_eq!(
+            start_effect(&fx).unwrap()["p1"],
+            GuideSelectionDto::Path(".claude/agents/review-0.md".into())
+        );
+
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        answer_guides(&mut app, guides_info(None, 1));
+        update(&mut app, key('j'));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(confirm_dialog(&app).0.title, "Never ask again for trd?");
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::RememberGuide {
+            project: "p1".into(),
+            choice: GuideChoiceDto::Never,
+        }));
+        assert_eq!(start_effect(&fx).unwrap()["p1"], GuideSelectionDto::None);
+
+        // Esc cancels the start.
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        answer_guides(&mut app, guides_info(None, 1));
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, code(KeyCode::Esc));
+        assert!(start_effect(&fx).is_none());
+        assert!(!app.reviews.starting);
+    }
+
+    #[test]
+    fn a_failed_guide_lookup_starts_nothing() {
+        let mut app = on_reviews();
+        start_highlighted(&mut app);
+        let fx = update(
+            &mut app,
+            Msg::ReviewGuides {
+                results: vec![(
+                    "p1".into(),
+                    Err(error(ErrorCode::NotFound, "project gone", None)),
+                )],
+            },
+        );
+        assert!(start_effect(&fx).is_none());
+        assert!(!app.reviews.starting);
+        assert!(app.reviews.plan.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("project gone"));
+    }
+
+    #[test]
+    fn renders_the_guide_in_the_runs_pane_and_the_editor() {
+        let mut app = on_reviews();
+        let mut runs = reviews();
+        runs[0].guide = Some(ReviewGuideDto {
+            path: ".claude/agents/pr-reviewer.md".into(),
+            size: 4096,
+        });
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        let text = render(&app, 140, 30);
+        assert!(text.contains("pr-reviewer.md"), "{text}");
+        update(&mut app, shift('J'));
+        update(&mut app, code(KeyCode::Enter));
+        let text = render(&app, 140, 30);
+        assert!(
+            text.contains("guide .claude/agents/pr-reviewer.md (4.0 KiB)"),
+            "{text}"
+        );
     }
 
     fn error(code: ErrorCode, message: &str, hint: Option<&str>) -> ErrorBody {
@@ -1217,6 +1608,14 @@ mod tests {
         assert_eq!(picker.chosen(), Some(1));
         update(&mut app, key('j'));
         let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.contains(&Effect::FetchReviewGuides {
+                projects: vec!["p1".into()]
+            }),
+            "{fx:?}"
+        );
+        // A remembered choice: no question, the daemon applies it.
+        let fx = answer_guides(&mut app, guides_info(Some(GuideChoiceDto::Never), 1));
         let starts: Vec<&Effect> = fx
             .iter()
             .filter(|e| matches!(e, Effect::StartReviews { .. }))
@@ -1235,6 +1634,7 @@ mod tests {
                     },
                 ],
                 effort: "high".into(),
+                guides: BTreeMap::new(),
             }]
         );
     }
@@ -1244,13 +1644,15 @@ mod tests {
         let mut app = on_reviews();
         update(&mut app, key('j'));
         update(&mut app, key('s'));
-        let fx = update(&mut app, code(KeyCode::Enter));
+        update(&mut app, code(KeyCode::Enter));
+        let fx = answer_guides(&mut app, guides_info(None, 0));
         assert!(fx.contains(&Effect::StartReviews {
             prs: vec![ReviewPrRef {
                 project: "p1".into(),
                 number: 8
             }],
             effort: "medium".into(),
+            guides: BTreeMap::new(),
         }));
     }
 
@@ -1409,6 +1811,16 @@ mod tests {
         let mut app = on_reviews();
         update(&mut app, key('s'));
         let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::FetchReviewGuides { .. }))
+        );
+        update(&mut app, key('s'));
+        assert!(
+            app.modal.is_none(),
+            "no second picker while looking up guides"
+        );
+        let fx = answer_guides(&mut app, guides_info(None, 0));
         assert!(fx.iter().any(|e| matches!(e, Effect::StartReviews { .. })));
         update(&mut app, key('s'));
         assert!(app.modal.is_none(), "no second picker while starting");

@@ -114,6 +114,19 @@ pub enum Action {
     CancelReview {
         id: String,
     },
+    /// Use this guide (`None`: no guide) for `project` in the start being planned, then ask
+    /// whether to remember it.
+    ChooseGuide {
+        project: String,
+        path: Option<String>,
+    },
+    /// Remember `choice` for `project`, then go on with the start being planned.
+    RememberGuide {
+        project: String,
+        choice: trd_api::GuideChoiceDto,
+    },
+    /// Go on with the start being planned (the next guide picker, or the start).
+    ContinueStart,
     /// Post `expected`, the draft the confirm dialog showed.
     PostReview {
         id: String,
@@ -127,10 +140,11 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
     Help,
-    /// `y` performs `on_yes`.
+    /// `y` performs `on_yes`; `n` performs `on_no`, if any (esc and q only close).
     Confirm {
         dialog: ConfirmDialog,
         on_yes: Action,
+        on_no: Option<Action>,
     },
     /// `enter` performs `actions[chosen]` (one action per option).
     Picker {
@@ -212,7 +226,20 @@ impl App {
 
     /// Opens a confirm dialog that performs `on_yes` on `y`.
     pub fn confirm(&mut self, dialog: ConfirmDialog, on_yes: Action) {
-        self.modal = Some(Modal::Confirm { dialog, on_yes });
+        self.modal = Some(Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no: None,
+        });
+    }
+
+    /// Like [`Self::confirm`], and `n` performs `on_no`.
+    pub fn confirm_or(&mut self, dialog: ConfirmDialog, on_yes: Action, on_no: Action) {
+        self.modal = Some(Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no: Some(on_no),
+        });
     }
 
     /// Opens a picker; choosing option `i` performs `actions[i]`.
@@ -312,6 +339,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             reviews::on_save_failed(app, &id, &error);
             Vec::new()
         }
+        Msg::ReviewGuides { results } => reviews::on_guides(app, results),
         Msg::ReviewsStartFailed { error } => {
             reviews::on_start_failed(app, &error);
             Vec::new()
@@ -420,15 +448,24 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     };
     match modal {
         Modal::Help => Vec::new(),
-        Modal::Confirm { dialog, on_yes } => match key.code {
+        Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no,
+        } => match key.code {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
-            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => Vec::new(),
+            KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
+            KeyCode::Char('q') | KeyCode::Esc => Vec::new(),
             _ => {
                 let mut dialog = dialog;
                 if let Some(nav) = nav_of(key) {
                     dialog.scroll.nav(nav);
                 }
-                app.modal = Some(Modal::Confirm { dialog, on_yes });
+                app.modal = Some(Modal::Confirm {
+                    dialog,
+                    on_yes,
+                    on_no,
+                });
                 Vec::new()
             }
         },
@@ -468,14 +505,14 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("cancelling build…");
             vec![Effect::CancelBuild { id }]
         }
-        Action::StartReviews { prs, effort } => {
-            app.reviews.starting = true;
-            app.info(format!(
-                "starting {} review(s) at {effort} effort…",
-                prs.len()
-            ));
-            vec![Effect::StartReviews { prs, effort }]
+        Action::StartReviews { prs, effort } => reviews::plan_start(app, prs, effort),
+        Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
+        Action::RememberGuide { project, choice } => {
+            let mut effects = vec![Effect::RememberGuide { project, choice }];
+            effects.extend(reviews::continue_start(app));
+            effects
         }
+        Action::ContinueStart => reviews::continue_start(app),
         Action::CancelReview { id } => {
             app.info("cancelling review…");
             vec![Effect::CancelReview { id }]

@@ -130,6 +130,8 @@ pub struct ConfirmDialog {
     pub key: char,
     /// What confirming does, shown next to the key.
     pub key_label: String,
+    /// What `n` does when it is not "cancel" (see `App::confirm_or`).
+    pub no_label: Option<String>,
     pub scroll: Scroll,
 }
 
@@ -140,6 +142,7 @@ impl ConfirmDialog {
             lines,
             key: 'y',
             key_label: "confirm".to_string(),
+            no_label: None,
             scroll: Scroll::default(),
         }
     }
@@ -152,19 +155,34 @@ impl ConfirmDialog {
         self
     }
 
+    /// `n` does `label` (esc still cancels).
+    #[must_use]
+    pub fn with_no(mut self, label: impl Into<String>) -> Self {
+        self.no_label = Some(label.into());
+        self
+    }
+
     /// Whether `c` confirms.
     pub fn confirms(&self, c: char) -> bool {
         c == self.key || (self.key == 'y' && c == 'Y')
     }
 
     pub fn render(&self, frame: &mut Frame) {
-        let hint = Line::from(vec![
+        let mut hint = vec![
             " ".into(),
             self.key.to_string().bold().green(),
             format!(" {}   ", self.key_label).into(),
-            "n".bold().red(),
-            "/esc cancel ".into(),
-        ]);
+        ];
+        match &self.no_label {
+            Some(label) => hint.extend([
+                "n".bold().yellow(),
+                format!(" {label}   ").into(),
+                "esc".bold().red(),
+                " cancel ".into(),
+            ]),
+            None => hint.extend(["n".bold().red(), "/esc cancel ".into()]),
+        }
+        let hint = Line::from(hint);
         let max = render_scrolling(
             frame,
             Line::from(format!(" {} ", self.title)),

@@ -1,7 +1,9 @@
 //! What [`update`](crate::app::update) asks the runtime to do. Effects are plain data, so
 //! tests can assert on them; [`runtime`](crate::runtime) executes them.
 
-use trd_api::{ReviewDraftDto, ReviewPrRef};
+use std::collections::BTreeMap;
+
+use trd_api::{GuideChoiceDto, GuideSelectionDto, ReviewDraftDto, ReviewPrRef};
 
 use crate::msg::Resource;
 
@@ -13,11 +15,21 @@ pub enum Effect {
     FetchBuildLog { id: String, offset: u64 },
     /// Answered with `Msg::Done(Done::BuildCancelled)` or `Msg::Failed`.
     CancelBuild { id: String },
-    /// One bulk `start_reviews` call at `effort`; answered with
+    /// One bulk `start_reviews` call at `effort`, with per-project guide selections (keyed
+    /// by project id; projects not in it use their remembered choice); answered with
     /// `Msg::Done(Done::ReviewsStarted)` or `Msg::ReviewsStartFailed`.
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: String,
+        guides: BTreeMap<String, GuideSelectionDto>,
+    },
+    /// The review guides of each project (by id); answered with one `Msg::ReviewGuides`.
+    FetchReviewGuides { projects: Vec<String> },
+    /// Remember a project's guide choice; answered with `Msg::Done(Done::GuideRemembered)`
+    /// or `Msg::Failed`.
+    RememberGuide {
+        project: String,
+        choice: GuideChoiceDto,
     },
     /// Answered with `Msg::Done(Done::ReviewCancelled)` or `Msg::Failed`.
     CancelReview { id: String },

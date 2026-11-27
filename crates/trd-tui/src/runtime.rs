@@ -174,6 +174,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::FetchBuildLog { .. } | Effect::FetchReviewLog { .. } => "a log read",
         Effect::CancelBuild { .. } => "a build cancel",
         Effect::StartReviews { .. } => "a review start",
+        Effect::FetchReviewGuides { .. } => "a review guide lookup",
+        Effect::RememberGuide { .. } => "a review guide change",
         Effect::CancelReview { .. } => "a review cancel",
         Effect::SaveDraft { .. } => "a draft save",
         Effect::PostReview { .. } => "a review post",
@@ -229,6 +231,8 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
             }
         }
         review @ (Effect::StartReviews { .. }
+        | Effect::FetchReviewGuides { .. }
+        | Effect::RememberGuide { .. }
         | Effect::CancelReview { .. }
         | Effect::FetchReviewLog { .. }
         | Effect::SaveDraft { .. }
@@ -250,16 +254,38 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
 /// The review effects of [`execute`].
 async fn execute_review(client: &Client, effect: Effect) -> Msg {
     match effect {
-        Effect::StartReviews { prs, effort } => {
+        Effect::StartReviews {
+            prs,
+            effort,
+            guides,
+        } => {
             let requested_at = jiff::Timestamp::now();
             let request = StartReviewsRequest {
                 prs,
                 effort: Some(effort),
+                guides,
                 ..StartReviewsRequest::default()
             };
             match client.start_reviews(&request).await {
                 Ok(runs) => Msg::Done(Done::ReviewsStarted { runs, requested_at }),
                 Err(e) => Msg::ReviewsStartFailed { error: e.body() },
+            }
+        }
+        Effect::FetchReviewGuides { projects } => {
+            let mut results = Vec::with_capacity(projects.len());
+            for project in projects {
+                let result = client.review_guides(&project).await.map_err(|e| e.body());
+                results.push((project, result));
+            }
+            Msg::ReviewGuides { results }
+        }
+        Effect::RememberGuide { project, choice } => {
+            match client.set_review_guide(&project, &choice).await {
+                Ok(info) => Msg::Done(Done::GuideRemembered(Box::new(info))),
+                Err(e) => Msg::Failed {
+                    what: "cannot remember the review guide".to_string(),
+                    error: e.body(),
+                },
             }
         }
         Effect::CancelReview { id } => {
