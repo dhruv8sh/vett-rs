@@ -1,3 +1,4 @@
+pub mod base;
 pub mod boards;
 pub mod builds;
 pub mod events;

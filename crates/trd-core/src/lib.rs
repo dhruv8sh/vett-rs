@@ -1,5 +1,6 @@
 //! Domain types, application services and port traits for trd. No I/O lives here.
 
+pub mod base;
 pub mod build;
 pub mod error;
 pub mod event;

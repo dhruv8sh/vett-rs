@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::Timestamp;
+use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
@@ -272,4 +273,12 @@ pub trait ReviewStore: Send + Sync {
         states: &[ReviewState],
         limit: u32,
     ) -> Result<Vec<ReviewRun>, PortError>;
+}
+
+/// Asks an agent which branch a new task should start from.
+#[async_trait]
+pub trait BaseAdvisor: Send + Sync {
+    /// The agent's pick, unchecked: callers validate it with `base::validate`. `Missing`
+    /// when the agent is not installed.
+    async fn suggest_base(&self, ctx: &BaseContext) -> Result<BaseSuggestion, PortError>;
 }

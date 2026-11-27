@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use jiff::SignedDuration;
 use trd_core::Timestamp;
+use trd_core::base::{BaseContext, BaseSuggestion};
 use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
@@ -15,8 +16,8 @@ use trd_core::forge::{
 };
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, GuideFiles, IdGen, Publisher, ReviewAgent, ReviewStore,
-    Store, SystemLoad, TaskStore, Vcs,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, Forge, GuideFiles, IdGen, Publisher, ReviewAgent,
+    ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use trd_core::project::{Project, RepoSlug};
 use trd_core::review::{
@@ -1488,5 +1489,41 @@ impl GuideFiles for FakeGuides {
                     format!("no review guide at `{path}`"),
                 )
             })
+    }
+}
+
+/// A `BaseAdvisor` that answers with a set suggestion (default: the context's default
+/// branch) or error, and records every context it was asked about.
+#[derive(Default)]
+pub struct FakeBaseAdvisor {
+    answer: Mutex<Option<Result<BaseSuggestion, PortError>>>,
+    asked: Mutex<Vec<BaseContext>>,
+}
+
+impl FakeBaseAdvisor {
+    pub fn answer(&self, base: &str, reason: &str) {
+        *self.answer.lock().unwrap() = Some(Ok(BaseSuggestion {
+            base: base.to_string(),
+            reason: reason.to_string(),
+        }));
+    }
+    pub fn fail(&self, error: PortError) {
+        *self.answer.lock().unwrap() = Some(Err(error));
+    }
+    pub fn asked(&self) -> Vec<BaseContext> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl BaseAdvisor for FakeBaseAdvisor {
+    async fn suggest_base(&self, ctx: &BaseContext) -> Result<BaseSuggestion, PortError> {
+        self.asked.lock().unwrap().push(ctx.clone());
+        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+            Ok(BaseSuggestion {
+                base: ctx.default_branch.clone(),
+                reason: "the default branch".to_string(),
+            })
+        })
     }
 }
