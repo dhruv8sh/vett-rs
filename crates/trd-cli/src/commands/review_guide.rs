@@ -65,6 +65,8 @@ pub fn rebase(typed: &str, cwd: &Path, root: &Path) -> String {
     for c in sub.components().chain(given.components()) {
         match c {
             Component::Normal(p) => parts.push(p),
+            // A guard would pop as a side effect and fall through to `_` when it succeeds.
+            #[allow(clippy::collapsible_match)]
             Component::ParentDir => {
                 if parts.pop().is_none() {
                     // Leaves the project: let the daemon say so.
