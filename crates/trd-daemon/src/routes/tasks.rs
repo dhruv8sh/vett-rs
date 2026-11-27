@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskLaunchedReq, TaskQuery};
 use trd_core::ids::ProjectId;
+use trd_core::project::Project;
 use trd_core::services::tasks::{Launch, NewTask};
 use trd_core::task::{Task, TaskKind};
 
@@ -28,7 +29,7 @@ pub async fn create(
     ApiJson(req): ApiJson<CreateTaskReq>,
 ) -> Result<Json<TaskDto>, ApiError> {
     let project = match (&req.project, &req.cwd) {
-        (Some(selector), _) => s.projects.find(selector).await?,
+        (Some(selector), _) => super::reviews::find_project(&s, selector).await?,
         (None, Some(cwd)) => s
             .projects
             .resolve_current(Path::new(cwd))
@@ -58,7 +59,7 @@ pub async fn create(
             owned_paths: req.owned_paths,
         })
         .await?;
-    Ok(Json(convert::task(&task, &project.name)))
+    Ok(Json(convert::task(&task, Some(&project))))
 }
 
 pub async fn show(
@@ -124,18 +125,15 @@ async fn one(s: &AppState, task: &Task) -> Result<TaskDto, ApiError> {
 }
 
 async fn dtos(s: &AppState, tasks: &[Task]) -> Result<Vec<TaskDto>, ApiError> {
-    let names: HashMap<ProjectId, String> = s
+    let projects: HashMap<ProjectId, Project> = s
         .projects
         .list()
         .await?
         .into_iter()
-        .map(|p| (p.id, p.name))
+        .map(|p| (p.id.clone(), p))
         .collect();
     Ok(tasks
         .iter()
-        .map(|t| {
-            let name = names.get(&t.project).map_or("?", String::as_str);
-            convert::task(t, name)
-        })
+        .map(|t| convert::task(t, projects.get(&t.project)))
         .collect())
 }

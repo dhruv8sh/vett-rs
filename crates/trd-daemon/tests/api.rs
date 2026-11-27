@@ -769,6 +769,20 @@ async fn task_create_uses_cwd_and_reports_errors() {
     .await;
     assert_eq!(status, StatusCode::OK, "{task}");
     assert_eq!(task["project"], "widget");
+    assert_eq!(task["repo"], "acme/widget");
+
+    let (status, by_repo) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "1613-crash", "project": "acme/widget" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_repo}");
+    assert_eq!(by_repo["project"], "widget");
+    let (status, listed) = call(&h.app, "GET", "/v1/tasks", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed[0]["repo"], "acme/widget");
 
     let (status, dup) = call(
         &h.app,

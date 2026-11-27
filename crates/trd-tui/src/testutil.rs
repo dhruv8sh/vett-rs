@@ -287,6 +287,7 @@ pub fn task(slug: &str, status: &str) -> TaskDto {
         id: format!("task-{slug}"),
         project: "trd".into(),
         project_id: "p1".into(),
+        repo: "o/a".into(),
         name: slug.into(),
         slug: slug.into(),
         kind: "dev".into(),

@@ -184,12 +184,17 @@ pub fn event(e: &Event) -> EventDto {
     }
 }
 
-pub fn task(t: &trd_core::task::Task, project: &str) -> trd_api::TaskDto {
+/// `project`: the task's project, if it still exists.
+pub fn task(
+    t: &trd_core::task::Task,
+    project: Option<&trd_core::project::Project>,
+) -> trd_api::TaskDto {
     use trd_core::task::TaskOwner;
     trd_api::TaskDto {
         id: t.id.to_string(),
-        project: project.to_string(),
+        project: project.map_or_else(|| "?".to_string(), |p| p.name.clone()),
         project_id: t.project.to_string(),
+        repo: project.map(|p| p.repo.to_string()).unwrap_or_default(),
         name: t.name.clone(),
         slug: t.slug.clone(),
         kind: t.kind.as_str().to_string(),

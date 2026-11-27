@@ -196,6 +196,9 @@ pub struct TaskDto {
     /// Project name.
     pub project: String,
     pub project_id: String,
+    /// The project's repository, `owner/name` (empty from older daemons).
+    #[serde(default)]
+    pub repo: String,
     pub name: String,
     pub slug: String,
     pub kind: String,
@@ -210,7 +213,8 @@ pub struct TaskDto {
     pub updated_at: String,
 }
 
-/// The project is `project` (name or id), or else the one containing `cwd`.
+/// The project is `project` (name, id, root or `owner/name`), or else the one containing
+/// `cwd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateTaskReq {
     pub name: String,
