@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trd_core::base::{BaseContext, BaseSuggestion};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ports::BaseAdvisor;
+use trd_core::settings::AgentProfile;
 
 use crate::{ClaudeReviewAgent, GroupGuard, parse_draft_text, signal_group, spawn_retrying};
 
@@ -51,9 +52,13 @@ pub fn suggestion_schema() -> Value {
     })
 }
 
-/// No tools (`--tools ""`), low effort, no settings, MCP servers or slash commands. The
-/// prompt goes on stdin.
-pub(crate) fn advise_args(schema: &str, user_settings: bool) -> Vec<String> {
+/// No tools (`--tools ""`), the profile's effort (low by default) and model, no settings,
+/// MCP servers or slash commands. The prompt goes on stdin.
+pub(crate) fn advise_args(
+    schema: &str,
+    user_settings: bool,
+    profile: &AgentProfile,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -61,7 +66,13 @@ pub(crate) fn advise_args(schema: &str, user_settings: bool) -> Vec<String> {
         "--json-schema".into(),
         schema.into(),
         "--effort".into(),
-        "low".into(),
+        profile.effort.clone().unwrap_or_else(|| "low".to_string()),
+    ];
+    if let Some(model) = &profile.model {
+        args.push("--model".into());
+        args.push(model.clone());
+    }
+    args.extend::<[String; 9]>([
         "--setting-sources".into(),
         if user_settings { "user" } else { "" }.into(),
         "--strict-mcp-config".into(),
@@ -71,7 +82,7 @@ pub(crate) fn advise_args(schema: &str, user_settings: bool) -> Vec<String> {
         "--permission-mode".into(),
         "dontAsk".into(),
         "--disallowedTools".into(),
-    ];
+    ]);
     args.extend(DENIED.iter().map(|s| (*s).to_string()));
     args
 }
@@ -186,7 +197,11 @@ impl ClaudeReviewAgent {
 
 #[async_trait]
 impl BaseAdvisor for ClaudeReviewAgent {
-    async fn suggest_base(&self, ctx: &BaseContext) -> Result<BaseSuggestion, PortError> {
+    async fn suggest_base(
+        &self,
+        ctx: &BaseContext,
+        profile: &AgentProfile,
+    ) -> Result<BaseSuggestion, PortError> {
         // An empty directory of its own, so nothing around claude is read as project memory.
         let scratch = std::env::temp_dir().join(format!(
             "trd-advise-{}-{}",
@@ -196,7 +211,7 @@ impl BaseAdvisor for ClaudeReviewAgent {
         std::fs::create_dir_all(&scratch).map_err(|e| {
             PortError::internal(format!("cannot create {}: {e}", scratch.display()))
         })?;
-        let result = self.run_advise(ctx, &scratch).await;
+        let result = self.run_advise(ctx, profile, &scratch).await;
         let _ = std::fs::remove_dir_all(&scratch);
         result
     }
@@ -212,9 +227,14 @@ impl ClaudeReviewAgent {
     async fn run_advise(
         &self,
         ctx: &BaseContext,
+        profile: &AgentProfile,
         cwd: &std::path::Path,
     ) -> Result<BaseSuggestion, PortError> {
-        let args = advise_args(&suggestion_schema().to_string(), self.user_settings);
+        let args = advise_args(
+            &suggestion_schema().to_string(),
+            self.user_settings,
+            profile,
+        );
         let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.args(&args)
             .current_dir(cwd)
@@ -349,7 +369,10 @@ mod tests {
             answer(&json!({"is_error": false, "structured_output": {"base": "release/2.1", "reason": "linked PR"}}))
                 .replace("cat > /dev/null\n", "")
         ));
-        let s = agent.suggest_base(&ctx()).await.unwrap();
+        let s = agent
+            .suggest_base(&ctx(), &AgentProfile::default())
+            .await
+            .unwrap();
         assert_eq!(s.base, "release/2.1");
         assert_eq!(s.reason, "linked PR");
         let raw = recorded(dir.path(), "argv");
@@ -366,6 +389,10 @@ mod tests {
         assert_eq!(argv[0], "-p");
         assert_eq!(value("--tools"), "", "no tools at all");
         assert_eq!(value("--effort"), "low");
+        assert!(
+            !argv.iter().any(|a| a == "--model"),
+            "the agent's default model"
+        );
         assert_eq!(value("--setting-sources"), "");
         assert_eq!(value("--permission-mode"), "dontAsk");
         assert_eq!(value("--output-format"), "json");
@@ -398,17 +425,29 @@ mod tests {
     async fn parses_a_result_string_and_reports_errors() {
         let (_d, a) = agent(&answer(&json!({"is_error": false,
             "result": "Sure:\n```json\n{\"base\": \"main\", \"reason\": \"default\"}\n```"})));
-        assert_eq!(a.suggest_base(&ctx()).await.unwrap().base, "main");
+        assert_eq!(
+            a.suggest_base(&ctx(), &AgentProfile::default())
+                .await
+                .unwrap()
+                .base,
+            "main"
+        );
 
         let (_d, a) = agent(&format!(
             "{}\nexit 1",
             answer(&json!({"is_error": true, "result": "rate limited"}))
         ));
-        let e = a.suggest_base(&ctx()).await.unwrap_err();
+        let e = a
+            .suggest_base(&ctx(), &AgentProfile::default())
+            .await
+            .unwrap_err();
         assert!(e.message.contains("rate limited"), "{e}");
 
         let (_d, a) = agent("cat > /dev/null\necho 'not json'\necho oops >&2");
-        let e = a.suggest_base(&ctx()).await.unwrap_err();
+        let e = a
+            .suggest_base(&ctx(), &AgentProfile::default())
+            .await
+            .unwrap_err();
         assert!(
             e.message.contains("not JSON") && e.message.contains("oops"),
             "{e}"
@@ -417,14 +456,21 @@ mod tests {
         let (_d, a) = agent(&answer(
             &json!({"is_error": false, "structured_output": {"reason": "x"}}),
         ));
-        assert!(a.suggest_base(&ctx()).await.is_err());
+        assert!(
+            a.suggest_base(&ctx(), &AgentProfile::default())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn a_missing_binary_is_missing() {
         let a = ClaudeReviewAgent::new(PathBuf::from("/nonexistent/trd-test/claude"));
         assert_eq!(
-            a.suggest_base(&ctx()).await.unwrap_err().kind,
+            a.suggest_base(&ctx(), &AgentProfile::default())
+                .await
+                .unwrap_err()
+                .kind,
             PortErrorKind::Missing
         );
     }
@@ -434,7 +480,10 @@ mod tests {
         let (dir, a) = agent("cat > /dev/null\nsleep 30 &\necho $! > {dir}/pid\nwait");
         let a = a.with_advise_timeout(Duration::from_millis(500));
         let t0 = Instant::now();
-        let e = a.suggest_base(&ctx()).await.unwrap_err();
+        let e = a
+            .suggest_base(&ctx(), &AgentProfile::default())
+            .await
+            .unwrap_err();
         assert_eq!(e.kind, PortErrorKind::Unavailable);
         assert!(t0.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -446,5 +495,23 @@ mod tests {
                     .is_ok_and(|s| s.contains(") Z ")),
             "the background sleep survived"
         );
+    }
+
+    #[test]
+    fn the_helper_profile_sets_the_model_and_effort() {
+        let profile = AgentProfile {
+            agent: "claude".into(),
+            model: Some("haiku".into()),
+            effort: Some("high".into()),
+            permission_mode: None,
+        };
+        let args = advise_args("{}", false, &profile);
+        let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert_eq!(args[at("--model") + 1], "haiku");
+        assert_eq!(args[at("--effort") + 1], "high");
+        assert_eq!(args[at("--tools") + 1], "");
+        let args = advise_args("{}", false, &AgentProfile::default());
+        assert_eq!(args[at("--effort") + 1], "low");
+        assert!(!args.iter().any(|a| a == "--model"));
     }
 }

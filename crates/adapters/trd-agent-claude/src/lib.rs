@@ -287,7 +287,45 @@ fn parse_draft_text(s: &str) -> Option<Value> {
     serde_json::from_str(t.get(start..=end)?).ok()
 }
 
-fn draft_from_value(v: Value, diff: &DiffInfo) -> Result<ReviewDraft, String> {
+/// How severe a comment is, most severe first.
+fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Blocker => 0,
+        Severity::Major => 1,
+        Severity::Minor => 2,
+        Severity::Nit => 3,
+    }
+}
+
+/// Keeps the `max` most severe comments (in their order; ties keep the earlier ones) and
+/// returns the others as summary lines.
+fn cap_comments(draft: &mut ReviewDraft, max: usize) -> Vec<String> {
+    if draft.comments.len() <= max {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..draft.comments.len()).collect();
+    order.sort_by_key(|&i| (severity_rank(draft.comments[i].severity), i));
+    let keep: std::collections::HashSet<usize> = order.into_iter().take(max).collect();
+    let mut overflow = Vec::new();
+    let mut index = 0;
+    draft.comments.retain(|c| {
+        let kept = keep.contains(&index);
+        index += 1;
+        if !kept {
+            overflow.push(format!(
+                "- [{}] {}:{} \u{2014} {}",
+                c.severity,
+                c.path,
+                c.line,
+                c.body.trim()
+            ));
+        }
+        kept
+    });
+    overflow
+}
+
+fn draft_from_value(v: Value, diff: &DiffInfo, max_comments: usize) -> Result<ReviewDraft, String> {
     let mut draft: ReviewDraft =
         serde_json::from_value(v).map_err(|e| format!("invalid review draft: {e}"))?;
     draft.summary = clean_text(&draft.summary);
@@ -337,6 +375,16 @@ fn draft_from_value(v: Value, diff: &DiffInfo) -> Result<ReviewDraft, String> {
             unanchored.join("\n")
         );
     }
+    // At most `max_comments` inline comments (the most severe); the rest stay in the text.
+    let overflow = cap_comments(&mut draft, max_comments.max(1));
+    if !overflow.is_empty() {
+        draft.summary = format!(
+            "{}\n\nMore comments (over the limit of {} inline comments):\n{}",
+            draft.summary.trim_end(),
+            max_comments.max(1),
+            overflow.join("\n")
+        );
+    }
     Ok(draft)
 }
 
@@ -348,6 +396,7 @@ fn interpret(
     exit_desc: &str,
     stderr_tail: &str,
     diff: &DiffInfo,
+    max_comments: usize,
 ) -> ReviewOutcome {
     let with_stderr = |reason: String| {
         if stderr_tail.is_empty() {
@@ -381,7 +430,7 @@ fn interpret(
             .and_then(parse_draft_text),
     };
     match candidate {
-        Some(v) => match draft_from_value(v, diff) {
+        Some(v) => match draft_from_value(v, diff, max_comments) {
             Ok(d) => ReviewOutcome::Drafted(d),
             Err(e) => with_stderr(e),
         },
@@ -406,6 +455,12 @@ fn build_args(spec: &ReviewSpec, schema: &str, input: &Path, user_settings: bool
         schema.into(),
         "--effort".into(),
         spec.effort.as_str().into(),
+    ];
+    if let Some(model) = &spec.model {
+        args.push("--model".into());
+        args.push(model.clone());
+    }
+    args.extend([
         // No settings files: project and local ones (hooks, permissions, CLAUDE.md memory)
         // come from the untrusted checkout, and the user's allow rules would widen reads.
         // The user's own file only when opted in.
@@ -418,7 +473,7 @@ fn build_args(spec: &ReviewSpec, schema: &str, input: &Path, user_settings: bool
         TOOLS.into(),
         "--permission-mode".into(),
         "dontAsk".into(),
-    ];
+    ]);
     if spec.guide.is_some() {
         args.push("--append-system-prompt-file".into());
         args.push(input.join(GUIDE_FILE).display().to_string());
@@ -707,6 +762,7 @@ impl ReviewAgent for ClaudeReviewAgent {
         let guard = GroupGuard(pgid);
         let mut reader = tokio::spawn(read_capped(child.stdout.take(), pgid));
         let log_path = spec.log.clone();
+        let max_comments = spec.max_comments;
         let cancelled = Arc::new(Notify::new());
         let trigger = cancelled.clone();
         let done = async move {
@@ -727,7 +783,7 @@ impl ReviewAgent for ClaudeReviewAgent {
                     let capture = tokio::time::timeout(READ_GRACE, &mut reader).await;
                     (status, capture)
                 } => {
-                    finish(out, &log_path, header_end, &diff_info)
+                    finish(out, &log_path, header_end, &diff_info, max_comments)
                 }
             };
             guard.disarm();
@@ -747,7 +803,13 @@ type Waited = (
     Result<Result<Capture, tokio::task::JoinError>, tokio::time::error::Elapsed>,
 );
 
-fn finish(out: Waited, log_path: &Path, header_end: u64, diff: &DiffInfo) -> ReviewOutcome {
+fn finish(
+    out: Waited,
+    log_path: &Path,
+    header_end: u64,
+    diff: &DiffInfo,
+    max_comments: usize,
+) -> ReviewOutcome {
     let (status, capture) = out;
     let status = match status {
         Ok(s) => s,
@@ -779,6 +841,7 @@ fn finish(out: Waited, log_path: &Path, header_end: u64, diff: &DiffInfo) -> Rev
         &exit_desc,
         &stderr_tail,
         diff,
+        max_comments,
     );
     if matches!(outcome, ReviewOutcome::Failed(_))
         && let Ok(mut f) = open_log(log_path)

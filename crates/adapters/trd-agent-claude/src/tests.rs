@@ -70,6 +70,8 @@ fn fixture(script: &str) -> Fixture {
         pr_title: "Fix the thing".into(),
         pr_url: "https://github.com/o/r/pull/7".into(),
         effort: Effort::High,
+        model: None,
+        max_comments: 30,
         log: dir.path().join("logs/review.log"),
         guide: None,
     };
@@ -257,6 +259,8 @@ async fn argv_has_expected_flags() {
     };
     pair("--output-format", "json");
     pair("--effort", "high");
+    // No model in the spec: the agent's default.
+    assert!(!argv.iter().any(|a| a == "--model"));
     pair("--permission-mode", "dontAsk");
     // Nothing from the PR's checkout configures claude: no project or local settings
     // (hooks, permissions, CLAUDE.md), no MCP servers, no skills or commands.
@@ -747,4 +751,59 @@ fn prompt_flags_binary_entries_as_suspicious() {
     let p = build_prompt(&spec, &spec.input.clone());
     assert!(p.contains("Binary files"), "{p}");
     assert!(p.contains("summary"), "{p}");
+}
+
+#[test]
+fn the_profile_model_and_effort_go_in_the_argv() {
+    let mut spec = fixture("true").spec;
+    spec.model = Some("claude-opus-4-1".into());
+    spec.effort = Effort::Max;
+    let args = build_args(&spec, "{}", Path::new("/in"), false);
+    let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+    assert_eq!(args[at("--model") + 1], "claude-opus-4-1");
+    assert_eq!(args[at("--effort") + 1], "max");
+    // Before the variadic tool lists, so nothing swallows it.
+    assert!(at("--model") < at("--disallowedTools"));
+}
+
+#[test]
+fn comments_over_the_cap_keep_the_most_severe_and_the_rest_go_in_the_summary() {
+    let diff = crate::diff::parse_diff(
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,6 @@\n l1\n+l2\n+l3\n+l4\n+l5\n l6\n",
+    );
+    let comment = |line: u32, severity: &str| {
+        serde_json::json!({"path": "a.rs", "line": line, "side": "right",
+            "severity": severity, "body": format!("c{line}")})
+    };
+    let doc = serde_json::json!({
+        "verdict": "request_changes",
+        "summary": "Sum.",
+        "comments": [
+            comment(1, "nit"),
+            comment(2, "major"),
+            comment(3, "minor"),
+            comment(4, "blocker"),
+            comment(5, "major"),
+            comment(99, "blocker"),
+        ],
+    });
+    let d = draft_from_value(doc.clone(), &diff, 3).unwrap();
+    let kept: Vec<u32> = d.comments.iter().map(|c| c.line).collect();
+    assert_eq!(kept, [2, 4, 5], "the most severe, in their order");
+    assert!(
+        d.summary.starts_with("Sum.\n\nComments not anchored"),
+        "{}",
+        d.summary
+    );
+    let (_, more) = d
+        .summary
+        .split_once("over the limit of 3 inline comments")
+        .unwrap();
+    assert!(more.contains("[nit] a.rs:1 \u{2014} c1"), "{more}");
+    assert!(more.contains("[minor] a.rs:3 \u{2014} c3"), "{more}");
+    assert!(!more.contains("c99"), "unanchored ones are listed once");
+    // Under the cap nothing moves.
+    let d = draft_from_value(doc, &diff, 30).unwrap();
+    assert_eq!(d.comments.len(), 5);
+    assert!(!d.summary.contains("over the limit"));
 }
