@@ -16,6 +16,19 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub builds: BuildsConfig,
     pub agents: AgentsConfig,
+    pub terminal: TerminalConfig,
+}
+
+/// How `trd task launch` and the TUI open a new terminal window. Read by the CLI and TUI
+/// (they open the window, not the daemon).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalConfig {
+    /// The terminal program (a name on `PATH` or a path) whose file name is one of kitty,
+    /// alacritty, foot, wezterm, ghostty, konsole, gnome-terminal or xterm. Default:
+    /// `$TERMINAL`, else the first of those found on `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +288,15 @@ mod tests {
         let cfg: Config = toml::from_str("[agents]\nmax_review = 99\n").unwrap();
         assert_eq!(cfg.agents.max_review(), 16);
         assert!(toml::from_str::<Config>("[agents]\nmax_reviews = 3\n").is_err());
+    }
+
+    #[test]
+    fn terminal_section() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.terminal.command, None);
+        let cfg: Config = toml::from_str("[terminal]\ncommand = \"kitty\"\n").unwrap();
+        assert_eq!(cfg.terminal.command.as_deref(), Some("kitty"));
+        assert!(toml::from_str::<Config>("[terminal]\nprogram = \"kitty\"\n").is_err());
     }
 
     #[test]
