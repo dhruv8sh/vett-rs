@@ -356,10 +356,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             select_all(app);
             Vec::new()
         }
-        KeyCode::Char('P') => {
-            confirm_bulk_post(app);
-            Vec::new()
-        }
+        KeyCode::Char('P') => confirm_bulk_post(app),
         KeyCode::Char('s') => {
             start(app);
             Vec::new()
@@ -447,11 +444,19 @@ fn start(app: &mut App) {
             effort: (*e).to_string(),
         })
         .collect();
-    let medium = REVIEW_EFFORTS
+    // The review profile's effort (of the one project, when all are in one), else medium.
+    let one_project = prs
+        .first()
+        .map(|p| p.project.clone())
+        .filter(|first| prs.iter().all(|p| p.project == *first));
+    let effort = super::settings::text(app, one_project.as_deref(), "agent.review.effort")
+        .unwrap_or_else(|| "medium".to_string());
+    let cursor = REVIEW_EFFORTS
         .iter()
-        .position(|e| *e == "medium")
+        .position(|e| *e == effort)
+        .or_else(|| REVIEW_EFFORTS.iter().position(|e| *e == "medium"))
         .unwrap_or(0);
-    app.pick(Picker::new(title, options).with_cursor(medium), actions);
+    app.pick(Picker::new(title, options).with_cursor(cursor), actions);
 }
 
 /// After the effort picker: looks up each project's review guides first.
@@ -874,7 +879,7 @@ pub fn post(app: &mut App, id: String, allow_stale: bool, expected: ReviewDraftD
 /// a confirm that
 /// lists each review. The drafts are the stored ones as fetched now; each is sent as the
 /// draft the daemon must still hold.
-fn confirm_bulk_post(app: &mut App) {
+fn confirm_bulk_post(app: &mut App) -> Vec<Effect> {
     if let Some(bulk) = &app.reviews.bulk {
         let text = format!(
             "wait: {} of {} reviews posted so far…",
@@ -882,7 +887,7 @@ fn confirm_bulk_post(app: &mut App) {
             bulk.items.len()
         );
         app.info(text);
-        return;
+        return Vec::new();
     }
     let mut chosen: Vec<&ReviewDto> = visible_runs(app)
         .into_iter()
@@ -897,14 +902,14 @@ fn confirm_bulk_post(app: &mut App) {
                     run.short_id, run.state
                 );
                 app.info(text);
-                return;
+                return Vec::new();
             }
             None => {}
         }
     }
     if chosen.is_empty() {
         app.info("no drafted review selected (J focuses the runs, space selects)");
-        return;
+        return Vec::new();
     }
     let items: Vec<BulkPostItem> = chosen
         .iter()
@@ -918,6 +923,10 @@ fn confirm_bulk_post(app: &mut App) {
             })
         })
         .collect();
+    if items.len() > 1 && !super::settings::flag(app, None, "confirm.bulk", true) {
+        // confirm.bulk off: post at once (a stale head is still refused).
+        return post_many(app, items, false);
+    }
     let dialog = bulk_post_dialog(&items);
     app.confirm_alt(
         dialog,
@@ -930,6 +939,7 @@ fn confirm_bulk_post(app: &mut App) {
             allow_stale: true,
         },
     );
+    Vec::new()
 }
 
 /// The confirm of a bulk post: one block per review with its PR and title, verdict marker,
@@ -1151,8 +1161,45 @@ pub fn on_bulk_finished(app: &mut App, error: Option<&ErrorBody>) -> Vec<Effect>
     if let Some(first) = title.get_mut(..1) {
         first.make_ascii_uppercase();
     }
-    app.modal = Some(Modal::Notice(Notice::new(title, lines)));
+    show_bulk_results(app, &bulk, title, lines);
     refetch_reviews(app)
+}
+
+/// The bulk post's results; with `open_in_browser.after_review_post`, asking once whether
+/// to open the posted pull requests.
+fn show_bulk_results(app: &mut App, bulk: &BulkPost, title: String, mut lines: Vec<String>) {
+    let urls: Vec<String> = bulk
+        .results
+        .iter()
+        .filter(|r| r.outcome == PostOutcome::Posted && !r.detail.is_empty())
+        .filter(|r| {
+            let project = runs(&app.data)
+                .iter()
+                .find(|run| run.id == r.id)
+                .map(|run| run.project_id.clone());
+            super::settings::flag(
+                app,
+                project.as_deref(),
+                "open_in_browser.after_review_post",
+                false,
+            )
+        })
+        .map(|r| r.detail.clone())
+        .collect();
+    if urls.is_empty() {
+        app.modal = Some(Modal::Notice(Notice::new(title, lines)));
+        return;
+    }
+    let n = urls.len();
+    lines.push(String::new());
+    lines.push(format!(
+        "Open the {n} posted pull request{} in the browser?",
+        if n == 1 { "" } else { "s" }
+    ));
+    let dialog = ConfirmDialog::new(title, lines)
+        .with_key('y', format!("open {n}"))
+        .with_no("close");
+    app.confirm(dialog, Action::OpenUrls(urls));
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
@@ -1293,7 +1340,16 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
                 "posted review {} on {}#{}",
                 run.short_id, run.repo, run.number
             ));
-            refetch_reviews(app)
+            let mut effects = refetch_reviews(app);
+            if super::settings::flag(
+                app,
+                Some(&run.project_id),
+                "open_in_browser.after_review_post",
+                false,
+            ) {
+                effects.push(Effect::OpenUrl(run.url.clone()));
+            }
+            effects
         }
     }
 }
@@ -2219,7 +2275,7 @@ mod tests {
         let Some(Modal::Picker { picker, .. }) = &app.modal else {
             panic!("no picker: {:?}", app.modal);
         };
-        assert_eq!(picker.options, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(picker.options, ["low", "medium", "high", "xhigh", "max"]);
         assert_eq!(picker.chosen(), Some(1));
         update(&mut app, key('j'));
         let fx = update(&mut app, code(KeyCode::Enter));

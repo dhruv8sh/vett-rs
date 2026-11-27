@@ -15,7 +15,7 @@ use crate::widgets::{ModalHit, Scroll};
 
 /// Global keys, for the help overlay.
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
-    ("1-6", "switch view (tab / shift-tab cycle)"),
+    ("1-7", "switch view (tab / shift-tab cycle)"),
     (
         "/",
         "filter the focused list (any column, labels, milestone)",

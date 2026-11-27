@@ -16,6 +16,7 @@ pub mod milestones;
 pub mod new_task;
 pub mod prs;
 pub mod reviews;
+pub mod settings;
 pub mod tasks;
 
 use crossterm::event::KeyEvent;
@@ -36,6 +37,7 @@ pub fn shown(view: ViewId) -> &'static [Resource] {
         ViewId::Builds => builds::SHOWN,
         ViewId::Tasks => tasks::SHOWN,
         ViewId::Milestones => milestones::SHOWN,
+        ViewId::Settings => &[],
     }
 }
 
@@ -57,6 +59,7 @@ fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
         ViewId::Builds => builds::KEYS,
         ViewId::Tasks => tasks::KEYS,
         ViewId::Milestones => milestones::KEYS,
+        ViewId::Settings => settings::KEYS,
     }
 }
 
@@ -68,6 +71,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Builds => builds::on_key(app, key),
         ViewId::Milestones => milestones::on_key(app, key),
         ViewId::Tasks => tasks::on_key(app, key),
+        ViewId::Settings => settings::on_key(app, key),
         ViewId::Dashboard => None,
     }
 }
@@ -80,6 +84,7 @@ pub fn nav(app: &mut App, nav: Nav) {
         ViewId::Builds => builds::nav(app, nav),
         ViewId::Tasks => tasks::nav(app, nav),
         ViewId::Milestones => milestones::nav(app, nav),
+        ViewId::Settings => settings::nav(app, nav),
     }
 }
 
@@ -111,6 +116,8 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
             app.milestones.open.as_mut().map(|o| &mut o.filter)
         }
         ViewId::Milestones => Some(&mut app.milestones.filter),
+        ViewId::Settings if app.settings.editor.is_some() => None,
+        ViewId::Settings => Some(&mut app.settings.filter),
     }
 }
 
@@ -121,6 +128,8 @@ pub fn refollow(app: &mut App) {
     prs::on_loaded(app);
     milestones::on_loaded(app);
     reviews::follow(app);
+    let len = settings::rows(app).len();
+    app.settings.sel.clamp(len);
 }
 
 /// Rows `pane` shows (after its filter).
@@ -138,6 +147,7 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
             .editor
             .as_ref()
             .map_or(0, |e| e.draft.comments.len()),
+        PaneId::SettingsSections | PaneId::SettingsRows => settings::pane_len(app, pane),
     }
 }
 
@@ -151,11 +161,18 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
         PaneId::Requests => &mut app.reviews.requests,
         PaneId::Runs => &mut app.reviews.runs,
         PaneId::Comments => &mut app.reviews.editor.as_mut()?.sel,
+        PaneId::SettingsRows => &mut app.settings.sel,
+        PaneId::SettingsSections => return None,
     })
 }
 
 /// Moves `pane`'s cursor (the wheel over it), without focusing it.
 pub fn pane_nav(app: &mut App, pane: PaneId, nav: Nav) {
+    if pane == PaneId::SettingsSections {
+        app.settings.focus = settings::Pane::Sections;
+        settings::nav(app, nav);
+        return;
+    }
     let len = pane_len(app, pane);
     if let Some(sel) = pane_sel(app, pane) {
         sel.nav(nav, len);
@@ -167,12 +184,18 @@ pub fn focus(app: &mut App, pane: PaneId) {
     match pane {
         PaneId::Requests => app.reviews.focus = reviews::Pane::Requests,
         PaneId::Runs => app.reviews.focus = reviews::Pane::Runs,
+        PaneId::SettingsSections => app.settings.focus = settings::Pane::Sections,
+        PaneId::SettingsRows => app.settings.focus = settings::Pane::Rows,
         _ => {}
     }
 }
 
 /// Focuses `pane` and puts its cursor on row `index` (a click on the row).
 pub fn select(app: &mut App, pane: PaneId, index: usize) {
+    if pane == PaneId::SettingsSections {
+        settings::select_section(app, index);
+        return;
+    }
     focus(app, pane);
     let len = pane_len(app, pane);
     if let Some(sel) = pane_sel(app, pane) {
@@ -196,6 +219,7 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
         ViewId::Builds => builds::poll(app),
         ViewId::Reviews => reviews::poll(app),
         ViewId::Milestones => milestones::poll(app),
+        ViewId::Settings => settings::on_show(app),
         _ => Vec::new(),
     }
 }
@@ -222,5 +246,6 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         ViewId::Builds => builds::draw(app, frame, area),
         ViewId::Tasks => tasks::draw(app, frame, area),
         ViewId::Milestones => milestones::draw(app, frame, area),
+        ViewId::Settings => settings::draw(app, frame, area),
     }
 }

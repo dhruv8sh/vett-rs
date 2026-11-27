@@ -127,7 +127,7 @@ async fn event_loop(
                 } => {
                     drop(keys);
                     guard.suspend();
-                    let result = edit(&initial, &suffix).await;
+                    let result = edit(client, &initial, &suffix).await;
                     signals.drop_interrupts();
                     guard.resume()?;
                     keys = EventStream::new();
@@ -204,6 +204,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::PostReview { .. } => "a review post",
         Effect::PostReviews { .. } => "a bulk review post",
         Effect::OpenUrl(_) => "a browser open",
+        Effect::FetchSettings { .. } | Effect::FetchProjects => "a settings fetch",
+        Effect::SetSetting { .. } | Effect::UnsetSetting { .. } => "a settings change",
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) => "a claude launch",
         Effect::CreateTask { .. } => "a task creation",
@@ -293,7 +295,11 @@ async fn execute(
         Effect::Launch(spec) => launch(client, options, spec).await,
         create @ Effect::CreateTask { .. } => create_task(client, create).await,
         Effect::SuggestBase { project, issue } => suggest_base(client, project, issue).await,
-        Effect::OpenUrl(url) => match open_url(&url).await {
+        settings @ (Effect::FetchSettings { .. }
+        | Effect::SetSetting { .. }
+        | Effect::UnsetSetting { .. }
+        | Effect::FetchProjects) => execute_settings(client, settings).await,
+        Effect::OpenUrl(url) => match open_url(client, &url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
                 what: format!("cannot open {url}"),
@@ -305,6 +311,49 @@ async fn execute(
             error: ErrorBody::internal("terminal effects run on the main loop"),
         },
     })
+}
+
+/// The settings effects of [`execute`].
+async fn execute_settings(client: &Client, effect: Effect) -> Msg {
+    match effect {
+        Effect::FetchSettings { project } => Msg::Settings {
+            result: client
+                .settings(project.as_deref())
+                .await
+                .map_err(|e| e.body()),
+            project,
+        },
+        Effect::SetSetting {
+            project,
+            key,
+            value,
+        } => Msg::SettingSaved {
+            result: client
+                .set_setting(&key, project.as_deref(), value)
+                .await
+                .map_err(|e| e.body()),
+            project,
+            reset: false,
+        },
+        Effect::UnsetSetting { project, key } => Msg::SettingSaved {
+            result: client
+                .unset_setting(&key, project.as_deref())
+                .await
+                .map_err(|e| e.body()),
+            project,
+            reset: true,
+        },
+        Effect::FetchProjects => Msg::Projects(
+            client
+                .get::<Vec<trd_api::ProjectDto>>(routes::PROJECTS)
+                .await
+                .map_err(|e| e.body()),
+        ),
+        other => Msg::Failed {
+            what: format!("internal: {other:?}"),
+            error: ErrorBody::internal("not a settings effect"),
+        },
+    }
 }
 
 /// Asks the daemon for a base suggestion ([`Effect::SuggestBase`]).
@@ -323,6 +372,7 @@ async fn suggest_base(
         project: project.clone(),
         cwd,
         issue: issue.map(|(repo, number)| IssueRef { repo, number }),
+        ..SuggestBaseReq::default()
     };
     Msg::BaseSuggested {
         project,
@@ -378,7 +428,13 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         what: format!("cannot launch claude for {}", spec.slug),
         error,
     };
-    let terminal = match trd_launch::terminal::choose_here(options.terminal.as_deref()) {
+    // apps.terminal of the project (the config file's `[terminal] command` is its global
+    // layer), else what the TUI was started with.
+    let setting = app_setting(client, Some(&spec.project), "apps.terminal")
+        .await
+        .and_then(|c| trd_launch::apps::terminal_program(Some(&c)))
+        .or_else(|| options.terminal.clone());
+    let terminal = match trd_launch::terminal::choose_here(setting.as_deref()) {
         Ok(t) => t,
         Err(e) => {
             return failed(
@@ -400,6 +456,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
             .collect(),
         mode: spec.mode,
         effort: spec.effort.clone(),
+        model: spec.model.clone(),
         claude: options
             .claude
             .clone()
@@ -650,24 +707,30 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
 
 /// Opens `url` in the desktop's browser, detached from the terminal. Waits only for the
 /// opener (which hands off to the browser and exits).
-async fn open_url(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut child = tokio::process::Command::new(opener)
-        .arg(url)
+/// A text `apps.*` setting for `project` (global when `None`); `None` when unset or the
+/// daemon cannot say (then the system default applies).
+async fn app_setting(client: &Client, project: Option<&str>, key: &str) -> Option<String> {
+    let settings = client.settings(project).await.ok()?;
+    settings.get(key)?.as_text().map(str::to_string)
+}
+
+/// Opens `url` with `apps.browser` (else `xdg-open`/`open`), split into words, no shell.
+async fn open_url(client: &Client, url: &str) -> Result<(), String> {
+    let browser = app_setting(client, None, "apps.browser").await;
+    let argv = trd_launch::apps::browser_argv(browser.as_deref(), url)?;
+    let program = argv[0].to_string_lossy().into_owned();
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("cannot run {opener}: {e}"))?;
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
     match child.wait().await {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{opener} exited with {status}")),
-        Err(e) => Err(format!("{opener}: {e}")),
+        Ok(status) => Err(format!("{program} exited with {status}")),
+        Err(e) => Err(format!("{program}: {e}")),
     }
 }
 
@@ -685,17 +748,10 @@ async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `$VISUAL`, else `$EDITOR`, else `vi`.
-fn editor() -> String {
-    ["VISUAL", "EDITOR"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string())
-}
-
-/// Edits `initial` in the user's editor (the TUI is suspended) and returns the result.
-async fn edit(initial: &str, suffix: &str) -> Result<String, String> {
+/// Edits `initial` in the user's editor (`apps.editor`, else `$VISUAL`, `$EDITOR`, `vi`)
+/// with the TUI suspended, and returns the result. The command is split into words, never
+/// run by a shell.
+async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
     let file = tempfile::Builder::new()
         .prefix("trd-")
         .suffix(suffix)
@@ -703,30 +759,19 @@ async fn edit(initial: &str, suffix: &str) -> Result<String, String> {
         .map_err(|e| format!("cannot create a temporary file: {e}"))?;
     std::fs::write(file.path(), initial)
         .map_err(|e| format!("cannot write {}: {e}", file.path().display()))?;
-    let editor = editor();
-    // Through the shell so EDITOR may carry arguments (`code --wait`).
-    let script = format!("{editor} \"$1\"");
+    let setting = app_setting(client, None, "apps.editor").await;
+    let editor = trd_launch::apps::editor_here(setting.as_deref());
     let path: &Path = file.path();
-    run_interactive_sh(&script, path)
-        .await
-        .map_err(|e| format!("editor `{editor}`: {e}"))?;
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
-}
-
-async fn run_interactive_sh(script: &str, arg: &Path) -> Result<(), String> {
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .arg("sh")
-        .arg(arg)
+    let argv = trd_launch::apps::editor_argv(&editor, path)?;
+    let status = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
         .status()
         .await
-        .map_err(|e| format!("cannot run sh: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("exited with {status}"))
+        .map_err(|e| format!("editor `{editor}`: cannot run it: {e}"))?;
+    if !status.success() {
+        return Err(format!("editor `{editor}`: exited with {status}"));
     }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// Follows the daemon's event stream, reconnecting with backoff whenever it ends, and

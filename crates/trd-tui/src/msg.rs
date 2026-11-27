@@ -9,8 +9,8 @@ use crate::effect::EditTarget;
 use crate::effect::ItemRef;
 use trd_api::{
     BuildDto, BuildLogDto, ErrorBody, EventDto, ForgeItemDto, ItemUpdateDto, LabelDto, ListDto,
-    MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewGuidesDto, ReviewLogDto,
-    ReviewRequestDto, StatusDto, SuggestBaseDto, TaskDto,
+    MilestoneDto, ProjectDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewGuidesDto,
+    ReviewLogDto, ReviewRequestDto, SettingDto, SettingsDto, StatusDto, SuggestBaseDto, TaskDto,
 };
 
 /// A piece of daemon data the TUI fetches as a whole and keeps in
@@ -248,6 +248,19 @@ pub enum Msg {
         project: Option<String>,
         result: Result<SuggestBaseDto, ErrorBody>,
     },
+    /// The answer to `Effect::FetchSettings`.
+    Settings {
+        project: Option<String>,
+        result: Result<SettingsDto, ErrorBody>,
+    },
+    /// The answer to `Effect::SetSetting` (`reset` false) or `Effect::UnsetSetting`.
+    SettingSaved {
+        project: Option<String>,
+        reset: bool,
+        result: Result<SettingDto, ErrorBody>,
+    },
+    /// The answer to `Effect::FetchProjects`.
+    Projects(Result<Vec<ProjectDto>, ErrorBody>),
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {
         what: String,

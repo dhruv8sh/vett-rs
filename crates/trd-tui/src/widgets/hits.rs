@@ -27,6 +27,9 @@ pub enum PaneId {
     Runs,
     /// The draft editor's comments.
     Comments,
+    /// The settings tab's sections and settings.
+    SettingsSections,
+    SettingsRows,
 }
 
 /// A scrollable log pane.

@@ -63,8 +63,14 @@ pub struct LaunchForm {
     pub task_id: String,
     pub slug: String,
     pub project: String,
+    pub project_id: String,
     pub worktree: String,
     pub prompt: String,
+    /// `agent.launch.model` of the project; `None`: claude's default.
+    pub model: Option<String>,
+    /// The project's launch profile and `context.launch` files were filled in (once, when
+    /// its settings are known).
+    pub prefilled: bool,
     /// Attached files and directories, relative to the worktree.
     pub files: Vec<String>,
     pub file_cursor: usize,
@@ -88,8 +94,11 @@ impl LaunchForm {
             task_id: task.id.clone(),
             slug: task.slug.clone(),
             project: task.project.clone(),
+            project_id: task.project_id.clone(),
             worktree: task.worktree.clone(),
             prompt: String::new(),
+            model: None,
+            prefilled: false,
             files: Vec::new(),
             file_cursor: 0,
             mode: Mode::Default,
@@ -182,8 +191,50 @@ impl LaunchForm {
             files: self.files.clone(),
             mode: self.mode,
             effort: self.effort.map(str::to_string),
+            model: self.model.clone(),
         }
     }
+
+    /// Fills in the project's launch profile (mode, effort, model) and its `context.launch`
+    /// files, which the user can still change or remove.
+    fn prefill(&mut self, app: &App) {
+        use super::settings::{setting, text};
+        let project = Some(self.project_id.as_str());
+        if let Some(mode) =
+            text(app, project, "agent.launch.permission_mode").and_then(|m| Mode::parse(&m))
+        {
+            self.mode = mode;
+        }
+        let effort = text(app, project, "agent.launch.effort");
+        self.effort = EFFORTS
+            .iter()
+            .copied()
+            .find(|e| Some(*e) == effort.as_deref());
+        self.model = text(app, project, "agent.launch.model");
+        let context = setting(app, project, "context.launch")
+            .map(trd_api::SettingDto::files)
+            .unwrap_or_default();
+        let mut files = context;
+        for f in std::mem::take(&mut self.files) {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+        self.files = files;
+        self.prefilled = true;
+    }
+}
+
+/// Settings of `scope` (a project id, or `global`) arrived: fill in an open form of that
+/// project that is not yet.
+pub fn on_settings(app: &mut App, scope: &str) {
+    let Some(Modal::Launch(mut form)) = app.modal.take() else {
+        return;
+    };
+    if !form.prefilled && form.project_id == scope {
+        form.prefill(app);
+    }
+    app.modal = Some(Modal::Launch(form));
 }
 
 /// `l`: the launch form for `task`, and the listing of its worktree's files.
@@ -200,8 +251,14 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     let mut form = LaunchForm::new(task);
     form.prompt = prompt;
     let worktree = form.worktree.clone();
+    let mut effects = vec![Effect::ListFiles { worktree }];
+    if app.settings.cache.contains_key(&task.project_id) {
+        form.prefill(app);
+    } else {
+        effects.extend(super::settings::ensure(app, Some(&task.project_id)));
+    }
     app.modal = Some(Modal::Launch(Box::new(form)));
-    vec![Effect::ListFiles { worktree }]
+    effects
 }
 
 /// The worktree's files arrived (for the form still open on that worktree).
@@ -566,6 +623,11 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         Paragraph::new(Line::from(vec![
             label("effort", form.focus == Field::Effort),
             Span::from(format!("‹ {} ›", form.effort.unwrap_or("default"))).cyan(),
+            Span::from(format!(
+                "   model {}",
+                form.model.as_deref().unwrap_or("default")
+            ))
+            .dim(),
         ])),
         effort_area,
     );
@@ -683,7 +745,11 @@ fn render_confirm(form: &LaunchForm, frame: &mut Frame, outer: Rect) -> ModalHit
             Span::styled(form.mode.as_str().to_string(), mode_style(form.mode)),
             Span::from(format!(" ({})", form.mode.describe())).dim(),
         ]),
-        Line::from(format!("  effort {}", form.effort.unwrap_or("default"))),
+        Line::from(format!(
+            "  effort {}  model {}",
+            form.effort.unwrap_or("default"),
+            form.model.as_deref().unwrap_or("default")
+        )),
         Line::from(format!("  files {files}")),
     ];
     let border = if form.mode.is_bypass() {
@@ -866,6 +932,7 @@ mod tests {
                 files: vec!["docs/guide.md".into()],
                 mode: Mode::AcceptEdits,
                 effort: Some("medium".into()),
+                model: None,
             })),
             "{fx:?}"
         );

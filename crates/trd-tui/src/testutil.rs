@@ -7,7 +7,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use trd_api::{
     BuildDto, BuildLogDto, DraftCommentDto, ErrorCode, EventDto, ListDto, PullRequestDto,
-    ReviewDraftDto, ReviewDto, ReviewRefDto, ReviewRequestDto, StatusDto, TaskDto, WarningDto,
+    ReviewDraftDto, ReviewDto, ReviewRefDto, ReviewRequestDto, SettingDto, SettingsDto, StatusDto,
+    TaskDto, WarningDto,
 };
 
 use crate::app::{App, update};
@@ -240,6 +241,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         log: String::new(),
         draft: None,
         guide: None,
+        model: None,
     }
 }
 
@@ -501,4 +503,82 @@ pub fn labels() -> Vec<trd_api::LabelDto> {
         label("docs", "0075ca", ""),
         label("wip", "fbca04", "Work in progress"),
     ]
+}
+
+/// One setting as the daemon reports it.
+pub fn setting_dto(key: &str, section: &str, kind: &str, value: serde_json::Value) -> SettingDto {
+    SettingDto {
+        key: key.into(),
+        section: section.into(),
+        kind: kind.into(),
+        value: value.clone(),
+        source: "system".into(),
+        from_config: false,
+        inherited: value.clone(),
+        inherited_source: "system".into(),
+        default: value,
+        default_hint: None,
+        choices: if kind == "enum" {
+            ["", "low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .to_vec()
+        } else {
+            Vec::new()
+        },
+        min: None,
+        max: None,
+        description: format!("about {key}"),
+    }
+}
+
+/// Settings of every type, at their defaults; `project` (`id`, `name`, `root`) for a
+/// project's scope.
+pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
+    use serde_json::json;
+    let mut editor = setting_dto("apps.editor", "apps", "command", serde_json::Value::Null);
+    editor.default_hint = Some("$VISUAL, $EDITOR, vi".into());
+    SettingsDto {
+        scope: project.map_or("global", |p| p.1).into(),
+        project_id: project.map(|p| p.0.into()),
+        project_root: project.map(|p| p.2.into()),
+        settings: vec![
+            setting_dto("context.review", "context", "files", json!([])),
+            setting_dto("context.launch", "context", "files", json!([])),
+            setting_dto("agent.review.effort", "agents", "enum", json!("medium")),
+            setting_dto("agent.review.model", "agents", "text", json!("")),
+            setting_dto("agent.launch.effort", "agents", "enum", json!("")),
+            setting_dto("agent.launch.model", "agents", "text", json!("")),
+            setting_dto(
+                "agent.launch.permission_mode",
+                "agents",
+                "enum",
+                json!("default"),
+            ),
+            editor,
+            setting_dto("apps.browser", "apps", "command", serde_json::Value::Null),
+            setting_dto(
+                "open_in_browser.after_review_post",
+                "toggles",
+                "bool",
+                json!(false),
+            ),
+            setting_dto("confirm.bulk", "toggles", "bool", json!(true)),
+            setting_dto("refresh.forge_secs", "toggles", "int", json!(30)),
+            setting_dto("refresh.reviews_secs", "toggles", "int", json!(10)),
+            setting_dto("review.max_comments", "reviews", "int", json!(30)),
+        ],
+    }
+}
+
+/// `dto` with `key` set to `value` in its own scope.
+pub fn with_setting(mut dto: SettingsDto, key: &str, value: serde_json::Value) -> SettingsDto {
+    let own = if dto.project_id.is_some() {
+        "project"
+    } else {
+        "global"
+    };
+    let s = dto.settings.iter_mut().find(|s| s.key == key).unwrap();
+    s.value = value;
+    s.source = own.into();
+    dto
 }

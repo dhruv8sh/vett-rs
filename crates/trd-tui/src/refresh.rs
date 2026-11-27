@@ -32,9 +32,28 @@ pub struct Refresh {
     inflight: BTreeSet<Resource>,
     dirty: BTreeSet<Resource>,
     requested_at: HashMap<Resource, Instant>,
+    /// `refresh.forge_secs` and `refresh.reviews_secs`, once the settings are loaded.
+    forge_interval: Option<Duration>,
+    reviews_interval: Option<Duration>,
 }
 
 impl Refresh {
+    /// The periodic intervals from the settings (`None`: the built-in one).
+    pub fn set_intervals(&mut self, forge: Option<Duration>, reviews: Option<Duration>) {
+        self.forge_interval = forge;
+        self.reviews_interval = reviews;
+    }
+
+    fn timing(&self, r: Resource) -> (Duration, Duration) {
+        let (interval, gap) = timing(r);
+        let interval = match r {
+            Resource::Reviews => self.reviews_interval.unwrap_or(interval),
+            r if r.is_forge() => self.forge_interval.unwrap_or(interval),
+            _ => interval,
+        };
+        (interval, gap)
+    }
+
     /// Resources to fetch now (marked in flight). Forge resources only when in `shown`.
     pub fn due(&mut self, now: Instant, shown: &[Resource]) -> Vec<Resource> {
         let due: Vec<Resource> = Resource::ALL
@@ -45,7 +64,7 @@ impl Refresh {
                 None => true,
                 Some(at) => {
                     let since = now.saturating_duration_since(*at);
-                    let (interval, gap) = timing(*r);
+                    let (interval, gap) = self.timing(*r);
                     since >= interval || (self.dirty.contains(r) && since >= gap)
                 }
             })
@@ -99,6 +118,25 @@ mod tests {
         assert!(due.contains(&Resource::MyPrs));
         assert!(!due.contains(&Resource::ReviewRequests));
         assert!(r.due(now, &[Resource::MyPrs]).is_empty(), "in flight");
+    }
+
+    #[test]
+    fn the_settings_set_the_intervals() {
+        let mut r = Refresh::default();
+        r.set_intervals(Some(Duration::from_secs(120)), Some(Duration::from_secs(3)));
+        let t0 = Instant::now();
+        r.due(t0, &[Resource::MyPrs]);
+        for res in Resource::ALL {
+            r.done(res);
+        }
+        let due = r.due(t0 + Duration::from_secs(3), &[Resource::MyPrs]);
+        assert_eq!(due, vec![Resource::Reviews], "only reviews after 3 s");
+        let due = r.due(t0 + FORGE_INTERVAL, &[Resource::MyPrs]);
+        assert!(!due.contains(&Resource::MyPrs), "forge waits 120 s");
+        assert!(
+            r.due(t0 + Duration::from_secs(120), &[Resource::MyPrs])
+                .contains(&Resource::MyPrs)
+        );
     }
 
     #[test]

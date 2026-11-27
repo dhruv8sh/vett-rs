@@ -98,7 +98,23 @@ pub enum Effect {
         project: Option<String>,
         issue: Option<(String, u64)>,
     },
-    /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
+    /// The settings of `project` (id; global when `None`); answered with `Msg::Settings`.
+    FetchSettings { project: Option<String> },
+    /// Set `key` in a scope; answered with `Msg::SettingSaved`.
+    SetSetting {
+        project: Option<String>,
+        key: String,
+        value: serde_json::Value,
+    },
+    /// Remove `key` from a scope (it inherits again); answered with `Msg::SettingSaved`.
+    UnsetSetting {
+        project: Option<String>,
+        key: String,
+    },
+    /// The registered projects (for the settings scope picker); answered with `Msg::Projects`.
+    FetchProjects,
+    /// Open in the browser (`apps.browser`, else `xdg-open`/`open`, detached); failures come
+    /// back as `Msg::Failed`.
     OpenUrl(String),
     /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,
     /// then restore the TUI. Answered with `Msg::Resumed { tag, .. }`.
@@ -129,6 +145,8 @@ pub struct LaunchSpec {
     pub files: Vec<String>,
     pub mode: trd_launch::Mode,
     pub effort: Option<String>,
+    /// `None`: claude's default.
+    pub model: Option<String>,
 }
 
 /// An issue or pull request whose milestone or labels may be changed, with what it has now.

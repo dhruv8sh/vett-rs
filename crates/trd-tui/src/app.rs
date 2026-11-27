@@ -15,7 +15,9 @@ use trd_api::{
 use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
-use crate::views::{self, builds, item_edit, launch, milestones, new_task, prs, reviews, tasks};
+use crate::views::{
+    self, builds, item_edit, launch, milestones, new_task, prs, reviews, settings, tasks,
+};
 use crate::widgets::{
     ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
     Scroll,
@@ -36,17 +38,19 @@ pub enum ViewId {
     Builds,
     Tasks,
     Milestones,
+    Settings,
 }
 
 impl ViewId {
     /// In tab order; tab `n` (key `n`) is `ALL[n - 1]`.
-    pub const ALL: [ViewId; 6] = [
+    pub const ALL: [ViewId; 7] = [
         Self::Dashboard,
         Self::Reviews,
         Self::Prs,
         Self::Builds,
         Self::Tasks,
         Self::Milestones,
+        Self::Settings,
     ];
 
     pub fn title(self) -> &'static str {
@@ -57,6 +61,7 @@ impl ViewId {
             Self::Builds => "Builds",
             Self::Tasks => "Tasks",
             Self::Milestones => "Milestones",
+            Self::Settings => "Settings",
         }
     }
 
@@ -64,7 +69,7 @@ impl ViewId {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
 
-    /// The view of number key `c` (`'1'..='6'`).
+    /// The view of number key `c` (`'1'..='7'`).
     pub fn from_digit(c: char) -> Option<Self> {
         let n = c.to_digit(10)? as usize;
         Self::ALL.get(n.checked_sub(1)?).copied()
@@ -173,6 +178,16 @@ pub enum Action {
     },
     /// Open the new task form as given (prefilled).
     OpenNewTask(Box<new_task::NewTaskForm>),
+    /// Show the settings of this scope.
+    SettingsScope(settings::ScopeRef),
+    /// Set a setting (a choice picked).
+    SetSetting {
+        project: Option<String>,
+        key: String,
+        value: serde_json::Value,
+    },
+    /// Open these pull requests in the browser.
+    OpenUrls(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +237,7 @@ pub struct App {
     pub tasks: tasks::TasksState,
     pub reviews: reviews::ReviewsState,
     pub milestones: milestones::MilestonesState,
+    pub settings: settings::SettingsState,
     pub modal: Option<Modal>,
     pub status: Option<StatusMessage>,
     pub connection: Connection,
@@ -252,6 +268,7 @@ impl App {
             tasks: tasks::TasksState::default(),
             reviews: reviews::ReviewsState::default(),
             milestones: milestones::MilestonesState::default(),
+            settings: settings::SettingsState::default(),
             modal: None,
             status: None,
             connection: Connection::Connecting,
@@ -266,9 +283,11 @@ impl App {
         }
     }
 
-    /// The first fetches.
+    /// The first fetches (and the global settings, which the whole TUI reads).
     pub fn init(&mut self) -> Vec<Effect> {
-        poll(self)
+        let mut effects = settings::ensure(self, None);
+        effects.extend(poll(self));
+        effects
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -442,10 +461,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         msg @ (Msg::BulkPostProgress { .. } | Msg::BulkPostFinished { .. }) => {
             reviews::on_bulk_msg(app, msg)
         }
-        Msg::Files { worktree, entries } => {
-            launch::on_files(app, &worktree, entries);
-            Vec::new()
-        }
+        msg @ (Msg::Files { .. }
+        | Msg::Settings { .. }
+        | Msg::SettingSaved { .. }
+        | Msg::Projects(_)) => handle_settings(app, msg),
         Msg::Failed { what, error } => {
             app.error(format!("{what}: {}", crate::msg::describe(&error)));
             Vec::new()
@@ -464,6 +483,25 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+    }
+}
+
+/// File listings and the settings effects' answers.
+fn handle_settings(app: &mut App, msg: Msg) -> Vec<Effect> {
+    match msg {
+        Msg::Files { worktree, entries } => {
+            settings::on_files(app, &worktree, entries.clone());
+            launch::on_files(app, &worktree, entries);
+            Vec::new()
+        }
+        Msg::Settings { project, result } => settings::on_settings(app, project.as_deref(), result),
+        Msg::SettingSaved {
+            project,
+            reset,
+            result,
+        } => settings::on_saved(app, project.as_deref(), reset, result),
+        Msg::Projects(result) => settings::on_projects(app, result),
+        _ => Vec::new(),
     }
 }
 
@@ -869,6 +907,17 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }
         Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
         Action::OpenNewTask(form) => new_task::show(app, *form),
+        Action::SettingsScope(scope) => settings::choose_scope(app, scope),
+        Action::SetSetting {
+            project,
+            key,
+            value,
+        } => vec![Effect::SetSetting {
+            project,
+            key,
+            value,
+        }],
+        Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
     }
 }
 
@@ -887,11 +936,15 @@ mod tests {
         update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Milestones);
         update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Settings);
+        update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Dashboard);
         update(&mut app, code(KeyCode::BackTab));
-        assert_eq!(app.view, ViewId::Milestones);
+        assert_eq!(app.view, ViewId::Settings);
         update(&mut app, key('9'));
-        assert_eq!(app.view, ViewId::Milestones);
+        assert_eq!(app.view, ViewId::Settings);
+        update(&mut app, key('7'));
+        assert_eq!(app.view, ViewId::Settings);
         update(&mut app, key('6'));
         assert_eq!(app.view, ViewId::Milestones);
         update(&mut app, key('2'));
