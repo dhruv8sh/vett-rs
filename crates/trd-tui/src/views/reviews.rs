@@ -1130,7 +1130,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                 [
                     Cell::from(r.short_id.as_str()),
                     Cell::from(format!("{}#{}", r.repo, r.number)),
-                    Cell::from(r.state.as_str()).style(fmt::state_style(&r.state)),
+                    state_cell(r),
                     Cell::from(r.effort.as_str()),
                     guide_cell(r.guide.as_ref()),
                     Cell::from(fmt::age(when, app.wall)),
@@ -1169,6 +1169,15 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         "no review runs yet: select requests above and press s"
     })
     .render(frame, area);
+}
+
+/// A run's state, with its verdict marker once drafted or posted.
+fn state_cell(r: &ReviewDto) -> Cell<'static> {
+    let mut spans = vec![Span::styled(r.state.clone(), fmt::state_style(&r.state))];
+    if let Some(marker) = fmt::run_verdict_marker(r) {
+        spans.extend([Span::from(" "), marker]);
+    }
+    Cell::from(Line::from(spans))
 }
 
 /// A run's guide in the runs pane: its file name, or a dim `-`.
@@ -1212,8 +1221,11 @@ fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
         Span::from("state ").dim(),
         Span::styled(ed.state.clone(), fmt::state_style(&ed.state)),
         Span::from("   verdict ").dim(),
-        Span::from(ed.draft.verdict.clone()).bold(),
     ];
+    if let Some(marker) = fmt::verdict_marker(&ed.draft.verdict) {
+        status.extend([marker, Span::from(" ")]);
+    }
+    status.push(Span::from(ed.draft.verdict.clone()).bold());
     match ed.busy {
         Some(Busy::Saving) => status.push(Span::from("   saving…").yellow()),
         Some(Busy::Posting) => status.push(Span::from("   posting…").yellow()),
@@ -2181,6 +2193,86 @@ mod tests {
     }
 
     #[test]
+    fn runs_show_a_coloured_verdict_marker_once_drafted_or_posted() {
+        use ratatui::style::Color;
+        let mut app = on_reviews();
+        let mut runs = reviews();
+        // rev00001: drafted, request_changes. A posted approve, a posted comment, and a
+        // running run whose draft must not show (and a posted one without a draft).
+        let with = |short: &str, state: &str, verdict: &str| {
+            let mut r = review(short, state, "o/a", 4);
+            let mut d = draft();
+            d.verdict = verdict.into();
+            r.draft = Some(d);
+            r
+        };
+        runs.push(with("rev00004", "posted", "approve"));
+        runs.push(with("rev00005", "posted", "comment"));
+        runs.push(with("rev00006", "running", "approve"));
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        let buffer = render_buffer(&app, 140, 30);
+        let screen = render(&app, 140, 30);
+        assert!(screen.contains("drafted ✘"), "{screen}");
+        assert!(screen.contains("posted ✔"), "{screen}");
+        assert!(screen.contains("posted ●"), "{screen}");
+        assert_eq!(
+            find_symbol(&buffer, "✘")
+                .iter()
+                .map(|c| c.2)
+                .collect::<Vec<_>>(),
+            [Color::Red]
+        );
+        assert_eq!(
+            find_symbol(&buffer, "✔")
+                .iter()
+                .map(|c| c.2)
+                .collect::<Vec<_>>(),
+            [Color::Green],
+            "only the posted approve, not the running one"
+        );
+        assert_eq!(
+            find_symbol(&buffer, "●")
+                .iter()
+                .map(|c| c.2)
+                .collect::<Vec<_>>(),
+            [Color::Yellow]
+        );
+    }
+
+    #[test]
+    fn the_editor_marker_follows_the_verdict_as_v_cycles_it() {
+        use ratatui::style::Color;
+        let mut app = in_editor();
+        let marker = |app: &App| {
+            let buffer = render_buffer(app, 120, 30);
+            let screen = render(app, 120, 30);
+            let line = screen
+                .lines()
+                .find(|l| l.contains("verdict"))
+                .unwrap()
+                .to_string();
+            let fg = ["✔", "✘", "●"]
+                .iter()
+                .flat_map(|s| find_symbol(&buffer, s))
+                .filter(|(_, y, _)| screen.lines().nth(usize::from(*y)) == Some(line.as_str()))
+                .map(|c| c.2)
+                .collect::<Vec<_>>();
+            (line, fg)
+        };
+        let (line, fg) = marker(&app);
+        assert!(line.contains("verdict ✘ request_changes"), "{line}");
+        assert_eq!(fg, [Color::Red]);
+        update(&mut app, key('v'));
+        let (line, fg) = marker(&app);
+        assert!(line.contains("verdict ● comment"), "{line}");
+        assert_eq!(fg, [Color::Yellow]);
+        update(&mut app, key('v'));
+        let (line, fg) = marker(&app);
+        assert!(line.contains("verdict ✔ approve"), "{line}");
+        assert_eq!(fg, [Color::Green]);
+    }
+
+    #[test]
     fn renders_the_loading_state() {
         let mut app = app();
         update(&mut app, key('2'));
@@ -2193,7 +2285,7 @@ mod tests {
         update(&mut app, key('v'));
         let screen = render(&app, 120, 30);
         assert!(screen.contains("Draft rev00001 · o/b#7"), "{screen}");
-        assert!(screen.contains("verdict comment"), "{screen}");
+        assert!(screen.contains("verdict ● comment"), "{screen}");
         assert!(screen.contains("[unsaved changes]"), "{screen}");
         assert!(screen.contains("Two problems."));
         assert!(screen.contains("Comments (1 of 2 included)"));

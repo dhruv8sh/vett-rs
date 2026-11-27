@@ -1,6 +1,8 @@
 //! Small text helpers for display.
 
-use ratatui::style::Style;
+use ratatui::style::{Style, Stylize};
+use ratatui::text::Span;
+use trd_api::ReviewDto;
 
 /// How long ago `at` (RFC 3339) was, compactly: `42s`, `5m`, `3h`, `2d`. `?` if unparsable.
 pub fn age(at: &str, now: jiff::Timestamp) -> String {
@@ -31,6 +33,25 @@ pub fn size(bytes: u64) -> String {
         let kib = bytes as f64 / 1024.0;
         format!("{kib:.1} KiB")
     }
+}
+
+/// The marker of a review verdict: green `✔` approve, red `✘` request changes, yellow `●`
+/// comment.
+pub fn verdict_marker(verdict: &str) -> Option<Span<'static>> {
+    Some(match verdict {
+        "approve" => "✔".green(),
+        "request_changes" => "✘".red(),
+        "comment" => "●".yellow(),
+        _ => return None,
+    })
+}
+
+/// The verdict marker of a drafted or posted run with a draft; `None` otherwise.
+pub fn run_verdict_marker(run: &ReviewDto) -> Option<Span<'static>> {
+    if !matches!(run.state.as_str(), "drafted" | "posted") {
+        return None;
+    }
+    verdict_marker(&run.draft.as_ref()?.verdict)
 }
 
 /// A colour for a build/review/task state.

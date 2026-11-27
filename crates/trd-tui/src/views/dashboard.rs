@@ -90,11 +90,15 @@ fn draw_builds(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn review_line(r: &ReviewDto) -> Line<'static> {
-    Line::from(vec![
-        Span::from(format!("  {} ", r.short_id)).dim(),
+    let mut spans = vec![Span::from(format!("  {} ", r.short_id)).dim()];
+    if let Some(marker) = fmt::run_verdict_marker(r) {
+        spans.extend([marker, Span::from(" ")]);
+    }
+    spans.extend([
         Span::from(format!("{}#{} ", r.repo, r.number)),
         Span::from(r.title.clone()).dim(),
-    ])
+    ]);
+    Line::from(spans)
 }
 
 fn draw_reviews(app: &App, frame: &mut Frame, area: Rect) {
@@ -205,6 +209,13 @@ mod tests {
         assert!(screen.contains("review.drafted"));
         assert!(screen.contains("o/a#12 0review1"));
         assert!(screen.contains("1 project"));
+        // The drafted run (request_changes) has its marker; running ones have none.
+        assert!(screen.contains("rev00001 ✘ o/b#7"), "{screen}");
+        assert!(screen.contains("rev00002 o/a#3"), "{screen}");
+        let buffer = render_buffer(&app, 140, 30);
+        let marks = find_symbol(&buffer, "✘");
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].2, ratatui::style::Color::Red);
     }
 
     #[test]

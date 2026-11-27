@@ -239,8 +239,15 @@ fn comment_head(c: &DraftCommentDto) -> String {
     )
 }
 
-/// `trd review show` without `--json`.
+/// `trd review show` without `--json`, without colour.
+#[cfg(test)]
 pub fn render_review(r: &ReviewDto) -> String {
+    render_review_styled(r, false)
+}
+
+/// `trd review show` without `--json`: a drafted or posted run's verdict line has its
+/// verdict symbol, coloured when `color`.
+pub fn render_review_styled(r: &ReviewDto, color: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -276,7 +283,10 @@ pub fn render_review(r: &ReviewDto) -> String {
         return out;
     };
     let included = draft.comments.iter().filter(|c| c.included).count();
-    let _ = writeln!(out, "\nVerdict: {}", visible(&draft.verdict));
+    let marker = crate::style::run_verdict(r)
+        .map(|(symbol, fg)| format!("{} ", crate::style::paint(symbol, fg, color)))
+        .unwrap_or_default();
+    let _ = writeln!(out, "\nVerdict: {marker}{}", visible(&draft.verdict));
     let _ = writeln!(out, "Summary:\n{}", indent(&draft.summary, 2));
     let _ = writeln!(
         out,
@@ -450,7 +460,7 @@ mod tests {
     #[test]
     fn show_renders_the_draft() {
         let text = render_review(&review(Some(&draft())));
-        assert!(text.contains("Verdict: request_changes"), "{text}");
+        assert!(text.contains("Verdict: ✘ request_changes"), "{text}");
         assert!(
             text.contains("  1. [x] major src/lib.rs:3 (right)"),
             "{text}"
@@ -462,6 +472,32 @@ mod tests {
         assert!(text.contains("       Panics on empty input."), "{text}");
         assert!(text.contains("2 total, 1 included"), "{text}");
         assert!(render_review(&review(None)).contains("No draft yet."));
+    }
+
+    #[test]
+    fn show_marks_the_verdict_with_and_without_colour() {
+        let r = review(Some(&draft()));
+        let plain = render_review_styled(&r, false);
+        assert!(plain.contains("\nVerdict: ✘ request_changes\n"), "{plain}");
+        assert!(!plain.contains('\u{1b}'));
+        let colored = render_review_styled(&r, true);
+        assert!(
+            colored.contains("\nVerdict: \u{1b}[31m✘\u{1b}[0m request_changes\n"),
+            "{colored:?}"
+        );
+        let mut d = draft();
+        d.verdict = "approve".into();
+        let mut posted = review(Some(&d));
+        posted.state = "posted".into();
+        assert!(render_review_styled(&posted, true).contains("\u{1b}[32m✔\u{1b}[0m approve"));
+        d.verdict = "comment".into();
+        assert!(
+            render_review_styled(&review(Some(&d)), true).contains("\u{1b}[33m●\u{1b}[0m comment")
+        );
+        // Not drafted or posted: no marker.
+        let mut running = review(Some(&draft()));
+        running.state = "cancelled".into();
+        assert!(render_review_styled(&running, true).contains("\nVerdict: request_changes\n"));
     }
 
     #[test]

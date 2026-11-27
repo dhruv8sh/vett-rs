@@ -9,6 +9,7 @@ mod commands;
 mod ctx;
 mod output;
 mod review_fmt;
+mod style;
 mod version;
 
 use std::io::IsTerminal;

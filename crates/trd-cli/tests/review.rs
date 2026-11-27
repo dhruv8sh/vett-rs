@@ -287,7 +287,18 @@ fn show_renders_the_draft() {
     let out = f.trd().args(["review", "show", short]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("Verdict: request_changes"), "{text}");
+    assert!(text.contains("Verdict: ✘ request_changes"), "{text}");
+    assert!(
+        !text.contains('\u{1b}'),
+        "no colour off a terminal: {text:?}"
+    );
+    let out = f.trd().args(["review", "list"]).output().unwrap();
+    let list = String::from_utf8_lossy(&out.stdout);
+    assert!(list.contains("drafted  ✘"), "{list}");
+    assert!(!list.contains('\u{1b}'), "{list:?}");
+    // --json is unchanged: no marker anywhere.
+    let (_, doc) = f.json(&["review", "list"]);
+    assert!(!doc.to_string().contains('✘'), "{doc}");
     assert!(text.contains("Two problems."), "{text}");
     assert!(text.contains("1. [x] major src/lib.rs:3 (right)"), "{text}");
     assert!(text.contains("2. [ ] nit src/lib.rs:9 (right)"), "{text}");

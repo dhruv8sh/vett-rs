@@ -56,6 +56,29 @@ pub fn tick(app: &mut App, by: Duration) -> Vec<Effect> {
     update(app, Msg::Tick { now, wall })
 }
 
+/// The screen's cells.
+pub fn render_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| ui::draw(app, f)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// Every cell showing `symbol`, as `(x, y, fg)`.
+pub fn find_symbol(
+    buffer: &ratatui::buffer::Buffer,
+    symbol: &str,
+) -> Vec<(u16, u16, ratatui::style::Color)> {
+    let mut found = Vec::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if buffer[(x, y)].symbol() == symbol {
+                found.push((x, y, buffer[(x, y)].fg));
+            }
+        }
+    }
+    found
+}
+
 /// The screen as text, one line per row.
 pub fn render(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

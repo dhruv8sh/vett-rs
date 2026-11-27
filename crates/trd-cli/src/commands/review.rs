@@ -16,7 +16,7 @@ use crate::ctx::Ctx;
 use crate::output;
 use crate::review_fmt::{
     draft_from_toml, draft_to_toml, is_deduplicated, parse_pr_ref, render_post_preview,
-    render_review,
+    render_review_styled,
 };
 
 const POLL: Duration = Duration::from_millis(200);
@@ -44,7 +44,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             if ctx.json {
                 output::print_json(&run);
             } else {
-                output::emit_raw(&render_review(&run));
+                output::emit_raw(&render_review_styled(&run, crate::style::color()));
             }
         }
         ReviewCommand::Edit { review } => edit(ctx, &review).await?,

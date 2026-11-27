@@ -314,27 +314,52 @@ pub fn reviews(
     if runs.is_empty() {
         return out!("No reviews.");
     }
-    let mut t = table(&["REVIEW", "PR", "STATE", "EFFORT", "GUIDE", "QUEUED", "NOTE"]);
+    out!("{}", reviews_table(runs, existing, crate::style::color()));
+}
+
+/// The table of `trd review list` and `trd review start`. A drafted or posted run shows its
+/// verdict symbol next to its state, coloured when `color`.
+pub fn reviews_table(
+    runs: &[trd_api::ReviewDto],
+    existing: impl Fn(&trd_api::ReviewDto) -> bool,
+    color: bool,
+) -> String {
+    use comfy_table::Cell;
+    let mut t = table(&[
+        "REVIEW", "PR", "STATE", "", "EFFORT", "GUIDE", "QUEUED", "NOTE",
+    ]);
+    if color {
+        t.force_no_tty().enforce_styling();
+    } else {
+        t.force_no_tty();
+    }
     for r in runs {
         let note = if existing(r) {
             "deduplicated: already exists".to_string()
         } else {
             r.reason.clone().unwrap_or_default()
         };
+        let verdict = match crate::style::run_verdict(r) {
+            Some((symbol, fg)) => Cell::new(symbol).fg(fg),
+            None => Cell::new(""),
+        };
         t.add_row(vec![
-            r.short_id.clone(),
-            format!("{}#{}", r.repo, r.number),
-            r.state.clone(),
-            r.effort.clone(),
-            guide_cell(r.guide.as_ref()),
-            r.queued_at
-                .get(..19)
-                .unwrap_or(&r.queued_at)
-                .replace('T', " "),
-            truncate(&note, 60),
+            Cell::new(&r.short_id),
+            Cell::new(format!("{}#{}", r.repo, r.number)),
+            Cell::new(&r.state),
+            verdict,
+            Cell::new(&r.effort),
+            Cell::new(guide_cell(r.guide.as_ref())),
+            Cell::new(
+                r.queued_at
+                    .get(..19)
+                    .unwrap_or(&r.queued_at)
+                    .replace('T', " "),
+            ),
+            Cell::new(truncate(&note, 60)),
         ]);
     }
-    out!("{t}");
+    t.to_string()
 }
 
 /// A run's guide in a table: its file name, or `-`.
@@ -348,6 +373,57 @@ fn guide_cell(guide: Option<&trd_api::ReviewGuideDto>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, guide_cell, truncate, write_outcome};
+
+    fn run(short: &str, state: &str, verdict: Option<&str>) -> trd_api::ReviewDto {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("0192aaaa-bbbb-7ccc-8ddd-0000{short}"), "short_id": short,
+            "project": "widget", "project_id": "p", "repo": "acme/widget", "number": 7,
+            "title": "t", "author": "a", "url": "u", "base_ref": "main", "head_sha": "abc",
+            "effort": "medium", "state": state, "reason": null,
+            "queued_at": "2026-11-26T10:00:00Z", "started_at": null, "finished_at": null,
+            "posted_at": null, "log": "/l",
+            "draft": verdict.map(|v| serde_json::json!({ "verdict": v, "summary": "s", "comments": [] })),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn review_tables_mark_verdicts_with_and_without_colour() {
+        let runs = vec![
+            run("aaaaaaaa", "drafted", Some("request_changes")),
+            run("bbbbbbbb", "posted", Some("approve")),
+            run("cccccccc", "drafted", Some("comment")),
+            run("dddddddd", "running", Some("approve")),
+            run("eeeeeeee", "posted", None),
+        ];
+        let plain = super::reviews_table(&runs, |_| false, false);
+        assert!(!plain.contains('\u{1b}'), "{plain}");
+        let line =
+            |text: &str, id: &str| text.lines().find(|l| l.contains(id)).unwrap().to_string();
+        assert!(line(&plain, "aaaaaaaa").contains("drafted  ✘"), "{plain}");
+        assert!(line(&plain, "bbbbbbbb").contains("posted   ✔"), "{plain}");
+        assert!(line(&plain, "cccccccc").contains("drafted  ●"), "{plain}");
+        for id in ["dddddddd", "eeeeeeee"] {
+            let l = line(&plain, id);
+            assert!(
+                !l.contains('✔') && !l.contains('✘') && !l.contains('●'),
+                "{l}"
+            );
+        }
+
+        let colored = super::reviews_table(&runs, |_| false, true);
+        // crossterm's colours: 9 red, 10 green, 11 yellow (bright).
+        let red = line(&colored, "aaaaaaaa");
+        assert!(
+            red.contains('✘') && red.contains("\u{1b}[38;5;9m"),
+            "{red:?}"
+        );
+        let green = line(&colored, "bbbbbbbb");
+        assert!(green.contains("\u{1b}[38;5;10m"), "{green:?}");
+        let yellow = line(&colored, "cccccccc");
+        assert!(yellow.contains("\u{1b}[38;5;11m"), "{yellow:?}");
+        assert!(!line(&colored, "dddddddd").contains('\u{1b}'));
+    }
 
     #[test]
     fn guide_cells_show_the_file_name() {
