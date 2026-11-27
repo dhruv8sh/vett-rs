@@ -561,3 +561,85 @@ async fn concurrent_emits_publish_in_seq_order() {
     let seqs: Vec<u64> = publisher.events().iter().map(|e| e.seq).collect();
     assert_eq!(seqs, vec![1, 2]);
 }
+
+#[tokio::test]
+async fn listed_prs_and_issues_carry_the_preferred_board_status_in_one_batch_per_repo() {
+    use std::collections::HashMap;
+
+    use trd_core::forge::BoardRef;
+    use trd_testkit::builders::slug;
+
+    let w = World::new();
+    w.with_repo("/src/a", "o/a").await;
+    w.forge
+        .add_pr(pr("o/a", 1, "me", ItemState::Open, "2026-11-20T00:00:00Z"));
+    w.forge
+        .add_pr(pr("o/a", 2, "me", ItemState::Open, "2026-11-21T00:00:00Z"));
+    w.forge.add_issue(issue(
+        "o/a",
+        5,
+        &[],
+        ItemState::Open,
+        "2026-11-21T00:00:00Z",
+    ));
+    w.forge
+        .add_project_item("o/a", 1, (1, "Triage"), Some(("New", "GRAY")));
+    w.forge
+        .add_project_item("o/a", 1, (4, "Roadmap"), Some(("In Review", "PURPLE")));
+    w.forge
+        .add_project_item("o/a", 5, (1, "Triage"), Some(("Backlog", "GREEN")));
+    let query = ListQuery {
+        state: StateFilter::Open,
+        mine: false,
+        limit: 10,
+    };
+    let prefs = HashMap::from([(slug("o/a"), BoardRef::Title("Roadmap".into()))]);
+    let service = w.forge_query().with_board_prefs(prefs);
+    let prs = service.list_prs(Scope::All, query).await.unwrap();
+    assert!(prs.warnings.is_empty());
+    let status: Vec<(u64, Option<String>)> = prs
+        .items
+        .iter()
+        .map(|p| (p.number, p.board_status.as_ref().map(|s| s.name.clone())))
+        .collect();
+    assert_eq!(status, [(2, None), (1, Some("In Review".to_string()))]);
+    let issues = service.list_issues(Scope::All, query).await.unwrap();
+    assert_eq!(
+        issues.items[0].board_status.as_ref().unwrap().name,
+        "Backlog"
+    );
+    assert_eq!(
+        w.forge.project_item_calls(),
+        [(slug("o/a"), vec![2, 1]), (slug("o/a"), vec![5])]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_board_fetch_keeps_the_listing_and_adds_one_board_warning() {
+    let w = World::new();
+    w.with_repo("/src/a", "o/a").await;
+    w.forge
+        .add_pr(pr("o/a", 1, "me", ItemState::Open, "2026-11-20T00:00:00Z"));
+    w.forge.fail_project_items(PortError::new(
+        PortErrorKind::Internal,
+        "gh failed: Your token has not been granted the required scopes",
+    ));
+    let query = ListQuery {
+        state: StateFilter::Open,
+        mine: false,
+        limit: 10,
+    };
+    let prs = w.forge_query().list_prs(Scope::All, query).await.unwrap();
+    assert_eq!(prs.items.len(), 1);
+    assert_eq!(prs.items[0].board_status, None);
+    assert_eq!(prs.warnings.len(), 1);
+    assert!(prs.warnings[0].board);
+    assert!(
+        prs.warnings[0]
+            .error
+            .message
+            .starts_with("board status unavailable: gh failed"),
+        "{:?}",
+        prs.warnings
+    );
+}

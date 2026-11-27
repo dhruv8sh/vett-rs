@@ -95,11 +95,8 @@ pub async fn milestone_items(
     ApiQuery(p): ApiQuery<MilestoneItemsParams>,
 ) -> Result<Json<ListDto<ForgeItemDto>>, ApiError> {
     let repo = parse_repo(&p.repo)?;
-    let items = s.forge_meta.milestone_items(&repo, p.number).await?;
-    Ok(Json(ListDto {
-        items: items.into_iter().map(convert::forge_item).collect(),
-        warnings: Vec::new(),
-    }))
+    let listing = s.forge_meta.milestone_items(&repo, p.number).await?;
+    Ok(Json(convert::listing(listing, convert::forge_item)))
 }
 
 /// `POST /v1/forge/items/{owner}/{name}/{number}/milestone`.

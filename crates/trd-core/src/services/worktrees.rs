@@ -55,6 +55,7 @@ impl WorktreeService {
                 Err(error) => listing.warnings.push(RepoWarning {
                     repo: project.repo.clone(),
                     error,
+                    board: false,
                 }),
             }
         }

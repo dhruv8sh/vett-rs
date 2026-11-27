@@ -13,6 +13,7 @@ use crate::event::{EventKind, NewEvent};
 use crate::forge::{ForgeItem, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState};
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
+use crate::services::boards::{BoardPrefs, Boards, board_warning};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 
@@ -36,15 +37,25 @@ pub struct ForgeMetaService {
     store: Arc<dyn Store>,
     forge: Arc<dyn Forge>,
     events: Arc<EventLog>,
+    boards: Boards,
 }
 
 impl ForgeMetaService {
     pub fn new(store: Arc<dyn Store>, forge: Arc<dyn Forge>, events: Arc<EventLog>) -> Self {
+        let boards = Boards::new(forge.clone(), BoardPrefs::new());
         Self {
             store,
             forge,
             events,
+            boards,
         }
+    }
+
+    /// Prefers these boards when an item is on several projects.
+    #[must_use]
+    pub fn with_board_prefs(mut self, prefs: BoardPrefs) -> Self {
+        self.boards = Boards::new(self.forge.clone(), prefs);
+        self
     }
 
     /// Milestones of every repository in scope: by repo, open ones first, then by due date
@@ -84,14 +95,15 @@ impl ForgeMetaService {
     }
 
     /// The issues and pull requests in milestone `number` of `repo`: open first, then most
-    /// recently updated, each issue with the pull requests that close it. `NotFound` when
-    /// `repo` is not a registered project's. The linked PRs are a best effort: when they
-    /// cannot be fetched the items come without them.
+    /// recently updated, each issue with the pull requests that close it, and each item and
+    /// linked PR with its board Status. `NotFound` when `repo` is not a registered project's.
+    /// The linked PRs and the board Status are a best effort: when they cannot be fetched
+    /// the items come without them (a board failure adds a board warning).
     pub async fn milestone_items(
         &self,
         repo: &RepoSlug,
         number: u64,
-    ) -> CoreResult<Vec<ForgeItem>> {
+    ) -> CoreResult<Listing<ForgeItem>> {
         self.project_of(repo).await?;
         let (items, linked) = futures::join!(
             self.forge.milestone_items(repo, number),
@@ -105,7 +117,26 @@ impl ForgeMetaService {
             }
         }
         items.sort_by_key(|i| (i.state != ItemState::Open, Reverse(i.updated_at)));
-        Ok(items)
+        // One batch for the items and their linked PRs.
+        let mut numbers: Vec<u64> = items
+            .iter()
+            .flat_map(|i| std::iter::once(i.number).chain(i.linked_prs.iter().map(|p| p.number)))
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut warnings = Vec::new();
+        match self.boards.statuses(repo, &numbers).await {
+            Ok(statuses) => {
+                for item in &mut items {
+                    item.board_status = statuses.get(&item.number).cloned();
+                    for pr in &mut item.linked_prs {
+                        pr.board_status = statuses.get(&pr.number).cloned();
+                    }
+                }
+            }
+            Err(error) => warnings.push(board_warning(repo.clone(), error)),
+        }
+        Ok(Listing { items, warnings })
     }
 
     /// Moves an item into `repo`'s open milestone titled `milestone`, or out of its
@@ -253,6 +284,7 @@ fn collect<T>(
             Err(error) => warnings.push(RepoWarning {
                 repo: repo.clone(),
                 error,
+                board: false,
             }),
         }
     }

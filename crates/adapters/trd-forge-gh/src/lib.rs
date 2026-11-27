@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
     ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit, LinkedPr, ListQuery, Milestone,
-    PullRequest, StateFilter,
+    ProjectItem, PullRequest, StateFilter,
 };
 use trd_core::ports::Forge;
 use trd_core::project::RepoSlug;
@@ -168,6 +168,19 @@ impl Forge for GhForge {
             .gh(args::milestone_linked_prs_args(repo, number))
             .await?;
         parse::parse_linked_prs(&json)
+    }
+
+    async fn project_items(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self.gh(args::project_items_args(repo, batch)).await?;
+            found.extend(parse::parse_project_items(&json)?);
+        }
+        Ok(found)
     }
 
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {

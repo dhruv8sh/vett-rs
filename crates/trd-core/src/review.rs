@@ -403,6 +403,9 @@ pub struct ReviewRequest {
     pub milestone: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Where the item sits on its project board; `None` when on none (or not fetched).
+    #[serde(default)]
+    pub board_status: Option<crate::forge::BoardStatus>,
 }
 
 /// A review as GitHub receives it.

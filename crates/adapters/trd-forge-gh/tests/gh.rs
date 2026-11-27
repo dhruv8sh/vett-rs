@@ -498,11 +498,13 @@ mod reviews {
 mod milestones_and_labels {
     use trd_core::forge::{ItemKind, LabelEdit, MilestoneState};
     use trd_forge_gh::args::{
-        LINKED_PRS_QUERY, edit_labels_args, labels_args, milestone_items_args,
-        milestone_linked_prs_args, milestones_args, set_milestone_args,
+        LINKED_PRS_QUERY, PROJECT_ITEMS_BATCH, edit_labels_args, labels_args, milestone_items_args,
+        milestone_linked_prs_args, milestones_args, project_items_args, project_items_query,
+        set_milestone_args,
     };
     use trd_forge_gh::parse::{
         parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
+        parse_project_items,
     };
 
     use super::*;
@@ -738,6 +740,90 @@ mod milestones_and_labels {
         assert_eq!(
             recorded,
             "pr\nedit\n6\n--repo\nacme/widget\n--add-label\nbug\n"
+        );
+    }
+
+    #[test]
+    fn project_items_args_are_one_aliased_graphql_query() {
+        let args = project_items_args(&repo(), &[40, 41]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={}", project_items_query(&[40, 41])),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        let query = project_items_query(&[40, 41]);
+        for part in [
+            "repository(owner: $owner, name: $name)",
+            "i40: issueOrPullRequest(number: 40) { ...B }",
+            "i41: issueOrPullRequest(number: 41) { ...B }",
+            "... on Issue { projectItems(first: 10)",
+            "... on PullRequest { projectItems(first: 10)",
+            "project { title number }",
+            "fieldValueByName(name: \"Status\")",
+            "... on ProjectV2ItemFieldSingleSelectValue { name color }",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn parses_project_items_with_none_several_and_empty_status() {
+        let found = parse_project_items(&read("project_items.json")).unwrap();
+        // On no project (#43) or no item (#50): absent.
+        let mut numbers: Vec<u64> = found.keys().copied().collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [40, 41, 44]);
+        assert_eq!(found[&40].len(), 1);
+        assert_eq!(found[&40][0].project_title, "Widget Roadmap");
+        assert_eq!(found[&40][0].project_number, 3);
+        assert_eq!(
+            found[&40][0].status,
+            Some(("In Progress".to_string(), "YELLOW".to_string()))
+        );
+        // Several projects, in GitHub's order; the first has no Status value.
+        let projects: Vec<(u64, Option<&str>)> = found[&41]
+            .iter()
+            .map(|p| (p.project_number, p.status.as_ref().map(|s| s.0.as_str())))
+            .collect();
+        assert_eq!(
+            projects,
+            [(1, None), (3, Some("In Review")), (7, Some("Done"))]
+        );
+        assert_eq!(found[&44][0].status, None);
+    }
+
+    #[test]
+    fn project_items_of_a_missing_repository_are_not_found() {
+        let err = parse_project_items(r#"{"data": {"repository": null}}"#).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn project_items_are_fetched_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = format!(
+            "echo x >> '{calls}'\ncat '{items}'",
+            calls = calls.display(),
+            items = fixture("project_items.json").display(),
+        );
+        let forge = GhForge::new(fake_gh(dir.path(), &script));
+        let numbers: Vec<u64> = (1..=u64::try_from(PROJECT_ITEMS_BATCH).unwrap() + 1).collect();
+        let found = forge.project_items(&repo(), &numbers).await.unwrap();
+        assert_eq!(found[&41].len(), 3);
+        let runs = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            runs.lines().count(),
+            2,
+            "one query per batch of {PROJECT_ITEMS_BATCH}"
         );
     }
 

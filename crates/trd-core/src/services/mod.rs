@@ -1,3 +1,4 @@
+pub mod boards;
 pub mod builds;
 pub mod events;
 pub mod forge_meta;

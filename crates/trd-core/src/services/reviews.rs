@@ -30,6 +30,7 @@ use crate::review::{
     ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
     StartedReview, strip_frontmatter,
 };
+use crate::services::boards::{BoardPrefs, Boards};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
 
@@ -144,6 +145,7 @@ pub struct ReviewService {
     events: Arc<EventLog>,
     paths: ReviewPaths,
     max_running: usize,
+    boards: Boards,
     /// Reviews being driven. Held while admitting, cancelling and finishing, so those never
     /// interleave; never held across an agent start or a git command.
     running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
@@ -174,6 +176,7 @@ impl ReviewService {
         paths: ReviewPaths,
         max_running: usize,
     ) -> Self {
+        let boards = Boards::new(forge.clone(), BoardPrefs::new());
         Self {
             store,
             projects,
@@ -186,12 +189,20 @@ impl ReviewService {
             events,
             paths,
             max_running: max_running.max(1),
+            boards,
             running: futures::lock::Mutex::new(HashMap::new()),
             drafts: futures::lock::Mutex::new(()),
             git_locks: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             unrecorded: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Prefers these boards when a review request is on several projects.
+    #[must_use]
+    pub fn with_board_prefs(mut self, prefs: BoardPrefs) -> Self {
+        self.boards = Boards::new(self.forge.clone(), prefs);
+        self
     }
 
     pub fn paths(&self) -> &ReviewPaths {
@@ -225,10 +236,20 @@ impl ReviewService {
                 Err(error) => listing.warnings.push(RepoWarning {
                     repo: project.repo.clone(),
                     error,
+                    board: false,
                 }),
             }
         }
         let mut listing = listing.fail_if_all_failed(projects.len())?;
+        let warnings = self
+            .boards
+            .annotate(
+                &mut listing.items,
+                |(_, r)| (&r.repo, r.number),
+                |(_, r)| &mut r.board_status,
+            )
+            .await;
+        listing.warnings.extend(warnings);
         listing.items.sort_by(|(_, a), (_, b)| {
             (a.updated_at, &a.repo.to_string(), a.number).cmp(&(
                 b.updated_at,

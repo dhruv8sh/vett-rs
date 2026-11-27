@@ -11,7 +11,8 @@ use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, PullRequest,
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, ProjectItem,
+    PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -119,6 +120,14 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
+    /// The projects (boards) that issues and pull requests `numbers` of `repo` are on, each
+    /// with the item's Status, fetched in batches (never one request per item): number to
+    /// its project items, in the forge's order. Numbers on no project may be absent.
+    async fn project_items(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of

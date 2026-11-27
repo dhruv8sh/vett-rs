@@ -7,7 +7,8 @@ use serde::de::DeserializeOwned;
 use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr, Milestone, MilestoneState, PullRequest,
+    ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr, Milestone, MilestoneState, ProjectItem,
+    PullRequest,
 };
 use trd_core::project::RepoSlug;
 use trd_core::review::ReviewRequest;
@@ -133,6 +134,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             milestone: milestone_title(p.milestone),
             labels: label_names(p.labels),
             updated_at: p.updated_at,
+            board_status: None,
         })
         .collect())
 }
@@ -152,6 +154,7 @@ pub fn parse_issues(repo: &RepoSlug, json: &str) -> Result<Vec<Issue>, PortError
             milestone: milestone_title(i.milestone),
             url: i.url,
             updated_at: i.updated_at,
+            board_status: None,
         })
         .collect())
 }
@@ -170,6 +173,7 @@ fn review_request(repo: &RepoSlug, p: GhReviewRequest) -> ReviewRequest {
         is_draft: p.is_draft,
         milestone: milestone_title(p.milestone),
         labels: label_names(p.labels),
+        board_status: None,
     }
 }
 
@@ -289,6 +293,7 @@ pub fn parse_milestone_items(repo: &RepoSlug, json: &str) -> Result<Vec<ForgeIte
                 updated_at: i.updated_at,
                 body: i.body.unwrap_or_default(),
                 linked_prs: Vec::new(),
+                board_status: None,
             }
         })
         .collect())
@@ -366,6 +371,7 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
                         _ => ItemState::Closed,
                     },
                     url: p.url,
+                    board_status: None,
                 })
                 .collect();
             if !prs.is_empty() {
@@ -374,6 +380,89 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
         }
     }
     Ok(linked)
+}
+
+#[derive(Deserialize)]
+struct GqlBoardResponse {
+    data: GqlBoardData,
+}
+
+#[derive(Deserialize)]
+struct GqlBoardData {
+    /// Alias `i<N>` to the item (`null` when there is none).
+    repository: Option<HashMap<String, Option<GqlBoardItem>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlBoardItem {
+    #[serde(default)]
+    project_items: Option<GqlNodes<GqlProjectItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlProjectItem {
+    project: Option<GqlProject>,
+    /// `null` when the project has no Status field or the item no value in it; `{}` when
+    /// the field is not a single select.
+    #[serde(default)]
+    field_value_by_name: Option<GqlStatusValue>,
+}
+
+#[derive(Deserialize)]
+struct GqlProject {
+    title: String,
+    number: u64,
+}
+
+#[derive(Deserialize)]
+struct GqlStatusValue {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+/// Output of `gh api graphql` with [`project_items_query`](crate::args::project_items_query):
+/// item number to its project items, in GitHub's order. Items on no project are left out.
+/// `NotFound` when the repository does not exist.
+pub fn parse_project_items(json: &str) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError> {
+    let response: GqlBoardResponse = decode(json)?;
+    let Some(repository) = response.data.repository else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "repository not found",
+        ));
+    };
+    let mut found = HashMap::new();
+    for (alias, item) in repository {
+        let Some(number) = alias.strip_prefix('i').and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        let items: Vec<ProjectItem> = item
+            .and_then(|i| i.project_items)
+            .map(|n| n.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let project = p.project?;
+                let status = p
+                    .field_value_by_name
+                    .and_then(|v| Some((v.name?, v.color.unwrap_or_default())));
+                Some(ProjectItem {
+                    project_title: project.title,
+                    project_number: project.number,
+                    status,
+                })
+            })
+            .collect();
+        if !items.is_empty() {
+            found.insert(number, items);
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Deserialize)]

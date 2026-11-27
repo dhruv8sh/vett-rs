@@ -9,6 +9,7 @@ use crate::error::{CoreError, CoreResult, PortError};
 use crate::forge::{Issue, ListQuery, PullRequest};
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
+use crate::services::boards::{BoardPrefs, Boards};
 
 #[derive(Debug, Clone)]
 pub enum Scope {
@@ -20,6 +21,8 @@ pub enum Scope {
 pub struct RepoWarning {
     pub repo: RepoSlug,
     pub error: PortError,
+    /// Only the board Status could not be fetched: the items are there, without it.
+    pub board: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,11 +63,24 @@ pub(crate) async fn scope_projects(store: &dyn Store, scope: Scope) -> CoreResul
 pub struct ForgeQueryService {
     store: Arc<dyn Store>,
     forge: Arc<dyn Forge>,
+    boards: Boards,
 }
 
 impl ForgeQueryService {
     pub fn new(store: Arc<dyn Store>, forge: Arc<dyn Forge>) -> Self {
-        Self { store, forge }
+        let boards = Boards::new(forge.clone(), BoardPrefs::new());
+        Self {
+            store,
+            forge,
+            boards,
+        }
+    }
+
+    /// Prefers these boards when an item is on several projects.
+    #[must_use]
+    pub fn with_board_prefs(mut self, prefs: BoardPrefs) -> Self {
+        self.boards = Boards::new(self.forge.clone(), prefs);
+        self
     }
 
     pub async fn list_prs(
@@ -74,13 +90,33 @@ impl ForgeQueryService {
     ) -> CoreResult<Listing<PullRequest>> {
         let repos = self.repos(scope).await?;
         let results = join_all(repos.iter().map(|r| self.forge.list_prs(r, &query))).await;
-        merge(&repos, results, query.limit, |p: &PullRequest| p.updated_at)
+        let mut listing = merge(&repos, results, query.limit, |p: &PullRequest| p.updated_at)?;
+        let warnings = self
+            .boards
+            .annotate(
+                &mut listing.items,
+                |p| (&p.repo, p.number),
+                |p| &mut p.board_status,
+            )
+            .await;
+        listing.warnings.extend(warnings);
+        Ok(listing)
     }
 
     pub async fn list_issues(&self, scope: Scope, query: ListQuery) -> CoreResult<Listing<Issue>> {
         let repos = self.repos(scope).await?;
         let results = join_all(repos.iter().map(|r| self.forge.list_issues(r, &query))).await;
-        merge(&repos, results, query.limit, |i: &Issue| i.updated_at)
+        let mut listing = merge(&repos, results, query.limit, |i: &Issue| i.updated_at)?;
+        let warnings = self
+            .boards
+            .annotate(
+                &mut listing.items,
+                |i| (&i.repo, i.number),
+                |i| &mut i.board_status,
+            )
+            .await;
+        listing.warnings.extend(warnings);
+        Ok(listing)
     }
 
     /// Distinct repositories in scope: two clones of one GitHub repo are queried once.
@@ -109,6 +145,7 @@ fn merge<T>(
             Err(error) => listing.warnings.push(RepoWarning {
                 repo: repo.clone(),
                 error,
+                board: false,
             }),
         }
     }

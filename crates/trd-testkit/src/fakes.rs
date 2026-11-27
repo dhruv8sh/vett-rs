@@ -10,7 +10,8 @@ use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedB
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{
-    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, PullRequest,
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, Milestone, ProjectItem,
+    PullRequest,
 };
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
@@ -262,6 +263,10 @@ struct ForgeData {
     items: Vec<ForgeItem>,
     linked: HashMap<(RepoSlug, u64), Vec<LinkedPr>>,
     fail_linked: bool,
+    project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
+    fail_project_items: Option<PortError>,
+    /// The `numbers` of each `project_items` call, in order.
+    project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
     edits: Vec<ForgeEdit>,
 }
 
@@ -359,6 +364,34 @@ impl FakeForge {
     /// Every later `milestone_linked_prs` fails.
     pub fn fail_linked_prs(&self) {
         self.0.lock().unwrap().fail_linked = true;
+    }
+    /// Puts item `number` of `repo` on a project board, with `status` (name, colour).
+    pub fn add_project_item(
+        &self,
+        repo: &str,
+        number: u64,
+        project: (u64, &str),
+        status: Option<(&str, &str)>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .project_items
+            .entry((slug(repo), number))
+            .or_default()
+            .push(ProjectItem {
+                project_number: project.0,
+                project_title: project.1.to_string(),
+                status: status.map(|(n, c)| (n.to_string(), c.to_string())),
+            });
+    }
+    /// Every later `project_items` fails with `error`.
+    pub fn fail_project_items(&self, error: PortError) {
+        self.0.lock().unwrap().fail_project_items = Some(error);
+    }
+    /// The repo and numbers of each `project_items` call so far.
+    pub fn project_item_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
+        self.0.lock().unwrap().project_item_calls.clone()
     }
     pub fn items(&self) -> Vec<ForgeItem> {
         self.0.lock().unwrap().items.clone()
@@ -547,6 +580,27 @@ impl Forge for FakeForge {
         Ok(issues
             .into_iter()
             .filter_map(|n| data.linked.get(&(repo.clone(), n)).map(|p| (n, p.clone())))
+            .collect())
+    }
+
+    async fn project_items(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.project_item_calls
+            .push((repo.clone(), numbers.to_vec()));
+        if let Some(err) = &data.fail_project_items {
+            return Err(err.clone());
+        }
+        Ok(numbers
+            .iter()
+            .filter_map(|n| {
+                data.project_items
+                    .get(&(repo.clone(), *n))
+                    .map(|i| (*n, i.clone()))
+            })
             .collect())
     }
 

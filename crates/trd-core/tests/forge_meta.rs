@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use trd_core::error::{CoreError, PortError, PortErrorKind};
 use trd_core::event::EventKind;
-use trd_core::forge::{ItemKind, ItemState, LabelEdit, LinkedPr, MilestoneState};
+use trd_core::forge::{BoardStatus, ItemKind, ItemState, LabelEdit, LinkedPr, MilestoneState};
 use trd_core::ports::Store;
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_meta::{ForgeMetaService, ItemChange};
@@ -108,7 +108,8 @@ async fn milestone_items_are_open_first_then_newest() {
         .service
         .milestone_items(&slug("acme/widget"), 3)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     let numbers: Vec<u64> = items.iter().map(|i| i.number).collect();
     assert_eq!(numbers, [3, 2, 1]);
     let err = w
@@ -138,10 +139,11 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
         author: "bob".into(),
         state: ItemState::Open,
         url: "https://github.com/acme/widget/pull/9".into(),
+        board_status: None,
     };
     w.forge.link_pr("acme/widget", 1, pr.clone());
     let repo = slug("acme/widget");
-    let items = w.service.milestone_items(&repo, 3).await.unwrap();
+    let items = w.service.milestone_items(&repo, 3).await.unwrap().items;
     let linked = |n: u64| {
         items
             .iter()
@@ -155,9 +157,119 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
     assert_eq!(linked(9), []);
 
     w.forge.fail_linked_prs();
-    let items = w.service.milestone_items(&repo, 3).await.unwrap();
+    let items = w.service.milestone_items(&repo, 3).await.unwrap().items;
     assert_eq!(items.len(), 3, "items still load without their linked PRs");
     assert!(items.iter().all(|i| i.linked_prs.is_empty()));
+}
+
+#[tokio::test]
+async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));
+    for (kind, n) in [
+        (ItemKind::Issue, 1),
+        (ItemKind::Issue, 2),
+        (ItemKind::Pr, 9),
+    ] {
+        let mut item = forge_item("acme/widget", kind, n, "2026-11-20T00:00:00Z");
+        item.milestone = Some("v2.1".into());
+        w.forge.add_item(item);
+    }
+    let pr = |n: u64| LinkedPr {
+        number: n,
+        title: "Fix".into(),
+        author: "bob".into(),
+        state: ItemState::Open,
+        url: format!("https://github.com/acme/widget/pull/{n}"),
+        board_status: None,
+    };
+    w.forge.link_pr("acme/widget", 1, pr(9));
+    w.forge.link_pr("acme/widget", 1, pr(20));
+    w.forge.add_project_item(
+        "acme/widget",
+        1,
+        (3, "Roadmap"),
+        Some(("In Progress", "YELLOW")),
+    );
+    w.forge.add_project_item(
+        "acme/widget",
+        9,
+        (3, "Roadmap"),
+        Some(("In Review", "PURPLE")),
+    );
+    w.forge.add_project_item(
+        "acme/widget",
+        20,
+        (3, "Roadmap"),
+        Some(("Backlog", "GREEN")),
+    );
+    let repo = slug("acme/widget");
+    let listing = w.service.milestone_items(&repo, 3).await.unwrap();
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+    let item = |n: u64| listing.items.iter().find(|i| i.number == n).unwrap();
+    let status = |s: &Option<BoardStatus>| s.as_ref().map(|s| s.name.clone());
+    assert_eq!(
+        status(&item(1).board_status).as_deref(),
+        Some("In Progress")
+    );
+    assert_eq!(item(1).board_status.as_ref().unwrap().color, "YELLOW");
+    assert_eq!(item(1).board_status.as_ref().unwrap().project, "Roadmap");
+    assert_eq!(status(&item(2).board_status), None, "on no board");
+    assert_eq!(status(&item(9).board_status).as_deref(), Some("In Review"));
+    let linked: Vec<Option<String>> = item(1)
+        .linked_prs
+        .iter()
+        .map(|p| status(&p.board_status))
+        .collect();
+    assert_eq!(
+        linked,
+        [Some("In Review".to_string()), Some("Backlog".to_string())]
+    );
+    assert_eq!(
+        w.forge.project_item_calls(),
+        [(repo.clone(), vec![1, 2, 9, 20])],
+        "one batch for the items and their linked PRs"
+    );
+}
+
+#[tokio::test]
+async fn milestone_items_keep_their_state_and_warn_when_the_board_fetch_fails() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));
+    let mut item = forge_item("acme/widget", ItemKind::Issue, 1, "2026-11-20T00:00:00Z");
+    item.milestone = Some("v2.1".into());
+    w.forge.add_item(item);
+    w.forge.fail_project_items(PortError::new(
+        PortErrorKind::Internal,
+        "gh failed: INSUFFICIENT_SCOPES",
+    ));
+    let listing = w
+        .service
+        .milestone_items(&slug("acme/widget"), 3)
+        .await
+        .unwrap();
+    assert_eq!(listing.items.len(), 1);
+    assert_eq!(listing.items[0].state, ItemState::Open);
+    assert_eq!(listing.items[0].board_status, None);
+    assert_eq!(listing.warnings.len(), 1);
+    let warning = &listing.warnings[0];
+    assert!(warning.board);
+    assert!(
+        warning
+            .error
+            .message
+            .starts_with("board status unavailable"),
+        "{warning:?}"
+    );
+    assert!(
+        warning
+            .error
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("read:project"),
+        "{warning:?}"
+    );
 }
 
 #[tokio::test]

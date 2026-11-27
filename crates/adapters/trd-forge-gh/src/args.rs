@@ -167,6 +167,40 @@ pub fn milestone_linked_prs_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// Most items one [`project_items_args`] query asks about.
+pub const PROJECT_ITEMS_BATCH: usize = 100;
+
+/// The fragments of [`project_items_query`]: an issue's or pull request's first 10 project
+/// items, each with its project and Status option (name and colour).
+pub const PROJECT_ITEM_FRAGMENTS: &str = "fragment B on IssueOrPullRequest { ... on Issue { projectItems(first: 10) { nodes { ...P } } } ... on PullRequest { projectItems(first: 10) { nodes { ...P } } } } fragment P on ProjectV2Item { project { title number } fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name color } } }";
+
+/// One GraphQL query for the project items of every one of `numbers`: an alias `i<N>` per
+/// item (numbers are integers, so inlining them is safe).
+pub fn project_items_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("i{n}: issueOrPullRequest(number: {n}) {{ ...B }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} {PROJECT_ITEM_FRAGMENTS}",
+        aliases.join(" ")
+    )
+}
+
+/// The board Status of `numbers` (at most [`PROJECT_ITEMS_BATCH`]) of `repo`: one query.
+pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", project_items_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
 pub fn labels_args(repo: &RepoSlug) -> Vec<String> {
     vec![
         "label".into(),

@@ -28,6 +28,7 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         milestone: None,
         labels: Vec::new(),
         updated_at: ts(updated),
+        board_status: None,
     }
 }
 
@@ -49,6 +50,7 @@ pub fn issue(
         milestone: None,
         url: format!("https://github.com/{repo}/issues/{number}"),
         updated_at: ts(updated),
+        board_status: None,
     }
 }
 
@@ -135,6 +137,7 @@ pub fn review_request(repo: &str, number: u64, updated: &str) -> trd_core::revie
         is_draft: false,
         milestone: None,
         labels: Vec::new(),
+        board_status: None,
     }
 }
 
@@ -212,5 +215,6 @@ pub fn forge_item(
         updated_at: ts(updated),
         body: String::new(),
         linked_prs: Vec::new(),
+        board_status: None,
     }
 }
