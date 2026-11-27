@@ -398,6 +398,11 @@ pub struct ReviewRequest {
     pub head_sha: String,
     pub updated_at: Timestamp,
     pub is_draft: bool,
+    /// Title of the milestone, if any.
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// A review as GitHub receives it.

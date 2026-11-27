@@ -9,7 +9,9 @@ use trd_core::Timestamp;
 use trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::event::{Event, NewEvent};
-use trd_core::forge::{Issue, ListQuery, PullRequest};
+use trd_core::forge::{
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, ListQuery, Milestone, PullRequest,
+};
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
     BuildRunner, BuildStore, Clock, Forge, GuideFiles, IdGen, Publisher, ReviewAgent, ReviewStore,
@@ -255,6 +257,27 @@ struct ForgeData {
     heads: HashMap<(RepoSlug, u64), String>,
     posted: Vec<(RepoSlug, u64, PostReview)>,
     fail_next_post: Option<PortError>,
+    milestones: Vec<Milestone>,
+    labels: Vec<Label>,
+    items: Vec<ForgeItem>,
+    edits: Vec<ForgeEdit>,
+}
+
+/// A mutation the fake forge applied, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeEdit {
+    Milestone {
+        repo: RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<String>,
+    },
+    Labels {
+        repo: RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: LabelEdit,
+    },
 }
 
 #[derive(Default)]
@@ -309,6 +332,24 @@ impl FakeForge {
     /// Reviews posted so far, in order.
     pub fn posted(&self) -> Vec<(RepoSlug, u64, PostReview)> {
         self.0.lock().unwrap().posted.clone()
+    }
+    pub fn add_milestone(&self, milestone: Milestone) {
+        self.0.lock().unwrap().milestones.push(milestone);
+    }
+    pub fn add_label(&self, label: Label) {
+        self.0.lock().unwrap().labels.push(label);
+    }
+    /// An issue or PR that `milestone_items` lists when it is in a milestone, and that
+    /// `set_milestone`/`edit_labels` change.
+    pub fn add_item(&self, item: ForgeItem) {
+        self.0.lock().unwrap().items.push(item);
+    }
+    pub fn items(&self) -> Vec<ForgeItem> {
+        self.0.lock().unwrap().items.clone()
+    }
+    /// Milestone and label changes applied so far, in order.
+    pub fn edits(&self) -> Vec<ForgeEdit> {
+        self.0.lock().unwrap().edits.clone()
     }
     /// The next `post_review` fails with `error` and posts nothing.
     pub fn fail_next_post(&self, error: PortError) {
@@ -428,6 +469,119 @@ impl Forge for FakeForge {
             "https://github.com/{repo}/pull/{number}#pullrequestreview-{}",
             data.posted.len()
         ))
+    }
+
+    async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .milestones
+            .iter()
+            .filter(|m| &m.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn milestone_items(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(title) = data
+            .milestones
+            .iter()
+            .find(|m| &m.repo == repo && m.number == number)
+            .map(|m| m.title.clone())
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        Ok(data
+            .items
+            .iter()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .labels
+            .iter()
+            .filter(|l| &l.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn set_milestone(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.kind == kind && i.number == number)
+        {
+            item.milestone = milestone.map(str::to_string);
+        }
+        data.edits.push(ForgeEdit::Milestone {
+            repo: repo.clone(),
+            kind,
+            number,
+            milestone: milestone.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    async fn edit_labels(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: &LabelEdit,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.kind == kind && i.number == number)
+        {
+            item.labels.retain(|l| !edit.remove.contains(l));
+            for add in &edit.add {
+                if !item.labels.contains(add) {
+                    item.labels.push(add.clone());
+                }
+            }
+        }
+        data.edits.push(ForgeEdit::Labels {
+            repo: repo.clone(),
+            kind,
+            number,
+            edit: edit.clone(),
+        });
+        Ok(())
     }
 }
 

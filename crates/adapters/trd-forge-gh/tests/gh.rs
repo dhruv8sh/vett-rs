@@ -40,7 +40,7 @@ fn open_pr_args() {
             "--limit",
             "25",
             "--json",
-            "number,title,author,state,isDraft,url,headRefName,updatedAt",
+            "number,title,author,state,isDraft,url,headRefName,milestone,labels,updatedAt",
             "--state",
             "open",
             "--author",
@@ -82,6 +82,10 @@ fn parses_prs_including_ghost_author_and_unicode() {
     assert_eq!(prs[1].author, "ghost");
     assert_eq!(prs[1].state, ItemState::Merged);
     assert_eq!(prs[1].title, "Fix 🐛 in parser");
+    assert_eq!(prs[0].milestone.as_deref(), Some("v2.1"));
+    assert_eq!(prs[0].labels, ["bug", "wip"]);
+    assert_eq!(prs[1].milestone, None);
+    assert_eq!(prs[1].labels.len(), 0);
 }
 
 #[test]
@@ -94,6 +98,8 @@ fn parses_issues() {
     assert_eq!(issues[0].assignees, ["octocat"]);
     assert_eq!(issues[0].labels, ["bug"]);
     assert_eq!(issues[1].state, ItemState::Closed);
+    assert_eq!(issues[0].milestone.as_deref(), Some("v2.1"));
+    assert_eq!(issues[1].milestone, None);
 }
 
 #[test]
@@ -246,7 +252,7 @@ mod reviews {
                 "--limit",
                 "100",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels",
                 "--state",
                 "open",
                 "--search",
@@ -266,7 +272,7 @@ mod reviews {
                 "--repo",
                 "acme/widget",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels",
             ]
         );
         assert_eq!(
@@ -324,6 +330,10 @@ mod reviews {
         assert_eq!(first.head_sha, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(first.updated_at.to_string(), "2026-11-20T10:30:00Z");
         assert!(!first.is_draft);
+        assert_eq!(first.milestone.as_deref(), Some("v2.1"));
+        assert_eq!(first.labels, ["bug"]);
+        assert_eq!(requests[1].milestone, None);
+        assert_eq!(requests[1].labels.len(), 0);
         assert_eq!(requests[1].author, "ghost");
         assert!(requests[1].is_draft);
         assert_eq!(requests[1].base_ref, "release/1.x");
@@ -482,5 +492,219 @@ mod reviews {
             .await
             .unwrap_err();
         assert!(err.message.contains("may already be posted"), "{err:?}");
+    }
+}
+
+mod milestones_and_labels {
+    use trd_core::forge::{ItemKind, LabelEdit, MilestoneState};
+    use trd_forge_gh::args::{
+        edit_labels_args, labels_args, milestone_items_args, milestones_args, set_milestone_args,
+    };
+    use trd_forge_gh::parse::{parse_labels, parse_milestone_items, parse_milestones};
+
+    use super::*;
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(fixture(name)).unwrap()
+    }
+
+    #[test]
+    fn milestone_list_args() {
+        assert_eq!(
+            milestones_args(&repo()),
+            ["api", "repos/acme/widget/milestones?state=all&per_page=100"]
+        );
+        assert_eq!(
+            milestone_items_args(&repo(), 3),
+            [
+                "api",
+                "repos/acme/widget/issues?milestone=3&state=all&per_page=100",
+                "--paginate",
+                "--slurp",
+            ]
+        );
+    }
+
+    #[test]
+    fn label_list_args() {
+        assert_eq!(
+            labels_args(&repo()),
+            [
+                "label",
+                "list",
+                "--repo",
+                "acme/widget",
+                "--json",
+                "name,color,description",
+                "--limit",
+                "500",
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_args_pick_issue_or_pr_and_set_or_remove() {
+        assert_eq!(
+            set_milestone_args(&repo(), ItemKind::Issue, 1613, Some("v2.1")),
+            [
+                "issue",
+                "edit",
+                "1613",
+                "--repo",
+                "acme/widget",
+                "--milestone",
+                "v2.1"
+            ]
+        );
+        assert_eq!(
+            set_milestone_args(&repo(), ItemKind::Pr, 7, None),
+            [
+                "pr",
+                "edit",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--remove-milestone"
+            ]
+        );
+        let edit = LabelEdit {
+            add: vec!["bug".into(), "good first issue".into()],
+            remove: vec!["wip".into()],
+        };
+        assert_eq!(
+            edit_labels_args(&repo(), ItemKind::Pr, 7, &edit),
+            [
+                "pr",
+                "edit",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--add-label",
+                "bug",
+                "--add-label",
+                "good first issue",
+                "--remove-label",
+                "wip",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_milestones() {
+        let ms = parse_milestones(&repo(), &read("milestones.json")).unwrap();
+        assert_eq!(ms.len(), 2);
+        assert_eq!(ms[0].number, 3);
+        assert_eq!(ms[0].title, "v2.1");
+        assert_eq!(ms[0].description, "Next 🚀 release");
+        assert_eq!(ms[0].state, MilestoneState::Open);
+        assert_eq!(
+            ms[0].due_on.map(|t| t.to_string()).as_deref(),
+            Some("2026-12-15T08:00:00Z")
+        );
+        assert_eq!((ms[0].open_issues, ms[0].closed_issues), (3, 1));
+        assert_eq!(ms[0].percent_complete(), 25);
+        assert_eq!(ms[0].url, "https://github.com/acme/widget/milestone/3");
+        assert_eq!(ms[1].state, MilestoneState::Closed);
+        assert_eq!(ms[1].due_on, None);
+        assert_eq!(ms[1].description, "");
+        assert_eq!(ms[1].percent_complete(), 0);
+        assert!(parse_milestones(&repo(), "{}").is_err());
+    }
+
+    #[test]
+    fn parses_milestone_items_across_pages() {
+        let items = parse_milestone_items(&repo(), &read("milestone_items.json")).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind, ItemKind::Issue);
+        assert_eq!(items[0].state, ItemState::Open);
+        assert_eq!(items[0].labels, ["bug"]);
+        assert_eq!(items[0].milestone.as_deref(), Some("v2.1"));
+        assert_eq!(items[1].kind, ItemKind::Pr);
+        assert_eq!(items[1].state, ItemState::Merged);
+        assert_eq!(items[1].author, "ghost");
+        assert_eq!(items[2].kind, ItemKind::Pr);
+        assert_eq!(items[2].state, ItemState::Closed);
+        assert_eq!(items[2].url, "https://github.com/acme/widget/pull/42");
+    }
+
+    #[test]
+    fn parses_labels() {
+        let labels = parse_labels(&repo(), &read("labels.json")).unwrap();
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].name, "bug");
+        assert_eq!(labels[0].color, "d73a4a");
+        assert_eq!(labels[0].description, "Something isn't working");
+        assert_eq!(labels[2].description, "");
+        assert_eq!(labels[0].repo, repo());
+    }
+
+    #[tokio::test]
+    async fn runs_gh_for_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let script = format!(
+            "printf '%s\\n' \"$@\" > '{args}'\ncase \"$1 $2\" in\n  'label list') cat '{labels}' ;;\n  api*) case \"$2\" in *milestones*) cat '{ms}' ;; *) cat '{items}' ;; esac ;;\n  *) : ;;\nesac",
+            args = args_file.display(),
+            labels = fixture("labels.json").display(),
+            ms = fixture("milestones.json").display(),
+            items = fixture("milestone_items.json").display(),
+        );
+        let forge = GhForge::new(fake_gh(dir.path(), &script));
+        assert_eq!(forge.list_milestones(&repo()).await.unwrap().len(), 2);
+        assert_eq!(forge.milestone_items(&repo(), 3).await.unwrap().len(), 3);
+        assert_eq!(forge.list_labels(&repo()).await.unwrap().len(), 3);
+        forge
+            .set_milestone(&repo(), ItemKind::Issue, 5, None)
+            .await
+            .unwrap();
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded,
+            "issue\nedit\n5\n--repo\nacme/widget\n--remove-milestone\n"
+        );
+        let edit = LabelEdit {
+            add: vec!["bug".into()],
+            remove: vec![],
+        };
+        forge
+            .edit_labels(&repo(), ItemKind::Pr, 6, &edit)
+            .await
+            .unwrap();
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded,
+            "pr\nedit\n6\n--repo\nacme/widget\n--add-label\nbug\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn label_names_with_commas_are_refused_before_gh_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let gh = fake_gh(dir.path(), &format!("touch '{}'", marker.display()));
+        let edit = LabelEdit {
+            add: vec!["a,b".into()],
+            remove: vec![],
+        };
+        let err = GhForge::new(gh)
+            .edit_labels(&repo(), ItemKind::Issue, 1, &edit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn edit_failures_are_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            "echo \"GraphQL: Could not resolve to a Repository with the name 'acme/widget'.\" >&2\nexit 1",
+        );
+        let err = GhForge::new(gh)
+            .set_milestone(&repo(), ItemKind::Pr, 1, Some("v2.1"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
     }
 }

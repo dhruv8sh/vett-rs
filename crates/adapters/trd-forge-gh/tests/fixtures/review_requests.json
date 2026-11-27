@@ -8,7 +8,9 @@
     "headRefName": "feature/retry",
     "headRefOid": "0123456789abcdef0123456789abcdef01234567",
     "updatedAt": "2026-11-20T10:30:00Z",
-    "isDraft": false
+    "isDraft": false,
+    "milestone": {"number": 3, "title": "v2.1"},
+    "labels": [{"name": "bug"}]
   },
   {
     "number": 32,

@@ -1,0 +1,17 @@
+[
+  [
+    {"number": 40, "title": "Crash on start", "user": {"login": "octocat"}, "state": "open",
+     "html_url": "https://github.com/acme/widget/issues/40", "labels": [{"name": "bug", "color": "d73a4a"}],
+     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-20T10:00:00Z"},
+    {"number": 41, "title": "Fix crash", "user": null, "state": "closed",
+     "html_url": "https://github.com/acme/widget/pull/41", "labels": [],
+     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-21T10:00:00Z",
+     "pull_request": {"url": "https://api.github.com/repos/acme/widget/pulls/41", "merged_at": "2026-11-21T09:00:00Z"}}
+  ],
+  [
+    {"number": 42, "title": "Abandoned idea", "user": {"login": "hubot"}, "state": "closed",
+     "html_url": "https://github.com/acme/widget/pull/42", "labels": [{"name": "wip"}],
+     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-19T10:00:00Z",
+     "pull_request": {"url": "https://api.github.com/repos/acme/widget/pulls/42", "merged_at": null}}
+  ]
+]

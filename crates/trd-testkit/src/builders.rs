@@ -25,6 +25,8 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         is_draft: false,
         url: format!("https://github.com/{repo}/pull/{number}"),
         head_ref: format!("branch-{number}"),
+        milestone: None,
+        labels: Vec::new(),
         updated_at: ts(updated),
     }
 }
@@ -44,6 +46,7 @@ pub fn issue(
         assignees: assignees.iter().map(ToString::to_string).collect(),
         state,
         labels: Vec::new(),
+        milestone: None,
         url: format!("https://github.com/{repo}/issues/{number}"),
         updated_at: ts(updated),
     }
@@ -130,6 +133,8 @@ pub fn review_request(repo: &str, number: u64, updated: &str) -> trd_core::revie
         head_sha: format!("head-{number}"),
         updated_at: ts(updated),
         is_draft: false,
+        milestone: None,
+        labels: Vec::new(),
     }
 }
 
@@ -155,5 +160,55 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> trd_core::review::Revie
         finished_at: None,
         posted_at: None,
         guide: None,
+    }
+}
+
+/// An open milestone `number` of `repo` titled `title`, with no due date.
+pub fn milestone(repo: &str, number: u64, title: &str) -> trd_core::forge::Milestone {
+    trd_core::forge::Milestone {
+        repo: slug(repo),
+        number,
+        title: title.to_string(),
+        description: String::new(),
+        state: trd_core::forge::MilestoneState::Open,
+        due_on: None,
+        open_issues: 0,
+        closed_issues: 0,
+        url: format!("https://github.com/{repo}/milestone/{number}"),
+    }
+}
+
+/// A label of `repo` with colour `ededed` and no description.
+pub fn label(repo: &str, name: &str) -> trd_core::forge::Label {
+    trd_core::forge::Label {
+        repo: slug(repo),
+        name: name.to_string(),
+        color: "ededed".to_string(),
+        description: String::new(),
+    }
+}
+
+/// An open item of `repo`, in no milestone and without labels.
+pub fn forge_item(
+    repo: &str,
+    kind: trd_core::forge::ItemKind,
+    number: u64,
+    updated: &str,
+) -> trd_core::forge::ForgeItem {
+    let path = match kind {
+        trd_core::forge::ItemKind::Issue => "issues",
+        trd_core::forge::ItemKind::Pr => "pull",
+    };
+    trd_core::forge::ForgeItem {
+        repo: slug(repo),
+        kind,
+        number,
+        title: format!("Item {number}"),
+        author: "reporter".to_string(),
+        state: ItemState::Open,
+        url: format!("https://github.com/{repo}/{path}/{number}"),
+        milestone: None,
+        labels: Vec::new(),
+        updated_at: ts(updated),
     }
 }

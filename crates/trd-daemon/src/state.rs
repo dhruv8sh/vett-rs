@@ -12,6 +12,7 @@ use trd_core::ports::{
 };
 use trd_core::services::builds::{BuildService, Pumped};
 use trd_core::services::events::EventLog;
+use trd_core::services::forge_meta::ForgeMetaService;
 use trd_core::services::forge_query::ForgeQueryService;
 use trd_core::services::projects::ProjectService;
 use trd_core::services::reviews::{self, ReviewPaths, ReviewService};
@@ -41,6 +42,7 @@ pub struct Ports {
 pub struct Inner {
     pub projects: ProjectService,
     pub forge_query: ForgeQueryService,
+    pub forge_meta: ForgeMetaService,
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
     pub builds: Arc<BuildService>,
@@ -89,6 +91,8 @@ impl AppState {
             events.clone(),
         );
         let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone());
+        let forge_meta =
+            ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone());
         // git reports canonical paths; compare and create under the canonical root.
         let worktree_root = paths.managed_worktrees();
         let _ = std::fs::create_dir_all(&worktree_root);
@@ -147,6 +151,7 @@ impl AppState {
         Ok(Self(Arc::new(Inner {
             projects,
             forge_query,
+            forge_meta,
             worktrees,
             tasks,
             builds,

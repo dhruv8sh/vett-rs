@@ -2058,3 +2058,223 @@ async fn client_review_guide_methods_work_against_the_daemon() {
     let info = client.forget_review_guide("widget").await.unwrap();
     assert_eq!(info.remembered, None);
 }
+
+mod milestones_and_labels {
+    use trd_core::forge::{ItemKind, MilestoneState};
+    use trd_core::project::RepoSlug;
+    use trd_testkit::builders::{forge_item, label, milestone};
+    use trd_testkit::fakes::ForgeEdit;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.register("/src/gadget", "acme/gadget").await;
+        let mut m = milestone("acme/widget", 3, "v2.1");
+        m.open_issues = 3;
+        m.closed_issues = 1;
+        h.forge.add_milestone(m);
+        let mut closed = milestone("acme/widget", 1, "v1.0");
+        closed.state = MilestoneState::Closed;
+        h.forge.add_milestone(closed);
+        h.forge.add_milestone(milestone("acme/gadget", 1, "g1"));
+        h.forge.add_label(label("acme/widget", "bug"));
+        h.forge.add_label(label("acme/widget", "wip"));
+        h.forge.add_label(label("acme/gadget", "chore"));
+        let mut item = forge_item("acme/widget", ItemKind::Issue, 1613, "2026-11-20T00:00:00Z");
+        item.milestone = Some("v2.1".into());
+        item.labels = vec!["wip".into()];
+        h.forge.add_item(item);
+        h
+    }
+
+    #[tokio::test]
+    async fn milestones_across_projects_with_percent_complete() {
+        let h = world().await;
+        let (status, body) = call(&h.app, "GET", "/v1/forge/milestones", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["repo"], "acme/gadget");
+        assert_eq!(items[1]["title"], "v2.1");
+        assert_eq!(items[1]["state"], "open");
+        assert_eq!(items[1]["percent_complete"], 25);
+        assert_eq!(items[1]["due_on"], Value::Null);
+        assert_eq!(items[2]["state"], "closed");
+        assert_eq!(body["warnings"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn milestones_and_labels_narrow_to_a_repo_or_project() {
+        let h = world().await;
+        let (_, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones?repo=acme%2Fwidget",
+            None,
+        )
+        .await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        let (_, body) = call(&h.app, "GET", "/v1/forge/labels?project=gadget", None).await;
+        assert_eq!(
+            body["items"],
+            json!([{"repo": "acme/gadget", "name": "chore", "color": "ededed", "description": ""}])
+        );
+        let (status, body) = call(&h.app, "GET", "/v1/forge/labels?repo=nobody%2Fhere", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, _) = call(&h.app, "GET", "/v1/forge/labels?repo=bad", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/labels?repo=acme%2Fwidget&project=widget",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn milestone_items_route() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/items?repo=acme%2Fwidget&number=3",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["number"], 1613);
+        assert_eq!(body["items"][0]["kind"], "issue");
+        assert_eq!(body["items"][0]["milestone"], "v2.1");
+        assert_eq!(body["items"][0]["labels"], json!(["wip"]));
+        let (status, _) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/items?repo=acme%2Fwidget",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn set_and_remove_a_milestone() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/1613/milestone",
+            Some(json!({"kind": "issue", "milestone": "v2.1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "kind": "issue", "number": 1613, "change": "milestone", "milestone": "v2.1"})
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/7/milestone",
+            Some(json!({"kind": "pr", "milestone": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/7/milestone",
+            Some(json!({"kind": "pr", "milestone": "v1.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "invalid");
+        let repo = RepoSlug::new("acme", "widget");
+        assert_eq!(
+            h.forge.edits(),
+            [
+                ForgeEdit::Milestone {
+                    repo: repo.clone(),
+                    kind: ItemKind::Issue,
+                    number: 1613,
+                    milestone: Some("v2.1".into()),
+                },
+                ForgeEdit::Milestone {
+                    repo,
+                    kind: ItemKind::Pr,
+                    number: 7,
+                    milestone: None,
+                },
+            ]
+        );
+        let events = h.state.events.since(0, 100).await.unwrap();
+        let updated: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind.as_str() == "forge.item_updated")
+            .collect();
+        assert_eq!(updated.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edit_labels_route() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/1613/labels",
+            Some(json!({"kind": "issue", "add": ["bug"], "remove": ["wip"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["change"], "labels");
+        assert_eq!(body["add"], json!(["bug"]));
+        assert_eq!(body["remove"], json!(["wip"]));
+        assert_eq!(h.forge.items()[0].labels, ["bug"]);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/1613/labels",
+            Some(json!({"kind": "issue", "add": ["brand-new"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/nobody/here/1/labels",
+            Some(json!({"kind": "issue", "add": ["bug"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/1613/labels",
+            Some(json!({"kind": "epic", "add": ["bug"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(h.forge.edits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn prs_and_issues_carry_milestone_and_labels() {
+        let h = world().await;
+        let mut p = pr(
+            "acme/widget",
+            7,
+            "octocat",
+            ItemState::Open,
+            "2026-11-20T00:00:00Z",
+        );
+        p.milestone = Some("v2.1".into());
+        p.labels = vec!["bug".into()];
+        h.forge.add_pr(p);
+        let (_, body) = call(&h.app, "GET", "/v1/forge/prs", None).await;
+        assert_eq!(body["items"][0]["milestone"], "v2.1");
+        assert_eq!(body["items"][0]["labels"], json!(["bug"]));
+    }
+}

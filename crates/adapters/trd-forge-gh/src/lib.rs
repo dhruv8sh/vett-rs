@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use trd_core::error::{PortError, PortErrorKind};
-use trd_core::forge::{Issue, ItemState, ListQuery, PullRequest, StateFilter};
+use trd_core::forge::{
+    ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit, ListQuery, Milestone, PullRequest,
+    StateFilter,
+};
 use trd_core::ports::Forge;
 use trd_core::project::RepoSlug;
 use trd_core::review::{PostReview, ReviewRequest};
@@ -139,6 +142,61 @@ impl Forge for GhForge {
         let url = parse::parse_review_url(&out.stdout)
             .map_err(|e| maybe_posted(repo, number, &e.message))?;
         Ok(url)
+    }
+
+    async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
+        let json = self.gh(args::milestones_args(repo)).await?;
+        parse::parse_milestones(repo, &json)
+    }
+
+    async fn milestone_items(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError> {
+        let json = self.gh(args::milestone_items_args(repo, number)).await?;
+        parse::parse_milestone_items(repo, &json)
+    }
+
+    async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
+        let json = self.gh(args::labels_args(repo)).await?;
+        parse::parse_labels(repo, &json)
+    }
+
+    async fn set_milestone(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.gh(args::set_milestone_args(repo, kind, number, milestone))
+            .await?;
+        Ok(())
+    }
+
+    async fn edit_labels(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: &LabelEdit,
+    ) -> Result<(), PortError> {
+        if let Some(name) = edit
+            .add
+            .iter()
+            .chain(&edit.remove)
+            .find(|n| n.contains(','))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("cannot edit label `{name}`: gh splits label names on commas"),
+            )
+            .with_hint("change it on github.com instead"));
+        }
+        self.gh(args::edit_labels_args(repo, kind, number, edit))
+            .await?;
+        Ok(())
     }
 }
 

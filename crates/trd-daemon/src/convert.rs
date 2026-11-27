@@ -1,9 +1,14 @@
 use trd_api::{
-    EventDto, IssueDto, ItemStateDto, ListDto, ProjectDto, PullRequestDto, WarningDto, WorktreeDto,
+    EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto, ItemUpdateDto,
+    LabelDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto, PullRequestDto, WarningDto,
+    WorktreeDto,
 };
 use trd_core::event::Event;
-use trd_core::forge::{Issue, ItemState, PullRequest};
+use trd_core::forge::{
+    ForgeItem, Issue, ItemKind, ItemState, Label, Milestone, MilestoneState, PullRequest,
+};
 use trd_core::project::Project;
+use trd_core::services::forge_meta::{ItemChange, ItemUpdate};
 use trd_core::services::forge_query::{Listing, RepoWarning};
 use trd_core::services::worktrees::WorktreeView;
 
@@ -38,6 +43,8 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         draft: p.is_draft,
         url: p.url,
         head_ref: p.head_ref,
+        milestone: p.milestone,
+        labels: p.labels,
         updated_at: p.updated_at.to_string(),
     }
 }
@@ -51,8 +58,80 @@ pub fn issue(i: Issue) -> IssueDto {
         assignees: i.assignees,
         state: state(i.state),
         labels: i.labels,
+        milestone: i.milestone,
         url: i.url,
         updated_at: i.updated_at.to_string(),
+    }
+}
+
+pub fn milestone(m: Milestone) -> MilestoneDto {
+    MilestoneDto {
+        repo: m.repo.to_string(),
+        number: m.number,
+        percent_complete: m.percent_complete(),
+        title: m.title,
+        description: m.description,
+        state: match m.state {
+            MilestoneState::Open => MilestoneStateDto::Open,
+            MilestoneState::Closed => MilestoneStateDto::Closed,
+        },
+        due_on: m.due_on.map(|t| t.to_string()),
+        open_issues: m.open_issues,
+        closed_issues: m.closed_issues,
+        url: m.url,
+    }
+}
+
+pub fn label(l: Label) -> LabelDto {
+    LabelDto {
+        repo: l.repo.to_string(),
+        name: l.name,
+        color: l.color,
+        description: l.description,
+    }
+}
+
+pub fn item_kind(k: ItemKind) -> ItemKindDto {
+    match k {
+        ItemKind::Issue => ItemKindDto::Issue,
+        ItemKind::Pr => ItemKindDto::Pr,
+    }
+}
+
+pub fn item_kind_from(k: ItemKindDto) -> ItemKind {
+    match k {
+        ItemKindDto::Issue => ItemKind::Issue,
+        ItemKindDto::Pr => ItemKind::Pr,
+    }
+}
+
+pub fn forge_item(i: ForgeItem) -> ForgeItemDto {
+    ForgeItemDto {
+        repo: i.repo.to_string(),
+        kind: item_kind(i.kind),
+        number: i.number,
+        title: i.title,
+        author: i.author,
+        state: state(i.state),
+        url: i.url,
+        milestone: i.milestone,
+        labels: i.labels,
+        updated_at: i.updated_at.to_string(),
+    }
+}
+
+pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
+    ItemUpdateDto {
+        repo: u.repo.to_string(),
+        kind: item_kind(u.kind),
+        number: u.number,
+        change: match u.change {
+            ItemChange::Milestone(milestone) => ItemChangeDto::Milestone { milestone },
+            ItemChange::Labels(edit) => ItemChangeDto::Labels {
+                add: edit.add,
+                remove: edit.remove,
+            },
+        },
     }
 }
 
@@ -291,6 +370,8 @@ pub fn review_request(
         head_sha: r.head_sha,
         updated_at: r.updated_at.to_string(),
         is_draft: r.is_draft,
+        milestone: r.milestone,
+        labels: r.labels,
         review: review.map(|run| {
             let id = run.id.to_string();
             trd_api::ReviewRefDto {

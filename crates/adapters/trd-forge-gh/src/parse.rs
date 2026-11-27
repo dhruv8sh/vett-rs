@@ -4,7 +4,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use trd_core::Timestamp;
 use trd_core::error::{PortError, PortErrorKind};
-use trd_core::forge::{Issue, ItemState, PullRequest};
+use trd_core::forge::{
+    ForgeItem, Issue, ItemKind, ItemState, Label, Milestone, MilestoneState, PullRequest,
+};
 use trd_core::project::RepoSlug;
 use trd_core::review::ReviewRequest;
 
@@ -19,6 +21,19 @@ struct GhLabel {
 }
 
 #[derive(Deserialize)]
+struct GhMilestoneRef {
+    title: String,
+}
+
+fn milestone_title(m: Option<GhMilestoneRef>) -> Option<String> {
+    m.map(|m| m.title)
+}
+
+fn label_names(labels: Vec<GhLabel>) -> Vec<String> {
+    labels.into_iter().map(|l| l.name).collect()
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhPr {
     number: u64,
@@ -28,6 +43,10 @@ struct GhPr {
     is_draft: bool,
     url: String,
     head_ref_name: String,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
     updated_at: Timestamp,
 }
 
@@ -44,6 +63,10 @@ struct GhReviewRequest {
     updated_at: Timestamp,
     #[serde(default)]
     is_draft: bool,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +91,8 @@ struct GhIssue {
     state: String,
     #[serde(default)]
     labels: Vec<GhLabel>,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
     url: String,
     updated_at: Timestamp,
 }
@@ -103,6 +128,8 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             is_draft: p.is_draft,
             url: p.url,
             head_ref: p.head_ref_name,
+            milestone: milestone_title(p.milestone),
+            labels: label_names(p.labels),
             updated_at: p.updated_at,
         })
         .collect())
@@ -119,7 +146,8 @@ pub fn parse_issues(repo: &RepoSlug, json: &str) -> Result<Vec<Issue>, PortError
             author: login(i.author),
             assignees: i.assignees.into_iter().map(|u| u.login).collect(),
             state: state(&i.state),
-            labels: i.labels.into_iter().map(|l| l.name).collect(),
+            labels: label_names(i.labels),
+            milestone: milestone_title(i.milestone),
             url: i.url,
             updated_at: i.updated_at,
         })
@@ -138,6 +166,8 @@ fn review_request(repo: &RepoSlug, p: GhReviewRequest) -> ReviewRequest {
         head_sha: p.head_ref_oid,
         updated_at: p.updated_at,
         is_draft: p.is_draft,
+        milestone: milestone_title(p.milestone),
+        labels: label_names(p.labels),
     }
 }
 
@@ -160,6 +190,125 @@ pub fn parse_pr_head(json: &str) -> Result<String, PortError> {
 /// Response of the create-review endpoint: the review's web URL.
 pub fn parse_review_url(json: &str) -> Result<String, PortError> {
     Ok(decode::<GhReview>(json)?.html_url)
+}
+
+#[derive(Deserialize)]
+struct GhMilestone {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    state: String,
+    #[serde(default)]
+    due_on: Option<Timestamp>,
+    open_issues: u64,
+    closed_issues: u64,
+    html_url: String,
+}
+
+/// Output of `gh api repos/{o}/{r}/milestones`.
+pub fn parse_milestones(repo: &RepoSlug, json: &str) -> Result<Vec<Milestone>, PortError> {
+    let raw: Vec<GhMilestone> = decode(json)?;
+    Ok(raw
+        .into_iter()
+        .map(|m| Milestone {
+            repo: repo.clone(),
+            number: m.number,
+            title: m.title,
+            description: m.description.unwrap_or_default(),
+            state: if m.state == "open" {
+                MilestoneState::Open
+            } else {
+                MilestoneState::Closed
+            },
+            due_on: m.due_on,
+            open_issues: m.open_issues,
+            closed_issues: m.closed_issues,
+            url: m.html_url,
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GhRestPull {
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhRestIssue {
+    number: u64,
+    title: String,
+    user: Option<GhUser>,
+    state: String,
+    html_url: String,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    updated_at: Timestamp,
+    /// Present on pull requests only.
+    #[serde(default)]
+    pull_request: Option<GhRestPull>,
+}
+
+/// Output of `gh api repos/{o}/{r}/issues?milestone=N --paginate --slurp`: an array of
+/// pages. Pull requests carry a `pull_request` object (with `merged_at` once merged).
+pub fn parse_milestone_items(repo: &RepoSlug, json: &str) -> Result<Vec<ForgeItem>, PortError> {
+    let pages: Vec<Vec<GhRestIssue>> = decode(json)?;
+    Ok(pages
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            let merged = i
+                .pull_request
+                .as_ref()
+                .is_some_and(|p| p.merged_at.is_some());
+            ForgeItem {
+                repo: repo.clone(),
+                kind: if i.pull_request.is_some() {
+                    ItemKind::Pr
+                } else {
+                    ItemKind::Issue
+                },
+                number: i.number,
+                title: i.title,
+                author: login(i.user),
+                state: match (i.state.as_str(), merged) {
+                    (_, true) => ItemState::Merged,
+                    ("open", _) => ItemState::Open,
+                    _ => ItemState::Closed,
+                },
+                url: i.html_url,
+                milestone: milestone_title(i.milestone),
+                labels: label_names(i.labels),
+                updated_at: i.updated_at,
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GhRepoLabel {
+    name: String,
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Output of `gh label list --json name,color,description`.
+pub fn parse_labels(repo: &RepoSlug, json: &str) -> Result<Vec<Label>, PortError> {
+    let raw: Vec<GhRepoLabel> = decode(json)?;
+    Ok(raw
+        .into_iter()
+        .map(|l| Label {
+            repo: repo.clone(),
+            name: l.name,
+            color: l.color,
+            description: l.description.unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Maps a failed `gh` run's stderr to a `PortError`. Matching is case-insensitive.

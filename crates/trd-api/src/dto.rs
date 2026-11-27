@@ -64,6 +64,11 @@ pub struct PullRequestDto {
     pub draft: bool,
     pub url: String,
     pub head_ref: String,
+    /// Title of the milestone, if any.
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub updated_at: String,
 }
 
@@ -76,6 +81,9 @@ pub struct IssueDto {
     pub assignees: Vec<String>,
     pub state: ItemStateDto,
     pub labels: Vec<String>,
+    /// Title of the milestone, if any.
+    #[serde(default)]
+    pub milestone: Option<String>,
     pub url: String,
     pub updated_at: String,
 }
@@ -540,6 +548,11 @@ pub struct ReviewRequestDto {
     pub head_sha: String,
     pub updated_at: String,
     pub is_draft: bool,
+    /// Title of the milestone, if any.
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     /// The newest review run (any state) of this exact head, if any.
     pub review: Option<ReviewRefDto>,
 }
@@ -639,3 +652,123 @@ pub type ReviewLogParams = BuildLogParams;
 /// A slice of a review agent's log; same semantics as [`BuildLogDto`]. `finished` is true
 /// once the agent no longer runs (any state but `queued` and `running`).
 pub type ReviewLogDto = BuildLogDto;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneStateDto {
+    Open,
+    Closed,
+}
+
+/// Item of `GET /v1/forge/milestones`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneDto {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub description: String,
+    pub state: MilestoneStateDto,
+    /// RFC 3339, if the milestone has a due date.
+    pub due_on: Option<String>,
+    pub open_issues: u64,
+    pub closed_issues: u64,
+    /// `closed_issues` as a whole percentage of all issues (0 when there are none).
+    pub percent_complete: u8,
+    pub url: String,
+}
+
+/// Item of `GET /v1/forge/labels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelDto {
+    pub repo: String,
+    pub name: String,
+    /// Six hex digits, without `#`.
+    pub color: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKindDto {
+    Issue,
+    Pr,
+}
+
+/// An issue or pull request; item of `GET /v1/forge/milestones/items`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeItemDto {
+    pub repo: String,
+    pub kind: ItemKindDto,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub state: ItemStateDto,
+    pub url: String,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+}
+
+/// Query of `GET /v1/forge/milestones` and `GET /v1/forge/labels`. The repositories asked
+/// are those of `repo` (`owner/name`, a registered project's), else of `project` (name, id,
+/// root or `owner/name`), else of `scope`/`cwd` as for the other forge lists.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForgeMetaParams {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// Query of `GET /v1/forge/milestones/items`: milestone `number` of `repo` (`owner/name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneItemsParams {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/milestone`: the title of an open
+/// milestone of the repo, or `null` to remove the item from its milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMilestoneReq {
+    pub kind: ItemKindDto,
+    pub milestone: Option<String>,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
+/// and to remove (at least one; no name twice).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditLabelsReq {
+    pub kind: ItemKindDto,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// What a milestone or label change applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum ItemChangeDto {
+    Milestone {
+        milestone: Option<String>,
+    },
+    Labels {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+}
+
+/// Answer of the item edit routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemUpdateDto {
+    pub repo: String,
+    pub kind: ItemKindDto,
+    pub number: u64,
+    #[serde(flatten)]
+    pub change: ItemChangeDto,
+}

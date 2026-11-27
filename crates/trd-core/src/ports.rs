@@ -9,7 +9,9 @@ use crate::Timestamp;
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
-use crate::forge::{Issue, ListQuery, PullRequest};
+use crate::forge::{
+    ForgeItem, Issue, ItemKind, Label, LabelEdit, ListQuery, Milestone, PullRequest,
+};
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
 use crate::review::{
@@ -101,6 +103,33 @@ pub trait Forge: Send + Sync {
         number: u64,
         review: &PostReview,
     ) -> Result<String, PortError>;
+    /// Every milestone of `repo`, open and closed.
+    async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
+    /// The issues and pull requests (any state) in milestone `number` of `repo`.
+    async fn milestone_items(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError>;
+    /// Every label of `repo`.
+    async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
+    /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
+    /// its milestone (`None`). Never creates a milestone.
+    async fn set_milestone(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<&str>,
+    ) -> Result<(), PortError>;
+    /// Adds and removes existing labels of item `number`. Never creates a label.
+    async fn edit_labels(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: &LabelEdit,
+    ) -> Result<(), PortError>;
 }
 
 #[async_trait]

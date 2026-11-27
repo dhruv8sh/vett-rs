@@ -1,0 +1,5 @@
+[
+  {"name": "bug", "color": "d73a4a", "description": "Something isn't working"},
+  {"name": "good first issue", "color": "7057ff", "description": ""},
+  {"name": "wip", "color": "fbca04"}
+]

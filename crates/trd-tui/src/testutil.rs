@@ -257,6 +257,8 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             draft: false,
             url: "https://github.com/o/a/pull/1".into(),
             head_ref: "add-thing".into(),
+            milestone: Some("v2.1".into()),
+            labels: vec!["bug".into()],
             updated_at: "2026-11-26T11:00:00Z".into(),
         }],
         warnings: vec![],
@@ -277,6 +279,8 @@ pub fn request(repo: &str, number: u64, title: &str) -> ReviewRequestDto {
         head_sha: "abc".into(),
         updated_at: "2026-11-25T12:00:00Z".into(),
         is_draft: false,
+        milestone: None,
+        labels: vec![],
         review: None,
     }
 }

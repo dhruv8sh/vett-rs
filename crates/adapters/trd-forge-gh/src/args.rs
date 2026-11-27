@@ -1,11 +1,12 @@
 //! Argument vectors for the `gh` subcommands the adapter runs.
 
-use trd_core::forge::{ListQuery, StateFilter};
+use trd_core::forge::{ItemKind, LabelEdit, ListQuery, StateFilter};
 use trd_core::project::RepoSlug;
 use trd_core::review::PostReview;
 
-pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,updatedAt";
-pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,url,updatedAt";
+pub const PR_FIELDS: &str =
+    "number,title,author,state,isDraft,url,headRefName,milestone,labels,updatedAt";
+pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
     vec![
@@ -52,7 +53,7 @@ pub fn issue_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
 }
 
 pub const REVIEW_FIELDS: &str =
-    "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft";
+    "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels";
 
 /// Open PRs that request the current user's review.
 pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
@@ -116,4 +117,85 @@ pub fn post_review_body(review: &PostReview) -> String {
         })).collect::<Vec<_>>(),
     })
     .to_string()
+}
+
+/// Every milestone, open and closed (GitHub's maximum page; repos rarely have more).
+pub fn milestones_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/milestones?state=all&per_page=100",
+            repo.owner, repo.name
+        ),
+    ]
+}
+
+/// Issues and pull requests of milestone `number`, every page (`--slurp`: one array of
+/// pages).
+pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/issues?milestone={number}&state=all&per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--slurp".into(),
+    ]
+}
+
+pub fn labels_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "label".into(),
+        "list".into(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "name,color,description".into(),
+        "--limit".into(),
+        "500".into(),
+    ]
+}
+
+fn edit_base(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
+    vec![
+        kind.as_str().into(),
+        "edit".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+    ]
+}
+
+/// `gh issue|pr edit N --milestone T`, or `--remove-milestone` for `None`.
+pub fn set_milestone_args(
+    repo: &RepoSlug,
+    kind: ItemKind,
+    number: u64,
+    milestone: Option<&str>,
+) -> Vec<String> {
+    let mut args = edit_base(repo, kind, number);
+    match milestone {
+        Some(title) => args.extend(["--milestone".into(), title.into()]),
+        None => args.push("--remove-milestone".into()),
+    }
+    args
+}
+
+/// `gh issue|pr edit N --add-label A --remove-label B ...`, one flag per label. `gh` splits
+/// flag values on commas, so callers must refuse label names containing one.
+pub fn edit_labels_args(
+    repo: &RepoSlug,
+    kind: ItemKind,
+    number: u64,
+    edit: &LabelEdit,
+) -> Vec<String> {
+    let mut args = edit_base(repo, kind, number);
+    for name in &edit.add {
+        args.extend(["--add-label".into(), name.clone()]);
+    }
+    for name in &edit.remove {
+        args.extend(["--remove-label".into(), name.clone()]);
+    }
+    args
 }
