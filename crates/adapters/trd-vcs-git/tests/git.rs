@@ -578,7 +578,8 @@ fn remote_branch(root: &Path, name: &str, date: &str) {
 async fn remote_branches_are_newest_first_capped_and_without_head() {
     let (_tmp, root) = repo();
     let vcs = GitVcs::new("git");
-    assert!(vcs.remote_branches(&root, 10).await.unwrap().is_empty());
+    let none = vcs.remote_branches(&root, 10).await.unwrap();
+    assert!(none.is_empty(), "{none:?}");
     remote_branch(&root, "main", "2026-01-01T00:00:00Z");
     remote_branch(&root, "release/2.1", "2026-03-01T00:00:00Z");
     remote_branch(&root, "old", "2025-01-01T00:00:00Z");

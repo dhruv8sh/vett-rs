@@ -18,13 +18,13 @@ use trd_api::{
     ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, TaskDto,
 };
 
-use crate::app::{Action, App, Modal};
+use crate::app::{Action, App};
 use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
 use crate::refresh::FORGE_INTERVAL;
 use crate::views::item_edit;
-use crate::views::new_task::NewTaskForm;
+use crate::views::new_task::{self, BaseMode, NewTaskForm};
 use crate::widgets::filter::NO_MATCH;
 use crate::widgets::modal::ConfirmDialog;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
@@ -39,7 +39,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("o", "open the milestone (or item, or ↳ PR) in the browser"),
     (
         "l",
-        "items: start a task for the issue and launch claude on it",
+        "items: start a task for the issue (the agent picks its base, remembered per project) \
+         and launch claude on it",
     ),
     ("m", "items: set the milestone (asks first)"),
     ("L", "items: add / remove labels (asks first)"),
@@ -93,6 +94,9 @@ pub struct MilestonesState {
     pub filter: Filter,
     /// The milestone whose items are listed, if any.
     pub open: Option<OpenMilestone>,
+    /// Per project (as the new task form names it): whether a task started from an issue
+    /// lets the agent pick its base (the default) or uses the default branch.
+    pub auto_base: std::collections::HashMap<String, bool>,
 }
 
 #[derive(Debug)]
@@ -416,18 +420,21 @@ fn launch_issue(app: &mut App, repo: &str, issue: &ForgeItemDto) -> Vec<Effect> 
                 .find(|t| t.repo.eq_ignore_ascii_case(repo))
         })
         .map_or_else(|| repo.to_string(), |t| t.project.clone());
-    let form = NewTaskForm {
-        name: issue_task_name(issue.number, &issue.title),
-        project,
-        base: String::new(),
-        launch: true,
-        focus: 0,
-        prompt: Some(prompt.clone()),
-        from: Some(format!("{repo}#{}", issue.number)),
-    };
+    let auto = app
+        .milestones
+        .auto_base
+        .get(&project)
+        .copied()
+        .unwrap_or(true);
+    let mut form = NewTaskForm::new(issue_task_name(issue.number, &issue.title), project);
+    form.prompt = Some(prompt.clone());
+    form.from = Some(format!("{repo}#{}", issue.number));
+    form.issue = Some((repo.to_string(), issue.number));
+    if auto {
+        form.base_mode = BaseMode::Auto;
+    }
     let Some(task) = existing.first() else {
-        app.modal = Some(Modal::NewTask(form));
-        return Vec::new();
+        return new_task::show(app, form);
     };
     let mut lines: Vec<String> = existing
         .iter()
@@ -743,6 +750,7 @@ mod tests {
     use ratatui::style::Color;
 
     use super::*;
+    use crate::app::Modal;
     use crate::app::update;
     use crate::msg::{Done, Loaded, Msg};
     use crate::testutil::*;
@@ -1009,30 +1017,62 @@ mod tests {
     fn l_on_an_issue_prefills_the_new_task_form_then_the_launch_prompt() {
         let mut app = with_linked(vec![]);
         let fx = update(&mut app, key('l'));
-        assert!(fx.is_empty(), "{fx:?}");
+        // The agent picks the base by default, with the issue as context.
+        assert_eq!(
+            fx,
+            [Effect::SuggestBase {
+                project: Some("o/a".into()),
+                issue: Some(("o/a".into(), 1613)),
+            }]
+        );
         let Some(Modal::NewTask(form)) = &app.modal else {
             panic!("no form: {:?}", app.modal);
         };
         assert_eq!(form.name, "1613-crash-on-start");
         assert_eq!(form.project, "o/a", "no task shows the project's name");
-        assert_eq!(form.base, "", "the project's default branch");
+        assert_eq!(form.base_mode, BaseMode::Auto);
+        assert!(form.suggesting.is_some());
         assert!(form.launch);
         let prompt =
             "Work on o/a#1613: Crash on start\n\nhttps://github.com/o/a/issues/1613\n\nIt crashes.";
         assert_eq!(form.prompt.as_deref(), Some(prompt));
         let screen = render(&app, 100, 24);
         assert!(screen.contains("prefilled from o/a#1613"), "{screen}");
+        assert!(screen.contains("the agent is picking"), "{screen}");
+        // Creating waits for the agent.
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(matches!(&app.modal, Some(Modal::NewTask(f)) if f.focus == 2));
+        assert!(app.status.as_ref().unwrap().error);
+        update(
+            &mut app,
+            Msg::BaseSuggested {
+                project: Some("o/a".into()),
+                result: Ok(trd_api::SuggestBaseDto {
+                    base: "release/2.1".into(),
+                    reason: "the linked PRs target it".into(),
+                    default_branch: "main".into(),
+                }),
+            },
+        );
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("release/2.1"), "{screen}");
+        assert!(screen.contains("the linked PRs target it"), "{screen}");
+        // Still editable.
+        update(&mut app, code(KeyCode::Backspace));
+        type_text(&mut app, "2");
         let fx = update(&mut app, code(KeyCode::Enter));
         assert!(
             fx.contains(&Effect::CreateTask {
                 name: "1613-crash-on-start".into(),
                 project: Some("o/a".into()),
-                base: None,
+                base: Some("release/2.2".into()),
                 launch: true,
                 prompt: Some(prompt.into()),
             }),
             "{fx:?}"
         );
+        assert_eq!(app.milestones.auto_base.get("o/a"), Some(&true));
         let created = task("1613-crash-on-start", "planned");
         update(
             &mut app,
@@ -1083,6 +1123,66 @@ mod tests {
             panic!("no form: {:?}", app.modal);
         };
         assert_eq!(form.project, "alpha");
+    }
+
+    #[test]
+    fn choosing_the_default_branch_is_remembered_per_project() {
+        let mut app = with_linked(vec![]);
+        update(&mut app, key('l'));
+        for _ in 0..2 {
+            update(&mut app, code(KeyCode::Tab));
+        }
+        // auto → typed → default; a late answer is ignored.
+        update(&mut app, key(' '));
+        update(&mut app, key(' '));
+        update(
+            &mut app,
+            Msg::BaseSuggested {
+                project: Some("o/a".into()),
+                result: Ok(trd_api::SuggestBaseDto {
+                    base: "late".into(),
+                    reason: "r".into(),
+                    default_branch: "main".into(),
+                }),
+            },
+        );
+        let Some(Modal::NewTask(form)) = &app.modal else {
+            panic!("no form");
+        };
+        assert_eq!(
+            (form.base_mode, form.base.as_str()),
+            (BaseMode::Default, "")
+        );
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::CreateTask { base: None, .. })),
+            "{fx:?}"
+        );
+        assert_eq!(app.milestones.auto_base.get("o/a"), Some(&false));
+        // Next time, no agent unless asked for.
+        let fx = update(&mut app, key('l'));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::NewTask(f)) if f.base_mode == BaseMode::Default && f.suggesting.is_none()
+        ));
+    }
+
+    #[test]
+    fn the_new_task_anyway_path_also_asks_the_agent() {
+        let mut existing = task("1613-crash-on-start", "in_progress");
+        existing.project = "alpha".into();
+        let mut app = with_linked(vec![existing]);
+        assert_eq!(update(&mut app, key('l')), Vec::<Effect>::new());
+        let fx = update(&mut app, key('n'));
+        assert_eq!(
+            fx,
+            [Effect::SuggestBase {
+                project: Some("alpha".into()),
+                issue: Some(("o/a".into(), 1613)),
+            }]
+        );
     }
 
     #[test]

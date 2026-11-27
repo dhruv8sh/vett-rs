@@ -120,9 +120,10 @@ pub fn one_line(text: &str, max: usize) -> String {
 /// the reason says so. The reason is always one clean line of at most [`MAX_REASON`]
 /// characters.
 pub fn validate(ctx: &BaseContext, raw: BaseSuggestion) -> BaseSuggestion {
-    let base = raw.base.trim();
+    let BaseSuggestion { base, reason } = raw;
+    let base = base.trim();
     if ctx.knows(base) {
-        let reason = one_line(&raw.reason, MAX_REASON);
+        let reason = one_line(&reason, MAX_REASON);
         return BaseSuggestion {
             base: base.to_string(),
             reason: if reason.is_empty() {

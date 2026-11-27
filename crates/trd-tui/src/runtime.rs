@@ -12,9 +12,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use trd_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, CreateTaskReq,
-    ErrorBody, ErrorCode, ForgeMetaParams, ListDto, ListParams, PullRequestDto, ReviewListParams,
-    ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam, StatusDto, TaskDto,
-    TaskLaunchedReq, TaskQuery, routes,
+    ErrorBody, ErrorCode, ForgeMetaParams, IssueRef, ListDto, ListParams, PullRequestDto,
+    ReviewListParams, ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam, StatusDto,
+    SuggestBaseReq, TaskDto, TaskLaunchedReq, TaskQuery, routes,
 };
 use trd_client::{Client, ClientError, Since};
 
@@ -207,6 +207,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) => "a claude launch",
         Effect::CreateTask { .. } => "a task creation",
+        Effect::SuggestBase { .. } => "a base suggestion",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
         Effect::LoadMilestoneChoices { .. } | Effect::LoadLabelChoices { .. } => {
             "a milestone or label lookup"
@@ -291,6 +292,7 @@ async fn execute(
         }
         Effect::Launch(spec) => launch(client, options, spec).await,
         create @ Effect::CreateTask { .. } => create_task(client, create).await,
+        Effect::SuggestBase { project, issue } => suggest_base(client, project, issue).await,
         Effect::OpenUrl(url) => match open_url(&url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
@@ -303,6 +305,29 @@ async fn execute(
             error: ErrorBody::internal("terminal effects run on the main loop"),
         },
     })
+}
+
+/// Asks the daemon for a base suggestion ([`Effect::SuggestBase`]).
+async fn suggest_base(
+    client: &Client,
+    project: Option<String>,
+    issue: Option<(String, u64)>,
+) -> Msg {
+    let cwd = match project {
+        Some(_) => None,
+        None => std::env::current_dir()
+            .ok()
+            .map(|d| d.display().to_string()),
+    };
+    let req = SuggestBaseReq {
+        project: project.clone(),
+        cwd,
+        issue: issue.map(|(repo, number)| IssueRef { repo, number }),
+    };
+    Msg::BaseSuggested {
+        project,
+        result: client.suggest_base(&req).await.map_err(|e| e.body()),
+    }
 }
 
 /// Creates the task of an [`Effect::CreateTask`].

@@ -102,7 +102,7 @@ async fn an_issue_brings_its_milestone_linked_and_milestone_pr_bases() {
         .context(w.project.id, Some((widget(), 40)))
         .await
         .unwrap();
-    assert!(ctx.linked_pr_bases.is_empty());
+    assert!(ctx.linked_pr_bases.is_empty(), "{:?}", ctx.linked_pr_bases);
     assert_eq!(ctx.milestone_pr_bases.len(), 2);
 }
 

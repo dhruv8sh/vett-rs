@@ -426,6 +426,9 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ReviewGuides { results } => reviews::on_guides(app, results),
+        Msg::BaseSuggested { project, result } => {
+            new_task::on_suggested(app, project.as_deref(), result)
+        }
         Msg::ReviewsStartFailed { error } => {
             reviews::on_start_failed(app, &error);
             Vec::new()
@@ -752,6 +755,9 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
     };
     match hit {
         Hit::Button(code) => press(app, code),
+        Hit::Option(i) if matches!(app.modal, Some(Modal::NewTask(_))) => {
+            new_task::click_option(app, i)
+        }
         Hit::Option(i) => {
             match app.modal.as_mut() {
                 Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
@@ -862,10 +868,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             vec![Effect::EditLabels { item, add, remove }]
         }
         Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
-        Action::OpenNewTask(form) => {
-            app.modal = Some(Modal::NewTask(*form));
-            Vec::new()
-        }
+        Action::OpenNewTask(form) => new_task::show(app, *form),
     }
 }
 

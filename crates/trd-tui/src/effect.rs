@@ -91,6 +91,13 @@ pub enum Effect {
         /// The launch form's prompt, prefilled (e.g. from an issue).
         prompt: Option<String>,
     },
+    /// Ask the agent for a new task's base branch in `project` (none: the project trd was
+    /// started in), for `issue` (`owner/name`, number) if given; answered with
+    /// `Msg::BaseSuggested`.
+    SuggestBase {
+        project: Option<String>,
+        issue: Option<(String, u64)>,
+    },
     /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
     OpenUrl(String),
     /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,

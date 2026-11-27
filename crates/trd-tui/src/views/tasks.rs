@@ -20,6 +20,10 @@ pub const SHOWN: &[Resource] = &[Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[
     ("l", "launch claude for the task in a new terminal window"),
     ("n", "new task (then launch, optionally)"),
+    (
+        "  space",
+        "in the new task form's base: default branch / auto (the agent picks) / a branch",
+    ),
     ("  @", "in the prompt: complete a file of the worktree"),
     ("  ctrl-f", "in the launch form: pick several files"),
     (

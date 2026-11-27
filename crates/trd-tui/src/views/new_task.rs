@@ -1,12 +1,19 @@
-//! The new task form (`n` in Tasks): name, project, base, and whether to open the launch
-//! form for it once created.
+//! The new task form (`n` in Tasks, `l` on a milestone issue): name, project, base, and
+//! whether to open the launch form for it once created.
+//!
+//! The base cycles with `space`: the project's default branch, `auto` (the agent picks one;
+//! its pick and reason are filled in and stay editable), or a typed branch. Creating waits
+//! while the agent is being asked.
+
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
-use trd_api::TaskDto;
+use trd_api::{ErrorBody, SuggestBaseDto, TaskDto};
 
 use crate::app::{App, Modal};
 use crate::effect::Effect;
@@ -14,13 +21,30 @@ use crate::msg::Resource;
 use crate::widgets::ModalHit;
 use crate::widgets::modal::{Button, button_rects, buttons_line, centered};
 
+/// Where the base comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BaseMode {
+    /// The project's default branch.
+    #[default]
+    Default,
+    /// The agent picks it (`base` holds its pick once it answered).
+    Auto,
+    /// The branch typed in `base`.
+    Typed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTaskForm {
     pub name: String,
     /// Project name; empty: the project containing trd's working directory.
     pub project: String,
-    /// Empty: the project's default branch.
+    /// The branch (typed, or the agent's pick); unused with [`BaseMode::Default`].
     pub base: String,
+    pub base_mode: BaseMode,
+    /// When the agent was asked, while it has not answered.
+    pub suggesting: Option<Instant>,
+    /// The agent's reason for its pick (or why there is none).
+    pub reason: Option<String>,
     pub launch: bool,
     /// 0 name, 1 project, 2 base, 3 launch.
     pub focus: usize,
@@ -28,40 +52,118 @@ pub struct NewTaskForm {
     pub prompt: Option<String>,
     /// Where the prompt comes from, e.g. `o/a#12`.
     pub from: Option<String>,
+    /// The issue the task is for (`owner/name`, number): context for the agent.
+    pub issue: Option<(String, u64)>,
+}
+
+impl NewTaskForm {
+    pub fn new(name: String, project: String) -> Self {
+        Self {
+            name,
+            project,
+            base: String::new(),
+            base_mode: BaseMode::Default,
+            suggesting: None,
+            reason: None,
+            launch: true,
+            focus: 0,
+            prompt: None,
+            from: None,
+            issue: None,
+        }
+    }
+
+    fn project_opt(&self) -> Option<String> {
+        some(&self.project)
+    }
+
+    /// Asks the agent (again): clears the base and returns the effect.
+    fn start_suggesting(&mut self, now: Instant) -> Effect {
+        self.base_mode = BaseMode::Auto;
+        self.base.clear();
+        self.reason = None;
+        self.suggesting = Some(now);
+        Effect::SuggestBase {
+            project: self.project_opt(),
+            issue: self.issue.clone(),
+        }
+    }
+
+    /// `space` on the base: default → auto → typed → default.
+    fn cycle_base(&mut self, now: Instant) -> Option<Effect> {
+        match self.base_mode {
+            BaseMode::Default => return Some(self.start_suggesting(now)),
+            BaseMode::Auto => {
+                // The pick (if any) stays as the typed branch's start.
+                self.base_mode = BaseMode::Typed;
+                self.suggesting = None;
+                self.reason = None;
+            }
+            BaseMode::Typed => {
+                self.base_mode = BaseMode::Default;
+                self.base.clear();
+            }
+        }
+        None
+    }
 }
 
 const FIELDS: usize = 4;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn some(s: &str) -> Option<String> {
+    (!s.trim().is_empty()).then(|| s.trim().to_string())
+}
 
 /// `n`: the form, its project preset to the highlighted task's.
 pub fn open(app: &mut App, project: Option<String>) {
-    app.modal = Some(Modal::NewTask(NewTaskForm {
-        name: String::new(),
-        project: project.unwrap_or_default(),
-        base: String::new(),
-        launch: true,
-        focus: 0,
-        prompt: None,
-        from: None,
-    }));
+    app.modal = Some(Modal::NewTask(NewTaskForm::new(
+        String::new(),
+        project.unwrap_or_default(),
+    )));
+}
+
+/// Shows `form`; a form set to auto without a pick asks the agent now.
+pub fn show(app: &mut App, mut form: NewTaskForm) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if form.base_mode == BaseMode::Auto && form.base.is_empty() && form.suggesting.is_none() {
+        effects.push(form.start_suggesting(app.now));
+    }
+    app.modal = Some(Modal::NewTask(form));
+    effects
 }
 
 pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let mut effects = Vec::new();
     match key.code {
         KeyCode::Esc => return Vec::new(),
         KeyCode::Enter if form.name.trim().is_empty() => {
             app.error("the task needs a name");
             form.focus = 0;
         }
+        KeyCode::Enter if form.suggesting.is_some() => {
+            app.error("the agent is still picking the base; wait, or press space on it to stop");
+            form.focus = 2;
+        }
         KeyCode::Enter => {
             app.info(format!("creating task {}…", form.name.trim()));
-            let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+            if form.issue.is_some() {
+                app.milestones.auto_base.insert(
+                    form.project.trim().to_string(),
+                    form.base_mode == BaseMode::Auto,
+                );
+            }
+            let base = match form.base_mode {
+                BaseMode::Default => None,
+                BaseMode::Auto | BaseMode::Typed => some(&form.base),
+            };
             return vec![Effect::CreateTask {
                 name: form.name.trim().to_string(),
-                project: some(&form.project),
-                base: some(&form.base),
+                project: form.project_opt(),
+                base,
                 launch: form.launch,
                 prompt: form.prompt.clone(),
             }];
@@ -69,12 +171,16 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % FIELDS,
         KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + FIELDS - 1) % FIELDS,
         KeyCode::Char(' ') if form.focus == 3 => form.launch = !form.launch,
+        KeyCode::Char(' ') if form.focus == 2 => effects.extend(form.cycle_base(app.now)),
         KeyCode::Backspace => {
             if let Some(text) = text_mut(&mut form) {
                 text.pop();
             }
         }
         KeyCode::Char(c) if plain => {
+            if form.focus == 2 && form.base_mode == BaseMode::Default {
+                form.base_mode = BaseMode::Typed;
+            }
             if let Some(text) = text_mut(&mut form) {
                 text.push(c);
             }
@@ -82,16 +188,65 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
         _ => {}
     }
     app.modal = Some(Modal::NewTask(form));
-    Vec::new()
+    effects
 }
 
+/// The text the focused field edits; none while the agent is being asked.
 fn text_mut(form: &mut NewTaskForm) -> Option<&mut String> {
     match form.focus {
         0 => Some(&mut form.name),
         1 => Some(&mut form.project),
-        2 => Some(&mut form.base),
+        2 if form.suggesting.is_none() => Some(&mut form.base),
         _ => None,
     }
+}
+
+/// The agent answered for `project`: fills in its pick, if the form still waits for it.
+pub fn on_suggested(
+    app: &mut App,
+    project: Option<&str>,
+    result: Result<SuggestBaseDto, ErrorBody>,
+) -> Vec<Effect> {
+    let Some(Modal::NewTask(form)) = app.modal.as_mut() else {
+        return Vec::new();
+    };
+    if form.suggesting.is_none()
+        || form.base_mode != BaseMode::Auto
+        || form.project_opt().as_deref() != project
+    {
+        return Vec::new();
+    }
+    form.suggesting = None;
+    match result {
+        Ok(s) => {
+            form.base = s.base;
+            form.reason = Some(s.reason);
+        }
+        Err(e) => {
+            let why = crate::msg::describe(&e);
+            form.base.clear();
+            form.reason = Some(format!("no suggestion ({why}); the default branch is used"));
+            app.error(format!("cannot suggest a base: {why}"));
+        }
+    }
+    Vec::new()
+}
+
+/// A click on field row `index`: focuses it; on the focused base it cycles, on launch it
+/// toggles.
+pub fn click_option(app: &mut App, index: usize) -> Vec<Effect> {
+    let now = app.now;
+    let Some(Modal::NewTask(form)) = app.modal.as_mut() else {
+        return Vec::new();
+    };
+    let mut effects = Vec::new();
+    match index {
+        2 if form.focus == 2 => effects.extend(form.cycle_base(now)),
+        3 => form.launch = !form.launch,
+        _ => {}
+    }
+    form.focus = index.min(FIELDS - 1);
+    effects
 }
 
 /// The task was created: refresh the list, and open the launch form if asked.
@@ -102,8 +257,8 @@ pub fn on_created(
     prompt: Option<String>,
 ) -> Vec<Effect> {
     app.info(format!(
-        "created task {} on branch {}",
-        task.slug, task.branch
+        "created task {} on branch {} (from {})",
+        task.slug, task.branch, task.base
     ));
     let mut effects = app.request(&[Resource::Tasks]);
     if launch {
@@ -116,17 +271,64 @@ pub fn on_created(
     effects
 }
 
-pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
-    let height = if form.from.is_some() { 9 } else { 8 };
-    let area = centered(frame.area(), 64, height);
+fn label(text: &str, focused: bool) -> Span<'static> {
+    let s = Span::from(format!("{text:<9}"));
+    if focused { s.bold().yellow() } else { s.dim() }
+}
+
+fn base_line(form: &NewTaskForm, now: Instant) -> Line<'static> {
+    let focused = form.focus == 2;
+    let mut spans = vec![label("base", focused)];
+    match (form.base_mode, form.suggesting) {
+        (BaseMode::Auto, Some(since)) => {
+            let i = (now.saturating_duration_since(since).as_millis() / 100) as usize;
+            spans.push(Span::from(format!("{} ", SPINNER[i % SPINNER.len()])).yellow());
+            spans.push(Span::from("auto: the agent is picking a branch…").dim());
+        }
+        (BaseMode::Default, _) => {
+            spans.push(Span::from("default branch").dim());
+            if focused {
+                spans.push(Span::from("▏"));
+            }
+        }
+        (mode, _) => {
+            if form.base.is_empty() && !focused {
+                spans.push(
+                    Span::from(if mode == BaseMode::Auto {
+                        "the project's default branch"
+                    } else {
+                        "type a branch"
+                    })
+                    .dim(),
+                );
+            } else {
+                spans.push(Span::from(form.base.clone()));
+            }
+            if focused {
+                spans.push(Span::from("▏"));
+            }
+            if mode == BaseMode::Auto {
+                spans.push(Span::from("  auto").cyan());
+            }
+        }
+    }
+    if focused {
+        spans.push(Span::from("  space: default / auto / branch").dim());
+    }
+    Line::from(spans)
+}
+
+pub fn render(form: &NewTaskForm, frame: &mut Frame, now: Instant) -> ModalHit {
+    let reason = form
+        .reason
+        .as_ref()
+        .filter(|_| form.base_mode == BaseMode::Auto);
+    let height = 8 + u16::from(form.from.is_some()) + u16::from(reason.is_some());
+    let area = centered(frame.area(), 72, height);
     frame.render_widget(Clear, area);
-    let field = |i: usize, label: &str, value: &str, placeholder: &str| {
+    let field = |i: usize, name: &str, value: &str, placeholder: &str| {
         let focused = form.focus == i;
-        let mut spans = vec![if focused {
-            Span::from(format!("{label:<9}")).bold().yellow()
-        } else {
-            Span::from(format!("{label:<9}")).dim()
-        }];
+        let mut spans = vec![label(name, focused)];
         if value.is_empty() && !focused {
             spans.push(Span::from(placeholder.to_string()).dim());
         } else {
@@ -139,11 +341,7 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
     };
     let check = if form.launch { "[x]" } else { "[ ]" };
     let launch = Line::from(vec![
-        if form.focus == 3 {
-            Span::from(format!("{:<9}", "launch")).bold().yellow()
-        } else {
-            Span::from(format!("{:<9}", "launch")).dim()
-        },
+        label("launch", form.focus == 3),
         Span::from(format!("{check} open the launch form when created (space)")),
     ]);
     let mut lines = vec![
@@ -154,28 +352,57 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame) -> ModalHit {
             &form.project,
             "the project trd was started in",
         ),
-        field(2, "base", &form.base, "the project's default branch"),
-        launch,
+        base_line(form, now),
     ];
+    // Field rows, for clicks: (row within the box, field).
+    let mut rows = vec![(0, 0), (1, 1), (2, 2)];
+    if let Some(reason) = reason {
+        lines.push(Line::from(vec![
+            Span::from(" ".repeat(9)),
+            Span::from(reason.clone()).dim().italic(),
+        ]));
+    }
+    rows.push((u16::try_from(lines.len()).unwrap_or(u16::MAX), 3));
+    lines.push(launch);
     if let Some(from) = &form.from {
         lines.push(Line::from(vec![
             Span::from(format!("{:<9}", "prompt")).dim(),
             Span::from(format!("prefilled from {from}")).cyan(),
         ]));
     }
-    let (hint, places) = buttons_line(&[
+    let mut buttons = vec![
         Button::new("enter", "create", KeyCode::Enter, Style::new().green()),
         Button::new("tab", "next", KeyCode::Tab, Style::new().cyan()),
-        Button::new("esc", "cancel", KeyCode::Esc, Style::new().red()),
-    ]);
+    ];
+    if form.focus == 2 {
+        buttons.push(Button::new(
+            "space",
+            "base",
+            KeyCode::Char(' '),
+            Style::new().cyan(),
+        ));
+    }
+    buttons.push(Button::new(
+        "esc",
+        "cancel",
+        KeyCode::Esc,
+        Style::new().red(),
+    ));
+    let (hint, places) = buttons_line(&buttons);
     let block = Block::bordered()
         .title(Line::from(" New task ").bold())
         .title_bottom(hint)
         .border_style(Style::new().yellow());
     frame.render_widget(Paragraph::new(lines).block(block), area);
+    let inner_width = area.width.saturating_sub(2);
+    let options = rows
+        .into_iter()
+        .filter(|(row, _)| row + 2 < area.height)
+        .map(|(row, i)| (Rect::new(area.x + 1, area.y + 1 + row, inner_width, 1), i))
+        .collect();
     ModalHit {
         area,
-        options: Vec::new(),
+        options,
         buttons: button_rects(area, &places),
     }
 }
@@ -251,5 +478,133 @@ mod tests {
         update(&mut app, key('n'));
         update(&mut app, code(KeyCode::Esc));
         assert_eq!(app.modal, None);
+    }
+
+    fn form(app: &crate::app::App) -> &super::NewTaskForm {
+        let Some(Modal::NewTask(f)) = &app.modal else {
+            panic!("no form: {:?}", app.modal);
+        };
+        f
+    }
+
+    #[test]
+    fn space_on_the_base_asks_the_agent_and_create_waits_for_it() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('n'));
+        type_text(&mut app, "Fix it");
+        update(&mut app, code(KeyCode::Tab));
+        update(&mut app, code(KeyCode::Tab));
+        assert!(render(&app, 100, 20).contains("default branch"));
+        let fx = update(&mut app, key(' '));
+        assert_eq!(
+            fx,
+            [Effect::SuggestBase {
+                project: Some("trd".into()),
+                issue: None,
+            }]
+        );
+        assert_eq!(form(&app).base_mode, super::BaseMode::Auto);
+        // Typing does nothing, and enter does not create, while the agent is asked.
+        type_text(&mut app, "x");
+        assert_eq!(form(&app).base, "");
+        assert_eq!(update(&mut app, code(KeyCode::Enter)), Vec::<Effect>::new());
+        assert!(render(&app, 100, 20).contains("the agent is picking"));
+        // An answer for another project is not this form's.
+        update(
+            &mut app,
+            Msg::BaseSuggested {
+                project: Some("other".into()),
+                result: Ok(dto("nope")),
+            },
+        );
+        assert!(form(&app).suggesting.is_some());
+        update(
+            &mut app,
+            Msg::BaseSuggested {
+                project: Some("trd".into()),
+                result: Ok(dto("release/2.1")),
+            },
+        );
+        assert_eq!(form(&app).base, "release/2.1");
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains("because it is"), "{screen}");
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::CreateTask { base: Some(b), .. } if b == "release/2.1"
+            )),
+            "{fx:?}"
+        );
+        // Not from an issue: nothing is remembered.
+        assert!(
+            app.milestones.auto_base.is_empty(),
+            "{:?}",
+            app.milestones.auto_base
+        );
+    }
+
+    fn dto(base: &str) -> trd_api::SuggestBaseDto {
+        trd_api::SuggestBaseDto {
+            base: base.into(),
+            reason: "because it is".into(),
+            default_branch: "main".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_suggestion_falls_back_to_the_default_branch() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('n'));
+        type_text(&mut app, "x");
+        update(&mut app, code(KeyCode::Tab));
+        update(&mut app, code(KeyCode::Tab));
+        update(&mut app, key(' '));
+        update(
+            &mut app,
+            Msg::BaseSuggested {
+                project: Some("trd".into()),
+                result: Err(trd_api::ErrorBody::new(
+                    trd_api::ErrorCode::DependencyMissing,
+                    "no claude",
+                )),
+            },
+        );
+        assert!(form(&app).reason.as_deref().unwrap().contains("no claude"));
+        assert!(app.status.as_ref().unwrap().error);
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::CreateTask { base: None, .. })),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn clicks_focus_fields_cycle_the_base_and_toggle_launch() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('n'));
+        let buf = render_buffer(&app, 100, 20);
+        let (x, y) = find_text(&buf, "base").unwrap();
+        assert!(
+            update(&mut app, click(x, y)).is_empty(),
+            "the first click focuses"
+        );
+        assert_eq!(form(&app).focus, 2);
+        let buf = render_buffer(&app, 100, 20);
+        assert!(find_text(&buf, "space: default / auto / branch").is_some());
+        let fx = update(&mut app, click(x, y));
+        assert!(
+            matches!(fx.as_slice(), [Effect::SuggestBase { .. }]),
+            "{fx:?}"
+        );
+        let buf = render_buffer(&app, 100, 20);
+        let (x, y) = find_text(&buf, "[x] open the launch form").unwrap();
+        update(&mut app, click(x, y));
+        assert!(!form(&app).launch);
+        assert_eq!(form(&app).focus, 3);
     }
 }

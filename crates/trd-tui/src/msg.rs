@@ -10,7 +10,7 @@ use crate::effect::ItemRef;
 use trd_api::{
     BuildDto, BuildLogDto, ErrorBody, EventDto, ForgeItemDto, ItemUpdateDto, LabelDto, ListDto,
     MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewGuidesDto, ReviewLogDto,
-    ReviewRequestDto, StatusDto, TaskDto,
+    ReviewRequestDto, StatusDto, SuggestBaseDto, TaskDto,
 };
 
 /// A piece of daemon data the TUI fetches as a whole and keeps in
@@ -242,6 +242,11 @@ pub enum Msg {
     Files {
         worktree: String,
         entries: Vec<String>,
+    },
+    /// The answer to `Effect::SuggestBase` for `project`.
+    BaseSuggested {
+        project: Option<String>,
+        result: Result<SuggestBaseDto, ErrorBody>,
     },
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {
