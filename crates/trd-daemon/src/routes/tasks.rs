@@ -130,7 +130,7 @@ async fn dtos(s: &AppState, tasks: &[Task]) -> Result<Vec<TaskDto>, ApiError> {
         .list()
         .await?
         .into_iter()
-        .map(|p| (p.id.clone(), p))
+        .map(|p| (p.id, p))
         .collect();
     Ok(tasks
         .iter()

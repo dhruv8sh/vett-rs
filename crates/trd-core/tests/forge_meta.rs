@@ -151,8 +151,8 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
             .clone()
     };
     assert_eq!(linked(1), [pr]);
-    assert!(linked(2).is_empty());
-    assert!(linked(9).is_empty());
+    assert_eq!(linked(2), []);
+    assert_eq!(linked(9), []);
 
     w.forge.fail_linked_prs();
     let items = w.service.milestone_items(&repo, 3).await.unwrap();

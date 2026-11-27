@@ -676,7 +676,7 @@ mod milestones_and_labels {
         assert_eq!(items[0].labels, ["bug"]);
         assert_eq!(items[0].milestone.as_deref(), Some("v2.1"));
         assert_eq!(items[0].body, "It crashes when started.");
-        assert!(items[0].linked_prs.is_empty());
+        assert_eq!(items[0].linked_prs, []);
         assert_eq!(items[1].kind, ItemKind::Pr);
         assert_eq!(items[1].body, "");
         assert_eq!(items[1].state, ItemState::Merged);
