@@ -3,7 +3,7 @@
     "pageInfo": {"hasNextPage": true, "endCursor": "Y3Vyc29yOjE="},
     "nodes": [
       {"number": 40, "closedByPullRequestsReferences": {"nodes": [
-        {"number": 41, "title": "Fix crash", "state": "MERGED", "url": "https://github.com/acme/widget/pull/41", "author": {"login": "octocat"}},
+        {"number": 41, "title": "Fix crash", "state": "MERGED", "url": "https://github.com/acme/widget/pull/41", "baseRefName": "release/2.1", "author": {"login": "octocat"}},
         {"number": 50, "title": "Another try", "state": "OPEN", "url": "https://github.com/acme/widget/pull/50", "author": null}
       ]}},
       {"number": 43, "closedByPullRequestsReferences": {"nodes": []}}

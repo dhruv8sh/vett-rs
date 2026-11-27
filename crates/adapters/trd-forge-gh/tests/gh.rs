@@ -40,7 +40,7 @@ fn open_pr_args() {
             "--limit",
             "25",
             "--json",
-            "number,title,author,state,isDraft,url,headRefName,milestone,labels,updatedAt",
+            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt",
             "--state",
             "open",
             "--author",
@@ -86,6 +86,8 @@ fn parses_prs_including_ghost_author_and_unicode() {
     assert_eq!(prs[0].labels, ["bug", "wip"]);
     assert_eq!(prs[1].milestone, None);
     assert_eq!(prs[1].labels.len(), 0);
+    assert_eq!(prs[0].base_ref, "develop");
+    assert_eq!(prs[1].base_ref, "", "an absent base is empty");
 }
 
 #[test]
@@ -556,6 +558,7 @@ mod milestones_and_labels {
             "milestone(number: $number)",
             "closedByPullRequestsReferences(first: 20, includeClosedPrs: true)",
             "author { login }",
+            "baseRefName",
         ] {
             assert!(LINKED_PRS_QUERY.contains(part), "{part}");
         }
@@ -574,6 +577,8 @@ mod milestones_and_labels {
         assert_eq!(prs[0].url, "https://github.com/acme/widget/pull/41");
         assert_eq!(prs[1].state, ItemState::Open);
         assert_eq!(prs[1].author, "ghost");
+        assert_eq!(prs[0].base_ref, "release/2.1");
+        assert_eq!(prs[1].base_ref, "");
         assert_eq!(linked[&44][0].state, ItemState::Closed);
         let missing = r#"[{"data": {"repository": {"milestone": null}}}]"#;
         assert_eq!(

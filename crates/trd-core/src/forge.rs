@@ -46,6 +46,9 @@ pub struct PullRequest {
     pub is_draft: bool,
     pub url: String,
     pub head_ref: String,
+    /// The branch it merges into; empty when unknown.
+    #[serde(default)]
+    pub base_ref: String,
     /// Title of the milestone, if any.
     pub milestone: Option<String>,
     pub labels: Vec<String>,
@@ -165,6 +168,9 @@ pub struct LinkedPr {
     pub author: String,
     pub state: ItemState,
     pub url: String,
+    /// The branch it merges into; empty when unknown.
+    #[serde(default)]
+    pub base_ref: String,
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<BoardStatus>,

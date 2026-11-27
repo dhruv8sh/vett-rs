@@ -2210,6 +2210,7 @@ mod milestones_and_labels {
                 author: "bob".into(),
                 state: trd_core::forge::ItemState::Merged,
                 url: "https://github.com/acme/widget/pull/1700".into(),
+                base_ref: "main".into(),
                 board_status: None,
             },
         );

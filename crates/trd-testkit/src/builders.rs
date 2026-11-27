@@ -25,6 +25,7 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         is_draft: false,
         url: format!("https://github.com/{repo}/pull/{number}"),
         head_ref: format!("branch-{number}"),
+        base_ref: "main".to_string(),
         milestone: None,
         labels: Vec::new(),
         updated_at: ts(updated),

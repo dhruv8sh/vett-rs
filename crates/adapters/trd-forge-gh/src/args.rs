@@ -5,7 +5,7 @@ use trd_core::project::RepoSlug;
 use trd_core::review::PostReview;
 
 pub const PR_FIELDS: &str =
-    "number,title,author,state,isDraft,url,headRefName,milestone,labels,updatedAt";
+    "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt";
 pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
@@ -146,7 +146,7 @@ pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
 
 /// The GraphQL query of [`milestone_linked_prs_args`]: each issue of the milestone with
 /// the pull requests that close it (any state), 100 issues a page.
-pub const LINKED_PRS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { milestone(number: $number) { issues(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { number closedByPullRequestsReferences(first: 20, includeClosedPrs: true) { nodes { number title state url author { login } } } } } } } }";
+pub const LINKED_PRS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { milestone(number: $number) { issues(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { number closedByPullRequestsReferences(first: 20, includeClosedPrs: true) { nodes { number title state url baseRefName author { login } } } } } } } }";
 
 /// The pull requests linked to every issue of milestone `number`: one GraphQL query per
 /// milestone (every page, `--slurp`: one array of pages).

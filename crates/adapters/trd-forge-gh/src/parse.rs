@@ -47,6 +47,8 @@ struct GhPr {
     url: String,
     head_ref_name: String,
     #[serde(default)]
+    base_ref_name: String,
+    #[serde(default)]
     milestone: Option<GhMilestoneRef>,
     #[serde(default)]
     labels: Vec<GhLabel>,
@@ -131,6 +133,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             is_draft: p.is_draft,
             url: p.url,
             head_ref: p.head_ref_name,
+            base_ref: p.base_ref_name,
             milestone: milestone_title(p.milestone),
             labels: label_names(p.labels),
             updated_at: p.updated_at,
@@ -323,6 +326,8 @@ struct GqlPr {
     title: String,
     state: String,
     url: String,
+    #[serde(default, rename = "baseRefName")]
+    base_ref_name: String,
     author: Option<GhUser>,
 }
 
@@ -356,6 +361,7 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
                         _ => ItemState::Closed,
                     },
                     url: p.url,
+                    base_ref: p.base_ref_name,
                     board_status: None,
                 })
                 .collect();

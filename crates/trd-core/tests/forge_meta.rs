@@ -139,6 +139,7 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
         author: "bob".into(),
         state: ItemState::Open,
         url: "https://github.com/acme/widget/pull/9".into(),
+        base_ref: "main".into(),
         board_status: None,
     };
     w.forge.link_pr("acme/widget", 1, pr.clone());
@@ -177,6 +178,7 @@ async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() 
         author: "bob".into(),
         state: ItemState::Open,
         url: format!("https://github.com/acme/widget/pull/{n}"),
+        base_ref: "main".into(),
         board_status: None,
     };
     w.forge.link_pr("acme/widget", 1, pr(9));
