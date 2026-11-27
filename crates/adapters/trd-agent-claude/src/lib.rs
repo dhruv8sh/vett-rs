@@ -9,7 +9,10 @@
 //! [`KILL_GRACE`]. stdout (a single JSON document) is captured and parsed; stderr and a short
 //! header go to the review log.
 
+mod advise;
 mod diff;
+
+pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -67,6 +70,7 @@ const STDERR_TAIL_LINES: usize = 20;
 pub struct ClaudeReviewAgent {
     binary: PathBuf,
     diff_timeout: Duration,
+    advise_timeout: Duration,
     user_settings: bool,
 }
 
@@ -75,6 +79,7 @@ impl ClaudeReviewAgent {
         Self {
             binary,
             diff_timeout: DIFF_TIMEOUT,
+            advise_timeout: ADVISE_TIMEOUT,
             user_settings: false,
         }
     }
