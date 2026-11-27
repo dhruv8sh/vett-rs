@@ -24,7 +24,7 @@ Where a comment can go (GitHub rejects anything else, so follow this exactly):
 - If an issue cannot be anchored to a line of the diff (for example a missing file or an overall design problem), do not make a comment for it. Put it in the summary instead.
 
 Overall:
-- verdict "approve" when nothing needs to change, "request_changes" when there are blockers or major issues, otherwise "comment".
+- verdict: "request_changes" when there is any blocking issue (a bug, data loss, security, missing validation, a question that must be answered); otherwise "approve", with non-blocking findings still included as comments or in the summary. There is no other verdict.
 - summary: a short plain-text overview of the change and your assessment, including any issues you could not anchor.
 
 {guide_section}Respond only with the structured result described by the provided JSON schema.

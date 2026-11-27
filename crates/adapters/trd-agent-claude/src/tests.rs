@@ -313,6 +313,58 @@ async fn missing_binary_is_dependency_missing() {
 }
 
 #[test]
+fn schema_allows_only_approve_and_request_changes() {
+    assert_eq!(
+        draft_schema()["properties"]["verdict"]["enum"],
+        json!(["approve", "request_changes"])
+    );
+}
+
+#[test]
+fn the_prompt_names_two_verdicts() {
+    let p = build_prompt(&guided_spec("g"), &guided_spec("g").input.clone());
+    assert!(
+        p.contains(
+            "\"request_changes\" when there is any blocking issue (a bug, data loss, security, \
+             missing validation, a question that must be answered); otherwise \"approve\""
+        ),
+        "{p}"
+    );
+    assert!(!p.contains("\"comment\""), "{p}");
+}
+
+#[tokio::test]
+async fn a_comment_verdict_from_the_agent_becomes_approve_without_blockers() {
+    for sev in [&[][..], &["nit", "minor", "major"][..]] {
+        let d = comment_verdict(sev).await;
+        assert_eq!(d.verdict, Verdict::Approve, "{sev:?}");
+        assert!(d.validate().is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_comment_verdict_from_the_agent_becomes_request_changes_with_a_blocker() {
+    let d = comment_verdict(&["nit", "blocker"]).await;
+    assert_eq!(d.verdict, Verdict::RequestChanges);
+    assert!(d.validate().is_ok());
+}
+
+async fn comment_verdict(severities: &[&str]) -> ReviewDraft {
+    let comments: Vec<_> = severities
+        .iter()
+        .map(|s| json!({"path": "a.rs", "line": 3, "side": "right", "severity": s, "body": "b"}))
+        .collect();
+    let draft = json!({"verdict": "comment", "summary": "s", "comments": comments});
+    let f = fixture(&echo_json(
+        &json!({"is_error": false, "structured_output": draft}),
+    ));
+    let ReviewOutcome::Drafted(d) = run(&f).await else {
+        panic!("expected a draft");
+    };
+    d
+}
+
+#[test]
 fn schema_is_object_with_required_fields() {
     let s = draft_schema();
     assert_eq!(s["required"], json!(["verdict", "summary", "comments"]));
@@ -436,6 +488,11 @@ fn a_guide_is_framed_as_trusted_in_its_own_file_and_its_markers_are_not_substitu
     );
     assert!(g.contains("trusted configuration"), "{g}");
     assert!(g.contains("`suggestion` blocks"), "{g}");
+    assert!(
+        g.contains("overrides any verdict rules in the guide")
+            && g.contains("COMMENT in the guide means approve"),
+        "{g}"
+    );
     assert!(
         g.contains("Flag {title} and {diff_path} and {guide_section}.\n"),
         "{g}"
@@ -621,7 +678,7 @@ async fn a_slow_diff_times_out() {
 #[tokio::test]
 async fn control_characters_are_stripped_from_the_draft() {
     let draft = json!({
-        "verdict": "comment",
+        "verdict": "approve",
         "summary": "sum\u{1b}[31mred\u{1b}[0m\r\nnext\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}",
         "comments": [{
             "path": "a.rs", "line": 3, "side": "right", "severity": "nit",

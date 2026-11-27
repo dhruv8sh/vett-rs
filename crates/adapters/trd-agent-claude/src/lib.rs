@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::ports::ReviewAgent;
 use trd_core::review::{
-    ReviewDraft, ReviewOutcome, ReviewSpec, Side, StartedReview, is_hidden_char,
+    ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, Verdict, is_hidden_char,
 };
 
 use crate::diff::{DiffError, DiffInfo, parse_diff, run_git_diff};
@@ -107,7 +107,7 @@ pub fn draft_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "verdict": { "type": "string", "enum": ["approve", "request_changes", "comment"] },
+            "verdict": { "type": "string", "enum": ["approve", "request_changes"] },
             "summary": { "type": "string" },
             "comments": {
                 "type": "array",
@@ -179,7 +179,9 @@ fn guide_file(spec: &ReviewSpec) -> Option<String> {
          asking the user questions, running commands, scratch verification, pushing, \
          creating branches or posting the review: trd does those, and you only have \
          read-only tools. If it asks for GitHub `suggestion` blocks, you may include them in \
-         comment bodies. Output must still follow the JSON schema, and the task's rules on \
+         comment bodies. The task's verdict rule overrides any verdict rules in the guide: a review \
+         is either approve or request_changes, never a comment, so COMMENT in the guide means \
+         approve (non-blocking findings go in comments or the summary). Output must still follow the JSON schema, and the task's rules on \
          where a comment can go still apply.\n\
          \n\
          ----- BEGIN PROJECT REVIEW GUIDE ({path}) -----\n\
@@ -284,6 +286,19 @@ fn draft_from_value(v: Value, diff: &DiffInfo) -> Result<ReviewDraft, String> {
     let mut draft: ReviewDraft =
         serde_json::from_value(v).map_err(|e| format!("invalid review draft: {e}"))?;
     draft.summary = clean_text(&draft.summary);
+    // A review is approve or request changes. A `comment` verdict (the schema forbids it, but
+    // a guide may have pulled the agent there) is approve unless some comment is a blocker.
+    if draft.verdict == Verdict::Comment {
+        draft.verdict = if draft
+            .comments
+            .iter()
+            .any(|c| c.severity == Severity::Blocker)
+        {
+            Verdict::RequestChanges
+        } else {
+            Verdict::Approve
+        };
+    }
     let mut unanchored = Vec::new();
     draft.comments.retain_mut(|c| {
         c.included = true;
