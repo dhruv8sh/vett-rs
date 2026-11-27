@@ -320,6 +320,7 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             milestone: Some("v2.1".into()),
             labels: vec!["bug".into()],
             updated_at: "2026-11-26T11:00:00Z".into(),
+            board_status: None,
         }],
         warnings: vec![],
     }
@@ -342,6 +343,7 @@ pub fn request(repo: &str, number: u64, title: &str) -> ReviewRequestDto {
         milestone: None,
         labels: vec![],
         review: None,
+        board_status: None,
     }
 }
 
@@ -359,6 +361,7 @@ pub fn requests() -> ListDto<ReviewRequestDto> {
             code: ErrorCode::Unavailable,
             message: "gh failed".into(),
             hint: None,
+            board: false,
         }],
     }
 }
@@ -427,6 +430,7 @@ pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
         updated_at: "2026-11-26T11:00:00Z".into(),
         body: String::new(),
         linked_prs: Vec::new(),
+        board_status: None,
     };
     vec![
         item(

@@ -899,6 +899,7 @@ mod tests {
                 author: "dave".into(),
                 state: ItemStateDto::Open,
                 url: "https://github.com/o/a/pull/20".into(),
+                board_status: None,
             },
             LinkedPrDto {
                 number: 9,
@@ -906,6 +907,7 @@ mod tests {
                 author: "carol".into(),
                 state: ItemStateDto::Merged,
                 url: "https://github.com/o/a/pull/9".into(),
+                board_status: None,
             },
         ];
         items

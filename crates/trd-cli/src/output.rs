@@ -107,6 +107,11 @@ fn state(s: ItemStateDto, draft: bool) -> &'static str {
     }
 }
 
+/// The board Status column: the Status name, or `-` when on no board.
+fn board(status: Option<&trd_api::BoardStatusDto>) -> String {
+    status.map_or_else(|| "-".to_string(), |s| s.name.clone())
+}
+
 fn day(rfc3339: &str) -> &str {
     rfc3339.get(..10).unwrap_or(rfc3339)
 }
@@ -119,7 +124,7 @@ pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
     if list.items.is_empty() {
         return out!("No pull requests.");
     }
-    let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "UPDATED"]);
+    let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "STATUS", "UPDATED"]);
     for p in &list.items {
         t.add_row(vec![
             p.repo.clone(),
@@ -127,6 +132,7 @@ pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
             truncate(&p.title, 60),
             p.author.clone(),
             state(p.state, p.draft).to_string(),
+            board(p.board_status.as_ref()),
             day(&p.updated_at).to_string(),
         ]);
     }
@@ -141,7 +147,15 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
     if list.items.is_empty() {
         return out!("No issues.");
     }
-    let mut t = table(&["REPO", "#", "TITLE", "ASSIGNEES", "STATE", "UPDATED"]);
+    let mut t = table(&[
+        "REPO",
+        "#",
+        "TITLE",
+        "ASSIGNEES",
+        "STATE",
+        "STATUS",
+        "UPDATED",
+    ]);
     for i in &list.items {
         t.add_row(vec![
             i.repo.clone(),
@@ -153,6 +167,7 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
                 i.assignees.join(",")
             },
             state(i.state, false).to_string(),
+            board(i.board_status.as_ref()),
             day(&i.updated_at).to_string(),
         ]);
     }

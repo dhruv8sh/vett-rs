@@ -34,7 +34,14 @@ async fn handler(
         .push((method.clone(), uri.to_string(), sent.clone()));
     let list = |items: Value| json!({ "items": items, "warnings": [] });
     let body = match (method.as_str(), path.as_str()) {
-        ("GET", "/v1/forge/prs" | "/v1/forge/issues") => list(json!([])),
+        ("GET", "/v1/forge/prs") => json!({ "items": [{
+            "repo": "acme/widget", "number": 7, "title": "Fix", "author": "bob",
+            "state": "open", "draft": false, "url": "u", "head_ref": "fix",
+            "updated_at": "2026-11-26T00:00:00Z",
+            "board_status": {"project": "Roadmap", "name": "In Review", "color": "PURPLE"}
+        }], "warnings": [{"repo": "acme/gadget", "code": "internal",
+                          "message": "board status unavailable: gh failed", "board": true}] }),
+        ("GET", "/v1/forge/issues") => list(json!([])),
         ("GET", "/v1/forge/milestones") => list(json!([{
             "repo": "acme/widget", "number": 3, "title": "v2.1", "description": "",
             "state": "open", "due_on": "2026-12-15T08:00:00Z", "open_issues": 3,
@@ -50,7 +57,9 @@ async fn handler(
             "state": "open", "url": "i", "milestone": "v2.1", "labels": [],
             "updated_at": "2026-11-25T00:00:00Z", "body": "broken",
             "linked_prs": [{"number": 7, "title": "Fix", "author": "bob", "state": "merged",
-                            "url": "u"}]
+                            "url": "u",
+                            "board_status": {"project": "Roadmap", "name": "Done", "color": "GREEN"}}],
+            "board_status": {"project": "Roadmap", "name": "Backlog", "color": "GRAY"}
         }])),
         ("GET", "/v1/forge/labels") => list(json!([{
             "repo": "acme/widget", "name": "bug", "color": "d73a4a", "description": "broken"
@@ -91,7 +100,17 @@ async fn forge_methods_call_their_routes() {
         mine: true,
         limit: 5,
     };
-    assert_eq!(client.prs(&list).await.unwrap().items.len(), 0);
+    let prs = client.prs(&list).await.unwrap();
+    let status = prs.items[0].board_status.as_ref().unwrap();
+    assert_eq!(
+        (
+            status.project.as_str(),
+            status.name.as_str(),
+            status.color.as_str()
+        ),
+        ("Roadmap", "In Review", "PURPLE")
+    );
+    assert!(prs.warnings[0].board);
     assert_eq!(client.issues(&list).await.unwrap().items.len(), 0);
 
     let milestones = client
@@ -107,8 +126,20 @@ async fn forge_methods_call_their_routes() {
     assert_eq!(items.items[0].kind, ItemKindDto::Pr);
     assert_eq!(items.items[0].labels, ["bug"]);
     assert!(
-        items.items[0].linked_prs.is_empty(),
+        items.items[0].linked_prs.is_empty() && items.items[0].board_status.is_none(),
         "absent fields default"
+    );
+    assert_eq!(
+        items.items[1].board_status.as_ref().unwrap().name,
+        "Backlog"
+    );
+    assert_eq!(
+        items.items[1].linked_prs[0]
+            .board_status
+            .as_ref()
+            .unwrap()
+            .color,
+        "GREEN"
     );
     assert_eq!(items.items[1].body, "broken");
     assert_eq!(items.items[1].linked_prs[0].number, 7);

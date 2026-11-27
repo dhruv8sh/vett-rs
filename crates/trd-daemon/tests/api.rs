@@ -189,6 +189,78 @@ async fn prs_partial_failure_returns_warning() {
 }
 
 #[tokio::test]
+async fn listed_prs_issues_and_review_requests_carry_the_configured_board_status() {
+    let mut config = Config::default();
+    config.projects.insert(
+        "acme/widget".into(),
+        trd_daemon::config::RepoConfig {
+            board: Some(trd_core::forge::BoardRef::Number(7)),
+        },
+    );
+    let h = harness_with(config);
+    h.register("/src/widget", "acme/widget").await;
+    h.forge.add_pr(pr(
+        "acme/widget",
+        7,
+        "octocat",
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    ));
+    h.forge.add_issue(trd_testkit::builders::issue(
+        "acme/widget",
+        8,
+        &[],
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    ));
+    h.forge
+        .add_review_request(trd_testkit::builders::review_request(
+            "acme/widget",
+            9,
+            "2026-11-20T00:00:00Z",
+        ));
+    for n in [7, 8, 9] {
+        h.forge
+            .add_project_item("acme/widget", n, (1, "Triage"), Some(("New", "GRAY")));
+        h.forge
+            .add_project_item("acme/widget", n, (7, "Sprint"), Some(("In Review", "BLUE")));
+    }
+    let want = json!({"project": "Sprint", "name": "In Review", "color": "BLUE"});
+    for uri in ["/v1/forge/prs", "/v1/forge/issues", "/v1/reviews/requests"] {
+        let (status, body) = call(&h.app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["items"][0]["board_status"], want, "{uri}: {body}");
+        assert_eq!(body["warnings"], json!([]), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_board_fetch_is_a_board_warning_not_an_error() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    h.forge.add_pr(pr(
+        "acme/widget",
+        7,
+        "octocat",
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    ));
+    h.forge.fail_project_items(PortError::new(
+        PortErrorKind::Internal,
+        "gh failed: INSUFFICIENT_SCOPES",
+    ));
+    let (status, body) = call(&h.app, "GET", "/v1/forge/prs", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["state"], "open");
+    assert_eq!(body["items"][0]["board_status"], Value::Null);
+    assert_eq!(body["warnings"][0]["board"], true);
+    assert_eq!(
+        body["warnings"][0]["message"],
+        "board status unavailable: gh failed: INSUFFICIENT_SCOPES"
+    );
+}
+
+#[tokio::test]
 async fn all_repos_failing_maps_to_error_status() {
     let h = harness();
     h.register("/src/widget", "acme/widget").await;
@@ -2141,6 +2213,18 @@ mod milestones_and_labels {
                 board_status: None,
             },
         );
+        h.forge.add_project_item(
+            "acme/widget",
+            1613,
+            (5, "Roadmap"),
+            Some(("In Review", "YELLOW")),
+        );
+        h.forge.add_project_item(
+            "acme/widget",
+            1700,
+            (5, "Roadmap"),
+            Some(("Done", "PURPLE")),
+        );
         h
     }
 
@@ -2209,8 +2293,14 @@ mod milestones_and_labels {
         assert_eq!(
             body["items"][0]["linked_prs"],
             json!([{"number": 1700, "title": "Fix the crash", "author": "bob",
-                    "state": "merged", "url": "https://github.com/acme/widget/pull/1700"}])
+                    "state": "merged", "url": "https://github.com/acme/widget/pull/1700",
+                    "board_status": {"project": "Roadmap", "name": "Done", "color": "PURPLE"}}])
         );
+        assert_eq!(
+            body["items"][0]["board_status"],
+            json!({"project": "Roadmap", "name": "In Review", "color": "YELLOW"})
+        );
+        assert_eq!(body["warnings"], json!([]));
         let (status, _) = call(
             &h.app,
             "GET",

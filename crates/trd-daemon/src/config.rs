@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use trd_core::forge::BoardRef;
+use trd_core::project::RepoSlug;
+use trd_core::services::boards::BoardPrefs;
 
 /// The config file exists but cannot be used; the message names the file and the problem.
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +21,37 @@ pub struct Config {
     pub builds: BuildsConfig,
     pub agents: AgentsConfig,
     pub terminal: TerminalConfig,
+    /// Per repository (`"owner/name"`) settings.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, RepoConfig>,
+}
+
+/// `[projects."owner/name"]`: settings of one GitHub repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepoConfig {
+    /// The GitHub Projects board (its number, or its title) whose Status to show when an
+    /// issue or PR is on several projects. Default: the first project that has a Status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardRef>,
+}
+
+impl Config {
+    /// The configured board of each repository. Fails on a key that is not `owner/name`.
+    pub fn board_prefs(&self) -> Result<BoardPrefs, ConfigError> {
+        let mut prefs = BoardPrefs::new();
+        for (key, repo) in &self.projects {
+            let slug: RepoSlug = key.parse().map_err(|_| {
+                ConfigError(format!(
+                    "projects.\"{key}\" is not a repository like \"owner/name\""
+                ))
+            })?;
+            if let Some(board) = &repo.board {
+                prefs.insert(slug, board.clone());
+            }
+        }
+        Ok(prefs)
+    }
 }
 
 /// How `trd task launch` and the TUI open a new terminal window. Read by the CLI and TUI
@@ -184,6 +219,8 @@ impl Config {
                 cfg.builds
                     .limits(1)
                     .with_context(|| format!("invalid config file {}", path.display()))?;
+                cfg.board_prefs()
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
                 Ok(cfg)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -297,6 +334,38 @@ mod tests {
         let cfg: Config = toml::from_str("[terminal]\ncommand = \"kitty\"\n").unwrap();
         assert_eq!(cfg.terminal.command.as_deref(), Some("kitty"));
         assert!(toml::from_str::<Config>("[terminal]\nprogram = \"kitty\"\n").is_err());
+    }
+
+    #[test]
+    fn projects_section_configures_boards_by_number_or_title() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.board_prefs().unwrap().is_empty());
+        let cfg: Config = toml::from_str(
+            "[projects.\"acme/widget\"]\nboard = 3\n[projects.\"acme/gadget\"]\nboard = \"Roadmap\"\n[projects.\"acme/other\"]\n",
+        )
+        .unwrap();
+        let prefs = cfg.board_prefs().unwrap();
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(
+            prefs[&"acme/widget".parse::<RepoSlug>().unwrap()],
+            BoardRef::Number(3)
+        );
+        assert_eq!(
+            prefs[&"acme/gadget".parse::<RepoSlug>().unwrap()],
+            BoardRef::Title("Roadmap".into())
+        );
+        assert!(toml::from_str::<Config>("[projects.\"a/b\"]\nbord = 3\n").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[projects.widget]\nboard = 3\n").unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(
+            err.contains("owner/name") && err.contains("config.toml"),
+            "{err}"
+        );
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), cfg);
     }
 
     #[test]

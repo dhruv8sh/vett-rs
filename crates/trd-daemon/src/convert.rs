@@ -46,6 +46,7 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         milestone: p.milestone,
         labels: p.labels,
         updated_at: p.updated_at.to_string(),
+        board_status: board_status(p.board_status),
     }
 }
 
@@ -61,6 +62,7 @@ pub fn issue(i: Issue) -> IssueDto {
         milestone: i.milestone,
         url: i.url,
         updated_at: i.updated_at.to_string(),
+        board_status: board_status(i.board_status),
     }
 }
 
@@ -127,8 +129,10 @@ pub fn forge_item(i: ForgeItem) -> ForgeItemDto {
                 author: p.author,
                 state: state(p.state),
                 url: p.url,
+                board_status: board_status(p.board_status),
             })
             .collect(),
+        board_status: board_status(i.board_status),
     }
 }
 
@@ -164,7 +168,16 @@ fn warning(w: RepoWarning) -> WarningDto {
         code: port_code(w.error.kind),
         message: w.error.message,
         hint: w.error.hint,
+        board: w.board,
     }
+}
+
+pub fn board_status(s: Option<trd_core::forge::BoardStatus>) -> Option<trd_api::BoardStatusDto> {
+    s.map(|s| trd_api::BoardStatusDto {
+        project: s.project,
+        name: s.name,
+        color: s.color,
+    })
 }
 
 pub fn listing<T, U>(l: Listing<T>, f: impl Fn(T) -> U) -> ListDto<U> {
@@ -389,6 +402,7 @@ pub fn review_request(
         is_draft: r.is_draft,
         milestone: r.milestone,
         labels: r.labels,
+        board_status: board_status(r.board_status),
         review: review.map(|run| {
             let id = run.id.to_string();
             trd_api::ReviewRefDto {

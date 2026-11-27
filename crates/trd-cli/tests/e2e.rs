@@ -24,6 +24,7 @@ case "$1 $2" in
   "issue list") cat "$TRD_FAKE_GH_DIR/issues.json" ;;
   "api user") echo octocat ;;
   "label list") cat "$TRD_FAKE_GH_DIR/labels.json" ;;
+  "api graphql") cat "$TRD_FAKE_GH_DIR/project_items.json" ;;
   "api repos/"*"/milestones?state=all&per_page=100") cat "$TRD_FAKE_GH_DIR/milestones.json" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac
@@ -267,6 +268,32 @@ fn human_output_is_a_table() {
         text.contains("REPO") && text.contains("Teach trd to fly"),
         "{text}"
     );
+}
+
+#[test]
+fn listed_prs_and_issues_show_their_board_status() {
+    let env = Env::new();
+    let (code, body) = env.json(&["list", "prs"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(
+        body["items"][0]["board_status"],
+        serde_json::json!({"project": "Widget Roadmap", "name": "In Review", "color": "PURPLE"})
+    );
+    let out = env.trd().args(["list", "prs"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text.lines().find(|l| l.contains("Teach trd")).unwrap();
+    assert!(
+        text.contains("STATUS") && row.contains("In Review"),
+        "{text}"
+    );
+    // On no board: `-`.
+    let out = env.trd().args(["list", "issues"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text
+        .lines()
+        .find(|l| l.contains("Wings too small"))
+        .unwrap();
+    assert!(row.contains(" - "), "{text}");
 }
 
 #[test]

@@ -90,9 +90,12 @@ impl AppState {
             ports.ids.clone(),
             events.clone(),
         );
-        let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone());
+        let boards = config.board_prefs()?;
+        let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone())
+            .with_board_prefs(boards.clone());
         let forge_meta =
-            ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone());
+            ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone())
+                .with_board_prefs(boards.clone());
         // git reports canonical paths; compare and create under the canonical root.
         let worktree_root = paths.managed_worktrees();
         let _ = std::fs::create_dir_all(&worktree_root);
@@ -130,22 +133,25 @@ impl AppState {
         let review_work = std::fs::canonicalize(&review_work).unwrap_or(review_work);
         let review_logs = paths.log_dir().join("reviews");
         let _ = std::fs::create_dir_all(&review_logs);
-        let reviews = Arc::new(ReviewService::new(
-            ports.reviews.clone(),
-            ports.store.clone(),
-            Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()])),
-            ports.forge.clone(),
-            ports.vcs.clone(),
-            Arc::new(LocatedAgent(ports.agent.clone())),
-            ports.clock.clone(),
-            ports.ids.clone(),
-            events.clone(),
-            ReviewPaths {
-                work_dir: review_work,
-                log_dir: review_logs,
-            },
-            config.agents.max_review(),
-        ));
+        let reviews = Arc::new(
+            ReviewService::new(
+                ports.reviews.clone(),
+                ports.store.clone(),
+                Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()])),
+                ports.forge.clone(),
+                ports.vcs.clone(),
+                Arc::new(LocatedAgent(ports.agent.clone())),
+                ports.clock.clone(),
+                ports.ids.clone(),
+                events.clone(),
+                ReviewPaths {
+                    work_dir: review_work,
+                    log_dir: review_logs,
+                },
+                config.agents.max_review(),
+            )
+            .with_board_prefs(boards),
+        );
 
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {

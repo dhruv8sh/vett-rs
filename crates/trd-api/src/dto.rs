@@ -70,6 +70,9 @@ pub struct PullRequestDto {
     #[serde(default)]
     pub labels: Vec<String>,
     pub updated_at: String,
+    /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
+    #[serde(default)]
+    pub board_status: Option<BoardStatusDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,9 @@ pub struct IssueDto {
     pub milestone: Option<String>,
     pub url: String,
     pub updated_at: String,
+    /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
+    #[serde(default)]
+    pub board_status: Option<BoardStatusDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +111,21 @@ pub struct WarningDto {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Only the board Status is missing: the items are listed, with their GitHub state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub board: bool,
+}
+
+/// The Status column an issue or PR sits in on a GitHub Projects board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardStatusDto {
+    /// The project's title.
+    pub project: String,
+    /// The Status option, e.g. `In Review`.
+    pub name: String,
+    /// GitHub's colour name of the option (`GRAY`, `BLUE`, `GREEN`, `YELLOW`, `ORANGE`,
+    /// `RED`, `PINK`, `PURPLE`); empty when unknown.
+    pub color: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +591,9 @@ pub struct ReviewRequestDto {
     pub labels: Vec<String>,
     /// The newest review run (any state) of this exact head, if any.
     pub review: Option<ReviewRefDto>,
+    /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
+    #[serde(default)]
+    pub board_status: Option<BoardStatusDto>,
 }
 
 /// Query for `GET /v1/reviews/requests`.
@@ -728,6 +752,9 @@ pub struct ForgeItemDto {
     /// Issues only: the pull requests that close it, any state.
     #[serde(default)]
     pub linked_prs: Vec<LinkedPrDto>,
+    /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
+    #[serde(default)]
+    pub board_status: Option<BoardStatusDto>,
 }
 
 /// A pull request linked to (closing) an issue.
@@ -738,6 +765,9 @@ pub struct LinkedPrDto {
     pub author: String,
     pub state: ItemStateDto,
     pub url: String,
+    /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
+    #[serde(default)]
+    pub board_status: Option<BoardStatusDto>,
 }
 
 /// Query of `GET /v1/forge/milestones` and `GET /v1/forge/labels`. The repositories asked
