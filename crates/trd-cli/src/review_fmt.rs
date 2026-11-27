@@ -255,6 +255,14 @@ pub fn render_review(r: &ReviewDto) -> String {
         let _ = writeln!(out, "  reason: {}", visible(reason));
     }
     let _ = writeln!(out, "  effort: {}", r.effort);
+    if let Some(guide) = &r.guide {
+        let _ = writeln!(
+            out,
+            "  guide:  {} ({})",
+            visible(&guide.path),
+            crate::commands::guide_size(guide.size)
+        );
+    }
     let _ = writeln!(
         out,
         "  author: {}   head: {}",
@@ -454,6 +462,21 @@ mod tests {
         assert!(text.contains("       Panics on empty input."), "{text}");
         assert!(text.contains("2 total, 1 included"), "{text}");
         assert!(render_review(&review(None)).contains("No draft yet."));
+    }
+
+    #[test]
+    fn show_names_the_guide() {
+        let mut r = review(None);
+        assert!(!render_review(&r).contains("guide:"));
+        r.guide = Some(trd_api::ReviewGuideDto {
+            path: ".claude/agents/pr-reviewer.md".into(),
+            size: 2048,
+        });
+        let text = render_review(&r);
+        assert!(
+            text.contains("  guide:  .claude/agents/pr-reviewer.md (2.0 KiB)"),
+            "{text}"
+        );
     }
 
     #[test]

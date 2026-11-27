@@ -4,6 +4,7 @@ mod events;
 mod list;
 mod project;
 mod review;
+mod review_guide;
 pub mod setup;
 mod status;
 mod task;
@@ -37,6 +38,11 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         crate::version::check(&ctx).await;
     }
     result
+}
+
+/// A review guide's size for people.
+pub fn guide_size(bytes: u64) -> String {
+    review_guide::size(bytes)
 }
 
 pub fn cwd() -> Result<std::path::PathBuf, ErrorBody> {

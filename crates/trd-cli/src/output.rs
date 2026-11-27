@@ -314,7 +314,7 @@ pub fn reviews(
     if runs.is_empty() {
         return out!("No reviews.");
     }
-    let mut t = table(&["REVIEW", "PR", "STATE", "EFFORT", "QUEUED", "NOTE"]);
+    let mut t = table(&["REVIEW", "PR", "STATE", "EFFORT", "GUIDE", "QUEUED", "NOTE"]);
     for r in runs {
         let note = if existing(r) {
             "deduplicated: already exists".to_string()
@@ -326,6 +326,7 @@ pub fn reviews(
             format!("{}#{}", r.repo, r.number),
             r.state.clone(),
             r.effort.clone(),
+            guide_cell(r.guide.as_ref()),
             r.queued_at
                 .get(..19)
                 .unwrap_or(&r.queued_at)
@@ -336,9 +337,27 @@ pub fn reviews(
     out!("{t}");
 }
 
+/// A run's guide in a table: its file name, or `-`.
+fn guide_cell(guide: Option<&trd_api::ReviewGuideDto>) -> String {
+    guide.map_or_else(
+        || "-".to_string(),
+        |g| truncate(g.path.rsplit('/').next().unwrap_or(&g.path), 30),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fmt_uptime, truncate, write_outcome};
+    use super::{fmt_uptime, guide_cell, truncate, write_outcome};
+
+    #[test]
+    fn guide_cells_show_the_file_name() {
+        assert_eq!(guide_cell(None), "-");
+        let g = trd_api::ReviewGuideDto {
+            path: ".claude/agents/pr-reviewer.md".into(),
+            size: 9,
+        };
+        assert_eq!(guide_cell(Some(&g)), "pr-reviewer.md");
+    }
 
     #[test]
     fn broken_pipe_is_a_quiet_success() {

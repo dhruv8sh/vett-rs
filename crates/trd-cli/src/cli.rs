@@ -366,6 +366,30 @@ pub enum ReviewCommand {
         #[arg(long, short = 'f')]
         follow: bool,
     },
+    /// Show or set the review guide (a .md file that steers the agent) of a project
+    Guide(ReviewGuideArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewGuideArgs {
+    /// Project (name, id, root path or owner/repo); default: the current directory's project
+    #[arg(long, global = true)]
+    pub project: Option<String>,
+    #[command(subcommand)]
+    pub action: Option<GuideAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GuideAction {
+    /// Always use this guide for reviews in the project
+    Set {
+        /// A .md file in the project's clone (relative to the current directory or the project root)
+        path: String,
+    },
+    /// Never use a guide in the project, and do not ask again
+    Never,
+    /// Forget the remembered choice: `trd review start` asks again
+    Forget,
 }
 
 #[derive(Debug, Args)]
@@ -389,6 +413,12 @@ pub struct ReviewStartArgs {
     /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
     #[arg(long)]
     pub project: Option<String>,
+    /// Review guide for every project started: a .md file in the project's clone (relative to the current directory or the project root)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_guide")]
+    pub guide: Option<String>,
+    /// Use no review guide, even a remembered one
+    #[arg(long)]
+    pub no_guide: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

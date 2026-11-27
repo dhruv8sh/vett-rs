@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 use trd_api::{
-    ErrorBody, ErrorCode, ListDto, ProjectDto, RegisterProjectReq, ReviewDraftDto, ReviewDto,
-    ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef, ReviewRequestDto,
-    StartReviewsRequest, routes,
+    ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto, RegisterProjectReq,
+    ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef,
+    ReviewRequestDto, StartReviewsRequest, routes,
 };
 
+use super::review_guide::{self, GuideFlag};
 use super::{CmdResult, cwd};
 use crate::cli::{ReviewCommand, ReviewStartArgs};
 use crate::ctx::Ctx;
@@ -69,6 +70,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             }
         }
         ReviewCommand::Log { review, follow } => log(ctx, &review, follow).await?,
+        ReviewCommand::Guide(args) => review_guide::run(ctx, args).await?,
     }
     Ok(())
 }
@@ -76,7 +78,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
 // ---- start ----
 
 /// The project of the current directory, registered on first use like `trd list` does.
-async fn current_project(ctx: &Ctx) -> Result<String, ErrorBody> {
+pub(super) async fn current_project(ctx: &Ctx) -> Result<String, ErrorBody> {
     let project: ProjectDto = ctx
         .client
         .post(
@@ -113,7 +115,7 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
     if args.pending {
         request.pending = true;
         request.older_than_secs = args.older_than;
-        request.project = args.project;
+        request.project.clone_from(&args.project);
     } else {
         let mut current = None;
         for text in &args.prs {
@@ -134,6 +136,7 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
             });
         }
     }
+    choose_guides(ctx, &args, &mut request).await?;
     let requested_at = jiff::Timestamp::now().as_second();
     let runs = ctx.client.start_reviews(&request).await.map_err(|e| {
         let mut body = ErrorBody::from(e);
@@ -164,6 +167,44 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         "Started {}, deduplicated {existing}. Follow with `trd review log <id> -f`, then `trd review show <id>`.",
         runs.len() - existing
     );
+    Ok(())
+}
+
+/// Sets the request's guide from `--guide`/`--no-guide`, and, per project, uses the
+/// remembered choice (saying so) or asks on a terminal (see `review_guide::guide_step`).
+async fn choose_guides(
+    ctx: &Ctx,
+    args: &ReviewStartArgs,
+    request: &mut StartReviewsRequest,
+) -> CmdResult {
+    let flag = review_guide::flag(args.guide.as_deref(), args.no_guide);
+    match &flag {
+        GuideFlag::Path(path) => request.guide = GuideSelectionDto::Path(path.clone()),
+        GuideFlag::NoGuide => request.guide = GuideSelectionDto::None,
+        GuideFlag::Unset => {}
+    }
+    let interactive = review_guide::interactive(ctx.json);
+    if flag == GuideFlag::NoGuide || (!interactive && flag != GuideFlag::Unset) {
+        return Ok(());
+    }
+    let projects: Vec<String> = if request.pending {
+        match &request.project {
+            Some(project) => vec![project.clone()],
+            // Which projects have pending requests asks GitHub: only worth it to ask.
+            None if interactive => {
+                let list = ctx.client.review_requests(None).await?;
+                review_guide::pending_projects(
+                    &list.items,
+                    args.older_than,
+                    jiff::Timestamp::now().as_second(),
+                )
+            }
+            None => Vec::new(),
+        }
+    } else {
+        request.prs.iter().map(|p| p.project.clone()).collect()
+    };
+    request.guides = review_guide::choose(ctx, &projects, &flag, interactive).await?;
     Ok(())
 }
 

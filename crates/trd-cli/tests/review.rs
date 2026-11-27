@@ -575,3 +575,121 @@ fn post_sends_the_previewed_draft_and_refuses_when_it_changed() {
         .unwrap();
     assert_eq!(f.forge.posted().len(), 1);
 }
+
+// ---- review guides ----
+
+const GUIDE: &str = ".claude/agents/pr-reviewer.md";
+
+impl Fixture {
+    fn with_guide(&self) {
+        let dir = self.repo.join(".claude/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(self.repo.join(GUIDE), "---\nname: r\n---\n# Standards\n").unwrap();
+        for n in 8..=11 {
+            self.forge
+                .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
+        }
+    }
+}
+
+#[test]
+fn guide_subcommands_show_set_never_and_forget_as_json() {
+    let f = fixture();
+    f.with_guide();
+    let (code, doc) = f.json(&["review", "guide"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["project"], "widget");
+    assert_eq!(doc["candidates"][0]["path"], GUIDE);
+    assert_eq!(doc["candidates"][0]["size"], 28);
+    assert!(doc["remembered"].is_null());
+
+    let (code, doc) = f.json(&["review", "guide", "set", GUIDE]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(
+        doc["remembered"],
+        json!({ "mode": "always", "path": GUIDE })
+    );
+    // --project works after the subcommand too.
+    let (code, doc) = f.json(&["review", "guide", "never", "--project", "acme/widget"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["remembered"], json!({ "mode": "never" }));
+    let (code, doc) = f.json(&["review", "guide", "forget"]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(doc["remembered"].is_null());
+
+    std::fs::write(f.home.path().join("outside.md"), "x").unwrap();
+    let (code, doc) = f.json(&["review", "guide", "set", "../outside.md"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (2, &json!("invalid")),
+        "{doc}"
+    );
+    let (code, doc) = f.json(&["review", "guide", "set", "missing.md"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
+
+    let out = f.trd().args(["review", "guide"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains(GUIDE) && text.contains("Remembered: nothing"),
+        "{text}"
+    );
+}
+
+#[test]
+fn start_with_guide_no_guide_and_without_a_terminal() {
+    let f = fixture();
+    f.with_guide();
+    // No terminal, nothing remembered, a candidate exists: no prompt, no guide.
+    let (code, runs) = f.json(&["review", "start", "7"]);
+    assert_eq!(code, 0, "{runs}");
+    assert!(runs[0]["guide"].is_null(), "{runs}");
+
+    let (code, runs) = f.json(&["review", "start", "8", "--guide", GUIDE]);
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 28 }));
+    // Not remembered without a terminal to ask on.
+    let (_, doc) = f.json(&["review", "guide"]);
+    assert!(doc["remembered"].is_null(), "{doc}");
+
+    // Remembered: used without asking, and said so on stderr only.
+    let (code, _) = f.json(&["review", "guide", "set", GUIDE]);
+    assert_eq!(code, 0);
+    let out = f
+        .trd()
+        .args(["--json", "review", "start", "9"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let runs: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(runs[0]["guide"]["path"], GUIDE);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("using review guide .claude/agents/pr-reviewer.md for widget (remembered"),
+        "{stderr}"
+    );
+
+    let (code, runs) = f.json(&["review", "start", "10", "--no-guide"]);
+    assert_eq!(code, 0, "{runs}");
+    assert!(runs[0]["guide"].is_null(), "{runs}");
+    let (code, doc) = f.json(&["review", "start", "11", "--guide", "x.md", "--no-guide"]);
+    assert_eq!((code, &doc["error"]["code"]), (2, &json!("usage")), "{doc}");
+    let (code, doc) = f.json(&["review", "start", "11", "--guide", "missing.md"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
+
+    // Human output marks the guide.
+    let out = f.trd().args(["review", "list"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("GUIDE") && text.contains("pr-reviewer.md"),
+        "{text}"
+    );
+}
