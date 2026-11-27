@@ -266,25 +266,41 @@ pub fn parse_milestone_items(repo: &RepoSlug, json: &str) -> Result<Vec<ForgeIte
         .into_iter()
         .flatten()
         .filter(|i| i.pull_request.is_none())
-        .map(|i| ForgeItem {
-            repo: repo.clone(),
-            kind: ItemKind::Issue,
-            number: i.number,
-            title: i.title,
-            author: login(i.user),
-            state: match i.state.as_str() {
-                "open" => ItemState::Open,
-                _ => ItemState::Closed,
-            },
-            url: i.html_url,
-            milestone: milestone_title(i.milestone),
-            labels: label_names(i.labels),
-            updated_at: i.updated_at,
-            body: i.body.unwrap_or_default(),
-            linked_prs: Vec::new(),
-            board_status: None,
-        })
+        .map(|i| rest_issue(repo, i))
         .collect())
+}
+
+fn rest_issue(repo: &RepoSlug, i: GhRestIssue) -> ForgeItem {
+    ForgeItem {
+        repo: repo.clone(),
+        kind: ItemKind::Issue,
+        number: i.number,
+        title: i.title,
+        author: login(i.user),
+        state: match i.state.as_str() {
+            "open" => ItemState::Open,
+            _ => ItemState::Closed,
+        },
+        url: i.html_url,
+        milestone: milestone_title(i.milestone),
+        labels: label_names(i.labels),
+        updated_at: i.updated_at,
+        body: i.body.unwrap_or_default(),
+        linked_prs: Vec::new(),
+        board_status: None,
+    }
+}
+
+/// Output of `gh api repos/{o}/{r}/issues/N`. `Invalid` for a pull request.
+pub fn parse_issue(repo: &RepoSlug, json: &str) -> Result<ForgeItem, PortError> {
+    let issue: GhRestIssue = decode(json)?;
+    if issue.pull_request.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Invalid,
+            format!("{repo}#{} is a pull request, not an issue", issue.number),
+        ));
+    }
+    Ok(rest_issue(repo, issue))
 }
 
 #[derive(Deserialize)]

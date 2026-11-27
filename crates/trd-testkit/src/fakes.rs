@@ -561,6 +561,28 @@ impl Forge for FakeForge {
             .collect())
     }
 
+    async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        match data
+            .items
+            .iter()
+            .find(|i| &i.repo == repo && i.number == number)
+        {
+            Some(i) if i.kind == ItemKind::Issue => Ok(i.clone()),
+            Some(_) => Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("{repo}#{number} is a pull request, not an issue"),
+            )),
+            None => Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("issue {repo}#{number} not found"),
+            )),
+        }
+    }
+
     async fn milestone_linked_prs(
         &self,
         repo: &RepoSlug,

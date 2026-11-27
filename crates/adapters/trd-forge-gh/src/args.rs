@@ -144,6 +144,13 @@ pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+pub fn issue_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{}/{}/issues/{number}", repo.owner, repo.name),
+    ]
+}
+
 /// The GraphQL query of [`milestone_linked_prs_args`]: each issue of the milestone with
 /// the pull requests that close it (any state), 100 issues a page.
 pub const LINKED_PRS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { milestone(number: $number) { issues(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { number closedByPullRequestsReferences(first: 20, includeClosedPrs: true) { nodes { number title state url baseRefName author { login } } } } } } } }";

@@ -105,6 +105,9 @@ pub trait Forge: Send + Sync {
         number: u64,
         review: &PostReview,
     ) -> Result<String, PortError>;
+    /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
+    /// when it does not exist, `Invalid` when it is a pull request.
+    async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError>;
     /// Every milestone of `repo`, open and closed.
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
     /// The issues (not pull requests; any state) in milestone `number` of `repo`.

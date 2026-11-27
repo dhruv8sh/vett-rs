@@ -145,6 +145,11 @@ impl Forge for GhForge {
         Ok(url)
     }
 
+    async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
+        let json = self.gh(args::issue_args(repo, number)).await?;
+        parse::parse_issue(repo, &json)
+    }
+
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
         let json = self.gh(args::milestones_args(repo)).await?;
         parse::parse_milestones(repo, &json)

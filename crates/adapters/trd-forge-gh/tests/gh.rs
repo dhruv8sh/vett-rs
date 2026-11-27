@@ -500,12 +500,12 @@ mod reviews {
 mod milestones_and_labels {
     use trd_core::forge::{ItemKind, LabelEdit, MilestoneState};
     use trd_forge_gh::args::{
-        LINKED_PRS_QUERY, PROJECT_ITEMS_BATCH, edit_labels_args, labels_args, milestone_items_args,
-        milestone_linked_prs_args, milestones_args, project_items_args, project_items_query,
-        set_milestone_args,
+        LINKED_PRS_QUERY, PROJECT_ITEMS_BATCH, edit_labels_args, issue_args, labels_args,
+        milestone_items_args, milestone_linked_prs_args, milestones_args, project_items_args,
+        project_items_query, set_milestone_args,
     };
     use trd_forge_gh::parse::{
-        parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
+        parse_issue, parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
         parse_project_items,
     };
 
@@ -672,6 +672,26 @@ mod milestones_and_labels {
         assert_eq!(ms[1].description, "");
         assert_eq!(ms[1].percent_complete(), 0);
         assert!(parse_milestones(&repo(), "{}").is_err());
+    }
+
+    #[test]
+    fn parses_one_issue_and_refuses_a_pull_request() {
+        let issue = r#"{"number": 40, "title": "Crash", "user": {"login": "octocat"}, "state": "open",
+            "html_url": "https://github.com/acme/widget/issues/40", "labels": [{"name": "bug"}],
+            "milestone": {"title": "v2.1"}, "updated_at": "2026-11-18T08:30:00Z", "body": "Boom"}"#;
+        let item = parse_issue(&repo(), issue).unwrap();
+        assert_eq!(item.number, 40);
+        assert_eq!(item.body, "Boom");
+        assert_eq!(item.milestone.as_deref(), Some("v2.1"));
+        let pr = issue.replace(r#""body": "Boom""#, r#""body": null, "pull_request": {}"#);
+        assert_eq!(
+            parse_issue(&repo(), &pr).unwrap_err().kind,
+            PortErrorKind::Invalid
+        );
+        assert_eq!(
+            issue_args(&repo(), 40),
+            ["api", "repos/acme/widget/issues/40"]
+        );
     }
 
     #[test]
