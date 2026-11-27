@@ -107,6 +107,19 @@ impl Store for YieldingStore {
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.0.events_since(after_seq, limit).await
     }
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<trd_core::review::GuideChoice>, PortError> {
+        self.0.review_guide_choice(project).await
+    }
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&trd_core::review::GuideChoice>,
+    ) -> Result<(), PortError> {
+        self.0.set_review_guide_choice(project, choice).await
+    }
 }
 
 struct YieldOnce(bool);
@@ -513,6 +526,19 @@ impl Store for SlowFirstAppend {
     }
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.0.events_since(after_seq, limit).await
+    }
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<trd_core::review::GuideChoice>, PortError> {
+        self.0.review_guide_choice(project).await
+    }
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&trd_core::review::GuideChoice>,
+    ) -> Result<(), PortError> {
+        self.0.set_review_guide_choice(project, choice).await
     }
 }
 

@@ -10,7 +10,9 @@ use trd_core::event::{EventKind, NewEvent};
 use trd_core::ids::ProjectId;
 use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::Project;
-use trd_core::review::{DraftComment, ReviewDraft, ReviewState, Severity, Side, Verdict};
+use trd_core::review::{
+    DraftComment, GuideChoice, ReviewDraft, ReviewGuide, ReviewState, Severity, Side, Verdict,
+};
 use trd_core::task::{TaskOwner, TaskStatus};
 use uuid::Uuid;
 
@@ -21,6 +23,64 @@ pub async fn store_contract(make: impl Fn() -> Arc<dyn Store>) {
     duplicates_conflict(&*make()).await;
     reinsert_after_delete(&*make()).await;
     events_are_sequenced(&*make()).await;
+    review_guide_choices(&*make()).await;
+}
+
+async fn review_guide_choices(store: &dyn Store) {
+    let widget = project(1, "widget", "/src/widget", "acme/widget");
+    let gadget = project(2, "gadget", "/src/gadget", "acme/gadget");
+    store.insert_project(&widget).await.unwrap();
+    store.insert_project(&gadget).await.unwrap();
+    assert_eq!(store.review_guide_choice(widget.id).await.unwrap(), None);
+
+    let always = GuideChoice::Always(".claude/agents/pr-reviewer.md".into());
+    store
+        .set_review_guide_choice(widget.id, Some(&always))
+        .await
+        .unwrap();
+    store
+        .set_review_guide_choice(gadget.id, Some(&GuideChoice::Never))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.review_guide_choice(widget.id).await.unwrap(),
+        Some(always)
+    );
+    assert_eq!(
+        store.review_guide_choice(gadget.id).await.unwrap(),
+        Some(GuideChoice::Never)
+    );
+
+    // Replaced, then forgotten.
+    let other = GuideChoice::Always("docs/review guide ü.md".into());
+    store
+        .set_review_guide_choice(widget.id, Some(&other))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.review_guide_choice(widget.id).await.unwrap(),
+        Some(other.clone())
+    );
+    store
+        .set_review_guide_choice(widget.id, None)
+        .await
+        .unwrap();
+    assert_eq!(store.review_guide_choice(widget.id).await.unwrap(), None);
+    store
+        .set_review_guide_choice(widget.id, None)
+        .await
+        .unwrap();
+
+    // Unknown projects are refused; a deleted project's choice goes with it.
+    let ghost = ProjectId(Uuid::from_u128(99));
+    let err = store
+        .set_review_guide_choice(ghost, Some(&other))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound);
+    assert!(store.delete_project(gadget.id).await.unwrap());
+    store.insert_project(&gadget).await.unwrap();
+    assert_eq!(store.review_guide_choice(gadget.id).await.unwrap(), None);
 }
 
 async fn projects_round_trip(store: &dyn Store) {
@@ -286,7 +346,11 @@ async fn ordering_within_one_second<S: BuildStore>(store: &S) {
 /// Behaviour every `ReviewStore` must have. `make` returns an empty store.
 pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> Arc<S>) {
     let store = make();
-    let a = review_run(1, 10, "2026-11-26T12:00:00Z");
+    let mut a = review_run(1, 10, "2026-11-26T12:00:00Z");
+    a.guide = Some(ReviewGuide {
+        path: ".claude/agents/pr-reviewer.md".into(),
+        content: "---\nname: x\n---\n# Standards ü\n{title}\n".into(),
+    });
     let b = review_run(2, 11, "2026-11-26T12:00:01Z");
     let c = review_run(3, 12, "2026-11-26T12:00:02Z");
     for run in [&a, &b, &c] {
@@ -372,12 +436,29 @@ pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> 
     tampered.url = "https://evil.example".into();
     tampered.queued_at = ts("2030-01-01T00:00:00Z");
     tampered.reason = Some("changed".into());
+    tampered.guide = Some(ReviewGuide {
+        path: "evil.md".into(),
+        content: "evil".into(),
+    });
     assert!(store.update_review(&tampered).await.unwrap());
     let mut expected = posted;
     expected.reason = Some("changed".into());
     assert_eq!(store.get_review(b.id).await.unwrap(), Some(expected));
 
+    guide_is_a_snapshot(&*store, &a).await;
+
     review_ordering_within_one_second(&*make()).await;
+}
+
+/// The guide is a snapshot: never changed by `update_review`.
+async fn guide_is_a_snapshot<S: ReviewStore>(store: &S, a: &trd_core::review::ReviewRun) {
+    let mut started = a.clone();
+    started.state = ReviewState::Running;
+    started.guide = None;
+    assert!(store.update_review(&started).await.unwrap());
+    let mut expected = started;
+    expected.guide.clone_from(&a.guide);
+    assert_eq!(store.get_review(a.id).await.unwrap(), Some(expected));
 }
 
 /// Reviews queued in the same second sort by instant, then id.

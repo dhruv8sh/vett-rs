@@ -132,6 +132,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     let reviews = Arc::new(ReviewService::new(
         store.clone(),
         store.clone(),
+        Arc::new(trd_testkit::fakes::FakeGuides::default()),
         forge,
         Arc::new(GitVcs::new("git")),
         Arc::new(ClaudeReviewAgent::new(claude)),
@@ -148,6 +149,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
         .start(StartReview {
             items: vec![(widget.id, 1)],
             effort: Effort::Low,
+            guides: trd_core::services::reviews::GuidePlan::default(),
         })
         .await
         .unwrap()

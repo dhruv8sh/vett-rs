@@ -27,4 +27,4 @@ Overall:
 - verdict "approve" when nothing needs to change, "request_changes" when there are blockers or major issues, otherwise "comment".
 - summary: a short plain-text overview of the change and your assessment, including any issues you could not anchor.
 
-Respond only with the structured result described by the provided JSON schema.
+{guide_section}Respond only with the structured result described by the provided JSON schema.

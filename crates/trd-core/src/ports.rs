@@ -13,7 +13,8 @@ use crate::forge::{Issue, ListQuery, PullRequest};
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
 use crate::review::{
-    FetchedPr, PostReview, ReviewRequest, ReviewRun, ReviewSpec, ReviewState, StartedReview,
+    FetchedPr, GuideCandidate, GuideChoice, PostReview, ReviewGuide, ReviewRequest, ReviewRun,
+    ReviewSpec, ReviewState, StartedReview,
 };
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
@@ -42,6 +43,33 @@ pub trait Store: Send + Sync {
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError>;
     /// Events with `seq > after_seq`, oldest first, at most `limit`.
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError>;
+    /// The review guide choice remembered for `project`; `None` when nothing is.
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<GuideChoice>, PortError>;
+    /// Remembers `choice` for `project`, replacing any earlier one, or forgets it (`None`).
+    /// `NotFound` when the project does not exist. Deleting the project forgets it too.
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&GuideChoice>,
+    ) -> Result<(), PortError>;
+}
+
+/// Review guides in a project's own clone (its registered root, never a pull request
+/// checkout).
+#[async_trait]
+pub trait GuideFiles: Send + Sync {
+    /// Guides found under `root`: `.claude/agents/*review*.md` (file name matched
+    /// case-insensitively) and `.trd/prompts/review.md`, sorted by path. Only regular files
+    /// inside `root` count.
+    async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError>;
+    /// Reads the guide at `path`, relative to `root` or absolute. `Invalid` when it resolves
+    /// (symlinks followed) outside `root`, is not a regular file, is larger than
+    /// `MAX_GUIDE_BYTES` or is not UTF-8; `NotFound` when it does not exist. The returned
+    /// path is relative to `root`.
+    async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError>;
 }
 
 #[async_trait]

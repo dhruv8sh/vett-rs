@@ -145,3 +145,56 @@ fn review_params_round_trip_and_default() {
     .unwrap();
     assert_eq!(status.reviews_drafted, 0);
 }
+
+#[test]
+fn guide_selection_is_a_word_or_a_path() {
+    use trd_api::{GuideChoiceDto, GuideSelectionDto, StartReviewsRequest};
+    let parse = |v: serde_json::Value| serde_json::from_value::<GuideSelectionDto>(v);
+    assert_eq!(
+        parse(serde_json::json!("default")).unwrap(),
+        GuideSelectionDto::Default
+    );
+    assert_eq!(
+        parse(serde_json::json!("none")).unwrap(),
+        GuideSelectionDto::None
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "path": "a.md" })).unwrap(),
+        GuideSelectionDto::Path("a.md".into())
+    );
+    let e = parse(serde_json::json!("always")).unwrap_err().to_string();
+    assert!(e.contains("not a guide selection"), "{e}");
+    assert_eq!(
+        serde_json::to_value(GuideSelectionDto::Path("a.md".into())).unwrap(),
+        serde_json::json!({ "path": "a.md" })
+    );
+
+    // Absent means "default"; the default is not serialized, so old daemons accept it.
+    let req: StartReviewsRequest =
+        serde_json::from_value(serde_json::json!({ "prs": [] })).unwrap();
+    assert_eq!(req.guide, GuideSelectionDto::Default);
+    assert!(req.guides.is_empty());
+    let body = serde_json::to_value(&req).unwrap();
+    assert!(
+        body.get("guide").is_none() && body.get("guides").is_none(),
+        "{body}"
+    );
+    let req: StartReviewsRequest = serde_json::from_value(
+        serde_json::json!({ "guide": "none", "guides": { "widget": { "path": "g.md" } } }),
+    )
+    .unwrap();
+    assert_eq!(req.guide, GuideSelectionDto::None);
+    assert_eq!(req.guides["widget"], GuideSelectionDto::Path("g.md".into()));
+
+    assert_eq!(
+        serde_json::to_value(GuideChoiceDto::Always {
+            path: "a.md".into()
+        })
+        .unwrap(),
+        serde_json::json!({ "mode": "always", "path": "a.md" })
+    );
+    assert_eq!(
+        serde_json::from_value::<GuideChoiceDto>(serde_json::json!({ "mode": "never" })).unwrap(),
+        GuideChoiceDto::Never
+    );
+}

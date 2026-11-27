@@ -129,6 +129,7 @@ impl AppState {
         let reviews = Arc::new(ReviewService::new(
             ports.reviews.clone(),
             ports.store.clone(),
+            Arc::new(crate::guides::FsGuides),
             ports.forge.clone(),
             ports.vcs.clone(),
             Arc::new(LocatedAgent(ports.agent.clone())),

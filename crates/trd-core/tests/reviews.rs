@@ -10,14 +10,15 @@ use trd_core::ids::{ProjectId, ReviewId};
 use trd_core::ports::{Clock, ReviewStore, Store, Vcs};
 use trd_core::project::Project;
 use trd_core::review::{
-    DraftComment, Effort, PostComment, ReviewDraft, ReviewOutcome, ReviewRun, ReviewSpec,
-    ReviewState, Severity, Side, Verdict,
+    DraftComment, Effort, GuideCandidate, GuideChoice, GuideSelection, PostComment, ReviewDraft,
+    ReviewGuide, ReviewOutcome, ReviewRun, ReviewSpec, ReviewState, Severity, Side, Verdict,
 };
 use trd_core::services::events::EventLog;
-use trd_core::services::reviews::{Pumped, ReviewPaths, ReviewService, StartReview};
+use trd_core::services::reviews::{GuidePlan, Pumped, ReviewPaths, ReviewService, StartReview};
 use trd_testkit::builders::{project, review_request, review_run, slug};
 use trd_testkit::fakes::{
-    FakeForge, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
+    FakeForge, FakeGuides, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher,
+    SeqIds,
 };
 
 const ROOT: &str = "/src/widget";
@@ -70,6 +71,7 @@ struct H {
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
     agent: Arc<FakeReviewAgent>,
+    guides: Arc<FakeGuides>,
     clock: Arc<FixedClock>,
     publisher: Arc<RecordingPublisher>,
     reviews: Arc<ReviewService>,
@@ -98,9 +100,11 @@ async fn harness(max: usize) -> H {
         fail_posted: Mutex::new(0),
         inserts_left: Mutex::new(None),
     });
+    let guides = Arc::new(FakeGuides::default());
     let reviews = Arc::new(ReviewService::new(
         flaky.clone(),
         store.clone(),
+        guides.clone(),
         forge.clone(),
         vcs.clone(),
         agent.clone(),
@@ -119,6 +123,7 @@ async fn harness(max: usize) -> H {
         forge,
         vcs,
         agent,
+        guides,
         clock,
         publisher,
         reviews,
@@ -141,6 +146,7 @@ impl H {
             .start(StartReview {
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 effort: Effort::High,
+                guides: GuidePlan::default(),
             })
             .await
     }
@@ -270,6 +276,7 @@ async fn start_refuses_unknown_prs_and_projects() {
         .start(StartReview {
             items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
             effort: Effort::Low,
+            guides: GuidePlan::default(),
         })
         .await
         .unwrap_err();
@@ -765,7 +772,12 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
 
     let old = h
         .reviews
-        .start_pending(None, Some(Duration::from_secs(4 * 3600)), Effort::Low)
+        .start_pending(
+            None,
+            Some(Duration::from_secs(4 * 3600)),
+            Effort::Low,
+            &GuidePlan::default(),
+        )
         .await
         .unwrap();
     assert_eq!(old.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1]);
@@ -773,7 +785,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
 
     let all = h
         .reviews
-        .start_pending(Some(h.widget.id), None, Effort::Low)
+        .start_pending(Some(h.widget.id), None, Effort::Low, &GuidePlan::default())
         .await
         .unwrap();
     assert_eq!(all.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1, 2]);
@@ -782,7 +794,12 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
 
     let none = h
         .reviews
-        .start_pending(None, Some(Duration::from_secs(365 * 86_400)), Effort::Low)
+        .start_pending(
+            None,
+            Some(Duration::from_secs(365 * 86_400)),
+            Effort::Low,
+            &GuidePlan::default(),
+        )
         .await
         .unwrap();
     assert_eq!(none, Vec::<ReviewRun>::new());
@@ -1078,4 +1095,231 @@ async fn a_slow_agent_start_does_not_block_the_service_and_honours_a_cancel() {
     assert_eq!(run.state, ReviewState::Cancelled);
     assert_eq!(run.reason.as_deref(), Some("stop"));
     assert_eq!(h.agent.running(), Vec::<String>::new());
+}
+
+// ---- review guides ----
+
+const GUIDE: &str = ".claude/agents/pr-reviewer.md";
+const GUIDE_TEXT: &str = "---\nname: pr-reviewer\ntools: Bash\n---\n# Standards\nBe strict.\n";
+
+impl H {
+    async fn start_with(&self, numbers: &[u64], guides: GuidePlan) -> CoreResult<Vec<ReviewRun>> {
+        self.reviews
+            .start(StartReview {
+                items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
+                effort: Effort::High,
+                guides,
+            })
+            .await
+    }
+}
+
+fn path(p: &str) -> GuidePlan {
+    GuidePlan::all(GuideSelection::Path(p.into()))
+}
+
+#[tokio::test]
+async fn a_guide_is_snapshotted_with_the_run_and_given_to_the_agent_without_frontmatter() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.request(7, "2026-11-26T08:00:00Z");
+    let run = h.start_with(&[7], path(GUIDE)).await.unwrap().remove(0);
+    let stored = h.get(&run).await;
+    assert_eq!(
+        stored.guide,
+        Some(ReviewGuide {
+            path: GUIDE.into(),
+            content: GUIDE_TEXT.into()
+        })
+    );
+    // Changing the file later does not change the run.
+    h.guides.add(ROOT, GUIDE, "changed");
+    let tasks: Vec<_> = pump(&h).await.into_iter().map(tokio::spawn).collect();
+    until(|| !h.agent.running().is_empty()).await;
+    let spec = h.agent.started().remove(0);
+    assert_eq!(
+        spec.guide,
+        Some(ReviewGuide {
+            path: GUIDE.into(),
+            content: "# Standards\nBe strict.\n".into()
+        })
+    );
+    h.agent.finish(&url(7), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn default_uses_the_remembered_guide_none_uses_none() {
+    let h = harness(2).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    h.request(3, "2026-11-26T08:00:00Z");
+    // Nothing remembered: no guide.
+    let run = h
+        .start_with(&[1], GuidePlan::default())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(run.guide, None);
+
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Always(GUIDE.into()))
+        .await
+        .unwrap();
+    let run = h
+        .start_with(&[2], GuidePlan::default())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(run.guide.unwrap().path, GUIDE);
+    let run = h
+        .start_with(&[3], GuidePlan::all(GuideSelection::None))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(run.guide, None);
+
+    // A remembered guide that is gone fails the start with a hint, queueing nothing.
+    h.guides.remove(ROOT, GUIDE);
+    h.request(4, "2026-11-26T08:00:00Z");
+    let Err(CoreError::Port(e)) = h.start_with(&[4], GuidePlan::default()).await else {
+        panic!("expected a port error");
+    };
+    assert_eq!(e.kind, PortErrorKind::NotFound);
+    assert!(e.message.contains("widget"), "{e}");
+    assert!(e.hint.unwrap().contains("trd review guide"));
+    assert_eq!(h.reviews.list(&[], 10).await.unwrap().len(), 3);
+
+    // `Never` is no guide.
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Never)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.start_with(&[4], GuidePlan::default()).await.unwrap()[0].guide,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_deduplicated_start_keeps_the_original_guide() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.guides.add(ROOT, ".trd/prompts/review.md", "other");
+    h.request(7, "2026-11-26T08:00:00Z");
+    let first = h.start_with(&[7], path(GUIDE)).await.unwrap().remove(0);
+    let again = h
+        .start_with(&[7], path(".trd/prompts/review.md"))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.guide.unwrap().path, GUIDE);
+    let none = h
+        .start_with(&[7], GuidePlan::all(GuideSelection::None))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(none.id, first.id);
+    assert_eq!(none.guide.unwrap().path, GUIDE);
+}
+
+#[tokio::test]
+async fn a_path_missing_in_one_project_fails_the_whole_start() {
+    let h = harness(2).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.forge
+        .add_review_request(review_request("acme/gadget", 5, "2026-11-26T08:00:00Z"));
+    let err = h
+        .reviews
+        .start(StartReview {
+            items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
+            effort: Effort::Low,
+            guides: path(GUIDE),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("gadget"), "{err}");
+    assert_eq!(h.reviews.list(&[], 10).await.unwrap(), vec![]);
+
+    // A per-project override fixes it.
+    let mut plan = path(GUIDE);
+    plan.projects.insert(h.gadget.id, GuideSelection::None);
+    let runs = h
+        .reviews
+        .start(StartReview {
+            items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
+            effort: Effort::Low,
+            guides: plan,
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs[0].guide.as_ref().unwrap().path, GUIDE);
+    assert_eq!(runs[1].guide, None);
+}
+
+#[tokio::test]
+async fn start_pending_reads_guides_per_project() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.request(1, "2026-11-26T08:00:00Z");
+    let runs = h
+        .reviews
+        .start_pending(None, None, Effort::Low, &path(GUIDE))
+        .await
+        .unwrap();
+    assert_eq!(runs[0].guide.as_ref().unwrap().path, GUIDE);
+}
+
+#[tokio::test]
+async fn remembered_choices_are_validated_listed_and_forgotten() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.guides.add(ROOT, "docs/notes.md", "not a candidate");
+    let info = h.reviews.guides(h.widget.id).await.unwrap();
+    assert_eq!(info.project.name, "widget");
+    assert_eq!(
+        info.candidates,
+        vec![GuideCandidate {
+            path: GUIDE.into(),
+            size: GUIDE_TEXT.len() as u64
+        }]
+    );
+    assert_eq!(info.remembered, None);
+
+    let err = h
+        .reviews
+        .remember_guide(h.widget.id, GuideChoice::Always("nope.md".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Port(ref e) if e.kind == PortErrorKind::NotFound));
+    assert_eq!(
+        h.store.review_guide_choice(h.widget.id).await.unwrap(),
+        None
+    );
+
+    // Stored relative to the root, whichever way it was named.
+    let info = h
+        .reviews
+        .remember_guide(
+            h.widget.id,
+            GuideChoice::Always(format!("{ROOT}/docs/notes.md")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        info.remembered,
+        Some(GuideChoice::Always("docs/notes.md".into()))
+    );
+    let info = h.reviews.forget_guide(h.widget.id).await.unwrap();
+    assert_eq!(info.remembered, None);
+    let missing = ProjectId(uuid::Uuid::from_u128(99));
+    assert!(matches!(
+        h.reviews.guides(missing).await,
+        Err(CoreError::NotFound { .. })
+    ));
 }

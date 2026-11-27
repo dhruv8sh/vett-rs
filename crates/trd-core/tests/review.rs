@@ -205,3 +205,29 @@ fn fail_and_cancel_record_reasons() {
         "a discarded draft is kept for reference"
     );
 }
+
+#[test]
+fn frontmatter_is_stripped() {
+    use trd_core::review::strip_frontmatter;
+    let agent = "---\nname: pr-reviewer\ntools: Bash, Read\nmodel: opus\n---\n\n# Standards\n- a\n";
+    assert_eq!(strip_frontmatter(agent), "# Standards\n- a\n");
+    assert_eq!(strip_frontmatter("---\r\nx: 1\r\n---\r\nbody"), "body");
+    assert_eq!(strip_frontmatter("\u{feff}---\nx: 1\n---\nbody"), "body");
+    assert_eq!(strip_frontmatter("---\n---\nbody"), "body");
+    assert_eq!(strip_frontmatter("---\nx: 1\n---"), "");
+    // Not frontmatter: unchanged.
+    for text in [
+        "# Title\n---\nx\n---\n",
+        "---\nunterminated: yes\n",
+        "--- \nx\n---\n",
+        "",
+        "body --- body",
+    ] {
+        assert_eq!(strip_frontmatter(text), text);
+    }
+    // Only the first block goes; a later `---` rule stays.
+    assert_eq!(
+        strip_frontmatter("---\na: 1\n---\nx\n---\ny\n"),
+        "x\n---\ny\n"
+    );
+}

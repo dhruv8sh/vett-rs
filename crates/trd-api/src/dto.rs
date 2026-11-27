@@ -417,6 +417,102 @@ pub struct ReviewDto {
     pub log: String,
     /// Set once drafted (kept when a drafted review is cancelled, i.e. discarded).
     pub draft: Option<ReviewDraftDto>,
+    /// The review guide the agent was given, as read when the review was started.
+    #[serde(default)]
+    pub guide: Option<ReviewGuideDto>,
+}
+
+/// A review guide given to a review run (its content stays in the daemon).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewGuideDto {
+    /// Relative to the project root.
+    pub path: String,
+    /// Bytes, as read when the review was started.
+    pub size: u64,
+}
+
+/// A review guide file found in a project's clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideCandidateDto {
+    /// Relative to the project root.
+    pub path: String,
+    pub size: u64,
+}
+
+/// A project's remembered review guide choice: `{"mode": "always", "path": ...}` or
+/// `{"mode": "never"}` (no guide, and do not ask again). Body of
+/// `PUT /v1/projects/{project}/review-guide`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GuideChoiceDto {
+    Always {
+        /// Relative to the project root (or absolute inside it, when setting).
+        path: String,
+    },
+    Never,
+}
+
+/// `GET /v1/projects/{project}/review-guides` (also the answer to setting or forgetting the
+/// remembered choice).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewGuidesDto {
+    /// Project name.
+    pub project: String,
+    pub project_id: String,
+    /// `.claude/agents/*review*.md` and `.trd/prompts/review.md` found in the project's
+    /// clone, by path.
+    pub candidates: Vec<GuideCandidateDto>,
+    /// `null` when nothing is remembered (clients ask).
+    pub remembered: Option<GuideChoiceDto>,
+}
+
+/// Which review guide a start uses for a project: `"default"` (the project's remembered
+/// `always` guide, if any, else none), `"none"`, or `{"path": "..."}` (relative to the
+/// project root, or absolute inside it).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "GuideSelectionWire", into = "GuideSelectionWire")]
+pub enum GuideSelectionDto {
+    #[default]
+    Default,
+    None,
+    Path(String),
+}
+
+impl GuideSelectionDto {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum GuideSelectionWire {
+    Word(String),
+    Path { path: String },
+}
+
+impl TryFrom<GuideSelectionWire> for GuideSelectionDto {
+    type Error = String;
+    fn try_from(w: GuideSelectionWire) -> Result<Self, String> {
+        match w {
+            GuideSelectionWire::Word(w) if w == "default" => Ok(Self::Default),
+            GuideSelectionWire::Word(w) if w == "none" => Ok(Self::None),
+            GuideSelectionWire::Word(w) => Err(format!(
+                "`{w}` is not a guide selection (expected \"default\", \"none\" or {{\"path\": ...}})"
+            )),
+            GuideSelectionWire::Path { path } => Ok(Self::Path(path)),
+        }
+    }
+}
+
+impl From<GuideSelectionDto> for GuideSelectionWire {
+    fn from(s: GuideSelectionDto) -> Self {
+        match s {
+            GuideSelectionDto::Default => Self::Word("default".to_string()),
+            GuideSelectionDto::None => Self::Word("none".to_string()),
+            GuideSelectionDto::Path(path) => Self::Path { path },
+        }
+    }
 }
 
 /// The newest review run of a review request's current head.
@@ -481,6 +577,15 @@ pub struct StartReviewsRequest {
     /// `low`, `medium` (default), `high` or `xhigh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The review guide of every project started (default `"default"`). A `{"path"}` is
+    /// read from each project it applies to; one that lacks it fails the whole start
+    /// (nothing is queued). A run deduplicated to an existing one keeps that run's guide.
+    #[serde(default, skip_serializing_if = "GuideSelectionDto::is_default")]
+    pub guide: GuideSelectionDto,
+    /// Per-project overrides of `guide`, keyed by project name, id, root path or
+    /// `owner/name` repository.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub guides: std::collections::BTreeMap<String, GuideSelectionDto>,
 }
 
 fn default_review_limit() -> u32 {

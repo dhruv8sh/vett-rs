@@ -1778,3 +1778,223 @@ async fn client_review_methods_work_against_the_daemon() {
     let err = client.cancel_review(&key, None).await.unwrap_err();
     assert_eq!(err.body().code, trd_api::ErrorCode::Refused);
 }
+
+// ---- review guides ----
+
+/// A project whose root is a real directory holding review guides.
+async fn guided(h: &Harness) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("widget");
+    std::fs::create_dir_all(root.join(".claude/agents")).unwrap();
+    std::fs::write(
+        root.join(".claude/agents/pr-reviewer.md"),
+        "---\nname: pr-reviewer\n---\n# Standards\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".trd/prompts")).unwrap();
+    std::fs::write(root.join(".trd/prompts/review.md"), "trd guide").unwrap();
+    std::fs::write(dir.path().join("outside.md"), "secret").unwrap();
+    let root_str = root.to_str().unwrap();
+    h.register(root_str, "acme/widget").await;
+    h.forge
+        .add_review_request(review_request("acme/widget", 7, "2026-11-20T00:00:00Z"));
+    h.forge
+        .add_review_request(review_request("acme/widget", 8, "2026-11-20T00:00:00Z"));
+    h.vcs.set_pr_head(root_str, 7, "head-7");
+    h.vcs.set_pr_head(root_str, 8, "head-8");
+    (dir, root)
+}
+
+#[tokio::test]
+async fn review_guides_are_listed_remembered_and_forgotten() {
+    let h = harness();
+    let (_dir, _root) = guided(&h).await;
+    let (status, info) = call(&h.app, "GET", "/v1/projects/widget/review-guides", None).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["project"], "widget");
+    assert_eq!(
+        info["candidates"],
+        json!([
+            { "path": ".claude/agents/pr-reviewer.md", "size": 38 },
+            { "path": ".trd/prompts/review.md", "size": 9 },
+        ])
+    );
+    assert!(info["remembered"].is_null());
+
+    let put = |body: Value| {
+        call(
+            &h.app,
+            "PUT",
+            "/v1/projects/widget/review-guide",
+            Some(body),
+        )
+    };
+    let (status, info) = put(json!({ "mode": "always", "path": "./.trd/prompts/review.md" })).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(
+        info["remembered"],
+        json!({ "mode": "always", "path": ".trd/prompts/review.md" })
+    );
+    // The slug selects the project too.
+    let (_, info) = call(
+        &h.app,
+        "GET",
+        "/v1/projects/acme%2Fwidget/review-guides",
+        None,
+    )
+    .await;
+    assert_eq!(info["remembered"]["mode"], "always");
+
+    for (body, want) in [
+        (
+            json!({ "mode": "always", "path": "../outside.md" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "mode": "always", "path": "nope.md" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "mode": "always", "path": ".claude" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({ "mode": "sometimes" }), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, err) = put(body.clone()).await;
+        assert_eq!(status, want, "{body} -> {err}");
+    }
+    let (_, info) = call(&h.app, "GET", "/v1/projects/widget/review-guides", None).await;
+    assert_eq!(
+        info["remembered"]["path"], ".trd/prompts/review.md",
+        "unchanged"
+    );
+
+    let (status, info) = put(json!({ "mode": "never" })).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["remembered"], json!({ "mode": "never" }));
+    let (status, info) = call(&h.app, "DELETE", "/v1/projects/widget/review-guide", None).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert!(info["remembered"].is_null());
+
+    let (status, _) = call(&h.app, "GET", "/v1/projects/gizmo/review-guides", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reviews_start_with_the_default_none_or_a_path_guide() {
+    let h = harness();
+    let (_dir, _root) = guided(&h).await;
+    for n in 9..=11 {
+        h.forge
+            .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
+    }
+    // Nothing remembered: default is no guide.
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 7 }] }))
+        .await;
+    assert!(run["guide"].is_null(), "{run}");
+    let agent = h.agent.clone();
+    wait_until(|| !agent.running().is_empty(), "the agent to start").await;
+    assert_eq!(h.agent.started()[0].guide, None);
+    h.agent.finish(PR7, ReviewOutcome::Drafted(draft()));
+
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/review-guide",
+        Some(json!({ "mode": "always", "path": ".claude/agents/pr-reviewer.md" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 8 }] }))
+        .await;
+    assert_eq!(
+        run["guide"],
+        json!({ "path": ".claude/agents/pr-reviewer.md", "size": 38 })
+    );
+    // The agent gets it without the frontmatter.
+    let id = run["id"].as_str().unwrap().to_string();
+    let agent = h.agent.clone();
+    wait_until(|| agent.started().len() == 2, "the second review to start").await;
+    let spec = h.agent.started().remove(1);
+    assert_eq!(spec.guide.unwrap().content, "# Standards\n");
+    let (_, shown) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
+    assert_eq!(shown["guide"]["path"], ".claude/agents/pr-reviewer.md");
+    let (_, listed) = call(&h.app, "GET", "/v1/reviews", None).await;
+    assert_eq!(listed[0]["guide"]["size"], 38);
+
+    // "none" overrides the remembered guide; a per-project path overrides "none".
+    let run = h
+        .start_review(json!({ "prs": [{ "project": "widget", "number": 9 }], "guide": "none" }))
+        .await;
+    assert!(run["guide"].is_null(), "{run}");
+    let run = h
+        .start_review(json!({
+            "prs": [{ "project": "widget", "number": 10 }],
+            "guide": "none",
+            "guides": { "acme/widget": { "path": ".trd/prompts/review.md" } },
+        }))
+        .await;
+    assert_eq!(run["guide"]["path"], ".trd/prompts/review.md");
+
+    // A path that cannot be read fails the start: escaping, missing.
+    for (guide, want) in [
+        (
+            json!({ "path": "../outside.md" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({ "path": "missing.md" }), StatusCode::NOT_FOUND),
+        (json!("sometimes"), StatusCode::BAD_REQUEST),
+    ] {
+        let body = json!({ "prs": [{ "project": "widget", "number": 11 }], "guide": guide });
+        let (status, err) = call(&h.app, "POST", "/v1/reviews/start", Some(body.clone())).await;
+        assert_eq!(status, want, "{body} -> {err}");
+    }
+    let (_, listed) = call(&h.app, "GET", "/v1/reviews?limit=50", None).await;
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        4,
+        "nothing queued for #11"
+    );
+}
+
+#[tokio::test]
+async fn client_review_guide_methods_work_against_the_daemon() {
+    let h = harness();
+    let (_dir, root) = guided(&h).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = trd_client::Client::new(serve_on_socket(&h, dir.path()));
+    let root = root.to_str().unwrap();
+
+    let info = client.review_guides(root).await.unwrap();
+    assert_eq!(info.candidates.len(), 2);
+    assert_eq!(info.remembered, None);
+    let info = client
+        .set_review_guide(
+            "acme/widget",
+            &trd_api::GuideChoiceDto::Always {
+                path: format!("{root}/.trd/prompts/review.md"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        info.remembered,
+        Some(trd_api::GuideChoiceDto::Always {
+            path: ".trd/prompts/review.md".into()
+        })
+    );
+    let err = client
+        .set_review_guide(
+            "widget",
+            &trd_api::GuideChoiceDto::Always {
+                path: "nope.md".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.body().code, trd_api::ErrorCode::NotFound);
+    let info = client.forget_review_guide("widget").await.unwrap();
+    assert_eq!(info.remembered, None);
+}

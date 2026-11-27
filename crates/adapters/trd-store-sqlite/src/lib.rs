@@ -14,7 +14,7 @@ use trd_core::event::{Event, EventKind, NewEvent};
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
 use trd_core::project::{Project, RepoSlug};
-use trd_core::review::{Effort, ReviewDraft, ReviewRun, ReviewState};
+use trd_core::review::{Effort, GuideChoice, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
 use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
 
 const MIGRATIONS: &[&str] = &[
@@ -94,6 +94,15 @@ CREATE TABLE reviews (
     posted_at   TEXT
 );
 CREATE INDEX reviews_by_state ON reviews (state, queued_at);
+",
+    r"
+CREATE TABLE project_settings (
+    project_id        TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    review_guide_mode TEXT NOT NULL,
+    review_guide_path TEXT
+);
+ALTER TABLE reviews ADD COLUMN guide_path TEXT;
+ALTER TABLE reviews ADD COLUMN guide_content TEXT;
 ",
 ];
 
@@ -305,11 +314,79 @@ impl Store for SqliteStore {
                     "the project still has tasks",
                 ));
             }
+            // `project_settings` rows go with it (ON DELETE CASCADE).
             Ok(
                 c.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])
                     .map_err(|e| sql_err(&e))?
                     > 0,
             )
+        })
+        .await
+    }
+
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<GuideChoice>, PortError> {
+        self.call(move |c| {
+            let row: Option<(String, Option<String>)> = c
+                .query_row(
+                    "SELECT review_guide_mode, review_guide_path FROM project_settings \
+                     WHERE project_id = ?1",
+                    [project.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            match row {
+                None => Ok(None),
+                Some((mode, path)) => match (mode.as_str(), path) {
+                    ("always", Some(path)) => Ok(Some(GuideChoice::Always(path))),
+                    ("never", _) => Ok(Some(GuideChoice::Never)),
+                    _ => Err(corrupt(format!("review guide mode {mode}"))),
+                },
+            }
+        })
+        .await
+    }
+
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&GuideChoice>,
+    ) -> Result<(), PortError> {
+        let choice = choice.cloned();
+        self.call(move |c| {
+            let id = project.to_string();
+            let exists: bool = c
+                .query_row("SELECT 1 FROM projects WHERE id = ?1", [&id], |_| Ok(()))
+                .optional()
+                .map_err(|e| sql_err(&e))?
+                .is_some();
+            if !exists {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("project {project} not found"),
+                ));
+            }
+            let (mode, path) = match &choice {
+                None => {
+                    c.execute("DELETE FROM project_settings WHERE project_id = ?1", [&id])
+                        .map_err(|e| sql_err(&e))?;
+                    return Ok(());
+                }
+                Some(GuideChoice::Always(path)) => ("always", Some(path.as_str())),
+                Some(GuideChoice::Never) => ("never", None),
+            };
+            c.execute(
+                "INSERT INTO project_settings (project_id, review_guide_mode, review_guide_path) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (project_id) DO UPDATE SET \
+                 review_guide_mode = excluded.review_guide_mode, \
+                 review_guide_path = excluded.review_guide_path",
+                params![id, mode, path],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
         })
         .await
     }
@@ -698,7 +775,7 @@ impl BuildStore for SqliteStore {
 
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
-                              finished_at, posted_at";
+                              finished_at, posted_at, guide_path, guide_content";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -718,6 +795,8 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let started_at: Option<String> = row.get(14)?;
     let finished_at: Option<String> = row.get(15)?;
     let posted_at: Option<String> = row.get(16)?;
+    let guide_path: Option<String> = row.get(17)?;
+    let guide_content: Option<String> = row.get(18)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -741,6 +820,11 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
             started_at: opt_ts(started_at)?,
             finished_at: opt_ts(finished_at)?,
             posted_at: opt_ts(posted_at)?,
+            guide: match (guide_path, guide_content) {
+                (Some(path), Some(content)) => Some(ReviewGuide { path, content }),
+                (None, None) => None,
+                _ => return Err(corrupt("a review guide without its path or content")),
+            },
         })
     })())
 }
@@ -763,7 +847,8 @@ impl ReviewStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
-                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+                     ?18, ?19)"
                 ),
                 params![
                     r.id.to_string(),
@@ -784,6 +869,8 @@ impl ReviewStore for SqliteStore {
                     r.started_at.map(build_ts),
                     r.finished_at.map(build_ts),
                     r.posted_at.map(build_ts),
+                    r.guide.as_ref().map(|g| g.path.as_str()),
+                    r.guide.as_ref().map(|g| g.content.as_str()),
                 ],
             )
             .map_err(|e| sql_err(&e))?;

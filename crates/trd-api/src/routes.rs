@@ -24,6 +24,21 @@ pub fn project(selector: &str) -> String {
     )
 }
 
+/// axum route pattern; build concrete paths with [`review_guides`].
+pub const REVIEW_GUIDES: &str = "/v1/projects/{selector}/review-guides";
+/// axum route pattern; build concrete paths with [`review_guide`].
+pub const REVIEW_GUIDE: &str = "/v1/projects/{selector}/review-guide";
+
+/// The review guides of a project: candidates and the remembered choice.
+pub fn review_guides(selector: &str) -> String {
+    format!("{}/review-guides", project(selector))
+}
+
+/// A project's remembered review guide choice (`PUT` sets, `DELETE` forgets).
+pub fn review_guide(selector: &str) -> String {
+    format!("{}/review-guide", project(selector))
+}
+
 pub const TASKS: &str = "/v1/tasks";
 /// axum route pattern; build concrete paths with [`task`].
 pub const TASK: &str = "/v1/tasks/{key}";

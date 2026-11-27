@@ -4,14 +4,15 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use trd_api::{
-    CancelReviewReq, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto, ReviewListParams,
-    ReviewLogDto, ReviewLogParams, ReviewRequestDto, ReviewRequestsParams, StartReviewsRequest,
+    CancelReviewReq, GuideChoiceDto, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto,
+    ReviewGuidesDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewRequestDto,
+    ReviewRequestsParams, StartReviewsRequest,
 };
 use trd_core::error::CoreError;
 use trd_core::ids::ProjectId;
 use trd_core::project::Project;
 use trd_core::review::{Effort, ReviewRun, ReviewState};
-use trd_core::services::reviews::StartReview;
+use trd_core::services::reviews::{GuidePlan, StartReview};
 
 use super::builds::{DEFAULT_CHUNK, MAX_CHUNK, MIN_CHUNK, decode_chunk, read_from};
 use crate::convert;
@@ -66,6 +67,13 @@ pub async fn start(
     }
     // A missing agent fails the request rather than every review it would queue.
     s.agent.locate()?;
+    let mut guides = GuidePlan::all(convert::guide_selection(req.guide));
+    for (selector, selection) in req.guides {
+        let project = find_project(&s, &selector).await?;
+        guides
+            .projects
+            .insert(project.id, convert::guide_selection(selection));
+    }
     let runs = if req.pending {
         let project = match req.project.as_deref() {
             Some(selector) => Some(find_project(&s, selector).await?.id),
@@ -76,6 +84,7 @@ pub async fn start(
                 project,
                 req.older_than_secs.map(Duration::from_secs),
                 effort,
+                &guides,
             )
             .await?
     } else {
@@ -83,10 +92,51 @@ pub async fn start(
         for pr in &req.prs {
             items.push((find_project(&s, &pr.project).await?.id, pr.number));
         }
-        s.reviews.start(StartReview { items, effort }).await?
+        s.reviews
+            .start(StartReview {
+                items,
+                effort,
+                guides,
+            })
+            .await?
     };
     s.pump_reviews();
     dtos(&s, &runs).await.map(Json)
+}
+
+/// `GET /v1/projects/{selector}/review-guides`.
+pub async fn guides(
+    State(s): State<AppState>,
+    UrlPath(selector): UrlPath<String>,
+) -> Result<Json<ReviewGuidesDto>, ApiError> {
+    let project = find_project(&s, &selector).await?;
+    Ok(Json(convert::guides(&s.reviews.guides(project.id).await?)))
+}
+
+/// `PUT /v1/projects/{selector}/review-guide`: an `always` path is validated (it must be a
+/// readable guide in the project's clone) and stored relative to the project root.
+pub async fn set_guide(
+    State(s): State<AppState>,
+    UrlPath(selector): UrlPath<String>,
+    ApiJson(choice): ApiJson<GuideChoiceDto>,
+) -> Result<Json<ReviewGuidesDto>, ApiError> {
+    let project = find_project(&s, &selector).await?;
+    let info = s
+        .reviews
+        .remember_guide(project.id, convert::guide_choice_from(choice))
+        .await?;
+    Ok(Json(convert::guides(&info)))
+}
+
+/// `DELETE /v1/projects/{selector}/review-guide`: the next start asks again.
+pub async fn forget_guide(
+    State(s): State<AppState>,
+    UrlPath(selector): UrlPath<String>,
+) -> Result<Json<ReviewGuidesDto>, ApiError> {
+    let project = find_project(&s, &selector).await?;
+    Ok(Json(convert::guides(
+        &s.reviews.forget_guide(project.id).await?,
+    )))
 }
 
 pub async fn list(

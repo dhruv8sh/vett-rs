@@ -16,6 +16,7 @@ fn spec(url: &str) -> ReviewSpec {
         pr_url: url.into(),
         effort: Effort::Low,
         log: PathBuf::from("/l"),
+        guide: None,
     }
 }
 

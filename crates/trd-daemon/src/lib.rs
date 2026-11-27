@@ -6,6 +6,7 @@ pub mod config;
 mod convert;
 mod error;
 mod extract;
+pub mod guides;
 pub mod listener;
 pub mod lock;
 mod routes;

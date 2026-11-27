@@ -151,6 +151,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         posted_at: None,
         log: String::new(),
         draft: None,
+        guide: None,
     }
 }
 

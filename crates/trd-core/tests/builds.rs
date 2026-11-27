@@ -51,6 +51,19 @@ impl Store for FlakyEvents {
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.inner.events_since(after_seq, limit).await
     }
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<trd_core::review::GuideChoice>, PortError> {
+        self.inner.review_guide_choice(project).await
+    }
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&trd_core::review::GuideChoice>,
+    ) -> Result<(), PortError> {
+        self.inner.set_review_guide_choice(project, choice).await
+    }
 }
 
 /// Build store whose `update_build` fails once for each listed target state.

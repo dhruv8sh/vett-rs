@@ -12,13 +12,13 @@ use trd_core::event::{Event, NewEvent};
 use trd_core::forge::{Issue, ListQuery, PullRequest};
 use trd_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use trd_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, Publisher, ReviewAgent, ReviewStore, Store,
-    SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, Forge, GuideFiles, IdGen, Publisher, ReviewAgent, ReviewStore,
+    Store, SystemLoad, TaskStore, Vcs,
 };
 use trd_core::project::{Project, RepoSlug};
 use trd_core::review::{
-    FetchedPr, PostReview, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
-    StartedReview,
+    FetchedPr, GuideCandidate, GuideChoice, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest,
+    ReviewRun, ReviewSpec, ReviewState, StartedReview,
 };
 use trd_core::task::Task;
 use trd_core::vcs::{RepoInfo, WorktreeEntry};
@@ -82,6 +82,7 @@ pub struct MemStore {
     tasks: Mutex<Vec<Task>>,
     builds: Mutex<Vec<BuildJob>>,
     reviews: Mutex<Vec<ReviewRun>>,
+    guide_choices: Mutex<HashMap<ProjectId, GuideChoice>>,
 }
 
 #[async_trait]
@@ -179,7 +180,44 @@ impl Store for MemStore {
         let mut projects = self.projects.lock().unwrap();
         let before = projects.len();
         projects.retain(|p| p.id != id);
+        self.guide_choices.lock().unwrap().remove(&id);
         Ok(projects.len() != before)
+    }
+
+    async fn review_guide_choice(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<GuideChoice>, PortError> {
+        Ok(self.guide_choices.lock().unwrap().get(&project).cloned())
+    }
+
+    async fn set_review_guide_choice(
+        &self,
+        project: ProjectId,
+        choice: Option<&GuideChoice>,
+    ) -> Result<(), PortError> {
+        if !self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == project)
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("project {project} not found"),
+            ));
+        }
+        let mut choices = self.guide_choices.lock().unwrap();
+        match choice {
+            Some(choice) => {
+                choices.insert(project, choice.clone());
+            }
+            None => {
+                choices.remove(&project);
+            }
+        }
+        Ok(())
     }
 
     async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
@@ -1074,5 +1112,93 @@ impl ReviewAgent for FakeReviewAgent {
                     .unwrap_or_else(|_| ReviewOutcome::Failed("fake agent dropped".into()))
             }),
         })
+    }
+}
+
+/// Review guides keyed by `(root, relative path)`. `read` accepts a path relative to the root
+/// (a leading `./` is ignored) or absolute under it; anything else is `NotFound`, like a
+/// missing file. Candidates are every guide added under the root whose path matches the real
+/// discovery rule.
+#[derive(Default)]
+pub struct FakeGuides {
+    files: Mutex<Vec<(PathBuf, String, String)>>,
+    fail_next: Mutex<Option<PortError>>,
+}
+
+impl FakeGuides {
+    /// Adds (or replaces) the guide at `path` (relative) in the project at `root`.
+    pub fn add(&self, root: &str, path: &str, content: &str) {
+        let mut files = self.files.lock().unwrap();
+        files.retain(|(r, p, _)| !(r == Path::new(root) && p == path));
+        files.push((PathBuf::from(root), path.to_string(), content.to_string()));
+    }
+
+    pub fn remove(&self, root: &str, path: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .retain(|(r, p, _)| !(r == Path::new(root) && p == path));
+    }
+
+    /// The next `read` fails with this error.
+    pub fn fail_next_read(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+fn is_candidate(path: &str) -> bool {
+    if path == ".trd/prompts/review.md" {
+        return true;
+    }
+    path.strip_prefix(".claude/agents/").is_some_and(|name| {
+        !name.contains('/')
+            && Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && name.to_ascii_lowercase().contains("review")
+    })
+}
+
+#[async_trait]
+impl GuideFiles for FakeGuides {
+    async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
+        let mut out: Vec<GuideCandidate> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, p, _)| r == root && is_candidate(p))
+            .map(|(_, p, c)| GuideCandidate {
+                path: p.clone(),
+                size: c.len() as u64,
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let relative = match Path::new(path).strip_prefix(root) {
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => path.trim_start_matches("./").to_string(),
+        };
+        self.files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, p, _)| r == root && *p == relative)
+            .map(|(_, p, c)| ReviewGuide {
+                path: p.clone(),
+                content: c.clone(),
+            })
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no review guide at `{path}`"),
+                )
+            })
     }
 }

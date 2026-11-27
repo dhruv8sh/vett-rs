@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use hyper::Method;
 use trd_api::{
-    CancelReviewReq, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto, ReviewListParams,
-    ReviewLogDto, ReviewLogParams, ReviewRequestDto, ReviewRequestsParams, StartReviewsRequest,
-    routes,
+    CancelReviewReq, GuideChoiceDto, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto,
+    ReviewGuidesDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewRequestDto,
+    ReviewRequestsParams, StartReviewsRequest, routes,
 };
 
 use crate::{Client, ClientError};
@@ -109,5 +109,26 @@ impl Client {
         params: &ReviewLogParams,
     ) -> Result<ReviewLogDto, ClientError> {
         self.get_query(&routes::review_log(key), params).await
+    }
+
+    /// `GET /v1/projects/{project}/review-guides`: the review guides found in the project's
+    /// clone and its remembered choice.
+    pub async fn review_guides(&self, project: &str) -> Result<ReviewGuidesDto, ClientError> {
+        self.get(&routes::review_guides(project)).await
+    }
+
+    /// `PUT /v1/projects/{project}/review-guide`: remembers `choice` (an `always` path is
+    /// validated by the daemon).
+    pub async fn set_review_guide(
+        &self,
+        project: &str,
+        choice: &GuideChoiceDto,
+    ) -> Result<ReviewGuidesDto, ClientError> {
+        self.put(&routes::review_guide(project), choice).await
+    }
+
+    /// `DELETE /v1/projects/{project}/review-guide`: forgets the remembered choice.
+    pub async fn forget_review_guide(&self, project: &str) -> Result<ReviewGuidesDto, ClientError> {
+        self.delete(&routes::review_guide(project)).await
     }
 }

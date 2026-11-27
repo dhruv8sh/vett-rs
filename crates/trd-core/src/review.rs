@@ -295,6 +295,9 @@ pub struct ReviewRun {
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
     pub posted_at: Option<Timestamp>,
+    /// The review guide given to the agent, as read when the review was started.
+    #[serde(default)]
+    pub guide: Option<ReviewGuide>,
 }
 
 impl ReviewRun {
@@ -427,6 +430,77 @@ pub struct FetchedPr {
     pub base: String,
 }
 
+/// Largest review guide accepted, in bytes.
+pub const MAX_GUIDE_BYTES: u64 = 256 * 1024;
+
+/// A Markdown file from the project's own clone (never from a pull request) whose review
+/// standards, checklists and severity conventions the agent applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewGuide {
+    /// Relative to the project root, `/`-separated.
+    pub path: String,
+    pub content: String,
+}
+
+impl ReviewGuide {
+    /// Size of the content in bytes.
+    pub fn size(&self) -> u64 {
+        self.content.len() as u64
+    }
+}
+
+/// A review guide file found in a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideCandidate {
+    /// Relative to the project root, `/`-separated.
+    pub path: String,
+    pub size: u64,
+}
+
+/// What a project remembers about review guides. Nothing remembered means "ask".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideChoice {
+    /// Use the guide at this path (relative to the project root) for every review.
+    Always(String),
+    /// Use no guide, and do not ask again.
+    Never,
+}
+
+/// Which guide a review start uses for a project.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideSelection {
+    /// The project's remembered `Always` guide, if any; else none.
+    #[default]
+    Default,
+    /// No guide.
+    None,
+    /// The guide at this path (relative to the project root, or absolute inside it).
+    Path(String),
+}
+
+/// `text` without a leading YAML frontmatter block (`---` on the first line up to the next
+/// line that is exactly `---`), and without the blank lines after it. Text without a
+/// complete block is returned unchanged.
+pub fn strip_frontmatter(text: &str) -> &str {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = body
+        .strip_prefix("---\n")
+        .or_else(|| body.strip_prefix("---\r\n"))
+    else {
+        return text;
+    };
+    let mut end = 0;
+    for line in rest.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_end_matches(['\n', '\r']) == "---" {
+            return rest[end..].trim_start_matches(['\n', '\r']);
+        }
+    }
+    text
+}
+
 /// What the review agent is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSpec {
@@ -444,6 +518,9 @@ pub struct ReviewSpec {
     pub effort: Effort,
     /// Where the agent's output stream is appended.
     pub log: PathBuf,
+    /// The project's review guide, trusted (it comes from the user's own clone, never from
+    /// the pull request), with its YAML frontmatter stripped.
+    pub guide: Option<ReviewGuide>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

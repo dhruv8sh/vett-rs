@@ -23,11 +23,12 @@ use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::{ProjectId, ReviewId};
-use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
+use crate::ports::{Clock, Forge, GuideFiles, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
-    Effort, FetchedPr, PostComment, PostReview, ReviewDraft, ReviewOutcome, ReviewRequest,
-    ReviewRun, ReviewSpec, ReviewState, StartedReview,
+    Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, PostComment, PostReview,
+    ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
+    StartedReview, strip_frontmatter,
 };
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
@@ -69,6 +70,38 @@ impl ReviewPaths {
 pub struct StartReview {
     pub items: Vec<(ProjectId, u64)>,
     pub effort: Effort,
+    pub guides: GuidePlan,
+}
+
+/// Which review guide each project of a start uses: `projects` overrides `default`. A
+/// `Path` selection is resolved against every project it applies to; one whose guide cannot
+/// be read fails the whole start before anything is queued.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuidePlan {
+    pub default: GuideSelection,
+    pub projects: HashMap<ProjectId, GuideSelection>,
+}
+
+impl GuidePlan {
+    /// The same selection for every project.
+    pub fn all(selection: GuideSelection) -> Self {
+        Self {
+            default: selection,
+            projects: HashMap::new(),
+        }
+    }
+
+    pub fn for_project(&self, project: ProjectId) -> &GuideSelection {
+        self.projects.get(&project).unwrap_or(&self.default)
+    }
+}
+
+/// A project's review guides: those found in its clone and the remembered choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuideInfo {
+    pub project: Project,
+    pub candidates: Vec<GuideCandidate>,
+    pub remembered: Option<GuideChoice>,
 }
 
 /// What one `pump` round did.
@@ -102,6 +135,7 @@ struct Slot {
 pub struct ReviewService {
     store: Arc<dyn ReviewStore>,
     projects: Arc<dyn Store>,
+    guides: Arc<dyn GuideFiles>,
     forge: Arc<dyn Forge>,
     vcs: Arc<dyn Vcs>,
     agent: Arc<dyn ReviewAgent>,
@@ -130,6 +164,7 @@ impl ReviewService {
     pub fn new(
         store: Arc<dyn ReviewStore>,
         projects: Arc<dyn Store>,
+        guides: Arc<dyn GuideFiles>,
         forge: Arc<dyn Forge>,
         vcs: Arc<dyn Vcs>,
         agent: Arc<dyn ReviewAgent>,
@@ -142,6 +177,7 @@ impl ReviewService {
         Self {
             store,
             projects,
+            guides,
             forge,
             vcs,
             agent,
@@ -205,8 +241,10 @@ impl ReviewService {
 
     /// Queues a review of each PR (`NotFound` when it does not exist; it need not be awaiting
     /// the current user's review). A PR whose current head already has a queued, running or
-    /// drafted review returns that review instead of a new one. Emits `review.queued` for
-    /// each new one. Results are in `items` order.
+    /// drafted review returns that review instead of a new one (which keeps its own guide).
+    /// Emits `review.queued` for each new one. Results are in `items` order. Each project's
+    /// guide (see [`GuidePlan`]) is read now and kept with the run; a guide that cannot be
+    /// read fails the start before anything is queued.
     pub async fn start(&self, start: StartReview) -> CoreResult<Vec<ReviewRun>> {
         if start.items.is_empty() {
             return Err(CoreError::Invalid {
@@ -238,7 +276,8 @@ impl ReviewService {
             };
             targets.push((project.clone(), request));
         }
-        self.enqueue(targets, start.effort).await
+        let guides = self.resolve_guides(&targets, &start.guides).await?;
+        self.enqueue(targets, start.effort, &guides).await
     }
 
     /// Queues a review of every non-draft PR awaiting the current user's review whose last
@@ -249,6 +288,7 @@ impl ReviewService {
         project: Option<ProjectId>,
         older_than: Option<Duration>,
         effort: Effort,
+        guides: &GuidePlan,
     ) -> CoreResult<Vec<ReviewRun>> {
         let listing = self.requests(project).await?;
         let cutoff = older_than.map(|d| {
@@ -265,13 +305,110 @@ impl ReviewService {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.enqueue(targets, effort).await
+        let guides = self.resolve_guides(&targets, guides).await?;
+        self.enqueue(targets, effort, &guides).await
+    }
+
+    /// The guide of every project among `targets`, read now.
+    async fn resolve_guides(
+        &self,
+        targets: &[(Project, ReviewRequest)],
+        plan: &GuidePlan,
+    ) -> CoreResult<HashMap<ProjectId, Option<ReviewGuide>>> {
+        let mut guides = HashMap::new();
+        for (project, _) in targets {
+            if let Entry::Vacant(slot) = guides.entry(project.id) {
+                let guide = self
+                    .guide_for(project, plan.for_project(project.id))
+                    .await?;
+                slot.insert(guide);
+            }
+        }
+        Ok(guides)
+    }
+
+    /// The guide `selection` names for `project`, read from its clone.
+    async fn guide_for(
+        &self,
+        project: &Project,
+        selection: &GuideSelection,
+    ) -> CoreResult<Option<ReviewGuide>> {
+        match selection {
+            GuideSelection::None => Ok(None),
+            GuideSelection::Path(path) => self.read_guide(project, path).await.map(Some),
+            GuideSelection::Default => match self.projects.review_guide_choice(project.id).await? {
+                Some(GuideChoice::Always(path)) => match self.read_guide(project, &path).await {
+                    Ok(guide) => Ok(Some(guide)),
+                    Err(CoreError::Port(mut e)) => {
+                        e.hint = Some(format!(
+                            "it is the remembered guide of {}: fix the file, or change it with \
+                             `trd review guide set <path>` or `trd review guide forget`",
+                            project.name
+                        ));
+                        Err(e.into())
+                    }
+                    Err(e) => Err(e),
+                },
+                Some(GuideChoice::Never) | None => Ok(None),
+            },
+        }
+    }
+
+    /// Reads a guide from `project`'s clone; errors name the project.
+    async fn read_guide(&self, project: &Project, path: &str) -> CoreResult<ReviewGuide> {
+        self.guides
+            .read(&project.root, path)
+            .await
+            .map_err(|mut e| {
+                e.message = format!("review guide of {}: {}", project.name, e.message);
+                e.into()
+            })
+    }
+
+    /// The review guides found in `project`'s clone, and its remembered choice.
+    pub async fn guides(&self, project: ProjectId) -> CoreResult<GuideInfo> {
+        let project = self.project(project).await?;
+        let candidates = self.guides.candidates(&project.root).await?;
+        let remembered = self.projects.review_guide_choice(project.id).await?;
+        Ok(GuideInfo {
+            project,
+            candidates,
+            remembered,
+        })
+    }
+
+    /// Remembers `choice` for `project`. An `Always` path must name a readable guide in the
+    /// project's clone; it is stored relative to the project root.
+    pub async fn remember_guide(
+        &self,
+        project: ProjectId,
+        choice: GuideChoice,
+    ) -> CoreResult<GuideInfo> {
+        let found = self.project(project).await?;
+        let choice = match choice {
+            GuideChoice::Always(path) => {
+                GuideChoice::Always(self.read_guide(&found, &path).await?.path)
+            }
+            GuideChoice::Never => GuideChoice::Never,
+        };
+        self.projects
+            .set_review_guide_choice(project, Some(&choice))
+            .await?;
+        self.guides(project).await
+    }
+
+    /// Forgets `project`'s remembered choice: the next start asks again.
+    pub async fn forget_guide(&self, project: ProjectId) -> CoreResult<GuideInfo> {
+        self.project(project).await?;
+        self.projects.set_review_guide_choice(project, None).await?;
+        self.guides(project).await
     }
 
     async fn enqueue(
         &self,
         targets: Vec<(Project, ReviewRequest)>,
         effort: Effort,
+        guides: &HashMap<ProjectId, Option<ReviewGuide>>,
     ) -> CoreResult<Vec<ReviewRun>> {
         // Holding the lock orders this against `shutdown` and against concurrent starts.
         let _running = self.running.lock().await;
@@ -318,6 +455,7 @@ impl ReviewService {
                 started_at: None,
                 finished_at: None,
                 posted_at: None,
+                guide: guides.get(&project.id).cloned().flatten(),
             };
             let queued = async {
                 self.store.insert_review(&run).await?;
@@ -475,6 +613,10 @@ impl ReviewService {
             pr_url: run.url.clone(),
             effort: run.effort,
             log: self.paths.log(run.id),
+            guide: run.guide.as_ref().map(|g| ReviewGuide {
+                path: g.path.clone(),
+                content: strip_frontmatter(&g.content).to_string(),
+            }),
         };
         let outcome = self.run_agent(run.id, &spec).await;
         // Best effort: a leftover worktree is only disk space, and the outcome matters more.

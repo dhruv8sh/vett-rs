@@ -224,6 +224,52 @@ pub fn review(
         posted_at: r.posted_at.map(|t| t.to_string()),
         log: log.display().to_string(),
         draft: r.draft.as_ref().map(draft),
+        guide: r.guide.as_ref().map(|g| trd_api::ReviewGuideDto {
+            path: g.path.clone(),
+            size: g.size(),
+        }),
+    }
+}
+
+pub fn guide_choice(c: &trd_core::review::GuideChoice) -> trd_api::GuideChoiceDto {
+    use trd_core::review::GuideChoice;
+    match c {
+        GuideChoice::Always(path) => trd_api::GuideChoiceDto::Always { path: path.clone() },
+        GuideChoice::Never => trd_api::GuideChoiceDto::Never,
+    }
+}
+
+pub fn guide_choice_from(c: trd_api::GuideChoiceDto) -> trd_core::review::GuideChoice {
+    use trd_core::review::GuideChoice;
+    match c {
+        trd_api::GuideChoiceDto::Always { path } => GuideChoice::Always(path),
+        trd_api::GuideChoiceDto::Never => GuideChoice::Never,
+    }
+}
+
+pub fn guide_selection(s: trd_api::GuideSelectionDto) -> trd_core::review::GuideSelection {
+    use trd_api::GuideSelectionDto;
+    use trd_core::review::GuideSelection;
+    match s {
+        GuideSelectionDto::Default => GuideSelection::Default,
+        GuideSelectionDto::None => GuideSelection::None,
+        GuideSelectionDto::Path(path) => GuideSelection::Path(path),
+    }
+}
+
+pub fn guides(info: &trd_core::services::reviews::GuideInfo) -> trd_api::ReviewGuidesDto {
+    trd_api::ReviewGuidesDto {
+        project: info.project.name.clone(),
+        project_id: info.project.id.to_string(),
+        candidates: info
+            .candidates
+            .iter()
+            .map(|c| trd_api::GuideCandidateDto {
+                path: c.path.clone(),
+                size: c.size,
+            })
+            .collect(),
+        remembered: info.remembered.as_ref().map(guide_choice),
     }
 }
 

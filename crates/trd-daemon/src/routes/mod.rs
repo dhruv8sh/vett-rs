@@ -29,6 +29,11 @@ pub fn app(state: AppState) -> Router {
             get(projects::list).post(projects::register),
         )
         .route(routes::PROJECT, delete(projects::remove))
+        .route(routes::REVIEW_GUIDES, get(reviews::guides))
+        .route(
+            routes::REVIEW_GUIDE,
+            put(reviews::set_guide).delete(reviews::forget_guide),
+        )
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::WORKTREES, get(worktrees::list))
