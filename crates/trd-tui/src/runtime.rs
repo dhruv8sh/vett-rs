@@ -152,14 +152,21 @@ fn error_text(e: &ClientError) -> String {
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
 fn spawn_effect(client: Client, tx: UnboundedSender<Msg>, effect: Effect) {
     let what = format!("internal error while running {}", effect_name(&effect));
-    let task = tokio::spawn(async move { execute(&client, effect).await });
+    let bulk = matches!(effect, Effect::PostReviews { .. });
+    let progress = tx.clone();
+    let task = tokio::spawn(async move { execute(&client, &progress, effect).await });
     tokio::spawn(async move {
         let msg = match task.await {
             Ok(msg) => msg,
-            Err(e) if e.is_panic() => Some(Msg::Failed {
-                what,
-                error: ErrorBody::internal(panic_text(e.into_panic().as_ref())),
-            }),
+            Err(e) if e.is_panic() => {
+                let error = ErrorBody::internal(panic_text(e.into_panic().as_ref()));
+                // A bulk post that stopped must still end, or the next one waits forever.
+                Some(if bulk {
+                    Msg::BulkPostFinished { error: Some(error) }
+                } else {
+                    Msg::Failed { what, error }
+                })
+            }
             Err(_) => None,
         };
         if let Some(msg) = msg {
@@ -179,6 +186,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::CancelReview { .. } => "a review cancel",
         Effect::SaveDraft { .. } => "a draft save",
         Effect::PostReview { .. } => "a review post",
+        Effect::PostReviews { .. } => "a bulk review post",
         Effect::OpenUrl(_) => "a browser open",
         Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
     }
@@ -193,7 +201,7 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Runs one non-terminal effect and returns the message answering it, if any.
-async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
+async fn execute(client: &Client, tx: &UnboundedSender<Msg>, effect: Effect) -> Option<Msg> {
     Some(match effect {
         Effect::Fetch(resource) => match fetch(client, resource).await {
             Ok(loaded) => Msg::Loaded(loaded),
@@ -237,6 +245,9 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
         | Effect::FetchReviewLog { .. }
         | Effect::SaveDraft { .. }
         | Effect::PostReview { .. }) => execute_review(client, review).await,
+        Effect::PostReviews { items, allow_stale } => {
+            post_reviews(client, tx, items, allow_stale).await
+        }
         Effect::OpenUrl(url) => match open_url(&url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
@@ -249,6 +260,29 @@ async fn execute(client: &Client, effect: Effect) -> Option<Msg> {
             error: ErrorBody::internal("terminal effects run on the main loop"),
         },
     })
+}
+
+/// Posts `items` one after another (never concurrently, never retried), sending each outcome
+/// as it ends.
+async fn post_reviews(
+    client: &Client,
+    tx: &UnboundedSender<Msg>,
+    items: Vec<crate::effect::BulkPostItem>,
+    allow_stale: bool,
+) -> Msg {
+    for (index, item) in items.into_iter().enumerate() {
+        let result = client
+            .post_review_expecting(&item.id, allow_stale, Some(&item.expected))
+            .await
+            .map(Box::new)
+            .map_err(|e| e.body());
+        let _ = tx.send(Msg::BulkPostProgress {
+            index,
+            id: item.id,
+            result,
+        });
+    }
+    Msg::BulkPostFinished { error: None }
 }
 
 /// The review effects of [`execute`].

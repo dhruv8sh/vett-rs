@@ -6,7 +6,7 @@ use std::cell::Cell;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::selection::{ListSelection, Nav};
@@ -68,6 +68,7 @@ fn render_scrolling(
     hint: Line<'_>,
     border: Style,
     scroll: u16,
+    marks: bool,
 ) -> u16 {
     let screen = frame.area();
     let width = screen.width.saturating_sub(8).clamp(20, 100);
@@ -92,9 +93,37 @@ fn render_scrolling(
             Line::from(format!(" {}-{last}/{total} j/k ", scroll + 1)).right_aligned(),
         );
     }
-    let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
+    let text: Vec<Line> = wrapped
+        .into_iter()
+        .map(|l| if marks { marked(&l) } else { Line::from(l) })
+        .collect();
     frame.render_widget(Paragraph::new(text).block(block).scroll((scroll, 0)), area);
     max_scroll
+}
+
+/// `line` with verdict markers in their colours: green `✔`, red `✘`, yellow `●`.
+fn marked(line: &str) -> Line<'static> {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut plain = String::new();
+    for c in line.chars() {
+        let style = match c {
+            '✔' => Style::new().green(),
+            '✘' => Style::new().red(),
+            '●' => Style::new().yellow(),
+            _ => {
+                plain.push(c);
+                continue;
+            }
+        };
+        if !plain.is_empty() {
+            spans.push(Span::from(std::mem::take(&mut plain)));
+        }
+        spans.push(Span::styled(c.to_string(), style));
+    }
+    if !plain.is_empty() {
+        spans.push(Span::from(plain));
+    }
+    Line::from(spans)
 }
 
 /// A scroll position over a modal's lines; the largest offset is learnt when drawn.
@@ -132,6 +161,10 @@ pub struct ConfirmDialog {
     pub key_label: String,
     /// What `n` does when it is not "cancel" (see `App::confirm_or`).
     pub no_label: Option<String>,
+    /// A second confirming key and what it does (see `App::confirm_alt`).
+    pub alt: Option<(char, String)>,
+    /// Colours verdict markers (`✔`, `✘`, `●`) in the lines.
+    pub marks: bool,
     pub scroll: Scroll,
 }
 
@@ -143,8 +176,29 @@ impl ConfirmDialog {
             key: 'y',
             key_label: "confirm".to_string(),
             no_label: None,
+            alt: None,
+            marks: false,
             scroll: Scroll::default(),
         }
+    }
+
+    /// A second key that confirms differently (e.g. `f`: post all, allowing stale heads).
+    #[must_use]
+    pub fn with_alt(mut self, key: char, label: impl Into<String>) -> Self {
+        self.alt = Some((key, label.into()));
+        self
+    }
+
+    /// Colours verdict markers in the lines.
+    #[must_use]
+    pub fn with_marks(mut self) -> Self {
+        self.marks = true;
+        self
+    }
+
+    /// Whether `c` is the second confirming key.
+    pub fn alt_confirms(&self, c: char) -> bool {
+        self.alt.as_ref().is_some_and(|(k, _)| *k == c)
     }
 
     /// Confirms with `key` instead of `y` (e.g. `f` for "post anyway").
@@ -173,6 +227,12 @@ impl ConfirmDialog {
             self.key.to_string().bold().green(),
             format!(" {}   ", self.key_label).into(),
         ];
+        if let Some((key, label)) = &self.alt {
+            hint.extend([
+                key.to_string().bold().green(),
+                format!(" {label}   ").into(),
+            ]);
+        }
         match &self.no_label {
             Some(label) => hint.extend([
                 "n".bold().yellow(),
@@ -190,6 +250,7 @@ impl ConfirmDialog {
             hint,
             Style::new().yellow(),
             self.scroll.offset,
+            self.marks,
         );
         self.scroll.max.set(max);
     }
@@ -221,6 +282,7 @@ impl Notice {
             Line::from(" enter/esc close ".dim()),
             Style::new().red().bold(),
             self.scroll.offset,
+            false,
         );
         self.scroll.max.set(max);
     }

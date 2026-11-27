@@ -133,18 +133,26 @@ pub enum Action {
         allow_stale: bool,
         expected: ReviewDraftDto,
     },
+    /// Post several reviews, each expecting the stored draft the confirm dialog showed.
+    PostReviews {
+        items: Vec<crate::effect::BulkPostItem>,
+        allow_stale: bool,
+    },
     /// Close the draft editor, dropping unsaved changes.
     DiscardDraft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // one modal at a time
 pub enum Modal {
     Help,
-    /// `y` performs `on_yes`; `n` performs `on_no`, if any (esc and q only close).
+    /// `y` performs `on_yes`; `n` performs `on_no`, if any (esc and q only close); the
+    /// dialog's second key, if any, performs `on_alt`.
     Confirm {
         dialog: ConfirmDialog,
         on_yes: Action,
         on_no: Option<Action>,
+        on_alt: Option<Box<Action>>,
     },
     /// `enter` performs `actions[chosen]` (one action per option).
     Picker {
@@ -230,6 +238,17 @@ impl App {
             dialog,
             on_yes,
             on_no: None,
+            on_alt: None,
+        });
+    }
+
+    /// Like [`Self::confirm`], and the dialog's second key performs `on_alt`.
+    pub fn confirm_alt(&mut self, dialog: ConfirmDialog, on_yes: Action, on_alt: Action) {
+        self.modal = Some(Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no: None,
+            on_alt: Some(Box::new(on_alt)),
         });
     }
 
@@ -239,6 +258,7 @@ impl App {
             dialog,
             on_yes,
             on_no: Some(on_no),
+            on_alt: None,
         });
     }
 
@@ -327,12 +347,8 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             }
             other => reviews::on_done(app, other),
         },
-        Msg::ReviewLog { id, chunk } => {
-            reviews::on_log(app, &id, &chunk);
-            Vec::new()
-        }
-        Msg::ReviewLogFailed { id, error } => {
-            reviews::on_log_failed(app, &id, error);
+        msg @ (Msg::ReviewLog { .. } | Msg::ReviewLogFailed { .. }) => {
+            reviews::on_log_msg(app, msg);
             Vec::new()
         }
         Msg::DraftSaveFailed { id, error } => {
@@ -350,6 +366,9 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             expected,
             error,
         } => reviews::on_post_failed(app, &id, allow_stale, expected, &error),
+        msg @ (Msg::BulkPostProgress { .. } | Msg::BulkPostFinished { .. }) => {
+            reviews::on_bulk_msg(app, msg)
+        }
         Msg::Failed { what, error } => {
             app.error(format!("{what}: {}", crate::msg::describe(&error)));
             Vec::new()
@@ -452,8 +471,12 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             dialog,
             on_yes,
             on_no,
+            on_alt,
         } => match key.code {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
+            KeyCode::Char(c) if dialog.alt_confirms(c) && on_alt.is_some() => {
+                on_alt.map(|a| perform(app, *a)).unwrap_or_default()
+            }
             KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
             KeyCode::Char('q') | KeyCode::Esc => {
                 // Cancelling a guide question cancels the review start it belongs to.
@@ -471,6 +494,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                     dialog,
                     on_yes,
                     on_no,
+                    on_alt,
                 });
                 Vec::new()
             }
@@ -536,6 +560,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             allow_stale,
             expected,
         } => reviews::post(app, id, allow_stale, expected),
+        Action::PostReviews { items, allow_stale } => reviews::post_many(app, items, allow_stale),
         Action::DiscardDraft => {
             app.reviews.editor = None;
             app.info("discarded the unsaved changes");

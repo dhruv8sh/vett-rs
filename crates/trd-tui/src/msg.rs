@@ -180,6 +180,16 @@ pub enum Msg {
         expected: ReviewDraftDto,
         error: ErrorBody,
     },
+    /// Review `index` of the running bulk post (`id`) ended.
+    BulkPostProgress {
+        index: usize,
+        id: String,
+        result: Result<Box<ReviewDto>, ErrorBody>,
+    },
+    /// The bulk post ended; `error` when it stopped early (a bug), so the rest was not posted.
+    BulkPostFinished {
+        error: Option<ErrorBody>,
+    },
     Done(Done),
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {

@@ -12,6 +12,8 @@ use super::selection::ListSelection;
 pub struct TableRow<'a> {
     pub key: String,
     pub cells: Vec<Cell<'a>>,
+    /// Draws a checkbox (when the table has them); rows that cannot be selected have none.
+    pub checkable: bool,
 }
 
 impl<'a> TableRow<'a> {
@@ -22,7 +24,15 @@ impl<'a> TableRow<'a> {
         Self {
             key: key.into(),
             cells: cells.into_iter().map(Into::into).collect(),
+            checkable: true,
         }
+    }
+
+    /// A row that cannot be checked: no checkbox is drawn for it.
+    #[must_use]
+    pub fn checkable(mut self, checkable: bool) -> Self {
+        self.checkable = checkable;
+        self
     }
 }
 
@@ -112,7 +122,9 @@ impl<'a> SelectableTable<'a> {
         let rows = self.rows.into_iter().map(|row| {
             let mut cells = row.cells;
             if let Some(sel) = checks {
-                let mark = if sel.is_checked(&row.key) {
+                let mark = if !row.checkable {
+                    ""
+                } else if sel.is_checked(&row.key) {
                     "[x]"
                 } else {
                     "[ ]"

@@ -46,6 +46,13 @@ pub enum Effect {
         allow_stale: bool,
         expected: ReviewDraftDto,
     },
+    /// Post several reviews one after another, each expecting the draft the confirm dialog
+    /// showed. Each answers with a `Msg::BulkPostProgress` as it ends; then one
+    /// `Msg::BulkPostFinished`. A failure does not stop the others.
+    PostReviews {
+        items: Vec<BulkPostItem>,
+        allow_stale: bool,
+    },
     /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
     OpenUrl(String),
     /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,
@@ -63,6 +70,17 @@ pub enum Effect {
         suffix: String,
         target: EditTarget,
     },
+}
+
+/// One review of a bulk post: the drafted run and the stored draft that was shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkPostItem {
+    pub id: String,
+    pub short_id: String,
+    /// `owner/repo#N`.
+    pub pr: String,
+    pub title: String,
+    pub expected: ReviewDraftDto,
 }
 
 /// What an [`Effect::Edit`] edits, so its result is applied to exactly that place, and only

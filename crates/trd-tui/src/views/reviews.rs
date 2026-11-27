@@ -1,7 +1,8 @@
 //! Reviews: review requests (top pane, multi-select, bulk start with an effort picker), the
 //! agent's review runs (bottom pane, cancel, log tail) and the draft editor of a drafted run
 //! (toggle and edit comments, verdict, summary, save, post after a confirm listing exactly
-//! what will be posted).
+//! what will be posted), and a bulk post of the drafted runs checked in the runs pane (one
+//! confirm listing each review, then posted one after another with a results report).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -12,6 +13,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
+use trd_api::posting::{self, PostOutcome};
 use trd_api::{
     DraftCommentDto, ErrorBody, ErrorCode, GuideChoiceDto, GuideSelectionDto, REVIEW_EFFORTS,
     REVIEW_VERDICTS, ReviewDraftDto, ReviewDto, ReviewGuideDto, ReviewGuidesDto, ReviewLogDto,
@@ -19,7 +21,7 @@ use trd_api::{
 };
 
 use crate::app::{Action, App, Data, Modal};
-use crate::effect::{EditTarget, Effect};
+use crate::effect::{BulkPostItem, EditTarget, Effect};
 use crate::fmt;
 use crate::msg::{Done, Resource, describe};
 use crate::views::builds::{LogTail, draw_log_tail};
@@ -30,13 +32,14 @@ use crate::widgets::{
 pub const SHOWN: &[Resource] = &[Resource::Reviews, Resource::ReviewRequests];
 pub const KEYS: &[(&str, &str)] = &[
     ("K / J", "focus the requests / runs pane"),
-    ("space", "select the highlighted request"),
-    ("a", "select all requests, or none"),
+    ("space", "select highlighted request or drafted run"),
+    ("a", "select all requests / drafted runs, or none"),
     (
         "s",
         "start reviews of the selected (or highlighted) requests",
     ),
     ("enter", "open the draft of a drafted run"),
+    ("P", "post selected (or highlighted) drafted runs"),
     ("c", "cancel the highlighted run (asks first)"),
     ("l", "show / hide the highlighted run's log"),
     ("o", "open the PR in the browser"),
@@ -83,6 +86,28 @@ pub struct ReviewsState {
     pub starting: bool,
     /// The start being planned: its review guides are being chosen.
     pub plan: Option<StartPlan>,
+    /// A bulk post in flight; `P` waits for it.
+    pub bulk: Option<BulkPost>,
+}
+
+/// A bulk post in flight: what is posted, and the outcomes so far (in order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkPost {
+    pub items: Vec<BulkPostItem>,
+    pub allow_stale: bool,
+    pub results: Vec<BulkResult>,
+}
+
+/// How one review of a bulk post ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkResult {
+    pub id: String,
+    pub pr: String,
+    pub outcome: PostOutcome,
+    /// The posted PR's URL, or the error (`message (hint)`).
+    pub detail: String,
+    /// On GitHub but not recorded by trd (an error outcome to never post again).
+    pub unrecorded: bool,
 }
 
 /// A start whose review guides are being chosen, project by project.
@@ -197,6 +222,11 @@ pub fn highlighted_run(app: &App) -> Option<&ReviewDto> {
     runs.get(app.reviews.runs.selected(runs.len())?)
 }
 
+/// A run a bulk post can take: drafted, with its draft loaded.
+fn is_postable(run: &ReviewDto) -> bool {
+    run.state == "drafted" && run.draft.is_some()
+}
+
 fn is_cancellable(state: &str) -> bool {
     matches!(state, "queued" | "running" | "drafted")
 }
@@ -217,18 +247,48 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Vec::new()
         }
         KeyCode::Char(' ') => {
-            if app.reviews.focus == Pane::Requests {
-                if let Some(k) = highlighted_request(app).map(request_key) {
-                    app.reviews.requests.toggle(&k);
+            match app.reviews.focus {
+                Pane::Requests => {
+                    if let Some(k) = highlighted_request(app).map(request_key) {
+                        app.reviews.requests.toggle(&k);
+                    }
                 }
-            } else {
-                app.info("space selects review requests (K focuses them)");
+                Pane::Runs => match highlighted_run(app) {
+                    Some(run) if is_postable(run) => {
+                        let id = run.id.clone();
+                        app.reviews.runs.toggle(&id);
+                    }
+                    Some(run) => {
+                        let text = format!(
+                            "review {} is {}; only drafted runs are selected (to post them)",
+                            run.short_id, run.state
+                        );
+                        app.info(text);
+                    }
+                    None => {}
+                },
             }
             Vec::new()
         }
         KeyCode::Char('a') => {
-            let keys: Vec<String> = requests(&app.data).iter().map(request_key).collect();
-            app.reviews.requests.toggle_all(keys);
+            match app.reviews.focus {
+                Pane::Requests => {
+                    let keys: Vec<String> = requests(&app.data).iter().map(request_key).collect();
+                    app.reviews.requests.toggle_all(keys);
+                }
+                Pane::Runs => {
+                    let ids: Vec<String> = runs(&app.data)
+                        .iter()
+                        .filter(|r| is_postable(r))
+                        .map(|r| r.id.clone())
+                        .collect();
+                    app.reviews.runs.toggle_all(ids);
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Char('P') => {
+            confirm_bulk_post(app);
             Vec::new()
         }
         KeyCode::Char('s') => {
@@ -533,6 +593,15 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             return Some(Vec::new());
         }
         KeyCode::Char('o') => return Some(vec![Effect::OpenUrl(ed.url.clone())]),
+        KeyCode::Char('P') => {
+            // The bulk post sends stored drafts only: this one's unsaved edits would be lost.
+            app.info("P posts several reviews from the runs pane: save (w), then esc back");
+            return Some(Vec::new());
+        }
+        KeyCode::Char('p') if app.reviews.bulk.is_some() => {
+            app.info("wait: reviews are being posted…");
+            return Some(Vec::new());
+        }
         KeyCode::Char(' ' | 'e' | 'S' | 'v' | 'w' | 'p') => {}
         _ => return None,
     }
@@ -712,6 +781,293 @@ pub fn post(app: &mut App, id: String, allow_stale: bool, expected: ReviewDraftD
     }]
 }
 
+// ---- bulk post ----
+
+/// `P`: the checked drafted runs, else the highlighted one (runs pane); then a confirm that
+/// lists each review. The drafts are the stored ones as fetched now; each is sent as the
+/// draft the daemon must still hold.
+fn confirm_bulk_post(app: &mut App) {
+    if let Some(bulk) = &app.reviews.bulk {
+        let text = format!(
+            "wait: {} of {} reviews posted so far…",
+            bulk.results.len(),
+            bulk.items.len()
+        );
+        app.info(text);
+        return;
+    }
+    let all = runs(&app.data);
+    let mut chosen: Vec<&ReviewDto> = all
+        .iter()
+        .filter(|r| app.reviews.runs.is_checked(&r.id) && is_postable(r))
+        .collect();
+    if chosen.is_empty() && app.reviews.focus == Pane::Runs {
+        match highlighted_run(app) {
+            Some(run) if is_postable(run) => chosen.push(run),
+            Some(run) => {
+                let text = format!(
+                    "review {} is {}; only a drafted review can be posted",
+                    run.short_id, run.state
+                );
+                app.info(text);
+                return;
+            }
+            None => {}
+        }
+    }
+    if chosen.is_empty() {
+        app.info("no drafted review selected (J focuses the runs, space selects)");
+        return;
+    }
+    let items: Vec<BulkPostItem> = chosen
+        .iter()
+        .filter_map(|r| {
+            Some(BulkPostItem {
+                id: r.id.clone(),
+                short_id: r.short_id.clone(),
+                pr: format!("{}#{}", r.repo, r.number),
+                title: r.title.clone(),
+                expected: r.draft.clone()?,
+            })
+        })
+        .collect();
+    let dialog = bulk_post_dialog(&items);
+    app.confirm_alt(
+        dialog,
+        Action::PostReviews {
+            items: items.clone(),
+            allow_stale: false,
+        },
+        Action::PostReviews {
+            items,
+            allow_stale: true,
+        },
+    );
+}
+
+/// The confirm of a bulk post: one block per review with its PR and title, verdict marker,
+/// included comment count and the first line of its summary.
+pub fn bulk_post_dialog(items: &[BulkPostItem]) -> ConfirmDialog {
+    let n = items.len();
+    let mut lines = vec![
+        "Posted one after another, as you; a failure skips only that review.".to_string(),
+        "The stored drafts are posted (unsaved editor changes are not).".to_string(),
+    ];
+    for item in items {
+        let d = &item.expected;
+        let marker = match d.verdict.as_str() {
+            "approve" => "✔",
+            "request_changes" => "✘",
+            "comment" => "●",
+            _ => "?",
+        };
+        let included = d.comments.iter().filter(|c| c.included).count();
+        let summary = preview(&d.summary);
+        lines.push(String::new());
+        lines.push(format!("{marker} {}  {}", item.pr, one_line(&item.title)));
+        lines.push(format!(
+            "    {} · {included} of {} comments included · review {}",
+            one_line(&d.verdict),
+            d.comments.len(),
+            item.short_id
+        ));
+        lines.push(format!(
+            "    {}",
+            if summary.trim().is_empty() {
+                "(no summary)".to_string()
+            } else {
+                summary
+            }
+        ));
+    }
+    ConfirmDialog::new(
+        format!(
+            "Post {n} review{} to GitHub?",
+            if n == 1 { "" } else { "s" }
+        ),
+        lines,
+    )
+    .with_key('y', "post all")
+    .with_alt('f', "post all, allowing stale heads")
+    .with_marks()
+}
+
+/// A confirmed bulk post.
+pub fn post_many(app: &mut App, items: Vec<BulkPostItem>, allow_stale: bool) -> Vec<Effect> {
+    if app.reviews.bulk.is_some() {
+        app.info("wait: reviews are being posted…");
+        return Vec::new();
+    }
+    app.info(format!(
+        "posting {} review(s){}…",
+        items.len(),
+        if allow_stale {
+            " (allowing stale heads)"
+        } else {
+            ""
+        }
+    ));
+    app.reviews.bulk = Some(BulkPost {
+        items: items.clone(),
+        allow_stale,
+        results: Vec::new(),
+    });
+    vec![Effect::PostReviews { items, allow_stale }]
+}
+
+fn outcome_label(outcome: PostOutcome) -> &'static str {
+    match outcome {
+        PostOutcome::Posted => "posted",
+        PostOutcome::Stale => "stale",
+        PostOutcome::Refused => "refused",
+        PostOutcome::Ambiguous => "MAY ALREADY BE POSTED",
+        PostOutcome::Error => "error",
+    }
+}
+
+/// One review of the bulk post ended: recorded, and said in the status line.
+/// A `Msg::BulkPostProgress` or `Msg::BulkPostFinished`.
+pub fn on_bulk_msg(app: &mut App, msg: crate::msg::Msg) -> Vec<Effect> {
+    match msg {
+        crate::msg::Msg::BulkPostProgress { index, id, result } => {
+            on_bulk_progress(app, index, &id, &result);
+            Vec::new()
+        }
+        crate::msg::Msg::BulkPostFinished { error } => on_bulk_finished(app, error.as_ref()),
+        _ => Vec::new(),
+    }
+}
+
+pub fn on_bulk_progress(
+    app: &mut App,
+    index: usize,
+    id: &str,
+    result: &Result<Box<ReviewDto>, ErrorBody>,
+) {
+    let Some(bulk) = app.reviews.bulk.as_mut() else {
+        return;
+    };
+    let Some(item) = bulk.items.get(index).filter(|i| i.id == id) else {
+        return;
+    };
+    let (outcome, detail, unrecorded) = match result {
+        Ok(run) => (PostOutcome::Posted, run.url.clone(), false),
+        Err(e) => (
+            posting::classify_post_error(e),
+            describe(e),
+            posting::is_posted_unrecorded(e),
+        ),
+    };
+    bulk.results.push(BulkResult {
+        id: id.to_string(),
+        pr: item.pr.clone(),
+        outcome,
+        detail,
+        unrecorded,
+    });
+    let text = format!(
+        "posting reviews {}/{}: {} {}",
+        bulk.results.len(),
+        bulk.items.len(),
+        item.pr,
+        if unrecorded {
+            "IS ALREADY POSTED (not recorded)"
+        } else {
+            outcome_label(outcome)
+        }
+    );
+    if matches!(outcome, PostOutcome::Posted) {
+        app.info(text);
+    } else {
+        app.error(text);
+    }
+}
+
+/// The bulk post ended: the results in a notice (ambiguous ones first and loud), stale ones
+/// left selected so that `P` then `f` posts them anyway.
+pub fn on_bulk_finished(app: &mut App, error: Option<&ErrorBody>) -> Vec<Effect> {
+    let Some(bulk) = app.reviews.bulk.take() else {
+        return Vec::new();
+    };
+    let count = |o: PostOutcome| bulk.results.iter().filter(|r| r.outcome == o).count();
+    let posted = count(PostOutcome::Posted);
+    let total = bulk.items.len();
+    let mut lines = Vec::new();
+    let ambiguous: Vec<&BulkResult> = bulk
+        .results
+        .iter()
+        .filter(|r| r.outcome == PostOutcome::Ambiguous)
+        .collect();
+    if !ambiguous.is_empty() {
+        lines.push("THESE REVIEWS MAY ALREADY BE POSTED:".to_string());
+        lines.extend(ambiguous.iter().map(|r| format!("  {}", r.pr)));
+        lines.push("Check them on GitHub before posting again; they are not retried.".to_string());
+        lines.push(String::new());
+    }
+    let unrecorded: Vec<&BulkResult> = bulk.results.iter().filter(|r| r.unrecorded).collect();
+    if !unrecorded.is_empty() {
+        lines.push(
+            "THESE REVIEWS ARE ALREADY POSTED on GitHub (trd could not record it):".to_string(),
+        );
+        lines.extend(unrecorded.iter().map(|r| format!("  {}", r.pr)));
+        lines
+            .push("Do NOT post them again: trd records them at the next post or edit.".to_string());
+        lines.push(String::new());
+    }
+    for r in &bulk.results {
+        lines.push(format!("{:<9} {}", outcome_label(r.outcome), r.pr));
+        lines.push(format!("          {}", one_line(&r.detail)));
+    }
+    for item in &bulk.items[bulk.results.len().min(total)..] {
+        lines.push(format!("not posted {}", item.pr));
+    }
+    if let Some(e) = error {
+        lines.push(String::new());
+        lines.push(format!("The bulk post stopped: {}", describe(e)));
+    }
+    let stale: Vec<&str> = bulk
+        .results
+        .iter()
+        .filter(|r| r.outcome == PostOutcome::Stale)
+        .map(|r| r.id.as_str())
+        .collect();
+    app.reviews.runs.clear_checked();
+    for id in &stale {
+        app.reviews.runs.toggle(id);
+    }
+    if !stale.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "Stale reviews were written for an older commit; they stay selected: P then f posts them anyway."
+                .to_string(),
+        );
+    }
+    let mut parts = vec![format!("posted {posted} of {total}")];
+    for (o, what) in [
+        (PostOutcome::Stale, "stale"),
+        (PostOutcome::Refused, "refused"),
+        (PostOutcome::Ambiguous, "may already be posted"),
+        (PostOutcome::Error, "failed"),
+    ] {
+        let n = count(o);
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    }
+    let summary = parts.join(", ");
+    if posted == total && error.is_none() {
+        app.info(summary.clone());
+    } else {
+        app.error(summary.clone());
+    }
+    let mut title = summary;
+    if let Some(first) = title.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    app.modal = Some(Modal::Notice(Notice::new(title, lines)));
+    refetch_reviews(app)
+}
+
 pub fn nav(app: &mut App, nav: Nav) {
     if let Some(ed) = app.reviews.editor.as_mut() {
         let len = ed.draft.comments.len();
@@ -745,6 +1101,12 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
             let runs = runs(&app.data);
             let keys: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
             app.reviews.runs.follow(&keys);
+            // Only drafted runs stay selected (posted or cancelled ones drop out).
+            app.reviews.runs.retain(
+                runs.iter()
+                    .filter(|r| is_postable(r))
+                    .map(|r| r.id.as_str()),
+            );
             if let Some(ed) = app.reviews.editor.as_mut()
                 && let Some(run) = runs.iter().find(|r| r.id == ed.id)
             {
@@ -960,6 +1322,15 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
     }
 }
 
+/// A `Msg::ReviewLog` or `Msg::ReviewLogFailed`.
+pub fn on_log_msg(app: &mut App, msg: crate::msg::Msg) {
+    match msg {
+        crate::msg::Msg::ReviewLog { id, chunk } => on_log(app, &id, &chunk),
+        crate::msg::Msg::ReviewLogFailed { id, error } => on_log_failed(app, &id, error),
+        _ => {}
+    }
+}
+
 pub fn on_log(app: &mut App, id: &str, chunk: &ReviewLogDto) {
     if let Some(log) = app.reviews.log.as_mut().filter(|l| l.id == id) {
         log.apply(chunk);
@@ -1149,10 +1520,26 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(one_line(note)).dim(),
                 ],
             )
+            .checkable(is_postable(r))
         })
         .collect();
+    let mut title = format!(" Review runs ({}", runs.len());
+    let checked = app.reviews.runs.checked_count();
+    if checked > 0 {
+        let _ = write!(title, ", {checked} selected");
+    }
+    title.push(')');
+    if let Some(bulk) = &app.reviews.bulk {
+        let _ = write!(
+            title,
+            " · posting {}/{}…",
+            bulk.results.len() + 1,
+            bulk.items.len()
+        );
+    }
+    title.push(' ');
     SelectableTable::new(
-        format!(" Review runs ({}) ", runs.len()),
+        title,
         &[
             "id",
             "PR",
@@ -1174,6 +1561,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         rows,
     )
     .cursor(app.reviews.runs.selected(runs.len()))
+    .checkboxes(&app.reviews.runs)
     .focused(app.reviews.focus == Pane::Runs)
     .empty(if app.data.reviews.is_none() {
         "loading…"
@@ -2476,5 +2864,427 @@ mod tests {
         let screen = render(&app, 100, 40);
         assert!(screen.contains("Reviews: draft editor"), "{screen}");
         assert!(screen.contains("next verdict"), "{screen}");
+    }
+
+    // ---- bulk post ----
+
+    /// On the Reviews view with a second drafted run (rev00004, o/a#4, approve, no summary)
+    /// after the three fixture runs; the runs pane focused, cursor on rev00001.
+    fn with_two_drafts() -> App {
+        let mut app = on_reviews();
+        let mut runs = reviews();
+        let mut other = review("rev00004", "drafted", "o/a", 4);
+        let mut d = draft();
+        d.verdict = "approve".into();
+        d.summary = String::new();
+        other.draft = Some(d);
+        runs.push(other);
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        update(&mut app, shift('J'));
+        app
+    }
+
+    fn bulk_action(app: &App) -> (&ConfirmDialog, &Action, Option<&Action>) {
+        match &app.modal {
+            Some(Modal::Confirm {
+                dialog,
+                on_yes,
+                on_alt,
+                ..
+            }) => (dialog, on_yes, on_alt.as_deref()),
+            other => panic!("no confirm dialog: {other:?}"),
+        }
+    }
+
+    fn bulk_effect(fx: &[Effect]) -> Option<(&Vec<BulkPostItem>, bool)> {
+        fx.iter().find_map(|e| match e {
+            Effect::PostReviews { items, allow_stale } => Some((items, *allow_stale)),
+            _ => None,
+        })
+    }
+
+    fn checked_runs(app: &App) -> Vec<&str> {
+        app.reviews.runs.checked().collect()
+    }
+
+    #[test]
+    fn space_and_a_select_only_drafted_runs_and_follow_their_ids() {
+        let mut app = with_two_drafts();
+        update(&mut app, key(' '));
+        assert_eq!(checked_runs(&app), ["review-rev00001"]);
+        // A running run cannot be selected.
+        update(&mut app, key('j'));
+        update(&mut app, key(' '));
+        assert_eq!(checked_runs(&app), ["review-rev00001"]);
+        assert!(app.status.as_ref().unwrap().text.contains("only drafted"));
+        assert_eq!(app.reviews.requests.checked_count(), 0, "not the requests");
+        // a: every drafted run, then none.
+        update(&mut app, key('a'));
+        assert_eq!(checked_runs(&app), ["review-rev00001", "review-rev00004"]);
+        update(&mut app, key('a'));
+        assert_eq!(checked_runs(&app), Vec::<&str>::new());
+        update(&mut app, key('a'));
+        // New runs above keep the selection on the same rows; a posted one drops out.
+        let mut runs = runs(&app.data).to_vec();
+        runs.insert(0, review("rev00009", "queued", "o/b", 9));
+        runs[1].state = "posted".into();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        assert_eq!(checked_runs(&app), ["review-rev00004"]);
+        let screen = render(&app, 140, 30);
+        assert!(screen.contains("Review runs (5, 1 selected)"), "{screen}");
+        // Only the drafted row has a checkbox.
+        let boxes = screen.matches("[x]").count() + screen.matches("[ ]").count();
+        assert_eq!(boxes, 1 + 2, "1 drafted run + 2 requests: {screen}");
+    }
+
+    #[test]
+    fn p_confirms_once_listing_every_selected_review_and_posts_them_in_one_effect() {
+        let mut app = with_two_drafts();
+        update(&mut app, key('a'));
+        assert_eq!(update(&mut app, shift('P')), vec![]);
+        let (dialog, on_yes, on_alt) = bulk_action(&app);
+        assert_eq!(dialog.title, "Post 2 reviews to GitHub?");
+        let text = dialog.lines.join("\n");
+        assert!(text.contains("✘ o/b#7  PR 7"), "{text}");
+        assert!(
+            text.contains("request_changes · 1 of 2 comments included · review rev00001"),
+            "{text}"
+        );
+        assert!(text.contains("    Two problems. …"), "{text}");
+        assert!(text.contains("✔ o/a#4  PR 4"), "{text}");
+        assert!(text.contains("(no summary)"), "{text}");
+        assert!(!text.contains("This panics"), "compact: {text}");
+        let Action::PostReviews { items, allow_stale } = on_yes else {
+            panic!("{on_yes:?}");
+        };
+        assert!(!allow_stale);
+        assert_eq!(items.len(), 2);
+        // Each is sent with the stored draft that was shown.
+        assert_eq!(items[0].expected, draft());
+        assert_eq!(items[0].id, "review-rev00001");
+        assert!(matches!(
+            on_alt,
+            Some(Action::PostReviews {
+                allow_stale: true,
+                ..
+            })
+        ));
+        let fx = update(&mut app, key('y'));
+        let (items, allow_stale) = bulk_effect(&fx).expect("one bulk effect");
+        assert_eq!(
+            items.iter().map(|i| i.pr.as_str()).collect::<Vec<_>>(),
+            ["o/b#7", "o/a#4"]
+        );
+        assert!(!allow_stale);
+        assert!(app.reviews.bulk.is_some());
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("posting 2 review")
+        );
+    }
+
+    #[test]
+    fn f_in_the_bulk_confirm_posts_all_allowing_stale_heads() {
+        let mut app = with_two_drafts();
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        let fx = update(&mut app, key('f'));
+        let (items, allow_stale) = bulk_effect(&fx).expect("one bulk effect");
+        assert!(allow_stale);
+        assert_eq!(items.len(), 2);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn p_without_a_selection_posts_the_highlighted_drafted_run() {
+        let mut app = with_two_drafts();
+        update(&mut app, key('G'));
+        update(&mut app, shift('P'));
+        let (dialog, ..) = bulk_action(&app);
+        assert_eq!(dialog.title, "Post 1 review to GitHub?");
+        assert!(dialog.lines.join("\n").contains("o/a#4"));
+        update(&mut app, code(KeyCode::Esc));
+        // A running run: nothing to post.
+        update(&mut app, key('g'));
+        update(&mut app, key('j'));
+        update(&mut app, shift('P'));
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("running"));
+        // The requests pane without a selection: nothing either.
+        update(&mut app, shift('K'));
+        update(&mut app, shift('P'));
+        assert!(app.modal.is_none());
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("no drafted review")
+        );
+        // n cancels.
+        update(&mut app, shift('J'));
+        update(&mut app, key('g'));
+        update(&mut app, shift('P'));
+        let fx = update(&mut app, key('n'));
+        assert!(bulk_effect(&fx).is_none());
+        assert!(app.reviews.bulk.is_none());
+    }
+
+    #[test]
+    fn a_second_bulk_post_waits_for_the_first() {
+        let mut app = with_two_drafts();
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        update(&mut app, key('y'));
+        update(&mut app, shift('P'));
+        assert!(app.modal.is_none(), "no second confirm");
+        assert!(app.status.as_ref().unwrap().text.contains("wait"));
+        // Not even through a stale confirm still on screen.
+        let fx = post_many(&mut app, vec![], false);
+        assert_eq!(fx, vec![]);
+        // Nor a single post from the editor.
+        update(&mut app, key('g'));
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, key('p'));
+        assert!(fx.is_empty() && app.modal.is_none(), "{fx:?}");
+        update(&mut app, code(KeyCode::Esc));
+        update(&mut app, Msg::BulkPostFinished { error: None });
+        update(&mut app, code(KeyCode::Esc));
+        update(&mut app, shift('P'));
+        assert!(
+            matches!(app.modal, Some(Modal::Confirm { .. })),
+            "{:?}",
+            app.modal
+        );
+    }
+
+    #[test]
+    fn bulk_results_stream_to_the_status_line_and_end_in_a_report() {
+        let mut app = with_two_drafts();
+        let mut third = review("rev00005", "drafted", "o/c", 5);
+        third.draft = Some(draft());
+        let mut runs = runs(&app.data).to_vec();
+        runs.push(third);
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        update(&mut app, key('y'));
+
+        let mut posted = review("rev00001", "posted", "o/b", 7);
+        posted.url = "https://github.com/o/b/pull/7".into();
+        update(
+            &mut app,
+            Msg::BulkPostProgress {
+                index: 0,
+                id: "review-rev00001".into(),
+                result: Ok(Box::new(posted)),
+            },
+        );
+        let status = app.status.clone().unwrap();
+        assert!(!status.error);
+        assert_eq!(status.text, "posting reviews 1/3: o/b#7 posted");
+        assert!(render(&app, 140, 30).contains("posting 2/3…"));
+        update(
+            &mut app,
+            Msg::BulkPostProgress {
+                index: 1,
+                id: "review-rev00004".into(),
+                result: Err(error(
+                    ErrorCode::Conflict,
+                    "PR head moved since the draft; re-run or pass allow_stale",
+                    None,
+                )),
+            },
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("o/a#4 stale"));
+        update(
+            &mut app,
+            Msg::BulkPostProgress {
+                index: 2,
+                id: "review-rev00005".into(),
+                result: Err(error(
+                    ErrorCode::Unavailable,
+                    "the review may already be posted on GitHub (timeout)",
+                    Some("check the PR"),
+                )),
+            },
+        );
+        let status = app.status.clone().unwrap();
+        assert!(
+            status.error && status.text.contains("MAY ALREADY BE POSTED"),
+            "{status:?}"
+        );
+        // A late message for another post is ignored.
+        update(
+            &mut app,
+            Msg::BulkPostProgress {
+                index: 2,
+                id: "review-other".into(),
+                result: Err(error(ErrorCode::Internal, "x", None)),
+            },
+        );
+        assert_eq!(app.reviews.bulk.as_ref().unwrap().results.len(), 3);
+
+        let fx = update(&mut app, Msg::BulkPostFinished { error: None });
+        assert!(app.reviews.bulk.is_none());
+        assert!(fx.contains(&Effect::Fetch(Resource::Status)), "{fx:?}");
+        let Some(Modal::Notice(notice)) = &app.modal else {
+            panic!("no report: {:?}", app.modal);
+        };
+        assert_eq!(
+            notice.title,
+            "Posted 1 of 3, 1 stale, 1 may already be posted"
+        );
+        assert_eq!(notice.lines[0], "THESE REVIEWS MAY ALREADY BE POSTED:");
+        assert_eq!(notice.lines[1], "  o/c#5");
+        let text = notice.lines.join("\n");
+        assert!(
+            text.contains("posted    o/b#7\n          https://github.com/o/b/pull/7"),
+            "{text}"
+        );
+        assert!(text.contains("stale     o/a#4"), "{text}");
+        assert!(text.contains("P then f"), "{text}");
+        // Only the stale one stays selected: the ambiguous one is never retried by accident.
+        assert_eq!(checked_runs(&app), ["review-rev00004"]);
+        assert!(app.status.as_ref().unwrap().error);
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("MAY ALREADY BE POSTED"), "{screen}");
+    }
+
+    #[test]
+    fn a_bulk_post_that_stops_early_reports_what_was_not_posted() {
+        let mut app = with_two_drafts();
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        update(&mut app, key('y'));
+        update(
+            &mut app,
+            Msg::BulkPostProgress {
+                index: 0,
+                id: "review-rev00001".into(),
+                result: Err(error(
+                    ErrorCode::Internal,
+                    "the review is already posted on GitHub (https://x/1) but trd could not \
+                     record it (disk is full); do not post it again",
+                    None,
+                )),
+            },
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("IS ALREADY POSTED")
+        );
+        update(
+            &mut app,
+            Msg::BulkPostFinished {
+                error: Some(ErrorBody::internal("a panic")),
+            },
+        );
+        let Some(Modal::Notice(notice)) = &app.modal else {
+            panic!("no report: {:?}", app.modal);
+        };
+        let text = notice.lines.join("\n");
+        assert!(text.contains("ARE ALREADY POSTED"), "{text}");
+        assert!(text.contains("Do NOT post them again"), "{text}");
+        assert!(text.contains("not posted o/a#4"), "{text}");
+        assert!(text.contains("stopped: a panic"), "{text}");
+        assert!(app.reviews.bulk.is_none());
+    }
+
+    #[test]
+    fn p_in_a_dirty_editor_does_not_post_the_unsaved_draft() {
+        let mut app = in_editor();
+        update(&mut app, key(' '));
+        assert!(editor(&app).dirty());
+        let fx = update(&mut app, shift('P'));
+        assert!(fx.is_empty() && app.modal.is_none(), "{fx:?}");
+        assert!(app.status.as_ref().unwrap().text.contains("save (w)"));
+        // Back in the runs pane after saving, the bulk post takes the stored draft only.
+        let mut stored = draft();
+        stored.verdict = "approve".into();
+        let mut list = reviews();
+        list[0].draft = Some(stored.clone());
+        update(&mut app, Msg::Loaded(Loaded::Reviews(list)));
+        update(&mut app, code(KeyCode::Esc));
+        update(&mut app, key('y'));
+        assert!(app.reviews.editor.is_none());
+        update(&mut app, shift('P'));
+        let (_, on_yes, _) = bulk_action(&app);
+        let Action::PostReviews { items, .. } = on_yes else {
+            panic!("{on_yes:?}");
+        };
+        assert_eq!(items[0].expected, stored);
+    }
+
+    #[test]
+    fn renders_the_bulk_confirm_with_coloured_markers_and_both_keys() {
+        use ratatui::style::Color;
+        let mut app = with_two_drafts();
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Post 2 reviews to GitHub?"), "{screen}");
+        assert!(screen.contains("✘ o/b#7  PR 7"), "{screen}");
+        assert!(screen.contains("✔ o/a#4  PR 4"), "{screen}");
+        assert!(screen.contains("y post all"), "{screen}");
+        assert!(
+            screen.contains("f post all, allowing stale heads"),
+            "{screen}"
+        );
+        let buffer = render_buffer(&app, 120, 30);
+        let fg = |s: &str| {
+            find_symbol(&buffer, s)
+                .iter()
+                .map(|c| c.2)
+                .collect::<Vec<_>>()
+        };
+        // The dialog's markers; the runs pane's are hidden behind it or the same colour.
+        assert!(fg("✘").contains(&Color::Red), "{:?}", fg("✘"));
+        assert!(fg("✔").iter().all(|c| *c == Color::Green), "{:?}", fg("✔"));
+        assert_ne!(fg("✔"), vec![]);
+    }
+
+    #[test]
+    fn the_bulk_confirm_scrolls_to_the_last_review() {
+        let mut app = on_reviews();
+        let runs: Vec<ReviewDto> = (1..=15)
+            .map(|n| {
+                let mut r = review(&format!("rev{n:05}"), "drafted", "o/b", n);
+                r.draft = Some(draft());
+                r
+            })
+            .collect();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        update(&mut app, shift('J'));
+        update(&mut app, key('a'));
+        update(&mut app, shift('P'));
+        let top = render(&app, 100, 30);
+        assert!(top.contains("Post 15 reviews"), "{top}");
+        assert!(!top.contains("o/b#15"), "{top}");
+        update(&mut app, key('G'));
+        let bottom = render(&app, 100, 30);
+        assert!(bottom.contains("o/b#15  PR 15"), "{bottom}");
+        assert!(bottom.contains("y post all"), "{bottom}");
+    }
+
+    #[test]
+    fn help_names_the_bulk_post_keys() {
+        let mut app = on_reviews();
+        update(&mut app, key('?'));
+        let screen = render(&app, 140, 40);
+        assert!(
+            screen.contains("P           post selected (or highlighted) drafted runs"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("space       select highlighted request or drafted run"),
+            "{screen}"
+        );
     }
 }
