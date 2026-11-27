@@ -107,7 +107,7 @@ pub trait Forge: Send + Sync {
     ) -> Result<String, PortError>;
     /// Every milestone of `repo`, open and closed.
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
-    /// The issues and pull requests (any state) in milestone `number` of `repo`.
+    /// The issues (not pull requests; any state) in milestone `number` of `repo`.
     async fn milestone_items(
         &self,
         repo: &RepoSlug,

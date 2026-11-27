@@ -98,12 +98,10 @@ async fn milestone_items_are_open_first_then_newest() {
         item.milestone = Some("v2.1".into());
         w.forge.add_item(item);
     }
-    w.forge.add_item(forge_item(
-        "acme/widget",
-        ItemKind::Pr,
-        9,
-        "2026-11-26T00:00:00Z",
-    ));
+    // A PR in the milestone is not one of its items.
+    let mut pr = forge_item("acme/widget", ItemKind::Pr, 9, "2026-11-26T00:00:00Z");
+    pr.milestone = Some("v2.1".into());
+    w.forge.add_item(pr);
     let items = w
         .service
         .milestone_items(&slug("acme/widget"), 3)
@@ -111,7 +109,8 @@ async fn milestone_items_are_open_first_then_newest() {
         .unwrap()
         .items;
     let numbers: Vec<u64> = items.iter().map(|i| i.number).collect();
-    assert_eq!(numbers, [3, 2, 1]);
+    assert_eq!(numbers, [3, 2, 1], "issues only, no PR #9");
+    assert!(items.iter().all(|i| i.kind == ItemKind::Issue));
     let err = w
         .service
         .milestone_items(&slug("other/repo"), 3)
@@ -133,6 +132,7 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
         item.milestone = Some("v2.1".into());
         w.forge.add_item(item);
     }
+    // PR #9 is in the milestone and closes issue #1, but is only shown as its linked PR.
     let pr = LinkedPr {
         number: 9,
         title: "Fix".into(),
@@ -154,11 +154,11 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
     };
     assert_eq!(linked(1), [pr]);
     assert_eq!(linked(2), []);
-    assert_eq!(linked(9), []);
+    assert!(items.iter().all(|i| i.number != 9), "no PR item");
 
     w.forge.fail_linked_prs();
     let items = w.service.milestone_items(&repo, 3).await.unwrap().items;
-    assert_eq!(items.len(), 3, "items still load without their linked PRs");
+    assert_eq!(items.len(), 2, "items still load without their linked PRs");
     assert!(items.iter().all(|i| i.linked_prs.is_empty()));
 }
 
@@ -166,12 +166,8 @@ async fn milestone_items_carry_the_prs_linked_to_each_issue() {
 async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() {
     let w = world().await;
     w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));
-    for (kind, n) in [
-        (ItemKind::Issue, 1),
-        (ItemKind::Issue, 2),
-        (ItemKind::Pr, 9),
-    ] {
-        let mut item = forge_item("acme/widget", kind, n, "2026-11-20T00:00:00Z");
+    for n in [1, 2] {
+        let mut item = forge_item("acme/widget", ItemKind::Issue, n, "2026-11-20T00:00:00Z");
         item.milestone = Some("v2.1".into());
         w.forge.add_item(item);
     }
@@ -215,7 +211,6 @@ async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() 
     assert_eq!(item(1).board_status.as_ref().unwrap().color, "YELLOW");
     assert_eq!(item(1).board_status.as_ref().unwrap().project, "Roadmap");
     assert_eq!(status(&item(2).board_status), None, "on no board");
-    assert_eq!(status(&item(9).board_status).as_deref(), Some("In Review"));
     let linked: Vec<Option<String>> = item(1)
         .linked_prs
         .iter()
@@ -223,7 +218,8 @@ async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() 
         .collect();
     assert_eq!(
         linked,
-        [Some("In Review".to_string()), Some("Backlog".to_string())]
+        [Some("In Review".to_string()), Some("Backlog".to_string())],
+        "PR #9 and #20 are linked PRs of issue #1"
     );
     assert_eq!(
         w.forge.project_item_calls(),

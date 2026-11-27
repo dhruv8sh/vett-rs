@@ -94,8 +94,8 @@ impl ForgeMetaService {
         Ok(listing)
     }
 
-    /// The issues and pull requests in milestone `number` of `repo`: open first, then most
-    /// recently updated, each issue with the pull requests that close it, and each item and
+    /// The issues (not pull requests) in milestone `number` of `repo`: open first, then most
+    /// recently updated, each with the pull requests that close it, and each issue and
     /// linked PR with its board Status. `NotFound` when `repo` is not a registered project's.
     /// The linked PRs and the board Status are a best effort: when they cannot be fetched
     /// the items come without them (a board failure adds a board warning).
@@ -110,11 +110,11 @@ impl ForgeMetaService {
             self.forge.milestone_linked_prs(repo, number)
         );
         let mut items = items?;
+        // A milestone's items are its issues; its PRs are the issues' linked PRs.
+        items.retain(|i| i.kind == ItemKind::Issue);
         let mut linked = linked.unwrap_or_default();
         for item in &mut items {
-            if item.kind == ItemKind::Issue {
-                item.linked_prs = linked.remove(&item.number).unwrap_or_default();
-            }
+            item.linked_prs = linked.remove(&item.number).unwrap_or_default();
         }
         items.sort_by_key(|i| (i.state != ItemState::Open, Reverse(i.updated_at)));
         // One batch for the items and their linked PRs.

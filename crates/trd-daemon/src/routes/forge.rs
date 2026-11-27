@@ -89,7 +89,7 @@ pub async fn labels(
     Ok(Json(convert::listing(listing, convert::label)))
 }
 
-/// `GET /v1/forge/milestones/items?repo=&number=`: the milestone's issues and PRs.
+/// `GET /v1/forge/milestones/items?repo=&number=`: the milestone's issues (each with its linked PRs).
 pub async fn milestone_items(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<MilestoneItemsParams>,

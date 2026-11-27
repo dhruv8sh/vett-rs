@@ -1,10 +1,10 @@
 //! Milestones: every milestone of every project, with its progress. `enter` lists the
-//! milestone's issues and PRs, each issue followed by the PRs that close it (`↳` rows).
+//! milestone's issues, each followed by the PRs that close it (`↳` rows).
 //! Each row shows its GitHub state as a marker (`●` open, `◆` merged, `✕` closed) and its
 //! GitHub Projects board Status in the board's colour (`-` on no board).
 //! There `m`/`L` change an item's milestone or labels, and `l` on an issue starts a task
 //! for it (or offers its existing one) and opens the launch form with the issue as the
-//! prompt. `l` works on issues only: a PR already has a branch and usually a task.
+//! prompt. On a `↳` linked-PR row `l` only hints.
 
 use std::time::Instant;
 
@@ -15,8 +15,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
 use trd_api::{
-    ForgeItemDto, ItemKindDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto,
-    TaskDto,
+    ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, TaskDto,
 };
 
 use crate::app::{Action, App, Modal};
@@ -35,7 +34,7 @@ pub const SHOWN: &[Resource] = &[Resource::Milestones, Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[
     (
         "enter",
-        "list the milestone's issues and PRs (↳: PRs closing an issue)",
+        "list the milestone's issues (↳: PRs closing an issue)",
     ),
     ("o", "open the milestone (or item, or ↳ PR) in the browser"),
     (
@@ -113,13 +112,6 @@ pub struct OpenMilestone {
     pub stale: bool,
 }
 
-fn kind_text(kind: ItemKindDto) -> &'static str {
-    match kind {
-        ItemKindDto::Issue => "issue",
-        ItemKindDto::Pr => "PR",
-    }
-}
-
 fn item_state_text(state: ItemStateDto) -> &'static str {
     match state {
         ItemStateDto::Open => "open",
@@ -150,7 +142,6 @@ impl OpenMilestone {
                     .map(|p| format!("#{}", p.number))
                     .collect();
                 let mut fields = vec![
-                    kind_text(i.kind),
                     &number,
                     &i.title,
                     item_state_text(i.state),
@@ -177,13 +168,11 @@ impl OpenMilestone {
         let mut rows = Vec::new();
         for item in self.items() {
             rows.push(Row::Item(item));
-            if item.kind == ItemKindDto::Issue {
-                rows.extend(
-                    item.linked_prs
-                        .iter()
-                        .map(|pr| Row::Linked { issue: item, pr }),
-                );
-            }
+            rows.extend(
+                item.linked_prs
+                    .iter()
+                    .map(|pr| Row::Linked { issue: item, pr }),
+            );
         }
         rows
     }
@@ -311,8 +300,8 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('l') => {
             let repo = open.repo.clone();
             let issue = match open.selected() {
-                Some(Row::Item(i)) if i.kind == ItemKindDto::Issue => i.clone(),
-                Some(_) => {
+                Some(Row::Item(i)) => i.clone(),
+                Some(Row::Linked { .. }) => {
                     app.info("launch works on issues: select an issue row");
                     return Some(Vec::new());
                 }
@@ -676,7 +665,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
             Row::Item(i) => TableRow::new(
                 row.key(),
                 [
-                    Cell::from(kind_text(i.kind)),
+                    Cell::from(""),
                     Cell::from(format!("#{}", i.number)),
                     Cell::from(fmt::state_marker(i.state)),
                     Cell::from(i.title.as_str()),
@@ -715,7 +704,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
         None => "loading…".to_string(),
         Some(Err(e)) => format!("cannot load the items: {e}"),
         Some(Ok(_)) if open.filter.is_active() => NO_MATCH.to_string(),
-        Some(Ok(_)) => "no issues or PRs in this milestone".to_string(),
+        Some(Ok(_)) => "no issues in this milestone".to_string(),
     };
     SelectableTable::new(
         title,
@@ -723,7 +712,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
             "", "#", "", "title", "status", "labels", "author", "updated",
         ],
         vec![
-            Constraint::Length(5),
+            Constraint::Length(3),
             Constraint::Length(7),
             Constraint::Length(1),
             Constraint::Fill(3),
@@ -757,6 +746,7 @@ mod tests {
     use crate::app::update;
     use crate::msg::{Done, Loaded, Msg};
     use crate::testutil::*;
+    use trd_api::ItemKindDto;
 
     fn on_milestones() -> App {
         let mut app = app();
@@ -831,10 +821,7 @@ mod tests {
         let screen = render(&app, 120, 20);
         assert!(screen.contains("o/a · v2.1 (2)"), "{screen}");
         assert!(screen.contains("Crash on start"));
-        assert!(
-            screen.contains("◆ Fix the crash"),
-            "merged marker: {screen}"
-        );
+        assert!(screen.contains("✕ Fix the typo"), "closed marker: {screen}");
         assert!(screen.contains("wip"));
         assert!(screen.contains("esc back"));
     }
@@ -913,8 +900,8 @@ mod tests {
         );
     }
 
-    /// [`milestone_items`] with a body on issue #1613, which PRs #20 (open) and #9 (merged,
-    /// also an item) close.
+    /// [`milestone_items`] with a body on issue #1613, which PRs #20 (open) and #21 (merged)
+    /// close.
     fn linked_items() -> Vec<ForgeItemDto> {
         let mut items = milestone_items();
         items[0].body = "  It crashes.\n".into();
@@ -928,11 +915,11 @@ mod tests {
                 board_status: Some(board("In Review", "PURPLE")),
             },
             LinkedPrDto {
-                number: 9,
+                number: 21,
                 title: "Fix the crash".into(),
                 author: "carol".into(),
                 state: ItemStateDto::Merged,
-                url: "https://github.com/o/a/pull/9".into(),
+                url: "https://github.com/o/a/pull/21".into(),
                 board_status: None,
             },
         ];
@@ -970,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_prs_render_under_their_issue_and_a_milestone_pr_also_on_its_own_row() {
+    fn linked_prs_render_under_their_issue_and_no_pr_is_a_top_level_row() {
         let app = with_linked(vec![]);
         let screen = render(&app, 120, 20);
         let issue = row_of(&screen, "Crash on start");
@@ -982,13 +969,13 @@ mod tests {
             screen.lines().nth(first).unwrap().contains("#20"),
             "{screen}"
         );
-        // PR #9 is an item too: its own row follows the issue's linked rows.
-        let own = screen
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| l.contains("Fix the crash"))
-            .count();
-        assert_eq!(own, 2, "{screen}");
+        // The milestone's issues only: PRs show as ↳ rows, never as rows of their own,
+        // and there is no kind column.
+        for line in screen.lines().filter(|l| l.contains("Fix the crash")) {
+            assert!(line.contains("↳"), "{line}");
+        }
+        assert!(!screen.contains("PR "), "{screen}");
+        assert!(screen.contains("Fix the typo"), "{screen}");
         assert!(screen.contains("o/a · v2.1 (2)"), "{screen}");
         assert!(screen.contains("l launch issue"), "{screen}");
     }
@@ -1001,7 +988,7 @@ mod tests {
         assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/20".into())));
         update(&mut app, key('j'));
         let fx = update(&mut app, code(KeyCode::Enter));
-        assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/9".into())));
+        assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/21".into())));
         let fx = update(&mut app, key('L'));
         assert!(fx.is_empty(), "{fx:?}");
         assert_eq!(app.modal, None);
@@ -1113,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn l_on_a_pr_row_or_the_milestone_list_only_hints() {
+    fn l_on_a_linked_pr_row_or_the_milestone_list_only_hints() {
         let mut app = on_milestones();
         assert_eq!(update(&mut app, key('l')), []);
         assert_eq!(app.modal, None);
@@ -1125,11 +1112,9 @@ mod tests {
                 .contains("select an issue")
         );
         let mut app = with_linked(vec![]);
-        for _ in 0..3 {
-            update(&mut app, key('j'));
-        }
-        // the merged PR item, then its linked row above it
+        // the two linked rows under issue #1613
         for _ in 0..2 {
+            update(&mut app, key('j'));
             assert_eq!(update(&mut app, key('l')), []);
             assert_eq!(app.modal, None);
             assert!(
@@ -1139,7 +1124,6 @@ mod tests {
                     .text
                     .contains("launch works on issues")
             );
-            update(&mut app, key('k'));
         }
     }
 
@@ -1193,7 +1177,7 @@ mod tests {
         // On no board: `-`.
         let pr = screen
             .lines()
-            .find(|l| l.contains("PR ") && l.contains("Fix the crash"))
+            .find(|l| l.contains("↳") && l.contains("Fix the crash"))
             .unwrap();
         assert!(pr.contains(" - "), "{pr}");
     }
@@ -1243,7 +1227,7 @@ mod tests {
         );
         let screen = render(&app, 120, 20);
         assert!(screen.contains("● Crash on start"), "{screen}");
-        assert!(screen.contains("◆ Fix the crash"), "{screen}");
+        assert!(screen.contains("✕ Fix the typo"), "{screen}");
         assert!(screen.contains("board status unavailable"), "{screen}");
         // Said once: a refetch with the same failure does not repeat it.
         app.status = None;

@@ -236,12 +236,6 @@ pub fn parse_milestones(repo: &RepoSlug, json: &str) -> Result<Vec<Milestone>, P
 }
 
 #[derive(Deserialize)]
-struct GhRestPull {
-    #[serde(default)]
-    merged_at: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct GhRestIssue {
     number: u64,
     title: String,
@@ -257,44 +251,35 @@ struct GhRestIssue {
     body: Option<String>,
     /// Present on pull requests only.
     #[serde(default)]
-    pull_request: Option<GhRestPull>,
+    pull_request: Option<serde::de::IgnoredAny>,
 }
 
 /// Output of `gh api repos/{o}/{r}/issues?milestone=N --paginate --slurp`: an array of
-/// pages. Pull requests carry a `pull_request` object (with `merged_at` once merged).
+/// pages. The issues endpoint also lists pull requests (they carry a `pull_request`
+/// object); those are left out: a milestone's items are its issues.
 pub fn parse_milestone_items(repo: &RepoSlug, json: &str) -> Result<Vec<ForgeItem>, PortError> {
     let pages: Vec<Vec<GhRestIssue>> = decode(json)?;
     Ok(pages
         .into_iter()
         .flatten()
-        .map(|i| {
-            let merged = i
-                .pull_request
-                .as_ref()
-                .is_some_and(|p| p.merged_at.is_some());
-            ForgeItem {
-                repo: repo.clone(),
-                kind: if i.pull_request.is_some() {
-                    ItemKind::Pr
-                } else {
-                    ItemKind::Issue
-                },
-                number: i.number,
-                title: i.title,
-                author: login(i.user),
-                state: match (i.state.as_str(), merged) {
-                    (_, true) => ItemState::Merged,
-                    ("open", _) => ItemState::Open,
-                    _ => ItemState::Closed,
-                },
-                url: i.html_url,
-                milestone: milestone_title(i.milestone),
-                labels: label_names(i.labels),
-                updated_at: i.updated_at,
-                body: i.body.unwrap_or_default(),
-                linked_prs: Vec::new(),
-                board_status: None,
-            }
+        .filter(|i| i.pull_request.is_none())
+        .map(|i| ForgeItem {
+            repo: repo.clone(),
+            kind: ItemKind::Issue,
+            number: i.number,
+            title: i.title,
+            author: login(i.user),
+            state: match i.state.as_str() {
+                "open" => ItemState::Open,
+                _ => ItemState::Closed,
+            },
+            url: i.html_url,
+            milestone: milestone_title(i.milestone),
+            labels: label_names(i.labels),
+            updated_at: i.updated_at,
+            body: i.body.unwrap_or_default(),
+            linked_prs: Vec::new(),
+            board_status: None,
         })
         .collect())
 }

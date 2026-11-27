@@ -49,7 +49,7 @@ async fn handler(
             "url": "https://github.com/acme/widget/milestone/3"
         }])),
         ("GET", "/v1/forge/milestones/items") => list(json!([{
-            "repo": "acme/widget", "kind": "pr", "number": 7, "title": "Fix", "author": "bob",
+            "repo": "acme/widget", "kind": "issue", "number": 7, "title": "Fix", "author": "bob",
             "state": "merged", "url": "u", "milestone": "v2.1", "labels": ["bug"],
             "updated_at": "2026-11-26T00:00:00Z"
         }, {
@@ -113,7 +113,7 @@ async fn forge_methods_call_their_routes() {
     assert_eq!(milestones.items[0].percent_complete, 25);
 
     let items = client.milestone_items("acme/widget", 3).await.unwrap();
-    assert_eq!(items.items[0].kind, ItemKindDto::Pr);
+    assert_eq!(items.items[0].kind, ItemKindDto::Issue);
     assert_eq!(items.items[0].labels, ["bug"]);
     assert!(
         items.items[0].linked_prs.is_empty() && items.items[0].board_status.is_none(),

@@ -53,7 +53,7 @@ pub enum Effect {
         items: Vec<BulkPostItem>,
         allow_stale: bool,
     },
-    /// The issues and PRs of milestone `number` of `repo`; answered with
+    /// The issues of milestone `number` of `repo`; answered with
     /// `Msg::MilestoneItems`.
     FetchMilestoneItems { repo: String, number: u64 },
     /// Every milestone of `item`'s repo, for the milestone picker; answered with

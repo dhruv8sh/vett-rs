@@ -670,22 +670,22 @@ mod milestones_and_labels {
     }
 
     #[test]
-    fn parses_milestone_items_across_pages() {
+    fn parses_milestone_items_across_pages_without_the_prs() {
         let items = parse_milestone_items(&repo(), &read("milestone_items.json")).unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].kind, ItemKind::Issue);
+        // The fixture holds issues #40 and #43 and pull requests #41 and #42: the PRs
+        // (marked by `pull_request`) are excluded.
+        let numbers: Vec<u64> = items.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [40, 43]);
+        assert!(items.iter().all(|i| i.kind == ItemKind::Issue));
         assert_eq!(items[0].state, ItemState::Open);
         assert_eq!(items[0].labels, ["bug"]);
         assert_eq!(items[0].milestone.as_deref(), Some("v2.1"));
         assert_eq!(items[0].body, "It crashes when started.");
         assert_eq!(items[0].linked_prs, []);
-        assert_eq!(items[1].kind, ItemKind::Pr);
         assert_eq!(items[1].body, "");
-        assert_eq!(items[1].state, ItemState::Merged);
+        assert_eq!(items[1].state, ItemState::Closed);
         assert_eq!(items[1].author, "ghost");
-        assert_eq!(items[2].kind, ItemKind::Pr);
-        assert_eq!(items[2].state, ItemState::Closed);
-        assert_eq!(items[2].url, "https://github.com/acme/widget/pull/42");
+        assert_eq!(items[1].url, "https://github.com/acme/widget/issues/43");
     }
 
     #[test]
@@ -713,7 +713,7 @@ mod milestones_and_labels {
         );
         let forge = GhForge::new(fake_gh(dir.path(), &script));
         assert_eq!(forge.list_milestones(&repo()).await.unwrap().len(), 2);
-        assert_eq!(forge.milestone_items(&repo(), 3).await.unwrap().len(), 3);
+        assert_eq!(forge.milestone_items(&repo(), 3).await.unwrap().len(), 2);
         assert_eq!(
             forge.milestone_linked_prs(&repo(), 3).await.unwrap()[&40].len(),
             2

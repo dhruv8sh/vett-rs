@@ -13,6 +13,9 @@
     {"number": 42, "title": "Abandoned idea", "user": {"login": "hubot"}, "state": "closed",
      "html_url": "https://github.com/acme/widget/pull/42", "labels": [{"name": "wip"}],
      "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-19T10:00:00Z",
-     "pull_request": {"url": "https://api.github.com/repos/acme/widget/pulls/42", "merged_at": null}}
+     "pull_request": {"url": "https://api.github.com/repos/acme/widget/pulls/42", "merged_at": null}},
+    {"number": 43, "title": "Old report", "user": null, "state": "closed",
+     "html_url": "https://github.com/acme/widget/issues/43", "labels": [],
+     "milestone": {"number": 3, "title": "v2.1"}, "updated_at": "2026-11-18T10:00:00Z"}
   ]
 ]

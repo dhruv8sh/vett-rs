@@ -443,7 +443,7 @@ pub fn milestones() -> ListDto<trd_api::MilestoneDto> {
 }
 
 /// The items of `o/a` milestone 3: issue #1613 (labels wip, `In Progress` on the board) and
-/// merged PR #9 (on no board).
+/// closed issue #9 (on no board).
 pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
     let item = |kind, number: u64, title: &str, state, labels: &[&str]| trd_api::ForgeItemDto {
         repo: "o/a".into(),
@@ -471,10 +471,10 @@ pub fn milestone_items() -> Vec<trd_api::ForgeItemDto> {
     vec![
         issue,
         item(
-            trd_api::ItemKindDto::Pr,
+            trd_api::ItemKindDto::Issue,
             9,
-            "Fix the crash",
-            trd_api::ItemStateDto::Merged,
+            "Fix the typo",
+            trd_api::ItemStateDto::Closed,
             &[],
         ),
     ]

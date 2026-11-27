@@ -733,7 +733,8 @@ pub enum ItemKindDto {
     Pr,
 }
 
-/// An issue or pull request; item of `GET /v1/forge/milestones/items`.
+/// An issue or pull request. Items of `GET /v1/forge/milestones/items` are issues only
+/// (`kind` is always `issue`; the PRs are the issues' `linked_prs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeItemDto {
     pub repo: String,

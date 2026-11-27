@@ -27,7 +27,7 @@ impl Client {
         self.get_query(routes::FORGE_MILESTONES, params).await
     }
 
-    /// `GET /v1/forge/milestones/items`: the issues and PRs of milestone `number` of `repo`.
+    /// `GET /v1/forge/milestones/items`: the issues of milestone `number` of `repo` (PRs only as the issues' linked PRs).
     pub async fn milestone_items(
         &self,
         repo: &str,
