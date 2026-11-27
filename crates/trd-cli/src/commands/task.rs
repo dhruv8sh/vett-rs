@@ -81,7 +81,11 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     // With --base auto, --yes also accepts the suggestion, so it does not need --launch.
     let mut launch_only = args.launch_opts.clone();
     if auto {
+        // These also steer the base pick.
         launch_only.yes = false;
+        launch_only.agent = None;
+        launch_only.model = None;
+        launch_only.effort = None;
     }
     if !args.launch && super::launch::any_set(&launch_only) {
         return Err(ErrorBody::new(
@@ -108,6 +112,9 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
                 project: args.project.clone(),
                 cwd: here.clone(),
                 issue,
+                agent: args.launch_opts.agent.clone(),
+                model: args.launch_opts.model.clone(),
+                effort: args.launch_opts.effort.clone(),
             })
             .await?;
         let base = choose(ctx.json, &suggested, args.launch_opts.yes)?;

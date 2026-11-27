@@ -1,7 +1,6 @@
 use std::io::IsTerminal;
 
 use futures::FutureExt;
-use std::process::Command as Process;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -9,9 +8,10 @@ use trd_api::posting::{self, PostOutcome};
 use trd_api::{
     ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto, RegisterProjectReq,
     ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef,
-    ReviewRequestDto, StartReviewsRequest, routes,
+    ReviewRequestDto, SettingsDto, StartReviewsRequest, routes,
 };
 
+use super::apps;
 use super::review_guide::{self, GuideFlag};
 use super::{CmdResult, cwd};
 use crate::cli::{ReviewCommand, ReviewStartArgs};
@@ -131,7 +131,9 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         ));
     }
     let mut request = StartReviewsRequest {
-        effort: Some(args.effort.as_str().to_string()),
+        effort: args.effort.map(|e| e.as_str().to_string()),
+        model: args.model.clone(),
+        agent: args.agent.clone(),
         ..Default::default()
     };
     if args.pending {
@@ -252,39 +254,19 @@ async fn choose_guides(
 
 // ---- edit ----
 
-/// `$VISUAL`, then `$EDITOR`, then `vi`; empty values count as unset.
-fn configured_editor() -> Option<String> {
-    ["VISUAL", "EDITOR"]
-        .iter()
-        .filter_map(|v| std::env::var(v).ok())
-        .find(|v| !v.trim().is_empty())
-}
-
-fn editor() -> String {
-    configured_editor().unwrap_or_else(|| "vi".to_string())
-}
-
-pub(crate) fn run_editor(path: &std::path::Path) -> Result<(), ErrorBody> {
-    let editor = editor();
-    // Through `sh` so that `EDITOR="code -w"` works, as git does.
-    let status = Process::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$@\""))
-        .arg("trd-editor")
-        .arg(path)
-        .status()
-        .map_err(|e| {
-            ErrorBody::internal(format!("cannot run the editor `{editor}`: {e}"))
-                .with_hint("set $VISUAL or $EDITOR")
-        })?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ErrorBody::internal(format!(
-            "the editor `{editor}` failed ({status}); nothing was saved"
-        ))
-        .with_hint("set $VISUAL or $EDITOR"))
-    }
+/// Runs the editor of `project`'s settings on `path` (blocking).
+pub(crate) async fn edit_file(
+    ctx: &Ctx,
+    project: Option<&str>,
+    path: &std::path::Path,
+) -> Result<(), ErrorBody> {
+    let settings = apps::settings(ctx, project).await;
+    let editor = apps::editor(settings.as_ref());
+    let path = path.to_path_buf();
+    // The editor may block on its own, so keep it off the async runtime's threads.
+    tokio::task::spawn_blocking(move || apps::run_editor(&editor, &path))
+        .await
+        .map_err(|e| ErrorBody::internal(e.to_string()))?
 }
 
 /// Keeps `file` (the user's edits) so a failed save is not lost, and says where. The file is
@@ -311,12 +293,15 @@ async fn edit(ctx: &Ctx, key: &str) -> CmdResult {
             ),
         ));
     };
-    if ctx.json && !std::io::stdin().is_terminal() && configured_editor().is_none() {
+    let settings = apps::settings(ctx, Some(&run.project_id)).await;
+    if ctx.json && !std::io::stdin().is_terminal() && !apps::editor_chosen(settings.as_ref()) {
         return Err(ErrorBody::new(
             ErrorCode::Usage,
             "no terminal and no $VISUAL or $EDITOR to edit the draft with",
         )
-        .with_hint("set $EDITOR to a command that edits the file, or run on a terminal"));
+        .with_hint(
+            "set apps.editor or $EDITOR to a command that edits the file, or run on a terminal",
+        ));
     }
     let text = draft_to_toml(&original);
     let mut file = tempfile::Builder::new()
@@ -326,9 +311,10 @@ async fn edit(ctx: &Ctx, key: &str) -> CmdResult {
         .map_err(|e| ErrorBody::internal(format!("cannot create a temporary file: {e}")))?;
     std::io::Write::write_all(&mut file, text.as_bytes())
         .map_err(|e| ErrorBody::internal(format!("cannot write the temporary file: {e}")))?;
+    let editor = apps::editor(settings.as_ref());
     let path = file.path().to_path_buf();
     // The editor may block on its own, so keep it off the async runtime's threads.
-    let ran = tokio::task::spawn_blocking(move || run_editor(&path))
+    let ran = tokio::task::spawn_blocking(move || apps::run_editor(&editor, &path))
         .await
         .map_err(|e| ErrorBody::internal(e.to_string()))?;
     if let Err(mut body) = ran {
@@ -465,6 +451,15 @@ async fn post(ctx: &Ctx, key: &str, yes: bool, allow_stale: bool) -> CmdResult {
             posted.number,
             posted.url
         );
+    }
+    let settings = apps::settings(ctx, Some(&posted.project_id)).await;
+    if apps::flag(
+        settings.as_ref(),
+        "open_in_browser.after_review_post",
+        false,
+    ) && let Err(e) = apps::open_url(settings.as_ref(), &posted.url)
+    {
+        eprintln!("warning: {e}");
     }
     Ok(())
 }
@@ -653,9 +648,50 @@ async fn bulk_post(ctx: &Ctx, targets: Targets, yes: bool, allow_stale: bool) ->
         });
     } else {
         report_summary(&results, &items[results.len()..], interrupted, all);
+        open_posted(ctx, &items, &results).await;
     }
     output::set_exit_code(code);
     Ok(())
+}
+
+/// With `open_in_browser.after_review_post`, asks once (on a terminal only) whether to open
+/// the posted pull requests.
+async fn open_posted(ctx: &Ctx, items: &[(&ReviewDto, &ReviewDraftDto)], results: &[BulkResult]) {
+    let mut urls: Vec<(String, Option<SettingsDto>)> = Vec::new();
+    for (result, (run, _)) in results.iter().zip(items) {
+        if result.outcome != PostOutcome::Posted {
+            continue;
+        }
+        let settings = apps::settings(ctx, Some(&run.project_id)).await;
+        if apps::flag(
+            settings.as_ref(),
+            "open_in_browser.after_review_post",
+            false,
+        ) {
+            urls.push((run.url.clone(), settings));
+        }
+    }
+    if urls.is_empty() || !should_prompt() {
+        return;
+    }
+    let n = urls.len();
+    let open = dialoguer::Confirm::new()
+        .with_prompt(format!(
+            "Open {n} pull request{} in the browser?",
+            if n == 1 { "" } else { "s" }
+        ))
+        .default(false)
+        .interact_opt()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if open {
+        for (url, settings) in &urls {
+            if let Err(e) = apps::open_url(settings.as_ref(), url) {
+                eprintln!("warning: {e}");
+            }
+        }
+    }
 }
 
 /// Posts `items` one after another, each expecting the draft that was shown, reporting each

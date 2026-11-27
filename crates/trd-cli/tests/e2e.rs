@@ -4,7 +4,7 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Env {
     home: tempfile::TempDir,
@@ -1478,4 +1478,69 @@ fn task_new_base_auto_works_with_launch() {
     assert_eq!(launched["suggested_base"]["base"], "release");
     let (_, task) = env.json(&["task", "show", "fix-login"]);
     assert_eq!(task["base"], "release");
+}
+
+#[test]
+fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "Fix login"]);
+    assert_eq!(code, 0, "{task}");
+    for (key, value) in [
+        ("agent.launch.model", "opus"),
+        ("agent.launch.effort", "high"),
+        ("agent.launch.permission_mode", "plan"),
+        ("context.launch", "README.md"),
+    ] {
+        let (code, set) = env.json(&["config", "set", key, value, "--project", "widget"]);
+        assert_eq!(code, 0, "{key}: {set}");
+    }
+    let (code, launched) = env.json(&["task", "launch", "fix-login", "-p", "go", "--yes"]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(
+        (&launched["mode"], &launched["effort"], &launched["model"]),
+        (&json!("plan"), &json!("high"), &json!("opus"))
+    );
+    assert_eq!(launched["files"], json!(["@README.md"]));
+    let argv = recorded_argv(&record);
+    let claude = argv.iter().position(|a| a == "claude").unwrap();
+    assert_eq!(
+        argv[claude..],
+        [
+            "claude",
+            "--permission-mode",
+            "plan",
+            "--effort",
+            "high",
+            "--model",
+            "opus",
+            "--",
+            "go\n\n@README.md",
+        ]
+    );
+
+    let _ = std::fs::remove_file(&record);
+    let (code, launched) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "-p",
+        "go",
+        "--model",
+        "sonnet",
+        "--effort",
+        "low",
+        "--mode",
+        "default",
+        "--no-context",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["files"], json!([]));
+    let argv = recorded_argv(&record);
+    let claude = argv.iter().position(|a| a == "claude").unwrap();
+    assert_eq!(
+        argv[claude..],
+        ["claude", "--effort", "low", "--model", "sonnet", "--", "go"]
+    );
 }

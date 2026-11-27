@@ -43,6 +43,12 @@ pub enum Command {
         #[command(subcommand)]
         command: BuildCommand,
     },
+    /// Show and change settings (global, or a project's with --project)
+    #[command(after_help = CONFIG_HELP)]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Review pull requests with an agent, then edit and post the drafts
     Review {
         #[command(subcommand)]
@@ -56,6 +62,43 @@ pub enum Command {
         /// Replay events after this sequence number first (default: only new events)
         #[arg(long)]
         after: Option<u64>,
+    },
+}
+
+pub const CONFIG_HELP: &str = "\
+Each setting resolves project, then global, then the system default; `list` shows where each
+value comes from. Values are typed: `true`/`false`, numbers, words, commands (split like a shell
+would, never run by one) and file lists (`a.md,b.md` or a JSON list; in a project, paths in its
+clone). `[terminal] command` in the config file is the global apps.terminal.";
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Every setting with its value and where it comes from
+    List {
+        /// A project (name, id, root or owner/name); default: the global settings
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// One setting
+    Get {
+        key: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Set a setting (globally, or for --project)
+    Set {
+        key: String,
+        /// The value (a JSON value is taken as is)
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove a setting from a scope: it inherits again
+    Unset {
+        key: String,
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -189,11 +232,14 @@ pub struct TaskNewArgs {
 
 pub const LAUNCH_HELP: &str = "\
 The window runs `claude` in the task's worktree. Files become `@path` references in the
-prompt (as in Claude Code); files outside the worktree also get `--add-dir`. Without -p or
---prompt-file, a terminal opens $EDITOR for the prompt.
+prompt (as in Claude Code); files outside the worktree also get `--add-dir`. The project's
+context.launch files are attached too (--no-context leaves them out). Without -p or
+--prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR) for the prompt.
 
-The terminal is `command` under `[terminal]` in the config file, else $TERMINAL, else the first
-found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm.
+Mode, effort and model default to the project's agent.launch.* settings (`trd config list`).
+The terminal is the apps.terminal setting (`command` under `[terminal]` in the config file),
+else $TERMINAL, else the first found of kitty, alacritty, foot, wezterm, ghostty, konsole,
+gnome-terminal, xterm.
 
 --mode bypassPermissions lets claude run any command without asking: on a terminal you must
 type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
@@ -222,9 +268,19 @@ pub struct LaunchArgs {
     /// Permission mode
     #[arg(long, value_name = "MODE", value_parser = clap::builder::PossibleValuesParser::new(MODES))]
     pub mode: Option<String>,
-    /// Effort level
+    /// Effort level (default: the project's `agent.launch.effort`; with `task new --base
+    /// auto`, also the base pick's)
     #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(EFFORTS))]
     pub effort: Option<String>,
+    /// The model, e.g. `opus` (default: the project's `agent.launch.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
+    /// Attach none of the project's `context.launch` files
+    #[arg(long)]
+    pub no_context: bool,
     /// Do not ask before launching (bypassPermissions still asks on a terminal)
     #[arg(long)]
     pub yes: bool,
@@ -513,9 +569,15 @@ pub struct ReviewStartArgs {
     /// With --pending: only pull requests not updated for this long (e.g. 30m, 4h, 2d)
     #[arg(long, value_parser = parse_duration_secs, value_name = "AGE")]
     pub older_than: Option<u64>,
-    /// How thorough the review is
-    #[arg(long, value_enum, default_value_t = EffortArg::Medium)]
-    pub effort: EffortArg,
+    /// How thorough the review is (default: each project's `agent.review.effort`, medium)
+    #[arg(long, value_enum)]
+    pub effort: Option<EffortArg>,
+    /// The model, e.g. `opus` (default: each project's `agent.review.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
     /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
     #[arg(long)]
     pub project: Option<String>,
@@ -533,6 +595,7 @@ pub enum EffortArg {
     Medium,
     High,
     Xhigh,
+    Max,
 }
 
 impl EffortArg {
@@ -542,6 +605,7 @@ impl EffortArg {
             Self::Medium => "medium",
             Self::High => "high",
             Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }

@@ -1,4 +1,6 @@
+mod apps;
 mod build;
+mod config;
 pub mod daemon;
 mod events;
 mod launch;
@@ -31,6 +33,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Setup(args) => setup::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Build { command } => build::run(&ctx, command).await,
+        Command::Config { command } => config::run(&ctx, command).await,
         Command::Review { command } => review::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
         Command::Tui => tui::run(&ctx).await,

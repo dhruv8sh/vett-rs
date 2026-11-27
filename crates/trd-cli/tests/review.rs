@@ -1242,3 +1242,177 @@ fn bulk_post_asks_once_and_declining_posts_nothing() {
     );
     assert_eq!(f.posted_numbers(), [7, 8]);
 }
+
+/// Waits for a file a detached process writes.
+fn wait_file(path: &Path) -> String {
+    for _ in 0..500 {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.is_empty()
+        {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{} was never written", path.display());
+}
+
+#[test]
+fn config_lists_sets_gets_and_unsets_as_json() {
+    let f = fixture();
+    let (code, all) = f.json(&["config", "list"]);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!(all["scope"], "global");
+    assert!(all["settings"].as_array().unwrap().len() > 20);
+
+    let (code, set) = f.json(&["config", "set", "review.max_comments", "12"]);
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(
+        (&set["value"], &set["source"]),
+        (&json!(12), &json!("global"))
+    );
+    let (code, set) = f.json(&[
+        "config",
+        "set",
+        "apps.editor",
+        "code --wait",
+        "--project",
+        "widget",
+    ]);
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(set["source"], "project");
+    let (code, got) = f.json(&["config", "get", "apps.editor", "--project", "acme/widget"]);
+    assert_eq!(code, 0, "{got}");
+    assert_eq!(got["value"], "code --wait");
+    let (code, got) = f.json(&["config", "get", "apps.editor"]);
+    assert_eq!(code, 0, "{got}");
+    assert!(got["value"].is_null(), "{got}");
+    assert!(got["default_hint"].as_str().unwrap().contains("EDITOR"));
+    let (code, files) = f.json(&["config", "set", "context.planning", "docs/a.md,docs/b.md"]);
+    assert_eq!(code, 0, "{files}");
+    assert_eq!(files["value"], json!(["docs/a.md", "docs/b.md"]));
+
+    let (code, unset) = f.json(&["config", "unset", "review.max_comments"]);
+    assert_eq!(code, 0, "{unset}");
+    assert_eq!(
+        (&unset["value"], &unset["source"]),
+        (&json!(30), &json!("system"))
+    );
+
+    for bad in [
+        vec!["config", "set", "agent.review.effort", "huge"],
+        vec!["config", "set", "no.such.key", "1"],
+        vec!["config", "get", "no.such.key"],
+        vec!["config", "set", "review.max_comments", "0"],
+    ] {
+        let (code, err) = f.json(&bad);
+        assert_ne!(code, 0, "{bad:?}: {err}");
+        assert_eq!(err["error"]["code"], "invalid", "{bad:?}: {err}");
+    }
+
+    let out = f.trd().args(["config", "list"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(
+        text.contains("[reviews]") && text.contains("review.max_comments"),
+        "{text}"
+    );
+    assert!(text.contains("(system)"), "{text}");
+}
+
+#[test]
+fn start_flags_override_the_review_profile() {
+    let f = fixture();
+    // Through the client: a first `trd` command on an idle daemon of another build (this
+    // in-process one) asks it to stop, and it would then start no review.
+    f.rt.block_on(
+        f.client
+            .set_setting("agent.review.model", None, json!("haiku")),
+    )
+    .unwrap();
+    let (code, runs) = f.json(&[
+        "review",
+        "start",
+        "acme/widget#7",
+        "--model",
+        "opus",
+        "--effort",
+        "max",
+    ]);
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(
+        (&runs[0]["model"], &runs[0]["effort"]),
+        (&json!("opus"), &json!("max"))
+    );
+    let id = runs[0]["id"].as_str().unwrap().to_string();
+    f.wait_state(&id, "running");
+    let spec = f.agent.started()[0].clone();
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert_eq!(spec.effort, trd_core::review::Effort::Max);
+}
+
+#[test]
+fn a_posted_review_opens_in_the_browser_setting_split_into_words() {
+    let f = fixture();
+    let id = f.drafted();
+    let record = f.home.path().join("browser-argv");
+    let browser = script(
+        f.home.path(),
+        "my browser.sh",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            record.display()
+        ),
+    );
+    let command = format!("'{}' --new-tab", browser.display());
+    for (key, value) in [
+        ("apps.browser", command.as_str()),
+        ("open_in_browser.after_review_post", "true"),
+    ] {
+        let (code, doc) = f.json(&["config", "set", key, value]);
+        assert_eq!(code, 0, "{doc}");
+    }
+    let (code, doc) = f.json(&["review", "post", &id, "--yes"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(wait_file(&record), format!("--new-tab\n{PR7}\n"));
+}
+
+#[test]
+fn edit_runs_the_editor_setting_without_a_shell() {
+    let f = fixture();
+    let id = f.drafted();
+    let seen = f.home.path().join("editor-args");
+    let editor = script(
+        f.home.path(),
+        "editor.sh",
+        &format!(
+            "printf '%s\\n' \"$1\" > '{}'\nsed -i 's/^verdict = .*/verdict = \"approve\"/' \"$2\"",
+            seen.display()
+        ),
+    );
+    let (code, doc) = f.json(&[
+        "config",
+        "set",
+        "apps.editor",
+        &format!("{} '--a flag; rm -rf x'", editor.display()),
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let out = f
+        .trd()
+        .env("EDITOR", "false")
+        .args(["review", "edit", &id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "--a flag; rm -rf x\n"
+    );
+    assert_eq!(
+        f.json(&["review", "show", &id]).1["draft"]["verdict"],
+        "approve"
+    );
+}

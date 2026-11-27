@@ -6,11 +6,13 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use trd_api::{ErrorBody, ErrorCode, SuggestBaseDto, TaskDto, TaskLaunchedReq, TaskQuery, routes};
+use trd_api::{
+    ErrorBody, ErrorCode, SettingsDto, SuggestBaseDto, TaskDto, TaskLaunchedReq, TaskQuery, routes,
+};
 use trd_daemon::config::Config;
 use trd_launch::{Attached, Mode, Request, refs, terminal};
 
-use super::{CmdResult, cwd};
+use super::{CmdResult, apps, cwd};
 use crate::cli::LaunchArgs;
 use crate::ctx::Ctx;
 use crate::output;
@@ -23,6 +25,7 @@ struct Launched<'a> {
     worktree: &'a str,
     mode: &'static str,
     effort: Option<&'a str>,
+    model: Option<&'a str>,
     terminal: &'static str,
     /// The terminal program and its arguments.
     argv: Vec<String>,
@@ -63,22 +66,27 @@ pub async fn run_with(
 ) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
-    let term = terminal::choose_here(config.terminal.command.as_deref()).map_err(|e| {
-        ErrorBody::new(ErrorCode::DependencyMissing, e.to_string()).with_hint(format!(
-            "{} ({})",
-            e.hint(),
-            ctx.paths.config_file().display()
-        ))
-    })?;
-    let mode = Mode::parse(opts.mode.as_deref().unwrap_or("default"))
-        .ok_or_else(|| usage("unknown --mode"))?;
+    // The project's launch profile, apps and context files; flags override the profile.
+    let settings = apps::settings(ctx, Some(&task.project_id)).await;
+    let launch = Profile::of(settings.as_ref(), &opts)?;
+    let term = choose_terminal(settings.as_ref(), &config)?;
+    let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let tty = std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
     let asks =
         trd_launch::confirmations(mode, tty, opts.yes, opts.i_understand_bypass).map_err(usage)?;
 
-    let (worktree, attached, prompt, warnings) = gather(task, &opts, tty)?;
+    let context = if opts.no_context {
+        Vec::new()
+    } else {
+        settings
+            .as_ref()
+            .and_then(|s| s.get("context.launch"))
+            .map(trd_api::SettingDto::files)
+            .unwrap_or_default()
+    };
+    let (worktree, attached, prompt, warnings) = gather(ctx, task, &opts, &context, tty).await?;
 
     let req = Request {
         task: task.slug.clone(),
@@ -86,7 +94,8 @@ pub async fn run_with(
         prompt,
         attached,
         mode,
-        effort: opts.effort.clone(),
+        effort: launch.effort.clone(),
+        model: launch.model.clone(),
         claude: config
             .agents
             .claude
@@ -111,7 +120,7 @@ pub async fn run_with(
             &TaskQuery { project },
             &TaskLaunchedReq {
                 mode: mode.as_str().to_string(),
-                effort: opts.effort.clone(),
+                effort: launch.effort.clone(),
                 terminal: term.kind.name().to_string(),
             },
         )
@@ -130,7 +139,8 @@ pub async fn run_with(
             project: &task.project,
             worktree: &task.worktree,
             mode: mode.as_str(),
-            effort: opts.effort.as_deref(),
+            effort: launch.effort.as_deref(),
+            model: launch.model.as_deref(),
             terminal: term.kind.name(),
             argv,
             claude: lossy(&plan.claude),
@@ -150,6 +160,60 @@ pub async fn run_with(
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
+}
+
+/// `apps.terminal`, else `$TERMINAL`, else the first terminal found. A value the daemon took
+/// from the config file is read fresh from the file here.
+fn choose_terminal(
+    settings: Option<&SettingsDto>,
+    config: &Config,
+) -> Result<terminal::Terminal, ErrorBody> {
+    let setting = match settings.and_then(|s| s.get("apps.terminal")) {
+        Some(t) if !(t.source == "global" && t.from_config) => t.as_text().map(str::to_string),
+        _ => config.terminal.command.clone().map(|c| trd_core_quote(&c)),
+    };
+    let program = trd_launch::apps::terminal_program(setting.as_deref());
+    terminal::choose_here(program.as_deref()).map_err(|e| {
+        ErrorBody::new(ErrorCode::DependencyMissing, e.to_string()).with_hint(e.hint())
+    })
+}
+
+/// `[terminal] command` was one program; keep it one word for the splitter.
+fn trd_core_quote(command: &str) -> String {
+    let word = command.trim();
+    if word.contains(|c: char| c.is_whitespace() || "'\"\\".contains(c)) {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    } else {
+        word.to_string()
+    }
+}
+
+/// The launch's mode, effort and model: the flags, else the project's `agent.launch.*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub mode: String,
+    pub effort: Option<String>,
+    pub model: Option<String>,
+}
+
+impl Profile {
+    pub fn of(settings: Option<&SettingsDto>, opts: &LaunchArgs) -> Result<Self, ErrorBody> {
+        if let Some(agent) = &opts.agent
+            && agent != "claude"
+        {
+            return Err(usage(format!("--agent {agent}: the only agent is claude")));
+        }
+        let text = |key: &str| apps::text(settings, key);
+        Ok(Self {
+            mode: opts
+                .mode
+                .clone()
+                .or_else(|| text("agent.launch.permission_mode"))
+                .unwrap_or_else(|| "default".to_string()),
+            effort: opts.effort.clone().or_else(|| text("agent.launch.effort")),
+            model: opts.model.clone().or_else(|| text("agent.launch.model")),
+        })
+    }
 }
 
 /// Asks what `asks` says must be asked; an answer other than yes stops the launch.
@@ -178,10 +242,13 @@ fn ask(
     Ok(())
 }
 
-/// The worktree, attached files, prompt and warnings about the prompt's references.
-fn gather(
+/// The worktree, attached files (the `context` files of the project first, relative to the
+/// worktree), prompt and warnings about the prompt's references.
+async fn gather(
+    ctx: &Ctx,
     task: &TaskDto,
     opts: &LaunchArgs,
+    context: &[String],
     tty: bool,
 ) -> Result<(PathBuf, Vec<Attached>, String, Vec<String>), ErrorBody> {
     let worktree = PathBuf::from(&task.worktree);
@@ -196,6 +263,19 @@ fn gather(
     }
     let here = cwd()?;
     let mut attached: Vec<Attached> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for file in context {
+        if worktree.join(file).exists() {
+            let a = refs::attach(&worktree, &worktree, std::path::Path::new(file));
+            if !attached.contains(&a) {
+                attached.push(a);
+            }
+        } else {
+            warnings.push(format!(
+                "context file {file} does not exist in the worktree; not attached"
+            ));
+        }
+    }
     for file in &opts.files {
         let path = here.join(file);
         if !path.exists() {
@@ -204,7 +284,10 @@ fn gather(
                 format!("--file {}: no such file or directory", file.display()),
             ));
         }
-        attached.push(refs::attach(&worktree, &here, file));
+        let a = refs::attach(&worktree, &here, file);
+        if !attached.contains(&a) {
+            attached.push(a);
+        }
     }
 
     let prompt = match (&opts.prompt, &opts.prompt_file) {
@@ -215,13 +298,14 @@ fn gather(
                 format!("cannot read {}: {e}", f.display()),
             )
         })?,
-        (None, None) if tty => edit_prompt(task, &attached)?,
+        (None, None) if tty => edit_prompt(ctx, task, &attached).await?,
         (None, None) => String::new(),
     };
-    let warnings: Vec<String> = refs::missing(&worktree, &prompt)
-        .into_iter()
-        .map(|r| format!("@{r} does not exist in the worktree; passed on as written"))
-        .collect();
+    warnings.extend(
+        refs::missing(&worktree, &prompt)
+            .into_iter()
+            .map(|r| format!("@{r} does not exist in the worktree; passed on as written")),
+    );
     for w in &warnings {
         eprintln!("warning: {w}");
     }
@@ -229,8 +313,12 @@ fn gather(
     Ok((worktree, attached, prompt, warnings))
 }
 
-/// Opens `$EDITOR` on a file for the prompt; comment lines (`#`) are dropped.
-fn edit_prompt(task: &TaskDto, attached: &[Attached]) -> Result<String, ErrorBody> {
+/// Opens the editor (`apps.editor`, `$VISUAL`, `$EDITOR`) on a file for the prompt; comment lines (`#`) are dropped.
+async fn edit_prompt(
+    ctx: &Ctx,
+    task: &TaskDto,
+    attached: &[Attached],
+) -> Result<String, ErrorBody> {
     let file = tempfile::Builder::new()
         .prefix("trd-prompt-")
         .suffix(".md")
@@ -247,7 +335,7 @@ fn edit_prompt(task: &TaskDto, attached: &[Attached]) -> Result<String, ErrorBod
     }
     std::fs::write(file.path(), text)
         .map_err(|e| ErrorBody::internal(format!("cannot write the prompt file: {e}")))?;
-    super::review::run_editor(file.path())?;
+    super::review::edit_file(ctx, Some(&task.project_id), file.path()).await?;
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the prompt file: {e}")))?;
     Ok(strip_comments(&edited))
@@ -307,5 +395,68 @@ mod tests {
             Mode::ALL.map(Mode::as_str).to_vec()
         );
         assert_eq!(crate::cli::EFFORTS, trd_launch::EFFORTS);
+        assert_eq!(
+            trd_core::settings::PERMISSION_MODES.to_vec(),
+            Mode::ALL.map(Mode::as_str).to_vec()
+        );
+        assert_eq!(trd_core::settings::EFFORTS, trd_launch::EFFORTS);
+    }
+
+    fn settings(values: &[(&str, &str)]) -> SettingsDto {
+        SettingsDto {
+            scope: "p".into(),
+            project_id: None,
+            project_root: None,
+            settings: values
+                .iter()
+                .map(|(k, v)| trd_api::SettingDto {
+                    key: (*k).into(),
+                    section: "agents".into(),
+                    kind: "text".into(),
+                    value: serde_json::Value::from(*v),
+                    source: "project".into(),
+                    from_config: false,
+                    inherited: serde_json::Value::Null,
+                    inherited_source: "system".into(),
+                    default: serde_json::Value::Null,
+                    default_hint: None,
+                    choices: Vec::new(),
+                    min: None,
+                    max: None,
+                    description: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_launch_profile_fills_what_the_flags_leave_out() {
+        let s = settings(&[
+            ("agent.launch.permission_mode", "plan"),
+            ("agent.launch.effort", "high"),
+            ("agent.launch.model", "opus"),
+        ]);
+        let p = Profile::of(Some(&s), &LaunchArgs::default()).unwrap();
+        assert_eq!(p.mode, "plan");
+        assert_eq!(p.effort.as_deref(), Some("high"));
+        assert_eq!(p.model.as_deref(), Some("opus"));
+        let mut opts = LaunchArgs {
+            mode: Some("acceptEdits".into()),
+            ..LaunchArgs::default()
+        };
+        opts.model = Some("sonnet".into());
+        opts.effort = Some("max".into());
+        let p = Profile::of(Some(&s), &opts).unwrap();
+        assert_eq!(
+            (p.mode.as_str(), p.effort.as_deref(), p.model.as_deref()),
+            ("acceptEdits", Some("max"), Some("sonnet"))
+        );
+        let p = Profile::of(None, &LaunchArgs::default()).unwrap();
+        assert_eq!(
+            (p.mode.as_str(), p.effort, p.model),
+            ("default", None, None)
+        );
+        opts.agent = Some("codex".into());
+        assert!(Profile::of(None, &opts).is_err());
     }
 }
