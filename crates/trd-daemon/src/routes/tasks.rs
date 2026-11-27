@@ -3,9 +3,12 @@ use std::path::Path;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
-use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskLaunchedReq, TaskQuery};
+use trd_api::{
+    AbandonTaskReq, CreateTaskReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchedReq,
+    TaskQuery,
+};
 use trd_core::ids::ProjectId;
-use trd_core::project::Project;
+use trd_core::project::{ParseSlugError, Project, RepoSlug};
 use trd_core::services::tasks::{Launch, NewTask};
 use trd_core::task::{Task, TaskKind};
 
@@ -28,19 +31,7 @@ pub async fn create(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<CreateTaskReq>,
 ) -> Result<Json<TaskDto>, ApiError> {
-    let project = match (&req.project, &req.cwd) {
-        (Some(selector), _) => super::reviews::find_project(&s, selector).await?,
-        (None, Some(cwd)) => s
-            .projects
-            .resolve_current(Path::new(cwd))
-            .await
-            .map_err(|e| not_a_project(ApiError::from(e)))?,
-        (None, None) => {
-            return Err(ApiError::usage(
-                "pass `project`, or a `cwd` inside a registered repository",
-            ));
-        }
-    };
+    let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
     let kind = match req.kind.as_deref() {
         None => TaskKind::default(),
         Some(k) => TaskKind::parse(k).ok_or_else(|| {
@@ -60,6 +51,52 @@ pub async fn create(
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))
+}
+
+/// Asks the agent for a new task's base branch. Creates nothing.
+pub async fn suggest_base(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<SuggestBaseReq>,
+) -> Result<Json<SuggestBaseDto>, ApiError> {
+    let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
+    let issue = match req.issue {
+        Some(i) => {
+            let repo: RepoSlug = i
+                .repo
+                .parse()
+                .map_err(|e: ParseSlugError| ApiError::invalid(format!("issue repository: {e}")))?;
+            Some((repo, i.number))
+        }
+        None => None,
+    };
+    // Before gathering anything: without an agent there is nothing to ask.
+    let advisor = s.agent.advisor()?;
+    let (_, ctx) = s.base.context(project.id, issue).await?;
+    let suggestion = s.base.suggest(advisor.as_ref(), &ctx).await?;
+    Ok(Json(SuggestBaseDto {
+        base: suggestion.base,
+        reason: suggestion.reason,
+        default_branch: ctx.default_branch,
+    }))
+}
+
+/// `project` (a selector), else the project containing `cwd`.
+async fn target_project(
+    s: &AppState,
+    project: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<Project, ApiError> {
+    match (project, cwd) {
+        (Some(selector), _) => super::reviews::find_project(s, selector).await,
+        (None, Some(cwd)) => s
+            .projects
+            .resolve_current(Path::new(cwd))
+            .await
+            .map_err(|e| not_a_project(ApiError::from(e))),
+        (None, None) => Err(ApiError::usage(
+            "pass `project`, or a `cwd` inside a registered repository",
+        )),
+    }
 }
 
 pub async fn show(

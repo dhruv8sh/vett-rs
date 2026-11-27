@@ -45,6 +45,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
         .route(routes::TASKS, get(tasks::list).post(tasks::create))
+        .route(routes::TASKS_SUGGEST_BASE, post(tasks::suggest_base))
         .route(routes::TASK, get(tasks::show))
         .route(routes::TASK_ABANDON, post(tasks::abandon))
         .route(routes::TASK_LAUNCHED, post(tasks::launched))

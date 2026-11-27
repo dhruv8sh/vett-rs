@@ -253,6 +253,36 @@ pub struct CreateTaskReq {
     pub owned_paths: Vec<String>,
 }
 
+/// An issue a task is started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+}
+
+/// `POST /v1/tasks/suggest-base`: asks the agent for a new task's base branch. Creates
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SuggestBaseReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Used when `project` is not given, as for creating a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IssueRef>,
+}
+
+/// The checked suggestion: `base` is a known branch (else the default branch, and `reason`
+/// says so); `reason` is one line of at most 200 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestBaseDto {
+    pub base: String,
+    pub reason: String,
+    pub default_branch: String,
+}
+
 /// Narrows task lookups to one project (name or id).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaskQuery {

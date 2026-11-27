@@ -10,6 +10,7 @@ use trd_core::event::Event;
 use trd_core::ports::{
     BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
+use trd_core::services::base::BaseService;
 use trd_core::services::builds::{BuildService, Pumped};
 use trd_core::services::events::EventLog;
 use trd_core::services::forge_meta::ForgeMetaService;
@@ -45,6 +46,7 @@ pub struct Inner {
     pub forge_meta: ForgeMetaService,
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
+    pub base: BaseService,
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
     pub agent: Arc<dyn AgentLocator>,
@@ -115,6 +117,8 @@ impl AppState {
             worktree_root,
         );
 
+        let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
+
         let limits = config.builds.limits(ports.load.snapshot().cpus)?;
         let builds = Arc::new(BuildService::new(
             ports.builds.clone(),
@@ -160,6 +164,7 @@ impl AppState {
             forge_meta,
             worktrees,
             tasks,
+            base,
             builds,
             reviews,
             agent: ports.agent,

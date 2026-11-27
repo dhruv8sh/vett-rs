@@ -65,6 +65,8 @@ pub fn review_guide(selector: &str) -> String {
 }
 
 pub const TASKS: &str = "/v1/tasks";
+/// Suggests a new task's base branch (`POST`).
+pub const TASKS_SUGGEST_BASE: &str = "/v1/tasks/suggest-base";
 /// axum route pattern; build concrete paths with [`task`].
 pub const TASK: &str = "/v1/tasks/{key}";
 /// axum route pattern; build concrete paths with [`task_abandon`].

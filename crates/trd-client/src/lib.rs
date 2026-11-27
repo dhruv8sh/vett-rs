@@ -4,6 +4,7 @@ mod error;
 mod forge;
 mod reviews;
 mod sse;
+mod tasks;
 
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -39,6 +40,7 @@ const GIT_REPO_ENV: &[&str] = &[
     "GIT_PREFIX",
 ];
 pub use sse::{EventStream, Since};
+pub use tasks::SUGGEST_BASE_TIMEOUT;
 
 /// What the daemon said about its version on the last response this client received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

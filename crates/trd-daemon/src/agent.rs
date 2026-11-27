@@ -7,13 +7,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use trd_agent_claude::ClaudeReviewAgent;
 use trd_core::error::{PortError, PortErrorKind};
-use trd_core::ports::ReviewAgent;
+use trd_core::ports::{BaseAdvisor, ReviewAgent};
 use trd_core::review::{ReviewSpec, StartedReview};
 
 /// Finds the agent to run a review with.
 pub trait AgentLocator: Send + Sync {
     /// The agent, or why there is none (a `Missing` error with an install hint).
     fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError>;
+    /// The agent that suggests base branches, or why there is none. None by default.
+    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Err(missing_claude(None))
+    }
 }
 
 /// Always the same agent (tests, or an agent known to be there).
@@ -25,11 +29,29 @@ impl AgentLocator for FixedAgent {
     }
 }
 
+/// Fixed agents for reviews and for base suggestions (tests).
+pub struct FixedAgents {
+    pub review: Arc<dyn ReviewAgent>,
+    pub advisor: Arc<dyn BaseAdvisor>,
+}
+
+impl AgentLocator for FixedAgents {
+    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+        Ok(self.review.clone())
+    }
+    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Ok(self.advisor.clone())
+    }
+}
+
 /// Never an agent: every review start fails with this error.
 pub struct MissingAgent(pub PortError);
 
 impl AgentLocator for MissingAgent {
     fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+        Err(self.0.clone())
+    }
+    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
         Err(self.0.clone())
     }
 }
@@ -44,12 +66,21 @@ pub struct ClaudeLocator {
 
 impl AgentLocator for ClaudeLocator {
     fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+        Ok(Arc::new(self.claude()?))
+    }
+    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Ok(Arc::new(self.claude()?))
+    }
+}
+
+impl ClaudeLocator {
+    fn claude(&self) -> Result<ClaudeReviewAgent, PortError> {
         let found = match &self.configured {
             Some(path) => which::which(path).ok().map(ClaudeReviewAgent::new),
             None => ClaudeReviewAgent::discover(),
         };
         match found {
-            Some(agent) => Ok(Arc::new(agent.with_user_settings(self.user_settings))),
+            Some(agent) => Ok(agent.with_user_settings(self.user_settings)),
             None => Err(missing_claude(self.configured.as_ref())),
         }
     }

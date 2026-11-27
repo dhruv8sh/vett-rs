@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use trd_core::error::{PortError, PortErrorKind};
 use trd_core::forge::ItemState;
-use trd_daemon::agent::{AgentLocator, FixedAgent};
+use trd_daemon::agent::{AgentLocator, FixedAgents};
 use trd_daemon::config::Config;
 use trd_daemon::state::{AppState, Ports};
 use trd_paths::Paths;
 use trd_testkit::builders::{pr, repo_info};
 use trd_testkit::fakes::{
-    FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
+    FakeBaseAdvisor, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock,
+    MemStore, SeqIds,
 };
 
 pub struct Harness {
@@ -26,6 +27,7 @@ pub struct Harness {
     pub store: Arc<MemStore>,
     pub runner: Arc<FakeRunner>,
     pub agent: Arc<FakeReviewAgent>,
+    pub advisor: Arc<FakeBaseAdvisor>,
 }
 
 pub fn harness() -> Harness {
@@ -42,7 +44,13 @@ pub fn harness_with(config: Config) -> Harness {
 pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let agent = Arc::new(FakeReviewAgent::default());
-    let locator = locator.unwrap_or_else(|| Arc::new(FixedAgent(agent.clone())));
+    let advisor = Arc::new(FakeBaseAdvisor::default());
+    let locator = locator.unwrap_or_else(|| {
+        Arc::new(FixedAgents {
+            review: agent.clone(),
+            advisor: advisor.clone(),
+        })
+    });
     let forge = Arc::new(FakeForge::with_user("octocat"));
     let vcs = Arc::new(FakeVcs::default());
     let store = Arc::new(MemStore::default());
@@ -71,6 +79,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         store,
         runner,
         agent,
+        advisor,
     }
 }
 
@@ -2429,4 +2438,119 @@ mod milestones_and_labels {
         assert_eq!(body["items"][0]["milestone"], "v2.1");
         assert_eq!(body["items"][0]["labels"], json!(["bug"]));
     }
+}
+
+#[tokio::test]
+async fn suggest_base_gathers_the_context_and_validates_the_pick() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    h.vcs
+        .set_remote_branches("/src/widget", &["release/2.1", "main"]);
+    h.forge
+        .add_milestone(trd_testkit::builders::milestone("acme/widget", 3, "v2.1"));
+    let mut issue = trd_testkit::builders::forge_item(
+        "acme/widget",
+        trd_core::forge::ItemKind::Issue,
+        40,
+        "2026-11-01T00:00:00Z",
+    );
+    issue.milestone = Some("v2.1".into());
+    h.forge.add_item(issue);
+    h.forge.link_pr(
+        "acme/widget",
+        40,
+        trd_core::forge::LinkedPr {
+            number: 41,
+            title: "Fix".into(),
+            author: "a".into(),
+            state: ItemState::Open,
+            url: String::new(),
+            base_ref: "release/2.1".into(),
+            board_status: None,
+        },
+    );
+    h.advisor.answer("release/2.1", "the linked PR\ntargets it");
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget", "issue": {"repo": "acme/widget", "number": 40}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"base": "release/2.1", "reason": "the linked PR targets it", "default_branch": "main"})
+    );
+    let asked = h.advisor.asked();
+    assert_eq!(asked[0].linked_pr_bases, ["release/2.1"]);
+    assert_eq!(asked[0].milestone.as_deref(), Some("v2.1"));
+    assert_eq!(asked[0].issue.as_ref().unwrap().number, 40);
+
+    // An unknown pick becomes the default branch; nothing was created.
+    h.advisor.answer("nope", "x");
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["base"], "main");
+    assert!(
+        body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not a known branch")
+    );
+    let (_, tasks) = call(&h.app, "GET", "/v1/tasks", None).await;
+    assert_eq!(tasks, json!([]));
+
+    // A bad issue repository is invalid; a missing issue is not found.
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget", "issue": {"repo": "nope", "number": 1}})),
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "invalid", "{body}");
+    assert_eq!(status.as_u16(), trd_api::ErrorCode::Invalid.http_status());
+    let (_, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget", "issue": {"repo": "acme/widget", "number": 99}})),
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+}
+
+#[tokio::test]
+async fn suggest_base_without_claude_is_dependency_missing() {
+    use trd_daemon::agent::{MissingAgent, missing_claude};
+    let h = harness_with_agent(
+        Config::default(),
+        Some(Arc::new(MissingAgent(missing_claude(None)))),
+    );
+    h.register("/src/widget", "acme/widget").await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/suggest-base",
+        Some(json!({"project": "widget"})),
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "dependency_missing", "{body}");
+    assert_eq!(
+        status.as_u16(),
+        trd_api::ErrorCode::DependencyMissing.http_status()
+    );
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("install Claude Code")
+    );
 }
