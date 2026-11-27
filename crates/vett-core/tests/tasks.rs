@@ -1,0 +1,347 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use vett_core::error::{CoreError, PortError, PortErrorKind};
+use vett_core::event::EventKind;
+use vett_core::ids::ProjectId;
+use vett_core::ports::{Store, TaskStore};
+use vett_core::services::events::EventLog;
+use vett_core::services::tasks::{NewTask, TaskService};
+use vett_core::task::{TaskKind, TaskStatus};
+use vett_testkit::builders::{project, repo_info};
+use vett_testkit::fakes::{FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+
+struct Harness {
+    store: Arc<MemStore>,
+    vcs: Arc<FakeVcs>,
+    publisher: Arc<RecordingPublisher>,
+    tasks: TaskService,
+    widget: ProjectId,
+}
+
+async fn harness() -> Harness {
+    let store = Arc::new(MemStore::default());
+    let vcs = Arc::new(FakeVcs::default());
+    vcs.add_repo("/src/widget", repo_info("/src/widget", Some("acme/widget")));
+    let widget = project(1, "widget", "/src/widget", "acme/widget");
+    store.insert_project(&widget).await.unwrap();
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(
+        store.clone(),
+        clock.clone(),
+        publisher.clone(),
+    ));
+    let tasks = TaskService::new(
+        store.clone(),
+        store.clone(),
+        vcs.clone(),
+        clock,
+        Arc::new(SeqIds::default()),
+        events,
+        PathBuf::from("/data/worktrees"),
+    );
+    Harness {
+        store,
+        vcs,
+        publisher,
+        tasks,
+        widget: widget.id,
+    }
+}
+
+fn new(project: ProjectId, name: &str) -> NewTask {
+    NewTask {
+        project,
+        name: name.to_string(),
+        kind: TaskKind::Dev,
+        base: None,
+        owned_paths: vec!["src/login/**".into()],
+    }
+}
+
+#[tokio::test]
+async fn create_makes_branch_worktree_row_and_events() {
+    let h = harness().await;
+    let task = h
+        .tasks
+        .create(new(h.widget, "Fix the Login page"))
+        .await
+        .unwrap();
+
+    assert_eq!(task.slug, "fix-the-login-page");
+    assert_eq!(task.branch, "vett/fix-the-login-page");
+    assert_eq!(
+        task.base, "main",
+        "defaults to the project's default branch"
+    );
+    assert_eq!(
+        task.worktree,
+        PathBuf::from("/data/worktrees/widget/fix-the-login-page")
+    );
+    assert_eq!(task.status, TaskStatus::Planned);
+    assert_eq!(
+        h.vcs.worktree_paths("/src/widget"),
+        vec![task.worktree.clone()]
+    );
+    assert_eq!(h.store.get_task(task.id).await.unwrap(), Some(task.clone()));
+
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![EventKind::WorktreeCreated, EventKind::TaskCreated]
+    );
+    let created = &h.publisher.events()[1];
+    assert_eq!(created.project, Some(h.widget));
+    assert_eq!(created.payload["slug"], "fix-the-login-page");
+}
+
+#[tokio::test]
+async fn duplicate_slug_is_a_conflict() {
+    let h = harness().await;
+    h.tasks.create(new(h.widget, "fix login")).await.unwrap();
+    let err = h
+        .tasks
+        .create(new(h.widget, "Fix  Login!"))
+        .await
+        .unwrap_err();
+    match err {
+        CoreError::Conflict { message, hint } => {
+            assert!(message.contains("fix-login"), "{message}");
+            assert!(hint.is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(h.vcs.worktree_paths("/src/widget").len(), 1);
+}
+
+#[tokio::test]
+async fn existing_branch_is_a_conflict_and_creates_nothing() {
+    let h = harness().await;
+    h.vcs.add_branch("/src/widget", "vett/fix-login");
+    let err = h
+        .tasks
+        .create(new(h.widget, "fix login"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict),
+        "{err:?}"
+    );
+    assert_eq!(h.store.list_tasks(None).await.unwrap(), Vec::new());
+    assert_eq!(h.vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+    assert_eq!(h.publisher.events(), Vec::new());
+}
+
+/// A store whose task insert always fails, to exercise rollback.
+struct FailingTasks(Arc<MemStore>);
+
+#[async_trait::async_trait]
+impl TaskStore for FailingTasks {
+    async fn insert_task(&self, _: &vett_core::task::Task) -> Result<(), PortError> {
+        Err(PortError::internal("disk full"))
+    }
+    async fn update_task(&self, t: &vett_core::task::Task) -> Result<bool, PortError> {
+        self.0.update_task(t).await
+    }
+    async fn get_task(
+        &self,
+        id: vett_core::ids::TaskId,
+    ) -> Result<Option<vett_core::task::Task>, PortError> {
+        self.0.get_task(id).await
+    }
+    async fn list_tasks(
+        &self,
+        p: Option<ProjectId>,
+    ) -> Result<Vec<vett_core::task::Task>, PortError> {
+        self.0.list_tasks(p).await
+    }
+}
+
+#[tokio::test]
+async fn failed_insert_rolls_back_worktree_and_branch() {
+    let h = harness().await;
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let tasks = TaskService::new(
+        h.store.clone(),
+        Arc::new(FailingTasks(h.store.clone())),
+        h.vcs.clone(),
+        clock.clone(),
+        Arc::new(SeqIds::default()),
+        Arc::new(EventLog::new(h.store.clone(), clock, publisher.clone())),
+        PathBuf::from("/data/worktrees"),
+    );
+    let err = tasks.create(new(h.widget, "fix login")).await.unwrap_err();
+    assert!(err.to_string().contains("disk full"));
+    assert_eq!(h.vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+    assert_eq!(h.vcs.branches("/src/widget"), vec!["main".to_string()]);
+    assert_eq!(publisher.events(), Vec::new());
+}
+
+#[tokio::test]
+async fn unknown_project_and_bad_names_are_reported() {
+    let h = harness().await;
+    let missing = ProjectId(uuid::Uuid::from_u128(77));
+    assert!(matches!(
+        h.tasks.create(new(missing, "x")).await.unwrap_err(),
+        CoreError::NotFound { .. }
+    ));
+    assert!(matches!(
+        h.tasks.create(new(h.widget, "???")).await.unwrap_err(),
+        CoreError::Invalid { .. }
+    ));
+}
+
+#[tokio::test]
+async fn resolve_by_id_or_slug() {
+    let h = harness().await;
+    let gadget = project(2, "gadget", "/src/gadget", "acme/gadget");
+    h.store.insert_project(&gadget).await.unwrap();
+    h.vcs
+        .add_repo("/src/gadget", repo_info("/src/gadget", Some("acme/gadget")));
+    let a = h.tasks.create(new(h.widget, "shared")).await.unwrap();
+    let b = h.tasks.create(new(gadget.id, "shared")).await.unwrap();
+    let only = h.tasks.create(new(h.widget, "only here")).await.unwrap();
+
+    assert_eq!(h.tasks.resolve(None, &a.id.to_string()).await.unwrap(), a);
+    assert_eq!(h.tasks.resolve(None, "only-here").await.unwrap(), only);
+    assert_eq!(h.tasks.resolve(Some(gadget.id), "shared").await.unwrap(), b);
+    match h.tasks.resolve(None, "shared").await.unwrap_err() {
+        CoreError::Invalid { hint, .. } => assert!(hint.unwrap().contains("--project")),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        h.tasks.resolve(None, "nope").await.unwrap_err(),
+        CoreError::NotFound { .. }
+    ));
+}
+
+#[tokio::test]
+async fn abandon_keeps_or_removes_the_worktree_and_keeps_the_branch() {
+    let h = harness().await;
+    let keep = h.tasks.create(new(h.widget, "keep")).await.unwrap();
+    let drop = h.tasks.create(new(h.widget, "drop")).await.unwrap();
+
+    let kept = h.tasks.abandon(keep.id, false, false).await.unwrap();
+    assert_eq!(kept.status, TaskStatus::Abandoned);
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&keep.worktree));
+
+    h.vcs.set_dirty(drop.worktree.to_str().unwrap());
+    let refused = h.tasks.abandon(drop.id, true, false).await.unwrap_err();
+    assert!(matches!(&refused, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert_eq!(
+        h.store.get_task(drop.id).await.unwrap().unwrap().status,
+        TaskStatus::Planned,
+        "a refused abandon changes nothing"
+    );
+
+    h.tasks.abandon(drop.id, true, true).await.unwrap();
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&drop.worktree));
+    assert!(h.vcs.branches("/src/widget").contains(&drop.branch));
+    assert!(matches!(
+        h.tasks.abandon(drop.id, false, false).await.unwrap_err(),
+        CoreError::InvalidTransition { .. }
+    ));
+
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert_eq!(
+        &kinds[4..],
+        &[
+            EventKind::TaskUpdated,
+            EventKind::TaskUpdated,
+            EventKind::WorktreeRemoved
+        ]
+    );
+}
+
+/// A store whose task update finds no row, as if it was deleted after the task was read.
+struct VanishingTasks(Arc<MemStore>);
+
+#[async_trait::async_trait]
+impl TaskStore for VanishingTasks {
+    async fn insert_task(&self, t: &vett_core::task::Task) -> Result<(), PortError> {
+        self.0.insert_task(t).await
+    }
+    async fn update_task(&self, _: &vett_core::task::Task) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    async fn get_task(
+        &self,
+        id: vett_core::ids::TaskId,
+    ) -> Result<Option<vett_core::task::Task>, PortError> {
+        self.0.get_task(id).await
+    }
+    async fn list_tasks(
+        &self,
+        p: Option<ProjectId>,
+    ) -> Result<Vec<vett_core::task::Task>, PortError> {
+        self.0.list_tasks(p).await
+    }
+}
+
+#[tokio::test]
+async fn abandon_of_a_vanished_row_is_not_found() {
+    let h = harness().await;
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let tasks = TaskService::new(
+        h.store.clone(),
+        Arc::new(VanishingTasks(h.store.clone())),
+        h.vcs.clone(),
+        clock.clone(),
+        Arc::new(SeqIds::default()),
+        Arc::new(EventLog::new(h.store.clone(), clock, publisher.clone())),
+        PathBuf::from("/data/worktrees"),
+    );
+    let task = tasks.create(new(h.widget, "gone")).await.unwrap();
+    let err = tasks.abandon(task.id, false, false).await.unwrap_err();
+    assert!(matches!(err, CoreError::NotFound { .. }), "{err:?}");
+    assert_eq!(
+        publisher.events().len(),
+        2,
+        "no task.updated for a missing row"
+    );
+}
+
+#[tokio::test]
+async fn record_launch_emits_task_launched_without_the_prompt() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "launch me")).await.unwrap();
+    h.tasks
+        .record_launch(
+            task.id,
+            vett_core::services::tasks::Launch {
+                mode: "plan".into(),
+                effort: Some("high".into()),
+                terminal: "kitty".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let events = h.publisher.events();
+    let last = events.last().unwrap();
+    assert_eq!(last.kind, EventKind::TaskLaunched);
+    assert_eq!(last.project, Some(h.widget));
+    assert_eq!(last.payload["task"], serde_json::json!(task.id));
+    assert_eq!(last.payload["slug"], "launch-me");
+    assert_eq!(last.payload["mode"], "plan");
+    assert_eq!(last.payload["effort"], "high");
+    assert_eq!(last.payload["terminal"], "kitty");
+    assert!(last.payload.get("prompt").is_none());
+
+    let abandoned = h.tasks.abandon(task.id, false, false).await.unwrap();
+    let err = h
+        .tasks
+        .record_launch(
+            abandoned.id,
+            vett_core::services::tasks::Launch {
+                mode: "plan".into(),
+                effort: None,
+                terminal: "kitty".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+}

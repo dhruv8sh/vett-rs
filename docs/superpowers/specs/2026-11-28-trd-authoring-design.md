@@ -1,11 +1,11 @@
-# trd authoring design
+# vett authoring design
 
 - **Status:** approved implementation direction; API/core work is in progress on 2026-11-28.
 - **Scope:** draft then explicitly create GitHub pull requests and issues. This does not add agent sessions, tickets, workflows, or autonomous posting.
 
 ## Intent
 
-`trd` should help turn completed task work and review findings into accurate GitHub text without making a remote change until the human has reviewed it. A pull request or issue therefore always has two distinct operations: **draft** is read-only; **create** is the confirmed, remote side effect.
+`vett` should help turn completed task work and review findings into accurate GitHub text without making a remote change until the human has reviewed it. A pull request or issue therefore always has two distinct operations: **draft** is read-only; **create** is the confirmed, remote side effect.
 
 ## Pull requests
 
@@ -17,7 +17,7 @@
 ## Issues
 
 - `POST /v1/issues/draft` resolves a project from an explicit project, a review finding, or `cwd`. It accepts either a rough description or one numbered review finding, never both. It uses repository issue templates and trusted `context.issue_create` files when it asks the configured `agent.pr_issue` profile to fill missing title/body.
-- `POST /v1/issues` creates an issue only after the caller supplies final text. Requested milestones must be open and labels must already exist; `trd` never creates labels. A configured board Status must be one of that board's options.
+- `POST /v1/issues` creates an issue only after the caller supplies final text. Requested milestones must be open and labels must already exist; `vett` never creates labels. A configured board Status must be one of that board's options.
 - A successful issue emits `issue.created`. Adding it to the configured GitHub Project board and setting Status happens afterwards; failure is reported in the successful response's `board.error`, because the issue already exists.
 
 ## Interfaces and safety
@@ -37,11 +37,11 @@
 | `POST /v1/issues` | create issue, optional board membership/status |
 | `GET /v1/projects/{selector}/board` | none |
 
-The request and response schemas are the `PrDraft*`, `CreatePr*`, `IssueDraft*`, `CreateIssue*`, and `Board*` DTOs in `trd-api`. They are the single wire contract for the daemon, client, CLI, and TUI.
+The request and response schemas are the `PrDraft*`, `CreatePr*`, `IssueDraft*`, `CreateIssue*`, and `Board*` DTOs in `vett-api`. They are the single wire contract for the daemon, client, CLI, and TUI.
 
 ## CLI and TUI contract
 
-- The CLI exposes `trd task pr draft <task>` and `trd task pr create <task>`, plus `trd issue draft` and `trd issue create`. Draft commands accept optional title/body and profile overrides; create commands require final title/body and use `--yes` for their normal TTY/non-TTY confirmation policy.
+- The CLI exposes `vett task pr draft <task>` and `vett task pr create <task>`, plus `vett issue draft` and `vett issue create`. Draft commands accept optional title/body and profile overrides; create commands require final title/body and use `--yes` for their normal TTY/non-TTY confirmation policy.
 - A draft is rendered for editing before the caller invokes create. The CLI never chains drafting into creation automatically. `--json` returns the corresponding draft or creation DTO exactly once.
 - The TUI presents the same sequence: draft, edit title/body and metadata, confirm, create. It opens a returned URL only when the resolved project setting allows it.
 

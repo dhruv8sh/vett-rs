@@ -1,0 +1,138 @@
+mod authoring;
+mod builds;
+mod events;
+mod forge;
+mod projects;
+mod reviews;
+mod settings;
+mod setup;
+mod system;
+mod tasks;
+mod worktrees;
+
+use std::path::Path;
+
+use axum::Router;
+use axum::http::{Method, Uri};
+use axum::routing::{delete, get, post, put};
+use vett_api::{ErrorBody, ErrorCode, ScopeParam, routes};
+use vett_core::services::forge_query::Scope;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route(routes::HEALTH, get(system::health))
+        .route(routes::STATUS, get(system::status))
+        .route(routes::SHUTDOWN, post(system::shutdown))
+        .route(
+            routes::PROJECTS,
+            get(projects::list).post(projects::register),
+        )
+        .route(routes::PROJECT, delete(projects::remove))
+        .route(routes::REVIEW_GUIDES, get(reviews::guides))
+        .route(
+            routes::REVIEW_GUIDE,
+            put(reviews::set_guide).delete(reviews::forget_guide),
+        )
+        .route(routes::SETTINGS, get(settings::list))
+        .route(routes::SETTING, put(settings::set).delete(settings::unset))
+        .route(routes::FORGE_PRS, get(forge::prs))
+        .route(routes::FORGE_ISSUES, get(forge::issues))
+        .route(routes::FORGE_MILESTONES, get(forge::milestones))
+        .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
+        .route(routes::FORGE_LABELS, get(forge::labels))
+        .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
+        .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
+        .route(routes::WORKTREES, get(worktrees::list))
+        .route(routes::IDENTITY, post(setup::identity))
+        .route(routes::EVENTS, get(events::stream))
+        .route(routes::TASKS, get(tasks::list).post(tasks::create))
+        .route(routes::TASKS_SUGGEST_BASE, post(tasks::suggest_base))
+        .route(routes::TASK, get(tasks::show))
+        .route(routes::TASK_ABANDON, post(tasks::abandon))
+        .route(routes::TASK_LAUNCHED, post(tasks::launched))
+        .route(routes::TASK_PR_DRAFT, post(authoring::pr_draft))
+        .route(routes::TASK_PR, post(authoring::create_pr))
+        .route(routes::ISSUES_DRAFT, post(authoring::issue_draft))
+        .route(routes::ISSUES, post(authoring::create_issue))
+        .route(routes::PROJECT_BOARD, get(authoring::board))
+        .route(routes::BUILDS, get(builds::list).post(builds::submit))
+        .route(routes::BUILD, get(builds::show))
+        .route(routes::BUILD_CANCEL, post(builds::cancel))
+        .route(routes::BUILD_LOG, get(builds::log))
+        .route(routes::REVIEWS, get(reviews::list))
+        .route(routes::REVIEW_REQUESTS, get(reviews::requests))
+        .route(routes::REVIEWS_START, post(reviews::start))
+        .route(routes::REVIEW, get(reviews::show))
+        .route(routes::REVIEW_DRAFT, put(reviews::edit_draft))
+        .route(routes::REVIEW_POST, post(reviews::post))
+        .route(routes::REVIEW_CANCEL, post(reviews::cancel))
+        .route(routes::REVIEW_LOG, get(reviews::log))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::map_response(add_version_header))
+        .with_state(state)
+}
+
+async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {
+    ApiError::usage(format!("method {method} not allowed for {}", uri.path()))
+}
+
+async fn not_found(method: Method, uri: Uri) -> ApiError {
+    ApiError::not_found(format!("no such endpoint: {method} {}", uri.path()))
+}
+
+/// For `scope=current`, a git checkout vett cannot use as a project (no GitHub `origin`, a
+/// bare repository, a submodule) means "not inside a project" (exit 3), not a usage error.
+/// `project add` reports the same conditions as `invalid`.
+fn not_a_project(e: ApiError) -> ApiError {
+    if e.0.code != ErrorCode::Invalid {
+        return e;
+    }
+    ApiError(ErrorBody {
+        code: ErrorCode::NotFound,
+        message: format!("{}, so it is not a vett project", e.0.message),
+        hint: e.0.hint,
+    })
+}
+
+/// `scope=current` needs `cwd`; it registers the project on first use.
+/// `scope=all` with a `cwd` inside an unregistered repo registers it too, best effort,
+/// so the very first `vett list prs` inside a repo shows that repo.
+pub(crate) async fn resolve_scope(
+    s: &AppState,
+    scope: ScopeParam,
+    cwd: Option<&str>,
+) -> Result<Scope, ApiError> {
+    match scope {
+        ScopeParam::Current => {
+            let cwd = cwd.ok_or_else(|| ApiError::usage("`cwd` is required when scope=current"))?;
+            match s.projects.resolve_current(Path::new(cwd)).await {
+                Ok(project) => Ok(Scope::Project(project)),
+                Err(e) => Err(not_a_project(ApiError::from(e))),
+            }
+        }
+        ScopeParam::All => {
+            if let Some(cwd) = cwd
+                && let Err(e) = s.projects.resolve_current(Path::new(cwd)).await
+            {
+                tracing::debug!(%e, cwd, "cwd is not a registrable project");
+            }
+            Ok(Scope::All)
+        }
+    }
+}
+
+async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-vett-version",
+        axum::http::HeaderValue::from_static(vett_api::VERSION),
+    );
+    if let Ok(build) = axum::http::HeaderValue::from_str(vett_api::build::fingerprint()) {
+        headers.insert(vett_api::build::BUILD_HEADER, build);
+    }
+    response
+}

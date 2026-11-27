@@ -1,0 +1,259 @@
+//! Opening a task's pull request and creating issues: a draft step that changes nothing,
+//! then the create step the client calls once the user confirmed.
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, State};
+use vett_api::{
+    BoardDto, BoardOutcomeDto, CreateIssueReq, CreatePrReq, IssueCreatedDto, IssueDraftDto,
+    IssueDraftReq, LinkedIssueDto, PrCreatedDto, PrDraftDto, PrDraftReq, TaskQuery,
+};
+use vett_core::authoring;
+use vett_core::services::authoring::{CreateIssue, CreatePr, IssueOptions, PrOptions};
+use vett_core::settings::{AgentClass, AgentProfile, ProfileOverride};
+
+use super::reviews::find_project;
+use super::tasks::{one, project_filter, target_project};
+use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiQuery};
+use crate::state::AppState;
+
+/// The project's `pr_issue` profile with this request's overrides, checked.
+async fn profile(
+    s: &AppState,
+    project: vett_core::ids::ProjectId,
+    over: ProfileOverride,
+) -> Result<AgentProfile, ApiError> {
+    s.settings
+        .profile(Some(project), AgentClass::PrIssue)
+        .await?
+        .with(AgentClass::PrIssue, &over)
+        .map_err(ApiError::invalid)
+}
+
+/// `POST /v1/tasks/{key}/pr/draft`.
+pub async fn pr_draft(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<PrDraftReq>,
+) -> Result<Json<PrDraftDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let profile = profile(
+        &s,
+        task.project,
+        ProfileOverride {
+            agent: req.agent,
+            model: req.model,
+            effort: req.effort,
+        },
+    )
+    .await?;
+    let agent = s.agent.clone();
+    let plan = s
+        .authoring
+        .plan_pr(
+            move || agent.writer(),
+            task.id,
+            PrOptions {
+                base: req.base,
+                title: req.title,
+                body: req.body,
+            },
+            &profile,
+        )
+        .await?;
+    Ok(Json(PrDraftDto {
+        task: one(&s, &plan.task).await?,
+        repo: plan.project.repo.to_string(),
+        head: plan.task.branch.clone(),
+        base: plan.base,
+        ahead: plan.ahead,
+        title: plan.draft.title,
+        body: plan.draft.body,
+        generated: plan.generated,
+        template: plan.template,
+        issue: plan.issue.map(|i| LinkedIssueDto {
+            number: i.number,
+            title: i.title,
+            url: i.url,
+            milestone: i.milestone,
+            labels: i.labels,
+        }),
+    }))
+}
+
+/// `POST /v1/tasks/{key}/pr`.
+pub async fn create_pr(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<CreatePrReq>,
+) -> Result<Json<PrCreatedDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let draft = req.draft;
+    let created = s
+        .authoring
+        .create_pr(
+            task.id,
+            CreatePr {
+                base: req.base,
+                title: req.title,
+                body: req.body,
+                draft,
+                milestone: req.milestone,
+                labels: req.labels,
+            },
+        )
+        .await?;
+    let open = s
+        .settings
+        .flag(Some(created.project.id), "open_in_browser.on_create_pr")
+        .await
+        .unwrap_or(false);
+    Ok(Json(PrCreatedDto {
+        task: one(&s, &created.task).await?,
+        repo: created.project.repo.to_string(),
+        number: created.created.number,
+        url: created.created.url,
+        base: created.base,
+        head: created.task.branch.clone(),
+        draft,
+        remote: created.remote,
+        warnings: created.warnings,
+        open_in_browser: open,
+    }))
+}
+
+/// `POST /v1/issues/draft`.
+pub async fn issue_draft(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<IssueDraftReq>,
+) -> Result<Json<IssueDraftDto>, ApiError> {
+    let mut description = req.description.clone();
+    let mut source = None;
+    let mut review_project = None;
+    if let Some(r) = &req.from_review {
+        if description.is_some() {
+            return Err(ApiError::usage(
+                "give a description or a review comment, not both",
+            ));
+        }
+        let index = r
+            .comment
+            .checked_sub(1)
+            .ok_or_else(|| ApiError::usage("review comments are numbered from 1"))?;
+        let run = s.reviews.resolve(&r.review).await?;
+        let finding = authoring::review_finding(&run, index)?;
+        description = Some(authoring::finding_body(&finding));
+        source = Some(finding.source);
+        review_project = Some(run.project);
+    }
+    let project = match (req.project.as_deref(), review_project) {
+        (Some(selector), _) => find_project(&s, selector).await?,
+        (None, Some(id)) => s.projects.find(&id.to_string()).await?,
+        (None, None) => target_project(&s, None, req.cwd.as_deref()).await?,
+    };
+    let profile = profile(
+        &s,
+        project.id,
+        ProfileOverride {
+            agent: req.agent,
+            model: req.model,
+            effort: req.effort,
+        },
+    )
+    .await?;
+    let agent = s.agent.clone();
+    let plan = s
+        .authoring
+        .plan_issue(
+            move || agent.writer(),
+            project.id,
+            IssueOptions {
+                description,
+                source: source.clone(),
+                milestone: req.milestone,
+                title: req.title,
+                body: req.body,
+            },
+            &profile,
+        )
+        .await?;
+    Ok(Json(IssueDraftDto {
+        project: plan.project.name.clone(),
+        project_id: plan.project.id.to_string(),
+        repo: plan.project.repo.to_string(),
+        title: plan.draft.title,
+        body: plan.draft.body,
+        generated: plan.generated,
+        templates: plan.templates,
+        source,
+    }))
+}
+
+/// `POST /v1/issues`.
+pub async fn create_issue(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CreateIssueReq>,
+) -> Result<Json<IssueCreatedDto>, ApiError> {
+    let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
+    let created = s
+        .authoring
+        .create_issue(
+            project.id,
+            CreateIssue {
+                title: req.title,
+                body: req.body,
+                milestone: req.milestone.clone(),
+                labels: req.labels.clone(),
+                status: req.status,
+            },
+        )
+        .await?;
+    let open = s
+        .settings
+        .flag(Some(project.id), "open_in_browser.on_create_issue")
+        .await
+        .unwrap_or(false);
+    Ok(Json(IssueCreatedDto {
+        project: project.name.clone(),
+        project_id: project.id.to_string(),
+        repo: project.repo.to_string(),
+        number: created.created.number,
+        url: created.created.url,
+        title: created.title,
+        milestone: req.milestone,
+        labels: req.labels,
+        board: created.board.map(|b| BoardOutcomeDto {
+            board: b.board,
+            status: b.status,
+            error: b.error,
+        }),
+        open_in_browser: open,
+    }))
+}
+
+/// `GET /v1/projects/{selector}/board`.
+pub async fn board(
+    State(s): State<AppState>,
+    UrlPath(selector): UrlPath<String>,
+) -> Result<Json<BoardDto>, ApiError> {
+    let project = find_project(&s, &selector).await?;
+    let board = s.authoring.board(project.id).await?;
+    Ok(Json(match board {
+        Some(b) => BoardDto {
+            configured: true,
+            number: Some(b.number),
+            title: Some(b.title),
+            statuses: b.statuses,
+        },
+        None => BoardDto {
+            configured: false,
+            number: None,
+            title: None,
+            statuses: Vec::new(),
+        },
+    }))
+}

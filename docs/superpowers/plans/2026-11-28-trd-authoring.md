@@ -4,11 +4,11 @@
 
 **Goal:** Let a human draft, edit, confirm, and create task pull requests and repository issues without an automatic remote side effect.
 
-**Architecture:** `trd-core::services::authoring::AuthoringService` owns validation and operation ordering behind Forge/Vcs/DraftWriter ports. Daemon routes convert its results to `trd-api` DTOs; client, CLI, and TUI use those typed endpoints and keep draft from create as two user-visible operations.
+**Architecture:** `vett-core::services::authoring::AuthoringService` owns validation and operation ordering behind Forge/Vcs/DraftWriter ports. Daemon routes convert its results to `vett-api` DTOs; client, CLI, and TUI use those typed endpoints and keep draft from create as two user-visible operations.
 
 **Tech Stack:** Rust 2024, axum, serde, SQLite, `gh`, git, Claude Code, clap, ratatui.
 
-**Spec:** `docs/superpowers/specs/2026-11-28-trd-authoring-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-28-vett-authoring-design.md`
 
 ## Global Constraints
 
@@ -16,7 +16,7 @@
 - Preserve hexagonal boundaries: core has no filesystem/process access; the daemon remains the composition root.
 - Every remote mutation requires a separately confirmed create operation; drafts change no local or remote state.
 - Never force-push and never create a missing label.
-- `--json` writes exactly one `trd-api` DTO or error envelope to stdout.
+- `--json` writes exactly one `vett-api` DTO or error envelope to stdout.
 - Treat repository-derived agent data as untrusted; the writer runs with no tools, MCP, or slash commands.
 
 ## Review Focus
@@ -30,26 +30,26 @@
 ## File Map
 
 ```
-crates/trd-core/src/authoring.rs              draft sanitation and untrusted-context helpers
-crates/trd-core/src/services/authoring.rs     PR/issue plan and create sequencing
-crates/trd-core/src/ports.rs                  Forge/Vcs/DraftWriter operations
-crates/trd-testkit/src/fakes.rs               fake port behavior for unit tests
-crates/adapters/trd-agent-claude/src/author.rs safe one-shot DraftWriter
-crates/adapters/trd-forge-gh/                 gh create/query/board operations
-crates/adapters/trd-vcs-git/                  compare, push, and object-store file reads
-crates/trd-api/src/{dto,routes}.rs            stable wire schemas and route constants
-crates/trd-daemon/src/routes/authoring.rs     request resolution and DTO conversion
-crates/trd-client/src/authoring.rs            typed bounded client calls
-crates/trd-cli/src/{cli.rs,commands/}.rs      task-pr and issue commands with confirmation
-crates/trd-tui/src/views/                     draft/edit/confirm authoring flows
+crates/vett-core/src/authoring.rs              draft sanitation and untrusted-context helpers
+crates/vett-core/src/services/authoring.rs     PR/issue plan and create sequencing
+crates/vett-core/src/ports.rs                  Forge/Vcs/DraftWriter operations
+crates/vett-testkit/src/fakes.rs               fake port behavior for unit tests
+crates/adapters/vett-agent-claude/src/author.rs safe one-shot DraftWriter
+crates/adapters/vett-forge-gh/                 gh create/query/board operations
+crates/adapters/vett-vcs-git/                  compare, push, and object-store file reads
+crates/vett-api/src/{dto,routes}.rs            stable wire schemas and route constants
+crates/vett-daemon/src/routes/authoring.rs     request resolution and DTO conversion
+crates/vett-client/src/authoring.rs            typed bounded client calls
+crates/vett-cli/src/{cli.rs,commands/}.rs      task-pr and issue commands with confirmation
+crates/vett-tui/src/views/                     draft/edit/confirm authoring flows
 ```
 
 ### Task 1: Core authoring model, ports, and safe draft writer
 
 **Files:**
-- Create: `crates/trd-core/src/authoring.rs`, `crates/trd-core/src/services/authoring.rs`, `crates/adapters/trd-agent-claude/src/author.rs`
-- Modify: `crates/trd-core/src/{lib.rs,ports.rs,event.rs,task.rs}`, `crates/trd-testkit/src/{fakes.rs,builders.rs}`, `crates/adapters/trd-agent-claude/src/lib.rs`
-- Test: `crates/trd-core/tests/authoring.rs`, `crates/adapters/trd-agent-claude/src/tests.rs`
+- Create: `crates/vett-core/src/authoring.rs`, `crates/vett-core/src/services/authoring.rs`, `crates/adapters/vett-agent-claude/src/author.rs`
+- Modify: `crates/vett-core/src/{lib.rs,ports.rs,event.rs,task.rs}`, `crates/vett-testkit/src/{fakes.rs,builders.rs}`, `crates/adapters/vett-agent-claude/src/lib.rs`
+- Test: `crates/vett-core/tests/authoring.rs`, `crates/adapters/vett-agent-claude/src/tests.rs`
 
 **Interfaces:**
 - Produces `DraftWriter::write_draft(&DraftRequest, &[ReviewGuide], &AgentProfile) -> Result<Draft, PortError>` and `AuthoringService::{plan_pr,create_pr,plan_issue,create_issue,board}`.
@@ -58,7 +58,7 @@ crates/trd-tui/src/views/                     draft/edit/confirm authoring flows
 - [ ] **Step 1: Write failing core and adapter tests** for title/body cleanup, linked issue extraction, templates, no-tool Claude arguments, untrusted-data framing, and draft JSON parsing.
 - [ ] **Step 2: Run targeted tests to confirm failure**
 
-Run: `justrust test -p trd-core --test authoring` and `justrust test -p trd-agent-claude author`
+Run: `justrust test -p vett-core --test authoring` and `justrust test -p vett-agent-claude author`
 
 Expected: FAIL because authoring model/service and `DraftWriter` do not exist.
 
@@ -66,23 +66,23 @@ Expected: FAIL because authoring model/service and `DraftWriter` do not exist.
 - [ ] **Step 4: Implement fake/real Forge and Vcs primitives** without introducing adapter-to-adapter dependencies.
 - [ ] **Step 5: Run targeted tests**
 
-Run: `justrust test -p trd-core --test authoring -p trd-agent-claude -p trd-forge-gh -p trd-vcs-git`
+Run: `justrust test -p vett-core --test authoring -p vett-agent-claude -p vett-forge-gh -p vett-vcs-git`
 
 Expected: PASS.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/trd-core crates/trd-testkit crates/adapters/trd-agent-claude crates/adapters/trd-forge-gh crates/adapters/trd-vcs-git
+git add crates/vett-core crates/vett-testkit crates/adapters/vett-agent-claude crates/adapters/vett-forge-gh crates/adapters/vett-vcs-git
 git commit -m "feat(authoring): add safe PR and issue drafting ports"
 ```
 
 ### Task 2: Core PR and issue creation service
 
 **Files:**
-- Modify: `crates/trd-core/src/services/authoring.rs`, `crates/trd-core/src/{event.rs,task.rs,ports.rs}`
-- Modify: `crates/trd-testkit/src/fakes.rs`
-- Test: `crates/trd-core/tests/authoring.rs`, `crates/trd-core/tests/task.rs`
+- Modify: `crates/vett-core/src/services/authoring.rs`, `crates/vett-core/src/{event.rs,task.rs,ports.rs}`
+- Modify: `crates/vett-testkit/src/fakes.rs`
+- Test: `crates/vett-core/tests/authoring.rs`, `crates/vett-core/tests/task.rs`
 
 **Interfaces:**
 - Consumes TaskStore, Forge, Vcs, SettingsService, EventLog, and the Task `pr_number` field from Task 1.
@@ -91,29 +91,29 @@ git commit -m "feat(authoring): add safe PR and issue drafting ports"
 - [ ] **Step 1: Add failing service tests** for no-ahead-commits refusal, already-open-head conflict, non-force push conflict, successful task PR number persistence, duplicate-label removal, invalid milestone/label/status refusal, and non-fatal post-create metadata/board failures.
 - [ ] **Step 2: Run the authoring core test**
 
-Run: `justrust test -p trd-core --test authoring`
+Run: `justrust test -p vett-core --test authoring`
 
 Expected: FAIL on missing service behavior.
 
 - [ ] **Step 3: Implement `AuthoringService` sequencing**: validate first; serialize create operations; create remote data once; persist/event after success; return warnings for only post-create best-effort work.
 - [ ] **Step 4: Run the authoring core test**
 
-Run: `justrust test -p trd-core --test authoring`
+Run: `justrust test -p vett-core --test authoring`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/trd-core crates/trd-testkit
+git add crates/vett-core crates/vett-testkit
 git commit -m "feat(authoring): create task PRs and repository issues"
 ```
 
 ### Task 3: API, daemon routes, and typed client
 
 **Files:**
-- Modify: `crates/trd-api/src/{dto.rs,routes.rs,lib.rs}`, `crates/trd-daemon/src/{state.rs,convert.rs,routes/mod.rs,routes/authoring.rs}`, `crates/trd-client/src/{lib.rs,authoring.rs}`
-- Test: `crates/trd-api/tests/api.rs`, `crates/trd-daemon/tests/api.rs`, `crates/trd-client/tests/authoring.rs`
+- Modify: `crates/vett-api/src/{dto.rs,routes.rs,lib.rs}`, `crates/vett-daemon/src/{state.rs,convert.rs,routes/mod.rs,routes/authoring.rs}`, `crates/vett-client/src/{lib.rs,authoring.rs}`
+- Test: `crates/vett-api/tests/api.rs`, `crates/vett-daemon/tests/api.rs`, `crates/vett-client/tests/authoring.rs`
 
 **Interfaces:**
 - Produces `PrDraft*`, `CreatePr*`, `IssueDraft*`, `CreateIssue*`, and `Board*` DTOs plus routes defined in the spec.
@@ -122,29 +122,29 @@ git commit -m "feat(authoring): create task PRs and repository issues"
 - [ ] **Step 1: Write failing API tests** for draft endpoints having no side effects, issue project selection, one-based review comment selection, mutually exclusive description/finding input, and successful board-error responses.
 - [ ] **Step 2: Run API/daemon/client tests to confirm failure**
 
-Run: `justrust test -p trd-api -p trd-daemon --test api -p trd-client --test authoring`
+Run: `justrust test -p vett-api -p vett-daemon --test api -p vett-client --test authoring`
 
 Expected: FAIL because the DTOs, routes, or conversions are absent.
 
 - [ ] **Step 3: Add DTOs, route constants, AppState wiring, handlers, and client methods**. Resolve the `agent.pr_issue` profile in the daemon, not in core; retain API errors for invalid input.
 - [ ] **Step 4: Run API/daemon/client tests**
 
-Run: `justrust test -p trd-api -p trd-daemon --test api -p trd-client --test authoring`
+Run: `justrust test -p vett-api -p vett-daemon --test api -p vett-client --test authoring`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/trd-api crates/trd-daemon crates/trd-client
+git add crates/vett-api crates/vett-daemon crates/vett-client
 git commit -m "feat(api): expose PR and issue authoring"
 ```
 
 ### Task 4: Compatibility and complete test fixtures
 
 **Files:**
-- Modify: every `TaskDto { ... }` constructor, including `crates/trd-tui/src/testutil.rs`
-- Test: `crates/trd-tui/src/testutil.rs`, affected API/client/TUI tests
+- Modify: every `TaskDto { ... }` constructor, including `crates/vett-tui/src/testutil.rs`
+- Test: `crates/vett-tui/src/testutil.rs`, affected API/client/TUI tests
 
 **Interfaces:**
 - `TaskDto.pr_number: Option<u64>` is serialized only when present and is initialized as `None` in ordinary fixtures.
@@ -167,20 +167,20 @@ git commit -m "fix(authoring): initialize optional task PR fields"
 ### Task 5: CLI and TUI draft/confirm flows
 
 **Files:**
-- Modify: `crates/trd-cli/src/{cli.rs,commands/mod.rs,commands/task.rs}`, `crates/trd-cli/tests/e2e.rs`
-- Modify: `crates/trd-tui/src/{app.rs,msg.rs,effect.rs,runtime.rs,views/mod.rs}` and add focused authoring views as needed
-- Test: `crates/trd-cli/tests/e2e.rs`, `crates/trd-tui/src/*_tests.rs`
+- Modify: `crates/vett-cli/src/{cli.rs,commands/mod.rs,commands/task.rs}`, `crates/vett-cli/tests/e2e.rs`
+- Modify: `crates/vett-tui/src/{app.rs,msg.rs,effect.rs,runtime.rs,views/mod.rs}` and add focused authoring views as needed
+- Test: `crates/vett-cli/tests/e2e.rs`, `crates/vett-tui/src/*_tests.rs`
 
 **Interfaces:**
-- Adds `trd task pr draft|create` and `trd issue draft|create`; create requires final text and confirmation.
-- Calls only `trd-client` authoring methods; neither frontend accesses core services or `gh` directly.
+- Adds `vett task pr draft|create` and `vett issue draft|create`; create requires final text and confirmation.
+- Calls only `vett-client` authoring methods; neither frontend accesses core services or `gh` directly.
 
 - [ ] **Step 1: Write CLI end-to-end tests** that assert draft creates no remote mutation, non-TTY creation refuses without `--yes`, JSON has one DTO, and a successful creation honours the open-in-browser setting.
 - [ ] **Step 2: Write TUI reducer/view tests** for draft/edit/confirm/create and an API failure that returns to the editable draft.
 - [ ] **Step 3: Implement CLI commands and TUI effects** with the exact two-step workflow; do not make a draft command create remotely.
 - [ ] **Step 4: Run focused frontend tests**
 
-Run: `justrust test -p trd-cli --test e2e -p trd-tui`
+Run: `justrust test -p vett-cli --test e2e -p vett-tui`
 
 Expected: PASS.
 
@@ -193,7 +193,7 @@ Run: `justrust test --workspace`
 Expected: PASS.
 
 ```bash
-git add crates/trd-cli crates/trd-tui
+git add crates/vett-cli crates/vett-tui
 git commit -m "feat(cli,tui): draft and create PRs and issues"
 ```
 

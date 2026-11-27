@@ -1,0 +1,280 @@
+//! Everything that can happen to the [`App`](crate::app::App): input, time, daemon events and
+//! the results of [`Effect`](crate::effect::Effect)s.
+
+use std::time::Instant;
+
+use crossterm::event::{KeyEvent, MouseEvent};
+
+use crate::effect::EditTarget;
+use crate::effect::ItemRef;
+use vett_api::{
+    BuildDto, BuildLogDto, ErrorBody, EventDto, ForgeItemDto, ItemUpdateDto, LabelDto, ListDto,
+    MilestoneDto, ProjectDto, PullRequestDto, ReviewDraftDto, ReviewDto, ReviewGuidesDto,
+    ReviewLogDto, ReviewRequestDto, SettingDto, SettingsDto, StatusDto, SuggestBaseDto, TaskDto,
+};
+
+/// A piece of daemon data the TUI fetches as a whole and keeps in
+/// [`Data`](crate::app::Data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Resource {
+    Status,
+    Builds,
+    Reviews,
+    Tasks,
+    /// Open PRs authored by the current user, across projects (asks GitHub).
+    MyPrs,
+    /// Open PRs awaiting the current user's review, across projects (asks GitHub).
+    ReviewRequests,
+    /// Milestones (open and closed) of every project (asks GitHub).
+    Milestones,
+}
+
+impl Resource {
+    pub const ALL: [Resource; 7] = [
+        Self::Status,
+        Self::Builds,
+        Self::Reviews,
+        Self::Tasks,
+        Self::MyPrs,
+        Self::ReviewRequests,
+        Self::Milestones,
+    ];
+
+    /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
+    pub fn is_forge(self) -> bool {
+        matches!(self, Self::MyPrs | Self::ReviewRequests | Self::Milestones)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Builds => "builds",
+            Self::Reviews => "reviews",
+            Self::Tasks => "tasks",
+            Self::MyPrs => "my PRs",
+            Self::ReviewRequests => "review requests",
+            Self::Milestones => "milestones",
+        }
+    }
+
+    /// The resources a daemon event of `kind` may have changed.
+    pub fn affected_by(kind: &str) -> &'static [Resource] {
+        // A draft edit changes nothing GitHub-side: do not make it ask `gh` again.
+        if kind == "review.edited" {
+            return &[Self::Reviews];
+        }
+        let family = kind.split('.').next().unwrap_or(kind);
+        match family {
+            "build" => &[Self::Builds, Self::Status],
+            // ReviewRequests asks GitHub: `Refresh` coalesces its event refetches over a
+            // longer gap, and the Reviews view shows run states from `Reviews` meanwhile.
+            "review" => &[Self::Reviews, Self::Status, Self::ReviewRequests],
+            "task" | "worktree" => &[Self::Tasks],
+            // A milestone or label change: PR rows and milestone counts show it.
+            "forge" => &[Self::MyPrs, Self::ReviewRequests, Self::Milestones],
+            "project" | "daemon" => &Self::ALL,
+            _ => &[],
+        }
+    }
+}
+
+/// A fetched resource.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loaded {
+    Status(StatusDto),
+    Builds(Vec<BuildDto>),
+    Reviews(Vec<ReviewDto>),
+    Tasks(Vec<TaskDto>),
+    MyPrs(ListDto<PullRequestDto>),
+    ReviewRequests(ListDto<ReviewRequestDto>),
+    Milestones(ListDto<MilestoneDto>),
+}
+
+impl Loaded {
+    pub fn resource(&self) -> Resource {
+        match self {
+            Self::Status(_) => Resource::Status,
+            Self::Builds(_) => Resource::Builds,
+            Self::Reviews(_) => Resource::Reviews,
+            Self::Tasks(_) => Resource::Tasks,
+            Self::MyPrs(_) => Resource::MyPrs,
+            Self::ReviewRequests(_) => Resource::ReviewRequests,
+            Self::Milestones(_) => Resource::Milestones,
+        }
+    }
+}
+
+/// State of the daemon event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Connected,
+    /// The stream dropped (or never opened); the runtime retries with backoff.
+    Disconnected {
+        reason: String,
+    },
+}
+
+/// `message (hint)` of a daemon error, for the status line.
+pub fn describe(error: &ErrorBody) -> String {
+    match &error.hint {
+        Some(hint) => format!("{} ({hint})", error.message),
+        None => error.message.clone(),
+    }
+}
+
+/// The outcome of a mutating [`Effect`](crate::effect::Effect).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Done {
+    BuildCancelled(Box<BuildDto>),
+    /// The runs `start_reviews` returned (new and deduplicated), and when it was asked.
+    ReviewsStarted {
+        runs: Vec<ReviewDto>,
+        requested_at: jiff::Timestamp,
+    },
+    ReviewCancelled(Box<ReviewDto>),
+    DraftSaved(Box<ReviewDto>),
+    ReviewPosted(Box<ReviewDto>),
+    /// A project's remembered review guide choice was saved.
+    GuideRemembered(Box<ReviewGuidesDto>),
+    /// An item's milestone or labels were changed on GitHub.
+    ItemUpdated(Box<ItemUpdateDto>),
+    /// A claude window was opened for task `slug` in `terminal`; `warning` if the daemon
+    /// did not record it.
+    Launched {
+        slug: String,
+        terminal: String,
+        warning: Option<String>,
+    },
+    /// A task was created; `launch`: open the launch form for it.
+    TaskCreated {
+        task: Box<TaskDto>,
+        launch: bool,
+        /// The launch form's prompt, prefilled.
+        prompt: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    Key(KeyEvent),
+    /// A mouse event, and when it arrived (to tell a double click).
+    Mouse {
+        event: MouseEvent,
+        at: Instant,
+    },
+    /// Sent a few times a second; drives periodic refreshes and log polling.
+    Tick {
+        now: Instant,
+        wall: jiff::Timestamp,
+    },
+    /// A daemon event from the SSE stream.
+    Event(EventDto),
+    Connection(Connection),
+    Loaded(Loaded),
+    FetchFailed {
+        resource: Resource,
+        error: String,
+    },
+    BuildLog {
+        id: String,
+        chunk: BuildLogDto,
+    },
+    BuildLogFailed {
+        id: String,
+        error: String,
+    },
+    ReviewLog {
+        id: String,
+        chunk: ReviewLogDto,
+    },
+    ReviewLogFailed {
+        id: String,
+        error: String,
+    },
+    DraftSaveFailed {
+        id: String,
+        error: ErrorBody,
+    },
+    ReviewsStartFailed {
+        error: ErrorBody,
+    },
+    /// The answer to `Effect::FetchReviewGuides`: per project id, in the order asked.
+    ReviewGuides {
+        results: Vec<(String, Result<ReviewGuidesDto, ErrorBody>)>,
+    },
+    /// Posting failed; carries the attempt so a stale-head refusal can be retried with
+    /// `allow_stale`.
+    ReviewPostFailed {
+        id: String,
+        allow_stale: bool,
+        expected: ReviewDraftDto,
+        error: ErrorBody,
+    },
+    /// Review `index` of the running bulk post (`id`) ended.
+    BulkPostProgress {
+        index: usize,
+        id: String,
+        result: Result<Box<ReviewDto>, ErrorBody>,
+    },
+    /// The bulk post ended; `error` when it stopped early (a bug), so the rest was not posted.
+    BulkPostFinished {
+        error: Option<ErrorBody>,
+    },
+    Done(Done),
+    /// The answer to `Effect::FetchMilestoneItems`.
+    MilestoneItems {
+        repo: String,
+        number: u64,
+        result: Result<ListDto<ForgeItemDto>, String>,
+    },
+    /// The answer to `Effect::LoadMilestoneChoices`: every milestone of the item's repo.
+    MilestoneChoices {
+        item: ItemRef,
+        result: Result<Vec<MilestoneDto>, ErrorBody>,
+    },
+    /// The answer to `Effect::LoadLabelChoices`: every label of the item's repo.
+    LabelChoices {
+        item: ItemRef,
+        result: Result<Vec<LabelDto>, ErrorBody>,
+    },
+    /// The files of `worktree` (answering `Effect::ListFiles`).
+    Files {
+        worktree: String,
+        entries: Vec<String>,
+    },
+    /// The answer to `Effect::SuggestBase` for `project`.
+    BaseSuggested {
+        project: Option<String>,
+        result: Result<SuggestBaseDto, ErrorBody>,
+    },
+    /// The answer to `Effect::FetchSettings`.
+    Settings {
+        project: Option<String>,
+        result: Result<SettingsDto, ErrorBody>,
+    },
+    /// The answer to `Effect::SetSetting` (`reset` false) or `Effect::UnsetSetting`.
+    SettingSaved {
+        project: Option<String>,
+        reset: bool,
+        result: Result<SettingDto, ErrorBody>,
+    },
+    /// The answer to `Effect::FetchProjects`.
+    Projects(Result<Vec<ProjectDto>, ErrorBody>),
+    /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
+    Failed {
+        what: String,
+        error: ErrorBody,
+    },
+    /// An [`Effect::Suspend`](crate::effect::Effect::Suspend) command finished.
+    Resumed {
+        tag: String,
+        result: Result<(), String>,
+    },
+    /// An [`Effect::Edit`](crate::effect::Effect::Edit) finished: the edited text, or why
+    /// there is none (editor failed, file unreadable).
+    Edited {
+        target: EditTarget,
+        result: Result<String, String>,
+    },
+}

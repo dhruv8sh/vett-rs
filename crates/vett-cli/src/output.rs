@@ -1,0 +1,563 @@
+use std::io::Write;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use comfy_table::{ContentArrangement, Table, presets};
+use serde::Serialize;
+use vett_api::{
+    ErrorBody, ErrorEnvelope, IssueDto, ItemStateDto, ListDto, ProjectDto, PullRequestDto,
+    WarningDto, WorktreeDto,
+};
+
+/// The exit code of a command that reported its own outcome (e.g. a bulk post's results
+/// document) and still did not fully succeed; 0 unless set.
+static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
+
+/// Makes a successful return exit with `code`: the command already printed what happened.
+pub fn set_exit_code(code: u8) {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+}
+
+pub fn exit_code() -> u8 {
+    EXIT_CODE.load(Ordering::Relaxed)
+}
+
+/// Writes one line to stdout. A closed pipe (`| head`) is a quiet success.
+pub fn emit(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let result = writeln!(out, "{line}").and_then(|()| out.flush());
+    if let Some(code) = write_outcome(&result) {
+        std::process::exit(code);
+    }
+}
+
+/// `Some(exit code)` when a stdout write failed and the process should stop.
+fn write_outcome(result: &std::io::Result<()>) -> Option<i32> {
+    match result {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(0),
+        Err(e) => {
+            eprintln!("error: cannot write to stdout: {e}");
+            Some(1)
+        }
+    }
+}
+
+pub fn print_json<T: Serialize + ?Sized>(value: &T) {
+    out!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("output serializes")
+    );
+}
+
+pub fn print_error(body: &ErrorBody, json: bool) {
+    if json {
+        print_json(&ErrorEnvelope {
+            error: body.clone(),
+        });
+    } else {
+        eprintln!("error: {}", body.message);
+        if let Some(hint) = &body.hint {
+            eprintln!("  hint: {hint}");
+        }
+    }
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn table(header: &[&str]) -> Table {
+    let mut t = Table::new();
+    t.load_preset(presets::NOTHING)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(header.to_vec());
+    t
+}
+
+fn warnings(warnings: &[WarningDto]) {
+    for w in warnings {
+        eprintln!("warning: {}: {}", w.repo, w.message);
+        if let Some(hint) = &w.hint {
+            eprintln!("  hint: {hint}");
+        }
+    }
+}
+
+fn state(s: ItemStateDto, draft: bool) -> &'static str {
+    match (s, draft) {
+        (ItemStateDto::Open, true) => "draft",
+        (ItemStateDto::Open, false) => "open",
+        (ItemStateDto::Closed, _) => "closed",
+        (ItemStateDto::Merged, _) => "merged",
+    }
+}
+
+/// The board Status column: the Status name, or `-` when on no board.
+fn board(status: Option<&vett_api::BoardStatusDto>) -> String {
+    status.map_or_else(|| "-".to_string(), |s| s.name.clone())
+}
+
+fn day(rfc3339: &str) -> &str {
+    rfc3339.get(..10).unwrap_or(rfc3339)
+}
+
+pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No pull requests.");
+    }
+    let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "STATUS", "UPDATED"]);
+    for p in &list.items {
+        t.add_row(vec![
+            p.repo.clone(),
+            p.number.to_string(),
+            truncate(&p.title, 60),
+            p.author.clone(),
+            state(p.state, p.draft).to_string(),
+            board(p.board_status.as_ref()),
+            day(&p.updated_at).to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn issues(json: bool, list: &ListDto<IssueDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No issues.");
+    }
+    let mut t = table(&[
+        "REPO",
+        "#",
+        "TITLE",
+        "ASSIGNEES",
+        "STATE",
+        "STATUS",
+        "UPDATED",
+    ]);
+    for i in &list.items {
+        t.add_row(vec![
+            i.repo.clone(),
+            i.number.to_string(),
+            truncate(&i.title, 60),
+            if i.assignees.is_empty() {
+                "-".to_string()
+            } else {
+                i.assignees.join(",")
+            },
+            state(i.state, false).to_string(),
+            board(i.board_status.as_ref()),
+            day(&i.updated_at).to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn milestones(json: bool, list: &ListDto<vett_api::MilestoneDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No milestones.");
+    }
+    let mut t = table(&[
+        "REPO", "#", "TITLE", "DUE", "OPEN", "CLOSED", "DONE", "STATE",
+    ]);
+    for m in &list.items {
+        t.add_row(vec![
+            m.repo.clone(),
+            m.number.to_string(),
+            truncate(&m.title, 50),
+            m.due_on.as_deref().map_or("-", day).to_string(),
+            m.open_issues.to_string(),
+            m.closed_issues.to_string(),
+            format!("{}%", m.percent_complete),
+            match m.state {
+                vett_api::MilestoneStateDto::Open => "open",
+                vett_api::MilestoneStateDto::Closed => "closed",
+            }
+            .to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn labels(json: bool, list: &ListDto<vett_api::LabelDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No labels.");
+    }
+    let mut t = table(&["REPO", "NAME", "COLOR", "DESCRIPTION"]);
+    for l in &list.items {
+        t.add_row(vec![
+            l.repo.clone(),
+            l.name.clone(),
+            format!("#{}", l.color),
+            truncate(&l.description, 60),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No worktrees.");
+    }
+    let mut t = table(&["PROJECT", "BRANCH", "HEAD", "TRD", "PATH"]);
+    for w in &list.items {
+        t.add_row(vec![
+            w.project.clone(),
+            w.branch.clone().unwrap_or_else(|| "(detached)".to_string()),
+            w.head.chars().take(8).collect(),
+            if w.managed { "yes" } else { "-" }.to_string(),
+            w.path.clone(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn projects(json: bool, projects: &[ProjectDto]) {
+    if json {
+        return print_json(projects);
+    }
+    if projects.is_empty() {
+        return out!("No projects registered. Run `vett project add` inside a repository.");
+    }
+    let mut t = table(&["NAME", "REPO", "BRANCH", "ROOT"]);
+    for p in projects {
+        t.add_row(vec![
+            p.name.clone(),
+            p.repo.clone(),
+            p.default_branch.clone(),
+            p.root.clone(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn tasks(json: bool, tasks: &[vett_api::TaskDto]) {
+    if json {
+        return print_json(tasks);
+    }
+    if tasks.is_empty() {
+        return out!("No tasks. Create one with `vett task new <name>`.");
+    }
+    let mut t = table(&["PROJECT", "TASK", "STATUS", "KIND", "BRANCH", "CREATED"]);
+    for task in tasks {
+        t.add_row(vec![
+            task.project.clone(),
+            task.slug.clone(),
+            task.status.clone(),
+            task.kind.clone(),
+            task.branch.clone(),
+            day(&task.created_at).to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn task(json: bool, task: &vett_api::TaskDto) {
+    if json {
+        return print_json(task);
+    }
+    out!("{} ({})", task.name, task.slug);
+    out!("  project:  {}", task.project);
+    out!("  status:   {}", task.status);
+    out!("  kind:     {}", task.kind);
+    out!("  owner:    {}", task.owner.as_deref().unwrap_or("-"));
+    out!("  branch:   {} (from {})", task.branch, task.base);
+    out!("  worktree: {}", task.worktree);
+    if !task.owned_paths.is_empty() {
+        out!("  owns:     {}", task.owned_paths.join(", "));
+    }
+    out!("  id:       {}", task.id);
+}
+
+/// Writes text to stdout as-is (no newline added). A closed pipe is a quiet success.
+pub fn emit_raw(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let result = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    if let Some(code) = write_outcome(&result) {
+        std::process::exit(code);
+    }
+}
+
+pub fn builds(json: bool, builds: &[vett_api::BuildDto]) {
+    if json {
+        return print_json(builds);
+    }
+    if builds.is_empty() {
+        return out!("No builds.");
+    }
+    let mut t = table(&[
+        "BUILD", "STATE", "PRIORITY", "PROJECT", "QUEUED", "COMMAND", "NOTE",
+    ]);
+    for b in builds {
+        let note = match (b.state.as_str(), b.exit_code) {
+            ("queued", _) => b.waiting.clone().unwrap_or_default(),
+            (_, Some(code)) if code != 0 => format!("exit {code}"),
+            _ => b.reason.clone().unwrap_or_default(),
+        };
+        t.add_row(vec![
+            b.short_id.clone(),
+            b.state.clone(),
+            b.priority.clone(),
+            b.project.clone().unwrap_or_else(|| "-".to_string()),
+            b.queued_at.get(11..19).unwrap_or(&b.queued_at).to_string(),
+            truncate(&b.command, 50),
+            note,
+        ]);
+    }
+    out!("{t}");
+}
+
+/// Seconds since an RFC 3339 timestamp, 0 when it is in the future or unparseable.
+fn age_secs(rfc3339: &str) -> u64 {
+    rfc3339.parse::<jiff::Timestamp>().map_or(0, |t| {
+        u64::try_from(jiff::Timestamp::now().as_second() - t.as_second()).unwrap_or(0)
+    })
+}
+
+pub fn review_requests(json: bool, list: &ListDto<vett_api::ReviewRequestDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No pull requests are waiting for your review.");
+    }
+    let mut t = table(&["#", "REPO", "TITLE", "AUTHOR", "AGE", "REVIEW"]);
+    for r in &list.items {
+        let title = if r.is_draft {
+            format!("{} (draft PR)", r.title)
+        } else {
+            r.title.clone()
+        };
+        let review = r.review.as_ref().map_or_else(
+            || "-".to_string(),
+            |x| format!("{} {}", x.state, x.short_id),
+        );
+        t.add_row(vec![
+            r.number.to_string(),
+            r.repo.clone(),
+            truncate(&title, 60),
+            r.author.clone(),
+            fmt_uptime(age_secs(&r.updated_at)),
+            review,
+        ]);
+    }
+    out!("{t}");
+}
+
+/// Reviews, for `list` and `start`. `existing` says which rows get a deduplicated note.
+pub fn reviews(
+    json: bool,
+    runs: &[vett_api::ReviewDto],
+    existing: impl Fn(&vett_api::ReviewDto) -> bool,
+) {
+    if json {
+        return print_json(runs);
+    }
+    if runs.is_empty() {
+        return out!("No reviews.");
+    }
+    out!("{}", reviews_table(runs, existing, crate::style::color()));
+}
+
+/// The table of `vett review list` and `vett review start`. A drafted or posted run shows its
+/// verdict symbol next to its state, coloured when `color`.
+pub fn reviews_table(
+    runs: &[vett_api::ReviewDto],
+    existing: impl Fn(&vett_api::ReviewDto) -> bool,
+    color: bool,
+) -> String {
+    reviews_table_of(runs, existing, color).to_string()
+}
+
+/// The table, fitted to the terminal's width like the others; without `color` no cell has
+/// a colour, so nothing is styled even on a terminal.
+fn reviews_table_of(
+    runs: &[vett_api::ReviewDto],
+    existing: impl Fn(&vett_api::ReviewDto) -> bool,
+    color: bool,
+) -> Table {
+    use comfy_table::Cell;
+    let mut t = table(&[
+        "REVIEW", "PR", "STATE", "", "EFFORT", "GUIDE", "QUEUED", "NOTE",
+    ]);
+    if color {
+        t.enforce_styling();
+    }
+    for r in runs {
+        let note = if existing(r) {
+            "deduplicated: already exists".to_string()
+        } else {
+            r.reason.clone().unwrap_or_default()
+        };
+        let verdict = match crate::style::run_verdict(r) {
+            Some((symbol, fg)) if color => Cell::new(symbol).fg(fg),
+            Some((symbol, _)) => Cell::new(symbol),
+            None => Cell::new(""),
+        };
+        t.add_row(vec![
+            Cell::new(&r.short_id),
+            Cell::new(format!("{}#{}", r.repo, r.number)),
+            Cell::new(&r.state),
+            verdict,
+            Cell::new(&r.effort),
+            Cell::new(guide_cell(r.guide.as_ref())),
+            Cell::new(
+                r.queued_at
+                    .get(..19)
+                    .unwrap_or(&r.queued_at)
+                    .replace('T', " "),
+            ),
+            Cell::new(truncate(&note, 60)),
+        ]);
+    }
+    t
+}
+
+/// A run's guide in a table: its file name, or `-`.
+fn guide_cell(guide: Option<&vett_api::ReviewGuideDto>) -> String {
+    guide.map_or_else(
+        || "-".to_string(),
+        |g| truncate(g.path.rsplit('/').next().unwrap_or(&g.path), 30),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_uptime, guide_cell, truncate, write_outcome};
+
+    fn run(short: &str, state: &str, verdict: Option<&str>) -> vett_api::ReviewDto {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("0192aaaa-bbbb-7ccc-8ddd-0000{short}"), "short_id": short,
+            "project": "widget", "project_id": "p", "repo": "acme/widget", "number": 7,
+            "title": "t", "author": "a", "url": "u", "base_ref": "main", "head_sha": "abc",
+            "effort": "medium", "state": state, "reason": null,
+            "queued_at": "2026-11-26T10:00:00Z", "started_at": null, "finished_at": null,
+            "posted_at": null, "log": "/l",
+            "draft": verdict.map(|v| serde_json::json!({ "verdict": v, "summary": "s", "comments": [] })),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn review_tables_mark_verdicts_with_and_without_colour() {
+        let runs = vec![
+            run("aaaaaaaa", "drafted", Some("request_changes")),
+            run("bbbbbbbb", "posted", Some("approve")),
+            run("cccccccc", "drafted", Some("comment")),
+            run("dddddddd", "running", Some("approve")),
+            run("eeeeeeee", "posted", None),
+        ];
+        let plain = super::reviews_table(&runs, |_| false, false);
+        assert!(!plain.contains('\u{1b}'), "{plain}");
+        let line =
+            |text: &str, id: &str| text.lines().find(|l| l.contains(id)).unwrap().to_string();
+        assert!(line(&plain, "aaaaaaaa").contains("drafted  ✘"), "{plain}");
+        assert!(line(&plain, "bbbbbbbb").contains("posted   ✔"), "{plain}");
+        assert!(line(&plain, "cccccccc").contains("drafted  ●"), "{plain}");
+        for id in ["dddddddd", "eeeeeeee"] {
+            let l = line(&plain, id);
+            assert!(
+                !l.contains('✔') && !l.contains('✘') && !l.contains('●'),
+                "{l}"
+            );
+        }
+
+        let colored = super::reviews_table(&runs, |_| false, true);
+        // crossterm's colours: 9 red, 10 green, 11 yellow (bright).
+        let red = line(&colored, "aaaaaaaa");
+        assert!(
+            red.contains('✘') && red.contains("\u{1b}[38;5;9m"),
+            "{red:?}"
+        );
+        let green = line(&colored, "bbbbbbbb");
+        assert!(green.contains("\u{1b}[38;5;10m"), "{green:?}");
+        let yellow = line(&colored, "cccccccc");
+        assert!(yellow.contains("\u{1b}[38;5;11m"), "{yellow:?}");
+        assert!(!line(&colored, "dddddddd").contains('\u{1b}'));
+
+        // Width detection stays on, and without colour nothing is styled even where
+        // comfy-table would style (a terminal; forced here).
+        let mut t = super::reviews_table_of(&runs, |_| false, false);
+        // comfy-table has no getter for `force_no_tty`; its Debug shows the flag.
+        assert!(
+            format!("{t:?}").contains("no_tty: false"),
+            "width detection disabled"
+        );
+        let text = t.enforce_styling().to_string();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(line(&text, "aaaaaaaa").contains('✘'));
+    }
+
+    #[test]
+    fn guide_cells_show_the_file_name() {
+        assert_eq!(guide_cell(None), "-");
+        let g = vett_api::ReviewGuideDto {
+            path: ".claude/agents/pr-reviewer.md".into(),
+            size: 9,
+        };
+        assert_eq!(guide_cell(Some(&g)), "pr-reviewer.md");
+    }
+
+    #[test]
+    fn broken_pipe_is_a_quiet_success() {
+        let broken = Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(write_outcome(&broken), Some(0));
+        assert_eq!(write_outcome(&Ok(())), None);
+        let other = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(write_outcome(&other), Some(1));
+    }
+
+    #[test]
+    fn truncates_on_char_boundaries() {
+        assert_eq!(truncate("short", 60), "short");
+        let long = "🐛".repeat(70);
+        let cut = truncate(&long, 60);
+        assert_eq!(cut.chars().count(), 60);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn formats_uptime() {
+        assert_eq!(fmt_uptime(42), "42s");
+        assert_eq!(fmt_uptime(3 * 60 + 5), "3m");
+        assert_eq!(fmt_uptime(2 * 3600 + 7 * 60), "2h 7m");
+        assert_eq!(fmt_uptime(3 * 86400 + 3600), "3d 1h");
+    }
+}

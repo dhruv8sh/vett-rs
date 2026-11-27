@@ -1,0 +1,372 @@
+//! Argument vectors for the `gh` subcommands the adapter runs.
+
+use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFilter};
+use vett_core::project::RepoSlug;
+use vett_core::review::PostReview;
+
+pub const PR_FIELDS: &str =
+    "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt";
+pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
+
+fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
+    vec![
+        kind.to_string(),
+        "list".to_string(),
+        "--repo".to_string(),
+        repo.to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+        "--json".to_string(),
+        fields.to_string(),
+    ]
+}
+
+pub fn pr_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
+    let mut args = base("pr", repo, query.limit, PR_FIELDS);
+    match query.state {
+        StateFilter::Open => args.extend(["--state".into(), "open".into()]),
+        // GitHub search reports merged PRs as closed, so use it rather than `--state closed`.
+        StateFilter::Closed => args.extend([
+            "--state".into(),
+            "all".into(),
+            "--search".into(),
+            "is:closed sort:updated-desc".into(),
+        ]),
+    }
+    if query.mine {
+        args.extend(["--author".into(), "@me".into()]);
+    }
+    args
+}
+
+pub fn issue_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
+    let mut args = base("issue", repo, query.limit, ISSUE_FIELDS);
+    let state = match query.state {
+        StateFilter::Open => "open",
+        StateFilter::Closed => "closed",
+    };
+    args.extend(["--state".into(), state.into()]);
+    if query.mine {
+        args.extend(["--assignee".into(), "@me".into()]);
+    }
+    args
+}
+
+pub const REVIEW_FIELDS: &str =
+    "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels";
+
+/// Open PRs that request the current user's review.
+pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
+    let mut args = base("pr", repo, 100, REVIEW_FIELDS);
+    args.extend([
+        "--state".into(),
+        "open".into(),
+        "--search".into(),
+        "review-requested:@me".into(),
+    ]);
+    args
+}
+
+pub fn pull_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        REVIEW_FIELDS.into(),
+    ]
+}
+
+pub fn pr_head_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "headRefOid".into(),
+    ]
+}
+
+/// The review body is sent on stdin (`--input -`); see [`post_review_body`].
+pub fn post_review_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{}/{}/pulls/{number}/reviews", repo.owner, repo.name),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ]
+}
+
+/// The JSON request body of GitHub's "create a review" endpoint.
+pub fn post_review_body(review: &PostReview) -> String {
+    serde_json::json!({
+        "commit_id": review.commit_id,
+        "event": review.event.github_event(),
+        "body": review.body,
+        "comments": review.comments.iter().map(|c| serde_json::json!({
+            "path": c.path,
+            "line": c.line,
+            "side": c.side.github(),
+            "body": c.body,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// Every milestone, open and closed (GitHub's maximum page; repos rarely have more).
+pub fn milestones_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/milestones?state=all&per_page=100",
+            repo.owner, repo.name
+        ),
+    ]
+}
+
+/// Issues and pull requests of milestone `number`, every page (`--slurp`: one array of
+/// pages).
+pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/issues?milestone={number}&state=all&per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--slurp".into(),
+    ]
+}
+
+pub fn issue_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{}/{}/issues/{number}", repo.owner, repo.name),
+    ]
+}
+
+/// The GraphQL query of [`milestone_linked_prs_args`]: each issue of the milestone with
+/// the pull requests that close it (any state), 100 issues a page.
+pub const LINKED_PRS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { milestone(number: $number) { issues(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { number closedByPullRequestsReferences(first: 20, includeClosedPrs: true) { nodes { number title state url baseRefName author { login } } } } } } } }";
+
+/// The pull requests linked to every issue of milestone `number`: one GraphQL query per
+/// milestone (every page, `--slurp`: one array of pages).
+pub fn milestone_linked_prs_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "--paginate".into(),
+        "--slurp".into(),
+        "-f".into(),
+        format!("query={LINKED_PRS_QUERY}"),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("number={number}"),
+    ]
+}
+
+/// Most items one [`project_items_args`] query asks about.
+pub const PROJECT_ITEMS_BATCH: usize = 100;
+
+/// The fragments of [`project_items_query`]: an issue's or pull request's first 10 project
+/// items, each with its project and Status option (name and colour).
+pub const PROJECT_ITEM_FRAGMENTS: &str = "fragment B on IssueOrPullRequest { ... on Issue { projectItems(first: 10) { nodes { ...P } } } ... on PullRequest { projectItems(first: 10) { nodes { ...P } } } } fragment P on ProjectV2Item { project { title number } fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name color } } }";
+
+/// One GraphQL query for the project items of every one of `numbers`: an alias `i<N>` per
+/// item (numbers are integers, so inlining them is safe).
+pub fn project_items_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("i{n}: issueOrPullRequest(number: {n}) {{ ...B }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} {PROJECT_ITEM_FRAGMENTS}",
+        aliases.join(" ")
+    )
+}
+
+/// The board Status of `numbers` (at most [`PROJECT_ITEMS_BATCH`]) of `repo`: one query.
+pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", project_items_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+pub fn labels_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "label".into(),
+        "list".into(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "name,color,description".into(),
+        "--limit".into(),
+        "500".into(),
+    ]
+}
+
+fn edit_base(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
+    vec![
+        kind.as_str().into(),
+        "edit".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+    ]
+}
+
+/// `gh issue|pr edit N --milestone T`, or `--remove-milestone` for `None`.
+pub fn set_milestone_args(
+    repo: &RepoSlug,
+    kind: ItemKind,
+    number: u64,
+    milestone: Option<&str>,
+) -> Vec<String> {
+    let mut args = edit_base(repo, kind, number);
+    match milestone {
+        Some(title) => args.extend(["--milestone".into(), title.into()]),
+        None => args.push("--remove-milestone".into()),
+    }
+    args
+}
+
+/// `gh issue|pr edit N --add-label A --remove-label B ...`, one flag per label. `gh` splits
+/// flag values on commas, so callers must refuse label names containing one.
+pub fn edit_labels_args(
+    repo: &RepoSlug,
+    kind: ItemKind,
+    number: u64,
+    edit: &LabelEdit,
+) -> Vec<String> {
+    let mut args = edit_base(repo, kind, number);
+    for name in &edit.add {
+        args.extend(["--add-label".into(), name.clone()]);
+    }
+    for name in &edit.remove {
+        args.extend(["--remove-label".into(), name.clone()]);
+    }
+    args
+}
+
+/// The open pull request whose head is `head`.
+pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "list".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--head={head}"),
+        "--state".into(),
+        "open".into(),
+        "--json".into(),
+        "number,url".into(),
+        "--limit".into(),
+        "1".into(),
+    ]
+}
+
+/// `gh pr create`; the body is sent on stdin (`--body-file -`). Values are joined to their
+/// flags (`--title=…`), so one starting with `-` is never read as a flag.
+pub fn create_pr_args(repo: &RepoSlug, pr: &NewPr) -> Vec<String> {
+    let mut args = vec![
+        "pr".into(),
+        "create".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--base={}", pr.base),
+        format!("--head={}", pr.head),
+        format!("--title={}", pr.title),
+        "--body-file".into(),
+        "-".into(),
+    ];
+    if pr.draft {
+        args.push("--draft".into());
+    }
+    args
+}
+
+/// `gh issue create`; the body is sent on stdin. `gh` splits `--label` values on commas,
+/// so callers must refuse label names containing one.
+pub fn create_issue_args(repo: &RepoSlug, issue: &NewIssue) -> Vec<String> {
+    let mut args = vec![
+        "issue".into(),
+        "create".into(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--title={}", issue.title),
+        "--body-file".into(),
+        "-".into(),
+    ];
+    if let Some(m) = &issue.milestone {
+        args.push(format!("--milestone={m}"));
+    }
+    for l in &issue.labels {
+        args.push(format!("--label={l}"));
+    }
+    args
+}
+
+/// The fragment of [`BOARDS_QUERY`]: a board with its id, owner and Status field options.
+pub const BOARD_FRAGMENT: &str = "fragment F on ProjectV2 { id number title owner { ... on Organization { login } ... on User { login } } field(name: \"Status\") { ... on ProjectV2SingleSelectField { id options { id name } } } }";
+
+/// The boards linked to the repository and those of its owner, each with its Status field.
+pub fn boards_query() -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ projectsV2(first: 50) {{ nodes {{ ...F }} }} }} repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectsV2(first: 100) {{ nodes {{ ...F }} }} }} }} }} {BOARD_FRAGMENT}"
+    )
+}
+
+/// One GraphQL query for the boards [`boards_query`] lists.
+pub fn boards_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", boards_query()),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+/// Adds the item at `url` to board `number` of `owner`; prints the new item as JSON.
+pub fn item_add_args(number: u64, owner: &str, url: &str) -> Vec<String> {
+    vec![
+        "project".into(),
+        "item-add".into(),
+        number.to_string(),
+        format!("--owner={owner}"),
+        format!("--url={url}"),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+/// Sets the single-select field `field` of board item `item` to option `option`.
+pub fn item_edit_args(item: &str, project: &str, field: &str, option: &str) -> Vec<String> {
+    vec![
+        "project".into(),
+        "item-edit".into(),
+        format!("--id={item}"),
+        format!("--project-id={project}"),
+        format!("--field-id={field}"),
+        format!("--single-select-option-id={option}"),
+    ]
+}

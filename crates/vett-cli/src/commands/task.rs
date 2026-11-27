@@ -1,0 +1,262 @@
+use std::io::IsTerminal;
+
+use vett_api::{
+    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SuggestBaseDto, SuggestBaseReq,
+    TaskDto, TaskQuery, routes,
+};
+
+use super::{CmdResult, cwd};
+use crate::cli::{TaskCommand, TaskNewArgs};
+use crate::ctx::Ctx;
+use crate::output;
+
+pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
+    match command {
+        TaskCommand::New(args) => new(ctx, args).await?,
+        TaskCommand::List { project } => {
+            let tasks: Vec<TaskDto> = ctx
+                .client
+                .get_query(routes::TASKS, &TaskQuery { project })
+                .await?;
+            output::tasks(ctx.json, &tasks);
+        }
+        TaskCommand::Show { task, project } => {
+            let task: TaskDto = ctx
+                .client
+                .get_query(&routes::task(&task), &TaskQuery { project })
+                .await?;
+            output::task(ctx.json, &task);
+        }
+        TaskCommand::Launch(args) => {
+            let task: TaskDto = ctx
+                .client
+                .get_query(
+                    &routes::task(&args.task),
+                    &TaskQuery {
+                        project: args.project.clone(),
+                    },
+                )
+                .await?;
+            super::launch::run(ctx, &task, args.project, args.opts).await?;
+        }
+        TaskCommand::Abandon {
+            task,
+            project,
+            remove_worktree,
+            force,
+        } => {
+            let task: TaskDto = ctx
+                .client
+                .post_query(
+                    &routes::task_abandon(&task),
+                    &TaskQuery { project },
+                    &AbandonTaskReq {
+                        remove_worktree,
+                        force,
+                    },
+                )
+                .await?;
+            if ctx.json {
+                output::print_json(&task);
+            } else if remove_worktree {
+                out!(
+                    "Abandoned {}; removed {} (branch {} kept)",
+                    task.slug,
+                    task.worktree,
+                    task.branch
+                );
+            } else {
+                out!("Abandoned {} (worktree and branch kept)", task.slug);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--base auto`: asks the agent for the base before anything is created.
+const AUTO: &str = "auto";
+
+async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
+    let auto = args.base.as_deref() == Some(AUTO);
+    // With --base auto, --yes also accepts the suggestion, so it does not need --launch.
+    let mut launch_only = args.launch_opts.clone();
+    if auto {
+        // These also steer the base pick.
+        launch_only.yes = false;
+        launch_only.agent = None;
+        launch_only.model = None;
+        launch_only.effort = None;
+    }
+    if !args.launch && super::launch::any_set(&launch_only) {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "launch options need --launch",
+        ));
+    }
+    if args.issue.is_some() && !auto {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "--issue needs --base auto",
+        ));
+    }
+    let here = match args.project {
+        Some(_) => None,
+        None => Some(cwd()?.display().to_string()),
+    };
+    let mut suggestion = None;
+    if auto {
+        let issue = args.issue.as_deref().map(parse_issue).transpose()?;
+        let suggested = ctx
+            .client
+            .suggest_base(&SuggestBaseReq {
+                project: args.project.clone(),
+                cwd: here.clone(),
+                issue,
+                agent: args.launch_opts.agent.clone(),
+                model: args.launch_opts.model.clone(),
+                effort: args.launch_opts.effort.clone(),
+            })
+            .await?;
+        let base = choose(ctx.json, &suggested, args.launch_opts.yes)?;
+        args.base = Some(base);
+        suggestion = Some(suggested);
+    }
+    let launch_project = args.project.clone();
+    let req = CreateTaskReq {
+        name: args.name,
+        cwd: here,
+        project: args.project,
+        kind: Some(args.kind.as_str().to_string()),
+        base: args.base,
+        owned_paths: args.owns,
+    };
+    let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
+    if args.launch {
+        if !ctx.json {
+            out!(
+                "Created task {} in {} on branch {} (from {})",
+                task.slug,
+                task.project,
+                task.branch,
+                task.base
+            );
+        }
+        return super::launch::run_with(
+            ctx,
+            &task,
+            launch_project,
+            args.launch_opts,
+            suggestion.as_ref(),
+        )
+        .await;
+    }
+    if ctx.json {
+        let mut doc = serde_json::to_value(&task)
+            .map_err(|e| ErrorBody::internal(format!("serializing the task: {e}")))?;
+        if let (Some(s), Some(obj)) = (&suggestion, doc.as_object_mut()) {
+            obj.insert(
+                "suggested_base".to_string(),
+                serde_json::to_value(s).unwrap_or_default(),
+            );
+        }
+        output::print_json(&doc);
+    } else {
+        out!(
+            "Created task {} in {} on branch {} (from {})",
+            task.slug,
+            task.project,
+            task.branch,
+            task.base
+        );
+        out!("  worktree: {}", task.worktree);
+    }
+    Ok(())
+}
+
+/// `owner/repo#N`, or `N` (`#N`) for the project's own repository.
+fn parse_issue(raw: &str) -> Result<IssueRef, ErrorBody> {
+    let bad = || {
+        ErrorBody::new(
+            ErrorCode::Usage,
+            format!("--issue `{raw}`: use owner/repo#N or N"),
+        )
+    };
+    let (repo, number) = match raw.rsplit_once('#') {
+        Some((repo, n)) => (repo.trim(), n),
+        None => ("", raw),
+    };
+    let number: u64 = number.trim().parse().map_err(|_| bad())?;
+    if !repo.is_empty() && repo.split('/').filter(|p| !p.is_empty()).count() != 2 {
+        return Err(bad());
+    }
+    Ok(IssueRef {
+        repo: repo.to_string(),
+        number,
+    })
+}
+
+/// Shows the suggestion and returns the base to use: the suggestion with `yes`, else what
+/// the user answers on a terminal. Without a terminal (and without `yes`) it refuses.
+fn choose(json: bool, s: &SuggestBaseDto, yes: bool) -> Result<String, ErrorBody> {
+    let line = format!("suggested base: {} ({})", s.base, s.reason);
+    if json {
+        eprintln!("{line}");
+    } else {
+        out!("{line}");
+    }
+    if yes {
+        return Ok(s.base.clone());
+    }
+    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !tty {
+        return Err(ErrorBody::new(
+            ErrorCode::Refused,
+            "not created: the suggested base was not confirmed",
+        )
+        .with_hint(format!(
+            "pass --yes to use it, or --base {} (or another branch)",
+            s.base
+        )));
+    }
+    loop {
+        let answer: String = dialoguer::Input::new()
+            .with_prompt("use it? [Y/n/edit]")
+            .allow_empty(true)
+            .interact_text()
+            .map_err(|_| ErrorBody::new(ErrorCode::Interrupted, "not created"))?;
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => return Ok(s.base.clone()),
+            "n" | "no" => return Err(ErrorBody::new(ErrorCode::Interrupted, "not created")),
+            "e" | "edit" => {
+                let base: String = dialoguer::Input::new()
+                    .with_prompt("base branch")
+                    .with_initial_text(s.base.clone())
+                    .interact_text()
+                    .map_err(|_| ErrorBody::new(ErrorCode::Interrupted, "not created"))?;
+                let base = base.trim().to_string();
+                if !base.is_empty() {
+                    return Ok(base);
+                }
+            }
+            _ => eprintln!("answer y, n or edit"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issues_parse_with_or_without_a_repository() {
+        let i = parse_issue("acme/widget#40").unwrap();
+        assert_eq!((i.repo.as_str(), i.number), ("acme/widget", 40));
+        let i = parse_issue("40").unwrap();
+        assert_eq!((i.repo.as_str(), i.number), ("", 40));
+        let i = parse_issue("#7").unwrap();
+        assert_eq!((i.repo.as_str(), i.number), ("", 7));
+        for bad in ["acme#4", "acme/widget#x", "a/b/c#1", "", "x"] {
+            assert!(parse_issue(bad).is_err(), "{bad}");
+        }
+    }
+}

@@ -1,0 +1,354 @@
+//! Traits the core calls. Adapters implement them; `vett-testkit` provides fakes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::Timestamp;
+use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
+use crate::base::{BaseContext, BaseSuggestion};
+use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
+use crate::error::PortError;
+use crate::event::{Event, NewEvent};
+use crate::forge::{
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
+    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+};
+use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
+use crate::project::{Project, RepoSlug};
+use crate::review::{
+    FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewRequest, ReviewRun, ReviewSpec,
+    ReviewState, StartedReview,
+};
+use crate::settings::{AgentProfile, Scope};
+use crate::task::Task;
+use crate::vcs::{RepoInfo, WorktreeEntry};
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+pub trait IdGen: Send + Sync {
+    fn new_uuid(&self) -> Uuid;
+}
+
+/// Receives every event after it has been persisted.
+pub trait Publisher: Send + Sync {
+    fn publish(&self, event: &Event);
+}
+
+#[async_trait]
+pub trait Store: Send + Sync {
+    /// Fails with `PortErrorKind::Conflict` when the id, name or root is already used.
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError>;
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError>;
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError>;
+    /// Returns whether a project was deleted. Conflict while tasks still belong to it.
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError>;
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError>;
+    /// Events with `seq > after_seq`, oldest first, at most `limit`.
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError>;
+    /// The settings stored in `scope` (key to JSON value). An unknown project has none.
+    async fn settings(&self, scope: Scope) -> Result<BTreeMap<String, Value>, PortError>;
+    /// Stores `value` for `key` in `scope`, replacing any earlier one. `NotFound` when the
+    /// scope's project does not exist. Deleting the project deletes its settings too.
+    async fn set_setting(&self, scope: Scope, key: &str, value: &Value) -> Result<(), PortError>;
+    /// Removes `key` from `scope`; returns whether it was stored.
+    async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError>;
+}
+
+/// Review guides in a project's own clone (its registered root, never a pull request
+/// checkout).
+#[async_trait]
+pub trait GuideFiles: Send + Sync {
+    /// Guides found under `root`: `.claude/agents/*review*.md` (file name matched
+    /// case-insensitively) and `.vett/prompts/review.md`, sorted by path. Only regular files
+    /// inside `root` count.
+    async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError>;
+    /// Reads the guide at `path`, relative to `root` or absolute. `Invalid` when it resolves
+    /// (symlinks followed) outside `root`, is not a regular file, is larger than
+    /// `MAX_GUIDE_BYTES` or is not UTF-8; `NotFound` when it does not exist. The returned
+    /// path is relative to `root`.
+    async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError>;
+}
+
+#[async_trait]
+pub trait Forge: Send + Sync {
+    async fn list_prs(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<PullRequest>, PortError>;
+    async fn list_issues(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<Issue>, PortError>;
+    /// Login of the authenticated user.
+    async fn current_user(&self) -> Result<String, PortError>;
+    /// Open pull requests in `repo` that request the current user's review (draft PRs
+    /// included; `is_draft` tells them apart).
+    async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError>;
+    /// Metadata of one pull request, whether or not the current user was asked to review it.
+    /// `NotFound` when it does not exist.
+    async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError>;
+    /// The current head commit SHA of pull request `number`. `NotFound` when it does not exist.
+    async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError>;
+    /// Submits a review of pull request `number`; returns the review's web URL.
+    async fn post_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        review: &PostReview,
+    ) -> Result<String, PortError>;
+    /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
+    /// when it does not exist, `Invalid` when it is a pull request.
+    async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError>;
+    /// Every milestone of `repo`, open and closed.
+    async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
+    /// The issues (not pull requests; any state) in milestone `number` of `repo`.
+    async fn milestone_items(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError>;
+    /// The pull requests linked to (closing) each issue of milestone `number` of `repo`,
+    /// fetched in one go: issue number to its PRs. Issues without any may be absent.
+    async fn milestone_linked_prs(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
+    /// The projects (boards) that issues and pull requests `numbers` of `repo` are on, each
+    /// with the item's Status, fetched in batches (never one request per item): number to
+    /// its project items, in the forge's order. Numbers on no project may be absent.
+    async fn project_items(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// Every label of `repo`.
+    async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
+    /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
+    /// its milestone (`None`). Never creates a milestone.
+    async fn set_milestone(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<&str>,
+    ) -> Result<(), PortError>;
+    /// Adds and removes existing labels of item `number`. Never creates a label.
+    async fn edit_labels(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: &LabelEdit,
+    ) -> Result<(), PortError>;
+    /// The open pull request whose head is branch `head` of `repo`, if any.
+    async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError>;
+    /// Opens a pull request. `Conflict` when one already exists for the head (its URL is
+    /// the hint, when the forge says it).
+    async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError>;
+    /// Creates an issue (with an existing milestone and labels only).
+    async fn create_issue(&self, repo: &RepoSlug, issue: &NewIssue) -> Result<Created, PortError>;
+    /// The board `board` of `repo`'s owner (or of the repository) and its Status options.
+    /// `NotFound` when there is no such board.
+    async fn board(&self, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError>;
+    /// Adds the issue or pull request at `url` to `board` and, with `status`, sets its
+    /// Status field to that option (which must exist).
+    async fn add_to_board(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+        url: &str,
+        status: Option<&str>,
+    ) -> Result<(), PortError>;
+}
+
+#[async_trait]
+pub trait Vcs: Send + Sync {
+    /// Fails with `PortErrorKind::NotFound` when `path` is not inside a git repository. The
+    /// root it reports is canonical (symlinks resolved).
+    async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError>;
+    async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
+    /// Whether the local branch `branch` exists in the repository at `root`.
+    async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
+    /// the `origin/` prefix and without `HEAD`), most recently committed to first, at most
+    /// `limit`. Empty when there is no such remote.
+    async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError>;
+    /// Creates `branch` from `base` and checks it out in a new worktree at `path`, creating
+    /// missing parent directories. A `base` that is no local ref but a branch of `origin`
+    /// (`refs/remotes/origin/<base>`) starts from that remote branch. `Conflict` when the branch or a non-empty `path` already
+    /// exists, `NotFound` when `base` does not exist. On failure nothing is left behind.
+    async fn create_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), PortError>;
+    /// Removes the worktree at `path`. `Conflict` when it has local changes and `force` is
+    /// false. Succeeds when `path` is not a worktree (any more).
+    async fn remove_worktree(&self, root: &Path, path: &Path, force: bool)
+    -> Result<(), PortError>;
+    /// Force-deletes the local branch. Succeeds when it does not exist.
+    async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+    /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the
+    /// remote `origin` when none does) into `refs/vett/review/<id>/head` and its
+    /// base branch into `refs/vett/review/<id>/base` (refs private to review `id`, so
+    /// concurrent reviews never share a moving ref); returns both commit SHAs. `Invalid` when
+    /// `base_ref` starts with `-`. Callers serialize git operations per repository.
+    async fn fetch_pr(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        id: ReviewId,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<FetchedPr, PortError>;
+    /// Deletes every ref under `prefix` (which must start with `refs/vett/`). Succeeds when
+    /// there are none.
+    async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError>;
+    /// Removes the directory at `path` if it exists and is empty; otherwise does nothing.
+    async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError>;
+    /// Checks `rev` out, detached, in a new worktree at `path`, creating missing parent
+    /// directories. Remove it with `remove_worktree(root, path, true)`.
+    async fn add_detached_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError>;
+    /// Compares local branch `branch` with `base`: the remote-tracking branch of the remote
+    /// whose URL names `repo` (`origin` when none does) when it exists, else the local
+    /// branch `base`. The diff is cut to `max_diff` bytes. `NotFound` when either is
+    /// missing.
+    async fn compare(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        base: &str,
+        branch: &str,
+        max_diff: usize,
+    ) -> Result<Comparison, PortError>;
+    /// Pushes local branch `branch` to the branch of the same name on the remote whose URL
+    /// names `repo` (`origin` when none does), setting it as upstream. Never forces:
+    /// `Conflict` when the remote rejects it. Returns the remote's name.
+    async fn push_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<String, PortError>;
+    /// Files at the tip of `branch` (resolved like `compare`'s base): each of `paths` that
+    /// exists and the files directly in each of `dirs`, read from git's object store (never
+    /// a checkout). Files that are not UTF-8 or larger than `max_bytes` are skipped; so is
+    /// everything when `branch` does not resolve.
+    async fn files_at(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+        paths: &[&str],
+        dirs: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<RepoFile>, PortError>;
+}
+
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    /// `Conflict` when the id, or the slug within the project, is already used.
+    async fn insert_task(&self, task: &Task) -> Result<(), PortError>;
+    /// Replaces the mutable fields of the task with `task.id` (kind, owner, owned paths,
+    /// status, `pr_number`, `updated_at`). Returns whether it existed.
+    async fn update_task(&self, task: &Task) -> Result<bool, PortError>;
+    async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
+    /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
+    async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+}
+
+/// CPU count, load average and available memory of the machine.
+pub trait SystemLoad: Send + Sync {
+    fn snapshot(&self) -> LoadSnapshot;
+}
+
+#[async_trait]
+pub trait BuildRunner: Send + Sync {
+    /// Runs `command` with `sh -c` in `cwd`, appending stdout and stderr to `log`.
+    /// `cancel` ends the whole process tree; `done` then resolves to `Cancelled`.
+    async fn start(&self, command: &str, cwd: &Path, log: &Path)
+    -> Result<StartedBuild, PortError>;
+}
+
+#[async_trait]
+pub trait BuildStore: Send + Sync {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError>;
+    /// Updates only the changeable fields of the row with `job.id`: `priority`, `state`,
+    /// `started_at`, `finished_at`, `exit_code` and `reason`. The rest (command, cwd, requester,
+    /// `queued_at`, log, ...) is immutable and ignored. Returns whether the row existed.
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError>;
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError>;
+    /// Newest `queued_at` first, at most `limit`; every state when `states` is empty.
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError>;
+}
+
+#[async_trait]
+pub trait ReviewAgent: Send + Sync {
+    /// Starts reviewing `spec.base_rev...spec.head_rev` in `spec.cwd`, appending its output
+    /// stream to `spec.log`. `cancel` stops it; `done` then resolves to `Cancelled`.
+    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError>;
+}
+
+#[async_trait]
+pub trait ReviewStore: Send + Sync {
+    /// `Conflict` when the id is already used.
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError>;
+    /// Updates only the changeable fields of the row with `run.id`: `state`, `draft`,
+    /// `reason`, `started_at`, `finished_at`, `posted_at` and `head_sha`. The rest is
+    /// immutable and ignored. Returns whether the row existed.
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
+    /// Newest `queued_at` first (then id), at most `limit`; every state when `states` is
+    /// empty.
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError>;
+}
+
+/// Asks an agent which branch a new task should start from.
+#[async_trait]
+pub trait BaseAdvisor: Send + Sync {
+    /// The agent's pick, unchecked: callers validate it with `base::validate`. `Missing`
+    /// when the agent is not installed.
+    async fn suggest_base(
+        &self,
+        ctx: &BaseContext,
+        profile: &AgentProfile,
+    ) -> Result<BaseSuggestion, PortError>;
+}
+
+/// Writes the title and body of a pull request or an issue with an agent.
+#[async_trait]
+pub trait DraftWriter: Send + Sync {
+    /// The agent's draft, unchecked: callers clean it with `authoring::clean_draft`.
+    /// `guidance` are the user's context files (trusted configuration), `request` the
+    /// untrusted data. `Missing` when the agent is not installed.
+    async fn write_draft(
+        &self,
+        request: &DraftRequest,
+        guidance: &[ReviewGuide],
+        profile: &AgentProfile,
+    ) -> Result<Draft, PortError>;
+}

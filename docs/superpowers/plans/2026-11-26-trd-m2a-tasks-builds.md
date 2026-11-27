@@ -1,26 +1,26 @@
-# trd M2a — Tasks, Worktrees and the Build Queue Implementation Plan
+# vett M2a — Tasks, Worktrees and the Build Queue Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Give trd tasks with their own branch and worktree, and a machine-wide build queue with a load guard that humans (`trd build run`) and, later, agents use instead of running builds directly.
+**Goal:** Give vett tasks with their own branch and worktree, and a machine-wide build queue with a load guard that humans (`vett build run`) and, later, agents use instead of running builds directly.
 
-**Architecture:** M2 is split into three plans that each ship working software: **M2a** (this plan: tasks, worktrees, build queue, plus the M1 carry-forward fixes), **M2b** (notifications), **M2c** (agents, sessions, MCP bridge, messages and notes). Everything here follows the M1 hexagon: domain types and services in `trd-core` (no tokio, no filesystem), new ports `TaskStore`, `BuildStore`, `SystemLoad` and `BuildRunner`, a new adapter crate `trd-build`, wiring and routes in `trd-daemon`, and CLI commands that talk to the daemon only through `trd-client`.
+**Architecture:** M2 is split into three plans that each ship working software: **M2a** (this plan: tasks, worktrees, build queue, plus the M1 carry-forward fixes), **M2b** (notifications), **M2c** (agents, sessions, MCP bridge, messages and notes). Everything here follows the M1 hexagon: domain types and services in `vett-core` (no tokio, no filesystem), new ports `TaskStore`, `BuildStore`, `SystemLoad` and `BuildRunner`, a new adapter crate `vett-build`, wiring and routes in `vett-daemon`, and CLI commands that talk to the daemon only through `vett-client`.
 
 **Tech Stack:** Rust 2024 (MSRV 1.89), tokio, axum 0.8, rusqlite 0.41 (bundled), sysinfo 0.40, rustix 1, clap 4, serde.
 
-**Spec:** `docs/superpowers/specs/2026-11-26-trd-architecture-design.md` (binding). Relevant sections: §3 architecture and dependency rules, §4 domain model (`Task`, `Worktree`, `BuildJob`, state machines), §5 ports, §6.1 shutdown and version handshake, §6.3 API, §6.4 scheduler and build lock, §6.5 event bus, §8 branch naming, §15 CLI, §15.2 exit codes, §19 errors, §23 M1 carry-forward.
+**Spec:** `docs/superpowers/specs/2026-11-26-vett-architecture-design.md` (binding). Relevant sections: §3 architecture and dependency rules, §4 domain model (`Task`, `Worktree`, `BuildJob`, state machines), §5 ports, §6.1 shutdown and version handshake, §6.3 API, §6.4 scheduler and build lock, §6.5 event bus, §8 branch naming, §15 CLI, §15.2 exit codes, §19 errors, §23 M1 carry-forward.
 
 **Base:** branch `m1-foundation` (M1 complete). Work on a new branch `m2a-tasks-builds` created from `workflows-design` (which is `m1-foundation` plus the spec update).
 
 ## Global Constraints
 
 - `unsafe_code = "forbid"` in every crate; `clippy::pedantic` warnings must be fixed; CI runs `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, `cargo deny check`.
-- `trd-core` depends only on `serde`, `serde_json`, `thiserror`, `uuid`, `jiff`, `futures`, `async-trait`. No tokio, no filesystem, no process spawning. Ports are `async-trait` traits used as `Arc<dyn Port>`.
-- Adapter crates depend on `trd-core`, `trd-proc`, `trd-paths` and external crates — never on each other or on the daemon. `trd-daemon` is the only composition root.
-- `trd-cli` talks to the daemon only through `trd-client` + `trd-api` (the `daemon` subcommand may call `trd_daemon::run`).
-- Every port has a fake in `trd-testkit`; stores have a shared contract suite in `trd-testkit::contract` that the fake and the SQLite adapter both pass.
+- `vett-core` depends only on `serde`, `serde_json`, `thiserror`, `uuid`, `jiff`, `futures`, `async-trait`. No tokio, no filesystem, no process spawning. Ports are `async-trait` traits used as `Arc<dyn Port>`.
+- Adapter crates depend on `vett-core`, `vett-proc`, `vett-paths` and external crates — never on each other or on the daemon. `vett-daemon` is the only composition root.
+- `vett-cli` talks to the daemon only through `vett-client` + `vett-api` (the `daemon` subcommand may call `vett_daemon::run`).
+- Every port has a fake in `vett-testkit`; stores have a shared contract suite in `vett-testkit::contract` that the fake and the SQLite adapter both pass.
 - **Exception (M2a):** `Vcs`, `BuildRunner` and `SystemLoad` have no contract suites yet; their real adapters are tested against real git and `sh`. Revisit in M2c.
-- All trd-cli stdout goes through the `out!` macro / `output::print_json` (broken pipe = quiet exit 0). With `--json`, exactly one JSON document on stdout for every outcome; errors as `{"error":{"code","message","hint"}}`.
+- All vett-cli stdout goes through the `out!` macro / `output::print_json` (broken pipe = quiet exit 0). With `--json`, exactly one JSON document on stdout for every outcome; errors as `{"error":{"code","message","hint"}}`.
 - Exit codes (§15.2): 0 ok, 1 internal, 2 usage/invalid, 3 not found, 4 refused/conflict, 5 dependency missing/auth, 6 daemon unavailable, 7 unavailable/rate-limited, 10 build finished unsuccessfully (for commands that wait), 130 interrupted by Ctrl-C.
 - Every successful state transition emits an `Event`. Events are persisted, then published, in `seq` order.
 - Branch naming: `trd/<task-slug>` for tasks without a ticket (tickets arrive in M6 and use `trd/<issue>-<slug>/<task>`). Worktrees live at `<data>/worktrees/<project-name>/<task-slug>/`.
@@ -31,37 +31,37 @@
 
 ## Spec refinements made by this plan
 
-- **Build logs are fetched by offset, not SSE.** `GET /v1/builds/{id}/log?offset=N` returns the next chunk plus whether the build has finished; `trd build log --follow` and `trd build run` poll it. This is simpler and resumable; an SSE variant can be added for the TUI later.
-- **Load guard never starves.** When no build is running, the next queued build starts regardless of load and free memory (the load is not trd's then, and waiting forever helps nobody). Queued builds show why they wait.
-- **How `trd build run` reports a build's outcome.** Success: exit 0 (with `--json`, the finished build is the one document). Failure, or cancellation by someone else: exit 10 with error code `build_failed` and a hint to `trd build log`. Ctrl-C: the build is cancelled and trd exits 130 with code `interrupted`. Both codes are new CLI-side `ErrorCode`s, so `--json` still prints exactly one document.
-- **Version handshake.** The daemon sends `x-trd-version` on every response (no `/v1/version` or `/daemon/restart` endpoint; `/v1/health` also reports the version). After a command, the CLI replaces only an older daemon, or one that answers without the header (pre-handshake, e.g. M1): `POST /v1/daemon/shutdown?if_idle=true` (409 `conflict` while builds are queued or running), and the next command autostarts the new binary. A newer or unparsable version only prints a stderr warning. The workspace version is 0.2.0.
+- **Build logs are fetched by offset, not SSE.** `GET /v1/builds/{id}/log?offset=N` returns the next chunk plus whether the build has finished; `vett build log --follow` and `vett build run` poll it. This is simpler and resumable; an SSE variant can be added for the TUI later.
+- **Load guard never starves.** When no build is running, the next queued build starts regardless of load and free memory (the load is not vett's then, and waiting forever helps nobody). Queued builds show why they wait.
+- **How `vett build run` reports a build's outcome.** Success: exit 0 (with `--json`, the finished build is the one document). Failure, or cancellation by someone else: exit 10 with error code `build_failed` and a hint to `vett build log`. Ctrl-C: the build is cancelled and vett exits 130 with code `interrupted`. Both codes are new CLI-side `ErrorCode`s, so `--json` still prints exactly one document.
+- **Version handshake.** The daemon sends `x-vett-version` on every response (no `/v1/version` or `/daemon/restart` endpoint; `/v1/health` also reports the version). After a command, the CLI replaces only an older daemon, or one that answers without the header (pre-handshake, e.g. M1): `POST /v1/daemon/shutdown?if_idle=true` (409 `conflict` while builds are queued or running), and the next command autostarts the new binary. A newer or unparsable version only prints a stderr warning. The workspace version is 0.2.0.
 - **Event kinds.** `task.created` (payload: the task), `task.updated` (`{task, from, to}`), `build.cancelled`; task create/abandon also emit `worktree.created`/`worktree.removed`.
 - **API.** `GET /v1/tasks?project=`, `POST /v1/tasks` (`{name, project|cwd, kind, base, owned_paths}`), `GET /v1/tasks/{key}` (id or slug), `POST /v1/tasks/{key}/abandon` (`{remove_worktree, force}`, JSON body required); `GET /v1/builds?all&limit`, `POST /v1/builds`, `GET /v1/builds/{key}`, `POST /v1/builds/{key}/cancel` (`{reason}`), `GET /v1/builds/{key}/log?offset&max`. A build key is the full id or a unique >=4-character prefix or suffix among the 500 newest builds; `short_id` is the last 8 characters (UUIDv7 heads are timestamps); an ambiguous key is `invalid` (exit 2).
-- **CLI.** `trd task new/list/show/abandon` (start/stop/input deferred). `trd build run` blocks by default and takes `--detach` (spec: blocks only with `--wait`) and `--priority`; with `TRD_SESSION_ID` set it defaults to `workflow` and `requested_by = agent:<TRD_SESSION_ID>`. `trd build list/log/cancel`; no `trd build fetch`. `trd build log --json` prints one document `{build, data, next_offset}` (with `--follow`, once the build ends).
+- **CLI.** `vett task new/list/show/abandon` (start/stop/input deferred). `vett build run` blocks by default and takes `--detach` (spec: blocks only with `--wait`) and `--priority`; with `VETT_SESSION_ID` set it defaults to `workflow` and `requested_by = agent:<VETT_SESSION_ID>`. `vett build list/log/cancel`; no `vett build fetch`. `vett build log --json` prints one document `{build, data, next_offset}` (with `--follow`, once the build ends).
 - **Exit codes.** 130 for Ctrl-C; CLI-side codes `build_failed` (10) and `interrupted` (130); an unknown code from a newer daemon decodes as `unknown` (exit 1); `InvalidTransition` maps to `refused` (exit 4).
 - **BuildJob.** `cwd` + `task` instead of `worktree`, no `target` (local only until remote builds); adds `requested_by`, `queued_at`, `started_at`, `finished_at`, `reason`, `log`. `BuildState` also allows Queued→Cancelled and Queued→Failed; transitions are entity methods returning `CoreError::InvalidTransition`.
 - **Task.** No `ticket` field until M6; adds `project`, `slug` (<=40 ASCII, unique per project; abandoned slugs stay reserved), `base`, `created_at`, `updated_at`. Blocked may return to Claimed/InProgress/InReview. Ticketless branch `trd/<slug>`, worktree `<data>/worktrees/<project>/<slug>/`; no separate Worktree entity or table in M2a.
 - **Ports.** `BuildRunner::start(command, cwd, log) -> StartedBuild { cancel, done }` writes a log file (not a stream; no `fetch_artifacts`); `done` must be polled to completion for `cancel` to apply. `Vcs` gains `branch_exists`/`create_worktree`/`remove_worktree`/`delete_branch`; new `TaskStore` and `BuildStore`; `SystemLoad::snapshot` is synchronous.
 - **Contract suites.** Exception to the Global Constraints: no contract suites for `Vcs`, `BuildRunner` or `SystemLoad` in M2a; the real adapters are tested against real git and `sh`. Revisit in M2c.
-- **Shutdown.** Queued builds are cancelled ("daemon stopped") and new submissions get `unavailable` (exit 7). Running builds get `[builds] stop_grace_secs` (default 30, max 3600), then SIGTERM to the process group, 5 s, SIGKILL; worst case ≈ grace + 7 s. `trd daemon stop` waits 45 s (sized for the default grace).
+- **Shutdown.** Queued builds are cancelled ("daemon stopped") and new submissions get `unavailable` (exit 7). Running builds get `[builds] stop_grace_secs` (default 30, max 3600), then SIGTERM to the process group, 5 s, SIGKILL; worst case ≈ grace + 7 s. `vett daemon stop` waits 45 s (sized for the default grace).
 - **Startup recovery.** Leftover queued/running rows become `cancelled` ("daemon restarted"); processes left by a crashed daemon are not killed (no pgid is persisted).
 - **`[builds]` config.** `max_concurrent` (>=1), `max_load_factor`, `min_free_mem` (B/KiB/MiB/GiB/TiB), `stop_grace_secs` (<=3600); invalid values refuse startup (`invalid`). The load guard holds only while load1 > factor × cpus and never holds when nothing runs; queued builds show the queue head's wait reason.
 - **Build attribution.** A build submitted without a task from a cwd equal to or under an active task's worktree belongs to that task and its project; otherwise to the registered project containing cwd. Nothing is registered.
-- **Projects.** `trd project remove` is refused (exit 4) while the project has any task, including abandoned ones, until task deletion exists.
+- **Projects.** `vett project remove` is refused (exit 4) while the project has any task, including abandoned ones, until task deletion exists.
 - **Status.** `/v1/status` gains `builds_running` and `builds_queued`.
 
 ## Review Focus
 
-1. **Two builds at once with one slot.** Two `trd build run` calls with `max_concurrent = 1` → the second is queued, shows why, then runs after the first; both report correct exit codes. Pinned in Task 11 (`second_build_waits_for_the_slot`) and Task 13 (`two_builds_share_one_slot`).
+1. **Two builds at once with one slot.** Two `vett build run` calls with `max_concurrent = 1` → the second is queued, shows why, then runs after the first; both report correct exit codes. Pinned in Task 11 (`second_build_waits_for_the_slot`) and Task 13 (`two_builds_share_one_slot`).
 2. **Daemon restarts while a build is queued or running** → after restart no build is left `queued` or `running` forever; they are `cancelled` with reason "daemon restarted". Pinned in Task 11 (`recover_cancels_leftover_builds`) and Task 12 (`builds_left_running_are_cancelled_on_startup`).
-3. **Ctrl-C on `trd build run`** cancels the build (like Ctrl-C on the build tool itself) and exits 130; the whole process group is killed, not just `sh`. Pinned in Task 9 (`cancel_kills_the_whole_process_group`) and Task 13 (`ctrl_c_cancels_the_build`).
+3. **Ctrl-C on `vett build run`** cancels the build (like Ctrl-C on the build tool itself) and exits 130; the whole process group is killed, not just `sh`. Pinned in Task 9 (`cancel_kills_the_whole_process_group`) and Task 13 (`ctrl_c_cancels_the_build`).
 4. **Task name collides** (branch or worktree already exists, or the same task name twice) → exit 4 with a hint, and no half-created branch, worktree or row is left behind. Pinned in Task 5 (`failed_insert_rolls_back_worktree_and_branch`, `duplicate_slug_is_a_conflict`) and Task 7 (`duplicate_task_is_refused_and_leaves_nothing`).
-5. **Build output that is huge, has no trailing newline, or is not UTF-8** → logged in full, streamed back exactly, `trd build log` never splits a multi-byte character mid-stream and never panics. Pinned in Task 9 (`output_without_trailing_newline_is_logged_whole`, `non_utf8_and_large_output_is_logged`), Task 12 (`log_chunks_end_on_char_boundaries`) and Task 13 (`build_run_streams_output_and_reports_failure`).
+5. **Build output that is huge, has no trailing newline, or is not UTF-8** → logged in full, streamed back exactly, `vett build log` never splits a multi-byte character mid-stream and never panics. Pinned in Task 9 (`output_without_trailing_newline_is_logged_whole`, `non_utf8_and_large_output_is_logged`), Task 12 (`log_chunks_end_on_char_boundaries`) and Task 13 (`build_run_streams_output_and_reports_failure`).
 
 ## File Map
 
 ```
-crates/trd-core/src/
+crates/vett-core/src/
   ids.rs                 + TaskId, BuildJobId
   error.rs               + CoreError::Conflict, CoreError::InvalidTransition
   event.rs               + task/worktree/build event kinds
@@ -72,16 +72,16 @@ crates/trd-core/src/
   services/events.rs     ordered publish
   services/tasks.rs      NEW  TaskService
   services/builds.rs     NEW  BuildService
-crates/trd-testkit/src/  fakes for the new ports; task and build store contracts
-crates/adapters/trd-vcs-git/      worktree create/remove, branch delete
-crates/adapters/trd-store-sqlite/ migrations 2 (tasks) and 3 (builds)
-crates/adapters/trd-system/       SysinfoLoad
-crates/adapters/trd-build/        NEW  LocalRunner
-crates/trd-api/src/      ErrorCode::Unknown; task and build DTOs; routes; StatusDto fields
-crates/trd-daemon/src/   config [builds]; AppState wiring; routes/tasks.rs, routes/builds.rs;
+crates/vett-testkit/src/  fakes for the new ports; task and build store contracts
+crates/adapters/vett-vcs-git/      worktree create/remove, branch delete
+crates/adapters/vett-store-sqlite/ migrations 2 (tasks) and 3 (builds)
+crates/adapters/vett-system/       SysinfoLoad
+crates/adapters/vett-build/        NEW  LocalRunner
+crates/vett-api/src/      ErrorCode::Unknown; task and build DTOs; routes; StatusDto fields
+crates/vett-daemon/src/   config [builds]; AppState wiring; routes/tasks.rs, routes/builds.rs;
                          startup recovery, build pump, shutdown grace; version header
-crates/trd-client/src/   remembers the daemon's version
-crates/trd-cli/src/      trd task …, trd build …, version.rs (check after each command)
+crates/vett-client/src/   remembers the daemon's version
+crates/vett-cli/src/      vett task …, vett build …, version.rs (check after each command)
 ```
 
 ---
@@ -90,17 +90,17 @@ crates/trd-cli/src/      trd task …, trd build …, version.rs (check after ea
 M1 carry-forward (spec §23). Two concurrent `EventLog::emit` calls could publish seq 2 before seq 1; clients that drop events whose seq is not newer than the last would lose one. And a client that meets an error code it does not know (from a newer daemon) fails to decode the whole envelope.
 
 **Files:**
-- Modify: `crates/trd-core/src/services/events.rs`
-- Modify: `crates/trd-api/src/error.rs`
-- Test: `crates/trd-core/tests/services.rs` (append), `crates/trd-api/tests/api.rs` (append)
+- Modify: `crates/vett-core/src/services/events.rs`
+- Modify: `crates/vett-api/src/error.rs`
+- Test: `crates/vett-core/tests/services.rs` (append), `crates/vett-api/tests/api.rs` (append)
 
 **Interfaces:**
-- Consumes: `trd_core::ports::{Store, Clock, Publisher}` (M1).
-- Produces: `EventLog::emit` publishes in `seq` order (signature unchanged). `trd_api::ErrorCode::Unknown`, `ErrorCode::ALL: [ErrorCode; 12]`, `ErrorCode::as_str(self) -> &'static str`; deserializing any unknown code yields `Unknown` (exit 1, HTTP 500).
+- Consumes: `vett_core::ports::{Store, Clock, Publisher}` (M1).
+- Produces: `EventLog::emit` publishes in `seq` order (signature unchanged). `vett_api::ErrorCode::Unknown`, `ErrorCode::ALL: [ErrorCode; 12]`, `ErrorCode::as_str(self) -> &'static str`; deserializing any unknown code yields `Unknown` (exit 1, HTTP 500).
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `crates/trd-core/tests/services.rs`:
+Append to `crates/vett-core/tests/services.rs`:
 
 ```rust
 /// Delays the caller of the first append after the row is written, so a second emit can
@@ -156,28 +156,28 @@ async fn concurrent_emits_publish_in_seq_order() {
 }
 ```
 
-`crates/trd-core/Cargo.toml` already has `futures` as a normal dependency, so `futures::join!` is available to the test. `serde_json` is a normal dependency too.
+`crates/vett-core/Cargo.toml` already has `futures` as a normal dependency, so `futures::join!` is available to the test. `serde_json` is a normal dependency too.
 
-Append to `crates/trd-api/tests/api.rs`:
+Append to `crates/vett-api/tests/api.rs`:
 
 ```rust
 #[test]
 fn unknown_error_codes_decode_as_unknown() {
-    let body: trd_api::ErrorEnvelope = serde_json::from_str(
+    let body: vett_api::ErrorEnvelope = serde_json::from_str(
         r#"{"error":{"code":"brand_new_code","message":"from the future"}}"#,
     )
     .unwrap();
-    assert_eq!(body.error.code, trd_api::ErrorCode::Unknown);
+    assert_eq!(body.error.code, vett_api::ErrorCode::Unknown);
     assert_eq!(body.error.code.exit_code(), 1);
     assert_eq!(body.error.code.http_status(), 500);
 }
 
 #[test]
 fn every_error_code_round_trips_by_its_name() {
-    for code in trd_api::ErrorCode::ALL {
+    for code in vett_api::ErrorCode::ALL {
         let text = serde_json::to_string(&code).unwrap();
         assert_eq!(text, format!("\"{}\"", code.as_str()));
-        let back: trd_api::ErrorCode = serde_json::from_str(&text).unwrap();
+        let back: vett_api::ErrorCode = serde_json::from_str(&text).unwrap();
         assert_eq!(back, code);
     }
 }
@@ -185,15 +185,15 @@ fn every_error_code_round_trips_by_its_name() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-core --test services concurrent_emits_publish_in_seq_order`
+Run: `justrust test -p vett-core --test services concurrent_emits_publish_in_seq_order`
 Expected: FAIL — `left: [2, 1]`, `right: [1, 2]`.
 
-Run: `justrust test -p trd-api`
+Run: `justrust test -p vett-api`
 Expected: compile errors — no variant `Unknown`, no associated item `ALL`, no method `as_str`.
 
 - [ ] **Step 3: Serialize append and publish**
 
-Replace `crates/trd-core/src/services/events.rs` with:
+Replace `crates/vett-core/src/services/events.rs` with:
 
 ```rust
 use std::sync::Arc;
@@ -240,7 +240,7 @@ impl EventLog {
 
 - [ ] **Step 4: Add `ErrorCode::Unknown`**
 
-In `crates/trd-api/src/error.rs`, replace the `ErrorCode` enum and its `impl` with:
+In `crates/vett-api/src/error.rs`, replace the `ErrorCode` enum and its `impl` with:
 
 ```rust
 /// Error categories. Unknown names (from a newer daemon) decode as [`ErrorCode::Unknown`].
@@ -258,7 +258,7 @@ pub enum ErrorCode {
     DaemonUnavailable,
     Unavailable,
     RateLimited,
-    /// A code this version of trd does not know.
+    /// A code this version of vett does not know.
     Unknown,
 }
 
@@ -337,7 +337,7 @@ If any `match` on `ErrorCode` elsewhere in the workspace stops compiling because
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-core -p trd-api`
+Run: `justrust test -p vett-core -p vett-api`
 Expected: PASS, including `concurrent_emits_publish_in_seq_order`, `unknown_error_codes_decode_as_unknown` and `every_error_code_round_trips_by_its_name`.
 
 Run: `justrust check --workspace --all-targets`
@@ -346,7 +346,7 @@ Expected: ok.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/trd-core/src/services/events.rs crates/trd-core/tests/services.rs crates/trd-api/src/error.rs crates/trd-api/tests/api.rs
+git add crates/vett-core/src/services/events.rs crates/vett-core/tests/services.rs crates/vett-api/src/error.rs crates/vett-api/tests/api.rs
 git commit -m "fix(core,api): publish events in seq order; decode unknown error codes"
 ```
 
@@ -355,19 +355,19 @@ git commit -m "fix(core,api): publish events in seq order; decode unknown error 
 ### Task 2: Task domain model
 
 **Files:**
-- Modify: `crates/trd-core/src/ids.rs`, `crates/trd-core/src/error.rs`, `crates/trd-core/src/event.rs`, `crates/trd-core/src/lib.rs`
-- Create: `crates/trd-core/src/task.rs`
-- Modify: `crates/trd-daemon/src/error.rs` (map the new `CoreError` variants)
-- Test: `crates/trd-core/tests/task.rs`
+- Modify: `crates/vett-core/src/ids.rs`, `crates/vett-core/src/error.rs`, `crates/vett-core/src/event.rs`, `crates/vett-core/src/lib.rs`
+- Create: `crates/vett-core/src/task.rs`
+- Modify: `crates/vett-daemon/src/error.rs` (map the new `CoreError` variants)
+- Test: `crates/vett-core/tests/task.rs`
 
 **Interfaces:**
 - Consumes: `ProjectId`, `Timestamp` (M1).
 - Produces:
-  - `trd_core::ids::{TaskId, BuildJobId}` (same shape as `ProjectId`: `pub struct TaskId(pub Uuid)`, `Display`, `FromStr`, serde transparent).
+  - `vett_core::ids::{TaskId, BuildJobId}` (same shape as `ProjectId`: `pub struct TaskId(pub Uuid)`, `Display`, `FromStr`, serde transparent).
   - `CoreError::Conflict { message: String, hint: Option<String> }` → `ErrorCode::Conflict` (exit 4).
   - `CoreError::InvalidTransition { what: String, from: String, to: String }` → `ErrorCode::Refused` (exit 4), message `cannot move {what} from {from} to {to}`.
   - `EventKind` gains `TaskCreated` (`task.created`), `TaskUpdated` (`task.updated`), `WorktreeCreated` (`worktree.created`), `WorktreeRemoved` (`worktree.removed`), `BuildQueued` (`build.queued`), `BuildStarted` (`build.started`), `BuildSucceeded` (`build.succeeded`), `BuildFailed` (`build.failed`), `BuildCancelled` (`build.cancelled`). `EventKind::ALL` has 12 entries.
-  - `trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus, slugify, branch_for}`:
+  - `vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus, slugify, branch_for}`:
     - `TaskKind::{Dev (default), Review, Triage, Custom}`, serde snake_case.
     - `TaskOwner::{Human { login: String }, Agent}`, serde `{"type":"human","login":…}` / `{"type":"agent"}`.
     - `TaskStatus::{Planned, Claimed, InProgress, InReview, Done, Blocked, Abandoned}`, serde snake_case, `ALL`, `as_str`, `parse(&str) -> Option<Self>`, `is_terminal`, `can_move_to`, `Display`.
@@ -376,16 +376,16 @@ git commit -m "fix(core,api): publish events in seq order; decode unknown error 
 
 - [ ] **Step 1: Write the failing tests**
 
-`crates/trd-core/tests/task.rs`:
+`crates/vett-core/tests/task.rs`:
 
 ```rust
 use std::path::PathBuf;
 
-use trd_core::error::CoreError;
-use trd_core::event::EventKind;
-use trd_core::ids::{ProjectId, TaskId};
-use trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus, branch_for, slugify};
-use trd_testkit::builders::ts;
+use vett_core::error::CoreError;
+use vett_core::event::EventKind;
+use vett_core::ids::{ProjectId, TaskId};
+use vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus, branch_for, slugify};
+use vett_testkit::builders::ts;
 use uuid::Uuid;
 
 #[test]
@@ -410,7 +410,7 @@ fn slugify_rejects_names_without_letters_or_digits() {
 
 #[test]
 fn branch_names_are_namespaced() {
-    assert_eq!(branch_for("fix-login"), "trd/fix-login");
+    assert_eq!(branch_for("fix-login"), "vett/fix-login");
 }
 
 #[test]
@@ -454,7 +454,7 @@ fn task() -> Task {
         slug: "fix-login".into(),
         kind: TaskKind::Dev,
         owner: None,
-        branch: "trd/fix-login".into(),
+        branch: "vett/fix-login".into(),
         base: "main".into(),
         worktree: PathBuf::from("/data/worktrees/widget/fix-login"),
         owned_paths: vec!["src/login/**".into()],
@@ -517,16 +517,16 @@ fn every_event_kind_round_trips_by_its_name() {
 }
 ```
 
-Add `uuid` to `[dev-dependencies]` of `crates/trd-core/Cargo.toml` only if it is not reachable (it is a normal dependency already, so it is).
+Add `uuid` to `[dev-dependencies]` of `crates/vett-core/Cargo.toml` only if it is not reachable (it is a normal dependency already, so it is).
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-core --test task`
-Expected: compile error — unresolved import `trd_core::task`, no `TaskId`.
+Run: `justrust test -p vett-core --test task`
+Expected: compile error — unresolved import `vett_core::task`, no `TaskId`.
 
 - [ ] **Step 3: Add ids, errors and event kinds**
 
-Append to `crates/trd-core/src/ids.rs`:
+Append to `crates/vett-core/src/ids.rs`:
 
 ```rust
 id_type!(
@@ -539,7 +539,7 @@ id_type!(
 );
 ```
 
-In `crates/trd-core/src/error.rs`, add two variants to `CoreError` (after `Invalid`):
+In `crates/vett-core/src/error.rs`, add two variants to `CoreError` (after `Invalid`):
 
 ```rust
     #[error("{message}")]
@@ -555,7 +555,7 @@ In `crates/trd-core/src/error.rs`, add two variants to `CoreError` (after `Inval
     },
 ```
 
-Replace the `EventKind` enum and its `impl` in `crates/trd-core/src/event.rs` with:
+Replace the `EventKind` enum and its `impl` in `crates/vett-core/src/event.rs` with:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -627,7 +627,7 @@ impl EventKind {
 
 - [ ] **Step 4: Write `task.rs`**
 
-`crates/trd-core/src/task.rs`:
+`crates/vett-core/src/task.rs`:
 
 ```rust
 //! Tasks: one branch and one worktree each, moving through a small state machine.
@@ -803,15 +803,15 @@ pub fn slugify(name: &str) -> CoreResult<String> {
 
 /// The branch a task without a ticket works on.
 pub fn branch_for(slug: &str) -> String {
-    format!("trd/{slug}")
+    format!("vett/{slug}")
 }
 ```
 
-Add `pub mod task;` to `crates/trd-core/src/lib.rs` (keep the list alphabetical).
+Add `pub mod task;` to `crates/vett-core/src/lib.rs` (keep the list alphabetical).
 
 - [ ] **Step 5: Map the new errors in the daemon**
 
-In `crates/trd-daemon/src/error.rs`, replace `impl From<CoreError> for ApiError` with:
+In `crates/vett-daemon/src/error.rs`, replace `impl From<CoreError> for ApiError` with:
 
 ```rust
 impl From<CoreError> for ApiError {
@@ -841,16 +841,16 @@ impl From<CoreError> for ApiError {
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-core`
+Run: `justrust test -p vett-core`
 Expected: PASS (all of `tests/task.rs` plus the M1 suites).
 
-Run: `justrust test -p trd-store-sqlite -p trd-daemon`
+Run: `justrust test -p vett-store-sqlite -p vett-daemon`
 Expected: PASS — the store parses event kinds through `EventKind::parse`, so old rows still load.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/trd-core crates/trd-daemon/src/error.rs
+git add crates/vett-core crates/vett-daemon/src/error.rs
 git commit -m "feat(core): task model, state machine and new event kinds"
 ```
 
@@ -858,11 +858,11 @@ git commit -m "feat(core): task model, state machine and new event kinds"
 ### Task 3: Worktree and branch operations on the Vcs port
 
 **Files:**
-- Modify: `crates/trd-core/src/ports.rs` (extend `Vcs`)
-- Modify: `crates/adapters/trd-vcs-git/src/lib.rs`
-- Modify: `crates/trd-testkit/src/fakes.rs` (`FakeVcs`)
-- Modify: `crates/trd-core/tests/services.rs` (the test-only `Vcs` impls, if any, get the new methods by delegation)
-- Test: `crates/adapters/trd-vcs-git/tests/git.rs` (append), `crates/trd-testkit/tests/fake_vcs.rs` (new)
+- Modify: `crates/vett-core/src/ports.rs` (extend `Vcs`)
+- Modify: `crates/adapters/vett-vcs-git/src/lib.rs`
+- Modify: `crates/vett-testkit/src/fakes.rs` (`FakeVcs`)
+- Modify: `crates/vett-core/tests/services.rs` (the test-only `Vcs` impls, if any, get the new methods by delegation)
+- Test: `crates/adapters/vett-vcs-git/tests/git.rs` (append), `crates/vett-testkit/tests/fake_vcs.rs` (new)
 
 **Interfaces:**
 - Consumes: `GitVcs::git(&self, dir: &Path, args: &[&str]) -> Result<ProcOutput, PortError>` (M1 private helper; strips `GIT_DIR` etc., 15 s timeout).
@@ -875,7 +875,7 @@ git commit -m "feat(core): task model, state machine and new event kinds"
 
 - [ ] **Step 1: Write the failing git tests**
 
-Append to `crates/adapters/trd-vcs-git/tests/git.rs`:
+Append to `crates/adapters/vett-vcs-git/tests/git.rs`:
 
 ```rust
 fn git_out(dir: &Path, args: &[&str]) -> String {
@@ -898,15 +898,15 @@ async fn create_and_remove_a_worktree_on_a_new_branch() {
         .unwrap()
         .join("worktrees/widget/fix-login");
 
-    assert!(!vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
-    vcs.create_worktree(&root, &wt, "trd/fix-login", "main")
+    assert!(!vcs.branch_exists(&root, "vett/fix-login").await.unwrap());
+    vcs.create_worktree(&root, &wt, "vett/fix-login", "main")
         .await
         .unwrap();
     assert!(wt.join("README.md").exists(), "parents created, checkout done");
-    assert!(vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
+    assert!(vcs.branch_exists(&root, "vett/fix-login").await.unwrap());
     assert_eq!(
         git_out(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
-        "trd/fix-login"
+        "vett/fix-login"
     );
 
     vcs.remove_worktree(&root, &wt, false).await.unwrap();
@@ -914,9 +914,9 @@ async fn create_and_remove_a_worktree_on_a_new_branch() {
     vcs.remove_worktree(&root, &wt, false)
         .await
         .expect("removing a removed worktree is fine");
-    vcs.delete_branch(&root, "trd/fix-login").await.unwrap();
-    assert!(!vcs.branch_exists(&root, "trd/fix-login").await.unwrap());
-    vcs.delete_branch(&root, "trd/fix-login")
+    vcs.delete_branch(&root, "vett/fix-login").await.unwrap();
+    assert!(!vcs.branch_exists(&root, "vett/fix-login").await.unwrap());
+    vcs.delete_branch(&root, "vett/fix-login")
         .await
         .expect("deleting a missing branch is fine");
 }
@@ -961,7 +961,7 @@ async fn dirty_worktree_needs_force() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");
     let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt");
-    vcs.create_worktree(&root, &wt, "trd/dirty", "main")
+    vcs.create_worktree(&root, &wt, "vett/dirty", "main")
         .await
         .unwrap();
     std::fs::write(wt.join("new.txt"), "untracked\n").unwrap();
@@ -978,12 +978,12 @@ async fn dirty_worktree_needs_force() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-vcs-git`
+Run: `justrust test -p vett-vcs-git`
 Expected: compile errors — no method `branch_exists`, `create_worktree`, `remove_worktree`, `delete_branch`.
 
 - [ ] **Step 3: Extend the port**
 
-In `crates/trd-core/src/ports.rs`, replace the `Vcs` trait with:
+In `crates/vett-core/src/ports.rs`, replace the `Vcs` trait with:
 
 ```rust
 #[async_trait]
@@ -1014,7 +1014,7 @@ pub trait Vcs: Send + Sync {
 
 - [ ] **Step 4: Implement it in `GitVcs`**
 
-Add to the `impl Vcs for GitVcs` block in `crates/adapters/trd-vcs-git/src/lib.rs`:
+Add to the `impl Vcs for GitVcs` block in `crates/adapters/vett-vcs-git/src/lib.rs`:
 
 ```rust
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
@@ -1145,23 +1145,23 @@ fn path_arg(path: &Path) -> Result<&str, PortError> {
 }
 ```
 
-`list_worktrees` reports canonical paths; callers always pass paths under trd's data directory, which `Paths` already canonicalizes, so the `e.path == path` comparison holds. (M1 carry-forward "canonicalize roots for the managed flag" is handled in Task 5.)
+`list_worktrees` reports canonical paths; callers always pass paths under vett's data directory, which `Paths` already canonicalizes, so the `e.path == path` comparison holds. (M1 carry-forward "canonicalize roots for the managed flag" is handled in Task 5.)
 
 - [ ] **Step 5: Run the git tests and confirm they pass**
 
-Run: `justrust test -p trd-vcs-git`
+Run: `justrust test -p vett-vcs-git`
 Expected: PASS, including the four new tests.
 
 - [ ] **Step 6: Write the failing fake test**
 
-`crates/trd-testkit/tests/fake_vcs.rs`:
+`crates/vett-testkit/tests/fake_vcs.rs`:
 
 ```rust
 use std::path::{Path, PathBuf};
 
-use trd_core::error::{PortError, PortErrorKind};
-use trd_core::ports::Vcs;
-use trd_testkit::fakes::FakeVcs;
+use vett_core::error::{PortError, PortErrorKind};
+use vett_core::ports::Vcs;
+use vett_testkit::fakes::FakeVcs;
 
 #[tokio::test]
 async fn fake_vcs_tracks_branches_and_worktrees() {
@@ -1170,21 +1170,21 @@ async fn fake_vcs_tracks_branches_and_worktrees() {
     let wt = Path::new("/data/worktrees/widget/a");
     vcs.add_branch("/src/widget", "main");
 
-    vcs.create_worktree(root, wt, "trd/a", "main").await.unwrap();
-    assert!(vcs.branch_exists(root, "trd/a").await.unwrap());
+    vcs.create_worktree(root, wt, "vett/a", "main").await.unwrap();
+    assert!(vcs.branch_exists(root, "vett/a").await.unwrap());
     assert_eq!(vcs.worktree_paths("/src/widget"), vec![PathBuf::from(wt)]);
     let listed = vcs.list_worktrees(root).await.unwrap();
-    assert_eq!(listed[0].branch.as_deref(), Some("trd/a"));
+    assert_eq!(listed[0].branch.as_deref(), Some("vett/a"));
 
-    let again = vcs.create_worktree(root, wt, "trd/b", "main").await.unwrap_err();
+    let again = vcs.create_worktree(root, wt, "vett/b", "main").await.unwrap_err();
     assert_eq!(again.kind, PortErrorKind::Conflict);
     let taken = vcs
-        .create_worktree(root, Path::new("/x"), "trd/a", "main")
+        .create_worktree(root, Path::new("/x"), "vett/a", "main")
         .await
         .unwrap_err();
     assert_eq!(taken.kind, PortErrorKind::Conflict);
     let no_base = vcs
-        .create_worktree(root, Path::new("/y"), "trd/y", "nope")
+        .create_worktree(root, Path::new("/y"), "vett/y", "nope")
         .await
         .unwrap_err();
     assert_eq!(no_base.kind, PortErrorKind::NotFound);
@@ -1194,16 +1194,16 @@ async fn fake_vcs_tracks_branches_and_worktrees() {
     assert_eq!(dirty.kind, PortErrorKind::Conflict);
     vcs.remove_worktree(root, wt, true).await.unwrap();
     assert!(vcs.worktree_paths("/src/widget").is_empty());
-    vcs.delete_branch(root, "trd/a").await.unwrap();
+    vcs.delete_branch(root, "vett/a").await.unwrap();
     assert_eq!(vcs.branches("/src/widget"), vec!["main".to_string()]);
 
     vcs.fail_next_create(PortError::internal("disk full"));
     let err = vcs
-        .create_worktree(root, Path::new("/z"), "trd/z", "main")
+        .create_worktree(root, Path::new("/z"), "vett/z", "main")
         .await
         .unwrap_err();
     assert_eq!(err.message, "disk full");
-    vcs.create_worktree(root, Path::new("/z"), "trd/z", "main")
+    vcs.create_worktree(root, Path::new("/z"), "vett/z", "main")
         .await
         .expect("the failure is one-shot");
 }
@@ -1211,7 +1211,7 @@ async fn fake_vcs_tracks_branches_and_worktrees() {
 
 - [ ] **Step 7: Implement the fake**
 
-In `crates/trd-testkit/src/fakes.rs`, replace `FakeVcs` (struct, inherent impl and `impl Vcs`) with:
+In `crates/vett-testkit/src/fakes.rs`, replace `FakeVcs` (struct, inherent impl and `impl Vcs`) with:
 
 ```rust
 #[derive(Default)]
@@ -1386,13 +1386,13 @@ Note `add_repo` now also registers the default branch; M1 tests that call `add_r
 
 - [ ] **Step 8: Run everything and confirm it passes**
 
-Run: `justrust test -p trd-testkit -p trd-vcs-git -p trd-core`
-Expected: PASS. If `crates/trd-core/tests/services.rs` defines its own `Vcs` impl, it fails to compile until it delegates the four new methods to the inner fake; add those delegations.
+Run: `justrust test -p vett-testkit -p vett-vcs-git -p vett-core`
+Expected: PASS. If `crates/vett-core/tests/services.rs` defines its own `Vcs` impl, it fails to compile until it delegates the four new methods to the inner fake; add those delegations.
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add crates/trd-core/src/ports.rs crates/adapters/trd-vcs-git crates/trd-testkit crates/trd-core/tests
+git add crates/vett-core/src/ports.rs crates/adapters/vett-vcs-git crates/vett-testkit crates/vett-core/tests
 git commit -m "feat(vcs): create and remove worktrees, delete branches"
 ```
 
@@ -1401,11 +1401,11 @@ git commit -m "feat(vcs): create and remove worktrees, delete branches"
 ### Task 4: Persist tasks
 
 **Files:**
-- Modify: `crates/trd-core/src/ports.rs` (new `TaskStore`)
-- Modify: `crates/adapters/trd-store-sqlite/src/lib.rs` (migration 2, `impl TaskStore`)
-- Modify: `crates/trd-testkit/src/fakes.rs` (`impl TaskStore for MemStore`; `MemStore::delete_project` refuses while tasks exist)
-- Modify: `crates/trd-testkit/src/contract.rs` (`task_store_contract`), `crates/trd-testkit/src/builders.rs` (`task`)
-- Test: `crates/adapters/trd-store-sqlite/tests/store.rs`, `crates/trd-testkit/tests/mem_store.rs` (append)
+- Modify: `crates/vett-core/src/ports.rs` (new `TaskStore`)
+- Modify: `crates/adapters/vett-store-sqlite/src/lib.rs` (migration 2, `impl TaskStore`)
+- Modify: `crates/vett-testkit/src/fakes.rs` (`impl TaskStore for MemStore`; `MemStore::delete_project` refuses while tasks exist)
+- Modify: `crates/vett-testkit/src/contract.rs` (`task_store_contract`), `crates/vett-testkit/src/builders.rs` (`task`)
+- Test: `crates/adapters/vett-store-sqlite/tests/store.rs`, `crates/vett-testkit/tests/mem_store.rs` (append)
 
 **Interfaces:**
 - Consumes: `Task`, `TaskStatus`, `TaskKind`, `TaskOwner` (Task 2).
@@ -1416,24 +1416,24 @@ git commit -m "feat(vcs): create and remove worktrees, delete branches"
     - `async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>`
     - `async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>` — oldest `created_at` first, then slug.
   - `Store::delete_project` now fails with `Conflict` when tasks still reference the project (both stores).
-  - `trd_testkit::builders::task(n: u128, project: &Project, slug: &str) -> Task` (status `Planned`, base `main`, worktree `/data/worktrees/<project.name>/<slug>`, created/updated `2026-11-26T12:00:00Z`).
-  - `trd_testkit::contract::task_store_contract<S: Store + TaskStore + 'static>(make: impl Fn() -> Arc<S>)`.
+  - `vett_testkit::builders::task(n: u128, project: &Project, slug: &str) -> Task` (status `Planned`, base `main`, worktree `/data/worktrees/<project.name>/<slug>`, created/updated `2026-11-26T12:00:00Z`).
+  - `vett_testkit::contract::task_store_contract<S: Store + TaskStore + 'static>(make: impl Fn() -> Arc<S>)`.
 
 - [ ] **Step 1: Write the contract (the failing test)**
 
-Append to `crates/trd-testkit/src/builders.rs`:
+Append to `crates/vett-testkit/src/builders.rs`:
 
 ```rust
-pub fn task(n: u128, project: &Project, slug: &str) -> trd_core::task::Task {
-    use trd_core::task::{Task, TaskKind, TaskStatus};
+pub fn task(n: u128, project: &Project, slug: &str) -> vett_core::task::Task {
+    use vett_core::task::{Task, TaskKind, TaskStatus};
     Task {
-        id: trd_core::ids::TaskId(Uuid::from_u128(n)),
+        id: vett_core::ids::TaskId(Uuid::from_u128(n)),
         project: project.id,
         name: slug.replace('-', " "),
         slug: slug.to_string(),
         kind: TaskKind::Dev,
         owner: None,
-        branch: format!("trd/{slug}"),
+        branch: format!("vett/{slug}"),
         base: "main".to_string(),
         worktree: PathBuf::from(format!("/data/worktrees/{}/{slug}", project.name)),
         owned_paths: Vec::new(),
@@ -1444,11 +1444,11 @@ pub fn task(n: u128, project: &Project, slug: &str) -> trd_core::task::Task {
 }
 ```
 
-Append to `crates/trd-testkit/src/contract.rs`:
+Append to `crates/vett-testkit/src/contract.rs`:
 
 ```rust
-use trd_core::ports::TaskStore;
-use trd_core::task::{TaskOwner, TaskStatus};
+use vett_core::ports::TaskStore;
+use vett_core::task::{TaskOwner, TaskStatus};
 
 use crate::builders::task;
 
@@ -1523,21 +1523,21 @@ async fn projects_with_tasks_cannot_be_deleted<S: Store + TaskStore>(store: &S) 
 }
 ```
 
-Append to `crates/trd-testkit/tests/mem_store.rs`:
+Append to `crates/vett-testkit/tests/mem_store.rs`:
 
 ```rust
 #[tokio::test]
 async fn mem_store_satisfies_task_store_contract() {
-    trd_testkit::contract::task_store_contract(|| Arc::new(MemStore::default())).await;
+    vett_testkit::contract::task_store_contract(|| Arc::new(MemStore::default())).await;
 }
 ```
 
-Append to `crates/adapters/trd-store-sqlite/tests/store.rs`:
+Append to `crates/adapters/vett-store-sqlite/tests/store.rs`:
 
 ```rust
 #[tokio::test]
 async fn sqlite_store_satisfies_task_store_contract() {
-    trd_testkit::contract::task_store_contract(|| Arc::new(SqliteStore::open_in_memory().unwrap()))
+    vett_testkit::contract::task_store_contract(|| Arc::new(SqliteStore::open_in_memory().unwrap()))
         .await;
 }
 
@@ -1557,19 +1557,19 @@ async fn version_1_databases_are_migrated() {
     .unwrap();
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
-    use trd_core::ports::TaskStore;
+    use vett_core::ports::TaskStore;
     assert!(store.list_tasks(None).await.unwrap().is_empty());
 }
 ```
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-testkit -p trd-store-sqlite`
+Run: `justrust test -p vett-testkit -p vett-store-sqlite`
 Expected: compile errors — no trait `TaskStore`.
 
 - [ ] **Step 3: Add the port**
 
-Append to `crates/trd-core/src/ports.rs` (and add `use crate::ids::TaskId; use crate::task::Task;` — extend the existing `use crate::ids::ProjectId;` to `use crate::ids::{ProjectId, TaskId};`):
+Append to `crates/vett-core/src/ports.rs` (and add `use crate::ids::TaskId; use crate::task::Task;` — extend the existing `use crate::ids::ProjectId;` to `use crate::ids::{ProjectId, TaskId};`):
 
 ```rust
 #[async_trait]
@@ -1588,7 +1588,7 @@ Also change the doc comment on `Store::delete_project` to: `/// Returns whether 
 
 - [ ] **Step 4: Implement it in `MemStore`**
 
-In `crates/trd-testkit/src/fakes.rs`, add a field `tasks: Mutex<Vec<trd_core::task::Task>>` to `MemStore`, change `delete_project` to:
+In `crates/vett-testkit/src/fakes.rs`, add a field `tasks: Mutex<Vec<vett_core::task::Task>>` to `MemStore`, change `delete_project` to:
 
 ```rust
     async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
@@ -1609,8 +1609,8 @@ In `crates/trd-testkit/src/fakes.rs`, add a field `tasks: Mutex<Vec<trd_core::ta
 
 ```rust
 #[async_trait]
-impl trd_core::ports::TaskStore for MemStore {
-    async fn insert_task(&self, task: &trd_core::task::Task) -> Result<(), PortError> {
+impl vett_core::ports::TaskStore for MemStore {
+    async fn insert_task(&self, task: &vett_core::task::Task) -> Result<(), PortError> {
         let mut tasks = self.tasks.lock().unwrap();
         if tasks
             .iter()
@@ -1625,7 +1625,7 @@ impl trd_core::ports::TaskStore for MemStore {
         Ok(())
     }
 
-    async fn update_task(&self, task: &trd_core::task::Task) -> Result<bool, PortError> {
+    async fn update_task(&self, task: &vett_core::task::Task) -> Result<bool, PortError> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(stored) = tasks.iter_mut().find(|t| t.id == task.id) else {
             return Ok(false);
@@ -1640,15 +1640,15 @@ impl trd_core::ports::TaskStore for MemStore {
 
     async fn get_task(
         &self,
-        id: trd_core::ids::TaskId,
-    ) -> Result<Option<trd_core::task::Task>, PortError> {
+        id: vett_core::ids::TaskId,
+    ) -> Result<Option<vett_core::task::Task>, PortError> {
         Ok(self.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned())
     }
 
     async fn list_tasks(
         &self,
         project: Option<ProjectId>,
-    ) -> Result<Vec<trd_core::task::Task>, PortError> {
+    ) -> Result<Vec<vett_core::task::Task>, PortError> {
         let mut tasks: Vec<_> = self
             .tasks
             .lock()
@@ -1663,11 +1663,11 @@ impl trd_core::ports::TaskStore for MemStore {
 }
 ```
 
-Move the `trd_core::…` paths into the file's `use` block if clippy's `pedantic` lints or the existing style prefer it.
+Move the `vett_core::…` paths into the file's `use` block if clippy's `pedantic` lints or the existing style prefer it.
 
 - [ ] **Step 5: Implement it in `SqliteStore`**
 
-In `crates/adapters/trd-store-sqlite/src/lib.rs`, turn `MIGRATIONS` into a two-element array by adding this second string after the first:
+In `crates/adapters/vett-store-sqlite/src/lib.rs`, turn `MIGRATIONS` into a two-element array by adding this second string after the first:
 
 ```rust
     r"
@@ -1869,17 +1869,17 @@ impl TaskStore for SqliteStore {
 }
 ```
 
-Imports to add: `trd_core::ids::TaskId`, `trd_core::ports::TaskStore`, `trd_core::task::{Task, TaskKind, TaskOwner, TaskStatus}`; add `serde.workspace = true` to `[dependencies]` of `crates/adapters/trd-store-sqlite/Cargo.toml` for the `json_text` bound. `created_at` sorts correctly as text because jiff `Timestamp` displays as fixed-width RFC 3339 UTC (`…Z`); if a test shows otherwise, store and sort by `created_at` as Unix milliseconds instead.
+Imports to add: `vett_core::ids::TaskId`, `vett_core::ports::TaskStore`, `vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus}`; add `serde.workspace = true` to `[dependencies]` of `crates/adapters/vett-store-sqlite/Cargo.toml` for the `json_text` bound. `created_at` sorts correctly as text because jiff `Timestamp` displays as fixed-width RFC 3339 UTC (`…Z`); if a test shows otherwise, store and sort by `created_at` as Unix milliseconds instead.
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-testkit -p trd-store-sqlite`
+Run: `justrust test -p vett-testkit -p vett-store-sqlite`
 Expected: PASS — both stores pass `store_contract` and `task_store_contract`; `version_1_databases_are_migrated` passes; `newer_schema_is_refused` still passes.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/trd-core/src/ports.rs crates/adapters/trd-store-sqlite crates/trd-testkit
+git add crates/vett-core/src/ports.rs crates/adapters/vett-store-sqlite crates/vett-testkit
 git commit -m "feat(store): persist tasks"
 ```
 
@@ -1888,10 +1888,10 @@ git commit -m "feat(store): persist tasks"
 ### Task 5: TaskService
 
 **Files:**
-- Create: `crates/trd-core/src/services/tasks.rs`
-- Modify: `crates/trd-core/src/services/mod.rs` (`pub mod tasks;`)
-- Modify: `crates/trd-core/src/services/worktrees.rs` (managed flag via canonical root — M1 carry-forward)
-- Test: `crates/trd-core/tests/tasks.rs`
+- Create: `crates/vett-core/src/services/tasks.rs`
+- Modify: `crates/vett-core/src/services/mod.rs` (`pub mod tasks;`)
+- Modify: `crates/vett-core/src/services/worktrees.rs` (managed flag via canonical root — M1 carry-forward)
+- Test: `crates/vett-core/tests/tasks.rs`
 
 **Interfaces:**
 - Consumes: `Store`, `TaskStore`, `Vcs` (Tasks 3–4), `Clock`, `IdGen`, `EventLog`, `slugify`, `branch_for`, `Task::move_to` (Task 2).
@@ -1908,21 +1908,21 @@ git commit -m "feat(store): persist tasks"
 
 - [ ] **Step 1: Write the failing tests**
 
-`crates/trd-core/tests/tasks.rs`:
+`crates/vett-core/tests/tasks.rs`:
 
 ```rust
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use trd_core::error::{CoreError, PortError, PortErrorKind};
-use trd_core::event::EventKind;
-use trd_core::ids::ProjectId;
-use trd_core::ports::{Store, TaskStore};
-use trd_core::services::events::EventLog;
-use trd_core::services::tasks::{NewTask, TaskService};
-use trd_core::task::{TaskKind, TaskStatus};
-use trd_testkit::builders::{project, repo_info};
-use trd_testkit::fakes::{FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_core::error::{CoreError, PortError, PortErrorKind};
+use vett_core::event::EventKind;
+use vett_core::ids::ProjectId;
+use vett_core::ports::{Store, TaskStore};
+use vett_core::services::events::EventLog;
+use vett_core::services::tasks::{NewTask, TaskService};
+use vett_core::task::{TaskKind, TaskStatus};
+use vett_testkit::builders::{project, repo_info};
+use vett_testkit::fakes::{FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
 
 struct Harness {
     store: Arc<MemStore>,
@@ -1975,7 +1975,7 @@ async fn create_makes_branch_worktree_row_and_events() {
     let task = h.tasks.create(new(h.widget, "Fix the Login page")).await.unwrap();
 
     assert_eq!(task.slug, "fix-the-login-page");
-    assert_eq!(task.branch, "trd/fix-the-login-page");
+    assert_eq!(task.branch, "vett/fix-the-login-page");
     assert_eq!(task.base, "main", "defaults to the project's default branch");
     assert_eq!(
         task.worktree,
@@ -2010,7 +2010,7 @@ async fn duplicate_slug_is_a_conflict() {
 #[tokio::test]
 async fn existing_branch_is_a_conflict_and_creates_nothing() {
     let h = harness().await;
-    h.vcs.add_branch("/src/widget", "trd/fix-login");
+    h.vcs.add_branch("/src/widget", "vett/fix-login");
     let err = h.tasks.create(new(h.widget, "fix login")).await.unwrap_err();
     assert!(
         matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict),
@@ -2026,22 +2026,22 @@ struct FailingTasks(Arc<MemStore>);
 
 #[async_trait::async_trait]
 impl TaskStore for FailingTasks {
-    async fn insert_task(&self, _: &trd_core::task::Task) -> Result<(), PortError> {
+    async fn insert_task(&self, _: &vett_core::task::Task) -> Result<(), PortError> {
         Err(PortError::internal("disk full"))
     }
-    async fn update_task(&self, t: &trd_core::task::Task) -> Result<bool, PortError> {
+    async fn update_task(&self, t: &vett_core::task::Task) -> Result<bool, PortError> {
         self.0.update_task(t).await
     }
     async fn get_task(
         &self,
-        id: trd_core::ids::TaskId,
-    ) -> Result<Option<trd_core::task::Task>, PortError> {
+        id: vett_core::ids::TaskId,
+    ) -> Result<Option<vett_core::task::Task>, PortError> {
         self.0.get_task(id).await
     }
     async fn list_tasks(
         &self,
         p: Option<ProjectId>,
-    ) -> Result<Vec<trd_core::task::Task>, PortError> {
+    ) -> Result<Vec<vett_core::task::Task>, PortError> {
         self.0.list_tasks(p).await
     }
 }
@@ -2143,16 +2143,16 @@ async fn abandon_keeps_or_removes_the_worktree_and_keeps_the_branch() {
 }
 ```
 
-Add `async-trait` to `[dev-dependencies]` of `crates/trd-core/Cargo.toml` if it is not already a normal dependency (it is, so `async_trait::async_trait` resolves).
+Add `async-trait` to `[dev-dependencies]` of `crates/vett-core/Cargo.toml` if it is not already a normal dependency (it is, so `async_trait::async_trait` resolves).
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-core --test tasks`
-Expected: compile error — unresolved import `trd_core::services::tasks`.
+Run: `justrust test -p vett-core --test tasks`
+Expected: compile error — unresolved import `vett_core::services::tasks`.
 
 - [ ] **Step 3: Implement `TaskService`**
 
-`crates/trd-core/src/services/tasks.rs`:
+`crates/vett-core/src/services/tasks.rs`:
 
 ```rust
 //! Creating tasks (branch + worktree + row), finding them and abandoning them.
@@ -2222,7 +2222,7 @@ impl TaskService {
         if existing.iter().any(|t| t.slug == slug) {
             return Err(CoreError::Conflict {
                 message: format!("task `{slug}` already exists in {}", project.name),
-                hint: Some("pick another name, or see it with `trd task show`".to_string()),
+                hint: Some("pick another name, or see it with `vett task show`".to_string()),
             });
         }
         let now = self.clock.now();
@@ -2356,11 +2356,11 @@ impl TaskService {
 
 Events per abandon: `task.updated`, then `worktree.removed` when the worktree was removed. Two creates emit four events, so the test's slice from index 4 is keep's `task.updated` followed by drop's `task.updated` and `worktree.removed`.
 
-Add `pub mod tasks;` to `crates/trd-core/src/services/mod.rs`.
+Add `pub mod tasks;` to `crates/vett-core/src/services/mod.rs`.
 
 - [ ] **Step 4: Canonical root for the managed flag (carry-forward)**
 
-`WorktreeService::list` compares `git`'s canonical paths against `managed_root`; on macOS `/tmp` is `/private/tmp`, so the flag can be wrong. The daemon will pass an already-canonical root (Task 12 canonicalizes `paths.managed_worktrees()` after creating it). In `crates/trd-core/src/services/worktrees.rs`, document that on the constructor:
+`WorktreeService::list` compares `git`'s canonical paths against `managed_root`; on macOS `/tmp` is `/private/tmp`, so the flag can be wrong. The daemon will pass an already-canonical root (Task 12 canonicalizes `paths.managed_worktrees()` after creating it). In `crates/vett-core/src/services/worktrees.rs`, document that on the constructor:
 
 ```rust
     /// `managed_root` must be canonical (symlinks resolved), because git reports canonical
@@ -2372,13 +2372,13 @@ The same canonical root is passed to `TaskService` as `worktree_root`.
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-core`
+Run: `justrust test -p vett-core`
 Expected: PASS (all seven tests in `tests/tasks.rs`).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/trd-core
+git add crates/vett-core
 git commit -m "feat(core): TaskService creates, resolves and abandons tasks"
 ```
 
@@ -2386,13 +2386,13 @@ git commit -m "feat(core): TaskService creates, resolves and abandons tasks"
 ### Task 6: Task API
 
 **Files:**
-- Modify: `crates/trd-api/src/routes.rs`, `crates/trd-api/src/dto.rs`, `crates/trd-api/src/lib.rs` (re-exports)
-- Modify: `crates/trd-daemon/src/state.rs` (`Ports.tasks`, `Inner.tasks`, canonical worktree root)
-- Modify: `crates/trd-daemon/src/run.rs` (pass the SQLite store as `tasks` too)
-- Modify: `crates/trd-daemon/src/convert.rs` (`task`)
-- Create: `crates/trd-daemon/src/routes/tasks.rs`
-- Modify: `crates/trd-daemon/src/routes/mod.rs`
-- Test: `crates/trd-daemon/tests/api.rs` (harness + new tests)
+- Modify: `crates/vett-api/src/routes.rs`, `crates/vett-api/src/dto.rs`, `crates/vett-api/src/lib.rs` (re-exports)
+- Modify: `crates/vett-daemon/src/state.rs` (`Ports.tasks`, `Inner.tasks`, canonical worktree root)
+- Modify: `crates/vett-daemon/src/run.rs` (pass the SQLite store as `tasks` too)
+- Modify: `crates/vett-daemon/src/convert.rs` (`task`)
+- Create: `crates/vett-daemon/src/routes/tasks.rs`
+- Modify: `crates/vett-daemon/src/routes/mod.rs`
+- Test: `crates/vett-daemon/tests/api.rs` (harness + new tests)
 
 **Interfaces:**
 - Consumes: `TaskService` (Task 5), `ProjectService::{find(&str), resolve_current(&Path)}` (M1), `not_a_project` (M1, in `routes/mod.rs`).
@@ -2407,7 +2407,7 @@ git commit -m "feat(core): TaskService creates, resolves and abandons tasks"
 
 - [ ] **Step 1: Write the failing API tests**
 
-In `crates/trd-daemon/tests/api.rs`, change `harness()` to share one `MemStore` as both stores:
+In `crates/vett-daemon/tests/api.rs`, change `harness()` to share one `MemStore` as both stores:
 
 ```rust
     let store = Arc::new(MemStore::default());
@@ -2440,7 +2440,7 @@ async fn task_lifecycle_over_http() {
     assert_eq!(task["slug"], "fix-login");
     assert_eq!(task["project"], "widget");
     assert_eq!(task["status"], "planned");
-    assert_eq!(task["branch"], "trd/fix-login");
+    assert_eq!(task["branch"], "vett/fix-login");
     assert_eq!(task["owned_paths"], json!(["src/**"]));
     assert!(
         task["worktree"].as_str().unwrap().ends_with("worktrees/widget/fix-login"),
@@ -2540,12 +2540,12 @@ async fn removing_a_project_with_tasks_is_refused() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-daemon --test api`
+Run: `justrust test -p vett-daemon --test api`
 Expected: compile error — `Ports` has no field `tasks`.
 
 - [ ] **Step 3: API types**
 
-Append to `crates/trd-api/src/routes.rs`:
+Append to `crates/vett-api/src/routes.rs`:
 
 ```rust
 pub const TASKS: &str = "/v1/tasks";
@@ -2563,7 +2563,7 @@ pub fn task_abandon(key: &str) -> String {
 }
 ```
 
-Append to `crates/trd-api/src/dto.rs`:
+Append to `crates/vett-api/src/dto.rs`:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2620,11 +2620,11 @@ pub struct AbandonTaskReq {
 }
 ```
 
-Re-export the four new DTOs from `crates/trd-api/src/lib.rs` the same way the M1 DTOs are re-exported.
+Re-export the four new DTOs from `crates/vett-api/src/lib.rs` the same way the M1 DTOs are re-exported.
 
 - [ ] **Step 4: Wire the service into the daemon**
 
-In `crates/trd-daemon/src/state.rs`:
+In `crates/vett-daemon/src/state.rs`:
 - add `pub tasks: Arc<dyn TaskStore>,` to `Ports` and `pub tasks: TaskService,` to `Inner`;
 - in `AppState::new`, compute the canonical worktree root once and use it for both services:
 
@@ -2649,9 +2649,9 @@ In `crates/trd-daemon/src/state.rs`:
         );
 ```
 
-and put `tasks` into `Inner`. Imports: `trd_core::ports::TaskStore`, `trd_core::services::tasks::TaskService`.
+and put `tasks` into `Inner`. Imports: `vett_core::ports::TaskStore`, `vett_core::services::tasks::TaskService`.
 
-In `crates/trd-daemon/src/run.rs`, open the store once and pass it twice:
+In `crates/vett-daemon/src/run.rs`, open the store once and pass it twice:
 
 ```rust
     let store = Arc::new(SqliteStore::open(&paths.db_file())?);
@@ -2665,12 +2665,12 @@ In `crates/trd-daemon/src/run.rs`, open the store once and pass it twice:
     };
 ```
 
-Append to `crates/trd-daemon/src/convert.rs`:
+Append to `crates/vett-daemon/src/convert.rs`:
 
 ```rust
-pub fn task(t: &trd_core::task::Task, project: &str) -> trd_api::TaskDto {
-    use trd_core::task::TaskOwner;
-    trd_api::TaskDto {
+pub fn task(t: &vett_core::task::Task, project: &str) -> vett_api::TaskDto {
+    use vett_core::task::TaskOwner;
+    vett_api::TaskDto {
         id: t.id.to_string(),
         project: project.to_string(),
         project_id: t.project.to_string(),
@@ -2694,7 +2694,7 @@ pub fn task(t: &trd_core::task::Task, project: &str) -> trd_api::TaskDto {
 
 - [ ] **Step 5: Routes**
 
-`crates/trd-daemon/src/routes/tasks.rs`:
+`crates/vett-daemon/src/routes/tasks.rs`:
 
 ```rust
 use std::collections::HashMap;
@@ -2702,10 +2702,10 @@ use std::path::Path;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
-use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery};
-use trd_core::ids::ProjectId;
-use trd_core::services::tasks::NewTask;
-use trd_core::task::{Task, TaskKind};
+use vett_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery};
+use vett_core::ids::ProjectId;
+use vett_core::services::tasks::NewTask;
+use vett_core::task::{Task, TaskKind};
 
 use super::not_a_project;
 use crate::convert;
@@ -2816,7 +2816,7 @@ async fn dtos(s: &AppState, tasks: &[Task]) -> Result<Vec<TaskDto>, ApiError> {
 
 If `ApiQuery` cannot be combined with `ApiJson` in one handler because of extractor ordering, keep `ApiJson` last (it consumes the body) — that is already the order above. If `ProjectService::list` returns a different shape than `Vec<Project>`, adapt `dtos` to it.
 
-In `crates/trd-daemon/src/routes/mod.rs`, add `mod tasks;` and these routes before `.fallback`:
+In `crates/vett-daemon/src/routes/mod.rs`, add `mod tasks;` and these routes before `.fallback`:
 
 ```rust
         .route(routes::TASKS, get(tasks::list).post(tasks::create))
@@ -2824,50 +2824,50 @@ In `crates/trd-daemon/src/routes/mod.rs`, add `mod tasks;` and these routes befo
         .route(routes::TASK_ABANDON, post(tasks::abandon))
 ```
 
-`ProjectService::remove` passes the store's `Conflict` through (HTTP 409, code `conflict`). Give it a clear message in `crates/trd-core/src/services/projects.rs`: when `delete_project` fails with `PortErrorKind::Conflict`, return `CoreError::Conflict { message: format!("project `{}` still has tasks", project.name), hint: Some("projects with tasks cannot be removed yet".to_string()) }`. Tasks are never deleted in M2a, so any task blocks removal.
+`ProjectService::remove` passes the store's `Conflict` through (HTTP 409, code `conflict`). Give it a clear message in `crates/vett-core/src/services/projects.rs`: when `delete_project` fails with `PortErrorKind::Conflict`, return `CoreError::Conflict { message: format!("project `{}` still has tasks", project.name), hint: Some("projects with tasks cannot be removed yet".to_string()) }`. Tasks are never deleted in M2a, so any task blocks removal.
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-daemon -p trd-api`
+Run: `justrust test -p vett-daemon -p vett-api`
 Expected: PASS, including the three new API tests and every M1 API test.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/trd-api crates/trd-daemon crates/trd-core/src/services/projects.rs
+git add crates/vett-api crates/vett-daemon crates/vett-core/src/services/projects.rs
 git commit -m "feat(daemon): task API"
 ```
 
 ---
 
-### Task 7: `trd task` commands
+### Task 7: `vett task` commands
 
 **Files:**
-- Modify: `crates/trd-cli/src/cli.rs` (`Task` subcommand)
-- Create: `crates/trd-cli/src/commands/task.rs`
-- Modify: `crates/trd-cli/src/commands/mod.rs`, `crates/trd-cli/src/output.rs` (`tasks`, `task`)
-- Modify: `crates/trd-client/src/lib.rs` (add `post_query` if it does not exist — see Step 3)
-- Test: `crates/trd-cli/tests/e2e.rs` (append), `crates/trd-cli/src/cli.rs` unit tests
+- Modify: `crates/vett-cli/src/cli.rs` (`Task` subcommand)
+- Create: `crates/vett-cli/src/commands/task.rs`
+- Modify: `crates/vett-cli/src/commands/mod.rs`, `crates/vett-cli/src/output.rs` (`tasks`, `task`)
+- Modify: `crates/vett-client/src/lib.rs` (add `post_query` if it does not exist — see Step 3)
+- Test: `crates/vett-cli/tests/e2e.rs` (append), `crates/vett-cli/src/cli.rs` unit tests
 
 **Interfaces:**
 - Consumes: routes and DTOs from Task 6; `Client::{get_query, post}` (M1).
 - Produces: CLI
-  - `trd task new <NAME> [--project P] [--kind dev|review|triage|custom] [--base REF] [--owns GLOB]...`
-  - `trd task list [--project P]`
-  - `trd task show <TASK> [--project P]`
-  - `trd task abandon <TASK> [--project P] [--remove-worktree] [--force]`
+  - `vett task new <NAME> [--project P] [--kind dev|review|triage|custom] [--base REF] [--owns GLOB]...`
+  - `vett task list [--project P]`
+  - `vett task show <TASK> [--project P]`
+  - `vett task abandon <TASK> [--project P] [--remove-worktree] [--force]`
   - `<TASK>` is a slug or task id. Without `--project`, `new` uses the project containing the current directory.
   - `Client::post_query<Q: Serialize, B: Serialize, T: DeserializeOwned>(&self, path: &str, query: &Q, body: &B) -> Result<T, ClientError>`.
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to the `tests` module in `crates/trd-cli/src/cli.rs`:
+Append to the `tests` module in `crates/vett-cli/src/cli.rs`:
 
 ```rust
     #[test]
     fn parses_task_new_with_repeated_owns() {
         let cli = Cli::try_parse_from([
-            "trd", "task", "new", "Fix login", "--owns", "src/**", "--owns", "Cargo.toml",
+            "vett", "task", "new", "Fix login", "--owns", "src/**", "--owns", "Cargo.toml",
             "--kind", "review",
         ])
         .unwrap();
@@ -2880,7 +2880,7 @@ Append to the `tests` module in `crates/trd-cli/src/cli.rs`:
     }
 ```
 
-Append to `crates/trd-cli/tests/e2e.rs`:
+Append to `crates/vett-cli/tests/e2e.rs`:
 
 ```rust
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
@@ -2907,7 +2907,7 @@ fn task_new_creates_branch_and_worktree() {
     assert!(wt.starts_with(std::fs::canonicalize(env.home.path()).unwrap()));
     assert_eq!(
         git_stdout(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
-        "trd/fix-login"
+        "vett/fix-login"
     );
 
     let (_, listed) = env.json(&["list", "worktrees"]);
@@ -2931,7 +2931,7 @@ fn task_new_creates_branch_and_worktree() {
 #[test]
 fn duplicate_task_is_refused_and_leaves_nothing() {
     let env = Env::new();
-    git(&env.repo, &["branch", "trd/taken"]);
+    git(&env.repo, &["branch", "vett/taken"]);
     let (code, body) = env.json(&["task", "new", "taken"]);
     assert_eq!(code, 4, "{body}");
     assert_eq!(body["error"]["code"], "conflict");
@@ -2961,7 +2961,7 @@ fn abandon_can_remove_the_worktree_but_keeps_the_branch() {
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["status"], "abandoned");
     assert!(!wt.exists());
-    assert!(git_stdout(&env.repo, &["branch", "--list", "trd/scratch"]).contains("trd/scratch"));
+    assert!(git_stdout(&env.repo, &["branch", "--list", "vett/scratch"]).contains("vett/scratch"));
 }
 
 #[test]
@@ -2982,12 +2982,12 @@ fn task_outside_a_project_exits_3() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-cli`
+Run: `justrust test -p vett-cli`
 Expected: compile errors — no variant `Command::Task`.
 
 - [ ] **Step 3: Client support for a query plus a body**
 
-If `crates/trd-client/src/lib.rs` has no way to POST with a query string, add next to `post`:
+If `crates/vett-client/src/lib.rs` has no way to POST with a query string, add next to `post`:
 
 ```rust
     pub async fn post_query<Q: Serialize, B: Serialize, T: DeserializeOwned>(
@@ -3011,7 +3011,7 @@ If `crates/trd-client/src/lib.rs` has no way to POST with a query string, add ne
 
 - [ ] **Step 4: CLI definition**
 
-In `crates/trd-cli/src/cli.rs`, add to `Command`:
+In `crates/vett-cli/src/cli.rs`, add to `Command`:
 
 ```rust
     /// Create and manage tasks (one branch and worktree each)
@@ -3095,10 +3095,10 @@ impl TaskKindArg {
 
 - [ ] **Step 5: Command and output**
 
-`crates/trd-cli/src/commands/task.rs`:
+`crates/vett-cli/src/commands/task.rs`:
 
 ```rust
-use trd_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery, routes};
+use vett_api::{AbandonTaskReq, CreateTaskReq, TaskDto, TaskQuery, routes};
 
 use super::{CmdResult, cwd};
 use crate::cli::TaskCommand;
@@ -3171,17 +3171,17 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
 }
 ```
 
-Register it in `crates/trd-cli/src/commands/mod.rs`: `mod task;` and `Command::Task { command } => task::run(&ctx, command).await,`. If `CmdResult`'s `?` on `ClientError` needs a conversion, use the same one the other commands use.
+Register it in `crates/vett-cli/src/commands/mod.rs`: `mod task;` and `Command::Task { command } => task::run(&ctx, command).await,`. If `CmdResult`'s `?` on `ClientError` needs a conversion, use the same one the other commands use.
 
-Append to `crates/trd-cli/src/output.rs`:
+Append to `crates/vett-cli/src/output.rs`:
 
 ```rust
-pub fn tasks(json: bool, tasks: &[trd_api::TaskDto]) {
+pub fn tasks(json: bool, tasks: &[vett_api::TaskDto]) {
     if json {
         return print_json(tasks);
     }
     if tasks.is_empty() {
-        return out!("No tasks. Create one with `trd task new <name>`.");
+        return out!("No tasks. Create one with `vett task new <name>`.");
     }
     let mut t = table(&["PROJECT", "TASK", "STATUS", "KIND", "BRANCH", "CREATED"]);
     for task in tasks {
@@ -3197,7 +3197,7 @@ pub fn tasks(json: bool, tasks: &[trd_api::TaskDto]) {
     out!("{t}");
 }
 
-pub fn task(json: bool, task: &trd_api::TaskDto) {
+pub fn task(json: bool, task: &vett_api::TaskDto) {
     if json {
         return print_json(task);
     }
@@ -3217,14 +3217,14 @@ pub fn task(json: bool, task: &trd_api::TaskDto) {
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-cli`
+Run: `justrust test -p vett-cli`
 Expected: PASS, including the four new e2e tests and the new clap test.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/trd-cli crates/trd-client
-git commit -m "feat(cli): trd task new, list, show and abandon"
+git add crates/vett-cli crates/vett-client
+git commit -m "feat(cli): vett task new, list, show and abandon"
 ```
 
 ---
@@ -3233,13 +3233,13 @@ git commit -m "feat(cli): trd task new, list, show and abandon"
 The queue's decisions are a pure function, so they are tested without processes or clocks.
 
 **Files:**
-- Create: `crates/trd-core/src/build.rs`
-- Modify: `crates/trd-core/src/lib.rs` (`pub mod build;`), `crates/trd-core/src/ports.rs` (`SystemLoad`, `BuildRunner`, `BuildStore`)
-- Test: `crates/trd-core/tests/build.rs`
+- Create: `crates/vett-core/src/build.rs`
+- Modify: `crates/vett-core/src/lib.rs` (`pub mod build;`), `crates/vett-core/src/ports.rs` (`SystemLoad`, `BuildRunner`, `BuildStore`)
+- Test: `crates/vett-core/tests/build.rs`
 
 **Interfaces:**
 - Consumes: `BuildJobId`, `ProjectId`, `TaskId` (Task 2), `Timestamp`.
-- Produces (`trd_core::build`):
+- Produces (`vett_core::build`):
   - `BuildPriority::{Interactive, Workflow, Background}` — `Ord` with `Interactive < Workflow < Background` (smaller runs first); serde snake_case; `as_str`, `parse`.
   - `BuildState::{Queued, Running, Succeeded, Failed, Cancelled}` — serde snake_case; `as_str`, `parse`, `is_finished`.
   - `BuildJob { id: BuildJobId, project: Option<ProjectId>, task: Option<TaskId>, command: String, cwd: PathBuf, priority: BuildPriority, state: BuildState, requested_by: String, queued_at: Timestamp, started_at: Option<Timestamp>, finished_at: Option<Timestamp>, exit_code: Option<i32>, reason: Option<String>, log: PathBuf }` (`Serialize, Deserialize, Clone, Debug, PartialEq, Eq`).
@@ -3250,24 +3250,24 @@ The queue's decisions are a pure function, so they are tested without processes 
   - `Admission::{Start(BuildJobId), Wait(String), Idle}`.
   - `fn queue_order(jobs: &mut [BuildJob])` — priority, then `queued_at`, then id.
   - `fn next_admission(queued: &[BuildJob], running: usize, limits: &BuildLimits, load: &LoadSnapshot) -> Admission`.
-- Ports (`trd_core::ports`):
+- Ports (`vett_core::ports`):
   - `trait SystemLoad: Send + Sync { fn snapshot(&self) -> LoadSnapshot; }`
   - `#[async_trait] trait BuildRunner: Send + Sync { async fn start(&self, command: &str, cwd: &Path, log: &Path) -> Result<StartedBuild, PortError>; }` — runs `command` with `sh -c` in `cwd`, stdout and stderr appended to `log`; `cancel` ends the whole process tree and makes `done` resolve to `Cancelled`.
   - `#[async_trait] trait BuildStore: Send + Sync` with `insert_build(&BuildJob)`, `update_build(&BuildJob) -> bool`, `get_build(BuildJobId) -> Option<BuildJob>`, `list_builds(states: &[BuildState], limit: u32) -> Vec<BuildJob>` (newest `queued_at` first; all states when `states` is empty). All return `Result<_, PortError>`.
 
 - [ ] **Step 1: Write the failing tests**
 
-`crates/trd-core/tests/build.rs`:
+`crates/vett-core/tests/build.rs`:
 
 ```rust
 use std::path::PathBuf;
 
-use trd_core::build::{
+use vett_core::build::{
     Admission, BuildJob, BuildLimits, BuildPriority, BuildState, LoadSnapshot, next_admission,
     queue_order,
 };
-use trd_core::ids::BuildJobId;
-use trd_testkit::builders::ts;
+use vett_core::ids::BuildJobId;
+use vett_testkit::builders::ts;
 use uuid::Uuid;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -3413,12 +3413,12 @@ fn names_round_trip() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-core --test build`
-Expected: compile error — unresolved import `trd_core::build`.
+Run: `justrust test -p vett-core --test build`
+Expected: compile error — unresolved import `vett_core::build`.
 
 - [ ] **Step 3: Implement `build.rs`**
 
-`crates/trd-core/src/build.rs`:
+`crates/vett-core/src/build.rs`:
 
 ```rust
 //! Build jobs and the pure rules deciding which queued build may start.
@@ -3521,7 +3521,7 @@ pub struct BuildJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildOutcome {
     Exited(i32),
-    /// Killed by a signal trd did not send.
+    /// Killed by a signal vett did not send.
     Signalled(i32),
     /// Ended because `cancel` was called.
     Cancelled,
@@ -3575,7 +3575,7 @@ pub fn queue_order(jobs: &mut [BuildJob]) {
 }
 
 /// Which queued build may start now. The load and memory guards only hold builds back while
-/// another build runs: with nothing running the load is not trd's, and waiting would never end.
+/// another build runs: with nothing running the load is not vett's, and waiting would never end.
 #[allow(clippy::cast_precision_loss)] // CPU counts and byte counts are far below 2^52.
 pub fn next_admission(
     queued: &[BuildJob],
@@ -3618,7 +3618,7 @@ pub fn next_admission(
 
 - [ ] **Step 4: Add the ports**
 
-Append to `crates/trd-core/src/ports.rs` (imports: `crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild}`, `crate::ids::BuildJobId`):
+Append to `crates/vett-core/src/ports.rs` (imports: `crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild}`, `crate::ids::BuildJobId`):
 
 ```rust
 /// CPU count, load average and available memory of the machine.
@@ -3646,17 +3646,17 @@ pub trait BuildStore: Send + Sync {
 }
 ```
 
-Add `pub mod build;` to `crates/trd-core/src/lib.rs`.
+Add `pub mod build;` to `crates/vett-core/src/lib.rs`.
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-core`
+Run: `justrust test -p vett-core`
 Expected: PASS.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/trd-core
+git add crates/vett-core
 git commit -m "feat(core): build jobs, queue admission policy and build ports"
 ```
 
@@ -3665,31 +3665,31 @@ git commit -m "feat(core): build jobs, queue admission policy and build ports"
 ### Task 9: Local build runner and system load
 
 **Files:**
-- Create: `crates/adapters/trd-build/Cargo.toml`, `crates/adapters/trd-build/src/lib.rs`
-- Modify: workspace `Cargo.toml` (member, `trd-build` and `sysinfo` in `[workspace.dependencies]`)
-- Modify: `crates/adapters/trd-system/Cargo.toml`, `crates/adapters/trd-system/src/lib.rs` (`SysinfoLoad`)
-- Test: `crates/adapters/trd-build/tests/runner.rs`, unit test in `trd-system`
+- Create: `crates/adapters/vett-build/Cargo.toml`, `crates/adapters/vett-build/src/lib.rs`
+- Modify: workspace `Cargo.toml` (member, `vett-build` and `sysinfo` in `[workspace.dependencies]`)
+- Modify: `crates/adapters/vett-system/Cargo.toml`, `crates/adapters/vett-system/src/lib.rs` (`SysinfoLoad`)
+- Test: `crates/adapters/vett-build/tests/runner.rs`, unit test in `vett-system`
 
 **Interfaces:**
 - Consumes: `BuildRunner`, `SystemLoad`, `StartedBuild`, `BuildOutcome`, `LoadSnapshot` (Task 8).
-- Produces: `trd_build::LocalRunner` (`LocalRunner::new()`, `Default`; `impl BuildRunner`), `trd_build::KILL_GRACE: Duration = 5 s`; `trd_system::SysinfoLoad` (`SysinfoLoad::new()`; `impl SystemLoad`).
+- Produces: `vett_build::LocalRunner` (`LocalRunner::new()`, `Default`; `impl BuildRunner`), `vett_build::KILL_GRACE: Duration = 5 s`; `vett_system::SysinfoLoad` (`SysinfoLoad::new()`; `impl SystemLoad`).
 
 - [ ] **Step 1: Create the crate and write the failing tests**
 
-Workspace `Cargo.toml`: add `"crates/adapters/trd-build"` to `members`; under `[workspace.dependencies]` add `trd-build = { path = "crates/adapters/trd-build" }` and `sysinfo = { version = "0.40", default-features = false, features = ["system"] }`.
+Workspace `Cargo.toml`: add `"crates/adapters/vett-build"` to `members`; under `[workspace.dependencies]` add `vett-build = { path = "crates/adapters/vett-build" }` and `sysinfo = { version = "0.40", default-features = false, features = ["system"] }`.
 
-`crates/adapters/trd-build/Cargo.toml`:
+`crates/adapters/vett-build/Cargo.toml`:
 
 ```toml
 [package]
-name = "trd-build"
+name = "vett-build"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-trd-core.workspace = true
+vett-core.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 rustix.workspace = true
@@ -3702,15 +3702,15 @@ tempfile.workspace = true
 workspace = true
 ```
 
-`crates/adapters/trd-build/tests/runner.rs`:
+`crates/adapters/vett-build/tests/runner.rs`:
 
 ```rust
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use trd_build::LocalRunner;
-use trd_core::build::BuildOutcome;
-use trd_core::ports::BuildRunner;
+use vett_build::LocalRunner;
+use vett_core::build::BuildOutcome;
+use vett_core::ports::BuildRunner;
 
 async fn run(cmd: &str, dir: &Path) -> (BuildOutcome, Vec<u8>) {
     let log = dir.join("out.log");
@@ -3810,12 +3810,12 @@ async fn missing_directory_is_an_error() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-build`
-Expected: compile error — `trd_build::LocalRunner` does not exist (create `src/lib.rs` with just `//! Local build runner.` first so the crate builds).
+Run: `justrust test -p vett-build`
+Expected: compile error — `vett_build::LocalRunner` does not exist (create `src/lib.rs` with just `//! Local build runner.` first so the crate builds).
 
 - [ ] **Step 3: Implement `LocalRunner`**
 
-`crates/adapters/trd-build/src/lib.rs`:
+`crates/adapters/vett-build/src/lib.rs`:
 
 ```rust
 //! Runs build commands locally: `sh -c` in a new process group, output appended to a log file.
@@ -3831,9 +3831,9 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::sync::Notify;
-use trd_core::build::{BuildOutcome, StartedBuild};
-use trd_core::error::{PortError, PortErrorKind};
-use trd_core::ports::BuildRunner;
+use vett_core::build::{BuildOutcome, StartedBuild};
+use vett_core::error::{PortError, PortErrorKind};
+use vett_core::ports::BuildRunner;
 
 /// How long a cancelled build gets after SIGTERM before its group is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
@@ -3934,21 +3934,21 @@ If `rustix` in the workspace lacks `kill_process_group` under the `process` feat
 
 - [ ] **Step 4: Run the runner tests and confirm they pass**
 
-Run: `justrust test -p trd-build`
+Run: `justrust test -p vett-build`
 Expected: PASS (6 tests).
 
 - [ ] **Step 5: `SysinfoLoad`**
 
-Add to `crates/adapters/trd-system/Cargo.toml` `[dependencies]`: `sysinfo.workspace = true`.
+Add to `crates/adapters/vett-system/Cargo.toml` `[dependencies]`: `sysinfo.workspace = true`.
 
-Append to `crates/adapters/trd-system/src/lib.rs`:
+Append to `crates/adapters/vett-system/src/lib.rs`:
 
 ```rust
 use std::sync::Mutex;
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use trd_core::build::LoadSnapshot;
-use trd_core::ports::SystemLoad;
+use vett_core::build::LoadSnapshot;
+use vett_core::ports::SystemLoad;
 
 /// Live CPU count, 1-minute load average and available memory.
 pub struct SysinfoLoad {
@@ -4006,13 +4006,13 @@ If sysinfo 0.40 names the refresh-kind constructors differently (`new()` instead
 
 - [ ] **Step 6: Run and confirm**
 
-Run: `justrust test -p trd-system -p trd-build`
+Run: `justrust test -p vett-system -p vett-build`
 Expected: PASS. Then `cargo deny check` — expected: ok (sysinfo is MIT).
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/adapters/trd-build crates/adapters/trd-system
+git add Cargo.toml Cargo.lock crates/adapters/vett-build crates/adapters/vett-system
 git commit -m "feat(build): local runner in its own process group; sysinfo load"
 ```
 
@@ -4020,28 +4020,28 @@ git commit -m "feat(build): local runner in its own process group; sysinfo load"
 ### Task 10: Persist build jobs; fake runner and fake load
 
 **Files:**
-- Modify: `crates/adapters/trd-store-sqlite/src/lib.rs` (migration 3, `impl BuildStore`)
-- Modify: `crates/trd-testkit/src/fakes.rs` (`impl BuildStore for MemStore`, `FakeRunner`, `FakeLoad`), `crates/trd-testkit/src/builders.rs` (`build_job`), `crates/trd-testkit/src/contract.rs` (`build_store_contract`), `crates/trd-testkit/Cargo.toml` (`futures`)
-- Test: `crates/adapters/trd-store-sqlite/tests/store.rs`, `crates/trd-testkit/tests/mem_store.rs`, `crates/trd-testkit/tests/fake_runner.rs`
+- Modify: `crates/adapters/vett-store-sqlite/src/lib.rs` (migration 3, `impl BuildStore`)
+- Modify: `crates/vett-testkit/src/fakes.rs` (`impl BuildStore for MemStore`, `FakeRunner`, `FakeLoad`), `crates/vett-testkit/src/builders.rs` (`build_job`), `crates/vett-testkit/src/contract.rs` (`build_store_contract`), `crates/vett-testkit/Cargo.toml` (`futures`)
+- Test: `crates/adapters/vett-store-sqlite/tests/store.rs`, `crates/vett-testkit/tests/mem_store.rs`, `crates/vett-testkit/tests/fake_runner.rs`
 
 **Interfaces:**
 - Consumes: `BuildStore`, `BuildRunner`, `SystemLoad`, `BuildJob`, `BuildState`, `BuildOutcome`, `StartedBuild`, `LoadSnapshot` (Task 8).
 - Produces:
   - `impl BuildStore for SqliteStore` and `for MemStore`.
-  - `trd_testkit::builders::build_job(n: u128, command: &str, queued: &str) -> BuildJob` (state `Queued`, priority `Interactive`, cwd `/src/widget`, requested_by `octocat`, log `/logs/<n>.log`, no project or task).
-  - `trd_testkit::contract::build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Arc<S>)`.
+  - `vett_testkit::builders::build_job(n: u128, command: &str, queued: &str) -> BuildJob` (state `Queued`, priority `Interactive`, cwd `/src/widget`, requested_by `octocat`, log `/logs/<n>.log`, no project or task).
+  - `vett_testkit::contract::build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Arc<S>)`.
   - `FakeRunner` (`Default`): `started(&self) -> Vec<String>` (commands, in start order), `finish(&self, command: &str, outcome: BuildOutcome)` (resolves that build's `done`; panics if it is not running), `fail_next_start(&self, error: PortError)`. Its `cancel` resolves `done` with `BuildOutcome::Cancelled`.
   - `FakeLoad`: `FakeLoad::idle()` (16 CPUs, load 0.0, 64 GiB free), `set(&self, snapshot: LoadSnapshot)`.
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `crates/trd-testkit/src/builders.rs`:
+Append to `crates/vett-testkit/src/builders.rs`:
 
 ```rust
-pub fn build_job(n: u128, command: &str, queued: &str) -> trd_core::build::BuildJob {
-    use trd_core::build::{BuildJob, BuildPriority, BuildState};
+pub fn build_job(n: u128, command: &str, queued: &str) -> vett_core::build::BuildJob {
+    use vett_core::build::{BuildJob, BuildPriority, BuildState};
     BuildJob {
-        id: trd_core::ids::BuildJobId(Uuid::from_u128(n)),
+        id: vett_core::ids::BuildJobId(Uuid::from_u128(n)),
         project: None,
         task: None,
         command: command.to_string(),
@@ -4059,11 +4059,11 @@ pub fn build_job(n: u128, command: &str, queued: &str) -> trd_core::build::Build
 }
 ```
 
-Append to `crates/trd-testkit/src/contract.rs`:
+Append to `crates/vett-testkit/src/contract.rs`:
 
 ```rust
-use trd_core::build::{BuildPriority, BuildState};
-use trd_core::ports::BuildStore;
+use vett_core::build::{BuildPriority, BuildState};
+use vett_core::ports::BuildStore;
 
 use crate::builders::build_job;
 
@@ -4072,7 +4072,7 @@ pub async fn build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Ar
     let store = make();
     let mut a = build_job(1, "make a", "2026-11-26T12:00:00Z");
     a.project = Some(ProjectId(Uuid::from_u128(7)));
-    a.task = Some(trd_core::ids::TaskId(Uuid::from_u128(8)));
+    a.task = Some(vett_core::ids::TaskId(Uuid::from_u128(8)));
     a.priority = BuildPriority::Background;
     let b = build_job(2, "make b", "2026-11-26T12:00:01Z");
     let c = build_job(3, "make c", "2026-11-26T12:00:02Z");
@@ -4121,36 +4121,36 @@ pub async fn build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Ar
 }
 ```
 
-Append to `crates/trd-testkit/tests/mem_store.rs`:
+Append to `crates/vett-testkit/tests/mem_store.rs`:
 
 ```rust
 #[tokio::test]
 async fn mem_store_satisfies_build_store_contract() {
-    trd_testkit::contract::build_store_contract(|| Arc::new(MemStore::default())).await;
+    vett_testkit::contract::build_store_contract(|| Arc::new(MemStore::default())).await;
 }
 ```
 
-Append to `crates/adapters/trd-store-sqlite/tests/store.rs`:
+Append to `crates/adapters/vett-store-sqlite/tests/store.rs`:
 
 ```rust
 #[tokio::test]
 async fn sqlite_store_satisfies_build_store_contract() {
-    trd_testkit::contract::build_store_contract(|| {
+    vett_testkit::contract::build_store_contract(|| {
         Arc::new(SqliteStore::open_in_memory().unwrap())
     })
     .await;
 }
 ```
 
-`crates/trd-testkit/tests/fake_runner.rs`:
+`crates/vett-testkit/tests/fake_runner.rs`:
 
 ```rust
 use std::path::Path;
 
-use trd_core::build::{BuildOutcome, LoadSnapshot};
-use trd_core::error::PortError;
-use trd_core::ports::{BuildRunner, SystemLoad};
-use trd_testkit::fakes::{FakeLoad, FakeRunner};
+use vett_core::build::{BuildOutcome, LoadSnapshot};
+use vett_core::error::PortError;
+use vett_core::ports::{BuildRunner, SystemLoad};
+use vett_testkit::fakes::{FakeLoad, FakeRunner};
 
 #[tokio::test]
 async fn fake_runner_is_driven_by_the_test() {
@@ -4184,12 +4184,12 @@ fn fake_load_is_settable() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-testkit -p trd-store-sqlite`
+Run: `justrust test -p vett-testkit -p vett-store-sqlite`
 Expected: compile errors — `BuildStore` not implemented, no `FakeRunner`/`FakeLoad`.
 
 - [ ] **Step 3: SQLite**
 
-Add a third element to `MIGRATIONS` in `crates/adapters/trd-store-sqlite/src/lib.rs`:
+Add a third element to `MIGRATIONS` in `crates/adapters/vett-store-sqlite/src/lib.rs`:
 
 ```rust
     r"
@@ -4370,11 +4370,11 @@ impl BuildStore for SqliteStore {
 }
 ```
 
-Imports to add: `trd_core::build::{BuildJob, BuildPriority, BuildState}`, `trd_core::ids::BuildJobId`, `trd_core::ports::BuildStore`. `limit` is a `u32`, so formatting it into the SQL is injection-free.
+Imports to add: `vett_core::build::{BuildJob, BuildPriority, BuildState}`, `vett_core::ids::BuildJobId`, `vett_core::ports::BuildStore`. `limit` is a `u32`, so formatting it into the SQL is injection-free.
 
 - [ ] **Step 4: MemStore, FakeRunner, FakeLoad**
 
-Add `futures.workspace = true` to `[dependencies]` of `crates/trd-testkit/Cargo.toml`. In `crates/trd-testkit/src/fakes.rs`, add a field `builds: Mutex<Vec<BuildJob>>` to `MemStore`, and:
+Add `futures.workspace = true` to `[dependencies]` of `crates/vett-testkit/Cargo.toml`. In `crates/vett-testkit/src/fakes.rs`, add a field `builds: Mutex<Vec<BuildJob>>` to `MemStore`, and:
 
 ```rust
 #[async_trait]
@@ -4507,17 +4507,17 @@ impl SystemLoad for FakeLoad {
 }
 ```
 
-Imports: `std::sync::Arc`, `trd_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild}`, `trd_core::ids::BuildJobId`, `trd_core::ports::{BuildRunner, BuildStore, SystemLoad}`.
+Imports: `std::sync::Arc`, `vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild}`, `vett_core::ids::BuildJobId`, `vett_core::ports::{BuildRunner, BuildStore, SystemLoad}`.
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-testkit -p trd-store-sqlite`
+Run: `justrust test -p vett-testkit -p vett-store-sqlite`
 Expected: PASS — both stores pass all three store contracts; the fake runner test passes.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/adapters/trd-store-sqlite crates/trd-testkit
+git add crates/adapters/vett-store-sqlite crates/vett-testkit
 git commit -m "feat(store): persist build jobs; fake runner and load"
 ```
 
@@ -4526,9 +4526,9 @@ git commit -m "feat(store): persist build jobs; fake runner and load"
 ### Task 11: BuildService
 
 **Files:**
-- Create: `crates/trd-core/src/services/builds.rs`
-- Modify: `crates/trd-core/src/services/mod.rs` (`pub mod builds;`)
-- Test: `crates/trd-core/tests/builds.rs`
+- Create: `crates/vett-core/src/services/builds.rs`
+- Modify: `crates/vett-core/src/services/mod.rs` (`pub mod builds;`)
+- Test: `crates/vett-core/tests/builds.rs`
 
 **Interfaces:**
 - Consumes: everything from Task 8; `FakeRunner`, `FakeLoad`, `MemStore` as `BuildStore` (Task 10); `EventLog`.
@@ -4547,20 +4547,20 @@ git commit -m "feat(store): persist build jobs; fake runner and load"
 
 - [ ] **Step 1: Write the failing tests**
 
-`crates/trd-core/tests/builds.rs`:
+`crates/vett-core/tests/builds.rs`:
 
 ```rust
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use trd_core::build::{BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot};
-use trd_core::error::{CoreError, PortError};
-use trd_core::event::EventKind;
-use trd_core::ports::BuildStore;
-use trd_core::services::builds::{BuildService, NewBuild};
-use trd_core::services::events::EventLog;
-use trd_testkit::builders::build_job;
-use trd_testkit::fakes::{FakeLoad, FakeRunner, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_core::build::{BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot};
+use vett_core::error::{CoreError, PortError};
+use vett_core::event::EventKind;
+use vett_core::ports::BuildStore;
+use vett_core::services::builds::{BuildService, NewBuild};
+use vett_core::services::events::EventLog;
+use vett_testkit::builders::build_job;
+use vett_testkit::fakes::{FakeLoad, FakeRunner, FixedClock, MemStore, RecordingPublisher, SeqIds};
 
 struct H {
     store: Arc<MemStore>,
@@ -4797,12 +4797,12 @@ async fn resolve_by_prefix_and_reject_empty_commands() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-core --test builds`
-Expected: compile error — unresolved import `trd_core::services::builds`.
+Run: `justrust test -p vett-core --test builds`
+Expected: compile error — unresolved import `vett_core::services::builds`.
 
 - [ ] **Step 3: Implement `BuildService`**
 
-`crates/trd-core/src/services/builds.rs`:
+`crates/vett-core/src/services/builds.rs`:
 
 ```rust
 //! The machine-wide build queue: admits builds by priority and load, runs them through the
@@ -4886,7 +4886,7 @@ impl BuildService {
         if new.command.trim().is_empty() {
             return Err(CoreError::Invalid {
                 message: "the build command is empty".to_string(),
-                hint: Some("pass the command after `--`, e.g. `trd build run -- make`".to_string()),
+                hint: Some("pass the command after `--`, e.g. `vett build run -- make`".to_string()),
             });
         }
         let id = BuildJobId(self.ids.new_uuid());
@@ -5152,13 +5152,13 @@ impl BuildService {
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-core`
+Run: `justrust test -p vett-core`
 Expected: PASS (8 tests in `tests/builds.rs` plus everything earlier).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/trd-core
+git add crates/vett-core
 git commit -m "feat(core): BuildService queue with priorities, load guard, cancel and recovery"
 ```
 
@@ -5166,10 +5166,10 @@ git commit -m "feat(core): BuildService queue with priorities, load guard, cance
 ### Task 12: Builds in the daemon
 
 **Files:**
-- Modify: `crates/trd-daemon/Cargo.toml` (`trd-build`), `crates/trd-daemon/src/config.rs` (`[builds]`), `crates/trd-daemon/src/state.rs`, `crates/trd-daemon/src/run.rs`, `crates/trd-daemon/src/convert.rs`, `crates/trd-daemon/src/routes/mod.rs`, `crates/trd-daemon/src/routes/system.rs`
-- Create: `crates/trd-daemon/src/routes/builds.rs`
-- Modify: `crates/trd-api/src/routes.rs`, `crates/trd-api/src/dto.rs`, `crates/trd-api/src/lib.rs`
-- Test: `crates/trd-daemon/tests/api.rs`, unit tests in `config.rs` and `routes/builds.rs`
+- Modify: `crates/vett-daemon/Cargo.toml` (`vett-build`), `crates/vett-daemon/src/config.rs` (`[builds]`), `crates/vett-daemon/src/state.rs`, `crates/vett-daemon/src/run.rs`, `crates/vett-daemon/src/convert.rs`, `crates/vett-daemon/src/routes/mod.rs`, `crates/vett-daemon/src/routes/system.rs`
+- Create: `crates/vett-daemon/src/routes/builds.rs`
+- Modify: `crates/vett-api/src/routes.rs`, `crates/vett-api/src/dto.rs`, `crates/vett-api/src/lib.rs`
+- Test: `crates/vett-daemon/tests/api.rs`, unit tests in `config.rs` and `routes/builds.rs`
 
 **Interfaces:**
 - Consumes: `BuildService`, `NewBuild` (Task 11); `LocalRunner` (Task 9); `SysinfoLoad` (Task 9); `SqliteStore` as `BuildStore` (Task 10); fakes (Task 10).
@@ -5189,7 +5189,7 @@ git commit -m "feat(core): BuildService queue with priorities, load guard, cance
 
 - [ ] **Step 1: Write the failing tests**
 
-Config tests, appended to the `tests` module of `crates/trd-daemon/src/config.rs`:
+Config tests, appended to the `tests` module of `crates/vett-daemon/src/config.rs`:
 
 ```rust
     #[test]
@@ -5228,7 +5228,7 @@ Config tests, appended to the `tests` module of `crates/trd-daemon/src/config.rs
     }
 ```
 
-Unit tests at the bottom of `crates/trd-daemon/src/routes/builds.rs` (create the file with just these tests and an empty `decode_chunk` stub returning `(String::new(), 0)` so it compiles):
+Unit tests at the bottom of `crates/vett-daemon/src/routes/builds.rs` (create the file with just these tests and an empty `decode_chunk` stub returning `(String::new(), 0)` so it compiles):
 
 ```rust
 #[cfg(test)]
@@ -5264,7 +5264,7 @@ mod tests {
 }
 ```
 
-API tests: change `harness()` in `crates/trd-daemon/tests/api.rs` to build the new ports and expose the fakes:
+API tests: change `harness()` in `crates/vett-daemon/tests/api.rs` to build the new ports and expose the fakes:
 
 ```rust
 pub struct Harness {
@@ -5297,7 +5297,7 @@ pub fn harness() -> Harness {
     let mut config = Config::default();
     config.builds.max_concurrent = Some(1);
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
-    let app = trd_daemon::app(state.clone());
+    let app = vett_daemon::app(state.clone());
     Harness {
         _home: home,
         state,
@@ -5355,7 +5355,7 @@ async fn builds_queue_run_and_report() {
     assert_eq!(status_dto["builds_running"], 1);
     assert_eq!(status_dto["builds_queued"], 1);
 
-    h.runner.finish("make a", trd_core::build::BuildOutcome::Exited(3));
+    h.runner.finish("make a", vett_core::build::BuildOutcome::Exited(3));
     let done = wait_for_state(&h.app, &a_id, "failed").await;
     assert_eq!(done["exit_code"], 3);
     wait_for_state(&h.app, &b_id, "running").await;
@@ -5396,7 +5396,7 @@ async fn build_log_is_read_by_offset() {
     assert_eq!(chunk["finished"], false);
 
     wait_for_state(&h.app, &id, "running").await;
-    h.runner.finish("make a", trd_core::build::BuildOutcome::Exited(0));
+    h.runner.finish("make a", vett_core::build::BuildOutcome::Exited(0));
     wait_for_state(&h.app, &id, "succeeded").await;
     let (_, rest) = call(&h.app, "GET", &format!("/v1/builds/{id}/log?offset=9"), None).await;
     assert_eq!(rest["data"], "line two\n");
@@ -5434,10 +5434,10 @@ async fn build_requests_are_validated() {
 
 #[tokio::test]
 async fn builds_left_running_are_cancelled_on_startup() {
-    use trd_core::build::BuildState;
-    use trd_core::ports::BuildStore;
+    use vett_core::build::BuildState;
+    use vett_core::ports::BuildStore;
     let h = harness();
-    let mut leftover = trd_testkit::builders::build_job(500, "old", "2026-11-25T10:00:00Z");
+    let mut leftover = vett_testkit::builders::build_job(500, "old", "2026-11-25T10:00:00Z");
     leftover.state = BuildState::Running;
     h.store.insert_build(&leftover).await.unwrap();
 
@@ -5451,12 +5451,12 @@ async fn builds_left_running_are_cancelled_on_startup() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-daemon`
+Run: `justrust test -p vett-daemon`
 Expected: compile errors — no field `builds` on `Config`, no fields `builds`/`runner`/`load` on `Ports`.
 
 - [ ] **Step 3: Config**
 
-In `crates/trd-daemon/src/config.rs`, remove `Eq` from the derives of `Config` (keep `PartialEq`), add `pub builds: BuildsConfig,` to `Config`, and add:
+In `crates/vett-daemon/src/config.rs`, remove `Eq` from the derives of `Config` (keep `PartialEq`), add `pub builds: BuildsConfig,` to `Config`, and add:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5480,8 +5480,8 @@ impl Default for BuildsConfig {
 }
 
 impl BuildsConfig {
-    pub fn limits(&self, cpus: usize) -> Result<trd_core::build::BuildLimits, ConfigError> {
-        let mut limits = trd_core::build::BuildLimits::for_cpus(cpus);
+    pub fn limits(&self, cpus: usize) -> Result<vett_core::build::BuildLimits, ConfigError> {
+        let mut limits = vett_core::build::BuildLimits::for_cpus(cpus);
         if let Some(max) = self.max_concurrent {
             if max == 0 {
                 return Err(ConfigError("builds.max_concurrent must be at least 1".into()));
@@ -5537,7 +5537,7 @@ In `Config::load`, validate after parsing (the CPU count does not matter for val
 
 - [ ] **Step 4: API types**
 
-Append to `crates/trd-api/src/routes.rs`:
+Append to `crates/vett-api/src/routes.rs`:
 
 ```rust
 pub const BUILDS: &str = "/v1/builds";
@@ -5558,7 +5558,7 @@ pub fn build_log(key: &str) -> String {
 }
 ```
 
-Append to `crates/trd-api/src/dto.rs`:
+Append to `crates/vett-api/src/dto.rs`:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5655,13 +5655,13 @@ Add to `StatusDto`:
     pub builds_queued: usize,
 ```
 
-Re-export the new DTOs from `crates/trd-api/src/lib.rs`.
+Re-export the new DTOs from `crates/vett-api/src/lib.rs`.
 
 - [ ] **Step 5: State, startup and shutdown**
 
-Add `trd-build.workspace = true` to `crates/trd-daemon/Cargo.toml`.
+Add `vett-build.workspace = true` to `crates/vett-daemon/Cargo.toml`.
 
-In `crates/trd-daemon/src/state.rs`:
+In `crates/vett-daemon/src/state.rs`:
 - `Ports` gains `pub builds: Arc<dyn BuildStore>, pub runner: Arc<dyn BuildRunner>, pub load: Arc<dyn SystemLoad>,`;
 - `Inner` gains `pub builds: Arc<BuildService>,`;
 - `AppState::new` returns `anyhow::Result<Self>`; before building `Inner`:
@@ -5731,7 +5731,7 @@ and ends with `Ok(Self(Arc::new(Inner { …, builds, … })))`. Add:
             tracing::warn!(%e, "cancelling builds failed");
         }
         let deadline =
-            tokio::time::Instant::now() + trd_build::KILL_GRACE + std::time::Duration::from_secs(2);
+            tokio::time::Instant::now() + vett_build::KILL_GRACE + std::time::Duration::from_secs(2);
         while self.builds.running_count().await > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -5740,7 +5740,7 @@ and ends with `Ok(Self(Arc::new(Inner { …, builds, … })))`. Add:
 
 `CoreError` converts into `anyhow::Error` through `std::error::Error` (it derives `thiserror::Error`), so `?` on `recover()` works.
 
-In `crates/trd-daemon/src/run.rs`:
+In `crates/vett-daemon/src/run.rs`:
 - create the build log dir with the others: add `&paths.log_dir().join("builds")` to the `for dir in [...]` list;
 - build the ports:
 
@@ -5750,8 +5750,8 @@ In `crates/trd-daemon/src/run.rs`:
         store: store.clone(),
         tasks: store.clone(),
         builds: store,
-        runner: Arc::new(trd_build::LocalRunner::new()),
-        load: Arc::new(trd_system::SysinfoLoad::new()),
+        runner: Arc::new(vett_build::LocalRunner::new()),
+        load: Arc::new(vett_system::SysinfoLoad::new()),
         forge: Arc::new(GhForge::new(config.tools.gh.clone())),
         vcs: Arc::new(GitVcs::new(config.tools.git.clone())),
         clock: Arc::new(SystemClock),
@@ -5773,16 +5773,16 @@ In `crates/trd-daemon/src/run.rs`:
 
 - [ ] **Step 6: Routes and conversion**
 
-Append to `crates/trd-daemon/src/convert.rs`:
+Append to `crates/vett-daemon/src/convert.rs`:
 
 ```rust
 pub fn build(
-    j: &trd_core::build::BuildJob,
+    j: &vett_core::build::BuildJob,
     project: Option<&str>,
     waiting: Option<&str>,
-) -> trd_api::BuildDto {
+) -> vett_api::BuildDto {
     let id = j.id.to_string();
-    trd_api::BuildDto {
+    vett_api::BuildDto {
         short_id: id.chars().take(8).collect(),
         id,
         project: project.map(str::to_string),
@@ -5798,14 +5798,14 @@ pub fn build(
         exit_code: j.exit_code,
         reason: j.reason.clone(),
         log: j.log.display().to_string(),
-        waiting: (j.state == trd_core::build::BuildState::Queued)
+        waiting: (j.state == vett_core::build::BuildState::Queued)
             .then(|| waiting.map(str::to_string))
             .flatten(),
     }
 }
 ```
 
-Replace the stub `crates/trd-daemon/src/routes/builds.rs` with (keeping the `tests` module from Step 1 at the bottom):
+Replace the stub `crates/vett-daemon/src/routes/builds.rs` with (keeping the `tests` module from Step 1 at the bottom):
 
 ```rust
 use std::collections::HashMap;
@@ -5815,12 +5815,12 @@ use std::path::{Path, PathBuf};
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use trd_api::{
+use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, SubmitBuildReq,
 };
-use trd_core::build::{BuildJob, BuildPriority, BuildState};
-use trd_core::ids::{ProjectId, TaskId};
-use trd_core::services::builds::NewBuild;
+use vett_core::build::{BuildJob, BuildPriority, BuildState};
+use vett_core::ids::{ProjectId, TaskId};
+use vett_core::services::builds::NewBuild;
 
 use crate::convert;
 use crate::error::ApiError;
@@ -6007,7 +6007,7 @@ async fn dtos(s: &AppState, jobs: &[BuildJob]) -> Result<Vec<BuildDto>, ApiError
 
 If `ApiError::internal` does not exist, use the M1 constructor for internal errors (the route files use `ApiError::usage`, `::invalid`, `::not_found`; add `internal` next to them if missing, mapping to `ErrorCode::Internal`).
 
-In `crates/trd-daemon/src/routes/mod.rs` add `mod builds;` and the routes:
+In `crates/vett-daemon/src/routes/mod.rs` add `mod builds;` and the routes:
 
 ```rust
         .route(routes::BUILDS, get(builds::list).post(builds::submit))
@@ -6016,7 +6016,7 @@ In `crates/trd-daemon/src/routes/mod.rs` add `mod builds;` and the routes:
         .route(routes::BUILD_LOG, get(builds::log))
 ```
 
-In `crates/trd-daemon/src/routes/system.rs`, fill the new `StatusDto` fields:
+In `crates/vett-daemon/src/routes/system.rs`, fill the new `StatusDto` fields:
 
 ```rust
         builds_running: s.builds.running_count().await,
@@ -6025,56 +6025,56 @@ In `crates/trd-daemon/src/routes/system.rs`, fill the new `StatusDto` fields:
 
 - [ ] **Step 7: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-daemon -p trd-api`
+Run: `justrust test -p vett-daemon -p vett-api`
 Expected: PASS — config, `decode_chunk` and the four new API tests, plus every M1 test.
 
-Run: `justrust test -p trd-cli`
+Run: `justrust test -p vett-cli`
 Expected: PASS — the e2e suite still starts real daemons (now with `LocalRunner` and `SysinfoLoad`).
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/trd-api crates/trd-daemon
+git add crates/vett-api crates/vett-daemon
 git commit -m "feat(daemon): build queue API, startup recovery and graceful stop"
 ```
 
 ---
-### Task 13: `trd build` commands
+### Task 13: `vett build` commands
 
 **Files:**
-- Modify: `crates/trd-api/src/error.rs` (`BuildFailed`, `Interrupted`)
-- Modify: `crates/trd-cli/src/cli.rs`, `crates/trd-cli/src/commands/mod.rs`, `crates/trd-cli/src/output.rs`, `crates/trd-cli/src/commands/daemon.rs` (`STOP_WAIT`)
-- Create: `crates/trd-cli/src/commands/build.rs`
-- Modify: `crates/trd-cli/Cargo.toml` (dev-dependency `jiff`)
-- Test: `crates/trd-api/tests/api.rs`, `crates/trd-cli/src/commands/build.rs` (unit), `crates/trd-cli/tests/e2e.rs`
+- Modify: `crates/vett-api/src/error.rs` (`BuildFailed`, `Interrupted`)
+- Modify: `crates/vett-cli/src/cli.rs`, `crates/vett-cli/src/commands/mod.rs`, `crates/vett-cli/src/output.rs`, `crates/vett-cli/src/commands/daemon.rs` (`STOP_WAIT`)
+- Create: `crates/vett-cli/src/commands/build.rs`
+- Modify: `crates/vett-cli/Cargo.toml` (dev-dependency `jiff`)
+- Test: `crates/vett-api/tests/api.rs`, `crates/vett-cli/src/commands/build.rs` (unit), `crates/vett-cli/tests/e2e.rs`
 
 **Interfaces:**
 - Consumes: build routes and DTOs (Task 12); `Client::{get_query, post}`.
 - Produces:
   - `ErrorCode::BuildFailed` (`build_failed`, exit 10, HTTP 422) and `ErrorCode::Interrupted` (`interrupted`, exit 130, HTTP 400); `ErrorCode::ALL: [ErrorCode; 14]`.
   - CLI:
-    - `trd build run [--priority interactive|workflow|background] [--detach] -- <COMMAND>...` — one argument is used as a shell command line as-is (`trd build run -- 'make && make test'`); several are shell-quoted and joined. Runs in the current directory. Priority defaults to `workflow` when `TRD_SESSION_ID` is set, else `interactive`; `requested_by` is `agent:<TRD_SESSION_ID>` when set. Streams the log to stdout (not with `--json`), prints why it waits on stderr, exits 0 on success, 10 when the build fails or is cancelled elsewhere, 130 after Ctrl-C (which cancels the build). With `--json`: the finished build as one document, or an error envelope (`build_failed` / `interrupted`). `--detach`: prints the queued build and returns.
-    - `trd build list [--all]` — queued and running builds (all recent ones with `--all`).
-    - `trd build log <BUILD> [--follow]` — prints the log so far; `--follow` keeps going until the build ends.
-    - `trd build cancel <BUILD>`.
+    - `vett build run [--priority interactive|workflow|background] [--detach] -- <COMMAND>...` — one argument is used as a shell command line as-is (`vett build run -- 'make && make test'`); several are shell-quoted and joined. Runs in the current directory. Priority defaults to `workflow` when `VETT_SESSION_ID` is set, else `interactive`; `requested_by` is `agent:<VETT_SESSION_ID>` when set. Streams the log to stdout (not with `--json`), prints why it waits on stderr, exits 0 on success, 10 when the build fails or is cancelled elsewhere, 130 after Ctrl-C (which cancels the build). With `--json`: the finished build as one document, or an error envelope (`build_failed` / `interrupted`). `--detach`: prints the queued build and returns.
+    - `vett build list [--all]` — queued and running builds (all recent ones with `--all`).
+    - `vett build log <BUILD> [--follow]` — prints the log so far; `--follow` keeps going until the build ends.
+    - `vett build cancel <BUILD>`.
     - `<BUILD>` is an id or a unique prefix of at least 4 characters (the 8-character `short_id` works).
   - `fn shell_join(args: &[String]) -> String` (in `commands/build.rs`).
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `crates/trd-api/tests/api.rs`:
+Append to `crates/vett-api/tests/api.rs`:
 
 ```rust
 #[test]
 fn build_outcome_codes_have_their_own_exit_codes() {
-    assert_eq!(trd_api::ErrorCode::BuildFailed.exit_code(), 10);
-    assert_eq!(trd_api::ErrorCode::Interrupted.exit_code(), 130);
-    assert_eq!(trd_api::ErrorCode::BuildFailed.as_str(), "build_failed");
-    assert_eq!(trd_api::ErrorCode::ALL.len(), 14);
+    assert_eq!(vett_api::ErrorCode::BuildFailed.exit_code(), 10);
+    assert_eq!(vett_api::ErrorCode::Interrupted.exit_code(), 130);
+    assert_eq!(vett_api::ErrorCode::BuildFailed.as_str(), "build_failed");
+    assert_eq!(vett_api::ErrorCode::ALL.len(), 14);
 }
 ```
 
-Unit tests at the bottom of `crates/trd-cli/src/commands/build.rs` (create the file with a stub `pub fn shell_join(_: &[String]) -> String { String::new() }` and these tests):
+Unit tests at the bottom of `crates/vett-cli/src/commands/build.rs` (create the file with a stub `pub fn shell_join(_: &[String]) -> String { String::new() }` and these tests):
 
 ```rust
 #[cfg(test)]
@@ -6101,7 +6101,7 @@ mod tests {
 }
 ```
 
-Append to `crates/trd-cli/tests/e2e.rs` (add `jiff.workspace = true` to `[dev-dependencies]` of `crates/trd-cli/Cargo.toml`):
+Append to `crates/vett-cli/tests/e2e.rs` (add `jiff.workspace = true` to `[dev-dependencies]` of `crates/vett-cli/Cargo.toml`):
 
 ```rust
 impl Env {
@@ -6132,7 +6132,7 @@ fn build_run_streams_output_and_reports_failure() {
     assert_eq!(code, 10, "{body}");
     assert_eq!(body["error"]["code"], "build_failed");
     assert!(body["error"]["message"].as_str().unwrap().contains("exit code 3"), "{body}");
-    assert!(body["error"]["hint"].as_str().unwrap().contains("trd build log"), "{body}");
+    assert!(body["error"]["hint"].as_str().unwrap().contains("vett build log"), "{body}");
 
     let (code, ok) = env.json(&["build", "run", "--", "true"]);
     assert_eq!(code, 0, "{ok}");
@@ -6200,7 +6200,7 @@ fn ctrl_c_cancels_the_build() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        assert!(started.elapsed() < Duration::from_secs(15), "trd did not exit");
+        assert!(started.elapsed() < Duration::from_secs(15), "vett did not exit");
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(130));
@@ -6235,16 +6235,16 @@ fn build_cancel_and_unknown_ids() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-api -p trd-cli`
+Run: `justrust test -p vett-api -p vett-cli`
 Expected: compile errors — no variants `BuildFailed`/`Interrupted`, no `build` subcommand.
 
 - [ ] **Step 3: Error codes**
 
-In `crates/trd-api/src/error.rs`: add the variants `BuildFailed` and `Interrupted` before `Unknown`; extend `ALL` to `[ErrorCode; 14]` with both; `as_str`: `"build_failed"`, `"interrupted"`; `exit_code`: `Self::BuildFailed => 10`, `Self::Interrupted => 130`; `http_status`: `Self::BuildFailed => 422`, `Self::Interrupted => 400`. The daemon never sends these; they exist so the CLI can report a build's own outcome through the normal error path.
+In `crates/vett-api/src/error.rs`: add the variants `BuildFailed` and `Interrupted` before `Unknown`; extend `ALL` to `[ErrorCode; 14]` with both; `as_str`: `"build_failed"`, `"interrupted"`; `exit_code`: `Self::BuildFailed => 10`, `Self::Interrupted => 130`; `http_status`: `Self::BuildFailed => 422`, `Self::Interrupted => 400`. The daemon never sends these; they exist so the CLI can report a build's own outcome through the normal error path.
 
 - [ ] **Step 4: CLI definition**
 
-In `crates/trd-cli/src/cli.rs`, add to `Command`:
+In `crates/vett-cli/src/cli.rs`, add to `Command`:
 
 ```rust
     /// Run builds through the machine-wide build queue
@@ -6284,7 +6284,7 @@ pub enum BuildCommand {
 
 #[derive(Debug, Args)]
 pub struct BuildRunArgs {
-    /// Default: workflow inside an agent session (TRD_SESSION_ID set), else interactive
+    /// Default: workflow inside an agent session (VETT_SESSION_ID set), else interactive
     #[arg(long, value_enum)]
     pub priority: Option<BuildPriorityArg>,
     /// Queue the build and return without waiting
@@ -6315,12 +6315,12 @@ impl BuildPriorityArg {
 
 - [ ] **Step 5: The command**
 
-`crates/trd-cli/src/commands/build.rs` (keep the `tests` module from Step 1):
+`crates/vett-cli/src/commands/build.rs` (keep the `tests` module from Step 1):
 
 ```rust
 use std::time::Duration;
 
-use trd_api::{
+use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
     SubmitBuildReq, routes,
 };
@@ -6381,7 +6381,7 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
 }
 
 async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
-    let session = std::env::var("TRD_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let session = std::env::var("VETT_SESSION_ID").ok().filter(|s| !s.is_empty());
     let priority = args.priority.map_or_else(
         || if session.is_some() { "workflow" } else { "interactive" },
         |p| p.as_str(),
@@ -6426,7 +6426,7 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
         if chunk.state == "queued" {
             let now: BuildDto = ctx.client.get(&routes::build(&job.id)).await?;
             if now.waiting.is_some() && now.waiting != said_waiting {
-                eprintln!("trd: build {} is waiting: {}", job.short_id, now.waiting.as_deref().unwrap_or(""));
+                eprintln!("vett: build {} is waiting: {}", job.short_id, now.waiting.as_deref().unwrap_or(""));
                 said_waiting = now.waiting;
             }
         }
@@ -6475,7 +6475,7 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
                 ErrorCode::BuildFailed,
                 format!("build {} {what}", done.short_id),
             )
-            .with_hint(format!("see the output with `trd build log {}`", done.short_id)))
+            .with_hint(format!("see the output with `vett build log {}`", done.short_id)))
         }
     }
 }
@@ -6510,9 +6510,9 @@ pub fn shell_join(args: &[String]) -> String {
 
 `ErrorBody::with_hint` takes `impl Into<String>` in M1; if it takes `&str`, pass `&format!(…)`. If `?` on a `ClientError` does not convert to `ErrorBody` inside `next_chunk`, use the same conversion the other commands use.
 
-Register in `crates/trd-cli/src/commands/mod.rs`: `mod build;` and `Command::Build { command } => build::run(&ctx, command).await,`.
+Register in `crates/vett-cli/src/commands/mod.rs`: `mod build;` and `Command::Build { command } => build::run(&ctx, command).await,`.
 
-Append to `crates/trd-cli/src/output.rs`:
+Append to `crates/vett-cli/src/output.rs`:
 
 ```rust
 /// Writes text to stdout as-is (no newline added). A closed pipe is a quiet success.
@@ -6527,7 +6527,7 @@ pub fn emit_raw(text: &str) {
     }
 }
 
-pub fn builds(json: bool, builds: &[trd_api::BuildDto]) {
+pub fn builds(json: bool, builds: &[vett_api::BuildDto]) {
     if json {
         return print_json(builds);
     }
@@ -6555,44 +6555,44 @@ pub fn builds(json: bool, builds: &[trd_api::BuildDto]) {
 }
 ```
 
-In `crates/trd-cli/src/commands/daemon.rs`, raise `STOP_WAIT` to 10 seconds: the daemon now gives running builds up to 7 seconds to stop before it exits. Update its doc comment to say so.
+In `crates/vett-cli/src/commands/daemon.rs`, raise `STOP_WAIT` to 10 seconds: the daemon now gives running builds up to 7 seconds to stop before it exits. Update its doc comment to say so.
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-api -p trd-cli`
+Run: `justrust test -p vett-api -p vett-cli`
 Expected: PASS, including the four new e2e tests.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/trd-api crates/trd-cli
-git commit -m "feat(cli): trd build run, list, log and cancel"
+git add crates/vett-api crates/vett-cli
+git commit -m "feat(cli): vett build run, list, log and cancel"
 ```
 
 ---
 
 ### Task 14: Version handshake
 
-An upgraded `trd` binary must not keep talking to an old daemon forever (spec §6.1).
+An upgraded `vett` binary must not keep talking to an old daemon forever (spec §6.1).
 
 **Files:**
-- Modify: `crates/trd-daemon/src/routes/mod.rs` (response header)
-- Modify: `crates/trd-client/src/lib.rs` (remember the daemon's version)
-- Create: `crates/trd-cli/src/version.rs`
-- Modify: `crates/trd-cli/src/main.rs` (`mod version;`), `crates/trd-cli/src/commands/mod.rs` (call it after each command)
-- Test: `crates/trd-daemon/tests/api.rs`, `crates/trd-cli/src/version.rs` (unit)
+- Modify: `crates/vett-daemon/src/routes/mod.rs` (response header)
+- Modify: `crates/vett-client/src/lib.rs` (remember the daemon's version)
+- Create: `crates/vett-cli/src/version.rs`
+- Modify: `crates/vett-cli/src/main.rs` (`mod version;`), `crates/vett-cli/src/commands/mod.rs` (call it after each command)
+- Test: `crates/vett-daemon/tests/api.rs`, `crates/vett-cli/src/version.rs` (unit)
 
 **Interfaces:**
-- Consumes: `trd_api::VERSION`, `StatusDto.builds_running/builds_queued` (Task 12), `routes::SHUTDOWN`.
+- Consumes: `vett_api::VERSION`, `StatusDto.builds_running/builds_queued` (Task 12), `routes::SHUTDOWN`.
 - Produces:
-  - Every daemon response carries `x-trd-version: <daemon version>`.
+  - Every daemon response carries `x-vett-version: <daemon version>`.
   - `Client::daemon_version(&self) -> Option<String>` — the version from the last response (shared by clones of the client).
-  - `trd_cli::version::{VersionAction, decide}`: `decide(daemon: Option<&str>, ours: &str, busy: bool) -> VersionAction` with `VersionAction::{Nothing, Restart, Warn}`.
+  - `vett_cli::version::{VersionAction, decide}`: `decide(daemon: Option<&str>, ours: &str, busy: bool) -> VersionAction` with `VersionAction::{Nothing, Restart, Warn}`.
   - After every command except `daemon …`, if the daemon's version differs from the CLI's: when no build is queued or running, the CLI stops the daemon (the next command autostarts the new one) and says so on stderr; otherwise it warns on stderr. Nothing is written to stdout and the exit code is unchanged.
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `crates/trd-daemon/tests/api.rs`:
+Append to `crates/vett-daemon/tests/api.rs`:
 
 ```rust
 #[tokio::test]
@@ -6602,18 +6602,18 @@ async fn responses_carry_the_daemon_version() {
         let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
         let resp = h.app.clone().oneshot(req).await.unwrap();
         assert_eq!(
-            resp.headers().get("x-trd-version").unwrap(),
-            trd_api::VERSION,
+            resp.headers().get("x-vett-version").unwrap(),
+            vett_api::VERSION,
             "{uri}"
         );
     }
 }
 ```
 
-`crates/trd-cli/src/version.rs`:
+`crates/vett-cli/src/version.rs`:
 
 ```rust
-//! Replaces a daemon left running by an older (or newer) trd binary.
+//! Replaces a daemon left running by an older (or newer) vett binary.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionAction {
@@ -6643,19 +6643,19 @@ mod tests {
 }
 ```
 
-Add `mod version;` to `crates/trd-cli/src/main.rs`.
+Add `mod version;` to `crates/vett-cli/src/main.rs`.
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `justrust test -p trd-daemon --test api responses_carry_the_daemon_version`
+Run: `justrust test -p vett-daemon --test api responses_carry_the_daemon_version`
 Expected: FAIL — header missing.
 
-Run: `justrust test -p trd-cli version`
+Run: `justrust test -p vett-cli version`
 Expected: FAIL — `decide` returns `Nothing` for a mismatch.
 
 - [ ] **Step 3: Header on every response**
 
-In `crates/trd-daemon/src/routes/mod.rs`, add before `.with_state(state)` in `app`:
+In `crates/vett-daemon/src/routes/mod.rs`, add before `.with_state(state)` in `app`:
 
 ```rust
         .layer(axum::middleware::map_response(add_version_header))
@@ -6666,18 +6666,18 @@ and:
 ```rust
 async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
     response.headers_mut().insert(
-        "x-trd-version",
-        axum::http::HeaderValue::from_static(trd_api::VERSION),
+        "x-vett-version",
+        axum::http::HeaderValue::from_static(vett_api::VERSION),
     );
     response
 }
 ```
 
-`.layer` placed after `.fallback(...)` wraps the fallbacks too, which the test checks. `trd_api::VERSION` must be a `&'static str` const (it is `env!("CARGO_PKG_VERSION")` in M1).
+`.layer` placed after `.fallback(...)` wraps the fallbacks too, which the test checks. `vett_api::VERSION` must be a `&'static str` const (it is `env!("CARGO_PKG_VERSION")` in M1).
 
 - [ ] **Step 4: Client remembers the version**
 
-In `crates/trd-client/src/lib.rs`, add a field `daemon_version: Arc<std::sync::Mutex<Option<String>>>` to `Client` (initialized empty in `Client::new`; clones share it). In `send`, after `send_request` succeeds:
+In `crates/vett-client/src/lib.rs`, add a field `daemon_version: Arc<std::sync::Mutex<Option<String>>>` to `Client` (initialized empty in `Client::new`; clones share it). In `send`, after `send_request` succeeds:
 
 ```rust
         let response = sender
@@ -6686,7 +6686,7 @@ In `crates/trd-client/src/lib.rs`, add a field `daemon_version: Arc<std::sync::M
             .map_err(|e| self.unavailable(e))?;
         if let Some(v) = response
             .headers()
-            .get("x-trd-version")
+            .get("x-vett-version")
             .and_then(|v| v.to_str().ok())
         {
             *self
@@ -6711,10 +6711,10 @@ and the accessor:
 
 - [ ] **Step 5: Decide and act**
 
-Replace the stub `decide` in `crates/trd-cli/src/version.rs` and add `check`:
+Replace the stub `decide` in `crates/vett-cli/src/version.rs` and add `check`:
 
 ```rust
-use trd_api::{StatusDto, VERSION, routes};
+use vett_api::{StatusDto, VERSION, routes};
 
 use crate::ctx::Ctx;
 
@@ -6753,13 +6753,13 @@ pub async fn check(ctx: &Ctx) {
                 .is_ok()
             {
                 eprintln!(
-                    "trd: stopped the daemon from trd {theirs}; the next command starts trd {VERSION}"
+                    "vett: stopped the daemon from vett {theirs}; the next command starts vett {VERSION}"
                 );
             }
         }
         VersionAction::Warn => eprintln!(
-            "trd: the daemon is from trd {theirs} (this is {VERSION}); it will be replaced \
-             once no builds are queued or running, or stop it with `trd daemon stop`"
+            "vett: the daemon is from vett {theirs} (this is {VERSION}); it will be replaced \
+             once no builds are queued or running, or stop it with `vett daemon stop`"
         ),
     }
 }
@@ -6767,7 +6767,7 @@ pub async fn check(ctx: &Ctx) {
 
 The shutdown endpoint answers `202` with an empty body; if `post_empty::<Value>` fails to decode that, use whatever `daemon stop` uses for the same request (it calls `post_empty::<serde_json::Value>(routes::SHUTDOWN)` in M1, so this matches).
 
-In `crates/trd-cli/src/commands/mod.rs`, change `dispatch`:
+In `crates/vett-cli/src/commands/mod.rs`, change `dispatch`:
 
 ```rust
 pub async fn dispatch(cli: Cli) -> CmdResult {
@@ -6785,7 +6785,7 @@ pub async fn dispatch(cli: Cli) -> CmdResult {
 
 - [ ] **Step 6: Run the tests and confirm they pass**
 
-Run: `justrust test -p trd-daemon -p trd-client -p trd-cli`
+Run: `justrust test -p vett-daemon -p vett-client -p vett-cli`
 Expected: PASS. The e2e suite runs CLI and daemon from the same build, so versions match and nothing extra is printed.
 
 - [ ] **Step 7: Full verification and commit**
@@ -6798,8 +6798,8 @@ Run: `cargo fmt --all --check && cargo deny check`
 Expected: clean.
 
 ```bash
-git add crates/trd-daemon crates/trd-client crates/trd-cli
-git commit -m "feat: version handshake; replace an idle daemon from another trd version"
+git add crates/vett-daemon crates/vett-client crates/vett-cli
+git commit -m "feat: version handshake; replace an idle daemon from another vett version"
 ```
 
 ---
@@ -6807,5 +6807,5 @@ git commit -m "feat: version handshake; replace an idle daemon from another trd 
 ## Not in this plan
 
 - **M2b** (notifications) and **M2c** (agents, sessions, MCP bridge, messages, notes, owned-path scope warnings) get their own plans once this one lands. `TaskOwner::Agent`, the `workflow` build priority and `requested_by = agent:<session>` are already in place for them.
-- **Remaining M1 carry-forward items**, deferred to M9 (polish) because none blocks M2: git discovery under the project register lock (a throughput issue, not a correctness one), `daemon.log` rotation, autostart using `process_group(0)` instead of `setsid`, `trd project remove .` not canonicalizing, the `gh` "authentication" substring precedence, CI without an MSRV job and with unpinned release actions, and the unverified repository URL in `Cargo.toml`.
+- **Remaining M1 carry-forward items**, deferred to M9 (polish) because none blocks M2: git discovery under the project register lock (a throughput issue, not a correctness one), `daemon.log` rotation, autostart using `process_group(0)` instead of `setsid`, `vett project remove .` not canonicalizing, the `gh` "authentication" substring precedence, CI without an MSRV job and with unpinned release actions, and the unverified repository URL in `Cargo.toml`.
 - **SSE for build logs** (see "Spec refinements"): the TUI (M4) can add it next to the offset endpoint.

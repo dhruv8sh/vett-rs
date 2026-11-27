@@ -1,0 +1,190 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, State};
+use vett_api::{
+    AbandonTaskReq, CreateTaskReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchedReq,
+    TaskQuery,
+};
+use vett_core::ids::ProjectId;
+use vett_core::project::{ParseSlugError, Project, RepoSlug};
+use vett_core::services::tasks::{Launch, NewTask};
+use vett_core::settings::{AgentClass, ProfileOverride};
+use vett_core::task::{Task, TaskKind};
+
+use super::not_a_project;
+use crate::convert;
+use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiQuery};
+use crate::state::AppState;
+
+pub async fn list(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+) -> Result<Json<Vec<TaskDto>>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let tasks = s.tasks.list(project).await?;
+    dtos(&s, &tasks).await.map(Json)
+}
+
+pub async fn create(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CreateTaskReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
+    let kind = match req.kind.as_deref() {
+        None => TaskKind::default(),
+        Some(k) => TaskKind::parse(k).ok_or_else(|| {
+            ApiError::invalid(format!(
+                "unknown task kind `{k}`; use dev, review, triage or custom"
+            ))
+        })?,
+    };
+    let task = s
+        .tasks
+        .create(NewTask {
+            project: project.id,
+            name: req.name,
+            kind,
+            base: req.base,
+            owned_paths: req.owned_paths,
+        })
+        .await?;
+    Ok(Json(convert::task(&task, Some(&project))))
+}
+
+/// Asks the agent for a new task's base branch. Creates nothing.
+pub async fn suggest_base(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<SuggestBaseReq>,
+) -> Result<Json<SuggestBaseDto>, ApiError> {
+    let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
+    let issue = match req.issue {
+        Some(i) if i.repo.is_empty() => Some((project.repo.clone(), i.number)),
+        Some(i) => {
+            let repo: RepoSlug = i
+                .repo
+                .parse()
+                .map_err(|e: ParseSlugError| ApiError::invalid(format!("issue repository: {e}")))?;
+            Some((repo, i.number))
+        }
+        None => None,
+    };
+    // The project's helper profile with this request's overrides, checked first.
+    let over = ProfileOverride {
+        agent: req.agent,
+        model: req.model,
+        effort: req.effort,
+    };
+    let profile = s
+        .settings
+        .profile(Some(project.id), AgentClass::Helper)
+        .await?
+        .with(AgentClass::Helper, &over)
+        .map_err(ApiError::invalid)?;
+    // Before gathering anything: without an agent there is nothing to ask.
+    let advisor = s.agent.advisor()?;
+    let (_, ctx) = s.base.context(project.id, issue).await?;
+    let suggestion = s.base.suggest(advisor.as_ref(), &ctx, &profile).await?;
+    Ok(Json(SuggestBaseDto {
+        base: suggestion.base,
+        reason: suggestion.reason,
+        default_branch: ctx.default_branch,
+    }))
+}
+
+/// `project` (a selector), else the project containing `cwd`.
+pub(crate) async fn target_project(
+    s: &AppState,
+    project: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<Project, ApiError> {
+    match (project, cwd) {
+        (Some(selector), _) => super::reviews::find_project(s, selector).await,
+        (None, Some(cwd)) => s
+            .projects
+            .resolve_current(Path::new(cwd))
+            .await
+            .map_err(|e| not_a_project(ApiError::from(e))),
+        (None, None) => Err(ApiError::usage(
+            "pass `project`, or a `cwd` inside a registered repository",
+        )),
+    }
+}
+
+pub async fn show(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    one(&s, &task).await.map(Json)
+}
+
+pub async fn abandon(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<AbandonTaskReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s
+        .tasks
+        .abandon(task.id, req.remove_worktree, req.force)
+        .await?;
+    one(&s, &task).await.map(Json)
+}
+
+/// Records a launched Claude Code session (`task.launched`); the client opened the window.
+pub async fn launched(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<TaskLaunchedReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s
+        .tasks
+        .record_launch(
+            task.id,
+            Launch {
+                mode: req.mode,
+                effort: req.effort,
+                terminal: req.terminal,
+            },
+        )
+        .await?;
+    one(&s, &task).await.map(Json)
+}
+
+pub(crate) async fn project_filter(
+    s: &AppState,
+    selector: Option<&str>,
+) -> Result<Option<ProjectId>, ApiError> {
+    match selector {
+        Some(sel) => Ok(Some(s.projects.find(sel).await?.id)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn one(s: &AppState, task: &Task) -> Result<TaskDto, ApiError> {
+    Ok(dtos(s, std::slice::from_ref(task)).await?.remove(0))
+}
+
+async fn dtos(s: &AppState, tasks: &[Task]) -> Result<Vec<TaskDto>, ApiError> {
+    let projects: HashMap<ProjectId, Project> = s
+        .projects
+        .list()
+        .await?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+    Ok(tasks
+        .iter()
+        .map(|t| convert::task(t, projects.get(&t.project)))
+        .collect())
+}

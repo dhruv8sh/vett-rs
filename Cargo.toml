@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/trd-core", "crates/trd-testkit", "crates/trd-proc", "crates/trd-paths", "crates/trd-launch", "crates/adapters/trd-system", "crates/adapters/trd-build", "crates/adapters/trd-agent-claude", "crates/adapters/trd-store-sqlite", "crates/adapters/trd-forge-gh", "crates/adapters/trd-vcs-git", "crates/trd-api", "crates/trd-daemon", "crates/trd-client", "crates/trd-cli", "crates/trd-tui"]
+members = ["crates/vett-core", "crates/vett-testkit", "crates/vett-proc", "crates/vett-paths", "crates/vett-launch", "crates/adapters/vett-system", "crates/adapters/vett-build", "crates/adapters/vett-agent-claude", "crates/adapters/vett-store-sqlite", "crates/adapters/vett-forge-gh", "crates/adapters/vett-vcs-git", "crates/vett-api", "crates/vett-daemon", "crates/vett-client", "crates/vett-cli", "crates/vett-tui"]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-repository = "https://github.com/dhruv8sh/trusted-dev"
+repository = "https://github.com/dhruv8sh/vett-rs"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -20,21 +20,21 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
-trd-core = { path = "crates/trd-core" }
-trd-testkit = { path = "crates/trd-testkit" }
-trd-proc = { path = "crates/trd-proc" }
-trd-paths = { path = "crates/trd-paths" }
-trd-launch = { path = "crates/trd-launch" }
-trd-build = { path = "crates/adapters/trd-build" }
-trd-agent-claude = { path = "crates/adapters/trd-agent-claude" }
-trd-system = { path = "crates/adapters/trd-system" }
-trd-store-sqlite = { path = "crates/adapters/trd-store-sqlite" }
-trd-forge-gh = { path = "crates/adapters/trd-forge-gh" }
-trd-vcs-git = { path = "crates/adapters/trd-vcs-git" }
-trd-api = { path = "crates/trd-api" }
-trd-daemon = { path = "crates/trd-daemon" }
-trd-client = { path = "crates/trd-client" }
-trd-tui = { path = "crates/trd-tui" }
+vett-core = { path = "crates/vett-core" }
+vett-testkit = { path = "crates/vett-testkit" }
+vett-proc = { path = "crates/vett-proc" }
+vett-paths = { path = "crates/vett-paths" }
+vett-launch = { path = "crates/vett-launch" }
+vett-build = { path = "crates/adapters/vett-build" }
+vett-agent-claude = { path = "crates/adapters/vett-agent-claude" }
+vett-system = { path = "crates/adapters/vett-system" }
+vett-store-sqlite = { path = "crates/adapters/vett-store-sqlite" }
+vett-forge-gh = { path = "crates/adapters/vett-forge-gh" }
+vett-vcs-git = { path = "crates/adapters/vett-vcs-git" }
+vett-api = { path = "crates/vett-api" }
+vett-daemon = { path = "crates/vett-daemon" }
+vett-client = { path = "crates/vett-client" }
+vett-tui = { path = "crates/vett-tui" }
 
 anyhow = "1"
 async-trait = "0.1"

@@ -1,0 +1,194 @@
+//! What [`update`](crate::app::update) asks the runtime to do. Effects are plain data, so
+//! tests can assert on them; [`runtime`](crate::runtime) executes them.
+
+use std::collections::BTreeMap;
+
+use vett_api::{GuideChoiceDto, GuideSelectionDto, ItemKindDto, ReviewDraftDto, ReviewPrRef};
+
+use crate::msg::Resource;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Fetch a resource; answered with `Msg::Loaded` or `Msg::FetchFailed`.
+    Fetch(Resource),
+    /// Read a build log from `offset`; answered with `Msg::BuildLog` or `Msg::BuildLogFailed`.
+    FetchBuildLog { id: String, offset: u64 },
+    /// Answered with `Msg::Done(Done::BuildCancelled)` or `Msg::Failed`.
+    CancelBuild { id: String },
+    /// One bulk `start_reviews` call at `effort`, with per-project guide selections (keyed
+    /// by project id; projects not in it use their remembered choice); answered with
+    /// `Msg::Done(Done::ReviewsStarted)` or `Msg::ReviewsStartFailed`.
+    StartReviews {
+        prs: Vec<ReviewPrRef>,
+        effort: String,
+        guides: BTreeMap<String, GuideSelectionDto>,
+    },
+    /// The review guides of each project (by id); answered with one `Msg::ReviewGuides`.
+    FetchReviewGuides { projects: Vec<String> },
+    /// Remember a project's guide choice; answered with `Msg::Done(Done::GuideRemembered)`
+    /// or `Msg::Failed`.
+    RememberGuide {
+        project: String,
+        choice: GuideChoiceDto,
+    },
+    /// Answered with `Msg::Done(Done::ReviewCancelled)` or `Msg::Failed`.
+    CancelReview { id: String },
+    /// Read a review's agent log from `offset`; answered with `Msg::ReviewLog` or
+    /// `Msg::ReviewLogFailed`.
+    FetchReviewLog { id: String, offset: u64 },
+    /// PUT the draft; answered with `Msg::Done(Done::DraftSaved)` or `Msg::DraftSaveFailed`.
+    SaveDraft { id: String, draft: ReviewDraftDto },
+    /// Post the review to GitHub. `expected` is the draft the user confirmed: the daemon
+    /// refuses if the stored draft differs. Answered with `Msg::Done(Done::ReviewPosted)` or
+    /// `Msg::ReviewPostFailed`.
+    PostReview {
+        id: String,
+        allow_stale: bool,
+        expected: ReviewDraftDto,
+    },
+    /// Post several reviews one after another, each expecting the draft the confirm dialog
+    /// showed. Each answers with a `Msg::BulkPostProgress` as it ends; then one
+    /// `Msg::BulkPostFinished`. A failure does not stop the others.
+    PostReviews {
+        items: Vec<BulkPostItem>,
+        allow_stale: bool,
+    },
+    /// The issues of milestone `number` of `repo`; answered with
+    /// `Msg::MilestoneItems`.
+    FetchMilestoneItems { repo: String, number: u64 },
+    /// Every milestone of `item`'s repo, for the milestone picker; answered with
+    /// `Msg::MilestoneChoices`.
+    LoadMilestoneChoices { item: ItemRef },
+    /// Every label of `item`'s repo, for the label picker; answered with
+    /// `Msg::LabelChoices`.
+    LoadLabelChoices { item: ItemRef },
+    /// Move the item into `milestone` (`None`: out of its milestone) on GitHub; answered
+    /// with `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    SetMilestone {
+        item: ItemRef,
+        milestone: Option<String>,
+    },
+    /// Add and remove labels of the item on GitHub, in one call; answered with
+    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    EditLabels {
+        item: ItemRef,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// List the worktree's files for `@` completion; answered with `Msg::Files`.
+    ListFiles { worktree: String },
+    /// Open claude in a new terminal window and record the launch; answered with
+    /// `Msg::Done(Done::Launched)` or `Msg::Failed`.
+    Launch(LaunchSpec),
+    /// Create a task (`project` `None`: the one containing vett's working directory);
+    /// answered with `Msg::Done(Done::TaskCreated)` or `Msg::Failed`.
+    CreateTask {
+        name: String,
+        project: Option<String>,
+        base: Option<String>,
+        /// Open the launch form for it once created.
+        launch: bool,
+        /// The launch form's prompt, prefilled (e.g. from an issue).
+        prompt: Option<String>,
+    },
+    /// Ask the agent for a new task's base branch in `project` (none: the project vett was
+    /// started in), for `issue` (`owner/name`, number) if given; answered with
+    /// `Msg::BaseSuggested`.
+    SuggestBase {
+        project: Option<String>,
+        issue: Option<(String, u64)>,
+    },
+    /// The settings of `project` (id; global when `None`); answered with `Msg::Settings`.
+    FetchSettings { project: Option<String> },
+    /// Set `key` in a scope; answered with `Msg::SettingSaved`.
+    SetSetting {
+        project: Option<String>,
+        key: String,
+        value: serde_json::Value,
+    },
+    /// Remove `key` from a scope (it inherits again); answered with `Msg::SettingSaved`.
+    UnsetSetting {
+        project: Option<String>,
+        key: String,
+    },
+    /// The registered projects (for the settings scope picker); answered with `Msg::Projects`.
+    FetchProjects,
+    /// Open in the browser (`apps.browser`, else `xdg-open`/`open`, detached); failures come
+    /// back as `Msg::Failed`.
+    OpenUrl(String),
+    /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,
+    /// then restore the TUI. Answered with `Msg::Resumed { tag, .. }`.
+    Suspend {
+        program: String,
+        args: Vec<String>,
+        tag: String,
+    },
+    /// Write `initial` to a temporary file named `*{suffix}`, open it in `$VISUAL`/`$EDITOR`
+    /// (default `vi`) with the TUI suspended, and read it back. Answered with
+    /// `Msg::Edited { target, .. }`.
+    Edit {
+        initial: String,
+        suffix: String,
+        target: EditTarget,
+    },
+}
+
+/// A Claude Code session to open for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub task_id: String,
+    pub slug: String,
+    pub project: String,
+    pub worktree: String,
+    pub prompt: String,
+    /// Attached files, relative to the worktree.
+    pub files: Vec<String>,
+    pub mode: vett_launch::Mode,
+    pub effort: Option<String>,
+    /// `None`: claude's default.
+    pub model: Option<String>,
+}
+
+/// An issue or pull request whose milestone or labels may be changed, with what it has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRef {
+    /// `owner/name`.
+    pub repo: String,
+    pub kind: ItemKindDto,
+    pub number: u64,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+}
+
+impl ItemRef {
+    /// `owner/name#N`.
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.repo, self.number)
+    }
+}
+
+/// One review of a bulk post: the drafted run and the stored draft that was shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkPostItem {
+    pub id: String,
+    pub short_id: String,
+    /// `owner/repo#N`.
+    pub pr: String,
+    pub title: String,
+    pub expected: ReviewDraftDto,
+}
+
+/// What an [`Effect::Edit`] edits, so its result is applied to exactly that place, and only
+/// while the same editor session is still open (messages that arrived during the edit are
+/// handled before the result).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditTarget {
+    /// Comment `index` of the draft of `review_id`, in draft editor session `session`.
+    ReviewComment {
+        review_id: String,
+        session: u64,
+        index: usize,
+    },
+    /// The summary of the draft of `review_id`, in draft editor session `session`.
+    ReviewSummary { review_id: String, session: u64 },
+}

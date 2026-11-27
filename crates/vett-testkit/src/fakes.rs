@@ -1,0 +1,1855 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use jiff::SignedDuration;
+use serde_json::Value;
+use vett_core::Timestamp;
+use vett_core::authoring::{Comparison, Draft, DraftRequest, RepoFile};
+use vett_core::base::{BaseContext, BaseSuggestion};
+use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
+use vett_core::error::{PortError, PortErrorKind};
+use vett_core::event::{Event, NewEvent};
+use vett_core::forge::{
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
+    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+};
+use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
+use vett_core::ports::{
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen, Publisher, ReviewAgent,
+    ReviewStore, Store, SystemLoad, TaskStore, Vcs,
+};
+use vett_core::project::{Project, RepoSlug};
+use vett_core::review::{
+    FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun,
+    ReviewSpec, ReviewState, StartedReview,
+};
+use vett_core::settings::{AgentProfile, Scope};
+use vett_core::task::Task;
+use vett_core::vcs::{RepoInfo, WorktreeEntry};
+use uuid::Uuid;
+
+use crate::builders::{slug, ts};
+
+pub struct FixedClock(Mutex<Timestamp>);
+
+impl FixedClock {
+    pub fn at(s: &str) -> Self {
+        Self(Mutex::new(ts(s)))
+    }
+    pub fn advance_secs(&self, secs: i64) {
+        let mut now = self.0.lock().unwrap();
+        *now = now.checked_add(SignedDuration::from_secs(secs)).unwrap();
+    }
+}
+
+impl Default for FixedClock {
+    fn default() -> Self {
+        Self::at("2026-11-26T12:00:00Z")
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Deterministic ids: 1, 2, 3, ...
+#[derive(Default)]
+pub struct SeqIds(AtomicU64);
+
+impl IdGen for SeqIds {
+    fn new_uuid(&self) -> Uuid {
+        Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+#[derive(Default)]
+pub struct RecordingPublisher(Mutex<Vec<Event>>);
+
+impl RecordingPublisher {
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Publisher for RecordingPublisher {
+    fn publish(&self, event: &Event) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+#[derive(Default)]
+pub struct MemStore {
+    projects: Mutex<Vec<Project>>,
+    events: Mutex<Vec<Event>>,
+    tasks: Mutex<Vec<Task>>,
+    builds: Mutex<Vec<BuildJob>>,
+    reviews: Mutex<Vec<ReviewRun>>,
+    settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
+}
+
+#[async_trait]
+impl TaskStore for MemStore {
+    async fn insert_task(&self, task: &Task) -> Result<(), PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        if tasks
+            .iter()
+            .any(|t| t.id == task.id || (t.project == task.project && t.slug == task.slug))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("task `{}` already exists", task.slug),
+            ));
+        }
+        tasks.push(task.clone());
+        Ok(())
+    }
+
+    async fn update_task(&self, task: &Task) -> Result<bool, PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(stored) = tasks.iter_mut().find(|t| t.id == task.id) else {
+            return Ok(false);
+        };
+        stored.kind = task.kind;
+        stored.owner.clone_from(&task.owner);
+        stored.owned_paths.clone_from(&task.owned_paths);
+        stored.status = task.status;
+        stored.pr_number = task.pr_number;
+        stored.updated_at = task.updated_at;
+        Ok(true)
+    }
+
+    async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError> {
+        Ok(self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned())
+    }
+
+    async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError> {
+        let mut tasks: Vec<_> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| project.is_none_or(|p| t.project == p))
+            .cloned()
+            .collect();
+        tasks.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
+        Ok(tasks)
+    }
+}
+
+#[async_trait]
+impl Store for MemStore {
+    async fn insert_project(&self, project: &Project) -> Result<(), PortError> {
+        let mut projects = self.projects.lock().unwrap();
+        if projects
+            .iter()
+            .any(|p| p.id == project.id || p.name == project.name || p.root == project.root)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "project already exists",
+            ));
+        }
+        projects.push(project.clone());
+        Ok(())
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>, PortError> {
+        Ok(self.projects.lock().unwrap().clone())
+    }
+
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, PortError> {
+        Ok(self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)
+            .cloned())
+    }
+
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, PortError> {
+        if self.tasks.lock().unwrap().iter().any(|t| t.project == id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "the project still has tasks",
+            ));
+        }
+        let mut projects = self.projects.lock().unwrap();
+        let before = projects.len();
+        projects.retain(|p| p.id != id);
+        self.settings.lock().unwrap().remove(&Scope::Project(id));
+        Ok(projects.len() != before)
+    }
+
+    async fn settings(&self, scope: Scope) -> Result<BTreeMap<String, Value>, PortError> {
+        Ok(self
+            .settings
+            .lock()
+            .unwrap()
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn set_setting(&self, scope: Scope, key: &str, value: &Value) -> Result<(), PortError> {
+        if let Scope::Project(project) = scope
+            && !self
+                .projects
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == project)
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("project {project} not found"),
+            ));
+        }
+        self.settings
+            .lock()
+            .unwrap()
+            .entry(scope)
+            .or_default()
+            .insert(key.to_string(), value.clone());
+        Ok(())
+    }
+
+    async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError> {
+        Ok(self
+            .settings
+            .lock()
+            .unwrap()
+            .get_mut(&scope)
+            .is_some_and(|m| m.remove(key).is_some()))
+    }
+
+    async fn append_event(&self, at: Timestamp, event: &NewEvent) -> Result<Event, PortError> {
+        let mut events = self.events.lock().unwrap();
+        let stored = Event {
+            seq: u64::try_from(events.len()).expect("event count fits u64") + 1,
+            at,
+            kind: event.kind,
+            project: event.project,
+            payload: event.payload.clone(),
+        };
+        events.push(stored.clone());
+        Ok(stored)
+    }
+
+    async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
+        let events = self.events.lock().unwrap();
+        Ok(events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct ForgeData {
+    prs: Vec<PullRequest>,
+    issues: Vec<Issue>,
+    failures: HashMap<RepoSlug, PortError>,
+    user: Option<String>,
+    review_requests: Vec<ReviewRequest>,
+    pulls: Vec<ReviewRequest>,
+    heads: HashMap<(RepoSlug, u64), String>,
+    posted: Vec<(RepoSlug, u64, PostReview)>,
+    fail_next_post: Option<PortError>,
+    milestones: Vec<Milestone>,
+    labels: Vec<Label>,
+    items: Vec<ForgeItem>,
+    linked: HashMap<(RepoSlug, u64), Vec<LinkedPr>>,
+    fail_linked: bool,
+    project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
+    fail_project_items: Option<PortError>,
+    /// The `numbers` of each `project_items` call, in order.
+    project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
+    edits: Vec<ForgeEdit>,
+    /// Open pull requests by head branch.
+    open_heads: HashMap<(RepoSlug, String), Created>,
+    created_prs: Vec<(RepoSlug, NewPr)>,
+    created_issues: Vec<(RepoSlug, NewIssue)>,
+    fail_next_create: Option<PortError>,
+    next_number: u64,
+    boards: Vec<(RepoSlug, BoardInfo)>,
+    board_adds: Vec<(RepoSlug, String, Option<String>)>,
+    fail_board_add: Option<PortError>,
+}
+
+/// A mutation the fake forge applied, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeEdit {
+    Milestone {
+        repo: RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<String>,
+    },
+    Labels {
+        repo: RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: LabelEdit,
+    },
+}
+
+#[derive(Default)]
+pub struct FakeForge(Mutex<ForgeData>);
+
+impl FakeForge {
+    pub fn with_user(login: &str) -> Self {
+        let forge = Self::default();
+        forge.0.lock().unwrap().user = Some(login.to_string());
+        forge
+    }
+    pub fn add_pr(&self, pr: PullRequest) {
+        self.0.lock().unwrap().prs.push(pr);
+    }
+    pub fn add_issue(&self, issue: Issue) {
+        self.0.lock().unwrap().issues.push(issue);
+    }
+    pub fn fail_repo(&self, repo: &str, error: PortError) {
+        self.0.lock().unwrap().failures.insert(slug(repo), error);
+    }
+    /// A PR requesting the current user's review, replacing any earlier one with the same
+    /// repo and number. `pr_head` then reports `request.head_sha`.
+    pub fn add_review_request(&self, request: ReviewRequest) {
+        let mut data = self.0.lock().unwrap();
+        data.heads.insert(
+            (request.repo.clone(), request.number),
+            request.head_sha.clone(),
+        );
+        data.review_requests
+            .retain(|r| !(r.repo == request.repo && r.number == request.number));
+        data.review_requests.push(request);
+    }
+    /// A PR the current user was not asked to review: only `pull_info` and `pr_head` know it.
+    pub fn add_pull(&self, request: ReviewRequest) {
+        let mut data = self.0.lock().unwrap();
+        data.heads.insert(
+            (request.repo.clone(), request.number),
+            request.head_sha.clone(),
+        );
+        data.pulls
+            .retain(|r| !(r.repo == request.repo && r.number == request.number));
+        data.pulls.push(request);
+    }
+    /// Moves the head `pr_head` reports (not the review request's `head_sha`).
+    pub fn set_pr_head(&self, repo: &str, number: u64, sha: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .heads
+            .insert((slug(repo), number), sha.to_string());
+    }
+    /// Reviews posted so far, in order.
+    pub fn posted(&self) -> Vec<(RepoSlug, u64, PostReview)> {
+        self.0.lock().unwrap().posted.clone()
+    }
+    pub fn add_milestone(&self, milestone: Milestone) {
+        self.0.lock().unwrap().milestones.push(milestone);
+    }
+    pub fn add_label(&self, label: Label) {
+        self.0.lock().unwrap().labels.push(label);
+    }
+    /// An issue or PR that `milestone_items` lists when it is in a milestone, and that
+    /// `set_milestone`/`edit_labels` change.
+    pub fn add_item(&self, item: ForgeItem) {
+        self.0.lock().unwrap().items.push(item);
+    }
+    /// A pull request that `milestone_linked_prs` lists as closing issue `issue` of `repo`.
+    pub fn link_pr(&self, repo: &str, issue: u64, pr: LinkedPr) {
+        self.0
+            .lock()
+            .unwrap()
+            .linked
+            .entry((slug(repo), issue))
+            .or_default()
+            .push(pr);
+    }
+    /// Every later `milestone_linked_prs` fails.
+    pub fn fail_linked_prs(&self) {
+        self.0.lock().unwrap().fail_linked = true;
+    }
+    /// Puts item `number` of `repo` on a project board, with `status` (name, colour).
+    pub fn add_project_item(
+        &self,
+        repo: &str,
+        number: u64,
+        project: (u64, &str),
+        status: Option<(&str, &str)>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .project_items
+            .entry((slug(repo), number))
+            .or_default()
+            .push(ProjectItem {
+                project_number: project.0,
+                project_title: project.1.to_string(),
+                status: status.map(|(n, c)| (n.to_string(), c.to_string())),
+            });
+    }
+    /// Every later `project_items` fails with `error`.
+    pub fn fail_project_items(&self, error: PortError) {
+        self.0.lock().unwrap().fail_project_items = Some(error);
+    }
+    /// The repo and numbers of each `project_items` call so far.
+    pub fn project_item_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
+        self.0.lock().unwrap().project_item_calls.clone()
+    }
+    pub fn items(&self) -> Vec<ForgeItem> {
+        self.0.lock().unwrap().items.clone()
+    }
+    /// Milestone and label changes applied so far, in order.
+    pub fn edits(&self) -> Vec<ForgeEdit> {
+        self.0.lock().unwrap().edits.clone()
+    }
+    /// The next `post_review` fails with `error` and posts nothing.
+    pub fn fail_next_post(&self, error: PortError) {
+        self.0.lock().unwrap().fail_next_post = Some(error);
+    }
+    /// An open pull request with head `head` that `pr_for_head` reports.
+    pub fn open_pr_for(&self, repo: &str, head: &str, number: u64) {
+        let repo = slug(repo);
+        let url = format!("https://github.com/{repo}/pull/{number}");
+        self.0
+            .lock()
+            .unwrap()
+            .open_heads
+            .insert((repo, head.to_string()), Created { number, url });
+    }
+    /// Pull requests created so far, in order.
+    pub fn created_prs(&self) -> Vec<(RepoSlug, NewPr)> {
+        self.0.lock().unwrap().created_prs.clone()
+    }
+    /// Issues created so far, in order.
+    pub fn created_issues(&self) -> Vec<(RepoSlug, NewIssue)> {
+        self.0.lock().unwrap().created_issues.clone()
+    }
+    /// The next `create_pr` or `create_issue` fails with `error`.
+    pub fn fail_next_create(&self, error: PortError) {
+        self.0.lock().unwrap().fail_next_create = Some(error);
+    }
+    /// A board of `repo` that `board` finds by number or title.
+    pub fn add_board(&self, repo: &str, number: u64, title: &str, statuses: &[&str]) {
+        let repo = slug(repo);
+        let owner = repo.owner.clone();
+        self.0.lock().unwrap().boards.push((
+            repo,
+            BoardInfo {
+                number,
+                title: title.to_string(),
+                owner,
+                statuses: statuses.iter().map(|s| (*s).to_string()).collect(),
+            },
+        ));
+    }
+    /// Items added to boards so far: repo, URL, Status set.
+    pub fn board_adds(&self) -> Vec<(RepoSlug, String, Option<String>)> {
+        self.0.lock().unwrap().board_adds.clone()
+    }
+    /// Every later `add_to_board` fails with `error`.
+    pub fn fail_board_add(&self, error: PortError) {
+        self.0.lock().unwrap().fail_board_add = Some(error);
+    }
+}
+
+fn find_board(data: &ForgeData, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError> {
+    data.boards
+        .iter()
+        .filter(|(r, _)| r == repo)
+        .map(|(_, b)| b)
+        .find(|b| match board {
+            BoardRef::Number(n) => b.number == *n,
+            BoardRef::Title(t) => b.title.eq_ignore_ascii_case(t),
+        })
+        .cloned()
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such board"))
+}
+
+#[async_trait]
+impl Forge for FakeForge {
+    async fn list_prs(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<PullRequest>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .prs
+            .iter()
+            .filter(|p| &p.repo == repo && query.state.matches(p.state))
+            .filter(|p| !query.mine || data.user.as_deref() == Some(p.author.as_str()))
+            .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_issues(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<Issue>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .issues
+            .iter()
+            .filter(|i| &i.repo == repo && query.state.matches(i.state))
+            .filter(|i| !query.mine || data.user.as_ref().is_some_and(|u| i.assignees.contains(u)))
+            .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    async fn current_user(&self) -> Result<String, PortError> {
+        self.0.lock().unwrap().user.clone().ok_or_else(|| {
+            PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated")
+                .with_hint("run `gh auth login`")
+        })
+    }
+
+    async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .review_requests
+            .iter()
+            .filter(|r| &r.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.pulls
+            .iter()
+            .chain(&data.review_requests)
+            .find(|r| &r.repo == repo && r.number == number)
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("pull request {repo}#{number} not found"),
+                )
+            })
+    }
+
+    async fn pr_head(&self, repo: &RepoSlug, number: u64) -> Result<String, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.heads
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("pull request {repo}#{number} not found"),
+                )
+            })
+    }
+
+    async fn post_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        review: &PostReview,
+    ) -> Result<String, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.fail_next_post.take() {
+            return Err(err);
+        }
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.posted.push((repo.clone(), number, review.clone()));
+        Ok(format!(
+            "https://github.com/{repo}/pull/{number}#pullrequestreview-{}",
+            data.posted.len()
+        ))
+    }
+
+    async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .milestones
+            .iter()
+            .filter(|m| &m.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn milestone_items(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(title) = data
+            .milestones
+            .iter()
+            .find(|m| &m.repo == repo && m.number == number)
+            .map(|m| m.title.clone())
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        Ok(data
+            .items
+            .iter()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        match data
+            .items
+            .iter()
+            .find(|i| &i.repo == repo && i.number == number)
+        {
+            Some(i) if i.kind == ItemKind::Issue => Ok(i.clone()),
+            Some(_) => Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("{repo}#{number} is a pull request, not an issue"),
+            )),
+            None => Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("issue {repo}#{number} not found"),
+            )),
+        }
+    }
+
+    async fn milestone_linked_prs(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError> {
+        let issues: Vec<u64> = self
+            .milestone_items(repo, number)
+            .await?
+            .into_iter()
+            .filter(|i| i.kind == ItemKind::Issue)
+            .map(|i| i.number)
+            .collect();
+        let data = self.0.lock().unwrap();
+        if data.fail_linked {
+            return Err(PortError::new(PortErrorKind::Unavailable, "graphql down"));
+        }
+        Ok(issues
+            .into_iter()
+            .filter_map(|n| data.linked.get(&(repo.clone(), n)).map(|p| (n, p.clone())))
+            .collect())
+    }
+
+    async fn project_items(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.project_item_calls
+            .push((repo.clone(), numbers.to_vec()));
+        if let Some(err) = &data.fail_project_items {
+            return Err(err.clone());
+        }
+        Ok(numbers
+            .iter()
+            .filter_map(|n| {
+                data.project_items
+                    .get(&(repo.clone(), *n))
+                    .map(|i| (*n, i.clone()))
+            })
+            .collect())
+    }
+
+    async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .labels
+            .iter()
+            .filter(|l| &l.repo == repo)
+            .cloned()
+            .collect())
+    }
+
+    async fn set_milestone(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        milestone: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.kind == kind && i.number == number)
+        {
+            item.milestone = milestone.map(str::to_string);
+        }
+        data.edits.push(ForgeEdit::Milestone {
+            repo: repo.clone(),
+            kind,
+            number,
+            milestone: milestone.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    async fn edit_labels(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        edit: &LabelEdit,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.kind == kind && i.number == number)
+        {
+            item.labels.retain(|l| !edit.remove.contains(l));
+            for add in &edit.add {
+                if !item.labels.contains(add) {
+                    item.labels.push(add.clone());
+                }
+            }
+        }
+        data.edits.push(ForgeEdit::Labels {
+            repo: repo.clone(),
+            kind,
+            number,
+            edit: edit.clone(),
+        });
+        Ok(())
+    }
+
+    async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data.open_heads.get(&(repo.clone(), head.to_string())).cloned())
+    }
+
+    async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        if let Some(err) = data.fail_next_create.take() {
+            return Err(err);
+        }
+        if let Some(open) = data.open_heads.get(&(repo.clone(), pr.head.clone())) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("a pull request for branch \"{}\" already exists", pr.head),
+            )
+            .with_hint(open.url.clone()));
+        }
+        data.next_number += 1;
+        let number = 100 + data.next_number;
+        let created = Created {
+            number,
+            url: format!("https://github.com/{repo}/pull/{number}"),
+        };
+        data.open_heads
+            .insert((repo.clone(), pr.head.clone()), created.clone());
+        data.created_prs.push((repo.clone(), pr.clone()));
+        Ok(created)
+    }
+
+    async fn create_issue(&self, repo: &RepoSlug, issue: &NewIssue) -> Result<Created, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        if let Some(err) = data.fail_next_create.take() {
+            return Err(err);
+        }
+        data.next_number += 1;
+        let number = 100 + data.next_number;
+        data.created_issues.push((repo.clone(), issue.clone()));
+        Ok(Created {
+            number,
+            url: format!("https://github.com/{repo}/issues/{number}"),
+        })
+    }
+
+    async fn board(&self, repo: &RepoSlug, board: &BoardRef) -> Result<BoardInfo, PortError> {
+        let data = self.0.lock().unwrap();
+        find_board(&data, repo, board)
+    }
+
+    async fn add_to_board(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+        url: &str,
+        status: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.fail_board_add.clone() {
+            return Err(err);
+        }
+        let info = find_board(&data, repo, board)?;
+        if let Some(s) = status
+            && !info.statuses.iter().any(|x| x == s)
+        {
+            return Err(PortError::new(PortErrorKind::Invalid, format!("no status {s}")));
+        }
+        data.board_adds
+            .push((repo.clone(), url.to_string(), status.map(str::to_string)));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct FakeVcs {
+    repos: Mutex<Vec<(PathBuf, RepoInfo)>>,
+    worktrees: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, PortError>>>,
+    branches: Mutex<HashMap<PathBuf, Vec<String>>>,
+    remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
+    dirty: Mutex<Vec<PathBuf>>,
+    fail_next_create: Mutex<Option<PortError>>,
+    pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
+    fetches: Mutex<Vec<(PathBuf, u64, String)>>,
+    deleted_refs: Mutex<Vec<(PathBuf, String)>>,
+    removed_dirs: Mutex<Vec<PathBuf>>,
+    git_in_flight: Mutex<(usize, usize)>,
+    fail_next_fetch: Mutex<Option<PortError>>,
+    fail_next_detached: Mutex<Option<PortError>>,
+    comparisons: Mutex<HashMap<(PathBuf, String), Comparison>>,
+    pushes: Mutex<Vec<(PathBuf, String)>>,
+    fail_next_push: Mutex<Option<PortError>>,
+    files: Mutex<HashMap<(PathBuf, String), Vec<RepoFile>>>,
+}
+
+impl FakeVcs {
+    /// What `compare` reports for `branch` of `root` (whatever the base). Without one, an
+    /// existing branch is 0 commits ahead and a missing one is `NotFound`.
+    pub fn set_comparison(&self, root: &str, branch: &str, cmp: Comparison) {
+        self.comparisons
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), cmp);
+    }
+    /// Branches pushed so far: root, branch.
+    pub fn pushes(&self) -> Vec<(PathBuf, String)> {
+        self.pushes.lock().unwrap().clone()
+    }
+    /// The next `push_branch` fails with `error`.
+    pub fn fail_next_push(&self, error: PortError) {
+        *self.fail_next_push.lock().unwrap() = Some(error);
+    }
+    /// A file `files_at` finds at `branch` of `root`.
+    pub fn add_file(&self, root: &str, branch: &str, path: &str, content: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .entry((PathBuf::from(root), branch.to_string()))
+            .or_default()
+            .push(RepoFile {
+                path: path.to_string(),
+                content: content.to_string(),
+            });
+    }
+    /// Any path under `dir` discovers `info`. The repository starts with its default branch.
+    pub fn add_repo(&self, dir: &str, info: RepoInfo) {
+        self.add_branch(dir, &info.default_branch);
+        self.repos.lock().unwrap().push((PathBuf::from(dir), info));
+    }
+    pub fn set_worktrees(&self, root: &str, entries: Vec<WorktreeEntry>) {
+        self.worktrees
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(root), Ok(entries));
+    }
+    pub fn fail_worktrees(&self, root: &str, error: PortError) {
+        self.worktrees
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(root), Err(error));
+    }
+    pub fn add_branch(&self, root: &str, branch: &str) {
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(PathBuf::from(root)).or_default();
+        if !list.iter().any(|b| b == branch) {
+            list.push(branch.to_string());
+        }
+    }
+    /// What `remote_branches` reports for `root`, newest first.
+    pub fn set_remote_branches(&self, root: &str, branches: &[&str]) {
+        self.remote_branches.lock().unwrap().insert(
+            PathBuf::from(root),
+            branches.iter().map(|b| (*b).to_string()).collect(),
+        );
+    }
+    pub fn branches(&self, root: &str) -> Vec<String> {
+        self.branches
+            .lock()
+            .unwrap()
+            .get(Path::new(root))
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub fn worktree_paths(&self, root: &str) -> Vec<PathBuf> {
+        match self.worktrees.lock().unwrap().get(Path::new(root)) {
+            Some(Ok(entries)) => entries.iter().map(|e| e.path.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The next `create_worktree` fails with `error` and changes nothing.
+    pub fn fail_next_create(&self, error: PortError) {
+        *self.fail_next_create.lock().unwrap() = Some(error);
+    }
+    /// `remove_worktree(path, force = false)` fails with `Conflict`.
+    pub fn set_dirty(&self, path: &str) {
+        self.dirty.lock().unwrap().push(PathBuf::from(path));
+    }
+    /// What `fetch_pr(root, number, _)` returns. Unset PRs fail with `NotFound`.
+    pub fn set_pr_head(&self, root: &str, number: u64, sha: &str) {
+        self.pr_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), number), sha.to_string());
+    }
+    /// `(root, number, base_ref)` of every `fetch_pr` call, in order.
+    pub fn fetches(&self) -> Vec<(PathBuf, u64, String)> {
+        self.fetches.lock().unwrap().clone()
+    }
+    /// `(root, prefix)` of every `delete_refs` call, in order.
+    pub fn deleted_refs(&self) -> Vec<(PathBuf, String)> {
+        self.deleted_refs.lock().unwrap().clone()
+    }
+    /// Paths given to `remove_empty_dir`, in order.
+    pub fn removed_dirs(&self) -> Vec<PathBuf> {
+        self.removed_dirs.lock().unwrap().clone()
+    }
+    /// The most `fetch_pr` / `add_detached_worktree` calls ever in flight at once (they
+    /// yield once while in flight, so overlapping callers are caught).
+    pub fn max_concurrent_git(&self) -> usize {
+        self.git_in_flight.lock().unwrap().1
+    }
+    fn git_begin(&self) {
+        let mut g = self.git_in_flight.lock().unwrap();
+        g.0 += 1;
+        g.1 = g.1.max(g.0);
+    }
+    fn git_end(&self) {
+        self.git_in_flight.lock().unwrap().0 -= 1;
+    }
+    /// The next `fetch_pr` fails with `error`.
+    pub fn fail_next_fetch(&self, error: PortError) {
+        *self.fail_next_fetch.lock().unwrap() = Some(error);
+    }
+    /// The next `add_detached_worktree` fails with `error` and changes nothing.
+    pub fn fail_next_detached(&self, error: PortError) {
+        *self.fail_next_detached.lock().unwrap() = Some(error);
+    }
+    /// The worktree entry at `path` under `root`, if any.
+    pub fn worktree(&self, root: &str, path: &Path) -> Option<WorktreeEntry> {
+        match self.worktrees.lock().unwrap().get(Path::new(root)) {
+            Some(Ok(entries)) => entries.iter().find(|e| e.path == path).cloned(),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Vcs for FakeVcs {
+    async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError> {
+        let repos = self.repos.lock().unwrap();
+        repos
+            .iter()
+            .filter(|(dir, _)| path.starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, info)| info.clone())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("{} is not inside a git repository", path.display()),
+                )
+            })
+    }
+
+    async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError> {
+        self.worktrees
+            .lock()
+            .unwrap()
+            .get(root)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        Ok(self
+            .branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|list| list.iter().any(|b| b == branch)))
+    }
+
+    async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError> {
+        let mut list = self
+            .remote_branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .cloned()
+            .unwrap_or_default();
+        list.truncate(limit);
+        Ok(list)
+    }
+
+    async fn create_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), PortError> {
+        if let Some(error) = self.fail_next_create.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(root.to_path_buf()).or_default();
+        if list.iter().any(|b| b == branch) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch `{branch}` already exists"),
+            ));
+        }
+        if !list.iter().any(|b| b == base) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("base `{base}` does not exist"),
+            ));
+        }
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let entries = worktrees
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Ok(Vec::new()))
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        if entries.iter().any(|e| e.path == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        list.push(branch.to_string());
+        entries.push(WorktreeEntry {
+            path: path.to_path_buf(),
+            branch: Some(branch.to_string()),
+            head: "0000000".to_string(),
+            detached: false,
+            bare: false,
+        });
+        Ok(())
+    }
+
+    async fn remove_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if !force && self.dirty.lock().unwrap().iter().any(|d| d == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("worktree {} has local changes", path.display()),
+            )
+            .with_hint("commit or stash the changes, or pass --force to discard them"));
+        }
+        if let Some(Ok(entries)) = self.worktrees.lock().unwrap().get_mut(root) {
+            entries.retain(|e| e.path != path);
+        }
+        Ok(())
+    }
+
+    async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
+        if let Some(list) = self.branches.lock().unwrap().get_mut(root) {
+            list.retain(|b| b != branch);
+        }
+        Ok(())
+    }
+
+    async fn fetch_pr(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        _id: ReviewId,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<FetchedPr, PortError> {
+        self.git_begin();
+        let result = self.fetch_pr_inner(root, number, base_ref).await;
+        self.git_end();
+        result
+    }
+
+    async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {
+        if !prefix.starts_with("refs/vett/") {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("refuse to delete refs under `{prefix}`"),
+            ));
+        }
+        self.deleted_refs
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), prefix.to_string()));
+        Ok(())
+    }
+
+    async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError> {
+        self.removed_dirs.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    async fn compare(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        _base: &str,
+        branch: &str,
+        _max_diff: usize,
+    ) -> Result<Comparison, PortError> {
+        if let Some(c) = self
+            .comparisons
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+        {
+            return Ok(c.clone());
+        }
+        let exists = self
+            .branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|b| b.iter().any(|x| x == branch));
+        if !exists {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("branch {branch} does not exist"),
+            ));
+        }
+        Ok(Comparison {
+            base_rev: "base-sha".to_string(),
+            ahead: 0,
+            stat: String::new(),
+            diff: String::new(),
+            diff_truncated: false,
+            commits: Vec::new(),
+        })
+    }
+
+    async fn push_branch(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<String, PortError> {
+        if let Some(e) = self.fail_next_push.lock().unwrap().take() {
+            return Err(e);
+        }
+        self.pushes
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), branch.to_string()));
+        Ok("origin".to_string())
+    }
+
+    async fn files_at(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+        paths: &[&str],
+        dirs: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<RepoFile>, PortError> {
+        let files = self
+            .files
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        Ok(files
+            .into_iter()
+            .filter(|f| f.content.len() <= max_bytes)
+            .filter(|f| {
+                paths.contains(&f.path.as_str())
+                    || dirs.iter().any(|d| {
+                        f.path
+                            .strip_prefix(&format!("{d}/"))
+                            .is_some_and(|rest| !rest.contains('/'))
+                    })
+            })
+            .collect())
+    }
+
+    async fn add_detached_worktree(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError> {
+        self.git_begin();
+        let result = self.add_detached_inner(root, path, rev).await;
+        self.git_end();
+        result
+    }
+}
+
+/// Pending once, so another task can run.
+async fn yield_once() {
+    let mut yielded = false;
+    futures::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+impl FakeVcs {
+    async fn fetch_pr_inner(
+        &self,
+        root: &Path,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<FetchedPr, PortError> {
+        yield_once().await;
+        if base_ref.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("`{base_ref}` is not a valid base branch"),
+            ));
+        }
+        self.fetches
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), number, base_ref.to_string()));
+        if let Some(error) = self.fail_next_fetch.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.pr_heads
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), number))
+            .cloned()
+            .map(|head| FetchedPr {
+                base: format!("base-of-{head}"),
+                head,
+            })
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("couldn't find remote ref refs/pull/{number}/head"),
+                )
+            })
+    }
+
+    async fn add_detached_inner(
+        &self,
+        root: &Path,
+        path: &Path,
+        rev: &str,
+    ) -> Result<(), PortError> {
+        yield_once().await;
+        if let Some(error) = self.fail_next_detached.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let entries = worktrees
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Ok(Vec::new()))
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        if entries.iter().any(|e| e.path == path) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        entries.push(WorktreeEntry {
+            path: path.to_path_buf(),
+            branch: None,
+            head: rev.to_string(),
+            detached: true,
+            bare: false,
+        });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BuildStore for MemStore {
+    async fn insert_build(&self, job: &BuildJob) -> Result<(), PortError> {
+        let mut builds = self.builds.lock().unwrap();
+        if builds.iter().any(|b| b.id == job.id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "build id already used",
+            ));
+        }
+        builds.push(job.clone());
+        Ok(())
+    }
+
+    /// Copies only the changeable fields, like the SQLite `UPDATE`.
+    async fn update_build(&self, job: &BuildJob) -> Result<bool, PortError> {
+        let mut builds = self.builds.lock().unwrap();
+        match builds.iter_mut().find(|b| b.id == job.id) {
+            Some(stored) => {
+                stored.priority = job.priority;
+                stored.state = job.state;
+                stored.started_at = job.started_at;
+                stored.finished_at = job.finished_at;
+                stored.exit_code = job.exit_code;
+                stored.reason.clone_from(&job.reason);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn get_build(&self, id: BuildJobId) -> Result<Option<BuildJob>, PortError> {
+        Ok(self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.id == id)
+            .cloned())
+    }
+
+    async fn list_builds(
+        &self,
+        states: &[BuildState],
+        limit: u32,
+    ) -> Result<Vec<BuildJob>, PortError> {
+        let mut out: Vec<BuildJob> = self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| states.is_empty() || states.contains(&b.state))
+            .cloned()
+            .collect();
+        out.sort_by_key(|b| std::cmp::Reverse((b.queued_at, b.id.0)));
+        out.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(out)
+    }
+}
+
+type Running = Vec<(String, futures::channel::oneshot::Sender<BuildOutcome>)>;
+
+/// A `BuildRunner` the test drives: builds run until `finish` or `cancel`.
+#[derive(Default)]
+pub struct FakeRunner {
+    running: Arc<Mutex<Running>>,
+    started: Mutex<Vec<String>>,
+    fail_next: Mutex<Option<PortError>>,
+}
+
+impl FakeRunner {
+    /// Commands in start order (failed starts are not recorded).
+    pub fn started(&self) -> Vec<String> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// Ends the oldest running build with this command. Panics if none is running.
+    pub fn finish(&self, command: &str, outcome: BuildOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(c, _)| c == command)
+            .unwrap_or_else(|| panic!("`{command}` is not running"));
+        let (_, tx) = running.remove(index);
+        let _ = tx.send(outcome);
+    }
+
+    /// The next `start` fails with this error.
+    pub fn fail_next_start(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+#[async_trait]
+impl BuildRunner for FakeRunner {
+    async fn start(
+        &self,
+        command: &str,
+        _cwd: &Path,
+        _log: &Path,
+    ) -> Result<StartedBuild, PortError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.started.lock().unwrap().push(command.to_string());
+        self.running.lock().unwrap().push((command.to_string(), tx));
+        let running = self.running.clone();
+        let cancel_command = command.to_string();
+        Ok(StartedBuild {
+            // Tests use distinct commands, so the command identifies the build.
+            cancel: Box::new(move || {
+                let mut running = running.lock().unwrap();
+                if let Some(i) = running.iter().position(|(c, _)| *c == cancel_command) {
+                    let (_, tx) = running.remove(i);
+                    let _ = tx.send(BuildOutcome::Cancelled);
+                }
+            }),
+            done: Box::pin(async move {
+                rx.await
+                    .unwrap_or_else(|_| BuildOutcome::Error("fake runner dropped".into()))
+            }),
+        })
+    }
+}
+
+pub struct FakeLoad(Mutex<LoadSnapshot>);
+
+impl FakeLoad {
+    /// 16 CPUs, load 0.0, 64 GiB free.
+    pub fn idle() -> Self {
+        Self(Mutex::new(LoadSnapshot {
+            cpus: 16,
+            load1: 0.0,
+            free_mem: 64 * 1024 * 1024 * 1024,
+        }))
+    }
+
+    pub fn set(&self, snapshot: LoadSnapshot) {
+        *self.0.lock().unwrap() = snapshot;
+    }
+}
+
+impl SystemLoad for FakeLoad {
+    fn snapshot(&self) -> LoadSnapshot {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ReviewStore for MemStore {
+    async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        if reviews.iter().any(|r| r.id == run.id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "review id already used",
+            ));
+        }
+        reviews.push(run.clone());
+        Ok(())
+    }
+
+    /// Copies only the changeable fields, like the SQLite `UPDATE`.
+    async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        match reviews.iter_mut().find(|r| r.id == run.id) {
+            Some(stored) => {
+                stored.state = run.state;
+                stored.draft.clone_from(&run.draft);
+                stored.reason.clone_from(&run.reason);
+                stored.started_at = run.started_at;
+                stored.finished_at = run.finished_at;
+                stored.posted_at = run.posted_at;
+                stored.head_sha.clone_from(&run.head_sha);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError> {
+        Ok(self
+            .reviews
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    async fn list_reviews(
+        &self,
+        states: &[ReviewState],
+        limit: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        let mut out: Vec<ReviewRun> = self
+            .reviews
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| states.is_empty() || states.contains(&r.state))
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| std::cmp::Reverse((r.queued_at, r.id.0)));
+        out.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(out)
+    }
+}
+
+/// `(cwd, pr_url, outcome sender)`; the worktree `cwd` is unique per run.
+type RunningReviews = Vec<(
+    PathBuf,
+    String,
+    futures::channel::oneshot::Sender<ReviewOutcome>,
+)>;
+
+/// A `ReviewAgent` the test drives: reviews run until `finish` or `cancel`. A review is
+/// identified by its `pr_url`.
+#[derive(Default)]
+pub struct FakeReviewAgent {
+    running: Arc<Mutex<RunningReviews>>,
+    started: Mutex<Vec<ReviewSpec>>,
+    fail_next: Mutex<Option<PortError>>,
+    /// When set, the next `start` waits for this before it starts.
+    gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    /// Starts waiting at their gate.
+    held: AtomicU64,
+}
+
+impl FakeReviewAgent {
+    /// Specs in start order (failed starts are not recorded).
+    pub fn started(&self) -> Vec<ReviewSpec> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// `pr_url`s of the reviews still running.
+    pub fn running(&self) -> Vec<String> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, u, _)| u.clone())
+            .collect()
+    }
+
+    /// Worktrees (`cwd`) of the reviews still running: unique per run, unlike `pr_url`.
+    pub fn running_cwds(&self) -> Vec<PathBuf> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _, _)| c.clone())
+            .collect()
+    }
+
+    /// Ends the review running in `cwd`. Panics if none is.
+    pub fn finish_run(&self, cwd: &Path, outcome: ReviewOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(c, _, _)| c == cwd)
+            .unwrap_or_else(|| panic!("no review runs in `{}`", cwd.display()));
+        let (_, _, tx) = running.remove(index);
+        let _ = tx.send(outcome);
+    }
+
+    /// Ends the oldest running review of `pr_url`. Panics if none is running.
+    pub fn finish(&self, pr_url: &str, outcome: ReviewOutcome) {
+        let mut running = self.running.lock().unwrap();
+        let index = running
+            .iter()
+            .position(|(_, u, _)| u == pr_url)
+            .unwrap_or_else(|| panic!("no review of `{pr_url}` is running"));
+        let (_, _, tx) = running.remove(index);
+        let _ = tx.send(outcome);
+    }
+
+    /// The next `start` fails with this error.
+    pub fn fail_next_start(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+
+    /// The next `start` waits until the returned sender is used (or dropped).
+    pub fn hold_next_start(&self) -> futures::channel::oneshot::Sender<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        *self.gate.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    /// How many starts are waiting at a gate.
+    pub fn held_starts(&self) -> u64 {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ReviewAgent for FakeReviewAgent {
+    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.await;
+            self.held.fetch_sub(1, Ordering::SeqCst);
+        }
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.started.lock().unwrap().push(spec.clone());
+        self.running
+            .lock()
+            .unwrap()
+            .push((spec.cwd.clone(), spec.pr_url.clone(), tx));
+        let running = self.running.clone();
+        let cwd = spec.cwd.clone();
+        Ok(StartedReview {
+            cancel: Box::new(move || {
+                let mut running = running.lock().unwrap();
+                if let Some(i) = running.iter().position(|(c, _, _)| *c == cwd) {
+                    let (_, _, tx) = running.remove(i);
+                    let _ = tx.send(ReviewOutcome::Cancelled);
+                }
+            }),
+            done: Box::pin(async move {
+                rx.await
+                    .unwrap_or_else(|_| ReviewOutcome::Failed("fake agent dropped".into()))
+            }),
+        })
+    }
+}
+
+/// Review guides keyed by `(root, relative path)`. `read` accepts a path relative to the root
+/// (a leading `./` is ignored) or absolute under it; anything else is `NotFound`, like a
+/// missing file. Candidates are every guide added under the root whose path matches the real
+/// discovery rule.
+#[derive(Default)]
+pub struct FakeGuides {
+    files: Mutex<Vec<(PathBuf, String, String)>>,
+    fail_next: Mutex<Option<PortError>>,
+}
+
+impl FakeGuides {
+    /// Adds (or replaces) the guide at `path` (relative) in the project at `root`.
+    pub fn add(&self, root: &str, path: &str, content: &str) {
+        let mut files = self.files.lock().unwrap();
+        files.retain(|(r, p, _)| !(r == Path::new(root) && p == path));
+        files.push((PathBuf::from(root), path.to_string(), content.to_string()));
+    }
+
+    pub fn remove(&self, root: &str, path: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .retain(|(r, p, _)| !(r == Path::new(root) && p == path));
+    }
+
+    /// The next `read` fails with this error.
+    pub fn fail_next_read(&self, error: PortError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+fn is_candidate(path: &str) -> bool {
+    if path == ".vett/prompts/review.md" {
+        return true;
+    }
+    path.strip_prefix(".claude/agents/").is_some_and(|name| {
+        !name.contains('/')
+            && Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && name.to_ascii_lowercase().contains("review")
+    })
+}
+
+#[async_trait]
+impl GuideFiles for FakeGuides {
+    async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
+        let mut out: Vec<GuideCandidate> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, p, _)| r == root && is_candidate(p))
+            .map(|(_, p, c)| GuideCandidate {
+                path: p.clone(),
+                size: c.len() as u64,
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
+        let relative = match Path::new(path).strip_prefix(root) {
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => path.trim_start_matches("./").to_string(),
+        };
+        self.files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, p, _)| r == root && *p == relative)
+            .map(|(_, p, c)| ReviewGuide {
+                path: p.clone(),
+                content: c.clone(),
+            })
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no review guide at `{path}`"),
+                )
+            })
+    }
+}
+
+/// A `BaseAdvisor` that answers with a set suggestion (default: the context's default
+/// branch) or error, and records every context it was asked about.
+#[derive(Default)]
+pub struct FakeBaseAdvisor {
+    answer: Mutex<Option<Result<BaseSuggestion, PortError>>>,
+    asked: Mutex<Vec<BaseContext>>,
+    profiles: Mutex<Vec<AgentProfile>>,
+}
+
+impl FakeBaseAdvisor {
+    /// The profile of every call, in order.
+    pub fn profiles(&self) -> Vec<AgentProfile> {
+        self.profiles.lock().unwrap().clone()
+    }
+    pub fn answer(&self, base: &str, reason: &str) {
+        *self.answer.lock().unwrap() = Some(Ok(BaseSuggestion {
+            base: base.to_string(),
+            reason: reason.to_string(),
+        }));
+    }
+    pub fn fail(&self, error: PortError) {
+        *self.answer.lock().unwrap() = Some(Err(error));
+    }
+    pub fn asked(&self) -> Vec<BaseContext> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl BaseAdvisor for FakeBaseAdvisor {
+    async fn suggest_base(
+        &self,
+        ctx: &BaseContext,
+        profile: &AgentProfile,
+    ) -> Result<BaseSuggestion, PortError> {
+        self.asked.lock().unwrap().push(ctx.clone());
+        self.profiles.lock().unwrap().push(profile.clone());
+        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+            Ok(BaseSuggestion {
+                base: ctx.default_branch.clone(),
+                reason: "the default branch".to_string(),
+            })
+        })
+    }
+}
+
+/// A `DraftWriter` that answers with a set draft (default: a title naming what was asked)
+/// or error, and records every request, its guidance and profile.
+#[derive(Default)]
+pub struct FakeDraftWriter {
+    answer: Mutex<Option<Result<Draft, PortError>>>,
+    asked: Mutex<Vec<(DraftRequest, Vec<ReviewGuide>, AgentProfile)>>,
+}
+
+impl FakeDraftWriter {
+    pub fn answer(&self, title: &str, body: &str) {
+        *self.answer.lock().unwrap() = Some(Ok(Draft {
+            title: title.to_string(),
+            body: body.to_string(),
+        }));
+    }
+    pub fn fail(&self, error: PortError) {
+        *self.answer.lock().unwrap() = Some(Err(error));
+    }
+    /// Every request, with its guidance files and profile, in order.
+    pub fn asked(&self) -> Vec<(DraftRequest, Vec<ReviewGuide>, AgentProfile)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl DraftWriter for FakeDraftWriter {
+    async fn write_draft(
+        &self,
+        request: &DraftRequest,
+        guidance: &[ReviewGuide],
+        profile: &AgentProfile,
+    ) -> Result<Draft, PortError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((request.clone(), guidance.to_vec(), profile.clone()));
+        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+            Ok(Draft {
+                title: format!("A generated {}", request.what()),
+                body: "Generated body.".to_string(),
+            })
+        })
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "vett-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vett-core.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+jiff.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

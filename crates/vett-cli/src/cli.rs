@@ -1,0 +1,682 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vett",
+    version,
+    about = "Orchestrate agentic development and review",
+    after_help = "Run `vett` without a command in a terminal to open the terminal UI (`vett tui`)."
+)]
+pub struct Cli {
+    /// Print one machine-readable JSON document on stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// None: bare `vett` (the TUI on a terminal, else the missing-subcommand error).
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the background daemon, or control it
+    Daemon(DaemonArgs),
+    /// Show daemon status
+    Status,
+    /// Manage registered projects
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
+    /// List pull requests, issues or worktrees across projects
+    List(ListArgs),
+    /// First-run setup: check tools, record your GitHub login, register this repo
+    Setup(SetupArgs),
+    /// Create and manage tasks (one branch and worktree each)
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    /// Run builds through the machine-wide build queue
+    Build {
+        #[command(subcommand)]
+        command: BuildCommand,
+    },
+    /// Show and change settings (global, or a project's with --project)
+    #[command(after_help = CONFIG_HELP)]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Review pull requests with an agent, then edit and post the drafts
+    Review {
+        #[command(subcommand)]
+        command: ReviewCommand,
+    },
+    /// Open the terminal UI (needs a terminal; starts the daemon if needed)
+    Tui,
+    /// Stream daemon events as JSON lines
+    #[command(hide = true)]
+    Events {
+        /// Replay events after this sequence number first (default: only new events)
+        #[arg(long)]
+        after: Option<u64>,
+    },
+}
+
+pub const CONFIG_HELP: &str = "\
+Each setting resolves project, then global, then the system default; `list` shows where each
+value comes from. Values are typed: `true`/`false`, numbers, words, commands (split like a shell
+would, never run by one) and file lists (`a.md,b.md` or a JSON list; in a project, paths in its
+clone). `[terminal] command` in the config file is the global apps.terminal.";
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Every setting with its value and where it comes from
+    List {
+        /// A project (name, id, root or owner/name); default: the global settings
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// One setting
+    Get {
+        key: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Set a setting (globally, or for --project)
+    Set {
+        key: String,
+        /// The value (a JSON value is taken as is)
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove a setting from a scope: it inherits again
+    Unset {
+        key: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: Option<DaemonCommand>,
+    /// Make sure a daemon is running in the background, then return
+    #[arg(long)]
+    pub detach: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Stop the running daemon
+    Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Register the repository containing PATH (default: current directory)
+    Add { path: Option<PathBuf> },
+    /// List registered projects
+    List,
+    /// Unregister a project by name or id
+    Remove { project: String },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ListWhat {
+    /// Pull requests, with their GitHub Projects board Status (STATUS, `-` on no board)
+    Prs,
+    /// Issues, with their GitHub Projects board Status (STATUS, `-` on no board)
+    Issues,
+    Worktrees,
+    /// Your pull requests, with their board Status
+    MyPrs,
+    /// Issues assigned to you, with their board Status
+    MyIssues,
+    /// Milestones (open and closed) of the registered repositories
+    Milestones,
+    /// Labels of the registered repositories
+    Labels,
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    pub what: ListWhat,
+    /// Closed and merged items instead of open ones
+    #[arg(long)]
+    pub closed: bool,
+    /// Only the project containing the current directory
+    #[arg(long, conflicts_with = "project")]
+    pub current: bool,
+    /// Only this project (name, id, root or owner/name); milestones and labels only
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    /// Maximum number of items
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub limit: u32,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Accept all defaults without prompting
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Create a task: a branch `trd/<slug>` and a worktree for it
+    New(TaskNewArgs),
+    /// List tasks
+    List {
+        /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Show one task
+    Show {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Open an interactive Claude Code session for a task in a new terminal window
+    #[command(after_help = LAUNCH_HELP)]
+    Launch(TaskLaunchArgs),
+    /// Mark a task abandoned (its branch is kept)
+    Abandon {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Also remove the task's worktree
+        #[arg(long)]
+        remove_worktree: bool,
+        /// Remove the worktree even if it has local changes (they are lost)
+        #[arg(long, requires = "remove_worktree")]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNewArgs {
+    /// What the task is, e.g. "Fix login"
+    pub name: String,
+    /// Project name or id (default: the project containing the current directory)
+    #[arg(long)]
+    pub project: Option<String>,
+    #[arg(long, value_enum, default_value_t = TaskKindArg::Dev)]
+    pub kind: TaskKindArg,
+    /// Branch, tag or commit to start from (default: the project's default branch). `auto`
+    /// asks the agent to pick one and shows its pick (accept it with --yes)
+    #[arg(long)]
+    pub base: Option<String>,
+    /// With --base auto: the issue the task is for, `owner/repo#N` or `N` (this project's
+    /// repository); its milestone and linked pull requests inform the pick
+    #[arg(long, value_name = "ISSUE")]
+    pub issue: Option<String>,
+    /// Paths (globs) this task is expected to change; repeatable
+    #[arg(long = "owns", value_name = "GLOB")]
+    pub owns: Vec<String>,
+    /// Then open a Claude Code session for it (see `vett task launch --help`)
+    #[arg(long)]
+    pub launch: bool,
+    #[command(flatten)]
+    pub launch_opts: LaunchArgs,
+}
+
+pub const LAUNCH_HELP: &str = "\
+The window runs `claude` in the task's worktree. Files become `@path` references in the
+prompt (as in Claude Code); files outside the worktree also get `--add-dir`. The project's
+context.launch files are attached too (--no-context leaves them out). Without -p or
+--prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR) for the prompt.
+
+Mode, effort and model default to the project's agent.launch.* settings (`vett config list`).
+The terminal is the apps.terminal setting (`command` under `[terminal]` in the config file),
+else $TERMINAL, else the first found of kitty, alacritty, foot, wezterm, ghostty, konsole,
+gnome-terminal, xterm.
+
+--mode bypassPermissions lets claude run any command without asking: on a terminal you must
+type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
+
+#[derive(Debug, Args)]
+pub struct TaskLaunchArgs {
+    /// Task slug or id
+    pub task: String,
+    #[arg(long)]
+    pub project: Option<String>,
+    #[command(flatten)]
+    pub opts: LaunchArgs,
+}
+
+#[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
+pub struct LaunchArgs {
+    /// The prompt; may contain `@path` references
+    #[arg(short = 'p', long, value_name = "TEXT", conflicts_with = "prompt_file")]
+    pub prompt: Option<String>,
+    /// Read the prompt from FILE
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
+    /// Put this file or directory in context as an `@` reference; repeatable
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// Permission mode
+    #[arg(long, value_name = "MODE", value_parser = clap::builder::PossibleValuesParser::new(MODES))]
+    pub mode: Option<String>,
+    /// Effort level (default: the project's `agent.launch.effort`; with `task new --base
+    /// auto`, also the base pick's)
+    #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(EFFORTS))]
+    pub effort: Option<String>,
+    /// The model, e.g. `opus` (default: the project's `agent.launch.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
+    /// Attach none of the project's `context.launch` files
+    #[arg(long)]
+    pub no_context: bool,
+    /// Do not ask before launching (bypassPermissions still asks on a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Allow --mode bypassPermissions without typing `yes`
+    #[arg(long)]
+    pub i_understand_bypass: bool,
+}
+
+/// Permission modes, as `claude --permission-mode` names them (`default` passes none).
+pub const MODES: [&str; 6] = [
+    "plan",
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TaskKindArg {
+    Dev,
+    Review,
+    Triage,
+    Custom,
+}
+
+impl TaskKindArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Review => "review",
+            Self::Triage => "triage",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command, ListWhat};
+
+    #[test]
+    fn clap_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_list_with_flags() {
+        let cli = Cli::try_parse_from([
+            "vett",
+            "--json",
+            "list",
+            "my-prs",
+            "--closed",
+            "--current",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Some(Command::List(args)) = cli.command else {
+            panic!("expected list")
+        };
+        assert!(matches!(args.what, ListWhat::MyPrs));
+        assert!(args.closed && args.current);
+        assert_eq!(args.limit, 5);
+    }
+
+    #[test]
+    fn json_flag_is_global() {
+        assert!(
+            Cli::try_parse_from(["vett", "status", "--json"])
+                .unwrap()
+                .json
+        );
+    }
+
+    #[test]
+    fn rejects_zero_limit() {
+        assert!(Cli::try_parse_from(["vett", "list", "prs", "--limit", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_task_new_with_repeated_owns() {
+        let cli = Cli::try_parse_from([
+            "vett",
+            "task",
+            "new",
+            "Fix login",
+            "--owns",
+            "src/**",
+            "--owns",
+            "Cargo.toml",
+            "--kind",
+            "review",
+        ])
+        .unwrap();
+        let Some(Command::Task {
+            command: super::TaskCommand::New(args),
+        }) = cli.command
+        else {
+            panic!("expected task new")
+        };
+        assert_eq!(args.name, "Fix login");
+        assert_eq!(args.owns, vec!["src/**", "Cargo.toml"]);
+        assert!(matches!(args.kind, super::TaskKindArg::Review));
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BuildCommand {
+    /// Queue a build in the current directory and stream its output until it ends
+    Run(BuildRunArgs),
+    /// List queued and running builds
+    List {
+        /// Recent finished builds too
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print a build's output
+    Log {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Keep printing until the build ends
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Cancel a queued or running build
+    Cancel {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BuildRunArgs {
+    /// Default: workflow inside an agent session (`VETT_SESSION_ID` set), else interactive
+    #[arg(long, value_enum)]
+    pub priority: Option<BuildPriorityArg>,
+    /// Queue the build and return without waiting
+    #[arg(long)]
+    pub detach: bool,
+    /// The command; a single argument is run as a shell command line
+    #[arg(last = true, required = true, num_args = 1..)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BuildPriorityArg {
+    Interactive,
+    Workflow,
+    Background,
+}
+
+impl BuildPriorityArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Workflow => "workflow",
+            Self::Background => "background",
+        }
+    }
+}
+
+const REVIEW_KEY_HELP: &str = "Review id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)";
+
+const REVIEW_KEYS_HELP: &str = "Review ids, or unique prefixes or suffixes of at least 4 characters (the 8-character short ids work); several are posted one after another";
+
+const POST_AFTER_HELP: &str = "\
+Several reviews (several ids, or --all) are previewed together, confirmed once and posted one
+after another; a failure skips that review and the rest are still posted. Ctrl-C stops before
+the next post (never during one).
+
+Exit code with several reviews: 0 when all were posted; else 7 if any may already be posted
+(ambiguous) or GitHub was unavailable; else the code of the first other error (e.g. 1, 5, 6);
+else 4 (stale or refused). 130 after Ctrl-C. With --json: one document
+{\"results\": [{\"id\", \"pr\", \"outcome\", \"url\"?, \"error\"?}]}, outcome one of posted, stale,
+refused, ambiguous, error.";
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    /// List pull requests that ask for your review
+    Requests {
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Start agent reviews of pull requests (each one produces a draft you can edit and post)
+    Start(ReviewStartArgs),
+    /// List reviews, newest first
+    List {
+        /// Only these states, comma-separated: queued, running, drafted, posted, failed, cancelled
+        #[arg(long, value_delimiter = ',')]
+        state: Vec<String>,
+        /// Maximum number of reviews
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
+    },
+    /// Show a review and its draft
+    Show {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Edit a draft as TOML in $VISUAL, $EDITOR or vi
+    Edit {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Post drafted reviews to GitHub (asks first, once for all of them)
+    #[command(after_help = POST_AFTER_HELP)]
+    Post {
+        #[arg(
+            value_name = "REVIEW",
+            help = REVIEW_KEYS_HELP,
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        review: Vec<String>,
+        /// Every drafted review
+        #[arg(long)]
+        all: bool,
+        /// With --all: only this project (name, id, root path or owner/repo)
+        #[arg(long, requires = "all")]
+        project: Option<String>,
+        /// Post without asking (required when there is no terminal)
+        #[arg(long)]
+        yes: bool,
+        /// Post even if the pull request head moved since the draft
+        #[arg(long)]
+        allow_stale: bool,
+    },
+    /// Cancel a queued or running review, or discard a draft
+    Cancel {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+    },
+    /// Print a review's agent output
+    Log {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Keep printing until the review ends
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Show or set the review guide (a .md file that steers the agent) of a project
+    Guide(ReviewGuideArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewGuideArgs {
+    /// Project (name, id, root path or owner/repo); default: the current directory's project
+    #[arg(long, global = true)]
+    pub project: Option<String>,
+    #[command(subcommand)]
+    pub action: Option<GuideAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GuideAction {
+    /// Always use this guide for reviews in the project
+    Set {
+        /// A .md file in the project's clone, read as it is on disk there (relative to the project root; typed inside the project, relative to the current directory)
+        path: String,
+    },
+    /// Never use a guide in the project, and do not ask again
+    Never,
+    /// Forget the remembered choice: `vett review start` asks again
+    Forget,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewStartArgs {
+    /// Pull requests: `N` (in --project, or the project of the current directory) or `owner/repo#N`
+    #[arg(
+        value_name = "PR",
+        conflicts_with = "pending",
+        required_unless_present = "pending"
+    )]
+    pub prs: Vec<String>,
+    /// Every pull request that asks for your review
+    #[arg(long)]
+    pub pending: bool,
+    /// With --pending: only pull requests not updated for this long (e.g. 30m, 4h, 2d)
+    #[arg(long, value_parser = parse_duration_secs, value_name = "AGE")]
+    pub older_than: Option<u64>,
+    /// How thorough the review is (default: each project's `agent.review.effort`, medium)
+    #[arg(long, value_enum)]
+    pub effort: Option<EffortArg>,
+    /// The model, e.g. `opus` (default: each project's `agent.review.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
+    /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Review guide for every project started: a .md file in each project's clone, read as it is on disk there (relative to each project root; typed inside a project, relative to the current directory there)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_guide")]
+    pub guide: Option<String>,
+    /// Use no review guide, even a remembered one
+    #[arg(long)]
+    pub no_guide: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EffortArg {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl EffortArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// `30m`, `4h`, `2d`, `1w` or `90s`: a whole number and a unit, as seconds.
+pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("`{text}` needs a unit: s, m, h, d or w (e.g. 4h)"))?;
+    let (digits, unit) = text.split_at(split);
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration like 30m, 4h or 2d"))?;
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => {
+            return Err(format!(
+                "unknown unit `{unit}` in `{text}`: use s, m, h, d or w"
+            ));
+        }
+    };
+    n.checked_mul(per)
+        .ok_or_else(|| format!("`{text}` is too long"))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, ReviewCommand, parse_duration_secs};
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_secs("30m"), Ok(1800));
+        assert_eq!(parse_duration_secs("4h"), Ok(14_400));
+        assert_eq!(parse_duration_secs("2d"), Ok(172_800));
+        assert_eq!(parse_duration_secs("90s"), Ok(90));
+        assert!(parse_duration_secs("4").is_err());
+        assert!(parse_duration_secs("h").is_err());
+        assert!(parse_duration_secs("4x").is_err());
+        assert!(parse_duration_secs("-4h").is_err());
+        assert!(parse_duration_secs("99999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn start_needs_prs_or_pending_but_not_both() {
+        assert!(Cli::try_parse_from(["vett", "review", "start"]).is_err());
+        assert!(Cli::try_parse_from(["vett", "review", "start", "5", "--pending"]).is_err());
+        let cli = Cli::try_parse_from([
+            "vett",
+            "review",
+            "start",
+            "--pending",
+            "--older-than",
+            "4h",
+            "--effort",
+            "high",
+        ])
+        .unwrap();
+        let Some(Command::Review {
+            command: ReviewCommand::Start(args),
+        }) = cli.command
+        else {
+            panic!("expected review start")
+        };
+        assert_eq!(args.older_than, Some(14_400));
+        assert!(args.pending);
+    }
+}

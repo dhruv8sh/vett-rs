@@ -1,0 +1,458 @@
+use vett_api::{
+    EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto, ItemUpdateDto,
+    LabelDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto, PullRequestDto,
+    WarningDto, WorktreeDto,
+};
+use vett_core::event::Event;
+use vett_core::forge::{
+    ForgeItem, Issue, ItemKind, ItemState, Label, Milestone, MilestoneState, PullRequest,
+};
+use vett_core::project::Project;
+use vett_core::services::forge_meta::{ItemChange, ItemUpdate};
+use vett_core::services::forge_query::{Listing, RepoWarning};
+use vett_core::services::worktrees::WorktreeView;
+
+use crate::error::port_code;
+
+pub fn project(p: &Project) -> ProjectDto {
+    ProjectDto {
+        id: p.id.to_string(),
+        name: p.name.clone(),
+        root: p.root.display().to_string(),
+        repo: p.repo.to_string(),
+        default_branch: p.default_branch.clone(),
+        registered_at: p.registered_at.to_string(),
+    }
+}
+
+fn state(s: ItemState) -> ItemStateDto {
+    match s {
+        ItemState::Open => ItemStateDto::Open,
+        ItemState::Closed => ItemStateDto::Closed,
+        ItemState::Merged => ItemStateDto::Merged,
+    }
+}
+
+pub fn pr(p: PullRequest) -> PullRequestDto {
+    PullRequestDto {
+        repo: p.repo.to_string(),
+        number: p.number,
+        title: p.title,
+        author: p.author,
+        state: state(p.state),
+        draft: p.is_draft,
+        url: p.url,
+        head_ref: p.head_ref,
+        milestone: p.milestone,
+        labels: p.labels,
+        updated_at: p.updated_at.to_string(),
+        board_status: board_status(p.board_status),
+    }
+}
+
+pub fn issue(i: Issue) -> IssueDto {
+    IssueDto {
+        repo: i.repo.to_string(),
+        number: i.number,
+        title: i.title,
+        author: i.author,
+        assignees: i.assignees,
+        state: state(i.state),
+        labels: i.labels,
+        milestone: i.milestone,
+        url: i.url,
+        updated_at: i.updated_at.to_string(),
+        board_status: board_status(i.board_status),
+    }
+}
+
+pub fn milestone(m: Milestone) -> MilestoneDto {
+    MilestoneDto {
+        repo: m.repo.to_string(),
+        number: m.number,
+        percent_complete: m.percent_complete(),
+        title: m.title,
+        description: m.description,
+        state: match m.state {
+            MilestoneState::Open => MilestoneStateDto::Open,
+            MilestoneState::Closed => MilestoneStateDto::Closed,
+        },
+        due_on: m.due_on.map(|t| t.to_string()),
+        open_issues: m.open_issues,
+        closed_issues: m.closed_issues,
+        url: m.url,
+    }
+}
+
+pub fn label(l: Label) -> LabelDto {
+    LabelDto {
+        repo: l.repo.to_string(),
+        name: l.name,
+        color: l.color,
+        description: l.description,
+    }
+}
+
+pub fn item_kind(k: ItemKind) -> ItemKindDto {
+    match k {
+        ItemKind::Issue => ItemKindDto::Issue,
+        ItemKind::Pr => ItemKindDto::Pr,
+    }
+}
+
+pub fn item_kind_from(k: ItemKindDto) -> ItemKind {
+    match k {
+        ItemKindDto::Issue => ItemKind::Issue,
+        ItemKindDto::Pr => ItemKind::Pr,
+    }
+}
+
+pub fn forge_item(i: ForgeItem) -> ForgeItemDto {
+    ForgeItemDto {
+        repo: i.repo.to_string(),
+        kind: item_kind(i.kind),
+        number: i.number,
+        title: i.title,
+        author: i.author,
+        state: state(i.state),
+        url: i.url,
+        milestone: i.milestone,
+        labels: i.labels,
+        updated_at: i.updated_at.to_string(),
+        body: i.body,
+        linked_prs: i
+            .linked_prs
+            .into_iter()
+            .map(|p| LinkedPrDto {
+                number: p.number,
+                title: p.title,
+                author: p.author,
+                state: state(p.state),
+                url: p.url,
+                board_status: board_status(p.board_status),
+            })
+            .collect(),
+        board_status: board_status(i.board_status),
+    }
+}
+
+pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
+    ItemUpdateDto {
+        repo: u.repo.to_string(),
+        kind: item_kind(u.kind),
+        number: u.number,
+        change: match u.change {
+            ItemChange::Milestone(milestone) => ItemChangeDto::Milestone { milestone },
+            ItemChange::Labels(edit) => ItemChangeDto::Labels {
+                add: edit.add,
+                remove: edit.remove,
+            },
+        },
+    }
+}
+
+pub fn worktree(v: WorktreeView) -> WorktreeDto {
+    WorktreeDto {
+        project: v.project,
+        path: v.entry.path.display().to_string(),
+        branch: v.entry.branch,
+        head: v.entry.head,
+        detached: v.entry.detached,
+        managed: v.managed,
+    }
+}
+
+fn warning(w: RepoWarning) -> WarningDto {
+    WarningDto {
+        repo: w.repo.to_string(),
+        code: port_code(w.error.kind),
+        message: w.error.message,
+        hint: w.error.hint,
+        board: w.board,
+    }
+}
+
+pub fn board_status(s: Option<vett_core::forge::BoardStatus>) -> Option<vett_api::BoardStatusDto> {
+    s.map(|s| vett_api::BoardStatusDto {
+        project: s.project,
+        name: s.name,
+        color: s.color,
+    })
+}
+
+pub fn listing<T, U>(l: Listing<T>, f: impl Fn(T) -> U) -> ListDto<U> {
+    ListDto {
+        items: l.items.into_iter().map(f).collect(),
+        warnings: l.warnings.into_iter().map(warning).collect(),
+    }
+}
+
+pub fn event(e: &Event) -> EventDto {
+    EventDto {
+        seq: e.seq,
+        at: e.at.to_string(),
+        kind: e.kind.as_str().to_string(),
+        project: e.project.map(|p| p.to_string()),
+        payload: e.payload.clone(),
+    }
+}
+
+/// `project`: the task's project, if it still exists.
+pub fn task(
+    t: &vett_core::task::Task,
+    project: Option<&vett_core::project::Project>,
+) -> vett_api::TaskDto {
+    use vett_core::task::TaskOwner;
+    vett_api::TaskDto {
+        id: t.id.to_string(),
+        project: project.map_or_else(|| "?".to_string(), |p| p.name.clone()),
+        project_id: t.project.to_string(),
+        repo: project.map(|p| p.repo.to_string()).unwrap_or_default(),
+        name: t.name.clone(),
+        slug: t.slug.clone(),
+        kind: t.kind.as_str().to_string(),
+        owner: t.owner.as_ref().map(|o| match o {
+            TaskOwner::Human { login } => login.clone(),
+            TaskOwner::Agent => "agent".to_string(),
+        }),
+        branch: t.branch.clone(),
+        base: t.base.clone(),
+        worktree: t.worktree.display().to_string(),
+        owned_paths: t.owned_paths.clone(),
+        status: t.status.as_str().to_string(),
+        pr_number: t.pr_number,
+        created_at: t.created_at.to_string(),
+        updated_at: t.updated_at.to_string(),
+    }
+}
+
+pub fn build(
+    j: &vett_core::build::BuildJob,
+    project: Option<&str>,
+    waiting: Option<&str>,
+) -> vett_api::BuildDto {
+    let id = j.id.to_string();
+    vett_api::BuildDto {
+        // The end of the id: UUIDv7's leading characters are a timestamp.
+        short_id: id[id.len().saturating_sub(8)..].to_string(),
+        id,
+        project: project.map(str::to_string),
+        task: j.task.map(|t| t.to_string()),
+        command: j.command.clone(),
+        cwd: j.cwd.display().to_string(),
+        priority: j.priority.as_str().to_string(),
+        state: j.state.as_str().to_string(),
+        requested_by: j.requested_by.clone(),
+        queued_at: j.queued_at.to_string(),
+        started_at: j.started_at.map(|t| t.to_string()),
+        finished_at: j.finished_at.map(|t| t.to_string()),
+        exit_code: j.exit_code,
+        reason: j.reason.clone(),
+        log: j.log.display().to_string(),
+        waiting: (j.state == vett_core::build::BuildState::Queued)
+            .then(|| waiting.map(str::to_string))
+            .flatten(),
+    }
+}
+
+fn short_id(id: &str) -> String {
+    // The end of the id: UUIDv7's leading characters are a timestamp.
+    id[id.len().saturating_sub(8)..].to_string()
+}
+
+pub fn draft(d: &vett_core::review::ReviewDraft) -> vett_api::ReviewDraftDto {
+    vett_api::ReviewDraftDto {
+        verdict: d.verdict.as_str().to_string(),
+        summary: d.summary.clone(),
+        comments: d
+            .comments
+            .iter()
+            .map(|c| vett_api::DraftCommentDto {
+                path: c.path.clone(),
+                line: c.line,
+                side: c.side.as_str().to_string(),
+                body: c.body.clone(),
+                severity: c.severity.as_str().to_string(),
+                included: c.included,
+            })
+            .collect(),
+    }
+}
+
+/// `Invalid` for an unknown verdict, side or severity (the message lists the valid ones).
+pub fn draft_from(
+    d: vett_api::ReviewDraftDto,
+) -> Result<vett_core::review::ReviewDraft, crate::error::ApiError> {
+    use vett_core::review::{DraftComment, ReviewDraft};
+    let invalid =
+        |e: vett_core::review::ParseNameError| crate::error::ApiError::invalid(e.to_string());
+    let comments = d
+        .comments
+        .into_iter()
+        .map(|c| {
+            Ok(DraftComment {
+                path: c.path,
+                line: c.line,
+                side: c.side.parse().map_err(invalid)?,
+                body: c.body,
+                severity: c.severity.parse().map_err(invalid)?,
+                included: c.included,
+            })
+        })
+        .collect::<Result<Vec<_>, crate::error::ApiError>>()?;
+    Ok(ReviewDraft {
+        verdict: d.verdict.parse().map_err(invalid)?,
+        summary: d.summary,
+        comments,
+    })
+}
+
+pub fn review(
+    r: &vett_core::review::ReviewRun,
+    project: &str,
+    log: &std::path::Path,
+) -> vett_api::ReviewDto {
+    let id = r.id.to_string();
+    vett_api::ReviewDto {
+        short_id: short_id(&id),
+        id,
+        project: project.to_string(),
+        project_id: r.project.to_string(),
+        repo: r.repo.to_string(),
+        number: r.number,
+        title: r.title.clone(),
+        author: r.author.clone(),
+        url: r.url.clone(),
+        base_ref: r.base_ref.clone(),
+        head_sha: r.head_sha.clone(),
+        effort: r.effort.as_str().to_string(),
+        state: r.state.as_str().to_string(),
+        reason: r.reason.clone(),
+        queued_at: r.queued_at.to_string(),
+        started_at: r.started_at.map(|t| t.to_string()),
+        finished_at: r.finished_at.map(|t| t.to_string()),
+        posted_at: r.posted_at.map(|t| t.to_string()),
+        log: log.display().to_string(),
+        draft: r.draft.as_ref().map(draft),
+        model: r.model.clone(),
+        guide: r.guide.as_ref().map(|g| vett_api::ReviewGuideDto {
+            path: g.path.clone(),
+            size: g.size(),
+        }),
+    }
+}
+
+pub fn guide_choice(c: &vett_core::review::GuideChoice) -> vett_api::GuideChoiceDto {
+    use vett_core::review::GuideChoice;
+    match c {
+        GuideChoice::Always(path) => vett_api::GuideChoiceDto::Always { path: path.clone() },
+        GuideChoice::Never => vett_api::GuideChoiceDto::Never,
+    }
+}
+
+pub fn guide_choice_from(c: vett_api::GuideChoiceDto) -> vett_core::review::GuideChoice {
+    use vett_core::review::GuideChoice;
+    match c {
+        vett_api::GuideChoiceDto::Always { path } => GuideChoice::Always(path),
+        vett_api::GuideChoiceDto::Never => GuideChoice::Never,
+    }
+}
+
+pub fn guide_selection(s: vett_api::GuideSelectionDto) -> vett_core::review::GuideSelection {
+    use vett_api::GuideSelectionDto;
+    use vett_core::review::GuideSelection;
+    match s {
+        GuideSelectionDto::Default => GuideSelection::Default,
+        GuideSelectionDto::None => GuideSelection::None,
+        GuideSelectionDto::Path(path) => GuideSelection::Path(path),
+    }
+}
+
+pub fn guides(info: &vett_core::services::reviews::GuideInfo) -> vett_api::ReviewGuidesDto {
+    vett_api::ReviewGuidesDto {
+        project: info.project.name.clone(),
+        project_id: info.project.id.to_string(),
+        candidates: info
+            .candidates
+            .iter()
+            .map(|c| vett_api::GuideCandidateDto {
+                path: c.path.clone(),
+                size: c.size,
+            })
+            .collect(),
+        remembered: info.remembered.as_ref().map(guide_choice),
+    }
+}
+
+pub fn review_request(
+    project: &Project,
+    r: vett_core::review::ReviewRequest,
+    review: Option<&vett_core::review::ReviewRun>,
+) -> vett_api::ReviewRequestDto {
+    vett_api::ReviewRequestDto {
+        project: project.name.clone(),
+        project_id: project.id.to_string(),
+        repo: r.repo.to_string(),
+        number: r.number,
+        title: r.title,
+        author: r.author,
+        url: r.url,
+        base_ref: r.base_ref,
+        head_ref: r.head_ref,
+        head_sha: r.head_sha,
+        updated_at: r.updated_at.to_string(),
+        is_draft: r.is_draft,
+        milestone: r.milestone,
+        labels: r.labels,
+        board_status: board_status(r.board_status),
+        review: review.map(|run| {
+            let id = run.id.to_string();
+            vett_api::ReviewRefDto {
+                short_id: short_id(&id),
+                id,
+                state: run.state.as_str().to_string(),
+            }
+        }),
+    }
+}
+
+pub fn setting(r: &vett_core::settings::Resolved) -> vett_api::SettingDto {
+    use vett_core::settings::Kind;
+    let (choices, min, max) = match r.def.kind {
+        Kind::Enum(choices) => (
+            choices.iter().map(|c| (*c).to_string()).collect(),
+            None,
+            None,
+        ),
+        Kind::Int { min, max } => (Vec::new(), Some(min), Some(max)),
+        _ => (Vec::new(), None, None),
+    };
+    vett_api::SettingDto {
+        key: r.def.key.to_string(),
+        section: r.def.section.as_str().to_string(),
+        kind: r.def.kind.name().to_string(),
+        value: r.value.clone(),
+        source: r.source.as_str().to_string(),
+        from_config: r.from_config,
+        inherited: r.inherited.clone(),
+        inherited_source: r.inherited_source.as_str().to_string(),
+        default: r.def.default.value(),
+        default_hint: r.def.default.env_hint().map(str::to_string),
+        choices,
+        min,
+        max,
+        description: r.def.description.to_string(),
+    }
+}
+
+pub fn settings(s: &vett_core::services::settings::ScopeSettings) -> vett_api::SettingsDto {
+    vett_api::SettingsDto {
+        scope: s
+            .project
+            .as_ref()
+            .map_or_else(|| "global".to_string(), |p| p.name.clone()),
+        project_id: s.project.as_ref().map(|p| p.id.to_string()),
+        project_root: s.project.as_ref().map(|p| p.root.display().to_string()),
+        settings: s.settings.iter().map(setting).collect(),
+    }
+}
