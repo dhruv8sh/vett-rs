@@ -28,7 +28,14 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     // matching one if it was stopped.
     crate::version::check(ctx).await;
     ctx.client.get::<StatusDto>(routes::STATUS).await?;
-    trd_tui::run(ctx.plain_client.clone())
+    // The launch form opens windows from here; a broken config file only disables that.
+    let config = trd_daemon::config::Config::load(&ctx.paths.config_file()).unwrap_or_default();
+    let options = trd_tui::Options {
+        terminal: config.terminal.command,
+        claude: config.agents.claude,
+        launchers: ctx.paths.launchers(),
+    };
+    trd_tui::run(ctx.plain_client.clone(), options)
         .await
         .map_err(|e| ErrorBody::internal(format!("the terminal UI failed: {e:#}")))
 }

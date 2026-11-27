@@ -1,11 +1,15 @@
 //! Tasks: every task with its state, branch and worktree.
 
+use std::collections::HashMap;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Stylize;
 use ratatui::widgets::Cell;
 
 use crate::app::App;
+use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
 use trd_api::TaskDto;
@@ -13,7 +17,67 @@ use trd_api::TaskDto;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::Tasks];
-pub const KEYS: &[(&str, &str)] = &[];
+pub const KEYS: &[(&str, &str)] = &[
+    ("l", "launch claude for the task in a new terminal window"),
+    ("n", "new task (then launch, optionally)"),
+    ("  @", "in the prompt: complete a file of the worktree"),
+    ("  ctrl-f", "in the launch form: pick several files"),
+    (
+        "  alt-enter",
+        "in the prompt: new line (ctrl-j too); enter launches",
+    ),
+];
+
+/// `l` launches, `n` creates.
+pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('l') => {
+            let tasks = visible(app);
+            let task = app
+                .tasks
+                .sel
+                .selected(tasks.len())
+                .map(|i| tasks[i].clone());
+            if let Some(task) = task {
+                return Some(super::launch::open(app, &task));
+            }
+            app.error("no task selected");
+            Some(Vec::new())
+        }
+        KeyCode::Char('n') => {
+            let tasks = visible(app);
+            let project = app
+                .tasks
+                .sel
+                .selected(tasks.len())
+                .map(|i| tasks[i].project.clone());
+            super::new_task::open(app, project);
+            Some(Vec::new())
+        }
+        _ => None,
+    }
+}
+
+/// The permission mode of each task's latest launch among the events seen, by task id.
+fn launches(app: &App) -> HashMap<&str, &str> {
+    let mut out = HashMap::new();
+    // Newest first: the first one seen per task wins.
+    for e in app.events.iter().filter(|e| e.kind == "task.launched") {
+        if let (Some(task), Some(mode)) = (
+            e.payload.get("task").and_then(serde_json::Value::as_str),
+            e.payload.get("mode").and_then(serde_json::Value::as_str),
+        ) {
+            out.entry(task).or_insert(mode);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Default)]
 pub struct TasksState {
@@ -73,6 +137,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let tasks = visible(app);
     let total = app.data.tasks.as_ref().map_or(0, Vec::len);
     let filter = &app.tasks.filter;
+    let launched = launches(app);
     let rows = tasks
         .iter()
         .map(|t| {
@@ -83,6 +148,11 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(t.project.as_str()),
                     Cell::from(t.status.as_str()).style(fmt::state_style(&t.status)),
                     Cell::from(t.kind.as_str()),
+                    match launched.get(t.id.as_str()) {
+                        Some(&"bypassPermissions") => Cell::from("bypass").red(),
+                        Some(mode) => Cell::from(*mode).green(),
+                        None => Cell::from(""),
+                    },
                     Cell::from(t.branch.as_str()),
                     Cell::from(t.worktree.as_str()).dim(),
                 ],
@@ -95,12 +165,15 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             filter.count(tasks.len(), total),
             filter.suffix()
         ),
-        &["task", "project", "state", "kind", "branch", "worktree"],
+        &[
+            "task", "project", "state", "kind", "launched", "branch", "worktree",
+        ],
         vec![
             Constraint::Fill(2),
             Constraint::Fill(1),
             Constraint::Length(11),
             Constraint::Length(7),
+            Constraint::Length(11),
             Constraint::Fill(2),
             Constraint::Fill(3),
         ],
@@ -113,7 +186,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     } else if filter.is_active() {
         crate::widgets::filter::NO_MATCH
     } else {
-        "no tasks; create one with `trd task new`"
+        "no tasks; n creates one (or `trd task new`)"
     })
     .render(frame, area);
 }
@@ -133,6 +206,30 @@ mod tests {
         assert!(screen.contains("in_progress"));
         assert!(screen.contains("trd/fix-login"));
         assert!(screen.contains("/wt/fix-login"));
+    }
+
+    #[test]
+    fn launched_column_shows_the_latest_launch_mode() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        let mut e = event(1, "task.launched");
+        e.payload = serde_json::json!({"task": "task-docs", "slug": "docs", "mode": "plan"});
+        update(&mut app, crate::msg::Msg::Event(e));
+        let mut e = event(2, "task.launched");
+        e.payload =
+            serde_json::json!({"task": "task-docs", "slug": "docs", "mode": "bypassPermissions"});
+        update(&mut app, crate::msg::Msg::Event(e));
+        let screen = render(&app, 160, 12);
+        assert!(screen.contains("launched"), "{screen}");
+        let docs = screen.lines().find(|l| l.contains("docs")).unwrap();
+        assert!(docs.contains("bypass"), "{screen}");
+        assert!(
+            !screen
+                .lines()
+                .find(|l| l.contains("fix-login"))
+                .unwrap()
+                .contains("plan")
+        );
     }
 
     #[test]

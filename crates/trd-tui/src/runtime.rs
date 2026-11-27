@@ -1,8 +1,9 @@
 //! The async loop around the pure app: merges terminal input, a tick and the daemon event
 //! stream into [`Msg`]s, runs [`Effect`]s on spawned tasks, and draws after each message.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream, KeyEventKind};
@@ -10,9 +11,10 @@ use futures::{FutureExt, StreamExt};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use trd_api::{
-    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
-    ForgeMetaParams, ListDto, ListParams, PullRequestDto, ReviewListParams, ReviewLogParams,
-    ScopeParam, StartReviewsRequest, StateParam, StatusDto, TaskDto, TaskQuery, routes,
+    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, CreateTaskReq,
+    ErrorBody, ErrorCode, ForgeMetaParams, ListDto, ListParams, PullRequestDto, ReviewListParams,
+    ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam, StatusDto, TaskDto,
+    TaskLaunchedReq, TaskQuery, routes,
 };
 use trd_client::{Client, ClientError, Since};
 
@@ -30,14 +32,26 @@ const PR_LIMIT: u32 = 50;
 const BUILD_LIMIT: u32 = 50;
 const REVIEW_LIMIT: u32 = 100;
 
+/// How the launch form opens Claude Code sessions (from the config file).
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// `[terminal] command`; `None`: `$TERMINAL`, else the first known terminal found.
+    pub terminal: Option<String>,
+    /// `[agents] claude`; `None`: `claude`.
+    pub claude: Option<PathBuf>,
+    /// Where launcher scripts go (for terminals that take no working directory).
+    pub launchers: PathBuf,
+}
+
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
 /// and always gives it back, on errors and panics too.
-pub async fn run(client: Client) -> anyhow::Result<()> {
+pub async fn run(client: Client, options: Options) -> anyhow::Result<()> {
+    let options = Arc::new(options);
     let mut signals = Signals::new()?;
     let mut guard = TerminalGuard::new()?;
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let sse = tokio::spawn(sse_loop(client.clone(), tx.clone()));
-    let result = event_loop(&mut guard, &mut signals, &client, &tx, &mut rx).await;
+    let result = event_loop(&mut guard, &mut signals, &client, &options, &tx, &mut rx).await;
     sse.abort();
     drop(guard);
     result
@@ -84,6 +98,7 @@ async fn event_loop(
     guard: &mut TerminalGuard,
     signals: &mut Signals,
     client: &Client,
+    options: &Arc<Options>,
     tx: &UnboundedSender<Msg>,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
 ) -> anyhow::Result<()> {
@@ -118,7 +133,7 @@ async fn event_loop(
                     keys = EventStream::new();
                     let _ = tx.send(Msg::Edited { target, result });
                 }
-                other => spawn_effect(client.clone(), tx.clone(), other),
+                other => spawn_effect(client.clone(), options.clone(), tx.clone(), other),
             }
         }
         guard.terminal.draw(|frame| ui::draw(&app, frame))?;
@@ -151,11 +166,11 @@ fn error_text(e: &ClientError) -> String {
 
 /// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
-fn spawn_effect(client: Client, tx: UnboundedSender<Msg>, effect: Effect) {
+fn spawn_effect(client: Client, options: Arc<Options>, tx: UnboundedSender<Msg>, effect: Effect) {
     let what = format!("internal error while running {}", effect_name(&effect));
     let bulk = matches!(effect, Effect::PostReviews { .. });
     let progress = tx.clone();
-    let task = tokio::spawn(async move { execute(&client, &progress, effect).await });
+    let task = tokio::spawn(async move { execute(&client, &options, &progress, effect).await });
     tokio::spawn(async move {
         let msg = match task.await {
             Ok(msg) => msg,
@@ -189,6 +204,9 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::PostReview { .. } => "a review post",
         Effect::PostReviews { .. } => "a bulk review post",
         Effect::OpenUrl(_) => "a browser open",
+        Effect::ListFiles { .. } => "a file listing",
+        Effect::Launch(_) => "a claude launch",
+        Effect::CreateTask { .. } => "a task creation",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
         Effect::LoadMilestoneChoices { .. } | Effect::LoadLabelChoices { .. } => {
             "a milestone or label lookup"
@@ -207,7 +225,12 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Runs one non-terminal effect and returns the message answering it, if any.
-async fn execute(client: &Client, tx: &UnboundedSender<Msg>, effect: Effect) -> Option<Msg> {
+async fn execute(
+    client: &Client,
+    options: &Options,
+    tx: &UnboundedSender<Msg>,
+    effect: Effect,
+) -> Option<Msg> {
     Some(match effect {
         Effect::Fetch(resource) => match fetch(client, resource).await {
             Ok(loaded) => Msg::Loaded(loaded),
@@ -259,6 +282,15 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, effect: Effect) -> 
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
         | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
+        Effect::ListFiles { worktree } => {
+            let dir = PathBuf::from(&worktree);
+            let entries = tokio::task::spawn_blocking(move || trd_launch::files::list(&dir))
+                .await
+                .unwrap_or_default();
+            Msg::Files { worktree, entries }
+        }
+        Effect::Launch(spec) => launch(client, options, spec).await,
+        create @ Effect::CreateTask { .. } => create_task(client, create).await,
         Effect::OpenUrl(url) => match open_url(&url).await {
             Ok(()) => return None,
             Err(error) => Msg::Failed {
@@ -270,6 +302,106 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, effect: Effect) -> 
             what: format!("internal: {terminal:?}"),
             error: ErrorBody::internal("terminal effects run on the main loop"),
         },
+    })
+}
+
+/// Creates the task of an [`Effect::CreateTask`].
+async fn create_task(client: &Client, effect: Effect) -> Msg {
+    let Effect::CreateTask {
+        name,
+        project,
+        base,
+        launch,
+    } = effect
+    else {
+        return Msg::Failed {
+            what: "internal".to_string(),
+            error: ErrorBody::internal("not a task creation"),
+        };
+    };
+    let cwd = match project {
+        Some(_) => None,
+        None => std::env::current_dir()
+            .ok()
+            .map(|d| d.display().to_string()),
+    };
+    let req = CreateTaskReq {
+        name,
+        project,
+        cwd,
+        kind: None,
+        base,
+        owned_paths: Vec::new(),
+    };
+    match client.post::<_, TaskDto>(routes::TASKS, &req).await {
+        Ok(task) => Msg::Done(Done::TaskCreated {
+            task: Box::new(task),
+            launch,
+        }),
+        Err(e) => Msg::Failed {
+            what: "cannot create the task".to_string(),
+            error: e.body(),
+        },
+    }
+}
+
+/// Opens the claude window for `spec` and records the launch with the daemon.
+async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchSpec) -> Msg {
+    let failed = |error: ErrorBody| Msg::Failed {
+        what: format!("cannot launch claude for {}", spec.slug),
+        error,
+    };
+    let terminal = match trd_launch::terminal::choose_here(options.terminal.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            return failed(
+                ErrorBody::new(ErrorCode::DependencyMissing, e.to_string()).with_hint(e.hint()),
+            );
+        }
+    };
+    let req = trd_launch::Request {
+        task: spec.slug.clone(),
+        worktree: PathBuf::from(&spec.worktree),
+        prompt: spec.prompt.clone(),
+        attached: spec
+            .files
+            .iter()
+            .map(|f| trd_launch::Attached {
+                mention: trd_launch::refs::mention(f),
+                add_dir: None,
+            })
+            .collect(),
+        mode: spec.mode,
+        effort: spec.effort.clone(),
+        claude: options
+            .claude
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("claude")),
+    };
+    let plan = trd_launch::plan(&req, &terminal, &options.launchers);
+    if let Err(e) = trd_launch::spawn(&plan) {
+        return failed(ErrorBody::new(
+            ErrorCode::DependencyMissing,
+            format!("cannot start {}: {e}", terminal.program.display()),
+        ));
+    }
+    let recorded = client
+        .post_query::<_, _, TaskDto>(
+            &routes::task_launched(&spec.task_id),
+            &TaskQuery {
+                project: Some(spec.project.clone()),
+            },
+            &TaskLaunchedReq {
+                mode: spec.mode.as_str().to_string(),
+                effort: spec.effort.clone(),
+                terminal: terminal.kind.name().to_string(),
+            },
+        )
+        .await;
+    Msg::Done(Done::Launched {
+        slug: spec.slug,
+        terminal: terminal.kind.name().to_string(),
+        warning: recorded.err().map(|e| error_text(&e)),
     })
 }
 

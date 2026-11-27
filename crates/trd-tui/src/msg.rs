@@ -139,6 +139,18 @@ pub enum Done {
     GuideRemembered(Box<ReviewGuidesDto>),
     /// An item's milestone or labels were changed on GitHub.
     ItemUpdated(Box<ItemUpdateDto>),
+    /// A claude window was opened for task `slug` in `terminal`; `warning` if the daemon
+    /// did not record it.
+    Launched {
+        slug: String,
+        terminal: String,
+        warning: Option<String>,
+    },
+    /// A task was created; `launch`: open the launch form for it.
+    TaskCreated {
+        task: Box<TaskDto>,
+        launch: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,6 +235,11 @@ pub enum Msg {
     LabelChoices {
         item: ItemRef,
         result: Result<Vec<LabelDto>, ErrorBody>,
+    },
+    /// The files of `worktree` (answering `Effect::ListFiles`).
+    Files {
+        worktree: String,
+        entries: Vec<String>,
     },
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {

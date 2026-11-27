@@ -152,7 +152,7 @@ fn payload_summary(e: &EventDto) -> String {
             break;
         }
     }
-    for key in ["command", "name", "state", "reason"] {
+    for key in ["slug", "command", "name", "state", "mode", "reason"] {
         if let Some(v) = get(key) {
             parts.push(v.to_string());
         }

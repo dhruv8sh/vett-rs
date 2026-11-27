@@ -9,5 +9,9 @@ use trd_paths::Paths;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let paths = Paths::resolve()?;
-    trd_tui::run(Client::new(paths.socket())).await
+    let options = trd_tui::Options {
+        launchers: paths.launchers(),
+        ..trd_tui::Options::default()
+    };
+    trd_tui::run(Client::new(paths.socket()), options).await
 }

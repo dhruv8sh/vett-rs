@@ -2756,6 +2756,7 @@ dependencies = [
  "tokio",
  "trd-api",
  "trd-client",
+ "trd-launch",
  "trd-paths",
 ]
 

@@ -15,7 +15,7 @@ use trd_api::{
 use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
-use crate::views::{self, builds, item_edit, milestones, prs, reviews, tasks};
+use crate::views::{self, builds, item_edit, launch, milestones, new_task, prs, reviews, tasks};
 use crate::widgets::{
     ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
     Scroll,
@@ -193,6 +193,10 @@ pub enum Modal {
         item: ItemRef,
         picker: ChecklistPicker,
     },
+    /// The launch form of a task (`l` in Tasks).
+    Launch(Box<launch::LaunchForm>),
+    /// The new task form (`n` in Tasks).
+    NewTask(new_task::NewTaskForm),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,17 +378,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             builds::on_log_failed(app, &id, error);
             Vec::new()
         }
-        Msg::Done(done) => match done {
-            Done::BuildCancelled(build) => {
-                app.info(format!(
-                    "cancelling build {} ({})",
-                    build.short_id, build.command
-                ));
-                app.request(&[Resource::Builds, Resource::Status])
-            }
-            Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
-            other => reviews::on_done(app, other),
-        },
+        Msg::Done(done) => on_done(app, done),
         msg @ (Msg::MilestoneItems { .. }
         | Msg::MilestoneChoices { .. }
         | Msg::LabelChoices { .. }) => handle_forge(app, msg),
@@ -410,6 +404,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         msg @ (Msg::BulkPostProgress { .. } | Msg::BulkPostFinished { .. }) => {
             reviews::on_bulk_msg(app, msg)
         }
+        Msg::Files { worktree, entries } => {
+            launch::on_files(app, &worktree, entries);
+            Vec::new()
+        }
         Msg::Failed { what, error } => {
             app.error(format!("{what}: {}", crate::msg::describe(&error)));
             Vec::new()
@@ -428,6 +426,37 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+    }
+}
+
+/// Results of mutating effects.
+fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
+    match done {
+        Done::BuildCancelled(build) => {
+            app.info(format!(
+                "cancelling build {} ({})",
+                build.short_id, build.command
+            ));
+            app.request(&[Resource::Builds, Resource::Status])
+        }
+        Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
+        Done::Launched {
+            slug,
+            terminal,
+            warning,
+        } => {
+            match warning {
+                Some(w) => app.error(format!(
+                    "opened claude for {slug} in {terminal}, but the daemon did not record it: {w}"
+                )),
+                None => app.info(format!(
+                    "opened claude for {slug} in a new {terminal} window"
+                )),
+            }
+            Vec::new()
+        }
+        Done::TaskCreated { task, launch } => new_task::on_created(app, &task, launch),
+        other => reviews::on_done(app, other),
     }
 }
 
@@ -609,6 +638,8 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             }
         },
         Modal::LabelPicker { item, picker } => item_edit::label_picker_key(app, item, picker, key),
+        Modal::Launch(form) => launch::key(app, form, key),
+        Modal::NewTask(form) => new_task::key(app, form, key),
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -671,6 +702,7 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
             match app.modal.as_mut() {
                 Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
                 Some(Modal::LabelPicker { picker, .. }) => picker.click(i),
+                Some(Modal::Launch(form)) => launch::click_option(form, i),
                 _ => {}
             }
             Vec::new()
@@ -727,7 +759,8 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Notice(notice)) => notice.scroll.nav(nav),
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
             Some(Modal::LabelPicker { picker, .. }) => picker.nav(nav),
-            None => {}
+            Some(Modal::Launch(form)) => launch::wheel(form, !up),
+            Some(Modal::NewTask(_)) | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
     }

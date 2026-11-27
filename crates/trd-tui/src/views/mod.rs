@@ -11,7 +11,9 @@
 pub mod builds;
 pub mod dashboard;
 pub mod item_edit;
+pub mod launch;
 pub mod milestones;
+pub mod new_task;
 pub mod prs;
 pub mod reviews;
 pub mod tasks;
@@ -65,7 +67,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Prs => prs::on_key(app, key),
         ViewId::Builds => builds::on_key(app, key),
         ViewId::Milestones => milestones::on_key(app, key),
-        ViewId::Dashboard | ViewId::Tasks => None,
+        ViewId::Tasks => tasks::on_key(app, key),
+        ViewId::Dashboard => None,
     }
 }
 

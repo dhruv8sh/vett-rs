@@ -75,6 +75,20 @@ pub enum Effect {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// List the worktree's files for `@` completion; answered with `Msg::Files`.
+    ListFiles { worktree: String },
+    /// Open claude in a new terminal window and record the launch; answered with
+    /// `Msg::Done(Done::Launched)` or `Msg::Failed`.
+    Launch(LaunchSpec),
+    /// Create a task (`project` `None`: the one containing trd's working directory);
+    /// answered with `Msg::Done(Done::TaskCreated)` or `Msg::Failed`.
+    CreateTask {
+        name: String,
+        project: Option<String>,
+        base: Option<String>,
+        /// Open the launch form for it once created.
+        launch: bool,
+    },
     /// Open in the browser (`xdg-open`/`open`, detached); failures come back as `Msg::Failed`.
     OpenUrl(String),
     /// Leave the alternate screen and raw mode, run `program args...` on the real terminal,
@@ -92,6 +106,20 @@ pub enum Effect {
         suffix: String,
         target: EditTarget,
     },
+}
+
+/// A Claude Code session to open for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub task_id: String,
+    pub slug: String,
+    pub project: String,
+    pub worktree: String,
+    pub prompt: String,
+    /// Attached files, relative to the worktree.
+    pub files: Vec<String>,
+    pub mode: trd_launch::Mode,
+    pub effort: Option<String>,
 }
 
 /// An issue or pull request whose milestone or labels may be changed, with what it has now.

@@ -86,6 +86,8 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Picker { picker, .. }) => Some(picker.render(frame)),
         Some(Modal::Notice(notice)) => Some(notice.render(frame)),
         Some(Modal::LabelPicker { picker, .. }) => Some(picker.render(frame)),
+        Some(Modal::Launch(form)) => Some(crate::views::launch::render(form, frame)),
+        Some(Modal::NewTask(form)) => Some(crate::views::new_task::render(form, frame)),
     };
     if let Some(hit) = modal {
         app.hits.modal(hit);

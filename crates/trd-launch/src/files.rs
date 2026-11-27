@@ -46,7 +46,7 @@ pub fn with_dirs<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 /// The entries matching `query`, best first, at most `limit`. Ignoring case: entries whose
 /// file name starts with the query, then entries containing it, then entries containing its
 /// characters in order (fuzzy). Shorter paths first within a group. An empty query keeps the
-/// order.
+/// order. The query itself (an entry already typed in full) is not a match.
 pub fn filter<'a>(entries: &'a [String], query: &str, limit: usize) -> Vec<&'a str> {
     if query.is_empty() {
         return entries.iter().take(limit).map(String::as_str).collect();
@@ -56,6 +56,9 @@ pub fn filter<'a>(entries: &'a [String], query: &str, limit: usize) -> Vec<&'a s
         .iter()
         .filter_map(|e| {
             let lower = e.to_lowercase();
+            if lower == q {
+                return None;
+            }
             let name = lower.trim_end_matches('/');
             let name = name.rsplit('/').next().unwrap_or(name);
             let rank = if name.starts_with(&q) {
@@ -132,6 +135,7 @@ mod tests {
         assert_eq!(filter(&e, "zzz", 10), Vec::<&str>::new());
         assert_eq!(filter(&e, "", 2).len(), 2);
         assert_eq!(filter(&e, "app/", 10)[0], "src/app/");
+        assert_eq!(filter(&e, "src/", 10)[0], "src/app/", "not src/ itself");
     }
 
     #[test]

@@ -1225,7 +1225,10 @@ pub fn remember(app: &mut App) {
 /// Results of review effects (`Done` variants other than builds').
 pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
     match done {
-        Done::BuildCancelled(_) | Done::ItemUpdated(_) => Vec::new(),
+        Done::BuildCancelled(_)
+        | Done::ItemUpdated(_)
+        | Done::Launched { .. }
+        | Done::TaskCreated { .. } => Vec::new(),
         Done::ReviewsStarted { runs, requested_at } => {
             app.reviews.starting = false;
             let existing = runs

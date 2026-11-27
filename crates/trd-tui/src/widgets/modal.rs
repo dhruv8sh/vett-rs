@@ -41,7 +41,7 @@ impl Button {
 
 /// The buttons as one line (` [y confirm] [n cancel] `) and each one's columns, relative to
 /// the line's start.
-fn buttons_line(buttons: &[Button]) -> (Line<'static>, Vec<(u16, u16, KeyCode)>) {
+pub(crate) fn buttons_line(buttons: &[Button]) -> (Line<'static>, Vec<(u16, u16, KeyCode)>) {
     let mut spans: Vec<Span<'static>> = vec![Span::from(" ")];
     let mut at: u16 = 1;
     let mut places = Vec::new();
@@ -64,7 +64,7 @@ fn buttons_line(buttons: &[Button]) -> (Line<'static>, Vec<(u16, u16, KeyCode)>)
 }
 
 /// Screen rects of buttons drawn by [`buttons_line`] in the bottom border of `area`.
-fn button_rects(area: Rect, places: &[(u16, u16, KeyCode)]) -> Vec<(Rect, KeyCode)> {
+pub(crate) fn button_rects(area: Rect, places: &[(u16, u16, KeyCode)]) -> Vec<(Rect, KeyCode)> {
     let y = area.bottom().saturating_sub(1);
     let start = area.x.saturating_add(1);
     let end = area.right().saturating_sub(1);
@@ -572,7 +572,7 @@ impl ChecklistPicker {
 }
 
 /// Screen rows of the options a list drew in `inner`, from `offset`.
-fn option_rects(inner: Rect, offset: usize, len: usize) -> Vec<(Rect, usize)> {
+pub(crate) fn option_rects(inner: Rect, offset: usize, len: usize) -> Vec<(Rect, usize)> {
     (offset..len.min(offset + usize::from(inner.height)))
         .map(|i| {
             let y = inner.y + u16::try_from(i - offset).unwrap_or(u16::MAX);

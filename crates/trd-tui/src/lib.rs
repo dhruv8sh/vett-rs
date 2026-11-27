@@ -21,4 +21,4 @@ mod input_tests;
 #[cfg(test)]
 mod testutil;
 
-pub use runtime::run;
+pub use runtime::{Options, run};
