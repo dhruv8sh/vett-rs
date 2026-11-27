@@ -3,6 +3,7 @@
 pub mod build;
 mod dto;
 mod error;
+pub mod posting;
 pub mod routes;
 pub mod text;
 
