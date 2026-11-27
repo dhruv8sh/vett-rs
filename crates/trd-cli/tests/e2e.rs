@@ -23,6 +23,8 @@ case "$1 $2" in
   "pr list") cat "$TRD_FAKE_GH_DIR/prs.json" ;;
   "issue list") cat "$TRD_FAKE_GH_DIR/issues.json" ;;
   "api user") echo octocat ;;
+  "label list") cat "$TRD_FAKE_GH_DIR/labels.json" ;;
+  "api repos/"*"/milestones?state=all&per_page=100") cat "$TRD_FAKE_GH_DIR/milestones.json" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac
 "#;
@@ -218,6 +220,42 @@ fn list_from_subdirectory_resolves_the_same_project() {
     assert_eq!(body["items"][0]["repo"], "acme/widget", "{body}");
     let (_, projects) = env.json(&["project", "list"]);
     assert_eq!(projects.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn list_milestones_and_labels_as_json_and_tables() {
+    let env = Env::new();
+    let (code, body) = env.json(&["list", "milestones", "--current"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["title"], "v2.1");
+    assert_eq!(body["items"][0]["percent_complete"], 25);
+    assert_eq!(body["items"][1]["state"], "closed");
+    assert_eq!(body["warnings"], serde_json::json!([]));
+
+    let (code, body) = env.json(&["list", "labels", "--project", "widget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["name"], "bug");
+    assert_eq!(body["items"][1]["name"], "good first issue");
+    assert_eq!(body["items"][0]["repo"], "acme/widget");
+
+    let out = env.trd().args(["list", "milestones"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("TITLE") && text.contains("v2.1") && text.contains("25%"),
+        "{text}"
+    );
+    let out = env.trd().args(["list", "labels"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("#d73a4a") && text.contains("Something isn't working"),
+        "{text}"
+    );
+
+    let (code, body) = env.json(&["list", "labels", "--project", "nope"]);
+    assert_eq!(code, 3, "{body}");
+    let (code, body) = env.json(&["list", "prs", "--project", "widget"]);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "usage");
 }
 
 #[test]

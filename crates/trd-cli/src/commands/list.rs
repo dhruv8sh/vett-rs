@@ -1,6 +1,6 @@
 use trd_api::{
-    ErrorBody, ErrorCode, IssueDto, ListDto, ListParams, PullRequestDto, ScopeParam, ScopeParams,
-    StateParam, WorktreeDto, routes,
+    ErrorBody, ErrorCode, ForgeMetaParams, IssueDto, ListDto, ListParams, PullRequestDto,
+    ScopeParam, ScopeParams, StateParam, WorktreeDto, routes,
 };
 
 use super::{CmdResult, cwd};
@@ -26,7 +26,34 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
         mine,
         limit: args.limit,
     };
+    let meta = matches!(args.what, ListWhat::Milestones | ListWhat::Labels);
+    if args.project.is_some() && !meta {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "--project only applies to milestones and labels",
+        ));
+    }
+    if meta && args.closed {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "--closed does not apply to milestones and labels (milestones lists both)",
+        ));
+    }
+    let meta_params = ForgeMetaParams {
+        scope,
+        cwd: cwd.clone(),
+        project: args.project.clone(),
+        repo: None,
+    };
     match args.what {
+        ListWhat::Milestones => {
+            let list = ctx.client.milestones(&meta_params).await?;
+            output::milestones(ctx.json, &list);
+        }
+        ListWhat::Labels => {
+            let list = ctx.client.labels(&meta_params).await?;
+            output::labels(ctx.json, &list);
+        }
         ListWhat::Worktrees => {
             if args.closed {
                 return Err(ErrorBody::new(

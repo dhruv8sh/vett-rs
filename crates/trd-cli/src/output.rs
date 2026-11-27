@@ -159,6 +159,56 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
     out!("{t}");
 }
 
+pub fn milestones(json: bool, list: &ListDto<trd_api::MilestoneDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No milestones.");
+    }
+    let mut t = table(&[
+        "REPO", "#", "TITLE", "DUE", "OPEN", "CLOSED", "DONE", "STATE",
+    ]);
+    for m in &list.items {
+        t.add_row(vec![
+            m.repo.clone(),
+            m.number.to_string(),
+            truncate(&m.title, 50),
+            m.due_on.as_deref().map_or("-", day).to_string(),
+            m.open_issues.to_string(),
+            m.closed_issues.to_string(),
+            format!("{}%", m.percent_complete),
+            match m.state {
+                trd_api::MilestoneStateDto::Open => "open",
+                trd_api::MilestoneStateDto::Closed => "closed",
+            }
+            .to_string(),
+        ]);
+    }
+    out!("{t}");
+}
+
+pub fn labels(json: bool, list: &ListDto<trd_api::LabelDto>) {
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No labels.");
+    }
+    let mut t = table(&["REPO", "NAME", "COLOR", "DESCRIPTION"]);
+    for l in &list.items {
+        t.add_row(vec![
+            l.repo.clone(),
+            l.name.clone(),
+            format!("#{}", l.color),
+            truncate(&l.description, 60),
+        ]);
+    }
+    out!("{t}");
+}
+
 pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
     if json {
         return print_json(list);

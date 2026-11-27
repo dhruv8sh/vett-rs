@@ -91,6 +91,10 @@ pub enum ListWhat {
     Worktrees,
     MyPrs,
     MyIssues,
+    /// Milestones (open and closed) of the registered repositories
+    Milestones,
+    /// Labels of the registered repositories
+    Labels,
 }
 
 #[derive(Debug, Args)]
@@ -100,8 +104,11 @@ pub struct ListArgs {
     #[arg(long)]
     pub closed: bool,
     /// Only the project containing the current directory
-    #[arg(long)]
+    #[arg(long, conflicts_with = "project")]
     pub current: bool,
+    /// Only this project (name, id, root or owner/name); milestones and labels only
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
     /// Maximum number of items
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=500))]
     pub limit: u32,
