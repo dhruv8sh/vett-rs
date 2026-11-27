@@ -9,6 +9,7 @@
 //! - [`terminal`]: choosing a terminal and its argv.
 //! - [`plan`] and [`spawn`]: the command, and opening the window detached.
 
+pub mod apps;
 pub mod files;
 pub mod mode;
 pub mod refs;
@@ -38,6 +39,8 @@ pub struct Request {
     pub attached: Vec<Attached>,
     pub mode: Mode,
     pub effort: Option<String>,
+    /// The model (`--model`); `None`: claude's default.
+    pub model: Option<String>,
     /// The Claude Code program (default `claude`).
     pub claude: PathBuf,
 }
@@ -54,7 +57,7 @@ impl Request {
     }
 }
 
-/// `claude [mode flags] [--effort E] [--add-dir D]... -- PROMPT`: an interactive session
+/// `claude [mode flags] [--effort E] [--model M] [--add-dir D]... -- PROMPT`: an interactive session
 /// (never `-p`). The prompt goes after `--` so `--add-dir` (which takes several values) cannot
 /// swallow it and a prompt starting with `-` is not an option.
 pub fn claude_argv(req: &Request) -> Vec<OsString> {
@@ -63,6 +66,10 @@ pub fn claude_argv(req: &Request) -> Vec<OsString> {
     if let Some(effort) = &req.effort {
         argv.push("--effort".into());
         argv.push(effort.into());
+    }
+    if let Some(model) = &req.model {
+        argv.push("--model".into());
+        argv.push(model.into());
     }
     let mut dirs: Vec<&Path> = Vec::new();
     for dir in req.attached.iter().filter_map(|a| a.add_dir.as_deref()) {
@@ -203,6 +210,7 @@ mod tests {
             ],
             mode: Mode::AcceptEdits,
             effort: Some("high".into()),
+            model: None,
             claude: PathBuf::from("claude"),
         }
     }
@@ -229,6 +237,12 @@ mod tests {
             ]
         );
         assert!(!argv.contains(&"-p".to_string()));
+        let mut with_model = req();
+        with_model.model = Some("opus".into());
+        let argv = strs(&claude_argv(&with_model));
+        let at = argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(argv[at + 1], "opus");
+        assert!(at < argv.iter().position(|a| a == "--").unwrap());
         let mut bare = req();
         bare.prompt.clear();
         bare.attached.clear();

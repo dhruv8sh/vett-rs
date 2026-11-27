@@ -128,7 +128,8 @@ pub enum TerminalError {
 impl TerminalError {
     pub fn hint(&self) -> String {
         format!(
-            "set `command` under `[terminal]` in the trd config file, or $TERMINAL, to one of: {}",
+            "set apps.terminal (`trd config set apps.terminal kitty`), `command` under \
+             `[terminal]` in the trd config file, or $TERMINAL, to one of: {}",
             known_names()
         )
     }
