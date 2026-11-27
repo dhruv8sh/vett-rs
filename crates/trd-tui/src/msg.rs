@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::effect::EditTarget;
 use crate::effect::ItemRef;
@@ -144,6 +144,11 @@ pub enum Done {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Key(KeyEvent),
+    /// A mouse event, and when it arrived (to tell a double click).
+    Mouse {
+        event: MouseEvent,
+        at: Instant,
+    },
     /// Sent a few times a second; drives periodic refreshes and log polling.
     Tick {
         now: Instant,

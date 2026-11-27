@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use trd_api::{
     BuildDto, EventDto, ListDto, MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto,
     ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto,
@@ -16,12 +16,17 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{self, builds, item_edit, milestones, prs, reviews, tasks};
-use crate::widgets::{ChecklistPicker, ConfirmDialog, Nav, Notice, Picker};
+use crate::widgets::{
+    ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
+    Scroll,
+};
 
 /// Events kept for the dashboard (newest first).
 pub const EVENT_HISTORY: usize = 50;
 const INFO_TTL: Duration = Duration::from_secs(6);
 const ERROR_TTL: Duration = Duration::from_secs(20);
+/// Two clicks on the same row within this time are a double click.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewId {
@@ -166,7 +171,8 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // one modal at a time
 pub enum Modal {
-    Help,
+    /// Any key closes it; the wheel scrolls it.
+    Help(Scroll),
     /// `y` performs `on_yes`; `n` performs `on_no`, if any (esc and q only close); the
     /// dialog's second key, if any, performs `on_alt`.
     Confirm {
@@ -216,6 +222,10 @@ pub struct App {
     /// Wall-clock time of the last tick (for ages).
     pub wall: jiff::Timestamp,
     pub quit: bool,
+    /// What the last frame drew where (written by [`ui::draw`](crate::ui::draw)).
+    pub hits: HitMap,
+    /// The last row clicked and when, to tell a double click.
+    pub last_click: Option<(PaneId, usize, Instant)>,
 }
 
 impl App {
@@ -236,6 +246,8 @@ impl App {
             now,
             wall,
             quit: false,
+            hits: HitMap::default(),
+            last_click: None,
         }
     }
 
@@ -319,6 +331,7 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
 fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Key(key) => on_key(app, key),
+        Msg::Mouse { event, at } => on_mouse(app, event, at),
         Msg::Tick { now, wall } => {
             app.now = now;
             app.wall = wall;
@@ -477,6 +490,19 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if app.modal.is_some() {
         return modal_key(app, key);
     }
+    // An open filter input takes every key (q, j and digits type) but ctrl-c.
+    if let Some(filter) = views::filter_mut(app).filter(|f| f.is_editing()) {
+        if filter.key(key) == FilterKey::Changed {
+            views::refollow(app);
+        }
+        return Vec::new();
+    }
+    if key.code == KeyCode::Char('/')
+        && let Some(filter) = views::filter_mut(app)
+    {
+        filter.open();
+        return Vec::new();
+    }
     if let Some(effects) = views::on_key(app, key) {
         return effects;
     }
@@ -486,7 +512,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     }
     match key.code {
         KeyCode::Char('q') => app.quit = true,
-        KeyCode::Char('?') => app.modal = Some(Modal::Help),
+        KeyCode::Char('?') => app.modal = Some(Modal::Help(Scroll::default())),
         KeyCode::Char('r') => {
             let mut wanted = views::shown(app.view).to_vec();
             wanted.push(Resource::Status);
@@ -524,7 +550,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         return Vec::new();
     };
     match modal {
-        Modal::Help => Vec::new(),
+        Modal::Help(_) => Vec::new(),
         Modal::Confirm {
             dialog,
             on_yes,
@@ -592,6 +618,118 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+    }
+}
+
+fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    on_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// A click maps to the row, tab or button drawn in the last frame ([`App::hits`]). It only
+/// selects, focuses or presses the key a button shows; anything that changes GitHub or the
+/// daemon still asks first, exactly as with the keyboard.
+fn on_mouse(app: &mut App, event: MouseEvent, at: Instant) -> Vec<Effect> {
+    let hit = app.hits.at(event.column, event.row);
+    let modal_hit = matches!(hit, Some(Hit::Button(_) | Hit::Option(_) | Hit::Modal));
+    // While a modal is up only the modal counts (a click outside it does nothing); a
+    // modal hit from a frame without the modal is stale.
+    let hit = if app.modal.is_some() == modal_hit {
+        hit
+    } else {
+        None
+    };
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => click(app, hit, at),
+        MouseEventKind::ScrollUp => {
+            wheel(app, hit, Nav::Up);
+            Vec::new()
+        }
+        MouseEventKind::ScrollDown => {
+            wheel(app, hit, Nav::Down);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
+    let Some(hit) = hit else {
+        return Vec::new();
+    };
+    // A click leaves an open filter input (keeping the filter), like enter.
+    if let Some(filter) = views::filter_mut(app) {
+        filter.close();
+    }
+    let double = |app: &App, pane, index| {
+        app.last_click.is_some_and(|(p, i, t)| {
+            p == pane && i == index && at.saturating_duration_since(t) <= DOUBLE_CLICK
+        })
+    };
+    match hit {
+        Hit::Button(code) => press(app, code),
+        Hit::Option(i) => {
+            match app.modal.as_mut() {
+                Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
+                Some(Modal::LabelPicker { picker, .. }) => picker.click(i),
+                _ => {}
+            }
+            Vec::new()
+        }
+        Hit::Modal | Hit::Log(_) => Vec::new(),
+        Hit::Tab(i) => {
+            if let Some(view) = ViewId::ALL.get(i) {
+                app.view = *view;
+            }
+            Vec::new()
+        }
+        Hit::Pane(pane) => {
+            views::focus(app, pane);
+            Vec::new()
+        }
+        Hit::Row {
+            pane,
+            index,
+            checkbox,
+        } => {
+            views::select(app, pane, index);
+            if checkbox {
+                app.last_click = None;
+                return press(app, KeyCode::Char(' '));
+            }
+            if double(app, pane, index) {
+                app.last_click = None;
+                return press(app, KeyCode::Enter);
+            }
+            app.last_click = Some((pane, index, at));
+            Vec::new()
+        }
+    }
+}
+
+/// The wheel scrolls what is under the pointer: a list's cursor, a log, or the open modal.
+fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
+    let up = nav == Nav::Up;
+    match hit {
+        Some(Hit::Row { pane, .. } | Hit::Pane(pane)) => views::pane_nav(app, pane, nav),
+        Some(Hit::Log(LogPane::Build)) => {
+            if let Some(log) = app.builds.log.as_mut() {
+                log.wheel(up);
+            }
+        }
+        Some(Hit::Log(LogPane::Review)) => {
+            if let Some(log) = app.reviews.log.as_mut() {
+                log.wheel(up);
+            }
+        }
+        Some(Hit::Button(_) | Hit::Option(_) | Hit::Modal) => match app.modal.as_mut() {
+            Some(Modal::Help(scroll)) => scroll.nav(nav),
+            Some(Modal::Confirm { dialog, .. }) => dialog.scroll.nav(nav),
+            Some(Modal::Notice(notice)) => notice.scroll.nav(nav),
+            Some(Modal::Picker { picker, .. }) => picker.nav(nav),
+            Some(Modal::LabelPicker { picker, .. }) => picker.nav(nav),
+            None => {}
+        },
+        Some(Hit::Tab(_)) | None => {}
     }
 }
 
@@ -678,7 +816,7 @@ mod tests {
     fn app_with_modal() -> App {
         let mut app = app();
         update(&mut app, key('?'));
-        assert_eq!(app.modal, Some(Modal::Help));
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
         app
     }
 

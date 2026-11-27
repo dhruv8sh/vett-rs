@@ -23,7 +23,7 @@ use ratatui::layout::Rect;
 use crate::app::{App, ViewId};
 use crate::effect::{EditTarget, Effect};
 use crate::msg::Resource;
-use crate::widgets::Nav;
+use crate::widgets::{Filter, ListSelection, Nav, PaneId};
 
 /// The resources `view` shows.
 pub fn shown(view: ViewId) -> &'static [Resource] {
@@ -90,6 +90,91 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         Resource::Status | Resource::Reviews => {}
     }
     reviews::on_loaded(app, resource);
+}
+
+/// The `/` filter of the focused list pane, if the view shows one.
+pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
+    match app.view {
+        ViewId::Dashboard => None,
+        ViewId::Reviews if app.reviews.editor.is_some() => None,
+        ViewId::Reviews => Some(match app.reviews.focus {
+            reviews::Pane::Requests => &mut app.reviews.requests_filter,
+            reviews::Pane::Runs => &mut app.reviews.runs_filter,
+        }),
+        ViewId::Prs => Some(&mut app.prs.filter),
+        ViewId::Builds => Some(&mut app.builds.filter),
+        ViewId::Tasks => Some(&mut app.tasks.filter),
+        ViewId::Milestones if app.milestones.open.is_some() => {
+            app.milestones.open.as_mut().map(|o| &mut o.filter)
+        }
+        ViewId::Milestones => Some(&mut app.milestones.filter),
+    }
+}
+
+/// Puts every list's cursor back on its row among the rows now shown (a filter changed).
+pub fn refollow(app: &mut App) {
+    builds::on_loaded(app);
+    tasks::on_loaded(app);
+    prs::on_loaded(app);
+    milestones::on_loaded(app);
+    reviews::follow(app);
+}
+
+/// Rows `pane` shows (after its filter).
+fn pane_len(app: &App, pane: PaneId) -> usize {
+    match pane {
+        PaneId::Prs => prs::entries(app).len(),
+        PaneId::Builds => builds::ordered(app).len(),
+        PaneId::Tasks => tasks::visible(app).len(),
+        PaneId::Milestones => milestones::listed(app).len(),
+        PaneId::MilestoneItems => app.milestones.open.as_ref().map_or(0, |o| o.items().len()),
+        PaneId::Requests => reviews::visible_requests(app).len(),
+        PaneId::Runs => reviews::visible_runs(app).len(),
+        PaneId::Comments => app
+            .reviews
+            .editor
+            .as_ref()
+            .map_or(0, |e| e.draft.comments.len()),
+    }
+}
+
+fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
+    Some(match pane {
+        PaneId::Prs => &mut app.prs.sel,
+        PaneId::Builds => &mut app.builds.sel,
+        PaneId::Tasks => &mut app.tasks.sel,
+        PaneId::Milestones => &mut app.milestones.sel,
+        PaneId::MilestoneItems => &mut app.milestones.open.as_mut()?.sel,
+        PaneId::Requests => &mut app.reviews.requests,
+        PaneId::Runs => &mut app.reviews.runs,
+        PaneId::Comments => &mut app.reviews.editor.as_mut()?.sel,
+    })
+}
+
+/// Moves `pane`'s cursor (the wheel over it), without focusing it.
+pub fn pane_nav(app: &mut App, pane: PaneId, nav: Nav) {
+    let len = pane_len(app, pane);
+    if let Some(sel) = pane_sel(app, pane) {
+        sel.nav(nav, len);
+    }
+}
+
+/// Focuses `pane` (a click on it).
+pub fn focus(app: &mut App, pane: PaneId) {
+    match pane {
+        PaneId::Requests => app.reviews.focus = reviews::Pane::Requests,
+        PaneId::Runs => app.reviews.focus = reviews::Pane::Runs,
+        _ => {}
+    }
+}
+
+/// Focuses `pane` and puts its cursor on row `index` (a click on the row).
+pub fn select(app: &mut App, pane: PaneId, index: usize) {
+    focus(app, pane);
+    let len = pane_len(app, pane);
+    if let Some(sel) = pane_sel(app, pane) {
+        sel.set_cursor(index, len);
+    }
 }
 
 /// Lets every list remember its highlighted row (after each message), so the next refetch

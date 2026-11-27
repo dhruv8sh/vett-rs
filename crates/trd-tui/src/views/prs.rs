@@ -14,7 +14,8 @@ use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::item_edit;
-use crate::widgets::{ListSelection, Nav, SelectableTable, TableRow};
+use crate::widgets::filter::NO_MATCH;
+use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::MyPrs, Resource::ReviewRequests];
 pub const KEYS: &[(&str, &str)] = &[
@@ -27,6 +28,8 @@ pub const KEYS: &[(&str, &str)] = &[
 pub struct PrsState {
     /// Over [`entries`]: mine first, then review requested.
     pub sel: ListSelection,
+    /// Over both tables.
+    pub filter: Filter,
 }
 
 /// A row of the PRs view.
@@ -64,7 +67,51 @@ fn items<T>(list: Option<&ListDto<T>>) -> &[T] {
     list.map_or(&[], |l| l.items.as_slice())
 }
 
-pub fn entries(data: &Data) -> Vec<Entry<'_>> {
+/// The review column of a requested PR.
+fn review_text(r: &ReviewRequestDto) -> String {
+    r.review
+        .as_ref()
+        .map_or(String::new(), |rv| format!("{} {}", rv.short_id, rv.state))
+}
+
+impl Entry<'_> {
+    /// Whether `/` lets the PR through: its columns (but its relative age), labels and
+    /// milestone.
+    fn matches(&self, filter: &Filter) -> bool {
+        let number = match self {
+            Self::Mine(pr) => format!("#{}", pr.number),
+            Self::Requested(r) => format!("#{}", r.number),
+        };
+        let mut fields: Vec<String> = vec![number];
+        let (milestone, labels) = match self {
+            Self::Mine(pr) => {
+                fields.extend([
+                    pr.repo.clone(),
+                    pr.title.clone(),
+                    (if pr.draft { "draft" } else { "ready" }).to_string(),
+                    pr.head_ref.clone(),
+                ]);
+                (&pr.milestone, &pr.labels)
+            }
+            Self::Requested(r) => {
+                fields.extend([
+                    r.repo.clone(),
+                    r.title.clone(),
+                    r.author.clone(),
+                    review_text(r),
+                ]);
+                (&r.milestone, &r.labels)
+            }
+        };
+        fields.extend(milestone.iter().cloned());
+        fields.extend(labels.iter().cloned());
+        filter.matches(fields.iter().map(String::as_str))
+    }
+}
+
+/// The rows the filter shows: mine, then review requested.
+pub fn entries(app: &App) -> Vec<Entry<'_>> {
+    let data: &Data = &app.data;
     items(data.my_prs.as_ref())
         .iter()
         .map(Entry::Mine)
@@ -73,13 +120,14 @@ pub fn entries(data: &Data) -> Vec<Entry<'_>> {
                 .iter()
                 .map(Entry::Requested),
         )
+        .filter(|e| e.matches(&app.prs.filter))
         .collect()
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match key.code {
         KeyCode::Char('o') | KeyCode::Enter => {
-            let entries = entries(&app.data);
+            let entries = entries(app);
             let url = app
                 .prs
                 .sel
@@ -106,7 +154,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
 }
 
 fn selected_item(app: &App) -> Option<ItemRef> {
-    let entries = entries(&app.data);
+    let entries = entries(app);
     app.prs
         .sel
         .selected(entries.len())
@@ -114,7 +162,7 @@ fn selected_item(app: &App) -> Option<ItemRef> {
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
-    let len = entries(&app.data).len();
+    let len = entries(app).len();
     app.prs.sel.nav(nav, len);
 }
 
@@ -129,14 +177,14 @@ impl Entry<'_> {
 }
 
 pub fn on_loaded(app: &mut App) {
-    let keys: Vec<String> = entries(&app.data).iter().map(Entry::key).collect();
+    let keys: Vec<String> = entries(app).iter().map(Entry::key).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.prs.sel.follow(&keys);
 }
 
 /// Remembers the highlighted PR so a refetch keeps the cursor on it.
 pub fn remember(app: &mut App) {
-    let entries = entries(&app.data);
+    let entries = entries(app);
     let key = app
         .prs
         .sel
@@ -145,24 +193,42 @@ pub fn remember(app: &mut App) {
     app.prs.sel.remember(key.as_deref());
 }
 
-fn title(name: &str, list: Option<&ListDto<impl Sized>>) -> String {
+fn title(name: &str, list: Option<&ListDto<impl Sized>>, shown: usize, filter: &Filter) -> String {
     match list {
-        None => format!(" {name} "),
-        Some(l) if l.warnings.is_empty() => format!(" {name} ({}) ", l.items.len()),
+        None => format!(" {name}{} ", filter.suffix()),
+        Some(l) if l.warnings.is_empty() => format!(
+            " {name} ({}){} ",
+            filter.count(shown, l.items.len()),
+            filter.suffix()
+        ),
         Some(l) => format!(
-            " {name} ({}, {} warning{}) ",
-            l.items.len(),
+            " {name} ({}, {} warning{}){} ",
+            filter.count(shown, l.items.len()),
             l.warnings.len(),
-            if l.warnings.len() == 1 { "" } else { "s" }
+            if l.warnings.len() == 1 { "" } else { "s" },
+            filter.suffix()
         ),
     }
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let data = &app.data;
-    let mine = items(data.my_prs.as_ref());
-    let requested = items(data.review_requests.as_ref());
-    let cursor = app.prs.sel.selected(mine.len() + requested.len());
+    let shown = entries(app);
+    let mine: Vec<&PullRequestDto> = shown
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Mine(pr) => Some(*pr),
+            Entry::Requested(_) => None,
+        })
+        .collect();
+    let requested: Vec<&ReviewRequestDto> = shown
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Requested(r) => Some(*r),
+            Entry::Mine(_) => None,
+        })
+        .collect();
+    let cursor = app.prs.sel.selected(shown.len());
     let warnings: Vec<&WarningDto> = data
         .my_prs
         .iter()
@@ -176,7 +242,27 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         Constraint::Length(warn_h),
     ])
     .areas(area);
+    draw_mine(app, &mine, cursor, frame, top);
+    let requested_cursor = cursor.and_then(|c| c.checked_sub(mine.len()));
+    draw_requested(app, &requested, requested_cursor, mine.len(), frame, bottom);
 
+    let lines: Vec<Line> = warnings
+        .iter()
+        .take(3)
+        .map(|w| Line::from(format!("⚠ {}: {}", w.repo, w.message)).yellow())
+        .collect();
+    frame.render_widget(Paragraph::new(lines), warn);
+}
+
+/// The PRs you authored; `cursor` when it is on one of them.
+fn draw_mine(
+    app: &App,
+    mine: &[&PullRequestDto],
+    cursor: Option<usize>,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let (data, filter) = (&app.data, &app.prs.filter);
     let mine_rows = mine
         .iter()
         .map(|pr| {
@@ -194,7 +280,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         })
         .collect();
     SelectableTable::new(
-        title("Mine", data.my_prs.as_ref()),
+        title("Mine", data.my_prs.as_ref(), mine.len(), filter),
         &["repo", "#", "title", "", "branch", "updated"],
         vec![
             Constraint::Fill(1),
@@ -207,20 +293,31 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         mine_rows,
     )
     .cursor(cursor.filter(|c| *c < mine.len()))
+    .record(&app.hits, PaneId::Prs, 0)
     .empty(if data.my_prs.is_none() {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no open PRs of yours"
     })
-    .render(frame, top);
+    .render(frame, area);
+}
 
+/// The PRs awaiting your review, numbered on from `base` in the PRs cursor.
+fn draw_requested(
+    app: &App,
+    requested: &[&ReviewRequestDto],
+    cursor: Option<usize>,
+    base: usize,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let (data, filter) = (&app.data, &app.prs.filter);
     let requested_rows = requested
         .iter()
         .map(|r| {
-            let review = r
-                .review
-                .as_ref()
-                .map_or(String::new(), |rv| format!("{} {}", rv.short_id, rv.state));
+            let review = review_text(r);
             TableRow::new(
                 r.url.clone(),
                 [
@@ -235,7 +332,12 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         })
         .collect();
     SelectableTable::new(
-        title("Review requested", data.review_requests.as_ref()),
+        title(
+            "Review requested",
+            data.review_requests.as_ref(),
+            requested.len(),
+            filter,
+        ),
         &["repo", "#", "title", "author", "updated", "review"],
         vec![
             Constraint::Fill(1),
@@ -247,20 +349,16 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         ],
         requested_rows,
     )
-    .cursor(cursor.and_then(|c| c.checked_sub(mine.len())))
+    .cursor(cursor)
+    .record(&app.hits, PaneId::Prs, base)
     .empty(if data.review_requests.is_none() {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no PRs awaiting your review"
     })
-    .render(frame, bottom);
-
-    let lines: Vec<Line> = warnings
-        .iter()
-        .take(3)
-        .map(|w| Line::from(format!("⚠ {}: {}", w.repo, w.message)).yellow())
-        .collect();
-    frame.render_widget(Paragraph::new(lines), warn);
+    .render(frame, area);
 }
 
 #[cfg(test)]

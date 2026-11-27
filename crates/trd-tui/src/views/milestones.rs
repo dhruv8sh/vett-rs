@@ -17,7 +17,8 @@ use crate::fmt;
 use crate::msg::Resource;
 use crate::refresh::FORGE_INTERVAL;
 use crate::views::item_edit;
-use crate::widgets::{ListSelection, Nav, SelectableTable, TableRow};
+use crate::widgets::filter::NO_MATCH;
+use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::Milestones];
 pub const KEYS: &[(&str, &str)] = &[
@@ -30,7 +31,9 @@ pub const KEYS: &[(&str, &str)] = &[
 
 #[derive(Debug, Default)]
 pub struct MilestonesState {
+    /// Over [`listed`].
     pub sel: ListSelection,
+    pub filter: Filter,
     /// The milestone whose items are listed, if any.
     pub open: Option<OpenMilestone>,
 }
@@ -43,32 +46,101 @@ pub struct OpenMilestone {
     pub url: String,
     /// `None` until first loaded.
     pub items: Option<Result<Vec<ForgeItemDto>, String>>,
+    /// Over [`OpenMilestone::items`].
     pub sel: ListSelection,
+    pub filter: Filter,
     pub loading: bool,
     pub fetched_at: Option<Instant>,
     /// Refetch at the next poll (an item changed).
     pub stale: bool,
 }
 
+fn kind_text(kind: ItemKindDto) -> &'static str {
+    match kind {
+        ItemKindDto::Issue => "issue",
+        ItemKindDto::Pr => "PR",
+    }
+}
+
+fn item_state_text(state: ItemStateDto) -> &'static str {
+    match state {
+        ItemStateDto::Open => "open",
+        ItemStateDto::Closed => "closed",
+        ItemStateDto::Merged => "merged",
+    }
+}
+
 impl OpenMilestone {
-    fn items(&self) -> &[ForgeItemDto] {
+    fn all_items(&self) -> &[ForgeItemDto] {
         match &self.items {
             Some(Ok(items)) => items,
             _ => &[],
         }
     }
 
+    /// The items the filter shows: matched on their columns (but the relative age), labels
+    /// and milestone.
+    pub(crate) fn items(&self) -> Vec<&ForgeItemDto> {
+        self.all_items()
+            .iter()
+            .filter(|i| {
+                let number = format!("#{}", i.number);
+                let mut fields = vec![
+                    kind_text(i.kind),
+                    &number,
+                    &i.title,
+                    item_state_text(i.state),
+                    &i.author,
+                ];
+                fields.extend(i.labels.iter().map(String::as_str));
+                fields.extend(i.milestone.as_deref());
+                self.filter.matches(fields)
+            })
+            .collect()
+    }
+
     fn selected(&self) -> Option<&ForgeItemDto> {
         let items = self.items();
-        self.sel.selected(items.len()).map(|i| &items[i])
+        self.sel.selected(items.len()).map(|i| items[i])
     }
 }
 
-fn listed(app: &App) -> &[MilestoneDto] {
+fn all_listed(app: &App) -> &[MilestoneDto] {
     app.data
         .milestones
         .as_ref()
         .map_or(&[], |l| l.items.as_slice())
+}
+
+fn milestone_state_text(state: MilestoneStateDto) -> &'static str {
+    match state {
+        MilestoneStateDto::Open => "open",
+        MilestoneStateDto::Closed => "closed",
+    }
+}
+
+/// The milestones the filter shows (matched on every column).
+pub(crate) fn listed(app: &App) -> Vec<&MilestoneDto> {
+    all_listed(app)
+        .iter()
+        .filter(|m| {
+            let (due, open, closed) = (
+                day(m.due_on.as_deref()),
+                m.open_issues.to_string(),
+                m.closed_issues.to_string(),
+            );
+            let progress = format!("{}%", m.percent_complete);
+            app.milestones.filter.matches([
+                m.repo.as_str(),
+                &m.title,
+                &due,
+                &open,
+                &closed,
+                &progress,
+                milestone_state_text(m.state),
+            ])
+        })
+        .collect()
 }
 
 fn key_of(m: &MilestoneDto) -> String {
@@ -93,7 +165,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match key.code {
         KeyCode::Enter => {
             let list = listed(app);
-            let Some(m) = app.milestones.sel.selected(list.len()).map(|i| &list[i]) else {
+            let Some(m) = app.milestones.sel.selected(list.len()).map(|i| list[i]) else {
                 app.info("no milestone selected");
                 return Some(Vec::new());
             };
@@ -104,6 +176,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 url: m.url.clone(),
                 items: None,
                 sel: ListSelection::default(),
+                filter: Filter::default(),
                 loading: false,
                 fetched_at: None,
                 stale: true,
@@ -173,9 +246,12 @@ pub fn nav(app: &mut App, nav: Nav) {
 }
 
 pub fn on_loaded(app: &mut App) {
-    let keys: Vec<String> = listed(app).iter().map(key_of).collect();
+    let keys: Vec<String> = listed(app).iter().map(|m| key_of(m)).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.milestones.sel.follow(&keys);
+    if let Some(open) = app.milestones.open.as_mut() {
+        follow_items(open);
+    }
 }
 
 pub fn remember(app: &mut App) {
@@ -184,7 +260,7 @@ pub fn remember(app: &mut App) {
         .milestones
         .sel
         .selected(list.len())
-        .map(|i| key_of(&list[i]));
+        .map(|i| key_of(list[i]));
     app.milestones.sel.remember(key.as_deref());
     if let Some(open) = app.milestones.open.as_mut() {
         let key = open.selected().map(|i| i.url.clone());
@@ -203,11 +279,14 @@ pub fn on_items(app: &mut App, repo: &str, number: u64, result: Result<Vec<Forge
     }
     open.loading = false;
     open.fetched_at = Some(now);
-    if let Ok(items) = &result {
-        let keys: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
-        open.sel.follow(&keys);
-    }
     open.items = Some(result);
+    follow_items(open);
+}
+
+fn follow_items(open: &mut OpenMilestone) {
+    let keys: Vec<String> = open.items().iter().map(|i| i.url.clone()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    open.sel.follow(&keys);
 }
 
 /// An item changed (here or elsewhere): refetch the open milestone's items.
@@ -270,6 +349,7 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
     let [table, warn] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(warn_h)]).areas(area);
     let list = listed(app);
+    let filter = &app.milestones.filter;
     let rows = list
         .iter()
         .map(|m| {
@@ -292,13 +372,18 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
         })
         .collect();
     let title = match data {
-        None => " Milestones ".to_string(),
-        Some(l) if l.warnings.is_empty() => format!(" Milestones ({}) ", l.items.len()),
+        None => format!(" Milestones{} ", filter.suffix()),
+        Some(l) if l.warnings.is_empty() => format!(
+            " Milestones ({}){} ",
+            filter.count(list.len(), l.items.len()),
+            filter.suffix()
+        ),
         Some(l) => format!(
-            " Milestones ({}, {} warning{}) ",
-            l.items.len(),
+            " Milestones ({}, {} warning{}){} ",
+            filter.count(list.len(), l.items.len()),
             l.warnings.len(),
-            if l.warnings.len() == 1 { "" } else { "s" }
+            if l.warnings.len() == 1 { "" } else { "s" },
+            filter.suffix()
         ),
     };
     SelectableTable::new(
@@ -318,8 +403,11 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
         rows,
     )
     .cursor(app.milestones.sel.selected(list.len()))
+    .record(&app.hits, PaneId::Milestones, 0)
     .empty(if data.is_none() {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no milestones in any project"
     })
@@ -338,10 +426,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
     let rows = items
         .iter()
         .map(|i| {
-            let kind = match i.kind {
-                ItemKindDto::Issue => "issue",
-                ItemKindDto::Pr => "PR",
-            };
+            let kind = kind_text(i.kind);
             let state = match i.state {
                 ItemStateDto::Open => Cell::from("open").green(),
                 ItemStateDto::Closed => Cell::from("closed").dim(),
@@ -361,10 +446,17 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
             )
         })
         .collect();
-    let title = format!(" {} · {} ({}) ", open.repo, open.title, items.len());
+    let title = format!(
+        " {} · {} ({}){} ",
+        open.repo,
+        open.title,
+        open.filter.count(items.len(), open.all_items().len()),
+        open.filter.suffix()
+    );
     let empty = match &open.items {
         None => "loading…".to_string(),
         Some(Err(e)) => format!("cannot load the items: {e}"),
+        Some(Ok(_)) if open.filter.is_active() => NO_MATCH.to_string(),
         Some(Ok(_)) => "no issues or PRs in this milestone".to_string(),
     };
     SelectableTable::new(
@@ -382,10 +474,13 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
         rows,
     )
     .cursor(open.sel.selected(items.len()))
+    .record(&app.hits, PaneId::MilestoneItems, 0)
     .empty(&empty)
     .render(frame, table);
     frame.render_widget(
-        Paragraph::new(" esc back · enter/o open · m milestone · L labels · r refresh".dim()),
+        Paragraph::new(
+            " esc back · enter/o open · m milestone · L labels · / filter · r refresh".dim(),
+        ),
         foot,
     );
 }

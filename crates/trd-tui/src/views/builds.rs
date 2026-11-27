@@ -1,6 +1,8 @@
 //! Builds: the queue (running, then queued), recent finished builds, and the selected build's
 //! log tail, polled by offset while selected.
 
+use std::cell::Cell as Lazy;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -15,7 +17,10 @@ use crate::app::{Action, App, Data};
 use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
-use crate::widgets::{ConfirmDialog, ListSelection, Nav, SelectableTable, TableRow};
+use crate::widgets::filter::NO_MATCH;
+use crate::widgets::{
+    ConfirmDialog, Filter, HitMap, ListSelection, LogPane, Nav, PaneId, SelectableTable, TableRow,
+};
 
 pub const SHOWN: &[Resource] = &[Resource::Builds];
 pub const KEYS: &[(&str, &str)] = &[("c", "cancel the selected build (asks first)")];
@@ -32,6 +37,8 @@ pub struct BuildsState {
     /// Over [`ordered`]: queue rows first, then recent ones.
     pub sel: ListSelection,
     pub log: Option<LogTail>,
+    /// Over both tables.
+    pub filter: Filter,
 }
 
 /// The tail of one build's log, read by offset.
@@ -48,9 +55,25 @@ pub struct LogTail {
     /// The last chunk had data: there may be more right away.
     pub more: bool,
     pub error: Option<String>,
+    /// Lines scrolled back from the end (the mouse wheel); 0 follows the tail.
+    pub back: usize,
+    /// The largest useful `back`, learnt when drawn.
+    max_back: Lazy<usize>,
 }
 
+/// Log lines one wheel step scrolls.
+const WHEEL_LINES: usize = 3;
+
 impl LogTail {
+    /// A wheel step: `up` scrolls back into the log, down towards its end.
+    pub fn wheel(&mut self, up: bool) {
+        self.back = if up {
+            (self.back + WHEEL_LINES).min(self.max_back.get())
+        } else {
+            self.back.saturating_sub(WHEEL_LINES)
+        };
+    }
+
     pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
@@ -61,6 +84,8 @@ impl LogTail {
             last_poll: None,
             more: false,
             error: None,
+            back: 0,
+            max_back: Lazy::new(0),
         }
     }
 
@@ -136,15 +161,48 @@ pub fn split(data: &Data) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
     (queue, recent)
 }
 
-/// All rows in display order.
-pub fn ordered(data: &Data) -> Vec<&BuildDto> {
-    let (mut queue, recent) = split(data);
+/// The state column's text.
+fn state_text(b: &BuildDto) -> String {
+    match (b.state.as_str(), b.exit_code) {
+        ("failed", Some(code)) => format!("failed ({code})"),
+        (s, _) => s.to_string(),
+    }
+}
+
+fn note(b: &BuildDto) -> &str {
+    b.waiting.as_deref().or(b.reason.as_deref()).unwrap_or("")
+}
+
+/// Whether `/` lets `b` through: its columns (but its relative age).
+fn matches(filter: &Filter, b: &BuildDto) -> bool {
+    let state = state_text(b);
+    filter.matches([
+        b.short_id.as_str(),
+        &state,
+        b.project.as_deref().unwrap_or("-"),
+        &b.command,
+        note(b),
+    ])
+}
+
+/// [`split`] after the filter.
+pub fn visible_split(app: &App) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
+    let f = &app.builds.filter;
+    let (mut queue, mut recent) = split(&app.data);
+    queue.retain(|b| matches(f, b));
+    recent.retain(|b| matches(f, b));
+    (queue, recent)
+}
+
+/// All rows the filter shows, in display order.
+pub fn ordered(app: &App) -> Vec<&BuildDto> {
+    let (mut queue, recent) = visible_split(app);
     queue.extend(recent);
     queue
 }
 
 pub fn selected(app: &App) -> Option<&BuildDto> {
-    let rows = ordered(&app.data);
+    let rows = ordered(app);
     let i = app.builds.sel.selected(rows.len())?;
     rows.get(i).copied()
 }
@@ -178,12 +236,13 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
-    let len = ordered(&app.data).len();
+    let len = ordered(app).len();
     app.builds.sel.nav(nav, len);
 }
 
 pub fn on_loaded(app: &mut App) {
-    let keys: Vec<&str> = ordered(&app.data).iter().map(|b| b.id.as_str()).collect();
+    let keys: Vec<String> = ordered(app).iter().map(|b| b.id.clone()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.builds.sel.follow(&keys);
 }
 
@@ -229,11 +288,8 @@ fn row<'a>(b: &'a BuildDto, app: &App) -> TableRow<'a> {
         .as_deref()
         .or(b.started_at.as_deref())
         .unwrap_or(&b.queued_at);
-    let state = match (b.state.as_str(), b.exit_code) {
-        ("failed", Some(code)) => format!("failed ({code})"),
-        (s, _) => s.to_string(),
-    };
-    let note = b.waiting.as_deref().or(b.reason.as_deref()).unwrap_or("");
+    let state = state_text(b);
+    let note = note(b);
     TableRow::new(
         b.id.clone(),
         [
@@ -261,7 +317,9 @@ fn widths() -> Vec<Constraint> {
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    let (queue, recent) = split(&app.data);
+    let (queue, recent) = visible_split(app);
+    let (all_queue, all_recent) = split(&app.data);
+    let filter = &app.builds.filter;
     let cursor = app.builds.sel.selected(queue.len() + recent.len());
     let loading = app.data.builds.is_none();
     let queue_h = u16::try_from(queue.len().clamp(1, 8)).unwrap_or(8) + 3;
@@ -273,27 +331,41 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     .areas(area);
     let queue_len = queue.len();
     SelectableTable::new(
-        format!(" Queue ({queue_len}) "),
+        format!(
+            " Queue ({}){} ",
+            filter.count(queue_len, all_queue.len()),
+            filter.suffix()
+        ),
         HEADER,
         widths(),
         queue.into_iter().map(|b| row(b, app)).collect(),
     )
     .cursor(cursor.filter(|c| *c < queue_len))
+    .record(&app.hits, PaneId::Builds, 0)
     .empty(if loading {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no queued or running builds"
     })
     .render(frame, top);
     SelectableTable::new(
-        format!(" Recent ({}) ", recent.len()),
+        format!(
+            " Recent ({}){} ",
+            filter.count(recent.len(), all_recent.len()),
+            filter.suffix()
+        ),
         HEADER,
         widths(),
         recent.into_iter().map(|b| row(b, app)).collect(),
     )
     .cursor(cursor.and_then(|c| c.checked_sub(queue_len)))
+    .record(&app.hits, PaneId::Builds, queue_len)
     .empty(if loading {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no finished builds"
     })
@@ -310,11 +382,18 @@ fn draw_log(app: &App, frame: &mut Frame, area: Rect) {
         );
         return;
     };
-    draw_log_tail(log, frame, area);
+    draw_log_tail(log, frame, area, &app.hits, LogPane::Build);
 }
 
 /// A log tail in a bordered box titled with its short id and whether it is still followed.
-pub(crate) fn draw_log_tail(log: &LogTail, frame: &mut Frame, area: Rect) {
+pub(crate) fn draw_log_tail(
+    log: &LogTail,
+    frame: &mut Frame,
+    area: Rect,
+    hits: &HitMap,
+    pane: LogPane,
+) {
+    hits.log(area, pane);
     let short = log
         .id
         .get(log.id.len().saturating_sub(8)..)
@@ -327,8 +406,16 @@ pub(crate) fn draw_log_tail(log: &LogTail, frame: &mut Frame, area: Rect) {
     }
     let height = usize::from(area.height.saturating_sub(2));
     let clean = fmt::sanitize(&log.text);
-    let mut lines: Vec<Line> = fmt::tail_lines(&clean, height)
-        .into_iter()
+    let all: Vec<&str> = clean.lines().collect();
+    let max_back = all.len().saturating_sub(height);
+    log.max_back.set(max_back);
+    let back = log.back.min(max_back);
+    if back > 0 {
+        let _ = write!(title, "({back} lines up) ");
+    }
+    let end = all.len() - back;
+    let mut lines: Vec<Line> = all[end.saturating_sub(height)..end]
+        .iter()
         .map(|l| Line::from(l.chars().take(LINE_MAX).collect::<String>()))
         .collect();
     if let Some(e) = &log.error {
@@ -368,10 +455,7 @@ mod tests {
     #[test]
     fn queue_comes_first_running_before_queued() {
         let app = on_builds();
-        let ids: Vec<&str> = ordered(&app.data)
-            .iter()
-            .map(|b| b.short_id.as_str())
-            .collect();
+        let ids: Vec<&str> = ordered(&app).iter().map(|b| b.short_id.as_str()).collect();
         assert_eq!(ids, vec!["run00001", "que00002", "fin00003"]);
     }
 

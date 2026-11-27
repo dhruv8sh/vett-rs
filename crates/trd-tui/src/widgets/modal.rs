@@ -3,13 +3,80 @@
 
 use std::cell::Cell;
 
+use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
+use super::hits::ModalHit;
 use super::selection::{ListSelection, Nav};
+
+/// A clickable key hint, drawn `[key label]` in a modal's bottom border. Clicking it presses
+/// `code`, exactly like typing the key.
+#[derive(Debug, Clone)]
+pub struct Button {
+    pub key: String,
+    pub label: String,
+    pub code: KeyCode,
+    pub style: Style,
+}
+
+impl Button {
+    pub fn new(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        code: KeyCode,
+        style: Style,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            code,
+            style,
+        }
+    }
+}
+
+/// The buttons as one line (` [y confirm] [n cancel] `) and each one's columns, relative to
+/// the line's start.
+fn buttons_line(buttons: &[Button]) -> (Line<'static>, Vec<(u16, u16, KeyCode)>) {
+    let mut spans: Vec<Span<'static>> = vec![Span::from(" ")];
+    let mut at: u16 = 1;
+    let mut places = Vec::new();
+    for b in buttons {
+        let parts = [
+            Span::from("["),
+            Span::styled(b.key.clone(), b.style.bold()),
+            Span::from(format!(" {}]", b.label)),
+        ];
+        let width: u16 = parts
+            .iter()
+            .map(|p| u16::try_from(p.width()).unwrap_or(u16::MAX))
+            .sum();
+        places.push((at, width, b.code));
+        spans.extend(parts);
+        spans.push(Span::from(" "));
+        at = at.saturating_add(width + 1);
+    }
+    (Line::from(spans), places)
+}
+
+/// Screen rects of buttons drawn by [`buttons_line`] in the bottom border of `area`.
+fn button_rects(area: Rect, places: &[(u16, u16, KeyCode)]) -> Vec<(Rect, KeyCode)> {
+    let y = area.bottom().saturating_sub(1);
+    let start = area.x.saturating_add(1);
+    let end = area.right().saturating_sub(1);
+    places
+        .iter()
+        .filter_map(|(at, w, code)| {
+            let x = start.saturating_add(*at);
+            let w = (*w).min(end.saturating_sub(x));
+            (w > 0).then(|| (Rect::new(x, y, w, 1), *code))
+        })
+        .collect()
+}
 
 /// A `width` x `height` rectangle centred in `area` (clipped to it).
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -20,29 +87,6 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         .flex(Flex::Center)
         .areas(row);
     rect
-}
-
-/// Clears a centred rectangle that fits `content_lines` (plus borders) and draws `text` in a
-/// titled frame there.
-pub fn render_modal<'a>(
-    frame: &mut Frame,
-    title: impl Into<Line<'a>>,
-    text: impl Into<Text<'a>>,
-    width: u16,
-) {
-    let text = text.into();
-    let height = u16::try_from(text.lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(2);
-    let area = centered(frame.area(), width, height);
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .title(title.into())
-        .border_style(Style::new().yellow());
-    frame.render_widget(
-        Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
-        area,
-    );
 }
 
 /// Hard-wraps `line` to `width` characters (an empty line stays one line).
@@ -59,46 +103,64 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 
 /// Draws `lines` in a centred, bordered box that fits the screen. Lines are wrapped first so
 /// the height is exact; what does not fit scrolls (`scroll` is the first shown line, clamped)
-/// and the border says so. `hint` sits in the bottom border, so it is never cut off. Returns
-/// the largest useful scroll offset.
+/// and the border says so. The buttons sit in the bottom border, so they are never cut off.
 fn render_scrolling(
     frame: &mut Frame,
     title: Line<'_>,
     lines: &[String],
-    hint: Line<'_>,
+    buttons: &[Button],
     border: Style,
-    scroll: u16,
+    scroll: &Scroll,
     marks: bool,
-) -> u16 {
-    let screen = frame.area();
-    let width = screen.width.saturating_sub(8).clamp(20, 100);
+) -> ModalHit {
+    let width = frame.area().width.saturating_sub(8).clamp(20, 100);
     let inner = usize::from(width.saturating_sub(2));
-    let wrapped: Vec<String> = lines.iter().flat_map(|l| wrap(l, inner)).collect();
-    let total = u16::try_from(wrapped.len()).unwrap_or(u16::MAX);
+    let text: Vec<Line> = lines
+        .iter()
+        .flat_map(|l| wrap(l, inner))
+        .map(|l| if marks { marked(&l) } else { Line::from(l) })
+        .collect();
+    render_scrolling_lines(frame, title, text, buttons, border, scroll, width)
+}
+
+/// [`render_scrolling`] of lines that fit `width` already (longer ones are cut).
+pub fn render_scrolling_lines(
+    frame: &mut Frame,
+    title: Line<'_>,
+    text: Vec<Line<'_>>,
+    buttons: &[Button],
+    border: Style,
+    scroll: &Scroll,
+    width: u16,
+) -> ModalHit {
+    let screen = frame.area();
+    let total = u16::try_from(text.len()).unwrap_or(u16::MAX);
     let height = total
         .saturating_add(2)
         .min(screen.height.saturating_sub(2).max(3));
     let visible = height.saturating_sub(2).max(1);
     let max_scroll = total.saturating_sub(visible);
-    let scroll = scroll.min(max_scroll);
+    scroll.max.set(max_scroll);
+    let offset = scroll.offset.min(max_scroll);
     let area = centered(screen, width, height);
     frame.render_widget(Clear, area);
+    let (hint, places) = buttons_line(buttons);
     let mut block = Block::bordered()
         .title(title)
         .title_bottom(hint)
         .border_style(border);
     if max_scroll > 0 {
-        let last = (scroll + visible).min(total);
+        let last = (offset + visible).min(total);
         block = block.title_bottom(
-            Line::from(format!(" {}-{last}/{total} j/k ", scroll + 1)).right_aligned(),
+            Line::from(format!(" {}-{last}/{total} j/k ", offset + 1)).right_aligned(),
         );
     }
-    let text: Vec<Line> = wrapped
-        .into_iter()
-        .map(|l| if marks { marked(&l) } else { Line::from(l) })
-        .collect();
-    frame.render_widget(Paragraph::new(text).block(block).scroll((scroll, 0)), area);
-    max_scroll
+    frame.render_widget(Paragraph::new(text).block(block).scroll((offset, 0)), area);
+    ModalHit {
+        area,
+        options: Vec::new(),
+        buttons: button_rects(area, &places),
+    }
 }
 
 /// `line` with verdict markers in their colours: green `✔`, red `✘`, yellow `●`.
@@ -134,6 +196,7 @@ pub struct Scroll {
 }
 
 impl Scroll {
+    /// Moves by `nav`, within the range learnt at the last draw.
     pub fn nav(&mut self, nav: Nav) {
         let max = self.max.get();
         self.offset = match nav {
@@ -221,38 +284,53 @@ impl ConfirmDialog {
         c == self.key || (self.key == 'y' && c == 'Y')
     }
 
-    pub fn render(&self, frame: &mut Frame) {
-        let mut hint = vec![
-            " ".into(),
-            self.key.to_string().bold().green(),
-            format!(" {}   ", self.key_label).into(),
-        ];
+    /// The key-hint buttons, in order: confirm, the second key, then `n` and `esc`.
+    pub fn buttons(&self) -> Vec<Button> {
+        let green = Style::new().green();
+        let mut buttons = vec![Button::new(
+            self.key.to_string(),
+            self.key_label.clone(),
+            KeyCode::Char(self.key),
+            green,
+        )];
         if let Some((key, label)) = &self.alt {
-            hint.extend([
-                key.to_string().bold().green(),
-                format!(" {label}   ").into(),
-            ]);
+            buttons.push(Button::new(
+                key.to_string(),
+                label.clone(),
+                KeyCode::Char(*key),
+                green,
+            ));
         }
         match &self.no_label {
-            Some(label) => hint.extend([
-                "n".bold().yellow(),
-                format!(" {label}   ").into(),
-                "esc".bold().red(),
-                " cancel ".into(),
+            Some(label) => buttons.extend([
+                Button::new(
+                    "n",
+                    label.clone(),
+                    KeyCode::Char('n'),
+                    Style::new().yellow(),
+                ),
+                Button::new("esc", "cancel", KeyCode::Esc, Style::new().red()),
             ]),
-            None => hint.extend(["n".bold().red(), "/esc cancel ".into()]),
+            None => buttons.push(Button::new(
+                "n/esc",
+                "cancel",
+                KeyCode::Esc,
+                Style::new().red(),
+            )),
         }
-        let hint = Line::from(hint);
-        let max = render_scrolling(
+        buttons
+    }
+
+    pub fn render(&self, frame: &mut Frame) -> ModalHit {
+        render_scrolling(
             frame,
             Line::from(format!(" {} ", self.title)),
             &self.lines,
-            hint,
+            &self.buttons(),
             Style::new().yellow(),
-            self.scroll.offset,
+            &self.scroll,
             self.marks,
-        );
-        self.scroll.max.set(max);
+        )
     }
 }
 
@@ -274,17 +352,21 @@ impl Notice {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame) {
-        let max = render_scrolling(
+    pub fn render(&self, frame: &mut Frame) -> ModalHit {
+        render_scrolling(
             frame,
             Line::from(format!(" {} ", self.title).bold()),
             &self.lines,
-            Line::from(" enter/esc close ".dim()),
+            &[Button::new(
+                "enter/esc",
+                "close",
+                KeyCode::Enter,
+                Style::new().green(),
+            )],
             Style::new().red().bold(),
-            self.scroll.offset,
+            &self.scroll,
             false,
-        );
-        self.scroll.max.set(max);
+        )
     }
 }
 
@@ -320,7 +402,12 @@ impl Picker {
         self.selection.selected(self.options.len())
     }
 
-    pub fn render(&self, frame: &mut Frame) {
+    /// Highlights option `index` (a click).
+    pub fn set_cursor(&mut self, index: usize) {
+        self.selection.set_cursor(index, self.options.len());
+    }
+
+    pub fn render(&self, frame: &mut Frame) -> ModalHit {
         let height = u16::try_from(self.options.len())
             .unwrap_or(u16::MAX)
             .saturating_add(3);
@@ -334,10 +421,15 @@ impl Picker {
         let width = u16::try_from(width).unwrap_or(u16::MAX).saturating_add(6);
         let area = centered(frame.area(), width, height);
         frame.render_widget(Clear, area);
+        let (hint, places) = buttons_line(&[
+            Button::new("enter", "choose", KeyCode::Enter, Style::new().green()),
+            Button::new("esc", "cancel", KeyCode::Esc, Style::new().red()),
+        ]);
         let block = Block::bordered()
             .title(format!(" {} ", self.title))
-            .title_bottom(" enter choose · esc cancel ")
+            .title_bottom(hint)
             .border_style(Style::new().yellow());
+        let inner = block.inner(area);
         let items: Vec<ListItem> = self
             .options
             .iter()
@@ -349,6 +441,11 @@ impl Picker {
             .highlight_symbol("› ");
         let mut state = ListState::default().with_selected(self.chosen());
         frame.render_stateful_widget(list, area, &mut state);
+        ModalHit {
+            area,
+            options: option_rects(inner, state.offset(), self.options.len()),
+            buttons: button_rects(area, &places),
+        }
     }
 }
 
@@ -413,7 +510,13 @@ impl ChecklistPicker {
             .collect()
     }
 
-    pub fn render(&self, frame: &mut Frame) {
+    /// Highlights option `index` and checks or unchecks it (a click).
+    pub fn click(&mut self, index: usize) {
+        self.selection.set_cursor(index, self.items.len());
+        self.toggle();
+    }
+
+    pub fn render(&self, frame: &mut Frame) -> ModalHit {
         let screen = frame.area();
         let height = u16::try_from(self.items.len())
             .unwrap_or(u16::MAX)
@@ -422,10 +525,16 @@ impl ChecklistPicker {
         let width = screen.width.saturating_sub(8).clamp(20, 80);
         let area = centered(screen, width, height);
         frame.render_widget(Clear, area);
+        let (hint, places) = buttons_line(&[
+            Button::new("space", "toggle", KeyCode::Char(' '), Style::new().cyan()),
+            Button::new("enter", "apply", KeyCode::Enter, Style::new().green()),
+            Button::new("esc", "cancel", KeyCode::Esc, Style::new().red()),
+        ]);
         let block = Block::bordered()
             .title(format!(" {} ", self.title))
-            .title_bottom(" space toggle · enter apply · esc cancel ")
+            .title_bottom(hint)
             .border_style(Style::new().yellow());
+        let inner = block.inner(area);
         let items: Vec<ListItem> = self
             .items
             .iter()
@@ -454,7 +563,22 @@ impl ChecklistPicker {
         let mut state =
             ListState::default().with_selected(self.selection.selected(self.items.len()));
         frame.render_stateful_widget(list, area, &mut state);
+        ModalHit {
+            area,
+            options: option_rects(inner, state.offset(), self.items.len()),
+            buttons: button_rects(area, &places),
+        }
     }
+}
+
+/// Screen rows of the options a list drew in `inner`, from `offset`.
+fn option_rects(inner: Rect, offset: usize, len: usize) -> Vec<(Rect, usize)> {
+    (offset..len.min(offset + usize::from(inner.height)))
+        .map(|i| {
+            let y = inner.y + u16::try_from(i - offset).unwrap_or(u16::MAX);
+            (Rect::new(inner.x, y, inner.width, 1), i)
+        })
+        .collect()
 }
 
 /// `rrggbb` (an optional leading `#`) as a colour.
@@ -475,7 +599,11 @@ mod tests {
 
     fn screen(dialog: &ConfirmDialog, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| dialog.render(f)).unwrap();
+        terminal
+            .draw(|f| {
+                dialog.render(f);
+            })
+            .unwrap();
         let buffer = terminal.backend().buffer();
         let mut out = String::new();
         for y in 0..buffer.area.height {

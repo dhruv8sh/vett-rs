@@ -2,12 +2,18 @@
 //!
 //! - [`selection::ListSelection`]: cursor + checked keys of a list, [`selection::Nav`] moves.
 //! - [`table::SelectableTable`]: a table drawing a cursor and optional checkboxes.
-//! - [`modal`]: [`modal::ConfirmDialog`], [`modal::Notice`], [`modal::Picker`] and [`modal::render_modal`].
+//! - [`modal`]: [`modal::ConfirmDialog`], [`modal::Notice`], [`modal::Picker`] and their [`modal::Button`]s.
+//! - [`filter::Filter`]: a list pane's `/` filter.
+//! - [`hits::HitMap`]: what the last frame drew where, for mouse clicks.
 
+pub mod filter;
+pub mod hits;
 pub mod modal;
 pub mod selection;
 pub mod table;
 
+pub use filter::{Filter, FilterKey};
+pub use hits::{Hit, HitMap, LogPane, ModalHit, PaneId};
 pub use modal::{ChecklistItem, ChecklistPicker, ConfirmDialog, Notice, Picker, Scroll};
 pub use selection::{ListSelection, Nav};
 pub use table::{SelectableTable, TableRow};

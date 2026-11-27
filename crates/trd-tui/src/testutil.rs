@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use trd_api::{
@@ -47,6 +47,65 @@ pub fn code(code: KeyCode) -> Msg {
 
 pub fn ctrl(c: char) -> Msg {
     Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+/// A mouse event at `(x, y)` arriving `at`.
+pub fn mouse_at(kind: MouseEventKind, x: u16, y: u16, at: Instant) -> Msg {
+    Msg::Mouse {
+        event: MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+        at,
+    }
+}
+
+/// A left click at `(x, y)`, now.
+pub fn click(x: u16, y: u16) -> Msg {
+    mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        x,
+        y,
+        Instant::now(),
+    )
+}
+
+pub fn wheel_down(x: u16, y: u16) -> Msg {
+    mouse_at(MouseEventKind::ScrollDown, x, y, Instant::now())
+}
+
+pub fn wheel_up(x: u16, y: u16) -> Msg {
+    mouse_at(MouseEventKind::ScrollUp, x, y, Instant::now())
+}
+
+/// The screen line `y` as text.
+pub fn line_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect()
+}
+
+/// Where `text` first shows on screen (its first cell), top to bottom.
+pub fn find_text(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
+    (0..buffer.area.height).find_map(|y| {
+        let cells: Vec<&str> = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let wanted: Vec<String> = text.chars().map(String::from).collect();
+        cells
+            .windows(wanted.len())
+            .position(|w| w.iter().zip(&wanted).all(|(a, b)| a == b))
+            .map(|x| (u16::try_from(x).unwrap(), y))
+    })
+}
+
+/// Types `text` key by key.
+pub fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        update(app, key(c));
+    }
 }
 
 /// Advances the app's clock by `by`.

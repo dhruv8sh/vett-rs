@@ -17,6 +17,8 @@ pub mod views;
 pub mod widgets;
 
 #[cfg(test)]
+mod input_tests;
+#[cfg(test)]
 mod testutil;
 
 pub use runtime::run;

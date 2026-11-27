@@ -1,7 +1,8 @@
 //! Top-level drawing: tab bar, the current view, status line and any modal.
 
+use crossterm::event::KeyCode;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
@@ -9,11 +10,21 @@ use ratatui::widgets::{Paragraph, Tabs};
 use crate::app::{App, Modal, ViewId};
 use crate::msg::Connection;
 use crate::views;
-use crate::widgets::modal::render_modal;
+use crate::widgets::modal::{Button, render_scrolling_lines};
+use crate::widgets::{ModalHit, Scroll};
 
 /// Global keys, for the help overlay.
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("1-6", "switch view (tab / shift-tab cycle)"),
+    (
+        "/",
+        "filter the focused list (any column, labels, milestone)",
+    ),
+    ("  enter", "keep the filter and move in the matching rows"),
+    (
+        "  esc",
+        "clear the filter (keys type into it until enter/esc)",
+    ),
     ("j/k ↑/↓", "move"),
     ("g/G", "first / last"),
     ("r", "refresh this view"),
@@ -21,17 +32,45 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("q, ctrl-c", "quit"),
 ];
 
+/// Mouse actions, for the help overlay.
+pub const MOUSE_KEYS: &[(&str, &str)] = &[
+    (
+        "click",
+        "a tab: switch; a row: focus its pane and select it",
+    ),
+    ("double-click", "a row: same as enter"),
+    ("click [ ]", "check / uncheck the row"),
+    (
+        "click [key]",
+        "a dialog button: same as the key (still asks first)",
+    ),
+    ("wheel", "scroll the list, log or dialog under the pointer"),
+];
+
+/// Draws the app and records what it drew where in [`App::hits`] for the mouse.
 pub fn draw(app: &App, frame: &mut Frame) {
+    app.hits.reset();
     let [tabs, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let titles = ViewId::ALL
+    let titles: Vec<String> = ViewId::ALL
         .iter()
         .enumerate()
-        .map(|(i, v)| format!("{} {}", i + 1, v.title()));
+        .map(|(i, v)| format!("{} {}", i + 1, v.title()))
+        .collect();
+    // `Tabs` draws ` title ` per tab, a one-cell divider between.
+    let mut x = tabs.x;
+    for (i, t) in titles.iter().enumerate() {
+        let w = u16::try_from(Span::from(t.as_str()).width()).unwrap_or(u16::MAX) + 2;
+        let area = Rect::new(x, tabs.y, w, 1).intersection(tabs);
+        if !area.is_empty() {
+            app.hits.tab(area, i);
+        }
+        x = x.saturating_add(w + 1);
+    }
     frame.render_widget(
         Tabs::new(titles)
             .select(app.view.index())
@@ -40,13 +79,16 @@ pub fn draw(app: &App, frame: &mut Frame) {
     );
     views::draw(app, frame, body);
     frame.render_widget(status_line(app, status.width), status);
-    match &app.modal {
-        None => {}
-        Some(Modal::Help) => draw_help(app, frame),
-        Some(Modal::Confirm { dialog, .. }) => dialog.render(frame),
-        Some(Modal::Picker { picker, .. }) => picker.render(frame),
-        Some(Modal::Notice(notice)) => notice.render(frame),
-        Some(Modal::LabelPicker { picker, .. }) => picker.render(frame),
+    let modal = match &app.modal {
+        None => None,
+        Some(Modal::Help(scroll)) => Some(draw_help(app, frame, scroll)),
+        Some(Modal::Confirm { dialog, .. }) => Some(dialog.render(frame)),
+        Some(Modal::Picker { picker, .. }) => Some(picker.render(frame)),
+        Some(Modal::Notice(notice)) => Some(notice.render(frame)),
+        Some(Modal::LabelPicker { picker, .. }) => Some(picker.render(frame)),
+    };
+    if let Some(hit) = modal {
+        app.hits.modal(hit);
     }
 }
 
@@ -85,7 +127,7 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
     Paragraph::new(Line::from(spans))
 }
 
-fn draw_help(app: &App, frame: &mut Frame) {
+fn draw_help(app: &App, frame: &mut Frame, scroll: &Scroll) -> ModalHit {
     let mut lines = vec![Line::from("Global".bold())];
     let row = |(k, d): &(&str, &str)| {
         Line::from(vec![
@@ -101,8 +143,24 @@ fn draw_help(app: &App, frame: &mut Frame) {
         lines.extend(view_keys.iter().map(row));
     }
     lines.push(Line::default());
-    lines.push(Line::from("any key closes".dim()));
-    render_modal(frame, " Keys ", lines, 60);
+    lines.push(Line::from("Mouse".bold()));
+    lines.extend(MOUSE_KEYS.iter().map(row));
+    lines.push(Line::default());
+    lines.push(Line::from("any key closes; the wheel scrolls".dim()));
+    render_scrolling_lines(
+        frame,
+        Line::from(" Keys "),
+        lines,
+        &[Button::new(
+            "esc",
+            "close",
+            KeyCode::Esc,
+            Style::new().green(),
+        )],
+        Style::new().yellow(),
+        scroll,
+        frame.area().width.saturating_sub(4).clamp(20, 72),
+    )
 }
 
 #[cfg(test)]
@@ -153,5 +211,14 @@ mod tests {
         let screen = render(&app, 100, 30);
         assert!(screen.contains("refresh this view"), "{screen}");
         assert!(screen.contains("cancel the selected build"));
+        let screen = render(&app, 100, 50);
+        for text in [
+            "filter the focused list",
+            "double-click",
+            "check / uncheck the row",
+            "[esc close]",
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
     }
 }

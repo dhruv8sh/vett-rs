@@ -25,21 +25,27 @@ use crate::effect::{BulkPostItem, EditTarget, Effect};
 use crate::fmt;
 use crate::msg::{Done, Resource, describe};
 use crate::views::builds::{LogTail, draw_log_tail};
+use crate::widgets::filter::NO_MATCH;
 use crate::widgets::{
-    ConfirmDialog, ListSelection, Nav, Notice, Picker, SelectableTable, TableRow,
+    ConfirmDialog, Filter, HitMap, ListSelection, LogPane, Nav, Notice, PaneId, Picker,
+    SelectableTable, TableRow,
 };
 
 pub const SHOWN: &[Resource] = &[Resource::Reviews, Resource::ReviewRequests];
 pub const KEYS: &[(&str, &str)] = &[
     ("K / J", "focus the requests / runs pane"),
     ("space", "select highlighted request or drafted run"),
-    ("a", "select all requests / drafted runs, or none"),
+    ("a", "select all shown requests / drafted runs, or none"),
     (
         "s",
         "start reviews of the selected (or highlighted) requests",
     ),
     ("enter", "open the draft of a drafted run"),
     ("P", "post selected (or highlighted) drafted runs"),
+    (
+        "/ filter",
+        "s and P skip selected rows the filter hides (kept selected)",
+    ),
     ("c", "cancel the highlighted run (asks first)"),
     ("l", "show / hide the highlighted run's log"),
     ("o", "open the PR in the browser"),
@@ -73,10 +79,17 @@ pub enum Pane {
 #[derive(Debug, Default)]
 pub struct ReviewsState {
     pub focus: Pane,
-    /// Over the review requests; checks keyed by [`request_key`].
+    /// Over the shown review requests ([`visible_requests`]); checks keyed by
+    /// [`request_key`].
     pub requests: ListSelection,
-    /// Over the review runs (newest first).
+    /// Over the shown review runs ([`visible_runs`], newest first); checks keyed by run id.
     pub runs: ListSelection,
+    /// The requests pane's `/` filter. Checked requests it hides stay checked, but `s`
+    /// leaves them out.
+    pub requests_filter: Filter,
+    /// The runs pane's `/` filter. Checked runs it hides stay checked, but `P` leaves them
+    /// out.
+    pub runs_filter: Filter,
     /// `l` shows the highlighted run's log under the runs.
     pub log_open: bool,
     pub log: Option<LogTail>,
@@ -214,14 +227,66 @@ pub fn request_review(data: &Data, r: &ReviewRequestDto) -> Option<(String, Stri
     }
 }
 
+/// The review column of a request: `state short_id`, if it has a run.
+fn review_text(data: &Data, r: &ReviewRequestDto) -> Option<(String, String)> {
+    request_review(data, r).map(|(state, short)| (format!("{state} {short}"), state))
+}
+
+/// The requests the pane's filter shows: matched on the columns (but the relative age),
+/// labels and milestone.
+pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
+    let filter = &app.reviews.requests_filter;
+    requests(&app.data)
+        .iter()
+        .filter(|r| {
+            let pr = format!("{}#{}", r.repo, r.number);
+            let review = review_text(&app.data, r)
+                .map(|(t, _)| t)
+                .unwrap_or_default();
+            let mut fields = vec![
+                pr.as_str(),
+                &r.title,
+                &r.author,
+                if r.is_draft { "draft" } else { "" },
+                &review,
+            ];
+            fields.extend(r.labels.iter().map(String::as_str));
+            fields.extend(r.milestone.as_deref());
+            filter.matches(fields)
+        })
+        .collect()
+}
+
+/// The runs the pane's filter shows: matched on the columns (but the relative age).
+pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
+    let filter = &app.reviews.runs_filter;
+    runs(&app.data)
+        .iter()
+        .filter(|r| {
+            let pr = format!("{}#{}", r.repo, r.number);
+            let guide = r.guide.as_ref().map_or("", |g| guide_name(&g.path));
+            filter.matches([
+                r.short_id.as_str(),
+                &pr,
+                &r.state,
+                &r.effort,
+                guide,
+                r.reason.as_deref().unwrap_or(""),
+                &r.title,
+            ])
+        })
+        .collect()
+}
+
 fn highlighted_request(app: &App) -> Option<&ReviewRequestDto> {
-    let reqs = requests(&app.data);
+    let reqs = visible_requests(app);
     reqs.get(app.reviews.requests.selected(reqs.len())?)
+        .copied()
 }
 
 pub fn highlighted_run(app: &App) -> Option<&ReviewDto> {
-    let runs = runs(&app.data);
-    runs.get(app.reviews.runs.selected(runs.len())?)
+    let runs = visible_runs(app);
+    runs.get(app.reviews.runs.selected(runs.len())?).copied()
 }
 
 /// A run a bulk post can take: drafted, with its draft loaded.
@@ -287,20 +352,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Vec::new()
         }
         KeyCode::Char('a') => {
-            match app.reviews.focus {
-                Pane::Requests => {
-                    let keys: Vec<String> = requests(&app.data).iter().map(request_key).collect();
-                    app.reviews.requests.toggle_all(keys);
-                }
-                Pane::Runs => {
-                    let ids: Vec<String> = runs(&app.data)
-                        .iter()
-                        .filter(|r| is_postable(r))
-                        .map(|r| r.id.clone())
-                        .collect();
-                    app.reviews.runs.toggle_all(ids);
-                }
-            }
+            select_all(app);
             Vec::new()
         }
         KeyCode::Char('P') => {
@@ -338,15 +390,33 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     Some(effects)
 }
 
-/// `s`: the checked requests, else the highlighted one (requests pane), then the effort picker.
+/// `a`: checks every shown request, or drafted run, of the focused pane (or unchecks them).
+fn select_all(app: &mut App) {
+    match app.reviews.focus {
+        Pane::Requests => {
+            let keys: Vec<String> = visible_requests(app).into_iter().map(request_key).collect();
+            app.reviews.requests.toggle_all(keys);
+        }
+        Pane::Runs => {
+            let ids: Vec<String> = visible_runs(app)
+                .into_iter()
+                .filter(|r| is_postable(r))
+                .map(|r| r.id.clone())
+                .collect();
+            app.reviews.runs.toggle_all(ids);
+        }
+    }
+}
+
+/// `s`: the checked requests the filter shows, else the highlighted one (requests pane), then
+/// the effort picker.
 fn start(app: &mut App) {
     if app.reviews.starting {
         app.info("wait: the reviews are being started…");
         return;
     }
-    let reqs = requests(&app.data);
-    let mut chosen: Vec<&ReviewRequestDto> = reqs
-        .iter()
+    let mut chosen: Vec<&ReviewRequestDto> = visible_requests(app)
+        .into_iter()
         .filter(|r| app.reviews.requests.is_checked(&request_key(r)))
         .collect();
     if chosen.is_empty() && app.reviews.focus == Pane::Requests {
@@ -799,7 +869,8 @@ pub fn post(app: &mut App, id: String, allow_stale: bool, expected: ReviewDraftD
 
 // ---- bulk post ----
 
-/// `P`: the checked drafted runs, else the highlighted one (runs pane); then a confirm that
+/// `P`: the checked drafted runs the filter shows, else the highlighted one (runs pane); then
+/// a confirm that
 /// lists each review. The drafts are the stored ones as fetched now; each is sent as the
 /// draft the daemon must still hold.
 fn confirm_bulk_post(app: &mut App) {
@@ -812,9 +883,8 @@ fn confirm_bulk_post(app: &mut App) {
         app.info(text);
         return;
     }
-    let all = runs(&app.data);
-    let mut chosen: Vec<&ReviewDto> = all
-        .iter()
+    let mut chosen: Vec<&ReviewDto> = visible_runs(app)
+        .into_iter()
         .filter(|r| app.reviews.runs.is_checked(&r.id) && is_postable(r))
         .collect();
     if chosen.is_empty() && app.reviews.focus == Pane::Runs {
@@ -1092,11 +1162,11 @@ pub fn nav(app: &mut App, nav: Nav) {
     }
     match app.reviews.focus {
         Pane::Requests => {
-            let len = requests(&app.data).len();
+            let len = visible_requests(app).len();
             app.reviews.requests.nav(nav, len);
         }
         Pane::Runs => {
-            let len = runs(&app.data).len();
+            let len = visible_runs(app).len();
             app.reviews.runs.nav(nav, len);
         }
     }
@@ -1108,15 +1178,14 @@ pub fn nav(app: &mut App, nav: Nav) {
 pub fn on_loaded(app: &mut App, resource: Resource) {
     match resource {
         Resource::ReviewRequests => {
+            follow(app);
+            // Checks of requests the filter hides are kept; only gone requests drop out.
             let keys: Vec<String> = requests(&app.data).iter().map(request_key).collect();
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            app.reviews.requests.follow(&keys);
-            app.reviews.requests.retain(keys);
+            app.reviews.requests.retain(keys.iter().map(String::as_str));
         }
         Resource::Reviews => {
+            follow(app);
             let runs = runs(&app.data);
-            let keys: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-            app.reviews.runs.follow(&keys);
             // Only drafted runs stay selected (posted or cancelled ones drop out).
             app.reviews.runs.retain(
                 runs.iter()
@@ -1131,6 +1200,17 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         }
         _ => {}
     }
+}
+
+/// Puts both cursors back on their rows among the shown ones (after a refetch or a filter
+/// change).
+pub fn follow(app: &mut App) {
+    let keys: Vec<String> = visible_requests(app).into_iter().map(request_key).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    app.reviews.requests.follow(&keys);
+    let keys: Vec<String> = visible_runs(app).iter().map(|r| r.id.clone()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    app.reviews.runs.follow(&keys);
 }
 
 /// Remembers the highlighted request and run so a refetch keeps the cursors on them (`enter`
@@ -1430,7 +1510,7 @@ fn location(c: &DraftCommentDto) -> String {
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(ed) = &app.reviews.editor {
-        draw_editor(ed, frame, area);
+        draw_editor(ed, frame, area, &app.hits);
         return;
     }
     let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
@@ -1440,7 +1520,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
         draw_runs(app, frame, runs_area);
         match &app.reviews.log {
-            Some(log) => draw_log_tail(log, frame, log_area),
+            Some(log) => draw_log_tail(log, frame, log_area, &app.hits, LogPane::Review),
             None => frame.render_widget(
                 Paragraph::new("select a review run to see its log".dim())
                     .block(Block::bordered().title(" Log ")),
@@ -1452,13 +1532,29 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     }
 }
 
-fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
-    let reqs = requests(&app.data);
-    let mut title = format!(" Review requests ({}", reqs.len());
-    let checked = app.reviews.requests.checked_count();
-    if checked > 0 {
-        let _ = write!(title, ", {checked} selected");
+/// `, 2 selected, 1 hidden`: checked rows shown, and checked rows the filter hides.
+fn selected_note(sel: &ListSelection, shown: &[String]) -> String {
+    let visible = shown.iter().filter(|k| sel.is_checked(k)).count();
+    let hidden = sel.checked_count() - visible;
+    let mut note = String::new();
+    if visible > 0 {
+        let _ = write!(note, ", {visible} selected");
     }
+    if hidden > 0 {
+        let _ = write!(note, ", {hidden} hidden");
+    }
+    note
+}
+
+fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
+    let reqs = visible_requests(app);
+    let filter = &app.reviews.requests_filter;
+    let keys: Vec<String> = reqs.iter().map(|r| request_key(r)).collect();
+    let mut title = format!(
+        " Review requests ({}",
+        filter.count(reqs.len(), requests(&app.data).len())
+    );
+    title.push_str(&selected_note(&app.reviews.requests, &keys));
     title.push(')');
     if let Some(list) = &app.data.review_requests
         && !list.warnings.is_empty()
@@ -1466,15 +1562,12 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
         let repos: Vec<&str> = list.warnings.iter().map(|w| w.repo.as_str()).collect();
         let _ = write!(title, " · cannot list {}", repos.join(", "));
     }
+    title.push_str(&filter.suffix());
     title.push(' ');
     let rows = reqs
         .iter()
         .map(|r| {
-            let review = request_review(&app.data, r);
-            let (state, review_text) = match &review {
-                Some((state, short)) => (state.as_str(), format!("{state} {short}")),
-                None => ("", String::new()),
-            };
+            let (review_text, state) = review_text(&app.data, r).unwrap_or_default();
             TableRow::new(
                 request_key(r),
                 [
@@ -1483,7 +1576,7 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(one_line(&r.author)),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
                     Cell::from(if r.is_draft { "draft" } else { "" }).dim(),
-                    Cell::from(review_text).style(fmt::state_style(state)),
+                    Cell::from(review_text).style(fmt::state_style(&state)),
                 ],
             )
         })
@@ -1504,8 +1597,11 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
     .cursor(app.reviews.requests.selected(reqs.len()))
     .checkboxes(&app.reviews.requests)
     .focused(app.reviews.focus == Pane::Requests)
+    .record(&app.hits, PaneId::Requests, 0)
     .empty(if app.data.review_requests.is_none() {
         "loading… (asks GitHub)"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no open PRs await your review"
     })
@@ -1513,7 +1609,8 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
-    let runs = runs(&app.data);
+    let runs = visible_runs(app);
+    let filter = &app.reviews.runs_filter;
     let rows = runs
         .iter()
         .map(|r| {
@@ -1539,11 +1636,12 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
             .checkable(is_postable(r))
         })
         .collect();
-    let mut title = format!(" Review runs ({}", runs.len());
-    let checked = app.reviews.runs.checked_count();
-    if checked > 0 {
-        let _ = write!(title, ", {checked} selected");
-    }
+    let mut title = format!(
+        " Review runs ({}",
+        filter.count(runs.len(), self::runs(&app.data).len())
+    );
+    let keys: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+    title.push_str(&selected_note(&app.reviews.runs, &keys));
     title.push(')');
     if let Some(bulk) = &app.reviews.bulk {
         let _ = write!(
@@ -1553,6 +1651,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
             bulk.items.len()
         );
     }
+    title.push_str(&filter.suffix());
     title.push(' ');
     SelectableTable::new(
         title,
@@ -1579,8 +1678,11 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
     .cursor(app.reviews.runs.selected(runs.len()))
     .checkboxes(&app.reviews.runs)
     .focused(app.reviews.focus == Pane::Runs)
+    .record(&app.hits, PaneId::Runs, 0)
     .empty(if app.data.reviews.is_none() {
         "loading…"
+    } else if filter.is_active() {
+        NO_MATCH
     } else {
         "no review runs yet: select requests above and press s"
     })
@@ -1596,10 +1698,15 @@ fn state_cell(r: &ReviewDto) -> Cell<'static> {
     Cell::from(Line::from(spans))
 }
 
+/// A guide's file name.
+fn guide_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// A run's guide in the runs pane: its file name, or a dim `-`.
 fn guide_cell(guide: Option<&ReviewGuideDto>) -> Cell<'static> {
     match guide {
-        Some(g) => Cell::from(one_line(g.path.rsplit('/').next().unwrap_or(&g.path))).cyan(),
+        Some(g) => Cell::from(one_line(guide_name(&g.path))).cyan(),
         None => Cell::from("-").dim(),
     }
 }
@@ -1607,7 +1714,7 @@ fn guide_cell(guide: Option<&ReviewGuideDto>) -> Cell<'static> {
 /// Summary lines shown in the editor header (the rest is cut with `…`).
 const SUMMARY_LINES: usize = 6;
 
-fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect) {
+fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect, hits: &HitMap) {
     let summary_len = fmt::draft_text(&ed.draft.summary).lines().count();
     let header_h = u16::try_from(summary_len.clamp(1, SUMMARY_LINES)).unwrap_or(6) + 4;
     let [header, comments, detail, footer] = Layout::vertical([
@@ -1618,7 +1725,7 @@ fn draw_editor(ed: &DraftEditor, frame: &mut Frame, area: Rect) {
     ])
     .areas(area);
     draw_editor_header(ed, frame, header);
-    draw_comments(ed, frame, comments, detail);
+    draw_comments(ed, frame, comments, detail, hits);
     frame.render_widget(
         Paragraph::new(
             " space include · e edit · S summary · v verdict · w save · p post · o open · esc back"
@@ -1690,7 +1797,7 @@ fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
     );
 }
 
-fn draw_comments(ed: &DraftEditor, frame: &mut Frame, comments: Rect, detail: Rect) {
+fn draw_comments(ed: &DraftEditor, frame: &mut Frame, comments: Rect, detail: Rect, hits: &HitMap) {
     let included = ed.draft.comments.iter().filter(|c| c.included).count();
     let rows = ed
         .draft
@@ -1724,6 +1831,7 @@ fn draw_comments(ed: &DraftEditor, frame: &mut Frame, comments: Rect, detail: Re
         rows,
     )
     .cursor(ed.selected())
+    .record(hits, PaneId::Comments, 0)
     .empty("no inline comments")
     .render(frame, comments);
 

@@ -125,6 +125,7 @@ async fn event_loop(
         let msg = tokio::select! {
             input = keys.next() => match input {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Msg::Key(key),
+                Some(Ok(Event::Mouse(event))) => Msg::Mouse { event, at: Instant::now() },
                 Some(Ok(_)) => continue, // resize and the like: just redraw
                 Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),
                 None => return Ok(()),

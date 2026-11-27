@@ -6,7 +6,14 @@ use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 
+use super::hits::{HitMap, PaneId, RowHit, TableHit};
 use super::selection::ListSelection;
+
+/// Width of the cursor column (`HIGHLIGHT` with `HighlightSpacing::Always`).
+const CURSOR_W: u16 = 2;
+const HIGHLIGHT: &str = "› ";
+/// Width of the checkbox column.
+const CHECK_W: u16 = 3;
 
 /// One row: a stable key (used for checkboxes) and its cells.
 pub struct TableRow<'a> {
@@ -54,6 +61,7 @@ pub struct SelectableTable<'a> {
     checks: Option<&'a ListSelection>,
     focused: bool,
     empty: &'a str,
+    record: Option<(&'a HitMap, PaneId, usize)>,
 }
 
 impl<'a> SelectableTable<'a> {
@@ -72,6 +80,7 @@ impl<'a> SelectableTable<'a> {
             checks: None,
             focused: true,
             empty: "nothing here",
+            record: None,
         }
     }
 
@@ -103,20 +112,40 @@ impl<'a> SelectableTable<'a> {
         self
     }
 
+    /// Records the drawn rows in `hits` for mouse clicks, as `pane` rows `base + i` (a pane
+    /// drawn as several tables numbers its rows on).
+    #[must_use]
+    pub fn record(mut self, hits: &'a HitMap, pane: PaneId, base: usize) -> Self {
+        self.record = Some((hits, pane, base));
+        self
+    }
+
     pub fn render(self, frame: &mut Frame, area: Rect) {
+        let record = self.record;
+        let checkable = self.checks.is_some();
+        let len = self.rows.len();
         let mut block = Block::bordered().title(self.title);
         if self.focused {
             block = block.border_style(Style::new().cyan());
         }
+        let inner = block.inner(area);
         if self.rows.is_empty() {
             frame.render_widget(Paragraph::new(self.empty.dim()).block(block), area);
+            if let Some((hits, pane, _)) = record {
+                hits.table(TableHit {
+                    pane,
+                    area,
+                    rows: Vec::new(),
+                    checkbox: None,
+                });
+            }
             return;
         }
         let checks = self.checks;
         let mut widths = self.widths;
         let mut header: Vec<Cell> = self.header.into_iter().map(Cell::from).collect();
         if checks.is_some() {
-            widths.insert(0, Constraint::Length(3));
+            widths.insert(0, Constraint::Length(CHECK_W));
             header.insert(0, Cell::from(""));
         }
         let rows = self.rows.into_iter().map(|row| {
@@ -142,9 +171,33 @@ impl<'a> SelectableTable<'a> {
             .header(Row::new(header).bold())
             .block(block)
             .row_highlight_style(highlight)
-            .highlight_symbol("› ")
+            .highlight_symbol(HIGHLIGHT)
             .highlight_spacing(HighlightSpacing::Always);
         let mut state = TableState::default().with_selected(self.cursor);
         frame.render_stateful_widget(table, area, &mut state);
+        if let Some((hits, pane, base)) = record {
+            // Body rows start under the one-line header, from the offset ratatui scrolled to.
+            let body_y = inner.y.saturating_add(1);
+            let visible = usize::from(inner.height.saturating_sub(1));
+            let offset = state.offset();
+            let rows = (offset..len.min(offset + visible))
+                .map(|i| RowHit {
+                    area: Rect::new(
+                        inner.x,
+                        body_y + u16::try_from(i - offset).unwrap_or(u16::MAX),
+                        inner.width,
+                        1,
+                    ),
+                    index: base + i,
+                })
+                .collect();
+            let from = inner.x + CURSOR_W;
+            hits.table(TableHit {
+                pane,
+                area,
+                rows,
+                checkbox: checkable.then_some((from, from + CHECK_W)),
+            });
+        }
     }
 }

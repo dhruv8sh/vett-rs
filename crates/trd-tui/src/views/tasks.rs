@@ -8,18 +8,43 @@ use ratatui::widgets::Cell;
 use crate::app::App;
 use crate::fmt;
 use crate::msg::Resource;
-use crate::widgets::{ListSelection, Nav, SelectableTable, TableRow};
+use trd_api::TaskDto;
+
+use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[];
 
 #[derive(Debug, Default)]
 pub struct TasksState {
+    /// Over [`visible`].
     pub sel: ListSelection,
+    pub filter: Filter,
+}
+
+/// The texts `/` matches: every column.
+fn fields(t: &TaskDto) -> [&str; 6] {
+    [
+        &t.slug,
+        &t.project,
+        &t.status,
+        &t.kind,
+        &t.branch,
+        &t.worktree,
+    ]
+}
+
+/// The tasks the filter lets through, in order.
+pub fn visible(app: &App) -> Vec<&TaskDto> {
+    let tasks = app.data.tasks.as_deref().unwrap_or_default();
+    tasks
+        .iter()
+        .filter(|t| app.tasks.filter.matches(fields(t)))
+        .collect()
 }
 
 fn len(app: &App) -> usize {
-    app.data.tasks.as_ref().map_or(0, Vec::len)
+    visible(app).len()
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
@@ -28,14 +53,14 @@ pub fn nav(app: &mut App, nav: Nav) {
 }
 
 pub fn on_loaded(app: &mut App) {
-    let tasks = app.data.tasks.as_deref().unwrap_or_default();
-    let keys: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let keys: Vec<String> = visible(app).iter().map(|t| t.id.clone()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.tasks.sel.follow(&keys);
 }
 
 /// Remembers the highlighted task so a refetch keeps the cursor on it.
 pub fn remember(app: &mut App) {
-    let tasks = app.data.tasks.as_deref().unwrap_or_default();
+    let tasks = visible(app);
     let key = app
         .tasks
         .sel
@@ -45,7 +70,9 @@ pub fn remember(app: &mut App) {
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    let tasks = app.data.tasks.as_deref().unwrap_or_default();
+    let tasks = visible(app);
+    let total = app.data.tasks.as_ref().map_or(0, Vec::len);
+    let filter = &app.tasks.filter;
     let rows = tasks
         .iter()
         .map(|t| {
@@ -63,7 +90,11 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         })
         .collect();
     SelectableTable::new(
-        format!(" Tasks ({}) ", tasks.len()),
+        format!(
+            " Tasks ({}){} ",
+            filter.count(tasks.len(), total),
+            filter.suffix()
+        ),
         &["task", "project", "state", "kind", "branch", "worktree"],
         vec![
             Constraint::Fill(2),
@@ -76,8 +107,11 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         rows,
     )
     .cursor(app.tasks.sel.selected(tasks.len()))
+    .record(&app.hits, PaneId::Tasks, 0)
     .empty(if app.data.tasks.is_none() {
         "loading…"
+    } else if filter.is_active() {
+        crate::widgets::filter::NO_MATCH
     } else {
         "no tasks; create one with `trd task new`"
     })
