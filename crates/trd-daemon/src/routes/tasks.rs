@@ -60,6 +60,7 @@ pub async fn suggest_base(
 ) -> Result<Json<SuggestBaseDto>, ApiError> {
     let project = target_project(&s, req.project.as_deref(), req.cwd.as_deref()).await?;
     let issue = match req.issue {
+        Some(i) if i.repo.is_empty() => Some((project.repo.clone(), i.number)),
         Some(i) => {
             let repo: RepoSlug = i
                 .repo

@@ -256,7 +256,8 @@ pub struct CreateTaskReq {
 /// An issue a task is started from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueRef {
-    /// `owner/name`.
+    /// `owner/name`; empty means the project's repository.
+    #[serde(default)]
     pub repo: String,
     pub number: u64,
 }

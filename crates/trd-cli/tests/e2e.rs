@@ -1378,3 +1378,104 @@ fn task_new_launch_and_terminal_errors() {
             .contains("[terminal]")
     );
 }
+
+impl Env {
+    /// A fake `claude` on PATH that picks `base`, and a remote branch `release` for it to
+    /// pick.
+    fn fake_advisor(&self, base: &str) {
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{{\"is_error\":false,\"structured_output\":{{\"base\":\"{base}\",\"reason\":\"the linked PR targets it\"}}}}'\n"
+        );
+        let tmp = self.bin.join(".claude.tmp");
+        std::fs::write(&tmp, script).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, self.bin.join("claude")).unwrap();
+        git(
+            &self.repo,
+            &["update-ref", "refs/remotes/origin/release", "HEAD"],
+        );
+    }
+}
+
+#[test]
+fn task_new_base_auto_with_yes_uses_the_suggestion() {
+    let env = Env::new();
+    env.fake_advisor("release");
+    let (code, task) = env.json(&["task", "new", "Fix login", "--base", "auto", "--yes"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["base"], "release");
+    assert_eq!(
+        task["suggested_base"],
+        serde_json::json!({
+            "base": "release",
+            "reason": "the linked PR targets it",
+            "default_branch": "main"
+        })
+    );
+    let worktree = PathBuf::from(task["worktree"].as_str().unwrap());
+    assert!(worktree.join("README.md").exists());
+
+    let out = env
+        .trd()
+        .args(["task", "new", "Other", "--base", "auto", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("suggested base: release (the linked PR targets it)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn task_new_base_auto_without_a_terminal_or_yes_refuses() {
+    let env = Env::new();
+    env.fake_advisor("release");
+    let (code, body) = env.json(&["task", "new", "Fix login", "--base", "auto"]);
+    assert_eq!(code, 4, "{body}");
+    assert!(
+        body["error"]["hint"].as_str().unwrap().contains("--yes"),
+        "{body}"
+    );
+    let (_, tasks) = env.json(&["task", "list"]);
+    assert_eq!(tasks.as_array().unwrap().len(), 0, "nothing was created");
+
+    // --issue needs --base auto.
+    let (code, _) = env.json(&["task", "new", "x", "--issue", "4"]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn task_new_base_auto_falls_back_to_the_default_for_an_unknown_pick() {
+    let env = Env::new();
+    env.fake_advisor("no-such-branch");
+    let (code, task) = env.json(&["task", "new", "Fix login", "--base", "auto", "--yes"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["base"], "main");
+    let reason = task["suggested_base"]["reason"].as_str().unwrap();
+    assert!(reason.contains("not a known branch"), "{reason}");
+}
+
+#[test]
+fn task_new_base_auto_works_with_launch() {
+    let env = Env::new();
+    let _record = fake_terminal(&env);
+    env.fake_advisor("release");
+    let (code, launched) = env.json(&[
+        "task",
+        "new",
+        "Fix login",
+        "--base",
+        "auto",
+        "--yes",
+        "--launch",
+        "-p",
+        "go",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["task"], "fix-login");
+    assert_eq!(launched["suggested_base"]["base"], "release");
+    let (_, task) = env.json(&["task", "show", "fix-login"]);
+    assert_eq!(task["base"], "release");
+}

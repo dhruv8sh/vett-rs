@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use trd_api::{ErrorBody, ErrorCode, TaskDto, TaskLaunchedReq, TaskQuery, routes};
+use trd_api::{ErrorBody, ErrorCode, SuggestBaseDto, TaskDto, TaskLaunchedReq, TaskQuery, routes};
 use trd_daemon::config::Config;
 use trd_launch::{Attached, Mode, Request, refs, terminal};
 
@@ -34,6 +34,9 @@ struct Launched<'a> {
     /// Whether the daemon recorded the launch (`task.launched`).
     recorded: bool,
     warnings: Vec<String>,
+    /// The agent's suggestion, when the task was created with `--base auto`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_base: Option<&'a SuggestBaseDto>,
 }
 
 fn usage(message: impl Into<String>) -> ErrorBody {
@@ -46,6 +49,17 @@ pub async fn run(
     task: &TaskDto,
     project: Option<String>,
     opts: LaunchArgs,
+) -> CmdResult {
+    run_with(ctx, task, project, opts, None).await
+}
+
+/// [`run`], with the base suggestion the task was created from in the `--json` document.
+pub async fn run_with(
+    ctx: &Ctx,
+    task: &TaskDto,
+    project: Option<String>,
+    opts: LaunchArgs,
+    suggested_base: Option<&SuggestBaseDto>,
 ) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
@@ -124,6 +138,7 @@ pub async fn run(
             pid,
             recorded: recorded.is_ok(),
             warnings,
+            suggested_base,
         });
     } else {
         out!(

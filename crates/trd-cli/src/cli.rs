@@ -169,9 +169,14 @@ pub struct TaskNewArgs {
     pub project: Option<String>,
     #[arg(long, value_enum, default_value_t = TaskKindArg::Dev)]
     pub kind: TaskKindArg,
-    /// Branch, tag or commit to start from (default: the project's default branch)
+    /// Branch, tag or commit to start from (default: the project's default branch). `auto`
+    /// asks the agent to pick one and shows its pick (accept it with --yes)
     #[arg(long)]
     pub base: Option<String>,
+    /// With --base auto: the issue the task is for, `owner/repo#N` or `N` (this project's
+    /// repository); its milestone and linked pull requests inform the pick
+    #[arg(long, value_name = "ISSUE")]
+    pub issue: Option<String>,
     /// Paths (globs) this task is expected to change; repeatable
     #[arg(long = "owns", value_name = "GLOB")]
     pub owns: Vec<String>,
