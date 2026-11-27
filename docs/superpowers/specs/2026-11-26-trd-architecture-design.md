@@ -529,6 +529,16 @@ trd api schema
 - **Worktrees:** `worktrees` lists `trd`-managed worktrees plus any other `git worktree list` entries of registered projects, the latter flagged `external`.
 - **Tickets:** `tickets` and `my-tickets` come from the local store. `my-tickets` means tickets with a task claimed by the configured user login.
 
+### 15.1a `trd task launch`
+
+`trd task launch <task> [-p TEXT | --prompt-file F] [--file PATH]... [--mode M] [--effort E] [--yes] [--i-understand-bypass]` (and `trd task new <name> --launch` with the same flags) opens an interactive `claude` session for the task in a **new terminal window**, detached from trd, with the task's worktree as its working directory. It runs `claude [--permission-mode M | --dangerously-skip-permissions] [--effort E] [--add-dir D]... -- PROMPT` (never `-p`); `--mode default` passes no permission flag. Without a prompt on a terminal, `$EDITOR` opens for one.
+
+- **Files:** each `--file` becomes an `@path` reference appended to the prompt (the Claude Code syntax); a file outside the worktree is referenced by its absolute path and its directory is added with `--add-dir`. `@path` references already in the prompt are checked: a missing one is a warning, and it is passed on as written.
+- **Terminal:** `command` under `[terminal]` in the config file (a terminal name or path), else `$TERMINAL`, else the first found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm. Each has its own argv template for the working directory, window title (`trd: <task>`) and command; xterm runs a 0700 launcher script from the data directory that deletes itself. An unknown terminal fails with exit code 5 and a hint naming the config key. Arguments are always passed as separate argv entries, never through a shell string.
+- **Confirmation:** on a terminal the CLI asks before launching (`--yes` skips it); `bypassPermissions` additionally needs `yes` typed, which `--yes` does not waive. Without a terminal, `--yes` is required and `bypassPermissions` also needs `--i-understand-bypass`.
+- **Recording:** the client tells the daemon (`POST /v1/tasks/{key}/launched` with mode, effort and terminal, never the prompt), which emits `task.launched`. `--json` prints one document with the terminal argv and the claude command.
+- **TUI:** in Tasks, `l` opens the launch form (a multi-line prompt where `@` autocompletes the worktree's files from `git ls-files`, `ctrl-f` to pick several files, mode and effort pickers; a red second confirmation for bypass) and `n` creates a task, optionally opening the form for it.
+
 ### 15.2 Output and exit codes
 
 - Human output is tables or trees via `comfy-table`, with colour on a TTY.
@@ -584,6 +594,11 @@ Commands that start long work return immediately with an id, or block with `--wa
 ## 18. Configuration precedence
 
 From highest to lowest: CLI flags > environment variables (`TRD_*`) > `<repo>/.trd/config.toml` > `~/.config/trd/config.toml` > built-in defaults. Config is parsed with `serde` into typed structs, and unknown keys are an error naming the key and file. `trd config show [--effective]` prints the merged result.
+
+```toml
+[terminal]
+command = "kitty"   # or a path; used by `trd task launch` and the TUI launch form
+```
 
 ## 19. Error handling
 
