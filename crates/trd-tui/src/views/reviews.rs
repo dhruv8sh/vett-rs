@@ -590,7 +590,8 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     Some(effects)
 }
 
-/// The verdict after `v` (in [`REVIEW_VERDICTS`] order, wrapping).
+/// The verdict after `v` (in [`REVIEW_VERDICTS`] order, wrapping). A legacy verdict that is
+/// not in the list (`comment`) goes to the first.
 pub fn next_verdict(verdict: &str) -> &'static str {
     let i = REVIEW_VERDICTS
         .iter()
@@ -605,6 +606,14 @@ fn save(app: &mut App, then_post: bool) -> Vec<Effect> {
     let Some(ed) = app.reviews.editor.as_mut() else {
         return Vec::new();
     };
+    if !REVIEW_VERDICTS.contains(&ed.draft.verdict.as_str()) {
+        let message = format!(
+            "a review must approve or request changes: press v to change the {} verdict",
+            ed.draft.verdict
+        );
+        app.error(message);
+        return Vec::new();
+    }
     if !ed.dirty() {
         if then_post {
             open_post_confirm(app);
@@ -1226,6 +1235,13 @@ fn draw_editor_header(ed: &DraftEditor, frame: &mut Frame, header: Rect) {
         status.extend([marker, Span::from(" ")]);
     }
     status.push(Span::from(ed.draft.verdict.clone()).bold());
+    if !REVIEW_VERDICTS.contains(&ed.draft.verdict.as_str()) {
+        status.push(
+            Span::from("   not allowed: press v to change it")
+                .red()
+                .bold(),
+        );
+    }
     match ed.busy {
         Some(Busy::Saving) => status.push(Span::from("   saving…").yellow()),
         Some(Busy::Posting) => status.push(Span::from("   posting…").yellow()),
@@ -1742,12 +1758,56 @@ mod tests {
         update(&mut app, key(' '));
         assert!(!editor(&app).dirty());
         update(&mut app, key('v'));
-        assert_eq!(editor(&app).draft.verdict, "comment");
-        update(&mut app, key('v'));
         assert_eq!(editor(&app).draft.verdict, "approve");
         update(&mut app, key('v'));
         assert_eq!(editor(&app).draft.verdict, "request_changes");
         assert!(!editor(&app).dirty());
+    }
+
+    /// An editor on a draft stored with the legacy `comment` verdict, as an old row loads.
+    fn in_legacy_editor() -> App {
+        let mut app = in_editor();
+        let ed = app.reviews.editor.as_mut().unwrap();
+        ed.draft.verdict = "comment".into();
+        ed.saved.verdict = "comment".into();
+        app
+    }
+
+    #[test]
+    fn a_legacy_comment_draft_blocks_save_and_post_until_the_verdict_changes() {
+        let mut app = in_legacy_editor();
+        assert_eq!(editor(&app).draft.verdict, "comment", "shown as-is");
+        for k in ['w', 'p'] {
+            let fx = update(&mut app, key(k));
+            assert!(fx.is_empty(), "{k}: {fx:?}");
+            assert!(app.modal.is_none(), "{k}");
+            let status = app.status.as_ref().unwrap();
+            assert!(
+                status.error && status.text.contains("press v"),
+                "{status:?}"
+            );
+            assert_eq!(editor(&app).busy, None);
+        }
+        update(&mut app, key('v'));
+        assert_eq!(editor(&app).draft.verdict, "approve");
+        let fx = update(&mut app, key('w'));
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::SaveDraft { .. })),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn the_editor_hints_at_v_for_a_legacy_comment_draft() {
+        let app = in_legacy_editor();
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("verdict ● comment"), "{screen}");
+        assert!(screen.contains("press v"), "{screen}");
+        let mut app = in_editor();
+        update(&mut app, key('v'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("verdict ✔ approve"), "{screen}");
+        assert!(!screen.contains("press v"), "{screen}");
     }
 
     #[test]
@@ -1866,7 +1926,7 @@ mod tests {
         update(&mut app, key('v'));
         let fx = update(&mut app, key('p'));
         let mut changed = draft();
-        changed.verdict = "comment".into();
+        changed.verdict = "approve".into();
         assert!(fx.contains(&Effect::SaveDraft {
             id: "review-rev00001".into(),
             draft: changed.clone(),
@@ -1875,7 +1935,7 @@ mod tests {
         assert_eq!(editor(&app).busy, Some(Busy::Saving));
         // Keys that edit wait for the save.
         update(&mut app, key('v'));
-        assert_eq!(editor(&app).draft.verdict, "comment");
+        assert_eq!(editor(&app).draft.verdict, "approve");
 
         update(
             &mut app,
@@ -1883,7 +1943,7 @@ mod tests {
         );
         assert!(!editor(&app).dirty());
         let (dialog, _) = confirm_dialog(&app);
-        assert!(dialog.lines.iter().any(|l| l == "verdict  comment"));
+        assert!(dialog.lines.iter().any(|l| l == "verdict  approve"));
         let fx = update(&mut app, key('y'));
         assert!(fx.contains(&Effect::PostReview {
             id: "review-rev00001".into(),
@@ -2273,6 +2333,11 @@ mod tests {
         assert_eq!(fg, [Color::Red]);
         update(&mut app, key('v'));
         let (line, fg) = marker(&app);
+        assert!(line.contains("verdict ✔ approve"), "{line}");
+        assert_eq!(fg, [Color::Green]);
+        // A legacy draft shows its comment verdict in yellow; `v` leaves it for approve.
+        let mut app = in_legacy_editor();
+        let (line, fg) = marker(&app);
         assert!(line.contains("verdict ● comment"), "{line}");
         assert_eq!(fg, [Color::Yellow]);
         update(&mut app, key('v'));
@@ -2294,7 +2359,7 @@ mod tests {
         update(&mut app, key('v'));
         let screen = render(&app, 120, 30);
         assert!(screen.contains("Draft rev00001 · o/b#7"), "{screen}");
-        assert!(screen.contains("verdict ● comment"), "{screen}");
+        assert!(screen.contains("verdict ✔ approve"), "{screen}");
         assert!(screen.contains("[unsaved changes]"), "{screen}");
         assert!(screen.contains("Two problems."));
         assert!(screen.contains("Comments (1 of 2 included)"));
