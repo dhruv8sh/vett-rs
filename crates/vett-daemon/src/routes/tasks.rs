@@ -4,8 +4,8 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchedReq,
-    TaskQuery,
+    AbandonTaskReq, CreateTaskReq, SetPriorityReq, SuggestBaseDto, SuggestBaseReq, TaskDto,
+    TaskLaunchedReq, TaskQuery,
 };
 use vett_core::ids::ProjectId;
 use vett_core::project::{ParseSlugError, Project, RepoSlug};
@@ -41,6 +41,12 @@ pub async fn create(
             ))
         })?,
     };
+    let priority = req
+        .priority
+        .as_deref()
+        .map(convert::priority)
+        .transpose()?
+        .unwrap_or_default();
     let task = s
         .tasks
         .create(NewTask {
@@ -49,6 +55,7 @@ pub async fn create(
             kind,
             base: req.base,
             owned_paths: req.owned_paths,
+            priority,
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))
@@ -136,6 +143,20 @@ pub async fn abandon(
         .tasks
         .abandon(task.id, req.remove_worktree, req.force)
         .await?;
+    one(&s, &task).await.map(Json)
+}
+
+/// `PUT /v1/tasks/{key}/priority`.
+pub async fn set_priority(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<SetPriorityReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let priority = convert::priority(&req.priority)?;
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s.tasks.set_priority(task.id, priority).await?;
     one(&s, &task).await.map(Json)
 }
 

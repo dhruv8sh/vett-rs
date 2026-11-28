@@ -153,6 +153,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
                 ..Default::default()
             },
             guides: vett_core::services::reviews::GuidePlan::default(),
+            priority: None,
         })
         .await
         .unwrap()

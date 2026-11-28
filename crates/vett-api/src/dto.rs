@@ -259,8 +259,25 @@ pub struct TaskDto {
     /// The pull request vett opened for the branch (absent from older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// `urgent`, `high`, `normal` or `low` (`normal` from older daemons).
+    #[serde(default = "normal")]
+    pub priority: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn normal() -> String {
+    "normal".to_string()
+}
+
+/// The priorities of tasks and review runs, most urgent first.
+pub const PRIORITIES: [&str; 4] = ["urgent", "high", "normal", "low"];
+
+/// `PUT /v1/tasks/{key}/priority`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPriorityReq {
+    /// One of [`PRIORITIES`].
+    pub priority: String,
 }
 
 /// The project is `project` (name, id, root or `owner/name`), or else the one containing
@@ -280,6 +297,9 @@ pub struct CreateTaskReq {
     pub base: Option<String>,
     #[serde(default)]
     pub owned_paths: Vec<String>,
+    /// One of [`PRIORITIES`]; default `normal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 /// An issue a task is started from.
@@ -535,6 +555,9 @@ pub struct ReviewDto {
     /// The review guide the agent was given, as read when the review was started.
     #[serde(default)]
     pub guide: Option<ReviewGuideDto>,
+    /// Its place in the agent queue, one of [`PRIORITIES`].
+    #[serde(default = "normal")]
+    pub priority: String,
 }
 
 /// A review guide given to a review run (its content stays in the daemon).
@@ -716,6 +739,10 @@ pub struct StartReviewsRequest {
     /// `owner/name` repository.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub guides: std::collections::BTreeMap<String, GuideSelectionDto>,
+    /// The queue priority (one of [`PRIORITIES`]); default `high` for named pull requests,
+    /// `normal` with `pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 fn default_review_limit() -> u32 {

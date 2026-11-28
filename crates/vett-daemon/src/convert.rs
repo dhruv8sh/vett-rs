@@ -221,6 +221,7 @@ pub fn task(
         owned_paths: t.owned_paths.clone(),
         status: t.status.as_str().to_string(),
         pr_number: t.pr_number,
+        priority: t.priority.as_str().to_string(),
         created_at: t.created_at.to_string(),
         updated_at: t.updated_at.to_string(),
     }
@@ -339,6 +340,7 @@ pub fn review(
             path: g.path.clone(),
             size: g.size(),
         }),
+        priority: r.priority.as_str().to_string(),
     }
 }
 
@@ -455,4 +457,9 @@ pub fn settings(s: &vett_core::services::settings::ScopeSettings) -> vett_api::S
         project_root: s.project.as_ref().map(|p| p.root.display().to_string()),
         settings: s.settings.iter().map(setting).collect(),
     }
+}
+
+/// A priority from the API (`urgent`, `high`, `normal` or `low`).
+pub fn priority(p: &str) -> Result<vett_core::task::TaskPriority, crate::error::ApiError> {
+    p.parse().map_err(crate::error::ApiError::invalid)
 }

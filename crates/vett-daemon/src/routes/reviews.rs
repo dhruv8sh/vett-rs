@@ -74,6 +74,7 @@ pub async fn start(
             .projects
             .insert(project.id, convert::guide_selection(selection));
     }
+    let priority = req.priority.as_deref().map(convert::priority).transpose()?;
     let runs = if req.pending {
         let project = match req.project.as_deref() {
             Some(selector) => Some(find_project(&s, selector).await?.id),
@@ -85,6 +86,7 @@ pub async fn start(
                 req.older_than_secs.map(Duration::from_secs),
                 &profile,
                 &guides,
+                priority,
             )
             .await?
     } else {
@@ -97,6 +99,7 @@ pub async fn start(
                 items,
                 profile,
                 guides,
+                priority,
             })
             .await?
     };

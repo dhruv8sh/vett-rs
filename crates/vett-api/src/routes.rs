@@ -92,6 +92,14 @@ pub fn task_abandon(key: &str) -> String {
     format!("{}/abandon", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_priority`].
+pub const TASK_PRIORITY: &str = "/v1/tasks/{key}/priority";
+
+/// Sets a task's priority (`PUT`).
+pub fn task_priority(key: &str) -> String {
+    format!("{}/priority", task(key))
+}
+
 /// axum route pattern; build concrete paths with [`task_launched`].
 pub const TASK_LAUNCHED: &str = "/v1/tasks/{key}/launched";
 
