@@ -105,7 +105,7 @@ All IDs are UUIDv7 newtypes (`TicketId`, `TaskId`, `SessionId`, …) — sortabl
 | `Project` | id, name, root path, GitHub `owner/repo`, default branch, settings | A registered local repo. Auto-registered the first time `vett` is used inside a git repo with a GitHub remote. |
 | `Collaborator` | login, display name, notes/areas, active | Local roster managed by the admin. |
 | `Ticket` | id, project, GitHub issue number (optional), title, status, review rules, project-board fields snapshot | Local object, usually linked to a GitHub issue. |
-| `Task` | id, ticket, name, owner (`Human(login)` \| `Agent`), kind (`Dev` \| `Review` \| `Triage` \| `Custom`), branch, worktree, owned paths (globs), status | One worktree + branch per task. |
+| `Task` | id, ticket, name, owner (`Human(login)` \| `Agent`), kind (`Dev` \| `Review` \| `Triage` \| `Custom`), priority (`Urgent` \| `High` \| `Normal` (default) \| `Low`), branch, worktree, owned paths (globs), status | One worktree + branch per task. |
 | `Worktree` | id, project, path, branch, base, env allocation (port block, db suffix) | Created/removed by `Vcs`. |
 | `AgentSession` | id, task, backend, backend session id, effort, state, started/ended, usage (tokens, cost), last activity | One run of an agent. |
 | `ProgressReport` | session, phase, step, percent (optional), message, at | Reported via MCP/CLI or derived from the agent stream. |
@@ -119,6 +119,13 @@ All IDs are UUIDv7 newtypes (`TicketId`, `TaskId`, `SessionId`, …) — sortabl
 | `BuildJob` | id, project, worktree, command, target (`Local` \| `Remote(host)`), priority, state, exit code, log ref | Goes through the build queue. |
 | `TriageResult` | issue ref, verdict (`Relevant` \| `Fixed` \| `Duplicate(n)` \| `Stale` \| `NeedsInfo`), evidence, accepted | From admin triage. |
 | `Event` | seq, at, kind, scope, payload | Append-only; drives SSE, notifications, and the TUI. |
+
+### 4.0a Priorities
+
+`TaskPriority` (`urgent`, `high`, `normal`, `low`) orders tasks and the review queue.
+
+- **Tasks:** stored in `tasks.priority` (migration 8, default `normal`); `PUT /v1/tasks/{key}/priority {priority}` changes it and emits `task.updated` with `{priority: {from, to}}`. `vett task new --priority P`, `vett task priority <task> <P>`; `vett task list` has a PRIORITY column and sorts most urgent first, then most recently updated (`--sort created` keeps the old oldest-first order); `--json` carries `priority`. The TUI Tasks view has a marker column (`!!` urgent red, `!` high yellow, blank normal, `↓` low dim), sorts the same way, `+`/`-` raise and lower the highlighted task, `/` matches the priority name, and the new task form (also from a milestone issue) has a priority field (default normal).
+- **Reviews:** each run has a queue priority (`reviews.priority`, same migration). Named pull requests (`vett review start N`, the TUI's start) queue at `high`, `--pending` at `normal`; `--priority P` (`priority` in `POST /v1/reviews/start`) overrides it. When agent slots are full the pump starts the most urgent queued run first, then the oldest (`review::next_queued`, pure). A deduplicated start returns the existing run with its own priority. The TUI runs pane shows the priority only when it is not `normal`.
 
 ### 4.1 State machines
 
