@@ -44,8 +44,10 @@ async fn newer_schema_is_refused() {
 
 #[tokio::test]
 async fn sqlite_store_satisfies_task_store_contract() {
-    vett_testkit::contract::task_store_contract(|| Arc::new(SqliteStore::open_in_memory().unwrap()))
-        .await;
+    vett_testkit::contract::task_store_contract(|| {
+        Arc::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -236,5 +238,8 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
     let mut t = tasks[0].clone();
     t.pr_number = Some(12);
     assert!(store.update_task(&t).await.unwrap());
-    assert_eq!(store.get_task(t.id).await.unwrap().unwrap().pr_number, Some(12));
+    assert_eq!(
+        store.get_task(t.id).await.unwrap().unwrap().pr_number,
+        Some(12)
+    );
 }

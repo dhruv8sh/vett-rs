@@ -250,7 +250,13 @@ impl ClaudeReviewAgent {
             profile,
         );
         let (ok, out, err) = self
-            .run_once(&args, advise_prompt(ctx), cwd, self.advise_timeout, "pick a base branch")
+            .run_once(
+                &args,
+                advise_prompt(ctx),
+                cwd,
+                self.advise_timeout,
+                "pick a base branch",
+            )
             .await?;
         parse_suggestion(&out, ok, &err)
     }

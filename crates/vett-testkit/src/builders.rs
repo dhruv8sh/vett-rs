@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
+use uuid::Uuid;
 use vett_core::Timestamp;
 use vett_core::forge::{Issue, ItemState, PullRequest};
 use vett_core::ids::ProjectId;
 use vett_core::project::{Project, RepoSlug};
 use vett_core::vcs::{RepoInfo, WorktreeEntry};
-use uuid::Uuid;
 
 pub fn ts(s: &str) -> Timestamp {
     s.parse().expect("valid RFC 3339 timestamp")

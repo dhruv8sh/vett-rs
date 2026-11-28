@@ -67,7 +67,10 @@ impl Paths {
         } else {
             let dirs = directories::ProjectDirs::from("", "", "vett").ok_or(PathsError::NoHome)?;
             let runtime_dir = dirs.runtime_dir().map_or_else(
-                || std::env::temp_dir().join(format!("vett-{}", rustix::process::getuid().as_raw())),
+                || {
+                    std::env::temp_dir()
+                        .join(format!("vett-{}", rustix::process::getuid().as_raw()))
+                },
                 Path::to_path_buf,
             );
             Self {

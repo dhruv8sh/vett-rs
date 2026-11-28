@@ -1107,8 +1107,9 @@ pub fn on_bulk_finished(app: &mut App, error: Option<&ErrorBody>) -> Vec<Effect>
             "THESE REVIEWS ARE ALREADY POSTED on GitHub (vett could not record it):".to_string(),
         );
         lines.extend(unrecorded.iter().map(|r| format!("  {}", r.pr)));
-        lines
-            .push("Do NOT post them again: vett records them at the next post or edit.".to_string());
+        lines.push(
+            "Do NOT post them again: vett records them at the next post or edit.".to_string(),
+        );
         lines.push(String::new());
     }
     for r in &bulk.results {

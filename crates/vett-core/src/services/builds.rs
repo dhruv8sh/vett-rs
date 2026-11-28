@@ -109,7 +109,9 @@ impl BuildService {
         if new.command.trim().is_empty() {
             return Err(CoreError::Invalid {
                 message: "the build command is empty".to_string(),
-                hint: Some("pass the command after `--`, e.g. `vett build run -- make`".to_string()),
+                hint: Some(
+                    "pass the command after `--`, e.g. `vett build run -- make`".to_string(),
+                ),
             });
         }
         // Holding the lock orders this against `shutdown` closing the queue.

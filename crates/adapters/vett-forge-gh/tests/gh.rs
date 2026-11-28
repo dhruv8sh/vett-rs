@@ -999,8 +999,12 @@ mod create {
             ItemKind::Pr,
         )
         .unwrap();
-        assert_eq!((c.number, c.url.as_str()), (57, "https://github.com/acme/widget/pull/57"));
-        let c = parse_created("https://github.com/acme/widget/issues/9\n", ItemKind::Issue).unwrap();
+        assert_eq!(
+            (c.number, c.url.as_str()),
+            (57, "https://github.com/acme/widget/pull/57")
+        );
+        let c =
+            parse_created("https://github.com/acme/widget/issues/9\n", ItemKind::Issue).unwrap();
         assert_eq!(c.number, 9);
         assert!(parse_created("nothing here", ItemKind::Issue).is_err());
         assert!(parse_created("https://github.com/acme/widget/pull/9", ItemKind::Issue).is_err());
@@ -1010,14 +1014,16 @@ mod create {
             Some("https://github.com/acme/widget/pull/12")
         );
         assert_eq!(already_exists_url("HTTP 422: Validation Failed"), None);
-        let open = parse_pr_for_head(
-            &std::fs::read_to_string(fixture("pr_for_head.json")).unwrap(),
-        )
-        .unwrap()
-        .unwrap();
+        let open =
+            parse_pr_for_head(&std::fs::read_to_string(fixture("pr_for_head.json")).unwrap())
+                .unwrap()
+                .unwrap();
         assert_eq!(open.number, 12);
         assert_eq!(parse_pr_for_head("[]").unwrap(), None);
-        assert_eq!(parse_item_add(r#"{"id":"PVTI_1","title":"x"}"#).unwrap(), "PVTI_1");
+        assert_eq!(
+            parse_item_add(r#"{"id":"PVTI_1","title":"x"}"#).unwrap(),
+            "PVTI_1"
+        );
     }
 
     #[test]
@@ -1061,11 +1067,11 @@ mod create {
     #[tokio::test]
     async fn create_pr_sends_the_body_on_stdin_and_reports_an_existing_pr() {
         let dir = tempfile::tempdir().unwrap();
-        let gh = recording_gh(
-            dir.path(),
-            "echo 'https://github.com/acme/widget/pull/57'",
-        );
-        let created = GhForge::new(gh).create_pr(&repo(), &new_pr(false)).await.unwrap();
+        let gh = recording_gh(dir.path(), "echo 'https://github.com/acme/widget/pull/57'");
+        let created = GhForge::new(gh)
+            .create_pr(&repo(), &new_pr(false))
+            .await
+            .unwrap();
         assert_eq!(created.number, 57);
         assert_eq!(call(dir.path(), 0)[..2], ["pr", "create"]);
         assert_eq!(
@@ -1078,16 +1084,28 @@ mod create {
             dir.path(),
             "printf 'a pull request for branch \"vett/42-fix\" into branch \"main\" already exists:\\nhttps://github.com/acme/widget/pull/12\\n' >&2\nexit 1",
         );
-        let e = GhForge::new(gh).create_pr(&repo(), &new_pr(false)).await.unwrap_err();
+        let e = GhForge::new(gh)
+            .create_pr(&repo(), &new_pr(false))
+            .await
+            .unwrap_err();
         assert_eq!(e.kind, PortErrorKind::Conflict);
-        assert_eq!(e.hint.as_deref(), Some("https://github.com/acme/widget/pull/12"));
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("https://github.com/acme/widget/pull/12")
+        );
     }
 
     #[tokio::test]
     async fn create_issue_returns_the_new_issue() {
         let dir = tempfile::tempdir().unwrap();
-        let gh = recording_gh(dir.path(), "echo 'https://github.com/acme/widget/issues/88'");
-        let created = GhForge::new(gh).create_issue(&repo(), &new_issue()).await.unwrap();
+        let gh = recording_gh(
+            dir.path(),
+            "echo 'https://github.com/acme/widget/issues/88'",
+        );
+        let created = GhForge::new(gh)
+            .create_issue(&repo(), &new_issue())
+            .await
+            .unwrap();
         assert_eq!(created.number, 88);
         assert!(call(dir.path(), 0).contains(&"--label=p1".to_string()));
         let mut bad = new_issue();

@@ -559,7 +559,12 @@ impl Vcs for GitVcs {
         let base_rev = self.resolve_commit(root, &base_ref).await?;
         let range = format!("{base_ref}..{head_ref}");
         let count = self
-            .stdout(root, &["rev-list", "--count", &range], DIFF_TIMEOUT, "git rev-list")
+            .stdout(
+                root,
+                &["rev-list", "--count", &range],
+                DIFF_TIMEOUT,
+                "git rev-list",
+            )
             .await?;
         let ahead = count.trim().parse().unwrap_or(0);
         let merge_base = self
@@ -585,7 +590,9 @@ impl Vcs for GitVcs {
         };
         let mut args = diff_args(true);
         args.extend([from.as_str(), head_ref.as_str()]);
-        let stat = self.stdout(root, &args, DIFF_TIMEOUT, "git diff --stat").await?;
+        let stat = self
+            .stdout(root, &args, DIFF_TIMEOUT, "git diff --stat")
+            .await?;
         let mut args = diff_args(false);
         args.extend([from.as_str(), head_ref.as_str()]);
         let diff = self.stdout(root, &args, DIFF_TIMEOUT, "git diff").await?;

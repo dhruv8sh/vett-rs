@@ -540,10 +540,7 @@ impl RawTask {
             owned_paths: serde_json::from_str(&paths_json).map_err(corrupt)?,
             status: TaskStatus::parse(&status)
                 .ok_or_else(|| corrupt(format!("task status {status}")))?,
-            pr_number: pr_number
-                .map(u64::try_from)
-                .transpose()
-                .map_err(corrupt)?,
+            pr_number: pr_number.map(u64::try_from).transpose().map_err(corrupt)?,
             created_at: created.parse::<Timestamp>().map_err(corrupt)?,
             updated_at: updated.parse::<Timestamp>().map_err(corrupt)?,
         })
@@ -581,7 +578,10 @@ impl TaskStore for SqliteStore {
                     t.status.as_str(),
                     t.created_at.to_string(),
                     t.updated_at.to_string(),
-                    t.pr_number.map(i64::try_from).transpose().map_err(corrupt)?,
+                    t.pr_number
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -603,7 +603,10 @@ impl TaskStore for SqliteStore {
                     json_text(&t.owned_paths)?,
                     t.status.as_str(),
                     t.updated_at.to_string(),
-                    t.pr_number.map(i64::try_from).transpose().map_err(corrupt)?,
+                    t.pr_number
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?

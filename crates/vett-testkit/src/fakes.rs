@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use jiff::SignedDuration;
 use serde_json::Value;
+use uuid::Uuid;
 use vett_core::Timestamp;
 use vett_core::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use vett_core::base::{BaseContext, BaseSuggestion};
@@ -18,8 +19,8 @@ use vett_core::forge::{
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
-    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen, Publisher, ReviewAgent,
-    ReviewStore, Store, SystemLoad, TaskStore, Vcs,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen, Publisher,
+    ReviewAgent, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
 use vett_core::review::{
@@ -29,7 +30,6 @@ use vett_core::review::{
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
 use vett_core::vcs::{RepoInfo, WorktreeEntry};
-use uuid::Uuid;
 
 use crate::builders::{slug, ts};
 
@@ -780,7 +780,10 @@ impl Forge for FakeForge {
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
-        Ok(data.open_heads.get(&(repo.clone(), head.to_string())).cloned())
+        Ok(data
+            .open_heads
+            .get(&(repo.clone(), head.to_string()))
+            .cloned())
     }
 
     async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError> {
@@ -847,7 +850,10 @@ impl Forge for FakeForge {
         if let Some(s) = status
             && !info.statuses.iter().any(|x| x == s)
         {
-            return Err(PortError::new(PortErrorKind::Invalid, format!("no status {s}")));
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("no status {s}"),
+            ));
         }
         data.board_adds
             .push((repo.clone(), url.to_string(), status.map(str::to_string)));

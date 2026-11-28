@@ -132,8 +132,9 @@ async fn an_unknown_endpoint_means_an_older_daemon() {
     let body = err.body();
     assert_eq!(body.code, ErrorCode::NotFound);
     assert!(
-        body.message
-            .contains("the running daemon is older than this trd; run `vett daemon stop` and retry"),
+        body.message.contains(
+            "the running daemon is older than this trd; run `vett daemon stop` and retry"
+        ),
         "{}",
         body.message
     );

@@ -3,7 +3,9 @@
 //! before anything is sent to GitHub. Only existing milestones and labels are offered.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use vett_api::{ErrorBody, ItemChangeDto, ItemUpdateDto, LabelDto, MilestoneDto, MilestoneStateDto};
+use vett_api::{
+    ErrorBody, ItemChangeDto, ItemUpdateDto, LabelDto, MilestoneDto, MilestoneStateDto,
+};
 
 use crate::app::{Action, App, Modal, nav_of};
 use crate::effect::{Effect, ItemRef};

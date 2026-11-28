@@ -118,10 +118,18 @@ async fn a_branch_without_commits_ahead_is_refused() {
     w.vcs.set_comparison(ROOT, &w.task.branch, cmp(0));
     let e = w
         .service
-        .plan_pr(w.writer(), w.task.id, PrOptions::default(), &AgentProfile::default())
+        .plan_pr(
+            w.writer(),
+            w.task.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
         .await
         .unwrap_err();
-    assert!(matches!(&e, CoreError::Invalid { message, .. } if message.contains("no commits ahead")), "{e:?}");
+    assert!(
+        matches!(&e, CoreError::Invalid { message, .. } if message.contains("no commits ahead")),
+        "{e:?}"
+    );
     let e = w
         .service
         .create_pr(
@@ -145,7 +153,12 @@ async fn a_missing_branch_is_not_found() {
     w.store.insert_task(&t).await.unwrap();
     let e = w
         .service
-        .plan_pr(w.writer(), t.id, PrOptions::default(), &AgentProfile::default())
+        .plan_pr(
+            w.writer(),
+            t.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -162,10 +175,18 @@ async fn the_plan_gives_the_agent_the_diff_issue_template_and_guidance() {
     issue.milestone = Some("v2.1".into());
     w.forge.add_item(issue);
     // The base's template wins over the task branch's (which files_at never reads).
-    w.vcs
-        .add_file(ROOT, "main", ".github/PULL_REQUEST_TEMPLATE.md", "## What\n## Why");
-    w.vcs
-        .add_file(ROOT, "vett/42-fix-login", ".github/pull_request_template.md", "evil");
+    w.vcs.add_file(
+        ROOT,
+        "main",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "## What\n## Why",
+    );
+    w.vcs.add_file(
+        ROOT,
+        "vett/42-fix-login",
+        ".github/pull_request_template.md",
+        "evil",
+    );
     w.guides.add(ROOT, "docs/pr.md", "Write short PRs.");
     w.store
         .set_setting(
@@ -192,7 +213,10 @@ async fn the_plan_gives_the_agent_the_diff_issue_template_and_guidance() {
     assert!(plan.generated);
     assert_eq!(plan.draft.title, "Fix login");
     assert_eq!(plan.draft.body, "Body\n\nCloses #42");
-    assert_eq!(plan.issue.as_ref().unwrap().milestone.as_deref(), Some("v2.1"));
+    assert_eq!(
+        plan.issue.as_ref().unwrap().milestone.as_deref(),
+        Some("v2.1")
+    );
     assert_eq!(
         plan.template.as_deref(),
         Some(".github/PULL_REQUEST_TEMPLATE.md")
@@ -220,7 +244,12 @@ async fn a_name_without_a_number_or_a_missing_issue_has_no_linked_issue() {
     // Issue 42 does not exist.
     let plan = w
         .service
-        .plan_pr(w.writer(), w.task.id, PrOptions::default(), &AgentProfile::default())
+        .plan_pr(
+            w.writer(),
+            w.task.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
         .await
         .unwrap();
     assert!(plan.issue.is_none());
@@ -288,7 +317,12 @@ async fn an_empty_generated_title_is_invalid() {
     w.writer.answer(" \u{200b} ", "body");
     let e = w
         .service
-        .plan_pr(w.writer(), w.task.id, PrOptions::default(), &AgentProfile::default())
+        .plan_pr(
+            w.writer(),
+            w.task.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(e, CoreError::Invalid { .. }), "{e:?}");
@@ -321,10 +355,15 @@ async fn create_pushes_opens_records_and_emits() {
     );
     let (repo, pr) = &w.forge.created_prs()[0];
     assert_eq!(repo.to_string(), "acme/widget");
-    assert_eq!((pr.base.as_str(), pr.head.as_str()), ("main", "vett/42-fix-login"));
+    assert_eq!(
+        (pr.base.as_str(), pr.head.as_str()),
+        ("main", "vett/42-fix-login")
+    );
     assert!(pr.draft);
     let edits = w.forge.edits();
-    assert!(matches!(&edits[0], ForgeEdit::Milestone { kind: ItemKind::Pr, number: 101, milestone: Some(m), .. } if m == "v2.1"));
+    assert!(
+        matches!(&edits[0], ForgeEdit::Milestone { kind: ItemKind::Pr, number: 101, milestone: Some(m), .. } if m == "v2.1")
+    );
     assert!(matches!(&edits[1], ForgeEdit::Labels { number: 101, .. }));
     let stored = w.store.get_task(w.task.id).await.unwrap().unwrap();
     assert_eq!(stored.pr_number, Some(101));
@@ -353,7 +392,10 @@ async fn an_open_pr_for_the_head_is_a_conflict_with_its_url() {
         panic!("{e:?}");
     };
     assert!(message.contains("already open"));
-    assert_eq!(hint.as_deref(), Some("https://github.com/acme/widget/pull/9"));
+    assert_eq!(
+        hint.as_deref(),
+        Some("https://github.com/acme/widget/pull/9")
+    );
     assert!(w.vcs.pushes().is_empty(), "nothing pushed");
 }
 
@@ -460,7 +502,12 @@ async fn an_issue_plan_without_description_needs_a_title() {
     let w = world().await;
     let e = w
         .service
-        .plan_issue(no_writer, w.project.id, IssueOptions::default(), &AgentProfile::default())
+        .plan_issue(
+            no_writer,
+            w.project.id,
+            IssueOptions::default(),
+            &AgentProfile::default(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(e, CoreError::Invalid { .. }));
@@ -553,7 +600,10 @@ async fn a_new_issue_goes_on_the_configured_board_with_its_status() {
         .await
         .unwrap();
     let b = created.board.unwrap();
-    assert_eq!((b.board.as_str(), b.status.as_deref(), b.error), ("Roadmap", Some("Todo"), None));
+    assert_eq!(
+        (b.board.as_str(), b.status.as_deref(), b.error),
+        ("Roadmap", Some("Todo"), None)
+    );
     assert_eq!(
         w.forge.board_adds(),
         [(
@@ -576,7 +626,14 @@ async fn a_new_issue_goes_on_the_configured_board_with_its_status() {
         )
         .await
         .unwrap();
-    assert!(created.board.unwrap().error.unwrap().contains("project scope"));
+    assert!(
+        created
+            .board
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("project scope")
+    );
     assert_eq!(w.forge.created_issues().len(), 2);
 }
 

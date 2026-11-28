@@ -722,9 +722,15 @@ struct GqlOption {
 
 /// Output of [`crate::args::boards_args`]: the board `board` names (by number, or by title
 /// ignoring case; the repository's linked boards first). `NotFound` when none matches.
-pub fn parse_board(json: &str, repo: &RepoSlug, board: &BoardRef) -> Result<BoardDetail, PortError> {
+pub fn parse_board(
+    json: &str,
+    repo: &RepoSlug,
+    board: &BoardRef,
+) -> Result<BoardDetail, PortError> {
     let raw: GqlBoards = decode(json)?;
-    let data = raw.data.ok_or_else(|| PortError::internal("GitHub returned no board data"))?;
+    let data = raw
+        .data
+        .ok_or_else(|| PortError::internal("GitHub returned no board data"))?;
     let nodes = [data.repository, data.repository_owner]
         .into_iter()
         .flatten()
@@ -741,7 +747,13 @@ pub fn parse_board(json: &str, repo: &RepoSlug, board: &BoardRef) -> Result<Boar
         }
         let status_field = b.field.and_then(|f| {
             let id = f.id?;
-            Some((id, f.options.into_iter().map(|o| (o.id, o.name)).collect::<Vec<_>>()))
+            Some((
+                id,
+                f.options
+                    .into_iter()
+                    .map(|o| (o.id, o.name))
+                    .collect::<Vec<_>>(),
+            ))
         });
         return Ok(BoardDetail {
             id: b.id,

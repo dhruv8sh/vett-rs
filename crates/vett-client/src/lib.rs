@@ -254,7 +254,10 @@ impl Client {
             .uri(path)
             .header(HOST, "vett")
             .header("x-vett-version", VERSION)
-            .header(vett_api::build::BUILD_HEADER, vett_api::build::fingerprint());
+            .header(
+                vett_api::build::BUILD_HEADER,
+                vett_api::build::fingerprint(),
+            );
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }

@@ -363,7 +363,10 @@ async fn fetch_pr_and_review_in_a_detached_worktree() {
             .unwrap(),
         fetched
     );
-    let refs = git_out(&root, &["for-each-ref", "--format=%(refname)", "refs/vett/"]);
+    let refs = git_out(
+        &root,
+        &["for-each-ref", "--format=%(refname)", "refs/vett/"],
+    );
     assert_eq!(refs.lines().count(), 4, "{refs}");
     let diff = git_out(
         &root,
@@ -389,7 +392,10 @@ async fn fetch_pr_and_review_in_a_detached_worktree() {
     vcs.delete_refs(&root, &format!("refs/vett/review/{}/", rid(1)))
         .await
         .unwrap();
-    let refs = git_out(&root, &["for-each-ref", "--format=%(refname)", "refs/vett/"]);
+    let refs = git_out(
+        &root,
+        &["for-each-ref", "--format=%(refname)", "refs/vett/"],
+    );
     assert_eq!(refs.lines().count(), 2, "{refs}");
     assert!(refs.lines().all(|l| l.contains(&rid(2).to_string())));
     vcs.delete_refs(&root, &format!("refs/vett/review/{}/", rid(1)))
@@ -645,13 +651,17 @@ fn repo_with_remote() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, root, bare)
 }
 
-
 #[tokio::test]
 async fn compare_counts_commits_ahead_of_the_remote_base_and_caps_the_diff() {
     let (_tmp, root, _bare) = repo_with_remote();
     let vcs = GitVcs::new("git");
     git(&root, &["checkout", "-q", "-b", "vett/fix"]);
-    commit_file(&root, "src/a.rs", &"x\n".repeat(500), "Add a\n\nWith a body.");
+    commit_file(
+        &root,
+        "src/a.rs",
+        &"x\n".repeat(500),
+        "Add a\n\nWith a body.",
+    );
     commit_file(&root, "src/b.rs", "b\n", "Add b");
     let c = vcs
         .compare(&root, &widget(), "main", "vett/fix", 100_000)
@@ -719,7 +729,10 @@ async fn push_sets_upstream_and_a_diverged_remote_is_a_conflict_never_forced() {
         .args(["rev-parse", "--abbrev-ref", "vett/fix@{upstream}"])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin/vett/fix");
+    assert_eq!(
+        String::from_utf8_lossy(&upstream.stdout).trim(),
+        "origin/vett/fix"
+    );
     // Someone else pushes to the branch; the local one diverges.
     let other = tmp.path().join("other");
     let ok = Command::new("git")
@@ -734,7 +747,10 @@ async fn push_sets_upstream_and_a_diverged_remote_is_a_conflict_never_forced() {
     commit_file(&other, "g.txt", "2\n", "theirs");
     git(&other, &["push", "-q", "origin", "vett/fix"]);
     commit_file(&root, "h.txt", "3\n", "mine");
-    let e = vcs.push_branch(&root, &widget(), "vett/fix").await.unwrap_err();
+    let e = vcs
+        .push_branch(&root, &widget(), "vett/fix")
+        .await
+        .unwrap_err();
     assert_eq!(e.kind, PortErrorKind::Conflict, "{e}");
     // The remote still has their commit.
     let log = Command::new("git")
@@ -744,7 +760,10 @@ async fn push_sets_upstream_and_a_diverged_remote_is_a_conflict_never_forced() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "theirs");
-    let e = vcs.push_branch(&root, &widget(), "vett/none").await.unwrap_err();
+    let e = vcs
+        .push_branch(&root, &widget(), "vett/none")
+        .await
+        .unwrap_err();
     assert_eq!(e.kind, PortErrorKind::NotFound);
 }
 
@@ -756,9 +775,18 @@ fn push_failures_are_classified() {
         k("! [rejected]        b -> b (non-fast-forward)\nerror: failed to push some refs"),
         PortErrorKind::Conflict
     );
-    assert_eq!(k("! [remote rejected] b -> b (pre-receive hook declined)"), PortErrorKind::Conflict);
-    assert_eq!(k("fatal: Authentication failed for 'https://github.com/a/b'"), PortErrorKind::Auth);
-    assert_eq!(k("fatal: unable to access 'https://github.com/': Could not resolve host"), PortErrorKind::Unavailable);
+    assert_eq!(
+        k("! [remote rejected] b -> b (pre-receive hook declined)"),
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        k("fatal: Authentication failed for 'https://github.com/a/b'"),
+        PortErrorKind::Auth
+    );
+    assert_eq!(
+        k("fatal: unable to access 'https://github.com/': Could not resolve host"),
+        PortErrorKind::Unavailable
+    );
     assert_eq!(k("weird"), PortErrorKind::Internal);
 }
 
@@ -766,13 +794,28 @@ fn push_failures_are_classified() {
 async fn files_at_reads_the_base_commit_not_the_checkout() {
     let (_tmp, root, _bare) = repo_with_remote();
     let vcs = GitVcs::new("git");
-    commit_file(&root, ".github/pull_request_template.md", "base template\n", "tpl");
+    commit_file(
+        &root,
+        ".github/pull_request_template.md",
+        "base template\n",
+        "tpl",
+    );
     commit_file(&root, ".github/ISSUE_TEMPLATE/bug.md", "bug\n", "issue tpl");
     commit_file(&root, ".github/ISSUE_TEMPLATE/deep/x.md", "deep\n", "deep");
-    commit_file(&root, ".github/ISSUE_TEMPLATE/big.md", &"b".repeat(5000), "big");
+    commit_file(
+        &root,
+        ".github/ISSUE_TEMPLATE/big.md",
+        &"b".repeat(5000),
+        "big",
+    );
     git(&root, &["push", "-q", "origin", "main"]);
     // Changed afterwards, only locally and in the working tree.
-    commit_file(&root, ".github/pull_request_template.md", "local\n", "local");
+    commit_file(
+        &root,
+        ".github/pull_request_template.md",
+        "local\n",
+        "local",
+    );
     std::fs::write(root.join(".github/pull_request_template.md"), "dirty\n").unwrap();
     git(&root, &["fetch", "-q", "origin"]);
     let files = vcs
@@ -790,8 +833,14 @@ async fn files_at_reads_the_base_commit_not_the_checkout() {
         .iter()
         .map(|f| (f.path.as_str(), f.content.as_str()))
         .collect();
-    assert!(got.contains(&(".github/pull_request_template.md", "base template\n")), "{got:?}");
-    assert!(got.contains(&(".github/ISSUE_TEMPLATE/bug.md", "bug\n")), "{got:?}");
+    assert!(
+        got.contains(&(".github/pull_request_template.md", "base template\n")),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&(".github/ISSUE_TEMPLATE/bug.md", "bug\n")),
+        "{got:?}"
+    );
     assert_eq!(got.len(), 2, "no deep, big or missing files: {got:?}");
     let none = vcs
         .files_at(&root, &widget(), "nope", &["README.md"], &[], 1000)

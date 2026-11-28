@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use uuid::Uuid;
 use vett_core::build::{
     Admission, BuildJob, BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot,
     next_admission, queue_order,
@@ -7,7 +8,6 @@ use vett_core::build::{
 use vett_core::error::CoreError;
 use vett_core::ids::BuildJobId;
 use vett_testkit::builders::ts;
-use uuid::Uuid;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 

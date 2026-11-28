@@ -3,10 +3,10 @@
 use std::sync::Mutex;
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use uuid::Uuid;
 use vett_core::Timestamp;
 use vett_core::build::LoadSnapshot;
 use vett_core::ports::{Clock, IdGen, SystemLoad};
-use uuid::Uuid;
 
 pub struct SystemClock;
 

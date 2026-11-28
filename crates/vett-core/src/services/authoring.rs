@@ -211,10 +211,7 @@ impl AuthoringService {
                 what: format!("task {id}"),
             })?;
         if task.status == TaskStatus::Abandoned {
-            return Err(invalid(
-                format!("task `{}` is abandoned", task.slug),
-                None,
-            ));
+            return Err(invalid(format!("task `{}` is abandoned", task.slug), None));
         }
         let project = self.project(task.project).await?;
         Ok((task, project))
@@ -255,13 +252,17 @@ impl AuthoringService {
         let (paths, _) = self.settings.context_files(project.id, action).await?;
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
-            let guide = self.files.read(&project.root, &path).await.map_err(|mut e| {
-                e.message = format!("context.{action}: {}", e.message);
-                e.hint = Some(format!(
-                    "fix the file, or change the list with `vett config set context.{action}`"
-                ));
-                CoreError::from(e)
-            })?;
+            let guide = self
+                .files
+                .read(&project.root, &path)
+                .await
+                .map_err(|mut e| {
+                    e.message = format!("context.{action}: {}", e.message);
+                    e.hint = Some(format!(
+                        "fix the file, or change the list with `vett config set context.{action}`"
+                    ));
+                    CoreError::from(e)
+                })?;
             out.push(guide);
         }
         Ok(out)
@@ -279,7 +280,8 @@ impl AuthoringService {
         let (task, project) = self.task(id).await?;
         let base = options.base.clone().unwrap_or_else(|| task.base.clone());
         let cmp = self.ahead(&task, &project, &base).await?;
-        let number = authoring::linked_issue(&task.name).or_else(|| authoring::linked_issue(&task.slug));
+        let number =
+            authoring::linked_issue(&task.name).or_else(|| authoring::linked_issue(&task.slug));
         let issue = match number {
             Some(n) => self
                 .forge
@@ -434,7 +436,9 @@ impl AuthoringService {
         task.pr_number = Some(created.number);
         task.updated_at = self.clock.now();
         if let Err(e) = self.tasks.update_task(&task).await {
-            warnings.push(format!("could not record the pull request on the task: {e}"));
+            warnings.push(format!(
+                "could not record the pull request on the task: {e}"
+            ));
         }
         self.events
             .emit(NewEvent {
@@ -480,7 +484,8 @@ impl AuthoringService {
             .as_deref()
             .map(authoring::clean_text)
             .filter(|d| !d.trim().is_empty());
-        let Some(description) = description.filter(|_| given_title.is_none() || given_body.is_none())
+        let Some(description) =
+            description.filter(|_| given_title.is_none() || given_body.is_none())
         else {
             let Some(title) = given_title else {
                 return Err(invalid(
@@ -578,10 +583,16 @@ impl AuthoringService {
         }
         if !labels.is_empty() {
             let existing = self.forge.list_labels(repo).await?;
-            if let Some(missing) = labels.iter().find(|l| !existing.iter().any(|e| &e.name == *l)) {
+            if let Some(missing) = labels
+                .iter()
+                .find(|l| !existing.iter().any(|e| &e.name == *l))
+            {
                 return Err(invalid(
                     format!("{repo} has no label `{missing}`"),
-                    Some("pick among its labels (`vett list labels`); vett never creates one".to_string()),
+                    Some(
+                        "pick among its labels (`vett list labels`); vett never creates one"
+                            .to_string(),
+                    ),
                 ));
             }
             if let Some(comma) = labels.iter().find(|l| l.contains(',')) {
@@ -598,7 +609,9 @@ impl AuthoringService {
             let Some(board) = &board else {
                 return Err(invalid(
                     format!("no board is configured for {repo}, so there is no Status to set"),
-                    Some(format!("set `board` under [projects.\"{repo}\"] in the vett config")),
+                    Some(format!(
+                        "set `board` under [projects.\"{repo}\"] in the vett config"
+                    )),
                 ));
             };
             let info = self.forge.board(repo, board).await?;

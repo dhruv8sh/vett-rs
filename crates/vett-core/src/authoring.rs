@@ -227,11 +227,13 @@ pub fn closes(body: &str, number: u64) -> bool {
     ]
     .iter()
     .any(|kw| {
-        lower.match_indices(&format!("{kw} {wanted}")).any(|(i, m)| {
-            let before_ok = i == 0 || !lower[..i].ends_with(|c: char| c.is_alphanumeric());
-            let after = &lower[i + m.len()..];
-            before_ok && !after.starts_with(|c: char| c.is_ascii_digit())
-        })
+        lower
+            .match_indices(&format!("{kw} {wanted}"))
+            .any(|(i, m)| {
+                let before_ok = i == 0 || !lower[..i].ends_with(|c: char| c.is_alphanumeric());
+                let after = &lower[i + m.len()..];
+                before_ok && !after.starts_with(|c: char| c.is_ascii_digit())
+            })
     })
 }
 

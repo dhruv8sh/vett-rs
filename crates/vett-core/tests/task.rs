@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
+use uuid::Uuid;
 use vett_core::error::CoreError;
 use vett_core::event::EventKind;
 use vett_core::ids::{ProjectId, TaskId};
 use vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus, branch_for, slugify};
 use vett_testkit::builders::ts;
-use uuid::Uuid;
 
 #[test]
 fn slugify_keeps_ascii_letters_and_digits() {

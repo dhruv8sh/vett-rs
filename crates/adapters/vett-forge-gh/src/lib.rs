@@ -236,7 +236,12 @@ impl Forge for GhForge {
 
     async fn create_pr(&self, repo: &RepoSlug, pr: &NewPr) -> Result<Created, PortError> {
         let out = self
-            .create(args::create_pr_args(repo, pr), &pr.body, repo, "pull request")
+            .create(
+                args::create_pr_args(repo, pr),
+                &pr.body,
+                repo,
+                "pull request",
+            )
             .await?;
         if !out.success() {
             if let Some(url) = parse::already_exists_url(&out.stderr) {
@@ -259,7 +264,12 @@ impl Forge for GhForge {
             ));
         }
         let out = self
-            .create(args::create_issue_args(repo, issue), &issue.body, repo, "issue")
+            .create(
+                args::create_issue_args(repo, issue),
+                &issue.body,
+                repo,
+                "issue",
+            )
             .await?;
         if !out.success() {
             return Err(self.create_failure(&out, repo, "issue"));
@@ -301,7 +311,11 @@ impl Forge for GhForge {
             }
         };
         let added = self
-            .gh(args::item_add_args(detail.info.number, &detail.info.owner, url))
+            .gh(args::item_add_args(
+                detail.info.number,
+                &detail.info.owner,
+                url,
+            ))
             .await?;
         let item = parse::parse_item_add(&added)?;
         if let Some((field, option)) = option {
@@ -336,7 +350,12 @@ impl GhForge {
         }
     }
 
-    fn create_failure(&self, out: &vett_proc::ProcOutput, repo: &RepoSlug, what: &str) -> PortError {
+    fn create_failure(
+        &self,
+        out: &vett_proc::ProcOutput,
+        repo: &RepoSlug,
+        what: &str,
+    ) -> PortError {
         if parse::post_may_have_succeeded(&out.stderr) {
             return maybe_created(repo, what, out.stderr.trim());
         }

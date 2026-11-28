@@ -327,7 +327,9 @@ mod tests {
              cat > {{dir}}/stdin\n\
              prev=''; for a in \"$@\"; do [ \"$prev\" = --append-system-prompt-file ] && cp \"$a\" {{dir}}/guidance; prev=\"$a\"; done\n\
              {}",
-            answer(&json!({"is_error": false, "structured_output": {"title": "Fix login", "body": "Body"}}))
+            answer(
+                &json!({"is_error": false, "structured_output": {"title": "Fix login", "body": "Body"}})
+            )
         ));
         let guidance = [ReviewGuide {
             path: "docs/pr.md".into(),
@@ -373,7 +375,9 @@ mod tests {
     async fn without_guidance_there_is_no_system_prompt_file_and_effort_is_passed() {
         let (dir, agent) = agent(&format!(
             "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > {{dir}}/argv\ncat > /dev/null\n{}",
-            answer(&json!({"is_error": false, "result": "```json\n{\"title\": \"T\", \"body\": \"B\"}\n```"}))
+            answer(
+                &json!({"is_error": false, "result": "```json\n{\"title\": \"T\", \"body\": \"B\"}\n```"})
+            )
         ));
         let profile = AgentProfile {
             agent: "claude".into(),

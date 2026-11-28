@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use uuid::Uuid;
 use vett_core::build::{BuildPriority, BuildState};
 use vett_core::error::PortErrorKind;
 use vett_core::event::{EventKind, NewEvent};
@@ -15,7 +16,6 @@ use vett_core::review::{
 };
 use vett_core::settings::Scope;
 use vett_core::task::{TaskOwner, TaskStatus};
-use uuid::Uuid;
 
 use crate::builders::{build_job, project, review_run, task, ts};
 
