@@ -166,6 +166,8 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
         "DROP TABLE settings;
          ALTER TABLE reviews DROP COLUMN model;
          ALTER TABLE tasks DROP COLUMN pr_number;
+         ALTER TABLE tasks DROP COLUMN priority;
+         ALTER TABLE reviews DROP COLUMN priority;
          CREATE TABLE project_settings (
             project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
             review_guide_mode TEXT NOT NULL, review_guide_path TEXT);
@@ -220,6 +222,8 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "ALTER TABLE tasks DROP COLUMN pr_number;
+         ALTER TABLE tasks DROP COLUMN priority;
+         ALTER TABLE reviews DROP COLUMN priority;
          INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'widget', '/w',
             'acme', 'widget', 'main', '2026-11-20T00:00:00Z');
          INSERT INTO tasks (id, project_id, name, slug, kind, owner, branch, base, worktree,
@@ -241,5 +245,49 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
     assert_eq!(
         store.get_task(t.id).await.unwrap().unwrap().pr_number,
         Some(12)
+    );
+}
+
+/// Version 7 tasks and reviews have no priority; they migrate as `normal`.
+#[tokio::test]
+async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
+    use vett_core::ports::{ReviewStore, TaskStore};
+    use vett_core::task::TaskPriority;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let p = project(1, "widget", "/src/widget", "acme/widget");
+    store.insert_project(&p).await.unwrap();
+    store
+        .insert_task(&vett_testkit::builders::task(10, &p, "fix"))
+        .await
+        .unwrap();
+    store
+        .insert_review(&vett_testkit::builders::review_run(
+            20,
+            7,
+            "2026-11-26T12:00:00Z",
+        ))
+        .await
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN priority;
+         ALTER TABLE reviews DROP COLUMN priority;
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let mut task = store.list_tasks(None).await.unwrap().remove(0);
+    assert_eq!(task.priority, TaskPriority::Normal);
+    let reviews = store.list_reviews(&[], 10).await.unwrap();
+    assert_eq!(reviews[0].priority, TaskPriority::Normal);
+    task.priority = TaskPriority::Low;
+    assert!(store.update_task(&task).await.unwrap());
+    assert_eq!(
+        store.get_task(task.id).await.unwrap().unwrap().priority,
+        TaskPriority::Low
     );
 }

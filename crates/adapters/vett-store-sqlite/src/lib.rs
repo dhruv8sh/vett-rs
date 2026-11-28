@@ -19,7 +19,7 @@ use vett_core::project::{Project, RepoSlug};
 use serde_json::Value;
 use vett_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
 use vett_core::settings::Scope;
-use vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus};
+use vett_core::task::{Task, TaskKind, TaskOwner, TaskPriority, TaskStatus};
 
 const MIGRATIONS: &[&str] = &[
     r"
@@ -129,6 +129,11 @@ ALTER TABLE reviews ADD COLUMN model TEXT;
     // The pull request vett opened for a task's branch.
     r"
 ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
+",
+    // Task priority, and each review's place in the agent queue.
+    r"
+ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE reviews ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
 ",
 ];
 
@@ -477,9 +482,9 @@ impl Store for SqliteStore {
 }
 
 const TASK_COLUMNS: &str = "id, project_id, name, slug, kind, owner, branch, base, worktree, \
-                            owned_paths, status, created_at, updated_at, pr_number";
+                            owned_paths, status, created_at, updated_at, pr_number, priority";
 
-struct RawTask([String; 13], Option<String>, Option<i64>);
+struct RawTask([String; 13], Option<String>, Option<i64>, String);
 
 fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
     Ok(RawTask(
@@ -500,6 +505,7 @@ fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
         ],
         row.get(5)?,
         row.get(13)?,
+        row.get(14)?,
     ))
 }
 
@@ -523,6 +529,7 @@ impl RawTask {
             ],
             owner,
             pr_number,
+            priority,
         ) = self;
         Ok(Task {
             id: id.parse::<TaskId>().map_err(corrupt)?,
@@ -541,6 +548,8 @@ impl RawTask {
             status: TaskStatus::parse(&status)
                 .ok_or_else(|| corrupt(format!("task status {status}")))?,
             pr_number: pr_number.map(u64::try_from).transpose().map_err(corrupt)?,
+            priority: TaskPriority::parse(&priority)
+                .ok_or_else(|| corrupt(format!("task priority {priority}")))?,
             created_at: created.parse::<Timestamp>().map_err(corrupt)?,
             updated_at: updated.parse::<Timestamp>().map_err(corrupt)?,
         })
@@ -562,7 +571,7 @@ impl TaskStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO tasks ({TASK_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
                 ),
                 params![
                     t.id.to_string(),
@@ -582,6 +591,7 @@ impl TaskStore for SqliteStore {
                         .map(i64::try_from)
                         .transpose()
                         .map_err(corrupt)?,
+                    t.priority.as_str(),
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -595,7 +605,7 @@ impl TaskStore for SqliteStore {
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE tasks SET kind = ?2, owner = ?3, owned_paths = ?4, status = ?5, \
-                 updated_at = ?6, pr_number = ?7 WHERE id = ?1",
+                 updated_at = ?6, pr_number = ?7, priority = ?8 WHERE id = ?1",
                 params![
                     t.id.to_string(),
                     t.kind.as_str(),
@@ -607,6 +617,7 @@ impl TaskStore for SqliteStore {
                         .map(i64::try_from)
                         .transpose()
                         .map_err(corrupt)?,
+                    t.priority.as_str(),
                 ],
             )
             .map_err(|e| sql_err(&e))?
@@ -812,7 +823,8 @@ impl BuildStore for SqliteStore {
 
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
-                              finished_at, posted_at, guide_path, guide_content, model";
+                              finished_at, posted_at, guide_path, guide_content, model, \
+                              priority";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -835,6 +847,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let guide_path: Option<String> = row.get(17)?;
     let guide_content: Option<String> = row.get(18)?;
     let model: Option<String> = row.get(19)?;
+    let priority: String = row.get(20)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -864,6 +877,8 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
                 _ => return Err(corrupt("a review guide without its path or content")),
             },
             model,
+            priority: TaskPriority::parse(&priority)
+                .ok_or_else(|| corrupt(format!("review priority {priority}")))?,
         })
     })())
 }
@@ -887,7 +902,7 @@ impl ReviewStore for SqliteStore {
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20)"
+                     ?18, ?19, ?20, ?21)"
                 ),
                 params![
                     r.id.to_string(),
@@ -911,6 +926,7 @@ impl ReviewStore for SqliteStore {
                     r.guide.as_ref().map(|g| g.path.as_str()),
                     r.guide.as_ref().map(|g| g.content.as_str()),
                     r.model.as_deref(),
+                    r.priority.as_str(),
                 ],
             )
             .map_err(|e| sql_err(&e))?;
