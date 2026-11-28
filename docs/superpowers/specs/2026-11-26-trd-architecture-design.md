@@ -327,6 +327,20 @@ for task completion, review findings, and later workflows.
   editable text, using issue templates and `context.issue_create` guidance. `POST /v1/issues`
   validates existing milestones, labels, and configured-board Status before it creates an issue
   and emits `issue.created`; a subsequent board-add failure is reported in the successful result.
+- Clients: `vett pr create <task> [--draft] [--base] [--title] [--body-file] [--yes]` and
+  `vett issue create [--project] [--title] [--body-file] [--milestone] [--label]... [--status]
+  [--from-review <run> --comment <n>] [-p "<rough description>"] [--yes]`, both with
+  `--agent/--model/--effort` and `--json`. On a terminal the draft opens in the editor (first
+  line: the title) and vett asks before creating (and before copying a linked issue's milestone
+  and labels); elsewhere `--yes` is required. In the TUI, `p` in Tasks opens the PR form; `I` in
+  Milestones (prefilled with the milestone) and PRs, and `i` on a review draft comment (as
+  saved), open the issue form. The forms edit the title inline and the body in `$EDITOR`, pick
+  only existing milestones, labels and board Statuses, confirm with everything shown, and after
+  an issue offer `l` to launch a task for it (the milestone issue launch flow).
+  `open_in_browser.on_create_pr|on_create_issue` (resolved by the daemon into the result) opens
+  the new item.
+- The push happens at create time, after the user confirmed, not before drafting: a draft
+  changes nothing, local or remote.
 - Agent input from repositories is untrusted. The one-shot writer runs without tools, MCP,
   slash commands, or a checkout, and returns schema-validated JSON. The full contract and
   completion plan are in `2026-11-28-vett-authoring-design.md` and its paired plan.
@@ -529,6 +543,8 @@ trd watch <ticket>                stream a ticket's events
 trd agent list|show|logs|cancel
 trd msg send|inbox   vett note post|list|show   vett progress   vett ask
 trd review start|list|show|edit|post|dismiss
+trd pr create <task>              push (never forced) and open the task's PR; agent-drafted
+trd issue create                  agent-drafted from -p TEXT or --from-review RUN --comment N
 trd pr draft|ready <pr>
 trd admin list|triage|accept|assign|collaborators
 trd build run|list|log|cancel|fetch
@@ -589,7 +605,7 @@ Commands that start long work return immediately with an id, or block with `--wa
 - **Views** (switch with number keys or `:` command palette):
   1. **Dashboard:** running and queued agents with progress, stuck flags, build queue, recent events.
   2. **Tickets:** list, then a detail view showing tasks, owners, gates, conflicts and messages. Actions: claim, handoff, start agent, plan.
-  3. **Reviews:** pending requests with age, multi-select, start with an effort picker, and bulk start. The draft editor toggles and edits comments, changes the verdict, and posts on confirm.
+  3. **Reviews:** pending requests with age, multi-select, start with an effort picker, and bulk start. The draft editor toggles and edits comments, changes the verdict, and posts on confirm; `i` turns a comment into an issue.
   4. **PRs:** mine and review-requested. Toggle draft/ready, with a gate check.
   5. **Admin:** unassigned and assigned issues with GitHub Project board fields, filters, multi-select, triage, accept results, and assign (with a roster picker).
   6. **Builds:** queue, running builds, and live logs.
@@ -658,7 +674,8 @@ User-editable settings resolve **project → global → system default**, and ev
 - Review context: `context.review` is the review guide. One file is used as it is; several are joined (frontmatter stripped, each under a `### path` heading) and capped together at the guide size cap. It is still read from the clone at start, snapshotted per run and passed as a system-prompt file. `vett review guide set|never|forget` and the first-use "always use this?" question write this setting.
 - `review.max_comments` is enforced by the agent adapter: the most severe comments are kept inline, the rest are listed in the summary (like comments outside the diff). The verdict policy is fixed and not a setting.
 - `review.allow_stale_post` lets a post go through on a moved head without `--allow-stale`. `confirm.bulk` off skips the TUI's bulk post confirmation; the bypassPermissions confirmation is never configurable. `open_in_browser.after_review_post` opens a posted review's PR (bulk: one question for all, on a terminal only).
-- Other `context.*` actions, `open_in_browser.on_create_*` and `notifications.enabled` are stored and editable only, for the features that will read them.
+- `context.pr_create` and `context.issue_create` are the PR/issue writer's guidance (a system-prompt file); `open_in_browser.on_create_pr` and `on_create_issue` open what was created (CLI and TUI).
+- Other `context.*` actions and `notifications.enabled` are stored and editable only, for the features that will read them.
 
 ## 19. Error handling
 
