@@ -458,6 +458,16 @@ fn guide_cell(guide: Option<&vett_api::ReviewGuideDto>) -> String {
     )
 }
 
+/// `power.keep_awake` for `vett status`: e.g. `held (while_busy): 2 reviews running`.
+pub fn keep_awake(k: &vett_api::KeepAwakeDto) -> String {
+    match (k.active, k.reason.as_deref()) {
+        (true, Some(reason)) => format!("kept awake ({}): {reason}", k.mode),
+        (true, None) => format!("kept awake ({})", k.mode),
+        (false, _) if k.mode == "off" => "not kept awake (off)".to_string(),
+        (false, _) => format!("not kept awake ({}, idle)", k.mode),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, guide_cell, truncate, write_outcome};

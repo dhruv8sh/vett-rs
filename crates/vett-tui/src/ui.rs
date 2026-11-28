@@ -101,7 +101,16 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
         Connection::Connecting => Span::from("○ connecting…").yellow(),
         Connection::Disconnected { .. } => Span::from("○ daemon disconnected").red().bold(),
     };
-    let right = vec![conn, Span::from("  ? help ").dim()];
+    let mut right = Vec::new();
+    if app
+        .data
+        .status
+        .as_ref()
+        .is_some_and(|s| s.keep_awake.active)
+    {
+        right.push(Span::from("☕ ").yellow());
+    }
+    right.extend([conn, Span::from("  ? help ").dim()]);
     let right_w: usize = right.iter().map(Span::width).sum();
     let room = usize::from(width).saturating_sub(right_w + 1);
     let left = match &app.status {
@@ -188,6 +197,18 @@ mod tests {
             assert!(screen.contains(t), "{t}: {screen}");
         }
         assert!(screen.contains("● connected"));
+        assert!(!screen.contains('☕'), "{screen}");
+    }
+
+    #[test]
+    fn the_status_line_shows_a_cup_while_the_machine_is_kept_awake() {
+        let mut app = app();
+        let mut status = status();
+        status.keep_awake.active = true;
+        status.keep_awake.reason = Some("1 review running".into());
+        update(&mut app, Msg::Loaded(crate::msg::Loaded::Status(status)));
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains('☕'), "{screen}");
     }
 
     #[test]

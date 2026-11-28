@@ -85,6 +85,7 @@ pub async fn suggest_base(
         .map_err(ApiError::invalid)?;
     // Before gathering anything: without an agent there is nothing to ask.
     let advisor = s.agent.advisor()?;
+    let _busy = s.keep_awake.helper_call();
     let (_, ctx) = s.base.context(project.id, issue).await?;
     let suggestion = s.base.suggest(advisor.as_ref(), &ctx, &profile).await?;
     Ok(Json(SuggestBaseDto {

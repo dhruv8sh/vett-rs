@@ -173,6 +173,7 @@ pub fn status() -> StatusDto {
         reviews_running: 1,
         reviews_queued: 0,
         reviews_drafted: 1,
+        keep_awake: vett_api::KeepAwakeDto::default(),
     }
 }
 
@@ -566,6 +567,12 @@ pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
             setting_dto("confirm.bulk", "toggles", "bool", json!(true)),
             setting_dto("refresh.forge_secs", "toggles", "int", json!(30)),
             setting_dto("refresh.reviews_secs", "toggles", "int", json!(10)),
+            {
+                let mut awake =
+                    setting_dto("power.keep_awake", "toggles", "enum", json!("while_busy"));
+                awake.choices = ["off", "while_busy", "always"].map(String::from).to_vec();
+                awake
+            },
             setting_dto("review.max_comments", "reviews", "int", json!(30)),
         ],
     }

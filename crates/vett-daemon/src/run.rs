@@ -121,6 +121,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         vcs: Arc::new(GitVcs::new(config.tools.git.clone())),
         clock: Arc::new(SystemClock),
         ids: Arc::new(UuidV7Ids),
+        inhibitor: Arc::from(vett_system::inhibit::system_inhibitor()),
     };
     // Before binding: an invalid `[builds]` section must not leave a socket behind.
     // `Config::load` validated it already; a `ConfigError` here still reports as `invalid`.
@@ -155,6 +156,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     if failed > 0 {
         tracing::info!(failed, "failed reviews left running by the previous daemon");
     }
+    state.start_keep_awake();
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

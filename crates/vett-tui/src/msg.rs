@@ -73,6 +73,8 @@ impl Resource {
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
             "issue" => &[Self::Milestones],
+            // Keeping the machine awake: the status line and the dashboard.
+            "power" => &[Self::Status],
             // A milestone or label change: PR rows and milestone counts show it.
             "forge" => &[Self::MyPrs, Self::ReviewRequests, Self::Milestones],
             "project" | "daemon" => &Self::ALL,

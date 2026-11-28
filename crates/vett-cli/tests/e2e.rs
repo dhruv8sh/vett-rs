@@ -86,6 +86,14 @@ impl Env {
         std::fs::write(&tmp, FAKE_GH).unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::rename(&tmp, &gh).unwrap();
+        // Never a real sleep inhibitor: the daemon finds this one first on PATH.
+        let inhibit = bin.join("systemd-inhibit");
+        std::fs::write(
+            &inhibit,
+            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/inhibit.log\"\ncat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&inhibit, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let repo = std::fs::canonicalize(home.path()).unwrap().join("widget");
         make_repo(&repo, Some("acme/widget"));
@@ -1670,4 +1678,31 @@ fn issue_create_drafts_from_a_rough_description() {
     assert_eq!(created["title"], "Agent title");
     let stdin = std::fs::read_to_string(env.bin.join("claude.stdin")).unwrap();
     assert!(stdin.contains("login breaks"), "{stdin}");
+}
+
+#[test]
+fn keep_awake_always_holds_an_inhibitor_and_status_says_so() {
+    let env = Env::new();
+    let (code, set) = env.json(&["config", "set", "power.keep_awake", "always"]);
+    assert_eq!(code, 0, "{set}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        let (_, status) = env.json(&["status"]);
+        if status["keep_awake"]["active"] == true || std::time::Instant::now() > deadline {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(status["keep_awake"]["mode"], "always", "{status}");
+    assert_eq!(status["keep_awake"]["active"], true, "{status}");
+    let log = std::fs::read_to_string(env.bin.join("inhibit.log")).unwrap();
+    assert!(
+        log.starts_with("--what=sleep:idle --who=vett --why=vett daemon running"),
+        "{log}"
+    );
+    let out = env.vett().args(["status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("kept awake (always)"), "{text}");
+    let (code, _) = env.json(&["config", "set", "power.keep_awake", "off"]);
+    assert_eq!(code, 0);
 }

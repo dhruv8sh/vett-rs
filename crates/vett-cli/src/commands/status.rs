@@ -17,6 +17,7 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
         out!("version   {}", status.version);
         out!("projects  {}", status.projects);
         out!("socket    {}", status.socket);
+        out!("awake     {}", output::keep_awake(&status.keep_awake));
     }
     Ok(())
 }

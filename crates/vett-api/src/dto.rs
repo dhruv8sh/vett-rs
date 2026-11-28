@@ -28,6 +28,32 @@ pub struct StatusDto {
     /// Drafted reviews waiting to be posted (or discarded).
     #[serde(default)]
     pub reviews_drafted: usize,
+    /// Whether the daemon keeps the machine awake (`power.keep_awake`).
+    #[serde(default)]
+    pub keep_awake: KeepAwakeDto,
+}
+
+/// `power.keep_awake` and what it does right now. Also the payload of `power.keep_awake`
+/// events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepAwakeDto {
+    /// `off`, `while_busy` or `always`.
+    pub mode: String,
+    /// A sleep inhibitor is held.
+    pub active: bool,
+    /// Why, e.g. `2 reviews running`.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl Default for KeepAwakeDto {
+    fn default() -> Self {
+        Self {
+            mode: "while_busy".to_string(),
+            active: false,
+            reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

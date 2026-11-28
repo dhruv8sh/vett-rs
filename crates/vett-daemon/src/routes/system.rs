@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use vett_api::{ErrorBody, ErrorCode, HealthDto, ShutdownParams, StatusDto, VERSION};
+use vett_api::{ErrorBody, ErrorCode, HealthDto, KeepAwakeDto, ShutdownParams, StatusDto, VERSION};
 
 use vett_core::review::ReviewState;
 
@@ -21,6 +21,7 @@ pub async fn health() -> Json<HealthDto> {
 }
 
 pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiError> {
+    let awake = s.keep_awake.state().await;
     let uptime = s.clock.now().duration_since(s.started_at).as_secs();
     Ok(Json(StatusDto {
         version: VERSION.to_string(),
@@ -38,6 +39,11 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
             .list(&[ReviewState::Drafted], DRAFTED_WINDOW)
             .await?
             .len(),
+        keep_awake: KeepAwakeDto {
+            mode: awake.mode.as_str().to_string(),
+            active: awake.active,
+            reason: awake.reason,
+        },
     }))
 }
 

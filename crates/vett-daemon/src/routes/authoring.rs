@@ -50,6 +50,7 @@ pub async fn pr_draft(
     )
     .await?;
     let agent = s.agent.clone();
+    let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
         .plan_pr(
@@ -166,6 +167,7 @@ pub async fn issue_draft(
     )
     .await?;
     let agent = s.agent.clone();
+    let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
         .plan_issue(

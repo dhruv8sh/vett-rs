@@ -41,7 +41,7 @@ fn summary_line(app: &App) -> Line<'static> {
     let Some(s) = &app.data.status else {
         return Line::from("daemon: loading…".dim());
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::from(format!(" vett {} ", s.version)).bold(),
         Span::from(format!(
             "· up {} · {} project{} · builds {} running, {} queued · reviews {} running, {} queued, {} drafted",
@@ -54,7 +54,12 @@ fn summary_line(app: &App) -> Line<'static> {
             s.reviews_queued,
             s.reviews_drafted,
         )),
-    ])
+    ];
+    if s.keep_awake.active {
+        let why = s.keep_awake.reason.as_deref().unwrap_or("busy");
+        spans.push(Span::from(format!(" · ☕ awake: {why}")).yellow());
+    }
+    Line::from(spans)
 }
 
 fn uptime(secs: u64) -> String {
@@ -216,6 +221,19 @@ mod tests {
         let marks = find_symbol(&buffer, "✘");
         assert_eq!(marks.len(), 1, "{marks:?}");
         assert_eq!(marks[0].2, ratatui::style::Color::Red);
+    }
+
+    #[test]
+    fn shows_why_the_machine_is_kept_awake() {
+        let mut app = app();
+        assert!(!render(&app, 200, 30).contains("awake"));
+        let mut status = status();
+        status.keep_awake.active = true;
+        status.keep_awake.reason = Some("2 reviews running".into());
+        update(&mut app, Msg::Loaded(crate::msg::Loaded::Status(status)));
+        let screen = render(&app, 200, 30);
+        assert!(screen.contains('☕'), "{screen}");
+        assert!(screen.contains("awake: 2 reviews running"), "{screen}");
     }
 
     #[test]

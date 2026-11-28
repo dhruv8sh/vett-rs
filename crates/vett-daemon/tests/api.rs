@@ -14,8 +14,8 @@ use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
 use vett_testkit::builders::{pr, repo_info};
 use vett_testkit::fakes::{
-    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs,
-    FixedClock, MemStore, SeqIds,
+    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeReviewAgent,
+    FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
 };
 
 pub struct Harness {
@@ -29,6 +29,7 @@ pub struct Harness {
     pub agent: Arc<FakeReviewAgent>,
     pub advisor: Arc<FakeBaseAdvisor>,
     pub writer: Arc<FakeDraftWriter>,
+    pub inhibitor: Arc<FakeInhibitor>,
 }
 
 pub fn harness() -> Harness {
@@ -58,6 +59,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let vcs = Arc::new(FakeVcs::default());
     let store = Arc::new(MemStore::default());
     let runner = Arc::new(FakeRunner::default());
+    let inhibitor = Arc::new(FakeInhibitor::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -70,6 +72,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         vcs: vcs.clone(),
         clock: Arc::new(FixedClock::default()),
         ids: Arc::new(SeqIds::default()),
+        inhibitor: inhibitor.clone(),
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());
@@ -84,6 +87,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         agent,
         advisor,
         writer,
+        inhibitor,
     }
 }
 
@@ -120,6 +124,75 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
+}
+
+#[tokio::test]
+async fn keep_awake_follows_the_setting_and_shows_in_status() {
+    let h = harness();
+    // `while_busy` and idle: nothing held.
+    h.state.tick_keep_awake().await;
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(
+        status["keep_awake"],
+        json!({ "mode": "while_busy", "active": false, "reason": null })
+    );
+    assert!(!h.inhibitor.held());
+
+    let (code, set) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/power.keep_awake",
+        Some(json!({ "value": "always" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    h.state.tick_keep_awake().await;
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status["keep_awake"]["mode"], "always");
+    assert_eq!(status["keep_awake"]["active"], true);
+    assert!(h.inhibitor.held());
+    let events = h.state.events.since(0, 100).await.unwrap();
+    let awake: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.as_str() == "power.keep_awake")
+        .collect();
+    assert_eq!(awake.len(), 1, "{events:?}");
+    assert_eq!(awake[0].payload["active"], true);
+
+    let (code, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/power.keep_awake",
+        Some(json!({ "value": "off" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    h.state.tick_keep_awake().await;
+    assert!(!h.inhibitor.held());
+    assert_eq!(h.inhibitor.log().len(), 2, "{:?}", h.inhibitor.log());
+    let (code, bad) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/power.keep_awake",
+        Some(json!({ "value": "sometimes" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+}
+
+#[tokio::test]
+async fn an_agent_helper_call_keeps_the_machine_awake_while_it_runs() {
+    let h = harness();
+    let token = h.state.keep_awake.helper_call();
+    h.state.tick_keep_awake().await;
+    assert!(h.inhibitor.held());
+    assert_eq!(h.inhibitor.log(), ["acquire 1 agent call running"]);
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status["keep_awake"]["reason"], "1 agent call running");
+    drop(token);
+    // Released only after the debounce (the fake clock does not move here).
+    h.state.tick_keep_awake().await;
+    assert!(h.inhibitor.held());
 }
 
 #[tokio::test]

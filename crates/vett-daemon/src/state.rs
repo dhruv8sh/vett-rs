@@ -8,7 +8,8 @@ use tokio::sync::{broadcast, watch};
 use vett_core::Timestamp;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, SleepInhibitor, Store, SystemLoad,
+    TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
@@ -17,6 +18,7 @@ use vett_core::services::builds::{BuildService, Pumped};
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
+use vett_core::services::power::KeepAwakeService;
 use vett_core::services::projects::ProjectService;
 use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
 use vett_core::services::settings::SettingsService;
@@ -41,6 +43,8 @@ pub struct Ports {
     pub vcs: Arc<dyn Vcs>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
+    /// Keeps the machine awake per `power.keep_awake`.
+    pub inhibitor: Arc<dyn SleepInhibitor>,
 }
 
 pub struct Inner {
@@ -54,6 +58,7 @@ pub struct Inner {
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
     pub settings: Arc<SettingsService>,
+    pub keep_awake: Arc<KeepAwakeService>,
     pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
@@ -118,6 +123,20 @@ fn authoring_service(
         events.clone(),
     )
     .with_board_prefs(boards.clone())
+}
+
+fn keep_awake_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    events: &Arc<EventLog>,
+) -> Arc<KeepAwakeService> {
+    Arc::new(KeepAwakeService::new(
+        ports.inhibitor.clone(),
+        settings.clone(),
+        ports.clock.clone(),
+        events.clone(),
+        vett_core::power::RELEASE_DEBOUNCE,
+    ))
 }
 
 impl AppState {
@@ -201,6 +220,8 @@ impl AppState {
             .with_settings(settings.clone()),
         );
 
+        let keep_awake = keep_awake_service(&ports, &settings, &events);
+
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
             projects,
@@ -213,6 +234,7 @@ impl AppState {
             builds,
             reviews,
             settings,
+            keep_awake,
             agent: ports.agent,
             events,
             bus,
@@ -342,9 +364,49 @@ impl AppState {
         Ok(leftover)
     }
 
-    /// Stops builds and reviews together: both get the same `builds.stop_grace_secs`.
+    /// Stops builds and reviews together: both get the same `builds.stop_grace_secs`. The
+    /// machine is kept awake until they ended.
     pub async fn stop_work(&self) {
         tokio::join!(self.stop_builds(), self.stop_reviews());
+        self.keep_awake.release().await;
+    }
+
+    /// The work that keeps the machine awake under `while_busy` (helper calls are counted
+    /// by the service).
+    pub async fn busy(&self) -> vett_core::power::Busy {
+        vett_core::power::Busy {
+            reviews_running: self.reviews.running_count().await,
+            reviews_queued: self.reviews.queued_count().await.unwrap_or(0),
+            builds_running: self.builds.running_count().await,
+            builds_queued: self.builds.queued_count().await.unwrap_or(0),
+            helpers: 0,
+        }
+    }
+
+    /// Re-evaluates the sleep inhibitor now.
+    pub async fn tick_keep_awake(&self) {
+        let busy = self.busy().await;
+        if let Err(e) = self.keep_awake.tick(busy).await {
+            tracing::warn!(%e, "keeping the machine awake failed");
+        }
+    }
+
+    /// Re-evaluates the sleep inhibitor every second until shutdown starts (the work then
+    /// keeps it until `stop_work` releases it).
+    pub fn start_keep_awake(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    _ = tick.tick() => state.tick_keep_awake().await,
+                }
+            }
+        });
     }
 
     /// Like [`Self::stop_builds`] for reviews: closes the review queue and cancels queued

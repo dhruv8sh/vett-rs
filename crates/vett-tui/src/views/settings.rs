@@ -956,6 +956,26 @@ mod tests {
     }
 
     #[test]
+    fn keep_awake_is_picked_from_its_modes() {
+        let mut app = on_settings();
+        goto(&mut app, 3, "power.keep_awake");
+        let screen = render(&app, 160, 30);
+        assert!(screen.contains("power.keep_awake"), "{screen}");
+        assert!(screen.contains("while_busy"), "{screen}");
+        update(&mut app, code(KeyCode::Enter));
+        let Some(Modal::Picker { picker, .. }) = &app.modal else {
+            panic!("no picker: {:?}", app.modal);
+        };
+        assert_eq!(picker.chosen(), Some(1), "at while_busy");
+        update(&mut app, key('j'));
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.contains(&set_effect(None, "power.keep_awake", json!("always"))),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
     fn enter_on_a_choice_opens_a_picker_at_the_value() {
         let mut app = on_settings();
         goto(&mut app, 1, "agent.review.effort");
