@@ -405,3 +405,31 @@ async fn deleting_a_project_deletes_its_settings() {
     assert!(h.store.delete_project(h.widget).await.unwrap());
     assert!(h.store.settings(h.project()).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn keep_awake_is_a_toggle_that_defaults_to_while_busy() {
+    let h = harness(&[]).await;
+    let def = settings::find("power.keep_awake").unwrap();
+    assert_eq!(def.section, settings::Section::Toggles);
+    let got = h
+        .settings
+        .get(Scope::Global, "power.keep_awake")
+        .await
+        .unwrap();
+    assert_eq!(
+        (got.value, got.source),
+        (json!("while_busy"), Source::System)
+    );
+    for mode in ["off", "while_busy", "always"] {
+        h.settings
+            .set(Scope::Global, "power.keep_awake", json!(mode))
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        h.settings
+            .set(Scope::Global, "power.keep_awake", json!("sometimes"))
+            .await,
+        Err(CoreError::Invalid { .. })
+    ));
+}

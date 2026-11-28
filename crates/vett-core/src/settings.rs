@@ -433,6 +433,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Ask before bulk actions (bypassPermissions always asks)"
     ),
     def!(
+        "power.keep_awake",
+        Toggles,
+        Kind::Enum(crate::power::KEEP_AWAKE_MODES),
+        DefaultValue::Str("while_busy"),
+        "Keep the machine awake: off, while_busy (reviews, builds, agent calls) or always"
+    ),
+    def!(
         "notifications.enabled",
         Toggles,
         Kind::Bool,

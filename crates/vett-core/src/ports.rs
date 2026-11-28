@@ -352,3 +352,16 @@ pub trait DraftWriter: Send + Sync {
         profile: &AgentProfile,
     ) -> Result<Draft, PortError>;
 }
+
+/// Keeps the machine from sleeping (and idling into sleep) while a guard is held.
+pub trait SleepInhibitor: Send + Sync {
+    /// Takes one inhibitor; `reason` says why (shown by the system). It lasts until the
+    /// guard is released or dropped.
+    fn acquire(&self, reason: &str) -> Result<Box<dyn InhibitGuard>, PortError>;
+}
+
+/// A held sleep inhibitor. Dropping it releases it too.
+pub trait InhibitGuard: Send {
+    /// Lets go of the inhibitor.
+    fn release(self: Box<Self>) {}
+}

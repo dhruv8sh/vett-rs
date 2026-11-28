@@ -19,8 +19,9 @@ use vett_core::forge::{
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
-    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen, Publisher,
-    ReviewAgent, ReviewStore, Store, SystemLoad, TaskStore, Vcs,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen,
+    InhibitGuard, Publisher, ReviewAgent, ReviewStore, SleepInhibitor, Store, SystemLoad,
+    TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
 use vett_core::review::{
@@ -1857,5 +1858,55 @@ impl DraftWriter for FakeDraftWriter {
                 body: "Generated body.".to_string(),
             })
         })
+    }
+}
+
+/// Records acquires and releases instead of keeping anything awake. Fails acquires while
+/// `fail` is set.
+#[derive(Default)]
+pub struct FakeInhibitor {
+    log: Arc<Mutex<Vec<String>>>,
+    pub fail: std::sync::atomic::AtomicBool,
+}
+
+impl FakeInhibitor {
+    /// `acquire <reason>` and `release`, in order.
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Whether an inhibitor is held now.
+    pub fn held(&self) -> bool {
+        let log = self.log.lock().unwrap();
+        log.iter().filter(|l| l.starts_with("acquire")).count()
+            > log.iter().filter(|l| *l == "release").count()
+    }
+}
+
+struct FakeGuard(Option<Arc<Mutex<Vec<String>>>>);
+
+impl InhibitGuard for FakeGuard {
+    fn release(mut self: Box<Self>) {
+        if let Some(log) = self.0.take() {
+            log.lock().unwrap().push("release".to_string());
+        }
+    }
+}
+
+impl Drop for FakeGuard {
+    fn drop(&mut self) {
+        if let Some(log) = self.0.take() {
+            log.lock().unwrap().push("release".to_string());
+        }
+    }
+}
+
+impl SleepInhibitor for FakeInhibitor {
+    fn acquire(&self, reason: &str) -> Result<Box<dyn InhibitGuard>, PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Missing, "no inhibitor here"));
+        }
+        self.log.lock().unwrap().push(format!("acquire {reason}"));
+        Ok(Box::new(FakeGuard(Some(self.log.clone()))))
     }
 }

@@ -55,10 +55,13 @@ pub enum EventKind {
     /// vett created an issue.
     #[serde(rename = "issue.created")]
     IssueCreated,
+    /// The daemon started or stopped keeping the machine awake.
+    #[serde(rename = "power.keep_awake")]
+    KeepAwakeChanged,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 23] = [
+    pub const ALL: [EventKind; 24] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -82,6 +85,7 @@ impl EventKind {
         Self::ForgeItemUpdated,
         Self::PrCreated,
         Self::IssueCreated,
+        Self::KeepAwakeChanged,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -109,6 +113,7 @@ impl EventKind {
             Self::ForgeItemUpdated => "forge.item_updated",
             Self::PrCreated => "pr.created",
             Self::IssueCreated => "issue.created",
+            Self::KeepAwakeChanged => "power.keep_awake",
         }
     }
 
