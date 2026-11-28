@@ -221,6 +221,7 @@ fn start_by_number_slug_and_pending_as_json() {
     assert_eq!(runs[0]["repo"], "acme/widget");
     assert_eq!(runs[0]["number"], 7);
     assert_eq!(runs[0]["effort"], "high");
+    assert_eq!(runs[0]["priority"], "high", "a named PR starts at high");
     let id = runs[0]["id"].as_str().unwrap().to_string();
 
     // The same PR by slug returns the same run.
@@ -238,6 +239,28 @@ fn start_by_number_slug_and_pending_as_json() {
     let (code, listed) = f.json(&["review", "list", "--state", "queued,running"]);
     assert_eq!(code, 0);
     assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn start_takes_a_queue_priority() {
+    let f = fixture();
+    let (code, runs) = f.json(&["review", "start", "7", "--priority", "urgent"]);
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(runs[0]["priority"], "urgent");
+    let out = f
+        .vett()
+        .args(["review", "start", "7", "--priority", "soon"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn pending_starts_queue_at_normal_priority() {
+    let f = fixture();
+    let (code, pending) = f.json(&["review", "start", "--pending"]);
+    assert_eq!(code, 0, "{pending}");
+    assert_eq!(pending[0]["priority"], "normal");
 }
 
 #[test]

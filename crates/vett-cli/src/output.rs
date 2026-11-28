@@ -271,11 +271,14 @@ pub fn tasks(json: bool, tasks: &[vett_api::TaskDto]) {
     if tasks.is_empty() {
         return out!("No tasks. Create one with `vett task new <name>`.");
     }
-    let mut t = table(&["PROJECT", "TASK", "STATUS", "KIND", "BRANCH", "CREATED"]);
+    let mut t = table(&[
+        "PROJECT", "TASK", "PRIORITY", "STATUS", "KIND", "BRANCH", "CREATED",
+    ]);
     for task in tasks {
         t.add_row(vec![
             task.project.clone(),
             task.slug.clone(),
+            task.priority.clone(),
             task.status.clone(),
             task.kind.clone(),
             task.branch.clone(),
@@ -285,6 +288,25 @@ pub fn tasks(json: bool, tasks: &[vett_api::TaskDto]) {
     out!("{t}");
 }
 
+/// 0 for `urgent` up to 3 for `low`; an unknown priority sorts with `normal`.
+pub fn priority_rank(priority: &str) -> usize {
+    vett_api::PRIORITIES
+        .iter()
+        .position(|p| *p == priority)
+        .unwrap_or(2)
+}
+
+/// Most urgent first, then most recently updated.
+pub fn sort_tasks_by_priority(tasks: &mut [vett_api::TaskDto]) {
+    let updated = |t: &vett_api::TaskDto| t.updated_at.parse::<jiff::Timestamp>().ok();
+    tasks.sort_by(|a, b| {
+        priority_rank(&a.priority)
+            .cmp(&priority_rank(&b.priority))
+            .then_with(|| updated(b).cmp(&updated(a)))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+}
+
 pub fn task(json: bool, task: &vett_api::TaskDto) {
     if json {
         return print_json(task);
@@ -292,6 +314,7 @@ pub fn task(json: bool, task: &vett_api::TaskDto) {
     out!("{} ({})", task.name, task.slug);
     out!("  project:  {}", task.project);
     out!("  status:   {}", task.status);
+    out!("  priority: {}", task.priority);
     out!("  kind:     {}", task.kind);
     out!("  owner:    {}", task.owner.as_deref().unwrap_or("-"));
     out!("  branch:   {} (from {})", task.branch, task.base);

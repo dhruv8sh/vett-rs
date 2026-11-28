@@ -1706,3 +1706,53 @@ fn keep_awake_always_holds_an_inhibitor_and_status_says_so() {
     let (code, _) = env.json(&["config", "set", "power.keep_awake", "off"]);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn task_priority_is_set_shown_and_sorts_the_list() {
+    let env = Env::new();
+    let (code, a) = env.json(&["task", "new", "Docs"]);
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(a["priority"], "normal");
+    let (code, b) = env.json(&["task", "new", "Hotfix", "--priority", "urgent"]);
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(b["priority"], "urgent");
+    let (_, c) = env.json(&["task", "new", "Someday", "--priority", "low"]);
+    assert_eq!(c["priority"], "low");
+
+    let (_, listed) = env.json(&["task", "list"]);
+    let order: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["hotfix", "docs", "someday"], "{listed}");
+    let (_, created) = env.json(&["task", "list", "--sort", "created"]);
+    assert_eq!(created[0]["slug"], "docs", "{created}");
+
+    let (code, raised) = env.json(&["task", "priority", "someday", "high"]);
+    assert_eq!(code, 0, "{raised}");
+    assert_eq!(raised["priority"], "high");
+    let (_, listed) = env.json(&["task", "list"]);
+    assert_eq!(listed[1]["slug"], "someday", "{listed}");
+
+    let out = env.vett().args(["task", "list"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("PRIORITY") && text.contains("urgent"),
+        "{text}"
+    );
+    let out = env
+        .vett()
+        .args(["task", "priority", "docs", "soon"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+    let out = env
+        .vett()
+        .args(["task", "priority", "docs", "low"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("docs is now low"), "{text}");
+}

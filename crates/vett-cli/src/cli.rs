@@ -182,9 +182,21 @@ pub struct SetupArgs {
 pub enum TaskCommand {
     /// Create a task: a branch `trd/<slug>` and a worktree for it
     New(TaskNewArgs),
-    /// List tasks
+    /// List tasks, most urgent first, then most recently updated
     List {
         /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+        /// Order: by priority (then most recently updated), or oldest first
+        #[arg(long, value_enum, default_value_t = TaskSortArg::Priority)]
+        sort: TaskSortArg,
+    },
+    /// Set a task's priority
+    Priority {
+        /// Task slug or id
+        task: String,
+        #[arg(value_enum)]
+        priority: PriorityArg,
         #[arg(long)]
         project: Option<String>,
     },
@@ -222,6 +234,8 @@ pub struct TaskNewArgs {
     pub project: Option<String>,
     #[arg(long, value_enum, default_value_t = TaskKindArg::Dev)]
     pub kind: TaskKindArg,
+    #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
+    pub priority: PriorityArg,
     /// Branch, tag or commit to start from (default: the project's default branch). `auto`
     /// asks the agent to pick one and shows its pick (accept it with --yes)
     #[arg(long)]
@@ -327,6 +341,34 @@ impl TaskKindArg {
             Self::Custom => "custom",
         }
     }
+}
+
+/// A task's priority, or a review's place in the agent queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PriorityArg {
+    Urgent,
+    High,
+    Normal,
+    Low,
+}
+
+impl PriorityArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TaskSortArg {
+    /// Most urgent first, then most recently updated
+    Priority,
+    /// Oldest first
+    Created,
 }
 
 #[cfg(test)]
@@ -597,6 +639,9 @@ pub struct ReviewStartArgs {
     /// Use no review guide, even a remembered one
     #[arg(long)]
     pub no_guide: bool,
+    /// Place in the agent queue (default: high for named pull requests, normal with --pending)
+    #[arg(long, value_enum)]
+    pub priority: Option<PriorityArg>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

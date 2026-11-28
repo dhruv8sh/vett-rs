@@ -1,24 +1,48 @@
 use std::io::IsTerminal;
 
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SuggestBaseDto, SuggestBaseReq,
-    TaskDto, TaskQuery, routes,
+    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SetPriorityReq, SuggestBaseDto,
+    SuggestBaseReq, TaskDto, TaskQuery, routes,
 };
 
 use super::{CmdResult, cwd};
-use crate::cli::{TaskCommand, TaskNewArgs};
+use crate::cli::{TaskCommand, TaskNewArgs, TaskSortArg};
 use crate::ctx::Ctx;
 use crate::output;
 
 pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
     match command {
         TaskCommand::New(args) => new(ctx, args).await?,
-        TaskCommand::List { project } => {
-            let tasks: Vec<TaskDto> = ctx
+        TaskCommand::List { project, sort } => {
+            let mut tasks: Vec<TaskDto> = ctx
                 .client
                 .get_query(routes::TASKS, &TaskQuery { project })
                 .await?;
+            if sort == TaskSortArg::Priority {
+                output::sort_tasks_by_priority(&mut tasks);
+            }
             output::tasks(ctx.json, &tasks);
+        }
+        TaskCommand::Priority {
+            task,
+            priority,
+            project,
+        } => {
+            let task: TaskDto = ctx
+                .client
+                .put_query(
+                    &routes::task_priority(&task),
+                    &TaskQuery { project },
+                    &SetPriorityReq {
+                        priority: priority.as_str().to_string(),
+                    },
+                )
+                .await?;
+            if ctx.json {
+                output::print_json(&task);
+            } else {
+                out!("{} is now {}", task.slug, task.priority);
+            }
         }
         TaskCommand::Show { task, project } => {
             let task: TaskDto = ctx
@@ -129,6 +153,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         kind: Some(args.kind.as_str().to_string()),
         base: args.base,
         owned_paths: args.owns,
+        priority: Some(args.priority.as_str().to_string()),
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
     if args.launch {
