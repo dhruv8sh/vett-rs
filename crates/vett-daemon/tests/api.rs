@@ -14,8 +14,8 @@ use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
 use vett_testkit::builders::{pr, repo_info};
 use vett_testkit::fakes::{
-    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock,
-    MemStore, SeqIds,
+    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs,
+    FixedClock, MemStore, SeqIds,
 };
 
 pub struct Harness {
@@ -1982,7 +1982,8 @@ async fn review_guides_are_listed_remembered_and_forgotten() {
             Some(body),
         )
     };
-    let (status, info) = put(json!({ "mode": "always", "path": "./.vett/prompts/review.md" })).await;
+    let (status, info) =
+        put(json!({ "mode": "always", "path": "./.vett/prompts/review.md" })).await;
     assert_eq!(status, StatusCode::OK, "{info}");
     assert_eq!(
         info["remembered"],
@@ -2766,4 +2767,115 @@ async fn suggest_base_runs_the_helper_profile_with_the_request_overrides() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
     assert_eq!(h.advisor.profiles().len(), 2, "a bad override asks nothing");
+}
+
+mod authoring {
+    use super::*;
+    use vett_core::authoring::Comparison;
+
+    async fn with_task(h: &Harness) {
+        h.register("/src/widget", "acme/widget").await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/tasks",
+            Some(json!({"name": "42-fix", "project": "widget"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.vcs.set_comparison(
+            "/src/widget",
+            "vett/42-fix",
+            Comparison {
+                base_rev: "b".into(),
+                ahead: 1,
+                stat: String::new(),
+                diff: "+x".into(),
+                diff_truncated: false,
+                commits: vec!["Fix".into()],
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_draft_then_create_records_the_number() {
+        let h = harness();
+        with_task(&h).await;
+        let mut issue = vett_testkit::builders::forge_item(
+            "acme/widget",
+            vett_core::forge::ItemKind::Issue,
+            42,
+            "2026-11-01T00:00:00Z",
+        );
+        issue.milestone = Some("v2.1".into());
+        h.forge.add_item(issue);
+        h.writer.answer("Fix it", "Body");
+        let (status, d) = call(
+            &h.app,
+            "POST",
+            "/v1/tasks/42-fix/pr/draft",
+            Some(json!({"effort": "low"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        assert_eq!(d["title"], "Fix it");
+        assert_eq!(d["body"], "Body\n\nCloses #42");
+        assert_eq!(d["issue"]["milestone"], "v2.1");
+        assert_eq!(h.writer.asked()[0].2.effort.as_deref(), Some("low"));
+        let (status, c) = call(
+            &h.app,
+            "POST",
+            "/v1/tasks/42-fix/pr",
+            Some(json!({"title": "Fix it", "body": "Body", "draft": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        assert_eq!(c["task"]["pr_number"], c["number"]);
+        assert_eq!(c["open_in_browser"], false);
+        // A second create finds the open PR: conflict (exit 4) with its URL.
+        let (status, e) = call(
+            &h.app,
+            "POST",
+            "/v1/tasks/42-fix/pr",
+            Some(json!({"title": "Fix it"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{e}");
+        assert!(e["error"]["hint"].as_str().unwrap().contains("/pull/"));
+    }
+
+    #[tokio::test]
+    async fn issues_draft_from_a_description_create_and_board() {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        let (status, d) = call(
+            &h.app,
+            "POST",
+            "/v1/issues/draft",
+            Some(json!({"project": "widget", "description": "it crashes"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        assert_eq!(d["generated"], true);
+        let (status, c) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "Crash", "body": "b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        assert!(c["url"].as_str().unwrap().contains("/issues/"));
+        let (status, b) = call(&h.app, "GET", "/v1/projects/widget/board", None).await;
+        assert_eq!(status, StatusCode::OK, "{b}");
+        assert_eq!(b["configured"], false);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "x", "labels": ["nope"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }
