@@ -163,7 +163,8 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
     }
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP TABLE settings;
+        "DROP TABLE daemon_state;
+         DROP TABLE settings;
          ALTER TABLE reviews DROP COLUMN model;
          ALTER TABLE tasks DROP COLUMN pr_number;
          ALTER TABLE tasks DROP COLUMN priority;
@@ -221,7 +222,8 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
     drop(SqliteStore::open(&path).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN pr_number;
+        "DROP TABLE daemon_state;
+         ALTER TABLE tasks DROP COLUMN pr_number;
          ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
          INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'widget', '/w',
@@ -273,7 +275,8 @@ async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN priority;
+        "DROP TABLE daemon_state;
+         ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
          PRAGMA user_version = 7;",
     )
@@ -289,5 +292,38 @@ async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
     assert_eq!(
         store.get_task(task.id).await.unwrap().unwrap().priority,
         TaskPriority::Low
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_satisfies_state_store_contract() {
+    vett_testkit::contract::state_store_contract(|| {
+        Arc::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
+}
+
+/// Version 8 has no daemon state; it migrates empty.
+#[tokio::test]
+async fn version_8_migrates_with_an_empty_daemon_state() {
+    use vett_core::ports::StateStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE daemon_state; PRAGMA user_version = 8;")
+        .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.get_state("notify.seen_requests").await.unwrap(), None);
+    store
+        .put_state("notify.seen_requests", Some(&serde_json::json!(["a#1"])))
+        .await
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        store.get_state("notify.seen_requests").await.unwrap(),
+        Some(serde_json::json!(["a#1"]))
     );
 }

@@ -1228,7 +1228,16 @@ impl ReviewService {
             "repo": run.repo.to_string(),
             "number": run.number,
             "state": run.state.as_str(),
+            "pr_url": run.url,
+            "title": run.title,
         });
+        if let Some(draft) = &run.draft {
+            payload["verdict"] = json!(draft.verdict.as_str());
+            payload["comments"] = json!(draft.comments.iter().filter(|c| c.included).count());
+        }
+        if let Some(reason) = &run.reason {
+            payload["reason"] = json!(reason);
+        }
         if let Some(url) = url {
             payload["url"] = json!(url);
         }

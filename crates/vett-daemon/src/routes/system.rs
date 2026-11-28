@@ -69,3 +69,16 @@ pub async fn shutdown(
     s.request_shutdown();
     Ok(StatusCode::ACCEPTED)
 }
+
+pub async fn notify_test(
+    State(s): State<AppState>,
+) -> Result<Json<vett_api::NotifyTestDto>, ApiError> {
+    s.notify.test().await?;
+    Ok(Json(vett_api::NotifyTestDto {
+        sent: true,
+        enabled: s
+            .settings
+            .flag(None, vett_core::notify::ENABLED_KEY)
+            .await?,
+    }))
+}

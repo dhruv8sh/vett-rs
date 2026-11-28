@@ -1,0 +1,374 @@
+//! Desktop notifications: which events notify (and under which settings), what they say, and
+//! how bursts are coalesced. Pure: sending is the `Notifier` port, the settings and the seen
+//! review requests are read by [`crate::services::notify`].
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::Timestamp;
+use crate::event::{Event, EventKind};
+
+/// The master switch.
+pub const ENABLED_KEY: &str = "notifications.enabled";
+/// How often the daemon polls for new review requests.
+pub const POLL_SECS_KEY: &str = "notifications.poll_secs";
+/// Toggle of [`EventKind::ReviewRequested`] (and of the poller itself).
+pub const REVIEW_REQUESTED_KEY: &str = "notifications.review_requested";
+/// Where the poller keeps the review requests it has seen (a JSON list of `repo#number`).
+pub const SEEN_REQUESTS_STATE: &str = "notify.seen_requests";
+
+/// More than this many notifications within [`BURST_WINDOW`] are coalesced into one.
+pub const BURST: usize = 3;
+pub const BURST_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Urgency {
+    Low,
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// One desktop notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    /// Opened (with `open_with`) when the notification's action is clicked.
+    pub action_url: Option<String>,
+    /// What it is about, e.g. `review.drafted`; coalesced summaries count by tag.
+    pub tag: String,
+    /// The browser command (`apps.browser`, split); empty: the system's opener.
+    #[serde(default)]
+    pub open_with: Vec<String>,
+}
+
+impl Notification {
+    pub fn new(tag: &str, title: String, body: String, urgency: Urgency) -> Self {
+        Self {
+            title,
+            body,
+            urgency,
+            action_url: None,
+            tag: tag.to_string(),
+            open_with: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.action_url = url.filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        self
+    }
+}
+
+/// The settings that must all be on (besides [`ENABLED_KEY`]) for `kind` to notify; empty
+/// when it never does.
+pub fn toggles(kind: EventKind) -> &'static [&'static str] {
+    match kind {
+        EventKind::ReviewDrafted => &["notifications.review_drafted"],
+        EventKind::ReviewFailed => &["notifications.review_failed"],
+        EventKind::ReviewRequested => &[REVIEW_REQUESTED_KEY],
+        EventKind::BuildFailed => &["notifications.build_finished"],
+        EventKind::BuildSucceeded => &[
+            "notifications.build_finished",
+            "notifications.build_success",
+        ],
+        EventKind::PrCreated | EventKind::IssueCreated => &["notifications.created"],
+        EventKind::CostCap => &["notifications.cost_cap"],
+        _ => &[],
+    }
+}
+
+fn text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(Value::as_str)
+}
+
+/// `owner/name#number` from a payload's `repo` and `number`.
+fn item_ref(payload: &Value) -> String {
+    let repo = text(payload, "repo").unwrap_or("?");
+    match payload.get("number").and_then(Value::as_u64) {
+        Some(n) => format!("{repo}#{n}"),
+        None => repo.to_string(),
+    }
+}
+
+/// The first line of `s`, at most `max` characters, without control characters.
+pub fn one_line(s: &str, max: usize) -> String {
+    let line = s
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut out: String = line.chars().filter(|c| !c.is_control()).take(max).collect();
+    if line.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn verdict_words(verdict: &str) -> &str {
+    match verdict {
+        "approve" => "approve",
+        "request_changes" => "request changes",
+        "comment" => "comment",
+        other => other,
+    }
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What `event` says as a notification; `None` for events that never notify.
+#[allow(clippy::too_many_lines)]
+pub fn notification_for(event: &Event) -> Option<Notification> {
+    let p = &event.payload;
+    let tag = event.kind.as_str();
+    let url = |key: &str| text(p, key).map(str::to_string);
+    let n = match event.kind {
+        EventKind::ReviewDrafted => {
+            let verdict = verdict_words(text(p, "verdict").unwrap_or("drafted"));
+            let comments = p.get("comments").and_then(Value::as_u64).unwrap_or(0);
+            Notification::new(
+                tag,
+                format!("vett: review drafted — {}", item_ref(p)),
+                format!("{verdict} · {}", plural(comments, "comment", "comments")),
+                Urgency::Normal,
+            )
+            .with_url(url("pr_url"))
+        }
+        EventKind::ReviewFailed => Notification::new(
+            tag,
+            format!("vett: review failed — {}", item_ref(p)),
+            one_line(text(p, "reason").unwrap_or("the review failed"), 160),
+            Urgency::Normal,
+        )
+        .with_url(url("pr_url")),
+        EventKind::ReviewRequested => Notification::new(
+            tag,
+            format!("vett: review requested — {}", item_ref(p)),
+            match (text(p, "title"), text(p, "author")) {
+                (Some(t), Some(a)) => format!("{} (by {a})", one_line(t, 120)),
+                (Some(t), None) => one_line(t, 120),
+                _ => "a pull request awaits your review".to_string(),
+            },
+            Urgency::Normal,
+        )
+        .with_url(url("url")),
+        EventKind::BuildFailed | EventKind::BuildSucceeded => {
+            let ok = event.kind == EventKind::BuildSucceeded;
+            let command = one_line(text(p, "command").unwrap_or("build"), 60);
+            let body = if ok {
+                "succeeded".to_string()
+            } else {
+                match (
+                    p.get("exit_code").and_then(Value::as_i64),
+                    text(p, "reason"),
+                ) {
+                    (_, Some(reason)) => one_line(reason, 160),
+                    (Some(code), None) => format!("exited with status {code}"),
+                    (None, None) => "failed".to_string(),
+                }
+            };
+            Notification::new(
+                tag,
+                format!(
+                    "vett: build {} — {command}",
+                    if ok { "succeeded" } else { "failed" }
+                ),
+                body,
+                if ok { Urgency::Low } else { Urgency::Normal },
+            )
+        }
+        EventKind::PrCreated | EventKind::IssueCreated => {
+            let what = if event.kind == EventKind::PrCreated {
+                "pull request opened"
+            } else {
+                "issue created"
+            };
+            Notification::new(
+                tag,
+                format!("vett: {what} — {}", item_ref(p)),
+                one_line(text(p, "title").unwrap_or(""), 160),
+                Urgency::Low,
+            )
+            .with_url(url("url"))
+        }
+        EventKind::CostCap => {
+            let reached = text(p, "level") == Some("reached");
+            let cap = text(p, "cap").unwrap_or("?");
+            let spent = text(p, "spent").unwrap_or("?");
+            let scope = text(p, "scope").unwrap_or("all projects");
+            Notification::new(
+                tag,
+                if reached {
+                    format!("vett: daily cost cap ${cap} reached")
+                } else {
+                    format!("vett: 80% of the daily cost cap (${cap})")
+                },
+                format!(
+                    "${spent} spent today ({scope}){}",
+                    if reached {
+                        "; new background agent calls are refused until midnight"
+                    } else {
+                        ""
+                    }
+                ),
+                if reached {
+                    Urgency::Critical
+                } else {
+                    Urgency::Normal
+                },
+            )
+        }
+        _ => return None,
+    };
+    Some(n)
+}
+
+/// `(singular, plural)` of what a tag counts, for summaries.
+fn noun(tag: &str) -> (&'static str, &'static str) {
+    match tag {
+        "review.drafted" => ("review drafted", "reviews drafted"),
+        "review.failed" => ("review failed", "reviews failed"),
+        "review.requested" => ("review requested", "reviews requested"),
+        "build.failed" => ("build failed", "builds failed"),
+        "build.succeeded" => ("build succeeded", "builds succeeded"),
+        "pr.created" => ("pull request opened", "pull requests opened"),
+        "issue.created" => ("issue created", "issues created"),
+        "cost.cap" => ("cost cap warning", "cost cap warnings"),
+        _ => ("notification", "notifications"),
+    }
+}
+
+/// One notification standing for `held` (at least two): `vett: 5 reviews drafted`, or with
+/// several kinds `vett: 5 notifications` and the counts in the body.
+pub fn summary(held: &[Notification]) -> Notification {
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for n in held {
+        *counts.entry(n.tag.as_str()).or_default() += 1;
+    }
+    let total = held.len() as u64;
+    let urgency = held
+        .iter()
+        .map(|n| n.urgency)
+        .max()
+        .unwrap_or(Urgency::Normal);
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(tag, n)| {
+            let (one, many) = noun(tag);
+            plural(*n, one, many)
+        })
+        .collect();
+    let (title, tag) = if counts.len() == 1 {
+        (format!("vett: {}", parts[0]), held[0].tag.clone())
+    } else {
+        (
+            format!("vett: {total} notifications"),
+            "summary".to_string(),
+        )
+    };
+    let body = if counts.len() == 1 {
+        held.iter()
+            .take(5)
+            .map(|n| n.title.trim_start_matches("vett: ").to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        parts.join(", ")
+    };
+    Notification {
+        title,
+        body,
+        urgency,
+        action_url: None,
+        tag,
+        open_with: held[0].open_with.clone(),
+    }
+}
+
+/// Coalesces bursts: up to [`BURST`] notifications within [`BURST_WINDOW`] go out at once;
+/// later ones are held and go out as one [`summary`] when the window ends (a single held
+/// one goes out as itself). Time comes from the caller, so tests drive it with a fake clock.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    sent: VecDeque<Timestamp>,
+    held: Vec<Notification>,
+    flush_at: Option<Timestamp>,
+}
+
+fn plus_window(t: Timestamp) -> Timestamp {
+    t.checked_add(jiff::SignedDuration::try_from(BURST_WINDOW).unwrap_or_default())
+        .unwrap_or(t)
+}
+
+impl Throttle {
+    /// What to send now for `n` arriving at `now`.
+    pub fn push(&mut self, now: Timestamp, n: Notification) -> Vec<Notification> {
+        let mut out = self.flush(now);
+        while self.sent.front().is_some_and(|t| plus_window(*t) <= now) {
+            self.sent.pop_front();
+        }
+        if self.held.is_empty() && self.sent.len() < BURST {
+            self.sent.push_back(now);
+            out.push(n);
+            return out;
+        }
+        self.held.push(n);
+        if self.flush_at.is_none() {
+            self.flush_at = Some(plus_window(now));
+        }
+        out
+    }
+
+    /// When held notifications are due.
+    pub fn due(&self) -> Option<Timestamp> {
+        self.flush_at
+    }
+
+    /// What is due at `now`: the held ones as one summary, once the window has ended.
+    pub fn flush(&mut self, now: Timestamp) -> Vec<Notification> {
+        match self.flush_at {
+            Some(at) if at <= now => {}
+            _ => return Vec::new(),
+        }
+        self.flush_at = None;
+        let held = std::mem::take(&mut self.held);
+        self.sent.push_back(now);
+        match held.len() {
+            0 => Vec::new(),
+            1 => held,
+            _ => vec![summary(&held)],
+        }
+    }
+}
+
+/// The key a review request is remembered by.
+pub fn request_key(repo: &str, number: u64) -> String {
+    format!("{repo}#{number}")
+}
+
+/// The review requests of `current` not in `seen`. `None` (never polled since notifications
+/// were enabled) seeds: nothing is new.
+pub fn new_requests(seen: Option<&BTreeSet<String>>, current: &BTreeSet<String>) -> Vec<String> {
+    match seen {
+        None => Vec::new(),
+        Some(seen) => current.difference(seen).cloned().collect(),
+    }
+}

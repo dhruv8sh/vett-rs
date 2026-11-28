@@ -110,7 +110,8 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         store: store.clone(),
         tasks: store.clone(),
         builds: store.clone(),
-        reviews: store,
+        reviews: store.clone(),
+        state: store,
         agent: Arc::new(ClaudeLocator {
             configured: config.agents.claude.clone(),
             user_settings: config.agents.claude_user_settings,
@@ -122,6 +123,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         clock: Arc::new(SystemClock),
         ids: Arc::new(UuidV7Ids),
         inhibitor: Arc::from(vett_system::inhibit::system_inhibitor()),
+        notifier: Arc::from(vett_system::notify::system_notifier()),
     };
     // Before binding: an invalid `[builds]` section must not leave a socket behind.
     // `Config::load` validated it already; a `ConfigError` here still reports as `invalid`.
@@ -157,6 +159,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         tracing::info!(failed, "failed reviews left running by the previous daemon");
     }
     state.start_keep_awake();
+    state.start_notifications();
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

@@ -64,6 +64,11 @@ pub enum Command {
         #[command(subcommand)]
         command: IssueCommand,
     },
+    /// Desktop notifications (sent by the daemon per `notifications.*`)
+    Notify {
+        #[command(subcommand)]
+        command: NotifyCommand,
+    },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Stream daemon events as JSON lines
@@ -110,6 +115,12 @@ pub enum ConfigCommand {
         #[arg(long)]
         project: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyCommand {
+    /// Send one test notification through the daemon (whatever the settings say)
+    Test,
 }
 
 #[derive(Debug, Args)]

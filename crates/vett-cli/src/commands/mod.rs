@@ -6,6 +6,7 @@ pub mod daemon;
 mod events;
 mod launch;
 mod list;
+mod notify;
 mod project;
 mod review;
 mod review_guide;
@@ -39,6 +40,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Events { after } => events::run(&ctx, after).await,
         Command::Pr { command } => author::pr(&ctx, command).await,
         Command::Issue { command } => author::issue(&ctx, command).await,
+        Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
     };
     if check_version {

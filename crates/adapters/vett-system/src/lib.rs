@@ -1,6 +1,7 @@
-//! Real clock, id generator, system load and sleep inhibitor.
+//! Real clock, id generator, system load, sleep inhibitor and desktop notifier.
 
 pub mod inhibit;
+pub mod notify;
 
 use std::sync::Mutex;
 

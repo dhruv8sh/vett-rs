@@ -23,12 +23,13 @@ use crate::msg::describe;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, Picker, SelectableTable, TableRow};
 
 /// Sections, in order: (`section` of [`SettingDto`], title).
-pub const SECTIONS: [(&str, &str); 5] = [
+pub const SECTIONS: [(&str, &str); 6] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
     ("toggles", "Toggles"),
     ("reviews", "Reviews"),
+    ("notifications", "Notifications"),
 ];
 
 /// `@` suggestions shown at once in the file list editor.
@@ -951,6 +952,21 @@ mod tests {
         let fx = update(&mut app, code(KeyCode::Enter));
         assert!(
             fx.contains(&set_effect(None, "confirm.bulk", json!(false))),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn notifications_have_their_own_section() {
+        let mut app = on_settings();
+        goto(&mut app, 5, "notifications.enabled");
+        let screen = render(&app, 160, 30);
+        assert!(screen.contains("Notifications"), "{screen}");
+        assert!(screen.contains("notifications.review_drafted"), "{screen}");
+        assert!(screen.contains("notifications.poll_secs"), "{screen}");
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.contains(&set_effect(None, "notifications.enabled", json!(true))),
             "{fx:?}"
         );
     }

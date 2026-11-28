@@ -579,6 +579,24 @@ pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
                 awake
             },
             setting_dto("review.max_comments", "reviews", "int", json!(30)),
+            setting_dto(
+                "notifications.enabled",
+                "notifications",
+                "bool",
+                json!(false),
+            ),
+            setting_dto(
+                "notifications.review_drafted",
+                "notifications",
+                "bool",
+                json!(true),
+            ),
+            setting_dto(
+                "notifications.poll_secs",
+                "notifications",
+                "int",
+                json!(300),
+            ),
         ],
     }
 }

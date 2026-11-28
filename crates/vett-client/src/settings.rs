@@ -19,6 +19,11 @@ fn with_project(path: &str, project: Option<&str>) -> Result<String, ClientError
 }
 
 impl Client {
+    /// `POST /v1/notify/test`: the daemon sends one test desktop notification.
+    pub async fn notify_test(&self) -> Result<vett_api::NotifyTestDto, ClientError> {
+        self.post_empty(routes::NOTIFY_TEST).await
+    }
+
     /// `GET /v1/settings`: every setting, resolved for `project` (name, id, root or
     /// `owner/name`), or globally.
     pub async fn settings(&self, project: Option<&str>) -> Result<SettingsDto, ClientError> {

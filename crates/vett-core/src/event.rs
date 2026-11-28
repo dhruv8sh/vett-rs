@@ -58,10 +58,16 @@ pub enum EventKind {
     /// The daemon started or stopped keeping the machine awake.
     #[serde(rename = "power.keep_awake")]
     KeepAwakeChanged,
+    /// The daemon's poller found a new pull request awaiting your review.
+    #[serde(rename = "review.requested")]
+    ReviewRequested,
+    /// Today's agent cost reached 80% of `cost.daily_cap_usd`, or all of it (once a day each).
+    #[serde(rename = "cost.cap")]
+    CostCap,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 24] = [
+    pub const ALL: [EventKind; 26] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -86,6 +92,8 @@ impl EventKind {
         Self::PrCreated,
         Self::IssueCreated,
         Self::KeepAwakeChanged,
+        Self::ReviewRequested,
+        Self::CostCap,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -114,6 +122,8 @@ impl EventKind {
             Self::PrCreated => "pr.created",
             Self::IssueCreated => "issue.created",
             Self::KeepAwakeChanged => "power.keep_awake",
+            Self::ReviewRequested => "review.requested",
+            Self::CostCap => "cost.cap",
         }
     }
 

@@ -487,3 +487,34 @@ async fn review_ordering_within_one_second<S: ReviewStore>(store: &S) {
     assert_eq!(order, vec![tie.id, half.id, tenth.id, whole.id]);
     assert_eq!(store.get_review(half.id).await.unwrap(), Some(half));
 }
+
+/// `StateStore`: values round-trip, are replaced, and are removed by `None`.
+pub async fn state_store_contract<S: vett_core::ports::StateStore + 'static>(
+    make: impl Fn() -> Arc<S>,
+) {
+    let store = make();
+    assert_eq!(store.get_state("notify.seen").await.unwrap(), None);
+    let seen = json!(["acme/widget#7", "acme/gadget#1"]);
+    store.put_state("notify.seen", Some(&seen)).await.unwrap();
+    assert_eq!(store.get_state("notify.seen").await.unwrap(), Some(seen));
+    store
+        .put_state("notify.seen", Some(&json!([])))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_state("notify.seen").await.unwrap(),
+        Some(json!([]))
+    );
+    store
+        .put_state("other", Some(&json!({"day": "2026-11-28"})))
+        .await
+        .unwrap();
+    store.put_state("notify.seen", None).await.unwrap();
+    assert_eq!(store.get_state("notify.seen").await.unwrap(), None);
+    assert_eq!(
+        store.get_state("other").await.unwrap(),
+        Some(json!({"day": "2026-11-28"}))
+    );
+    // Removing what is not there is fine.
+    store.put_state("missing", None).await.unwrap();
+}

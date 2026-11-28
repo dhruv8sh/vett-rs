@@ -30,6 +30,8 @@ pub struct Harness {
     pub advisor: Arc<FakeBaseAdvisor>,
     pub writer: Arc<FakeDraftWriter>,
     pub inhibitor: Arc<FakeInhibitor>,
+    pub notifier: Arc<vett_testkit::fakes::FakeNotifier>,
+    pub clock: Arc<FixedClock>,
 }
 
 pub fn harness() -> Harness {
@@ -60,6 +62,8 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let store = Arc::new(MemStore::default());
     let runner = Arc::new(FakeRunner::default());
     let inhibitor = Arc::new(FakeInhibitor::default());
+    let notifier = Arc::new(vett_testkit::fakes::FakeNotifier::default());
+    let clock = Arc::new(FixedClock::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -70,9 +74,11 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         load: Arc::new(FakeLoad::idle()),
         forge: forge.clone(),
         vcs: vcs.clone(),
-        clock: Arc::new(FixedClock::default()),
+        clock: clock.clone(),
         ids: Arc::new(SeqIds::default()),
         inhibitor: inhibitor.clone(),
+        notifier: notifier.clone(),
+        state: store.clone(),
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());
@@ -88,6 +94,8 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         advisor,
         writer,
         inhibitor,
+        notifier,
+        clock,
     }
 }
 
@@ -2950,5 +2958,215 @@ mod authoring {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+mod notifications {
+    use super::*;
+    use vett_core::event::{EventKind, NewEvent};
+    use vett_core::services::notify::Polled;
+
+    async fn set(h: &Harness, key: &str, value: Value) {
+        let (code, body) = call(
+            &h.app,
+            "PUT",
+            &format!("/v1/settings/{key}"),
+            Some(json!({ "value": value })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+
+    async fn emit(h: &Harness, kind: EventKind, payload: Value) -> usize {
+        let event = h
+            .state
+            .events
+            .emit(NewEvent {
+                kind,
+                project: None,
+                payload,
+            })
+            .await
+            .unwrap();
+        h.state.notify.on_event(&event).await
+    }
+
+    fn drafted() -> Value {
+        json!({"repo": "acme/widget", "number": 7, "verdict": "approve", "comments": 1,
+               "pr_url": PR7})
+    }
+
+    #[tokio::test]
+    async fn nothing_notifies_until_enabled_and_each_toggle_gates_its_event() {
+        let h = harness();
+        assert_eq!(emit(&h, EventKind::ReviewDrafted, drafted()).await, 0);
+        set(&h, "notifications.enabled", json!(true)).await;
+        let cases = [
+            (
+                EventKind::ReviewDrafted,
+                "notifications.review_drafted",
+                drafted(),
+            ),
+            (
+                EventKind::ReviewFailed,
+                "notifications.review_failed",
+                json!({"repo": "acme/widget", "number": 7, "reason": "boom"}),
+            ),
+            (
+                EventKind::ReviewRequested,
+                "notifications.review_requested",
+                json!({"repo": "acme/widget", "number": 8, "title": "t", "author": "a"}),
+            ),
+            (
+                EventKind::BuildFailed,
+                "notifications.build_finished",
+                json!({"command": "make", "exit_code": 2}),
+            ),
+            (
+                EventKind::PrCreated,
+                "notifications.created",
+                json!({"repo": "acme/widget", "number": 9, "title": "x"}),
+            ),
+            (
+                EventKind::IssueCreated,
+                "notifications.created",
+                json!({"repo": "acme/widget", "number": 10, "title": "y"}),
+            ),
+            (
+                EventKind::CostCap,
+                "notifications.cost_cap",
+                json!({"level": "warn", "cap": "5.00", "spent": "4.00"}),
+            ),
+        ];
+        for (kind, key, payload) in cases {
+            // On by default.
+            assert_eq!(emit(&h, kind, payload.clone()).await, 1, "{key}");
+            set(&h, key, json!(false)).await;
+            assert_eq!(emit(&h, kind, payload).await, 0, "{key} off");
+            // Let the burst window pass so the throttle never holds one back.
+            h.clock.advance_secs(11);
+            set(&h, key, json!(true)).await;
+        }
+        // Successful builds only with build_success.
+        let ok = json!({"command": "make", "exit_code": 0});
+        assert_eq!(emit(&h, EventKind::BuildSucceeded, ok.clone()).await, 0);
+        set(&h, "notifications.build_success", json!(true)).await;
+        assert_eq!(emit(&h, EventKind::BuildSucceeded, ok).await, 1);
+        assert_eq!(h.notifier.sent().len(), 8);
+        assert_eq!(
+            h.notifier.titles()[0],
+            "vett: review drafted — acme/widget#7"
+        );
+        // A project's own setting mutes its events only.
+        let project = h.register("/src/widget", "acme/widget").await;
+        let id = project["id"].as_str().unwrap();
+        let (code, _) = call(
+            &h.app,
+            "PUT",
+            &format!("/v1/settings/notifications.review_drafted?project={id}"),
+            Some(json!({ "value": false })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        h.clock.advance_secs(11);
+        let event = h
+            .state
+            .events
+            .emit(NewEvent {
+                kind: EventKind::ReviewDrafted,
+                project: Some(id.parse().unwrap()),
+                payload: drafted(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.state.notify.on_event(&event).await, 0);
+        assert_eq!(emit(&h, EventKind::ReviewDrafted, drafted()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_poller_seeds_first_then_announces_new_requests_once() {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.forge
+            .add_review_request(review_request("acme/widget", 7, "2026-11-20T00:00:00Z"));
+        // Off: nothing remembered.
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::Off
+        );
+        set(&h, "notifications.enabled", json!(true)).await;
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::Seeded(1)
+        );
+        h.forge
+            .add_review_request(review_request("acme/widget", 8, "2026-11-21T00:00:00Z"));
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::New(1)
+        );
+        // Already seen, also after a restart (the set is in the store).
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::New(0)
+        );
+        let seen = vett_core::ports::StateStore::get_state(
+            &*h.store,
+            vett_core::notify::SEEN_REQUESTS_STATE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, Some(json!(["acme/widget#7", "acme/widget#8"])));
+        let events = h.state.events.since(0, 100).await.unwrap();
+        let requested: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ReviewRequested)
+            .collect();
+        assert_eq!(requested.len(), 1);
+        assert_eq!(requested[0].payload["number"], 8);
+        // Disabling forgets the set: enabling again seeds again.
+        set(&h, "notifications.review_requested", json!(false)).await;
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::Off
+        );
+        set(&h, "notifications.review_requested", json!(true)).await;
+        assert_eq!(
+            h.state
+                .notify
+                .poll_requests(&h.state.reviews)
+                .await
+                .unwrap(),
+            Polled::Seeded(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_test_sends_one_whatever_the_settings() {
+        let h = harness();
+        let (code, body) = call(&h.app, "POST", "/v1/notify/test", None).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"sent": true, "enabled": false}));
+        assert_eq!(h.notifier.titles(), ["vett: test notification"]);
     }
 }

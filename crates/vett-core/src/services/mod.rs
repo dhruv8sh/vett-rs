@@ -5,6 +5,7 @@ pub mod builds;
 pub mod events;
 pub mod forge_meta;
 pub mod forge_query;
+pub mod notify;
 pub mod power;
 pub mod projects;
 pub mod reviews;

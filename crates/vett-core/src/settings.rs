@@ -72,15 +72,17 @@ pub enum Section {
     Apps,
     Toggles,
     Reviews,
+    Notifications,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Self::Context,
         Self::Agents,
         Self::Apps,
         Self::Toggles,
         Self::Reviews,
+        Self::Notifications,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -90,6 +92,7 @@ impl Section {
             Self::Apps => "apps",
             Self::Toggles => "toggles",
             Self::Reviews => "reviews",
+            Self::Notifications => "notifications",
         }
     }
 
@@ -100,6 +103,7 @@ impl Section {
             Self::Apps => "Apps",
             Self::Toggles => "Toggles",
             Self::Reviews => "Reviews",
+            Self::Notifications => "Notifications",
         }
     }
 }
@@ -440,13 +444,6 @@ pub const SETTINGS: &[SettingDef] = &[
         "Keep the machine awake: off, while_busy (reviews, builds, agent calls) or always"
     ),
     def!(
-        "notifications.enabled",
-        Toggles,
-        Kind::Bool,
-        DefaultValue::Bool(false),
-        "Desktop notifications (stored for a later version)"
-    ),
-    def!(
         "review.allow_stale_post",
         Reviews,
         Kind::Bool,
@@ -459,6 +456,72 @@ pub const SETTINGS: &[SettingDef] = &[
         Kind::Int { min: 1, max: 200 },
         DefaultValue::Int(30),
         "Most inline comments a review keeps (the most severe); the rest go in the summary"
+    ),
+    def!(
+        "notifications.enabled",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Desktop notifications from the daemon (notify-send); each kind has its own toggle"
+    ),
+    def!(
+        "notifications.review_drafted",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when an agent review is drafted (verdict and comment count)"
+    ),
+    def!(
+        "notifications.review_failed",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when an agent review fails"
+    ),
+    def!(
+        "notifications.review_requested",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify about new review requests (the daemon polls every notifications.poll_secs)"
+    ),
+    def!(
+        "notifications.poll_secs",
+        Notifications,
+        Kind::Int {
+            min: 60,
+            max: 86_400
+        },
+        DefaultValue::Int(300),
+        "How often the daemon checks for new review requests, in seconds"
+    ),
+    def!(
+        "notifications.build_finished",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a build fails (and succeeds, with notifications.build_success)"
+    ),
+    def!(
+        "notifications.build_success",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Also notify when a build succeeds"
+    ),
+    def!(
+        "notifications.created",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when vett opens a pull request or creates an issue"
+    ),
+    def!(
+        "notifications.cost_cap",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify at 80% of cost.daily_cap_usd and when it is reached (once a day each)"
     ),
 ];
 

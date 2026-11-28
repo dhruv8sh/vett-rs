@@ -64,6 +64,9 @@ pub fn review_guide(selector: &str) -> String {
     format!("{}/review-guide", project(selector))
 }
 
+/// Sends one test desktop notification (`POST`), whatever the settings say.
+pub const NOTIFY_TEST: &str = "/v1/notify/test";
+
 pub const SETTINGS: &str = "/v1/settings";
 /// axum route pattern; build concrete paths with [`setting`].
 pub const SETTING: &str = "/v1/settings/{key}";

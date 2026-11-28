@@ -94,6 +94,14 @@ impl Env {
         )
         .unwrap();
         std::fs::set_permissions(&inhibit, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Never a real notification: argv goes to notify.log.
+        let notify = bin.join("notify-send");
+        std::fs::write(
+            &notify,
+            "#!/bin/sh\nprintf '%s|' \"$@\" >> \"$(dirname \"$0\")/notify.log\"\necho >> \"$(dirname \"$0\")/notify.log\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&notify, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let repo = std::fs::canonicalize(home.path()).unwrap().join("widget");
         make_repo(&repo, Some("acme/widget"));
@@ -1755,4 +1763,29 @@ fn task_priority_is_set_shown_and_sorts_the_list() {
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("docs is now low"), "{text}");
+}
+
+#[test]
+fn notify_test_goes_through_the_daemon_to_notify_send() {
+    let env = Env::new();
+    let (code, doc) = env.json(&["notify", "test"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc, json!({"sent": true, "enabled": false}));
+    let log = env.bin.join("notify.log");
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&log)
+            && text.ends_with('\n')
+        {
+            assert!(
+                text.starts_with("--app-name=vett|--urgency=normal|--expire-time=10000|"),
+                "{text}"
+            );
+            assert!(text.contains("|--|vett: test notification|"), "{text}");
+            let out = env.vett().args(["notify", "test"]).output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("notifications.enabled is off"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("notify-send was never run");
 }

@@ -1,0 +1,231 @@
+//! Desktop notifications for events (see [`crate::notify`]): gated by `notifications.enabled`
+//! and each event's own toggle (resolved for the event's project), coalesced in bursts, sent
+//! through the `Notifier` port. Also the review request poller: it remembers the requests it
+//! has seen in the `StateStore` and emits `review.requested` for new ones.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::error::CoreResult;
+use crate::event::{Event, EventKind, NewEvent};
+use crate::ids::ProjectId;
+use crate::notify::{self, Notification, Throttle, Urgency};
+use crate::ports::{Clock, Notifier, StateStore};
+use crate::services::events::EventLog;
+use crate::services::reviews::ReviewService;
+use crate::services::settings::SettingsService;
+use crate::settings;
+
+pub struct NotifyService {
+    notifier: Arc<dyn Notifier>,
+    settings: Arc<SettingsService>,
+    state: Arc<dyn StateStore>,
+    clock: Arc<dyn Clock>,
+    events: Arc<EventLog>,
+    throttle: Mutex<Throttle>,
+}
+
+/// What one poll of the review requests did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Polled {
+    /// Notifications (or their review request toggle) are off; the seen set was forgotten.
+    Off,
+    /// First poll since enabling: the requests were remembered, nothing was announced.
+    Seeded(usize),
+    /// `review.requested` was emitted for this many new requests.
+    New(usize),
+}
+
+impl NotifyService {
+    pub fn new(
+        notifier: Arc<dyn Notifier>,
+        settings: Arc<SettingsService>,
+        state: Arc<dyn StateStore>,
+        clock: Arc<dyn Clock>,
+        events: Arc<EventLog>,
+    ) -> Self {
+        Self {
+            notifier,
+            settings,
+            state,
+            clock,
+            events,
+            throttle: Mutex::new(Throttle::default()),
+        }
+    }
+
+    /// Whether `notifications.enabled` and every key of `toggles` are on for `project`.
+    pub async fn allowed(&self, project: Option<ProjectId>, toggles: &[&str]) -> bool {
+        if toggles.is_empty() {
+            return false;
+        }
+        for key in std::iter::once(&notify::ENABLED_KEY).chain(toggles) {
+            if !self.settings.flag(project, key).await.unwrap_or(false) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `apps.browser`, split; empty when it is the system default (or unusable).
+    async fn browser(&self, project: Option<ProjectId>) -> Vec<String> {
+        match self.settings.value(project, "apps.browser").await {
+            Ok(r) => r
+                .value
+                .as_str()
+                .and_then(|c| settings::split_command(c).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn send(&self, out: &[Notification]) -> usize {
+        // The adapter logs its own failures; a notification is never worth failing for.
+        out.iter()
+            .filter(|n| self.notifier.notify(n).is_ok())
+            .count()
+    }
+
+    /// Notifies about `event` when the settings allow it. Returns how many notifications
+    /// went out now (a held one goes out with [`Self::flush`]).
+    pub async fn on_event(&self, event: &Event) -> usize {
+        let Some(mut n) = notify::notification_for(event) else {
+            return 0;
+        };
+        if !self
+            .allowed(event.project, notify::toggles(event.kind))
+            .await
+        {
+            return 0;
+        }
+        n.open_with = self.browser(event.project).await;
+        let out = self
+            .throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self.clock.now(), n);
+        self.send(&out)
+    }
+
+    /// When held notifications are due.
+    pub fn due(&self) -> Option<crate::Timestamp> {
+        self.throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .due()
+    }
+
+    /// Sends what is due now; returns how many went out.
+    pub fn flush(&self) -> usize {
+        let out = self
+            .throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(self.clock.now());
+        self.send(&out)
+    }
+
+    /// One test notification, whatever the settings say.
+    pub async fn test(&self) -> CoreResult<()> {
+        let mut n = Notification::new(
+            "test",
+            "vett: test notification".to_string(),
+            "Desktop notifications work.".to_string(),
+            Urgency::Normal,
+        );
+        n.open_with = self.browser(None).await;
+        self.notifier.notify(&n)?;
+        Ok(())
+    }
+
+    /// The poll interval, `notifications.poll_secs` (at least 60 s).
+    pub async fn poll_secs(&self) -> u64 {
+        let secs = self
+            .settings
+            .int(None, notify::POLL_SECS_KEY)
+            .await
+            .unwrap_or(300);
+        u64::try_from(secs).unwrap_or(300).max(60)
+    }
+
+    /// Checks the review requests: the first poll after enabling remembers them, later
+    /// polls emit `review.requested` for each one not seen before. While notifications or
+    /// their review request toggle are off (globally), the seen set is forgotten.
+    pub async fn poll_requests(&self, reviews: &ReviewService) -> CoreResult<Polled> {
+        if !self.allowed(None, &[notify::REVIEW_REQUESTED_KEY]).await {
+            if self
+                .state
+                .get_state(notify::SEEN_REQUESTS_STATE)
+                .await?
+                .is_some()
+            {
+                self.state
+                    .put_state(notify::SEEN_REQUESTS_STATE, None)
+                    .await?;
+            }
+            return Ok(Polled::Off);
+        }
+        let listing = reviews.requests(None).await?;
+        let current: BTreeSet<String> = listing
+            .items
+            .iter()
+            .map(|(_, r)| notify::request_key(&r.repo.to_string(), r.number))
+            .collect();
+        let seen: Option<BTreeSet<String>> = self
+            .state
+            .get_state(notify::SEEN_REQUESTS_STATE)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok());
+        let fresh = notify::new_requests(seen.as_ref(), &current);
+        // Requests of repositories that failed to list stay seen.
+        let mut remember = current.clone();
+        if let Some(seen) = &seen
+            && listing.warnings.iter().any(|w| !w.board)
+        {
+            let failed: BTreeSet<String> = listing
+                .warnings
+                .iter()
+                .filter(|w| !w.board)
+                .map(|w| w.repo.to_string())
+                .collect();
+            remember.extend(
+                seen.iter()
+                    .filter(|k| k.split('#').next().is_some_and(|r| failed.contains(r)))
+                    .cloned(),
+            );
+        }
+        for (project, r) in &listing.items {
+            let key = notify::request_key(&r.repo.to_string(), r.number);
+            if !fresh.contains(&key) {
+                continue;
+            }
+            self.events
+                .emit(NewEvent {
+                    kind: EventKind::ReviewRequested,
+                    project: Some(project.id),
+                    payload: json!({
+                        "repo": r.repo.to_string(),
+                        "number": r.number,
+                        "title": r.title,
+                        "author": r.author,
+                        "url": r.url,
+                    }),
+                })
+                .await?;
+        }
+        self.state
+            .put_state(
+                notify::SEEN_REQUESTS_STATE,
+                Some(&Value::from(
+                    remember.into_iter().map(Value::from).collect::<Vec<_>>(),
+                )),
+            )
+            .await?;
+        Ok(match seen {
+            None => Polled::Seeded(current.len()),
+            Some(_) => Polled::New(fresh.len()),
+        })
+    }
+}

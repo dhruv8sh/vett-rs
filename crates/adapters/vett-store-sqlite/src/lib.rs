@@ -13,7 +13,7 @@ use vett_core::build::{BuildJob, BuildPriority, BuildState};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
-use vett_core::ports::{BuildStore, ReviewStore, Store, TaskStore};
+use vett_core::ports::{BuildStore, ReviewStore, StateStore, Store, TaskStore};
 use vett_core::project::{Project, RepoSlug};
 
 use serde_json::Value;
@@ -134,6 +134,13 @@ ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
     r"
 ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
 ALTER TABLE reviews ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
+",
+    // Small values the daemon keeps across restarts (the review requests it notified about).
+    r"
+CREATE TABLE daemon_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ",
 ];
 
@@ -997,6 +1004,44 @@ impl ReviewStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
                 .collect()
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl StateStore for SqliteStore {
+    async fn get_state(&self, key: &str) -> Result<Option<Value>, PortError> {
+        let key = key.to_string();
+        self.call(move |c| {
+            let text: Option<String> = c
+                .query_row(
+                    "SELECT value FROM daemon_state WHERE key = ?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            text.map(|t| serde_json::from_str(&t).map_err(corrupt))
+                .transpose()
+        })
+        .await
+    }
+
+    async fn put_state(&self, key: &str, value: Option<&Value>) -> Result<(), PortError> {
+        let key = key.to_string();
+        let text = value.map(Value::to_string);
+        self.call(move |c| {
+            match text {
+                Some(text) => c.execute(
+                    "INSERT INTO daemon_state (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![key, text],
+                ),
+                None => c.execute("DELETE FROM daemon_state WHERE key = ?1", [key]),
+            }
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
         })
         .await
     }

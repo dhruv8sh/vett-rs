@@ -9,6 +9,15 @@ pub struct HealthDto {
     pub pid: u32,
 }
 
+/// Answer of `POST /v1/notify/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyTestDto {
+    /// Whether it was handed to the desktop (`false` never happens; failures are errors).
+    pub sent: bool,
+    /// `notifications.enabled`: whether events notify at all.
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusDto {
     pub version: String,
@@ -940,7 +949,14 @@ pub struct ItemUpdateDto {
 }
 
 /// Sections of [`SettingDto::section`], in display order.
-pub const SETTING_SECTIONS: &[&str] = &["context", "agents", "apps", "toggles", "reviews"];
+pub const SETTING_SECTIONS: &[&str] = &[
+    "context",
+    "agents",
+    "apps",
+    "toggles",
+    "reviews",
+    "notifications",
+];
 /// Where a setting's value came from, as [`SettingDto::source`] spells it.
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
 

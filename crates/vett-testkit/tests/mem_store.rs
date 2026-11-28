@@ -22,3 +22,8 @@ async fn mem_store_satisfies_build_store_contract() {
 async fn mem_store_satisfies_review_store_contract() {
     vett_testkit::contract::review_store_contract(|| Arc::new(MemStore::default())).await;
 }
+
+#[tokio::test]
+async fn mem_store_satisfies_state_store_contract() {
+    vett_testkit::contract::state_store_contract(|| Arc::new(MemStore::default())).await;
+}

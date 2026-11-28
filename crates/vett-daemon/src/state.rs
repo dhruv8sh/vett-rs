@@ -8,8 +8,8 @@ use tokio::sync::{broadcast, watch};
 use vett_core::Timestamp;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, ReviewStore, SleepInhibitor, Store, SystemLoad,
-    TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, Forge, IdGen, Notifier, ReviewStore, SleepInhibitor,
+    StateStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
@@ -18,6 +18,7 @@ use vett_core::services::builds::{BuildService, Pumped};
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
+use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::projects::ProjectService;
 use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
@@ -45,6 +46,10 @@ pub struct Ports {
     pub ids: Arc<dyn IdGen>,
     /// Keeps the machine awake per `power.keep_awake`.
     pub inhibitor: Arc<dyn SleepInhibitor>,
+    /// Desktop notifications per `notifications.*`.
+    pub notifier: Arc<dyn Notifier>,
+    /// What the daemon remembers across restarts (seen review requests, ...).
+    pub state: Arc<dyn StateStore>,
 }
 
 pub struct Inner {
@@ -59,6 +64,7 @@ pub struct Inner {
     pub reviews: Arc<ReviewService>,
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
+    pub notify: Arc<NotifyService>,
     pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
@@ -136,6 +142,20 @@ fn keep_awake_service(
         ports.clock.clone(),
         events.clone(),
         vett_core::power::RELEASE_DEBOUNCE,
+    ))
+}
+
+fn notify_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    events: &Arc<EventLog>,
+) -> Arc<NotifyService> {
+    Arc::new(NotifyService::new(
+        ports.notifier.clone(),
+        settings.clone(),
+        ports.state.clone(),
+        ports.clock.clone(),
+        events.clone(),
     ))
 }
 
@@ -221,6 +241,7 @@ impl AppState {
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);
+        let notify = notify_service(&ports, &settings, &events);
 
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
@@ -235,6 +256,7 @@ impl AppState {
             reviews,
             settings,
             keep_awake,
+            notify,
             agent: ports.agent,
             events,
             bus,
@@ -404,6 +426,59 @@ impl AppState {
                 tokio::select! {
                     () = &mut stopping => break,
                     _ = tick.tick() => state.tick_keep_awake().await,
+                }
+            }
+        });
+    }
+
+    /// Turns events into desktop notifications (sending coalesced ones when due) and polls
+    /// for new review requests every `notifications.poll_secs`, until shutdown starts.
+    pub fn start_notifications(&self) {
+        let state = self.clone();
+        let mut rx = self.bus.subscribe();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                let flush_in = state.notify.due().map(|at| {
+                    let left = at.duration_since(state.clock.now());
+                    Duration::try_from(left).unwrap_or(Duration::ZERO)
+                });
+                let flush = async {
+                    match flush_in {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = flush => {
+                        state.notify.flush();
+                    }
+                    got = rx.recv() => match got {
+                        Ok(event) => {
+                            state.notify.on_event(&event).await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(n, "notifications skipped lagging events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                if let Err(e) = state.notify.poll_requests(&state.reviews).await {
+                    tracing::debug!(%e, "polling review requests failed");
+                }
+                let wait = Duration::from_secs(state.notify.poll_secs().await);
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
         });

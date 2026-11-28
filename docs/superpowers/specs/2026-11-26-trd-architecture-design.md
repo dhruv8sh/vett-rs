@@ -146,7 +146,8 @@ Each port is a trait in `vett-core::ports`, has a fake in `vett-testkit`, and ha
 | `Forge` | list/search issues and PRs with filters, get issue/PR, PR diff and files, set assignees, labels, comments, close, set draft/ready, post review (verdict + inline comments), list repo collaborators, list GitHub Project board items. |
 | `Vcs` | discover repo (root, remote, default branch), create/remove/list worktrees, create branches, diff/changed files since base, trial merge into a scratch worktree, fetch PR head. |
 | `BuildRunner` | `run(BuildSpec) -> BuildHandle` (output stream + exit), `fetch_artifacts(handle, paths)`. Implementations: local and SSH. |
-| `Notifier` | `deliver(Notification, Channel)`. |
+| `Notifier` | `notify(Notification { title, body, urgency, action_url?, tag, open_with })`, never blocking (§14). |
+| `StateStore` | `get_state(key)` / `put_state(key, value?)`: small JSON values the daemon keeps across restarts (the seen review requests, the cost cap warnings). |
 | `Store` | repositories per aggregate plus `append_event` / `events_since(seq, filter)`; single-writer transactions. |
 | `ScriptEngine` | load and validate a workflow, `run(WorkflowRun, HostApi) -> outcome`; `HostApi` is the core-side facade that Lua calls into. |
 | `EnvManager` | ensure tools (`mise install`), resolve env (`mise env --json`), write worktree-local env and tasks, run task, render config templates. |
@@ -242,7 +243,7 @@ The event kinds are dotted names: `session.started|progress|waiting_input|stuck|
 
 These run in the daemon. Each interval is configurable, and each poller backs off on `RateLimited`.
 
-- **Review requests:** every 5 min, `gh search prs --review-requested=@me --state=open` → `github.pr.review_requested` (once per PR + head SHA).
+- **Review requests (implemented):** every `notifications.poll_secs` (default 5 min) while review request notifications are on → `review.requested` once per PR, remembered across restarts (§14).
 - **My PRs:** every 5 min, `gh search prs --author=@me --state=open` with checks and review decision → `github.pr.checks_failed`, `github.pr.changes_requested`, `github.pr.merged` (edge-triggered: emitted on transition only).
 - **Issues:** every 10 min per project, assigned-to-me and newly opened → `github.issue.assigned`, `github.issue.opened`. Only polled for projects where an enabled trigger subscribes to them.
 - **GitHub Project boards:** every 10 min, for configured boards.
@@ -524,6 +525,26 @@ excludes = ["target/", "node_modules/", ".venv/"]
 
 ## 14. Notifications
 
+**Implemented (desktop only).** The daemon turns events into desktop notifications when `notifications.enabled` (default off) and the event's own toggle are on, each resolved for the event's project (project → global → default), so a project can mute its own:
+
+| Event | Toggle (default on unless noted) | Title / body |
+|---|---|---|
+| `review.drafted` | `notifications.review_drafted` | `vett: review drafted — owner/repo#N` / verdict and included comment count; the action opens the PR |
+| `review.failed` | `notifications.review_failed` | the PR / the first line of the reason |
+| `review.requested` | `notifications.review_requested` | the PR / its title and author |
+| `build.failed` (`build.succeeded` too with `notifications.build_success`, default off) | `notifications.build_finished` | the command / exit status or reason |
+| `pr.created`, `issue.created` | `notifications.created` | the item / its title |
+| `cost.cap` | `notifications.cost_cap` | 80% of `cost.daily_cap_usd`, or reached (§14a) |
+
+- **Pure model** (`vett-core::notify`): the text of each event, the toggles, and the `Throttle`: up to 3 notifications within 10 s go out at once; later ones are held and go out as one summary when the window ends (`vett: 5 reviews drafted`, or `vett: 5 notifications` with counts per kind; a single held one goes out as itself). Time comes from the `Clock`, so tests use a fake clock. Only `http(s)` URLs become actions.
+- **Service** (`NotifyService`): a daemon task subscribes to the event bus and calls `on_event`, sleeping until held notifications are due to `flush` them.
+- **Review request poller:** a second daemon task calls `NotifyService::poll_requests` at start and then every `notifications.poll_secs` (default 300, min 60). It lists the review requests of every project and keeps the set of `owner/repo#N` it has seen in the `StateStore` (`daemon_state`, migration 9), so a restart never re-announces. The first poll after enabling (no set stored) only seeds it; later polls emit `review.requested` for each new key, which notifies like any event. Requests of a repository that failed to list stay remembered. While notifications or `notifications.review_requested` are off globally the set is forgotten, so enabling again seeds again.
+- **Adapter** (`vett-system::notify`): `notify-send --app-name=vett --urgency=U --expire-time=MS [--category=vett.<tag>] [--action=open=Open --wait] -- TITLE BODY` as an argument vector, spawned and waited on by a thread of its own (the caller never blocks) and killed after 300 s. When it prints `open` (the action was clicked) the URL is opened with `apps.browser` (split like a shell would, URL last), else `xdg-open`. Without `notify-send` a no-op notifier warns once; there is no D-Bus dependency.
+- **Surfaces:** the TUI Settings tab has a Notifications section with these keys; `vett notify test` (`POST /v1/notify/test`, `{sent, enabled}`) sends one test notification through the daemon whatever the settings say.
+- **Tests** never show a real notification: the daemon and CLI tests use a `FakeNotifier`, the e2e tests a fake `notify-send` on `PATH` that records its argv, and the adapter tests fake `notify-send` and browser scripts.
+
+**Later (design, not implemented):**
+
 ```toml
 [notify.channels.desktop]   kind = "desktop"
 [notify.channels.phone]     kind = "ntfy"; url = "https://ntfy.sh"; topic_env = "VETT_NTFY_TOPIC"
@@ -682,6 +703,9 @@ User-editable settings resolve **project → global → system default**, and ev
 | `confirm.bulk` | bool | on |
 | `power.keep_awake` | enum | `while_busy` (`off`, `while_busy`, `always`; §6.4a) |
 | `notifications.enabled` | bool | off |
+| `notifications.{review_drafted,review_failed,review_requested,build_finished,created,cost_cap}` | bool | on |
+| `notifications.build_success` | bool | off |
+| `notifications.poll_secs` | 60–86400 | 300 |
 | `review.allow_stale_post` | bool | off |
 | `review.max_comments` | 1–200 | 30 |
 
@@ -693,7 +717,8 @@ User-editable settings resolve **project → global → system default**, and ev
 - `review.max_comments` is enforced by the agent adapter: the most severe comments are kept inline, the rest are listed in the summary (like comments outside the diff). The verdict policy is fixed and not a setting.
 - `review.allow_stale_post` lets a post go through on a moved head without `--allow-stale`. `confirm.bulk` off skips the TUI's bulk post confirmation; the bypassPermissions confirmation is never configurable. `open_in_browser.after_review_post` opens a posted review's PR (bulk: one question for all, on a terminal only).
 - `context.pr_create` and `context.issue_create` are the PR/issue writer's guidance (a system-prompt file); `open_in_browser.on_create_pr` and `on_create_issue` open what was created (CLI and TUI).
-- Other `context.*` actions and `notifications.enabled` are stored and editable only, for the features that will read them.
+- `notifications.*` are read by the daemon for every event (§14).
+- Other `context.*` actions are stored and editable only, for the features that will read them.
 
 ## 19. Error handling
 

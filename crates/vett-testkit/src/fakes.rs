@@ -91,6 +91,27 @@ pub struct MemStore {
     builds: Mutex<Vec<BuildJob>>,
     reviews: Mutex<Vec<ReviewRun>>,
     settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
+    state: Mutex<BTreeMap<String, Value>>,
+}
+
+#[async_trait]
+impl vett_core::ports::StateStore for MemStore {
+    async fn get_state(&self, key: &str) -> Result<Option<Value>, PortError> {
+        Ok(self.state.lock().unwrap().get(key).cloned())
+    }
+
+    async fn put_state(&self, key: &str, value: Option<&Value>) -> Result<(), PortError> {
+        let mut state = self.state.lock().unwrap();
+        match value {
+            Some(v) => {
+                state.insert(key.to_string(), v.clone());
+            }
+            None => {
+                state.remove(key);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1909,5 +1930,34 @@ impl SleepInhibitor for FakeInhibitor {
         }
         self.log.lock().unwrap().push(format!("acquire {reason}"));
         Ok(Box::new(FakeGuard(Some(self.log.clone()))))
+    }
+}
+
+/// Records notifications instead of showing them. Fails while `fail` is set.
+#[derive(Default)]
+pub struct FakeNotifier {
+    sent: Mutex<Vec<vett_core::notify::Notification>>,
+    pub fail: std::sync::atomic::AtomicBool,
+}
+
+impl FakeNotifier {
+    /// Every notification sent, in order.
+    pub fn sent(&self) -> Vec<vett_core::notify::Notification> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// The titles sent, in order.
+    pub fn titles(&self) -> Vec<String> {
+        self.sent().into_iter().map(|n| n.title).collect()
+    }
+}
+
+impl vett_core::ports::Notifier for FakeNotifier {
+    fn notify(&self, notification: &vett_core::notify::Notification) -> Result<(), PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Missing, "no notifier here"));
+        }
+        self.sent.lock().unwrap().push(notification.clone());
+        Ok(())
     }
 }

@@ -36,6 +36,7 @@ pub fn app(state: AppState) -> Router {
             routes::REVIEW_GUIDE,
             put(reviews::set_guide).delete(reviews::forget_guide),
         )
+        .route(routes::NOTIFY_TEST, post(system::notify_test))
         .route(routes::SETTINGS, get(settings::list))
         .route(routes::SETTING, put(settings::set).delete(settings::unset))
         .route(routes::FORGE_PRS, get(forge::prs))

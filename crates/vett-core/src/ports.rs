@@ -365,3 +365,19 @@ pub trait InhibitGuard: Send {
     /// Lets go of the inhibitor.
     fn release(self: Box<Self>) {}
 }
+
+/// Shows desktop notifications.
+pub trait Notifier: Send + Sync {
+    /// Shows `notification` without waiting for it (a click on its action opens
+    /// `action_url`). Never blocks the caller.
+    fn notify(&self, notification: &crate::notify::Notification) -> Result<(), PortError>;
+}
+
+/// Small named values the daemon keeps across restarts (e.g. the review requests it has
+/// already notified about).
+#[async_trait]
+pub trait StateStore: Send + Sync {
+    async fn get_state(&self, key: &str) -> Result<Option<Value>, PortError>;
+    /// Stores `value` under `key`, replacing any earlier one; `None` removes it.
+    async fn put_state(&self, key: &str, value: Option<&Value>) -> Result<(), PortError>;
+}

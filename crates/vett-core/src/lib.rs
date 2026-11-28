@@ -7,6 +7,7 @@ pub mod error;
 pub mod event;
 pub mod forge;
 pub mod ids;
+pub mod notify;
 pub mod ports;
 pub mod power;
 pub mod project;
