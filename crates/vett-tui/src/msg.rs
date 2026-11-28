@@ -70,6 +70,9 @@ impl Resource {
             // longer gap, and the Reviews view shows run states from `Reviews` meanwhile.
             "review" => &[Self::Reviews, Self::Status, Self::ReviewRequests],
             "task" | "worktree" => &[Self::Tasks],
+            // `pr.created` records the number on the task; `issue.created` adds to milestones.
+            "pr" => &[Self::Tasks, Self::MyPrs],
+            "issue" => &[Self::Milestones],
             // A milestone or label change: PR rows and milestone counts show it.
             "forge" => &[Self::MyPrs, Self::ReviewRequests, Self::Milestones],
             "project" | "daemon" => &Self::ALL,
@@ -276,5 +279,10 @@ pub enum Msg {
     Edited {
         target: EditTarget,
         result: Result<String, String>,
+    },
+    /// The answer to an `Effect::Author` of form `session`.
+    Author {
+        session: u64,
+        reply: crate::views::author::AuthorReply,
     },
 }

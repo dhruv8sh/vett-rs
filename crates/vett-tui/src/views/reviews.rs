@@ -56,6 +56,10 @@ pub const EDITOR_KEYS: &[(&str, &str)] = &[
     ("space", "include / exclude the comment"),
     ("e", "edit the comment in $EDITOR"),
     ("S", "edit the summary in $EDITOR"),
+    (
+        "i",
+        "open an issue from the comment (as saved; the agent drafts it)",
+    ),
     ("v", "next verdict"),
     ("w", "save the draft"),
     ("p", "post (saves first, then asks)"),
@@ -685,6 +689,18 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             return Some(Vec::new());
         }
         KeyCode::Char('o') => return Some(vec![Effect::OpenUrl(ed.url.clone())]),
+        KeyCode::Char('i') => {
+            let Some(i) = ed.selected() else {
+                app.info("no comment to turn into an issue");
+                return Some(Vec::new());
+            };
+            let source = vett_api::ReviewFindingRef {
+                review: ed.id.clone(),
+                comment: i + 1,
+            };
+            let repo = ed.repo.clone();
+            return Some(super::author::open_issue(app, &repo, None, Some(source)));
+        }
         KeyCode::Char('P') => {
             // The bulk post sends stored drafts only: this one's unsaved edits would be lost.
             app.info("P posts several reviews from the runs pane: save (w), then esc back");
@@ -1513,6 +1529,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
             review_id, session, ..
         }
         | EditTarget::ReviewSummary { review_id, session } => (review_id, *session),
+        EditTarget::AuthorBody { .. } => return Vec::new(),
     };
     let Some(ed) = app.reviews.editor.as_mut().filter(|e| {
         &e.id == review_id && e.session == session && e.state == "drafted" && e.busy.is_none()
@@ -1532,6 +1549,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
                 app.info("comment edited (unsaved: w saves)");
             }
         }
+        EditTarget::AuthorBody { .. } => {}
         EditTarget::ReviewSummary { .. } => {
             if ed.draft.summary != text {
                 ed.draft.summary = text;
@@ -2443,6 +2461,26 @@ mod tests {
         let screen = render(&app, 120, 30);
         assert!(screen.contains("verdict ✔ approve"), "{screen}");
         assert!(!screen.contains("press v"), "{screen}");
+    }
+
+    #[test]
+    fn i_drafts_an_issue_from_the_highlighted_comment() {
+        let mut app = in_editor();
+        let id = editor(&app).id.clone();
+        let repo = editor(&app).repo.clone();
+        let fx = update(&mut app, key('i'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::Author {
+                    call: crate::views::author::AuthorCall::DraftIssue(r),
+                    ..
+                } if r.from_review == Some(vett_api::ReviewFindingRef { review: id.clone(), comment: 1 })
+                    && r.project.as_deref() == Some(repo.as_str())
+            )),
+            "{fx:?}"
+        );
+        assert!(matches!(app.modal, Some(crate::app::Modal::Author(_))));
     }
 
     #[test]

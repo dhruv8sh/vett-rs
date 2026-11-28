@@ -23,6 +23,7 @@ use crate::effect::Effect;
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::terminal::TerminalGuard;
 use crate::ui;
+use crate::views::author::{AuthorCall, AuthorReply};
 
 const TICK: Duration = Duration::from_millis(250);
 const SSE_FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -216,6 +217,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         }
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
         Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
+        Effect::Author { .. } => "a pull request or issue call",
     }
 }
 
@@ -305,6 +307,10 @@ async fn execute(
                 what: format!("cannot open {url}"),
                 error: ErrorBody::new(ErrorCode::Unavailable, error),
             },
+        },
+        Effect::Author { session, call } => Msg::Author {
+            session,
+            reply: author(client, call).await,
         },
         terminal @ (Effect::Suspend { .. } | Effect::Edit { .. }) => Msg::Failed {
             what: format!("internal: {terminal:?}"),
@@ -808,5 +814,48 @@ async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(SSE_MAX_BACKOFF);
+    }
+}
+
+/// Runs an [`Effect::Author`] call.
+async fn author(client: &Client, call: AuthorCall) -> AuthorReply {
+    let body = |e: ClientError| e.body();
+    match call {
+        AuthorCall::DraftPr { task, project, req } => AuthorReply::PrDrafted(
+            client
+                .pr_draft(&task, Some(&project), &req)
+                .await
+                .map(Box::new)
+                .map_err(body),
+        ),
+        AuthorCall::CreatePr { task, project, req } => AuthorReply::PrCreated(
+            client
+                .create_pr(&task, Some(&project), &req)
+                .await
+                .map(Box::new)
+                .map_err(body),
+        ),
+        AuthorCall::DraftIssue(req) => {
+            AuthorReply::IssueDrafted(client.issue_draft(&req).await.map(Box::new).map_err(body))
+        }
+        AuthorCall::CreateIssue(req) => {
+            AuthorReply::IssueCreated(client.create_issue(&req).await.map(Box::new).map_err(body))
+        }
+        AuthorCall::Choices { repo } => {
+            let params = ForgeMetaParams {
+                repo: Some(repo.clone()),
+                ..ForgeMetaParams::default()
+            };
+            let (milestones, labels, board) = tokio::join!(
+                client.milestones(&params),
+                client.labels(&params),
+                client.board(&repo),
+            );
+            AuthorReply::Choices {
+                milestones: milestones.map(|l| l.items).map_err(body),
+                labels: labels.map(|l| l.items).map_err(body),
+                board: board.map_err(body),
+            }
+        }
     }
 }

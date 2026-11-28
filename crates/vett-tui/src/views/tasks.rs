@@ -21,6 +21,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("l", "launch claude for the task in a new terminal window"),
     ("n", "new task (then launch, optionally)"),
     (
+        "p",
+        "open the task's pull request (the agent drafts it; asks before pushing)",
+    ),
+    (
         "  space",
         "in the new task form's base: default branch / auto (the agent picks) / a branch",
     ),
@@ -50,6 +54,19 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 .map(|i| tasks[i].clone());
             if let Some(task) = task {
                 return Some(super::launch::open(app, &task));
+            }
+            app.error("no task selected");
+            Some(Vec::new())
+        }
+        KeyCode::Char('p') => {
+            let tasks = visible(app);
+            let task = app
+                .tasks
+                .sel
+                .selected(tasks.len())
+                .map(|i| tasks[i].clone());
+            if let Some(task) = task {
+                return Some(super::author::open_pr(app, &task));
             }
             app.error("no task selected");
             Some(Vec::new())

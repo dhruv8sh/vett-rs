@@ -28,6 +28,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("m", "set the selected PR's milestone (asks first)"),
     ("L", "add / remove the selected PR's labels (asks first)"),
+    ("I", "new issue in the selected PR's repository"),
 ];
 
 #[derive(Debug, Default)]
@@ -156,6 +157,13 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('L') => {
             let item = selected_item(app);
             Some(item_edit::pick_labels(app, item))
+        }
+        KeyCode::Char('I') => {
+            let Some(item) = selected_item(app) else {
+                app.info("no PR selected: its repository gets the issue");
+                return Some(Vec::new());
+            };
+            Some(super::author::open_issue(app, &item.repo, None, None))
         }
         _ => None,
     }

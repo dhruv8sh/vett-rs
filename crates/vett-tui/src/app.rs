@@ -16,7 +16,7 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
-    self, builds, item_edit, launch, milestones, new_task, prs, reviews, settings, tasks,
+    self, author, builds, item_edit, launch, milestones, new_task, prs, reviews, settings, tasks,
 };
 use crate::widgets::{
     ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
@@ -219,6 +219,8 @@ pub enum Modal {
     Launch(Box<launch::LaunchForm>),
     /// The new task form (`n` in Tasks).
     NewTask(new_task::NewTaskForm),
+    /// A pull request or issue being written (`p` in Tasks, `I`, `i` in a review draft).
+    Author(Box<author::AuthorForm>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +258,8 @@ pub struct App {
     /// The status line said the board Status is unavailable; not repeated until a list
     /// loads with it again.
     pub board_warned: bool,
+    /// The last author form's session (answers for older forms are dropped).
+    pub author_seq: u64,
 }
 
 impl App {
@@ -280,6 +284,7 @@ impl App {
             hits: HitMap::default(),
             last_click: None,
             board_warned: false,
+            author_seq: 0,
         }
     }
 
@@ -476,6 +481,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+        Msg::Author { session, reply } => author::on_reply(app, session, reply),
         Msg::Edited { target, result } => match result {
             Ok(text) => views::on_edited(app, &target, &text),
             Err(e) => {
@@ -735,6 +741,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Modal::LabelPicker { item, picker } => item_edit::label_picker_key(app, item, picker, key),
         Modal::Launch(form) => launch::key(app, form, key),
         Modal::NewTask(form) => new_task::key(app, form, key),
+        Modal::Author(form) => author::key(app, form, key),
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -858,7 +865,7 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
             Some(Modal::LabelPicker { picker, .. }) => picker.nav(nav),
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
-            Some(Modal::NewTask(_)) | None => {}
+            Some(Modal::NewTask(_) | Modal::Author(_)) | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
     }

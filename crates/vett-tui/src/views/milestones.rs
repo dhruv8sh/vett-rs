@@ -44,6 +44,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("m", "items: set the milestone (asks first)"),
     ("L", "items: add / remove labels (asks first)"),
+    (
+        "I",
+        "new issue in the milestone (the agent drafts it; asks first)",
+    ),
     ("esc", "items: back to the milestones"),
     (
         "status",
@@ -282,6 +286,19 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 .map(|i| list[i].url.clone());
             Some(open_url(app, url))
         }
+        KeyCode::Char('I') => {
+            let list = listed(app);
+            let m = app
+                .milestones
+                .sel
+                .selected(list.len())
+                .map(|i| (list[i].repo.clone(), list[i].title.clone()));
+            let Some((repo, title)) = m else {
+                app.info("no milestone selected");
+                return Some(Vec::new());
+            };
+            Some(super::author::open_issue(app, &repo, Some(title), None))
+        }
         KeyCode::Char('l') => {
             app.info("open a milestone (enter) and select an issue to launch it");
             Some(Vec::new())
@@ -296,6 +313,10 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Esc | KeyCode::Backspace => {
             app.milestones.open = None;
             Some(Vec::new())
+        }
+        KeyCode::Char('I') => {
+            let (repo, title) = (open.repo.clone(), open.title.clone());
+            Some(super::author::open_issue(app, &repo, Some(title), None))
         }
         KeyCode::Char('o') | KeyCode::Enter => {
             let url = open.selected().map(|r| r.url().to_string());
@@ -402,7 +423,7 @@ fn issue_tasks<'a>(app: &'a App, repo: &str, number: u64) -> Vec<&'a TaskDto> {
 
 /// `l` on an issue: the new task form, prefilled, or, when the issue already has a task,
 /// a question: launch that one, or create a new one anyway.
-fn launch_issue(app: &mut App, repo: &str, issue: &ForgeItemDto) -> Vec<Effect> {
+pub fn launch_issue(app: &mut App, repo: &str, issue: &ForgeItemDto) -> Vec<Effect> {
     let prompt = issue_prompt(repo, issue);
     let existing: Vec<TaskDto> = issue_tasks(app, repo, issue.number)
         .into_iter()
@@ -762,6 +783,33 @@ mod tests {
         assert!(fx.contains(&Effect::Fetch(Resource::Milestones)), "{fx:?}");
         update(&mut app, Msg::Loaded(Loaded::Milestones(milestones())));
         app
+    }
+
+    #[test]
+    fn capital_i_opens_an_issue_in_the_highlighted_milestone() {
+        let mut app = on_milestones();
+        let fx = update(&mut app, key('I'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::Author {
+                    call: crate::views::author::AuthorCall::Choices { repo },
+                    ..
+                } if repo == "o/a"
+            )),
+            "{fx:?}"
+        );
+        let Some(crate::app::Modal::Author(form)) = &app.modal else {
+            panic!("{:?}", app.modal);
+        };
+        assert!(matches!(
+            &form.kind,
+            crate::views::author::Kind::Issue {
+                milestone: Some(_),
+                ..
+            }
+        ));
+        assert!(render(&app, 100, 20).contains("Describe it roughly"));
     }
 
     fn with_items() -> App {

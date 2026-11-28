@@ -8,6 +8,7 @@
 //! - `nav`: cursor movement (j/k/g/G/arrows),
 //! - `draw`.
 
+pub mod author;
 pub mod builds;
 pub mod dashboard;
 pub mod item_edit;
@@ -235,6 +236,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
         EditTarget::ReviewComment { .. } | EditTarget::ReviewSummary { .. } => {
             reviews::on_edited(app, target, text)
         }
+        EditTarget::AuthorBody { session } => author::on_edited(app, *session, text),
     }
 }
 

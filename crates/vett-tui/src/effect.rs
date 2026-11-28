@@ -131,6 +131,11 @@ pub enum Effect {
         suffix: String,
         target: EditTarget,
     },
+    /// A pull request or issue call of author form `session`; answered with `Msg::Author`.
+    Author {
+        session: u64,
+        call: crate::views::author::AuthorCall,
+    },
 }
 
 /// A Claude Code session to open for a task.
@@ -191,4 +196,6 @@ pub enum EditTarget {
     },
     /// The summary of the draft of `review_id`, in draft editor session `session`.
     ReviewSummary { review_id: String, session: u64 },
+    /// The body in author form `session` (a pull request or issue being written).
+    AuthorBody { session: u64 },
 }
