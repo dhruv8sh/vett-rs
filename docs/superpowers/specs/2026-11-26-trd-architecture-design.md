@@ -145,6 +145,7 @@ Each port is a trait in `vett-core::ports`, has a fake in `vett-testkit`, and ha
 | `EnvManager` | ensure tools (`mise install`), resolve env (`mise env --json`), write worktree-local env and tasks, run task, render config templates. |
 | `Sandbox` | `wrap(Command) -> Command`; noop in v1. |
 | `Clock`, `IdGen`, `SystemLoad` | time; UUIDv7; load average, CPU count, available memory. |
+| `SleepInhibitor` | `acquire(reason) -> InhibitGuard`; releasing or dropping the guard lets the machine sleep again (§6.4a). |
 
 Every adapter maps its failures into `PortError { kind, message, hint }`, where `kind` is one of `NotFound`, `Missing` (required tool not installed), `Unavailable` (host unreachable or timed out), `Auth`, `Conflict`, `Invalid`, `RateLimited`, `Internal`. `hint` is user-facing (e.g. "run `gh auth login`").
 
@@ -210,6 +211,15 @@ The OpenAPI document is served at `/v1/openapi.json` and `vett api schema` print
   - Priority classes: `interactive` (a human waiting) > `workflow` > `background` (conflict checks). FIFO within a class.
   - Remote builds bypass the local queue and use a per-host limit `remote.<name>.max_concurrent`.
 - **Agent builds go through the queue.** In v1 no PATH shims are installed, so `cargo`/`justrust`/`npm run build`… run directly when an agent calls them itself. Instead, the system addendum instructs agents to run builds and tests with `vett build run -- <cmd>` or the MCP tool `run_build`, which queue through the lock. Transparent PATH shims for configured build commands are a later option.
+
+### 6.4a Keeping the machine awake (`power.keep_awake`)
+
+- **Modes:** `off`, `while_busy` (default), `always`; a global setting in the Toggles section.
+- **Busy work:** running and queued reviews, running and queued builds, and agent helper calls in flight (base advice, pull request and issue drafts, counted with a `BusyToken` held for the length of the route). The daemon samples the counts once a second and hands them to `KeepAwakeService::tick`.
+- **State machine** (`vett-core::power::KeepAwake`, pure, fake clock in tests): `while_busy` takes one inhibitor when the busy count rises above 0 and releases it after the count has stayed at 0 for 10 s (`RELEASE_DEBOUNCE`); `always` holds it while the daemon runs; `off` releases at once. A failed acquire is reported once per mode and not retried until the mode changes. Shutdown keeps it until builds and reviews have stopped, then releases.
+- **Adapter** (`vett-system::inhibit`): on Linux, `systemd-inhibit --what=sleep:idle --who=vett --why=<reason> --mode=block cat` in its own process group; logind holds the inhibitor while it runs. Release closes its stdin and signals the group. `cat` on a pipe instead of `sleep infinity` means a daemon that dies without releasing still drops the inhibitor (the pipe closes). Without `systemd-inhibit`, or off Linux, a no-op inhibitor warns once. Direct logind D-Bus (`zbus`) was not used: it is a large new dependency tree for the same logind inhibitor.
+- **Desktops:** anything that honours logind idle inhibitors stays awake. Hyprland's `hypridle` does unless `ignore_dbus_inhibit = true` (default false). There is no Wayland idle-inhibit protocol code.
+- **Visibility:** `GET /v1/status` has `keep_awake: {mode, active, reason}`; a `power.keep_awake` event is emitted when it is taken or released or the mode changes. The TUI status line shows `☕` while active, the dashboard summary shows the reason, `vett status` prints an `awake` line.
 
 ### 6.5 Event bus
 
@@ -663,6 +673,7 @@ User-editable settings resolve **project → global → system default**, and ev
 | `open_in_browser.{on_create_issue,on_create_pr,after_review_post}` | bool | off |
 | `refresh.forge_secs` / `refresh.reviews_secs` | 5–3600 / 2–3600 | 30 / 10 |
 | `confirm.bulk` | bool | on |
+| `power.keep_awake` | enum | `while_busy` (`off`, `while_busy`, `always`; §6.4a) |
 | `notifications.enabled` | bool | off |
 | `review.allow_stale_post` | bool | off |
 | `review.max_comments` | 1–200 | 30 |
