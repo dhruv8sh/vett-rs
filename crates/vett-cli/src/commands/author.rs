@@ -242,7 +242,8 @@ async fn create_issue(ctx: &Ctx, args: IssueCreateArgs) -> CmdResult {
     if ask {
         let mut extra = describe(args.milestone.as_deref(), &args.labels);
         if let Some(s) = &args.status {
-            extra.push_str(&format!(" status {s}"));
+            extra.push_str(" status ");
+            extra.push_str(s);
         }
         eprintln!("{}: {extra}\n\n{title}\n\n{body}\n", draft.repo);
         if !confirm("Create this issue?") {

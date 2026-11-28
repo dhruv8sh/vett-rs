@@ -96,6 +96,7 @@ pub struct IssueBrief {
 
 /// What a draft is asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // one per draft, moved once
 pub enum DraftRequest {
     PullRequest(PrContext),
     Issue(IssueBrief),
@@ -141,11 +142,17 @@ pub fn pick_pr_template(files: &[RepoFile]) -> Option<RepoFile> {
         .filter(usable)
         .filter(|f| {
             let lower = f.path.to_ascii_lowercase();
-            lower.starts_with(&dir) && lower.ends_with(".md") && !lower[dir.len()..].contains('/')
+            lower.starts_with(&dir) && is_md(&lower) && !lower[dir.len()..].contains('/')
         })
         .collect();
     in_dir.sort_by(|a, b| a.path.cmp(&b.path));
     in_dir.first().map(|f| (*f).clone())
+}
+
+fn is_md(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 /// The issue templates among `files`: `.md` files directly in [`ISSUE_TEMPLATE_DIR`],
@@ -156,7 +163,7 @@ pub fn issue_templates(files: &[RepoFile]) -> Vec<RepoFile> {
         .iter()
         .filter(|f| {
             let lower = f.path.to_ascii_lowercase();
-            lower.starts_with(&dir) && lower.ends_with(".md") && !lower[dir.len()..].contains('/')
+            lower.starts_with(&dir) && is_md(&lower) && !lower[dir.len()..].contains('/')
         })
         .filter(|f| !f.content.trim().is_empty())
         .cloned()
@@ -240,7 +247,7 @@ pub fn closes(body: &str, number: u64) -> bool {
 /// An agent's draft made safe to show and send: a clean one-line title, a clean body, and,
 /// for a pull request that closes an issue, `Closes #N` at the end unless it already says
 /// so. `Invalid` when the title is empty.
-pub fn clean_draft(raw: Draft, closes_issue: Option<u64>) -> CoreResult<Draft> {
+pub fn clean_draft(raw: &Draft, closes_issue: Option<u64>) -> CoreResult<Draft> {
     let title = clean_title(&raw.title).map_err(|_| {
         invalid(
             "the agent wrote no title",
@@ -254,7 +261,8 @@ pub fn clean_draft(raw: Draft, closes_issue: Option<u64>) -> CoreResult<Draft> {
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        body.push_str(&format!("Closes #{n}"));
+        body.push_str("Closes #");
+        body.push_str(&n.to_string());
     }
     Ok(Draft { title, body })
 }
@@ -358,7 +366,7 @@ mod tests {
     #[test]
     fn a_draft_is_cleaned_and_closes_its_issue_once() {
         let d = clean_draft(
-            Draft {
+            &Draft {
                 title: "Fix\u{202e} the\nlogin \u{1b}[31m".into(),
                 body: "\r\nBody\u{200b} text\r\n\r\n".into(),
             },
@@ -368,7 +376,7 @@ mod tests {
         assert_eq!(d.title, "Fix the login [31m");
         assert_eq!(d.body, "Body text\n\nCloses #42");
         let d = clean_draft(
-            Draft {
+            &Draft {
                 title: "t".into(),
                 body: "This fixes #42.".into(),
             },
@@ -377,7 +385,7 @@ mod tests {
         .unwrap();
         assert_eq!(d.body, "This fixes #42.");
         let d = clean_draft(
-            Draft {
+            &Draft {
                 title: "t".into(),
                 body: "Fixes #421".into(),
             },
@@ -386,7 +394,7 @@ mod tests {
         .unwrap();
         assert!(d.body.ends_with("Closes #42"), "{}", d.body);
         let d = clean_draft(
-            Draft {
+            &Draft {
                 title: "t".into(),
                 body: String::new(),
             },
@@ -396,7 +404,7 @@ mod tests {
         assert_eq!(d.body, "Closes #3");
         assert!(
             clean_draft(
-                Draft {
+                &Draft {
                     title: " \u{200b}\n".into(),
                     body: "b".into()
                 },
@@ -409,7 +417,7 @@ mod tests {
     #[test]
     fn long_titles_and_bodies_are_cut() {
         let d = clean_draft(
-            Draft {
+            &Draft {
                 title: "x".repeat(MAX_TITLE * 2),
                 body: "y".repeat(MAX_BODY * 2),
             },

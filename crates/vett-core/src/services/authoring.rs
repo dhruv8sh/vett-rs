@@ -19,7 +19,7 @@ use crate::forge::{
 };
 use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, DraftWriter, Forge, GuideFiles, Store, TaskStore, Vcs};
-use crate::project::Project;
+use crate::project::{Project, RepoSlug};
 use crate::review::ReviewGuide;
 use crate::services::boards::BoardPrefs;
 use crate::services::events::EventLog;
@@ -342,7 +342,7 @@ impl AuthoringService {
             template: template.clone(),
         });
         let raw = writer.write_draft(&request, &guidance, profile).await?;
-        let mut draft = authoring::clean_draft(raw, issue.as_ref().map(|i| i.number))?;
+        let mut draft = authoring::clean_draft(&raw, issue.as_ref().map(|i| i.number))?;
         if let Some(title) = given_title {
             draft.title = title;
         }
@@ -375,25 +375,7 @@ impl AuthoringService {
         if let Some(existing) = self.forge.pr_for_head(&project.repo, &task.branch).await? {
             return Err(already_open(&task.branch, &existing.url));
         }
-        let remote = self
-            .vcs
-            .push_branch(&project.root, &project.repo, &task.branch)
-            .await
-            .map_err(|e| {
-                if e.kind == PortErrorKind::Conflict {
-                    CoreError::Conflict {
-                        message: format!("the push of {} was rejected: {}", task.branch, e.message),
-                        hint: Some(format!(
-                            "vett never force-pushes: bring {} up to date with its remote branch \
-                             in {}, then try again",
-                            task.branch,
-                            task.worktree.display()
-                        )),
-                    }
-                } else {
-                    e.into()
-                }
-            })?;
+        let remote = self.push(&task, &project).await?;
         let created = self
             .forge
             .create_pr(
@@ -411,28 +393,7 @@ impl AuthoringService {
                 (PortErrorKind::Conflict, Some(url)) => already_open(&task.branch, &url),
                 _ => e.into(),
             })?;
-        let mut warnings = Vec::new();
-        if let Some(milestone) = &pr.milestone
-            && let Err(e) = self
-                .forge
-                .set_milestone(&project.repo, ItemKind::Pr, created.number, Some(milestone))
-                .await
-        {
-            warnings.push(format!("could not set the milestone {milestone}: {e}"));
-        }
-        if !pr.labels.is_empty() {
-            let edit = LabelEdit {
-                add: pr.labels.clone(),
-                remove: Vec::new(),
-            };
-            if let Err(e) = self
-                .forge
-                .edit_labels(&project.repo, ItemKind::Pr, created.number, &edit)
-                .await
-            {
-                warnings.push(format!("could not add the labels: {e}"));
-            }
-        }
+        let mut warnings = self.copy_meta(&project, created.number, &pr).await;
         task.pr_number = Some(created.number);
         task.updated_at = self.clock.now();
         if let Err(e) = self.tasks.update_task(&task).await {
@@ -465,6 +426,55 @@ impl AuthoringService {
             remote,
             warnings,
         })
+    }
+
+    /// Pushes the task's branch, never forced; a rejected push is a `Conflict`.
+    async fn push(&self, task: &Task, project: &Project) -> CoreResult<String> {
+        self.vcs
+            .push_branch(&project.root, &project.repo, &task.branch)
+            .await
+            .map_err(|e| {
+                if e.kind == PortErrorKind::Conflict {
+                    CoreError::Conflict {
+                        message: format!("the push of {} was rejected: {}", task.branch, e.message),
+                        hint: Some(format!(
+                            "vett never force-pushes: bring {} up to date with its remote branch \
+                             in {}, then try again",
+                            task.branch,
+                            task.worktree.display()
+                        )),
+                    }
+                } else {
+                    e.into()
+                }
+            })
+    }
+
+    /// Sets the new pull request's milestone and labels; failures are warnings.
+    async fn copy_meta(&self, project: &Project, number: u64, pr: &CreatePr) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(milestone) = &pr.milestone
+            && let Err(e) = self
+                .forge
+                .set_milestone(&project.repo, ItemKind::Pr, number, Some(milestone))
+                .await
+        {
+            warnings.push(format!("could not set the milestone {milestone}: {e}"));
+        }
+        if !pr.labels.is_empty() {
+            let edit = LabelEdit {
+                add: pr.labels.clone(),
+                remove: Vec::new(),
+            };
+            if let Err(e) = self
+                .forge
+                .edit_labels(&project.repo, ItemKind::Pr, number, &edit)
+                .await
+            {
+                warnings.push(format!("could not add the labels: {e}"));
+            }
+        }
+        warnings
     }
 
     /// Lets the agent draft an issue from a rough description (with the repository's issue
@@ -525,7 +535,7 @@ impl AuthoringService {
             templates: templates.clone(),
         });
         let raw = writer.write_draft(&request, &guidance, profile).await?;
-        let mut draft = authoring::clean_draft(raw, None)?;
+        let mut draft = authoring::clean_draft(&raw, None)?;
         if let Some(title) = given_title {
             draft.title = title;
         }
@@ -563,66 +573,13 @@ impl AuthoringService {
         let repo = &project.repo;
         let title = clean_title(&issue.title)?;
         let body = clean_body(&issue.body);
-        if let Some(wanted) = &issue.milestone {
-            let milestones = self.forge.list_milestones(repo).await?;
-            if !milestones
-                .iter()
-                .any(|m| &m.title == wanted && m.state == MilestoneState::Open)
-            {
-                return Err(invalid(
-                    format!("{repo} has no open milestone `{wanted}`"),
-                    Some("pick one of its milestones (`vett list milestones`)".to_string()),
-                ));
-            }
-        }
-        let mut labels: Vec<String> = Vec::new();
-        for l in &issue.labels {
-            if !labels.contains(l) {
-                labels.push(l.clone());
-            }
-        }
-        if !labels.is_empty() {
-            let existing = self.forge.list_labels(repo).await?;
-            if let Some(missing) = labels
-                .iter()
-                .find(|l| !existing.iter().any(|e| &e.name == *l))
-            {
-                return Err(invalid(
-                    format!("{repo} has no label `{missing}`"),
-                    Some(
-                        "pick among its labels (`vett list labels`); vett never creates one"
-                            .to_string(),
-                    ),
-                ));
-            }
-            if let Some(comma) = labels.iter().find(|l| l.contains(',')) {
-                return Err(invalid(
-                    format!("cannot add label `{comma}`: gh splits label names on commas"),
-                    Some("add it on github.com instead".to_string()),
-                ));
-            }
-        }
+        let labels = self.check_meta(repo, &issue).await?;
         let board = self.boards.get(repo).cloned();
         let status = issue.status.clone().filter(|s| !s.trim().is_empty());
-        let mut board_title = None;
-        if let Some(status) = &status {
-            let Some(board) = &board else {
-                return Err(invalid(
-                    format!("no board is configured for {repo}, so there is no Status to set"),
-                    Some(format!(
-                        "set `board` under [projects.\"{repo}\"] in the vett config"
-                    )),
-                ));
-            };
-            let info = self.forge.board(repo, board).await?;
-            if !info.statuses.iter().any(|s| s == status) {
-                return Err(invalid(
-                    format!("board {} has no Status `{status}`", info.title),
-                    Some(format!("pick one of: {}", info.statuses.join(", "))),
-                ));
-            }
-            board_title = Some(info.title);
-        }
+        let board_title = match &status {
+            Some(status) => Some(self.check_status(repo, board.as_ref(), status).await?),
+            None => None,
+        };
         let created = self
             .forge
             .create_issue(
@@ -672,6 +629,78 @@ impl AuthoringService {
             title,
             board,
         })
+    }
+}
+
+impl AuthoringService {
+    /// The issue's labels, deduplicated, once its milestone and labels are known to exist.
+    async fn check_meta(&self, repo: &RepoSlug, issue: &CreateIssue) -> CoreResult<Vec<String>> {
+        if let Some(wanted) = &issue.milestone {
+            let milestones = self.forge.list_milestones(repo).await?;
+            if !milestones
+                .iter()
+                .any(|m| &m.title == wanted && m.state == MilestoneState::Open)
+            {
+                return Err(invalid(
+                    format!("{repo} has no open milestone `{wanted}`"),
+                    Some("pick one of its milestones (`vett list milestones`)".to_string()),
+                ));
+            }
+        }
+        let mut labels: Vec<String> = Vec::new();
+        for l in &issue.labels {
+            if !labels.contains(l) {
+                labels.push(l.clone());
+            }
+        }
+        if labels.is_empty() {
+            return Ok(labels);
+        }
+        let existing = self.forge.list_labels(repo).await?;
+        if let Some(missing) = labels
+            .iter()
+            .find(|l| !existing.iter().any(|e| &e.name == *l))
+        {
+            return Err(invalid(
+                format!("{repo} has no label `{missing}`"),
+                Some(
+                    "pick among its labels (`vett list labels`); vett never creates one"
+                        .to_string(),
+                ),
+            ));
+        }
+        if let Some(comma) = labels.iter().find(|l| l.contains(',')) {
+            return Err(invalid(
+                format!("cannot add label `{comma}`: gh splits label names on commas"),
+                Some("add it on github.com instead".to_string()),
+            ));
+        }
+        Ok(labels)
+    }
+
+    /// The board's title, once `status` is known to be one of its Statuses.
+    async fn check_status(
+        &self,
+        repo: &RepoSlug,
+        board: Option<&crate::forge::BoardRef>,
+        status: &str,
+    ) -> CoreResult<String> {
+        let Some(board) = board else {
+            return Err(invalid(
+                format!("no board is configured for {repo}, so there is no Status to set"),
+                Some(format!(
+                    "set `board` under [projects.\"{repo}\"] in the vett config"
+                )),
+            ));
+        };
+        let info = self.forge.board(repo, board).await?;
+        if !info.statuses.iter().any(|s| s == status) {
+            return Err(invalid(
+                format!("board {} has no Status `{status}`", info.title),
+                Some(format!("pick one of: {}", info.statuses.join(", "))),
+            ));
+        }
+        Ok(info.title)
     }
 }
 

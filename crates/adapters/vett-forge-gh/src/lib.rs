@@ -251,7 +251,7 @@ impl Forge for GhForge {
                 )
                 .with_hint(url));
             }
-            return Err(self.create_failure(&out, repo, "pull request"));
+            return Err(Self::create_failure(&out, repo, "pull request"));
         }
         parse::parse_created(&out.stdout, ItemKind::Pr)
     }
@@ -272,7 +272,7 @@ impl Forge for GhForge {
             )
             .await?;
         if !out.success() {
-            return Err(self.create_failure(&out, repo, "issue"));
+            return Err(Self::create_failure(&out, repo, "issue"));
         }
         parse::parse_created(&out.stdout, ItemKind::Issue)
     }
@@ -350,12 +350,7 @@ impl GhForge {
         }
     }
 
-    fn create_failure(
-        &self,
-        out: &vett_proc::ProcOutput,
-        repo: &RepoSlug,
-        what: &str,
-    ) -> PortError {
+    fn create_failure(out: &vett_proc::ProcOutput, repo: &RepoSlug, what: &str) -> PortError {
         if parse::post_may_have_succeeded(&out.stderr) {
             return maybe_created(repo, what, out.stderr.trim());
         }

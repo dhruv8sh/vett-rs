@@ -12,6 +12,7 @@ use vett_core::ports::{
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
+use vett_core::services::boards::BoardPrefs;
 use vett_core::services::builds::{BuildService, Pumped};
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
@@ -99,6 +100,26 @@ fn settings_service(
     ))
 }
 
+fn authoring_service(
+    ports: &Ports,
+    guides: Arc<crate::guides::FsGuides>,
+    settings: &Arc<SettingsService>,
+    events: &Arc<EventLog>,
+    boards: &BoardPrefs,
+) -> AuthoringService {
+    AuthoringService::new(
+        ports.store.clone(),
+        ports.tasks.clone(),
+        ports.forge.clone(),
+        ports.vcs.clone(),
+        guides,
+        settings.clone(),
+        ports.clock.clone(),
+        events.clone(),
+    )
+    .with_board_prefs(boards.clone())
+}
+
 impl AppState {
     /// Fails when the config's `[builds]` limits are invalid.
     pub fn new(ports: Ports, paths: Paths, config: Config) -> anyhow::Result<Self> {
@@ -161,17 +182,7 @@ impl AppState {
 
         let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
         let settings = settings_service(&ports, guides.clone(), &config)?;
-        let authoring = AuthoringService::new(
-            ports.store.clone(),
-            ports.tasks.clone(),
-            ports.forge.clone(),
-            ports.vcs.clone(),
-            guides.clone(),
-            settings.clone(),
-            ports.clock.clone(),
-            events.clone(),
-        )
-        .with_board_prefs(boards.clone());
+        let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let reviews = Arc::new(
             ReviewService::new(
                 ports.reviews.clone(),

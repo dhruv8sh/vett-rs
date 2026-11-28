@@ -1570,7 +1570,10 @@ impl Env {
     /// Pushes to github.com/acme/widget land in a local bare repository.
     fn bare_remote(&self) -> PathBuf {
         let bare = self.home.path().join("remote.git");
-        git(self.home.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        git(
+            self.home.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
         let config = format!(
             "[url \"{}\"]\n\tpushInsteadOf = https://github.com/acme/widget.git\n[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n",
             bare.display()
@@ -1593,7 +1596,10 @@ fn pr_create_refuses_a_branch_without_commits_then_pushes_and_opens_it() {
     assert_eq!(code, 0, "{task}");
     let (code, err) = env.json(&["pr", "create", "fix-login", "--yes"]);
     assert_ne!(code, 0, "{err}");
-    assert!(err["error"]["message"].as_str().unwrap().contains("ahead"), "{err}");
+    assert!(
+        err["error"]["message"].as_str().unwrap().contains("ahead"),
+        "{err}"
+    );
 
     let worktree = PathBuf::from(task["worktree"].as_str().unwrap());
     std::fs::write(worktree.join("a.txt"), "a\n").unwrap();

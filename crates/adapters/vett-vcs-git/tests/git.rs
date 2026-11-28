@@ -846,5 +846,5 @@ async fn files_at_reads_the_base_commit_not_the_checkout() {
         .files_at(&root, &widget(), "nope", &["README.md"], &[], 1000)
         .await
         .unwrap();
-    assert!(none.is_empty());
+    assert_eq!(none.len(), 0, "{none:?}");
 }

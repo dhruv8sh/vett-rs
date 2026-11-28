@@ -549,15 +549,15 @@ impl Vcs for GitVcs {
             .with_hint("fetch it (`git fetch`), or pick another base"));
         };
         check_branch_name(self, root, branch).await?;
-        let head_ref = format!("refs/heads/{branch}");
-        if !self.resolves(root, &head_ref).await? {
+        let branch_ref = format!("refs/heads/{branch}");
+        if !self.resolves(root, &branch_ref).await? {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("branch `{branch}` does not exist"),
             ));
         }
-        let base_rev = self.resolve_commit(root, &base_ref).await?;
-        let range = format!("{base_ref}..{head_ref}");
+        let merge_from = self.resolve_commit(root, &base_ref).await?;
+        let range = format!("{base_ref}..{branch_ref}");
         let count = self
             .stdout(
                 root,
@@ -568,12 +568,12 @@ impl Vcs for GitVcs {
             .await?;
         let ahead = count.trim().parse().unwrap_or(0);
         let merge_base = self
-            .git(root, &["merge-base", &base_ref, &head_ref])
+            .git(root, &["merge-base", &base_ref, &branch_ref])
             .await?;
         let from = if merge_base.success() {
             merge_base.stdout.trim().to_string()
         } else {
-            base_rev.clone()
+            merge_from.clone()
         };
         let diff_args = |stat: bool| {
             let mut a = vec![
@@ -589,12 +589,12 @@ impl Vcs for GitVcs {
             a
         };
         let mut args = diff_args(true);
-        args.extend([from.as_str(), head_ref.as_str()]);
+        args.extend([from.as_str(), branch_ref.as_str()]);
         let stat = self
             .stdout(root, &args, DIFF_TIMEOUT, "git diff --stat")
             .await?;
         let mut args = diff_args(false);
-        args.extend([from.as_str(), head_ref.as_str()]);
+        args.extend([from.as_str(), branch_ref.as_str()]);
         let diff = self.stdout(root, &args, DIFF_TIMEOUT, "git diff").await?;
         let (diff, diff_truncated) = authoring::cap_bytes(&diff, max_diff);
         let max = format!("--max-count={MAX_COMMITS}");
@@ -614,7 +614,7 @@ impl Vcs for GitVcs {
             .collect();
         commits.reverse();
         Ok(Comparison {
-            base_rev,
+            base_rev: merge_from,
             ahead,
             stat: stat.trim_end().to_string(),
             diff,

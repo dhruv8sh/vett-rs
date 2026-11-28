@@ -65,7 +65,7 @@ async fn pr_and_issue_calls_use_their_routes() {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let seen = Seen::default();
     let client = Client::new(serve(dir.path(), seen.clone()));
-    let d = client
+    let drafted = client
         .pr_draft(
             "42-fix",
             Some("widget"),
@@ -76,8 +76,8 @@ async fn pr_and_issue_calls_use_their_routes() {
         )
         .await
         .unwrap();
-    assert_eq!((d.ahead, d.task.pr_number), (2, Some(7)));
-    let c = client
+    assert_eq!((drafted.ahead, drafted.task.pr_number), (2, Some(7)));
+    let created = client
         .create_pr(
             "42-fix",
             None,
@@ -89,9 +89,9 @@ async fn pr_and_issue_calls_use_their_routes() {
         )
         .await
         .unwrap();
-    assert_eq!(c.number, 7);
-    assert!(!c.open_in_browser);
-    let i = client
+    assert_eq!(created.number, 7);
+    assert!(!created.open_in_browser);
+    let issue = client
         .issue_draft(&IssueDraftReq {
             from_review: Some(ReviewFindingRef {
                 review: "abc".into(),
@@ -101,8 +101,8 @@ async fn pr_and_issue_calls_use_their_routes() {
         })
         .await
         .unwrap();
-    assert_eq!(i.title, "T");
-    let n = client
+    assert_eq!(issue.title, "T");
+    let opened = client
         .create_issue(&CreateIssueReq {
             project: Some("widget".into()),
             title: "T".into(),
@@ -111,9 +111,9 @@ async fn pr_and_issue_calls_use_their_routes() {
         })
         .await
         .unwrap();
-    assert!(n.open_in_browser);
-    let b = client.board("widget").await.unwrap();
-    assert_eq!(b.statuses, ["Todo"]);
+    assert!(opened.open_in_browser);
+    let board = client.board("widget").await.unwrap();
+    assert_eq!(board.statuses, ["Todo"]);
     let seen = seen.lock().unwrap();
     let paths: Vec<&str> = seen.iter().map(|(_, p, _)| p.as_str()).collect();
     assert_eq!(

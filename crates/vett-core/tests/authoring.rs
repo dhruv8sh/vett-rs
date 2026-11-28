@@ -142,7 +142,7 @@ async fn a_branch_without_commits_ahead_is_refused() {
         .await
         .unwrap_err();
     assert!(matches!(e, CoreError::Invalid { .. }), "{e:?}");
-    assert!(w.vcs.pushes().is_empty());
+    assert_eq!(w.vcs.pushes().len(), 0, "{:?}", w.vcs.pushes());
 }
 
 #[tokio::test]
@@ -234,8 +234,14 @@ async fn the_plan_gives_the_agent_the_diff_issue_template_and_guidance() {
     assert_eq!(ctx.template.as_ref().unwrap().content, "## What\n## Why");
     assert_eq!(ctx.commits.len(), 1);
     // Nothing was changed.
-    assert!(w.vcs.pushes().is_empty() && w.forge.created_prs().is_empty());
-    assert!(w.events.events().is_empty());
+    assert_eq!(w.vcs.pushes().len(), 0, "{:?}", w.vcs.pushes());
+    assert_eq!(
+        w.forge.created_prs().len(),
+        0,
+        "{:?}",
+        w.forge.created_prs()
+    );
+    assert_eq!(w.events.events().len(), 0, "{:?}", w.events.events());
 }
 
 #[tokio::test]
@@ -422,8 +428,13 @@ async fn a_rejected_push_is_a_conflict_and_nothing_is_opened() {
     };
     assert!(message.contains("rejected"), "{message}");
     assert!(hint.unwrap().contains("never force-pushes"));
-    assert!(w.forge.created_prs().is_empty());
-    assert!(w.events.events().is_empty());
+    assert_eq!(
+        w.forge.created_prs().len(),
+        0,
+        "{:?}",
+        w.forge.created_prs()
+    );
+    assert_eq!(w.events.events().len(), 0, "{:?}", w.events.events());
 }
 
 #[tokio::test]
@@ -441,7 +452,7 @@ async fn a_failed_create_emits_nothing_more() {
         )
         .await
         .unwrap();
-    assert!(created.warnings.is_empty());
+    assert_eq!(created.warnings.len(), 0, "{:?}", created.warnings);
     let mut t = task(3, &w.project, "other");
     t.name = "other".into();
     w.store.insert_task(&t).await.unwrap();
@@ -526,7 +537,7 @@ async fn an_issue_plan_without_description_needs_a_title() {
         .unwrap();
     assert!(!plan.generated);
     assert_eq!(plan.draft.title, "Plain");
-    assert!(w.writer.asked().is_empty());
+    assert_eq!(w.writer.asked().len(), 0, "{:?}", w.writer.asked());
 }
 
 #[tokio::test]
@@ -553,7 +564,12 @@ async fn create_issue_checks_milestone_and_labels_exist() {
         .await
         .unwrap_err();
     assert!(matches!(&e, CoreError::Invalid { message, .. } if message.contains("nope")));
-    assert!(w.forge.created_issues().is_empty());
+    assert_eq!(
+        w.forge.created_issues().len(),
+        0,
+        "{:?}",
+        w.forge.created_issues()
+    );
     let created = w
         .service
         .create_issue(w.project.id, issue(Some("v2.1"), &["bug", "bug"]))

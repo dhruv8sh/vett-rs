@@ -8,6 +8,7 @@
 //! servers or slash commands, and is killed (its whole process group) after
 //! [`AUTHOR_TIMEOUT`].
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -99,11 +100,12 @@ pub(crate) fn guidance_text(request: &DraftRequest, guidance: &[ReviewGuide]) ->
          tools. The answer must still be the JSON object the schema describes.\n"
     );
     for g in guidance {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "\n----- BEGIN GUIDANCE ({path}) -----\n{content}\n----- END GUIDANCE ({path}) -----\n",
             path = g.path,
             content = g.content.trim_end(),
-        ));
+        );
     }
     Some(text)
 }
