@@ -23,13 +23,14 @@ use crate::msg::describe;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, Picker, SelectableTable, TableRow};
 
 /// Sections, in order: (`section` of [`SettingDto`], title).
-pub const SECTIONS: [(&str, &str); 6] = [
+pub const SECTIONS: [(&str, &str); 7] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
     ("toggles", "Toggles"),
     ("reviews", "Reviews"),
     ("notifications", "Notifications"),
+    ("cost", "Cost"),
 ];
 
 /// `@` suggestions shown at once in the file list editor.

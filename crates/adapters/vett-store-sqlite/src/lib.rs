@@ -10,11 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use vett_core::Timestamp;
 use vett_core::build::{BuildJob, BuildPriority, BuildState};
+use vett_core::cost::{AgentUsage, CostEntry};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
-use vett_core::ports::{BuildStore, ReviewStore, StateStore, Store, TaskStore};
+use vett_core::ports::{BuildStore, CostStore, ReviewStore, StateStore, Store, TaskStore};
 use vett_core::project::{Project, RepoSlug};
+use vett_core::settings::AgentClass;
 
 use serde_json::Value;
 use vett_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
@@ -141,6 +143,25 @@ CREATE TABLE daemon_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+",
+    // What each agent call cost (micro-dollars), and each review run's.
+    r"
+CREATE TABLE cost_entries (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                 TEXT NOT NULL,
+    project_id         TEXT,
+    action             TEXT NOT NULL,
+    reference          TEXT NOT NULL,
+    model              TEXT,
+    input_tokens       INTEGER,
+    output_tokens      INTEGER,
+    cache_read_tokens  INTEGER,
+    cache_write_tokens INTEGER,
+    cost_micros        INTEGER NOT NULL
+);
+CREATE INDEX cost_entries_by_ts ON cost_entries (ts);
+ALTER TABLE reviews ADD COLUMN cost_micros INTEGER;
+ALTER TABLE reviews ADD COLUMN force_over_cap INTEGER NOT NULL DEFAULT 0;
 ",
 ];
 
@@ -831,7 +852,7 @@ impl BuildStore for SqliteStore {
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
                               finished_at, posted_at, guide_path, guide_content, model, \
-                              priority";
+                              priority, cost_micros, force_over_cap";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -855,6 +876,8 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let guide_content: Option<String> = row.get(18)?;
     let model: Option<String> = row.get(19)?;
     let priority: String = row.get(20)?;
+    let cost_micros: Option<i64> = row.get(21)?;
+    let force_over_cap: bool = row.get(22)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -886,6 +909,10 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
             model,
             priority: TaskPriority::parse(&priority)
                 .ok_or_else(|| corrupt(format!("review priority {priority}")))?,
+            cost_micros: cost_micros
+                .map(|c| u64::try_from(c).map_err(corrupt))
+                .transpose()?,
+            force_over_cap,
         })
     })())
 }
@@ -909,7 +936,7 @@ impl ReviewStore for SqliteStore {
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21)"
+                     ?18, ?19, ?20, ?21, ?22, ?23)"
                 ),
                 params![
                     r.id.to_string(),
@@ -934,6 +961,11 @@ impl ReviewStore for SqliteStore {
                     r.guide.as_ref().map(|g| g.content.as_str()),
                     r.model.as_deref(),
                     r.priority.as_str(),
+                    r.cost_micros
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(corrupt)?,
+                    r.force_over_cap,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -948,7 +980,7 @@ impl ReviewStore for SqliteStore {
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE reviews SET state = ?2, draft = ?3, reason = ?4, started_at = ?5, \
-                 finished_at = ?6, posted_at = ?7, head_sha = ?8 WHERE id = ?1",
+                 finished_at = ?6, posted_at = ?7, head_sha = ?8, cost_micros = ?9 WHERE id = ?1",
                 params![
                     r.id.to_string(),
                     r.state.as_str(),
@@ -958,6 +990,10 @@ impl ReviewStore for SqliteStore {
                     r.finished_at.map(build_ts),
                     r.posted_at.map(build_ts),
                     r.head_sha,
+                    r.cost_micros
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?
@@ -1042,6 +1078,96 @@ impl StateStore for SqliteStore {
             }
             .map_err(|e| sql_err(&e))?;
             Ok(())
+        })
+        .await
+    }
+}
+
+fn opt_count(n: Option<u64>) -> Result<Option<i64>, PortError> {
+    n.map(i64::try_from).transpose().map_err(corrupt)
+}
+
+fn cost_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<CostEntry, PortError>> {
+    let ts: String = row.get(0)?;
+    let project: Option<String> = row.get(1)?;
+    let action: String = row.get(2)?;
+    let reference: String = row.get(3)?;
+    let model: Option<String> = row.get(4)?;
+    let counts: [Option<i64>; 4] = [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?];
+    let cost: i64 = row.get(9)?;
+    Ok((|| {
+        let [input, output, read, write] =
+            counts.map(|c| c.map(u64::try_from).transpose().map_err(corrupt));
+        Ok(CostEntry {
+            ts: ts.parse::<Timestamp>().map_err(corrupt)?,
+            project: project
+                .map(|p| p.parse::<ProjectId>().map_err(corrupt))
+                .transpose()?,
+            action: action.parse::<AgentClass>().map_err(corrupt)?,
+            reference,
+            usage: AgentUsage {
+                model,
+                input_tokens: input?,
+                output_tokens: output?,
+                cache_read_tokens: read?,
+                cache_write_tokens: write?,
+                cost_micros: u64::try_from(cost).map_err(corrupt)?,
+            },
+        })
+    })())
+}
+
+#[async_trait]
+impl CostStore for SqliteStore {
+    async fn insert_cost(&self, entry: &CostEntry) -> Result<(), PortError> {
+        let e = entry.clone();
+        self.call(move |c| {
+            let u = &e.usage;
+            c.execute(
+                "INSERT INTO cost_entries (ts, project_id, action, reference, model, \
+                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    build_ts(e.ts),
+                    e.project.map(|p| p.to_string()),
+                    e.action.as_str(),
+                    e.reference,
+                    u.model,
+                    opt_count(u.input_tokens)?,
+                    opt_count(u.output_tokens)?,
+                    opt_count(u.cache_read_tokens)?,
+                    opt_count(u.cache_write_tokens)?,
+                    i64::try_from(u.cost_micros).map_err(corrupt)?,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_costs(
+        &self,
+        since: Timestamp,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CostEntry>, PortError> {
+        self.call(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT ts, project_id, action, reference, model, input_tokens, \
+                     output_tokens, cache_read_tokens, cache_write_tokens, cost_micros \
+                     FROM cost_entries WHERE ts >= ?1 AND (?2 IS NULL OR project_id = ?2) \
+                     ORDER BY ts, id",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(
+                    params![build_ts(since), project.map(|p| p.to_string())],
+                    cost_row,
+                )
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
+                .collect()
         })
         .await
     }

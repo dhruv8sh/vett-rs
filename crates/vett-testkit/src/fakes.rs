@@ -92,6 +92,32 @@ pub struct MemStore {
     reviews: Mutex<Vec<ReviewRun>>,
     settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
     state: Mutex<BTreeMap<String, Value>>,
+    costs: Mutex<Vec<vett_core::cost::CostEntry>>,
+}
+
+#[async_trait]
+impl vett_core::ports::CostStore for MemStore {
+    async fn insert_cost(&self, entry: &vett_core::cost::CostEntry) -> Result<(), PortError> {
+        self.costs.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
+
+    async fn list_costs(
+        &self,
+        since: Timestamp,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<vett_core::cost::CostEntry>, PortError> {
+        let mut out: Vec<_> = self
+            .costs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.ts >= since && project.is_none_or(|p| e.project == Some(p)))
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| e.ts);
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -1547,6 +1573,7 @@ impl ReviewStore for MemStore {
                 stored.finished_at = run.finished_at;
                 stored.posted_at = run.posted_at;
                 stored.head_sha.clone_from(&run.head_sha);
+                stored.cost_micros = run.cost_micros;
                 Ok(true)
             }
             None => Ok(false),
@@ -1600,6 +1627,8 @@ pub struct FakeReviewAgent {
     gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     /// Starts waiting at their gate.
     held: AtomicU64,
+    /// What each run reports it cost.
+    usage: Mutex<Option<vett_core::cost::AgentUsage>>,
 }
 
 impl FakeReviewAgent {
@@ -1650,6 +1679,11 @@ impl FakeReviewAgent {
         let _ = tx.send(outcome);
     }
 
+    /// Every later run reports this usage (`None`: none).
+    pub fn report_usage(&self, usage: Option<vett_core::cost::AgentUsage>) {
+        *self.usage.lock().unwrap() = usage;
+    }
+
     /// The next `start` fails with this error.
     pub fn fail_next_start(&self, error: PortError) {
         *self.fail_next.lock().unwrap() = Some(error);
@@ -1688,7 +1722,13 @@ impl ReviewAgent for FakeReviewAgent {
             .push((spec.cwd.clone(), spec.pr_url.clone(), tx));
         let running = self.running.clone();
         let cwd = spec.cwd.clone();
+        let usage = vett_core::cost::usage_slot();
+        usage
+            .lock()
+            .unwrap()
+            .clone_from(&self.usage.lock().unwrap());
         Ok(StartedReview {
+            usage,
             cancel: Box::new(move || {
                 let mut running = running.lock().unwrap();
                 if let Some(i) = running.iter().position(|(c, _, _)| *c == cwd) {
@@ -1796,6 +1836,8 @@ impl GuideFiles for FakeGuides {
 /// branch) or error, and records every context it was asked about.
 #[derive(Default)]
 pub struct FakeBaseAdvisor {
+    /// What each answer reports it cost.
+    pub usage: Mutex<Option<vett_core::cost::AgentUsage>>,
     answer: Mutex<Option<Result<BaseSuggestion, PortError>>>,
     asked: Mutex<Vec<BaseContext>>,
     profiles: Mutex<Vec<AgentProfile>>,
@@ -1826,15 +1868,21 @@ impl BaseAdvisor for FakeBaseAdvisor {
         &self,
         ctx: &BaseContext,
         profile: &AgentProfile,
-    ) -> Result<BaseSuggestion, PortError> {
+    ) -> Result<vett_core::cost::Metered<BaseSuggestion>, PortError> {
         self.asked.lock().unwrap().push(ctx.clone());
         self.profiles.lock().unwrap().push(profile.clone());
-        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
-            Ok(BaseSuggestion {
-                base: ctx.default_branch.clone(),
-                reason: "the default branch".to_string(),
+        let usage = self.usage.lock().unwrap().clone();
+        self.answer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Ok(BaseSuggestion {
+                    base: ctx.default_branch.clone(),
+                    reason: "the default branch".to_string(),
+                })
             })
-        })
+            .map(|v| vett_core::cost::Metered::new(v, usage))
     }
 }
 
@@ -1842,6 +1890,8 @@ impl BaseAdvisor for FakeBaseAdvisor {
 /// or error, and records every request, its guidance and profile.
 #[derive(Default)]
 pub struct FakeDraftWriter {
+    /// What each draft reports it cost.
+    pub usage: Mutex<Option<vett_core::cost::AgentUsage>>,
     answer: Mutex<Option<Result<Draft, PortError>>>,
     asked: Mutex<Vec<(DraftRequest, Vec<ReviewGuide>, AgentProfile)>>,
 }
@@ -1869,17 +1919,23 @@ impl DraftWriter for FakeDraftWriter {
         request: &DraftRequest,
         guidance: &[ReviewGuide],
         profile: &AgentProfile,
-    ) -> Result<Draft, PortError> {
+    ) -> Result<vett_core::cost::Metered<Draft>, PortError> {
         self.asked
             .lock()
             .unwrap()
             .push((request.clone(), guidance.to_vec(), profile.clone()));
-        self.answer.lock().unwrap().clone().unwrap_or_else(|| {
-            Ok(Draft {
-                title: format!("A generated {}", request.what()),
-                body: "Generated body.".to_string(),
+        let usage = self.usage.lock().unwrap().clone();
+        self.answer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Ok(Draft {
+                    title: format!("A generated {}", request.what()),
+                    body: "Generated body.".to_string(),
+                })
             })
-        })
+            .map(|v| vett_core::cost::Metered::new(v, usage))
     }
 }
 

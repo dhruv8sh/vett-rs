@@ -269,6 +269,9 @@ pub fn render_review_styled(r: &ReviewDto, color: bool) -> String {
         let _ = writeln!(out, "  reason: {}", visible(reason));
     }
     let _ = writeln!(out, "  effort: {}", r.effort);
+    if let Some(cost) = r.cost_usd {
+        let _ = writeln!(out, "  cost:   ${cost:.2}");
+    }
     if let Some(guide) = &r.guide {
         let _ = writeln!(
             out,
@@ -577,6 +580,14 @@ mod tests {
             text.contains("  guide:  .claude/agents/pr-reviewer.md (2.0 KiB)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn show_says_what_the_run_cost() {
+        let mut r = review(None);
+        assert!(!render_review(&r).contains("cost:"));
+        r.cost_usd = Some(0.4321);
+        assert!(render_review(&r).contains("  cost:   $0.43\n"));
     }
 
     #[test]

@@ -244,6 +244,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         guide: None,
         model: None,
         priority: "normal".into(),
+        cost_usd: None,
     }
 }
 

@@ -73,16 +73,18 @@ pub enum Section {
     Toggles,
     Reviews,
     Notifications,
+    Cost,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Self::Context,
         Self::Agents,
         Self::Apps,
         Self::Toggles,
         Self::Reviews,
         Self::Notifications,
+        Self::Cost,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -93,6 +95,7 @@ impl Section {
             Self::Toggles => "toggles",
             Self::Reviews => "reviews",
             Self::Notifications => "notifications",
+            Self::Cost => "cost",
         }
     }
 
@@ -104,6 +107,7 @@ impl Section {
             Self::Toggles => "Toggles",
             Self::Reviews => "Reviews",
             Self::Notifications => "Notifications",
+            Self::Cost => "Cost",
         }
     }
 }
@@ -126,6 +130,8 @@ pub enum Kind {
     Command,
     /// Files relative to the project root, in order.
     Files,
+    /// An amount of US dollars (`0` or more), or `""` for none.
+    Money,
 }
 
 impl Kind {
@@ -137,6 +143,7 @@ impl Kind {
             Self::Text => "text",
             Self::Command => "command",
             Self::Files => "files",
+            Self::Money => "money",
         }
     }
 }
@@ -523,6 +530,13 @@ pub const SETTINGS: &[SettingDef] = &[
         DefaultValue::Bool(true),
         "Notify at 80% of cost.daily_cap_usd and when it is reached (once a day each)"
     ),
+    def!(
+        "cost.daily_cap_usd",
+        Cost,
+        Kind::Money,
+        DefaultValue::Str(""),
+        "Most US dollars agent calls may cost per local day (empty: no cap); past it new background calls are refused"
+    ),
 ];
 
 /// The setting named `key`.
@@ -564,6 +578,17 @@ pub fn coerce(kind: Kind, value: Value) -> Result<Value, String> {
                         .collect(),
                 ))
             }
+        }
+        Kind::Money => {
+            if text.is_empty() || text == "none" {
+                return Ok(Value::from(""));
+            }
+            text.trim_start_matches('$')
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .ok_or_else(|| format!("`{text}` is not an amount of dollars like 5 or 12.50"))
         }
         Kind::Enum(_) | Kind::Text | Kind::Command => Ok(value),
     }
@@ -623,6 +648,14 @@ pub fn validate(def: &SettingDef, value: Value) -> Result<Value, String> {
             split_command(s).map_err(|e| format!("{key}: {e}"))?;
             Ok(Value::from(s.trim()))
         }
+        Kind::Money => match &value {
+            Value::String(s) if s.is_empty() => Ok(value),
+            Value::Number(n) => match n.as_f64() {
+                Some(x) if x.is_finite() && (0.0..=1_000_000.0).contains(&x) => Ok(value),
+                _ => Err(format!("{key} must be between 0 and 1000000 dollars")),
+            },
+            _ => Err(format!("{key} is an amount of dollars, or empty for none")),
+        },
         Kind::Files => {
             let Value::Array(items) = value else {
                 return Err(format!("{key} is a list of files"));

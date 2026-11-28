@@ -1,5 +1,6 @@
 mod authoring;
 mod builds;
+mod costs;
 mod events;
 mod forge;
 mod projects;
@@ -37,6 +38,8 @@ pub fn app(state: AppState) -> Router {
             put(reviews::set_guide).delete(reviews::forget_guide),
         )
         .route(routes::NOTIFY_TEST, post(system::notify_test))
+        .route(routes::COSTS, get(costs::report))
+        .route(routes::COSTS_SUMMARY, get(costs::summary))
         .route(routes::SETTINGS, get(settings::list))
         .route(routes::SETTING, put(settings::set).delete(settings::unset))
         .route(routes::FORGE_PRS, get(forge::prs))

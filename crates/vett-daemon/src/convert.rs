@@ -341,6 +341,7 @@ pub fn review(
             size: g.size(),
         }),
         priority: r.priority.as_str().to_string(),
+        cost_usd: r.cost_micros.map(vett_core::cost::usd),
     }
 }
 

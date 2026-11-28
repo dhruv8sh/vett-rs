@@ -341,7 +341,10 @@ impl AuthoringService {
             }),
             template: template.clone(),
         });
-        let raw = writer.write_draft(&request, &guidance, profile).await?;
+        let raw = writer
+            .write_draft(&request, &guidance, profile)
+            .await?
+            .value;
         let mut draft = authoring::clean_draft(&raw, issue.as_ref().map(|i| i.number))?;
         if let Some(title) = given_title {
             draft.title = title;
@@ -534,7 +537,10 @@ impl AuthoringService {
             milestone: options.milestone.clone(),
             templates: templates.clone(),
         });
-        let raw = writer.write_draft(&request, &guidance, profile).await?;
+        let raw = writer
+            .write_draft(&request, &guidance, profile)
+            .await?
+            .value;
         let mut draft = authoring::clean_draft(&raw, None)?;
         if let Some(title) = given_title {
             draft.title = title;

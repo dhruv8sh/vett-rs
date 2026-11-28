@@ -11,6 +11,7 @@ use crate::Timestamp;
 use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
+use crate::cost::{CostEntry, Metered};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
@@ -314,7 +315,7 @@ pub trait ReviewStore: Send + Sync {
     /// `Conflict` when the id is already used.
     async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError>;
     /// Updates only the changeable fields of the row with `run.id`: `state`, `draft`,
-    /// `reason`, `started_at`, `finished_at`, `posted_at` and `head_sha`. The rest is
+    /// `reason`, `started_at`, `finished_at`, `posted_at`, `head_sha` and `cost_micros`. The rest is
     /// immutable and ignored. Returns whether the row existed.
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
     async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
@@ -330,19 +331,20 @@ pub trait ReviewStore: Send + Sync {
 /// Asks an agent which branch a new task should start from.
 #[async_trait]
 pub trait BaseAdvisor: Send + Sync {
-    /// The agent's pick, unchecked: callers validate it with `base::validate`. `Missing`
-    /// when the agent is not installed.
+    /// The agent's pick, unchecked: callers validate it with `base::validate`; with what
+    /// the call cost when the agent reports it. `Missing` when the agent is not installed.
     async fn suggest_base(
         &self,
         ctx: &BaseContext,
         profile: &AgentProfile,
-    ) -> Result<BaseSuggestion, PortError>;
+    ) -> Result<Metered<BaseSuggestion>, PortError>;
 }
 
 /// Writes the title and body of a pull request or an issue with an agent.
 #[async_trait]
 pub trait DraftWriter: Send + Sync {
-    /// The agent's draft, unchecked: callers clean it with `authoring::clean_draft`.
+    /// The agent's draft, unchecked: callers clean it with `authoring::clean_draft`; with
+    /// what the call cost when the agent reports it.
     /// `guidance` are the user's context files (trusted configuration), `request` the
     /// untrusted data. `Missing` when the agent is not installed.
     async fn write_draft(
@@ -350,7 +352,7 @@ pub trait DraftWriter: Send + Sync {
         request: &DraftRequest,
         guidance: &[ReviewGuide],
         profile: &AgentProfile,
-    ) -> Result<Draft, PortError>;
+    ) -> Result<Metered<Draft>, PortError>;
 }
 
 /// Keeps the machine from sleeping (and idling into sleep) while a guard is held.
@@ -380,4 +382,16 @@ pub trait StateStore: Send + Sync {
     async fn get_state(&self, key: &str) -> Result<Option<Value>, PortError>;
     /// Stores `value` under `key`, replacing any earlier one; `None` removes it.
     async fn put_state(&self, key: &str, value: Option<&Value>) -> Result<(), PortError>;
+}
+
+/// What agent calls cost, one entry per call.
+#[async_trait]
+pub trait CostStore: Send + Sync {
+    async fn insert_cost(&self, entry: &CostEntry) -> Result<(), PortError>;
+    /// Entries with `ts >= since` (of `project` only, when given), oldest first.
+    async fn list_costs(
+        &self,
+        since: Timestamp,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CostEntry>, PortError>;
 }

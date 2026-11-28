@@ -3,6 +3,7 @@
 pub mod authoring;
 pub mod base;
 pub mod build;
+pub mod cost;
 pub mod error;
 pub mod event;
 pub mod forge;

@@ -133,6 +133,7 @@ async fn create_pr(ctx: &Ctx, args: PrCreateArgs) -> CmdResult {
                 agent: args.author.agent.clone(),
                 model: args.author.model.clone(),
                 effort: args.author.effort.clone(),
+                force_over_cap: args.author.force_over_cap,
             },
         )
         .await?;
@@ -232,6 +233,7 @@ async fn create_issue(ctx: &Ctx, args: IssueCreateArgs) -> CmdResult {
             agent: args.author.agent.clone(),
             model: args.author.model.clone(),
             effort: args.author.effort.clone(),
+            force_over_cap: args.author.force_over_cap,
         })
         .await?;
     let (title, body) = if ask {

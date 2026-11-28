@@ -135,6 +135,7 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         model: args.model.clone(),
         agent: args.agent.clone(),
         priority: args.priority.map(|p| p.as_str().to_string()),
+        force_over_cap: args.force_over_cap,
         ..Default::default()
     };
     if args.pending {

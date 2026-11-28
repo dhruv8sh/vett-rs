@@ -22,6 +22,8 @@ pub enum Effect {
         prs: Vec<ReviewPrRef>,
         effort: String,
         guides: BTreeMap<String, GuideSelectionDto>,
+        /// Past `cost.daily_cap_usd` (the user confirmed after a refusal).
+        force_over_cap: bool,
     },
     /// The review guides of each project (by id); answered with one `Msg::ReviewGuides`.
     FetchReviewGuides { projects: Vec<String> },

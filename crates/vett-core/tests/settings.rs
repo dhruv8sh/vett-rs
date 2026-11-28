@@ -56,6 +56,7 @@ fn other_value(kind: Kind, layer: u8) -> Value {
         Kind::Text => json!(format!("model-{layer}")),
         Kind::Command => json!(format!("prog --layer {layer}")),
         Kind::Files => json!([format!("docs/{layer}.md")]),
+        Kind::Money => json!(f64::from(layer) + 1.5),
     }
 }
 

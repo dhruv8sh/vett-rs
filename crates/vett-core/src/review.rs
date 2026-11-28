@@ -313,6 +313,12 @@ pub struct ReviewRun {
     /// oldest.
     #[serde(default)]
     pub priority: crate::task::TaskPriority,
+    /// What the agent call cost, once it ended and reported it (micro-dollars).
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
+    /// Started past the daily cost cap on purpose: the queue starts it anyway.
+    #[serde(default)]
+    pub force_over_cap: bool,
 }
 
 /// The queued review to start next: the most urgent, then the oldest (then by id), among
@@ -571,6 +577,8 @@ pub enum ReviewOutcome {
 pub struct StartedReview {
     pub cancel: Box<dyn Fn() + Send + Sync>,
     pub done: BoxFuture<'static, ReviewOutcome>,
+    /// Filled with what the call cost by the time `done` resolves (when reported).
+    pub usage: crate::cost::UsageSlot,
 }
 
 fn hidden_error(what: &str, c: char) -> CoreError {

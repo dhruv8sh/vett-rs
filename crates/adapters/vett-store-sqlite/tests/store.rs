@@ -163,7 +163,10 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
     }
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP TABLE daemon_state;
+        "DROP TABLE cost_entries;
+         ALTER TABLE reviews DROP COLUMN cost_micros;
+         ALTER TABLE reviews DROP COLUMN force_over_cap;
+         DROP TABLE daemon_state;
          DROP TABLE settings;
          ALTER TABLE reviews DROP COLUMN model;
          ALTER TABLE tasks DROP COLUMN pr_number;
@@ -222,7 +225,10 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
     drop(SqliteStore::open(&path).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP TABLE daemon_state;
+        "DROP TABLE cost_entries;
+         ALTER TABLE reviews DROP COLUMN cost_micros;
+         ALTER TABLE reviews DROP COLUMN force_over_cap;
+         DROP TABLE daemon_state;
          ALTER TABLE tasks DROP COLUMN pr_number;
          ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
@@ -275,7 +281,10 @@ async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP TABLE daemon_state;
+        "DROP TABLE cost_entries;
+         ALTER TABLE reviews DROP COLUMN cost_micros;
+         ALTER TABLE reviews DROP COLUMN force_over_cap;
+         DROP TABLE daemon_state;
          ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
          PRAGMA user_version = 7;",
@@ -311,8 +320,12 @@ async fn version_8_migrates_with_an_empty_daemon_state() {
     let path = dir.path().join("vett.db");
     drop(SqliteStore::open(&path).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE daemon_state; PRAGMA user_version = 8;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
+         ALTER TABLE reviews DROP COLUMN force_over_cap; DROP TABLE daemon_state;
+         PRAGMA user_version = 8;",
+    )
+    .unwrap();
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.get_state("notify.seen_requests").await.unwrap(), None);
@@ -326,4 +339,31 @@ async fn version_8_migrates_with_an_empty_daemon_state() {
         store.get_state("notify.seen_requests").await.unwrap(),
         Some(serde_json::json!(["a#1"]))
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_satisfies_cost_store_contract() {
+    vett_testkit::contract::cost_store_contract(|| {
+        Arc::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
+}
+
+/// Version 9 has no costs; it migrates with none, and old reviews have no cost.
+#[tokio::test]
+async fn version_9_migrates_with_no_costs() {
+    use vett_core::ports::CostStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
+         ALTER TABLE reviews DROP COLUMN force_over_cap; PRAGMA user_version = 9;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let since = "2000-01-01T00:00:00Z".parse().unwrap();
+    assert_eq!(store.list_costs(since, None).await.unwrap(), Vec::new());
 }

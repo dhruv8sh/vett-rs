@@ -147,6 +147,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     ));
     let run = reviews
         .start(StartReview {
+            force_over_cap: false,
             items: vec![(widget.id, 1)],
             profile: vett_core::settings::ProfileOverride {
                 effort: Some("low".into()),

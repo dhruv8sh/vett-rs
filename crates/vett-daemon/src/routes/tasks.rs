@@ -92,9 +92,20 @@ pub async fn suggest_base(
         .map_err(ApiError::invalid)?;
     // Before gathering anything: without an agent there is nothing to ask.
     let advisor = s.agent.advisor()?;
+    s.costs.gate(Some(project.id), req.force_over_cap).await?;
+    let reference = issue.as_ref().map_or_else(
+        || format!("base:{}", project.name),
+        |(repo, n)| format!("base:{repo}#{n}"),
+    );
+    let advisor = vett_core::services::costs::MeteredAdvisor {
+        inner: advisor,
+        costs: s.costs.clone(),
+        project: Some(project.id),
+        reference,
+    };
     let _busy = s.keep_awake.helper_call();
     let (_, ctx) = s.base.context(project.id, issue).await?;
-    let suggestion = s.base.suggest(advisor.as_ref(), &ctx, &profile).await?;
+    let suggestion = s.base.suggest(&advisor, &ctx, &profile).await?;
     Ok(Json(SuggestBaseDto {
         base: suggestion.base,
         reason: suggestion.reason,

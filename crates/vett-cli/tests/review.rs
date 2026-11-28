@@ -78,6 +78,7 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
         inhibitor: Arc::new(vett_testkit::fakes::FakeInhibitor::default()),
         notifier: Arc::new(vett_testkit::fakes::FakeNotifier::default()),
         state: store.clone(),
+        costs: store.clone(),
     };
     let state = AppState::new(ports, paths, Config::default()).unwrap();
     let app = vett_daemon::app(state);
@@ -1441,4 +1442,71 @@ fn edit_runs_the_editor_setting_without_a_shell() {
         f.json(&["review", "show", &id]).1["draft"]["verdict"],
         "approve"
     );
+}
+
+#[test]
+fn a_review_records_its_cost_and_the_daily_cap_refuses_new_starts_unless_forced() {
+    let f = fixture();
+    f.agent.report_usage(Some(vett_core::cost::AgentUsage {
+        model: Some("claude-opus-4-5".into()),
+        input_tokens: Some(1200),
+        output_tokens: Some(300),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(40),
+        cost_micros: 2_500_000,
+    }));
+    let id = f.drafted();
+    let run = f.wait_state(&id, "drafted");
+    assert_eq!(run["cost_usd"], json!(2.5), "{run}");
+    let out = f.vett().args(["review", "show", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("  cost:   $2.50"), "{text}");
+
+    let (code, report) = f.json(&["cost", "--since", "7d", "--by", "action"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["by"], "action");
+    assert_eq!(report["rows"][0]["key"], "review");
+    assert_eq!(report["rows"][0]["calls"], 1);
+    assert_eq!(report["total"]["cost_usd"], json!(2.5));
+    assert_eq!(report["total"]["input_tokens"], 1200);
+    assert_eq!(report["cap"]["cap_usd"], Value::Null);
+    assert!(report["note"].as_str().unwrap().contains("not tracked"));
+    let (_, by_model) = f.json(&["cost", "--by", "model", "--project", "widget"]);
+    assert_eq!(by_model["rows"][0]["key"], "claude-opus-4-5", "{by_model}");
+    let (code, bad) = f.json(&["cost", "--since", "soon"]);
+    assert_eq!(
+        (code, &bad["error"]["code"]),
+        (2, &json!("invalid")),
+        "{bad}"
+    );
+
+    // Human output: the table, the total and the untracked note.
+    let out = f.vett().args(["cost"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("review") && text.contains("total"), "{text}");
+    assert!(text.contains("$2.50"), "{text}");
+    assert!(text.contains("note: interactive sessions"), "{text}");
+
+    // Past the cap: refused (exit 4) with the message, unless forced.
+    let (code, _) = f.json(&["config", "set", "cost.daily_cap_usd", "2"]);
+    assert_eq!(code, 0);
+    f.vcs
+        .set_pr_head(&f.repo.display().to_string(), 8, "head-8");
+    f.forge
+        .add_review_request(review_request("acme/widget", 8, "2026-11-20T00:00:00Z"));
+    let (code, doc) = f.json(&["review", "start", "acme/widget#8"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["error"]["message"],
+        "daily cost cap $2.00 reached (spent $2.50); raise cost.daily_cap_usd or wait until midnight"
+    );
+    let (code, runs) = f.json(&["review", "start", "acme/widget#8", "--force-over-cap"]);
+    assert_eq!(code, 0, "{runs}");
+    assert_eq!(runs[0]["number"], 8);
+    let (_, report) = f.json(&["cost"]);
+    assert_eq!(report["cap"]["level"], "reached", "{report}");
 }

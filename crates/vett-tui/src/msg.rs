@@ -27,10 +27,12 @@ pub enum Resource {
     ReviewRequests,
     /// Milestones (open and closed) of every project (asks GitHub).
     Milestones,
+    /// Agent cost today and over the last 7 days (the dashboard).
+    Costs,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 7] = [
+    pub const ALL: [Resource; 8] = [
         Self::Status,
         Self::Builds,
         Self::Reviews,
@@ -38,6 +40,7 @@ impl Resource {
         Self::MyPrs,
         Self::ReviewRequests,
         Self::Milestones,
+        Self::Costs,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
@@ -54,6 +57,7 @@ impl Resource {
             Self::MyPrs => "my PRs",
             Self::ReviewRequests => "review requests",
             Self::Milestones => "milestones",
+            Self::Costs => "costs",
         }
     }
 
@@ -68,7 +72,13 @@ impl Resource {
             "build" => &[Self::Builds, Self::Status],
             // ReviewRequests asks GitHub: `Refresh` coalesces its event refetches over a
             // longer gap, and the Reviews view shows run states from `Reviews` meanwhile.
-            "review" => &[Self::Reviews, Self::Status, Self::ReviewRequests],
+            "review" => &[
+                Self::Reviews,
+                Self::Status,
+                Self::ReviewRequests,
+                Self::Costs,
+            ],
+            "cost" => &[Self::Costs],
             "task" | "worktree" => &[Self::Tasks],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
@@ -93,6 +103,7 @@ pub enum Loaded {
     MyPrs(ListDto<PullRequestDto>),
     ReviewRequests(ListDto<ReviewRequestDto>),
     Milestones(ListDto<MilestoneDto>),
+    Costs(vett_api::CostSummaryDto),
 }
 
 impl Loaded {
@@ -105,6 +116,7 @@ impl Loaded {
             Self::MyPrs(_) => Resource::MyPrs,
             Self::ReviewRequests(_) => Resource::ReviewRequests,
             Self::Milestones(_) => Resource::Milestones,
+            Self::Costs(_) => Resource::Costs,
         }
     }
 }

@@ -98,6 +98,8 @@ pub struct Data {
     pub my_prs: Option<ListDto<PullRequestDto>>,
     pub review_requests: Option<ListDto<ReviewRequestDto>>,
     pub milestones: Option<ListDto<MilestoneDto>>,
+    /// Agent cost today and over the last 7 days.
+    pub costs: Option<vett_api::CostSummaryDto>,
 }
 
 impl Data {
@@ -107,6 +109,7 @@ impl Data {
             Loaded::Builds(v) => self.builds = Some(v),
             Loaded::Reviews(v) => self.reviews = Some(v),
             Loaded::Tasks(v) => self.tasks = Some(v),
+            Loaded::Costs(v) => self.costs = Some(v),
             Loaded::MyPrs(v) => self.my_prs = Some(v),
             Loaded::ReviewRequests(v) => self.review_requests = Some(v),
             Loaded::Milestones(v) => self.milestones = Some(v),
@@ -129,6 +132,8 @@ pub enum Action {
     CancelReview {
         id: String,
     },
+    /// Send the start the daily cost cap refused again, past the cap.
+    ForceStartReviews,
     /// Use this guide (`None`: no guide) for `project` in the start being planned, then ask
     /// whether to remember it.
     ChooseGuide {
@@ -890,6 +895,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             effects
         }
         Action::ContinueStart => reviews::continue_start(app),
+        Action::ForceStartReviews => reviews::force_start(app),
         Action::CancelReview { id } => {
             app.info("cancelling review…");
             vec![Effect::CancelReview { id }]

@@ -807,3 +807,44 @@ fn comments_over_the_cap_keep_the_most_severe_and_the_rest_go_in_the_summary() {
     assert_eq!(d.comments.len(), 5);
     assert!(!d.summary.contains("over the limit"));
 }
+
+#[test]
+fn usage_is_parsed_from_a_successful_result() {
+    let out = r#"{"type":"result","subtype":"success","is_error":false,"result":"{}",
+        "total_cost_usd":0.4321,
+        "usage":{"input_tokens":12,"output_tokens":3400,"cache_read_input_tokens":50000,
+                 "cache_creation_input_tokens":7000},
+        "modelUsage":{"claude-haiku-4-5":{"costUSD":0.01},
+                      "claude-opus-4-5":{"costUSD":0.4221}}}"#;
+    assert_eq!(
+        parse_usage(out).unwrap(),
+        vett_core::cost::AgentUsage {
+            model: Some("claude-opus-4-5".into()),
+            input_tokens: Some(12),
+            output_tokens: Some(3400),
+            cache_read_tokens: Some(50_000),
+            cache_write_tokens: Some(7000),
+            cost_micros: 432_100,
+        }
+    );
+}
+
+#[test]
+fn an_error_result_still_reports_what_it_cost() {
+    let out = r#"{"type":"result","subtype":"error_max_turns","is_error":true,
+        "total_cost_usd":0.05,"usage":{"input_tokens":1,"output_tokens":2}}"#;
+    let u = parse_usage(out).unwrap();
+    assert_eq!(u.cost_micros, 50_000);
+    assert_eq!(u.model, None);
+    assert_eq!(u.cache_read_tokens, None);
+}
+
+#[test]
+fn no_usage_or_no_json_is_none() {
+    assert_eq!(parse_usage(r#"{"type":"result","result":"x"}"#), None);
+    assert_eq!(parse_usage("not json"), None);
+    assert_eq!(parse_usage(""), None);
+    // A cost without token counts is still a cost.
+    let u = parse_usage(r#"{"total_cost_usd":1.5}"#).unwrap();
+    assert_eq!((u.cost_micros, u.input_tokens), (1_500_000, None));
+}

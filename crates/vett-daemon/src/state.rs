@@ -8,13 +8,14 @@ use tokio::sync::{broadcast, watch};
 use vett_core::Timestamp;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, Forge, IdGen, Notifier, ReviewStore, SleepInhibitor,
+    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, ReviewStore, SleepInhibitor,
     StateStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
 use vett_core::services::boards::BoardPrefs;
 use vett_core::services::builds::{BuildService, Pumped};
+use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
@@ -50,6 +51,8 @@ pub struct Ports {
     pub notifier: Arc<dyn Notifier>,
     /// What the daemon remembers across restarts (seen review requests, ...).
     pub state: Arc<dyn StateStore>,
+    /// What every agent call cost.
+    pub costs: Arc<dyn CostStore>,
 }
 
 pub struct Inner {
@@ -65,6 +68,7 @@ pub struct Inner {
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
     pub notify: Arc<NotifyService>,
+    pub costs: Arc<CostService>,
     pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
@@ -145,6 +149,47 @@ fn keep_awake_service(
     ))
 }
 
+/// The event bus, the newest published sequence number, and the log that publishes on it.
+fn event_log(ports: &Ports) -> (broadcast::Sender<Event>, Arc<AtomicU64>, Arc<EventLog>) {
+    let (bus, _) = broadcast::channel(1024);
+    let last_seq = Arc::new(AtomicU64::new(0));
+    let publisher = Arc::new(BroadcastPublisher {
+        tx: bus.clone(),
+        last_seq: last_seq.clone(),
+    });
+    let events = Arc::new(EventLog::new(
+        ports.store.clone(),
+        ports.clock.clone(),
+        publisher,
+    ));
+    (bus, last_seq, events)
+}
+
+/// The managed worktrees' directory, created and canonical: git reports canonical paths, so
+/// worktrees are compared and created under the canonical root.
+fn worktree_root(paths: &Paths) -> std::path::PathBuf {
+    let root = paths.managed_worktrees();
+    let _ = std::fs::create_dir_all(&root);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// Costs are counted per local day, in the daemon's time zone.
+fn cost_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    events: &Arc<EventLog>,
+) -> Arc<CostService> {
+    Arc::new(CostService::new(
+        ports.costs.clone(),
+        ports.store.clone(),
+        ports.state.clone(),
+        settings.clone(),
+        ports.clock.clone(),
+        events.clone(),
+        jiff::tz::TimeZone::system(),
+    ))
+}
+
 fn notify_service(
     ports: &Ports,
     settings: &Arc<SettingsService>,
@@ -162,17 +207,7 @@ fn notify_service(
 impl AppState {
     /// Fails when the config's `[builds]` limits are invalid.
     pub fn new(ports: Ports, paths: Paths, config: Config) -> anyhow::Result<Self> {
-        let (bus, _) = broadcast::channel(1024);
-        let last_seq = Arc::new(AtomicU64::new(0));
-        let publisher = Arc::new(BroadcastPublisher {
-            tx: bus.clone(),
-            last_seq: last_seq.clone(),
-        });
-        let events = Arc::new(EventLog::new(
-            ports.store.clone(),
-            ports.clock.clone(),
-            publisher,
-        ));
+        let (bus, last_seq, events) = event_log(&ports);
         let projects = ProjectService::new(
             ports.store.clone(),
             ports.vcs.clone(),
@@ -186,10 +221,7 @@ impl AppState {
         let forge_meta =
             ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone())
                 .with_board_prefs(boards.clone());
-        // git reports canonical paths; compare and create under the canonical root.
-        let worktree_root = paths.managed_worktrees();
-        let _ = std::fs::create_dir_all(&worktree_root);
-        let worktree_root = std::fs::canonicalize(&worktree_root).unwrap_or(worktree_root);
+        let worktree_root = worktree_root(&paths);
         let worktrees = WorktreeService::new(
             ports.store.clone(),
             ports.vcs.clone(),
@@ -221,6 +253,7 @@ impl AppState {
 
         let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
         let settings = settings_service(&ports, guides.clone(), &config)?;
+        let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let reviews = Arc::new(
             ReviewService::new(
@@ -237,7 +270,8 @@ impl AppState {
                 config.agents.max_review(),
             )
             .with_board_prefs(boards)
-            .with_settings(settings.clone()),
+            .with_settings(settings.clone())
+            .with_costs(costs.clone()),
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);
@@ -257,6 +291,7 @@ impl AppState {
             settings,
             keep_awake,
             notify,
+            costs,
             agent: ports.agent,
             events,
             bus,

@@ -64,6 +64,8 @@ pub enum Command {
         #[command(subcommand)]
         command: IssueCommand,
     },
+    /// What agent calls cost: totals since a time, by project, action, day or model
+    Cost(CostArgs),
     /// Desktop notifications (sent by the daemon per `notifications.*`)
     Notify {
         #[command(subcommand)]
@@ -115,6 +117,38 @@ pub enum ConfigCommand {
         #[arg(long)]
         project: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct CostArgs {
+    /// From when: today (local midnight), 24h, 7d, 30d, or a date like 2026-11-01
+    #[arg(long, default_value = "today", value_name = "WHEN")]
+    pub since: String,
+    /// Only this project (name, id, root or owner/repo)
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Group the totals by
+    #[arg(long, value_enum, default_value_t = CostByArg::Action)]
+    pub by: CostByArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CostByArg {
+    Project,
+    Action,
+    Day,
+    Model,
+}
+
+impl CostByArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Action => "action",
+            Self::Day => "day",
+            Self::Model => "model",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -263,6 +297,9 @@ pub struct TaskNewArgs {
     pub launch: bool,
     #[command(flatten)]
     pub launch_opts: LaunchArgs,
+    /// With --base auto: ask the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+    #[arg(long)]
+    pub force_over_cap: bool,
 }
 
 pub const LAUNCH_HELP: &str = "\
@@ -653,6 +690,9 @@ pub struct ReviewStartArgs {
     /// Place in the agent queue (default: high for named pull requests, normal with --pending)
     #[arg(long, value_enum)]
     pub priority: Option<PriorityArg>,
+    /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+    #[arg(long)]
+    pub force_over_cap: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -781,6 +821,9 @@ pub struct AuthorArgs {
     /// Do not open the editor or ask; copy the linked issue's milestone and labels
     #[arg(long)]
     pub yes: bool,
+    /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+    #[arg(long)]
+    pub force_over_cap: bool,
 }
 
 #[derive(Debug, Args)]

@@ -79,6 +79,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         inhibitor: inhibitor.clone(),
         notifier: notifier.clone(),
         state: store.clone(),
+        costs: store.clone(),
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());

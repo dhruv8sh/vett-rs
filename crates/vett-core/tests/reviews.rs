@@ -154,6 +154,7 @@ impl H {
     async fn start(&self, numbers: &[u64]) -> CoreResult<Vec<ReviewRun>> {
         self.reviews
             .start(StartReview {
+                force_over_cap: false,
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides: GuidePlan::default(),
@@ -285,6 +286,7 @@ async fn start_refuses_unknown_prs_and_projects() {
     let err = h
         .reviews
         .start(StartReview {
+            force_over_cap: false,
             items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
             profile: over("low"),
             guides: GuidePlan::default(),
@@ -346,7 +348,7 @@ async fn single_starts_are_high_bulk_starts_normal_and_high_goes_first() {
     h.clock.advance_secs(1);
     let bulk = h
         .reviews
-        .start_pending(None, None, &over("low"), &GuidePlan::default(), None)
+        .start_pending(None, None, &over("low"), &GuidePlan::default(), None, false)
         .await
         .unwrap();
     let bulk: Vec<_> = bulk.into_iter().filter(|r| r.number != 1).collect();
@@ -355,6 +357,7 @@ async fn single_starts_are_high_bulk_starts_normal_and_high_goes_first() {
     let urgent = h
         .reviews
         .start(StartReview {
+            force_over_cap: false,
             items: vec![(h.widget.id, 3)],
             profile: over("low"),
             guides: GuidePlan::default(),
@@ -383,6 +386,7 @@ async fn a_higher_priority_review_overtakes_older_queued_ones() {
         h.request(n, "2026-11-26T08:00:00Z");
     }
     let low = |n: u64, p: TaskPriority| StartReview {
+        force_over_cap: false,
         items: vec![(h.widget.id, n)],
         profile: over("low"),
         guides: GuidePlan::default(),
@@ -858,6 +862,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
             &over("low"),
             &GuidePlan::default(),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -872,6 +877,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
             &over("low"),
             &GuidePlan::default(),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -887,6 +893,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
             &over("low"),
             &GuidePlan::default(),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1204,6 +1211,7 @@ impl H {
     async fn start_with(&self, numbers: &[u64], guides: GuidePlan) -> CoreResult<Vec<ReviewRun>> {
         self.reviews
             .start(StartReview {
+                force_over_cap: false,
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides,
@@ -1336,6 +1344,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
     let err = h
         .reviews
         .start(StartReview {
+            force_over_cap: false,
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: path(GUIDE),
@@ -1352,6 +1361,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
     let runs = h
         .reviews
         .start(StartReview {
+            force_over_cap: false,
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: plan,
@@ -1370,7 +1380,7 @@ async fn start_pending_reads_guides_per_project() {
     h.request(1, "2026-11-26T08:00:00Z");
     let runs = h
         .reviews
-        .start_pending(None, None, &over("low"), &path(GUIDE), None)
+        .start_pending(None, None, &over("low"), &path(GUIDE), None, false)
         .await
         .unwrap();
     assert_eq!(runs[0].guide.as_ref().unwrap().path, GUIDE);
@@ -1441,6 +1451,7 @@ impl H {
         let run = self
             .reviews
             .start(StartReview {
+                force_over_cap: false,
                 items: vec![(self.widget.id, number)],
                 profile,
                 guides: GuidePlan::default(),
@@ -1526,6 +1537,7 @@ async fn the_review_profile_sets_effort_and_model_unless_the_start_overrides_the
         let err = h
             .reviews
             .start(StartReview {
+                force_over_cap: false,
                 items: vec![(h.widget.id, 4)],
                 profile: bad,
                 guides: GuidePlan::default(),

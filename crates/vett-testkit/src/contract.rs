@@ -518,3 +518,67 @@ pub async fn state_store_contract<S: vett_core::ports::StateStore + 'static>(
     // Removing what is not there is fine.
     store.put_state("missing", None).await.unwrap();
 }
+
+/// `CostStore`: entries round-trip (unknown token counts stay unknown), come back oldest
+/// first, from `since` on (inclusive), and only of `project` when one is given.
+pub async fn cost_store_contract<S: vett_core::ports::CostStore + 'static>(
+    make: impl Fn() -> Arc<S>,
+) {
+    use vett_core::cost::{AgentUsage, CostEntry};
+    use vett_core::ids::ProjectId;
+    use vett_core::settings::AgentClass;
+    let store = make();
+    let at = |s: &str| -> vett_core::Timestamp { s.parse().unwrap() };
+    let widget: ProjectId = "0192aaaa-bbbb-7ccc-8ddd-000000000001".parse().unwrap();
+    let gadget: ProjectId = "0192aaaa-bbbb-7ccc-8ddd-000000000002".parse().unwrap();
+    let entry = |ts: &str, project: Option<ProjectId>, action, micros| CostEntry {
+        ts: at(ts),
+        project,
+        action,
+        reference: format!("ref-{micros}"),
+        usage: AgentUsage {
+            model: Some("claude-opus-4-5".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(20),
+            cache_read_tokens: None,
+            cache_write_tokens: Some(5),
+            cost_micros: micros,
+        },
+    };
+    let late = entry(
+        "2026-11-28T12:00:00Z",
+        Some(widget),
+        AgentClass::Review,
+        1_250_000,
+    );
+    let early = entry(
+        "2026-11-27T09:00:00Z",
+        Some(gadget),
+        AgentClass::Helper,
+        30_000,
+    );
+    let mut bare = entry("2026-11-28T08:00:00Z", None, AgentClass::PrIssue, 0);
+    bare.usage = AgentUsage::default();
+    for e in [&late, &early, &bare] {
+        store.insert_cost(e).await.unwrap();
+    }
+    let all = store
+        .list_costs(at("2026-01-01T00:00:00Z"), None)
+        .await
+        .unwrap();
+    assert_eq!(all, vec![early.clone(), bare.clone(), late.clone()]);
+    assert_eq!(
+        store
+            .list_costs(at("2026-11-28T08:00:00Z"), None)
+            .await
+            .unwrap(),
+        vec![bare, late.clone()]
+    );
+    assert_eq!(
+        store
+            .list_costs(at("2026-01-01T00:00:00Z"), Some(widget))
+            .await
+            .unwrap(),
+        vec![late]
+    );
+}

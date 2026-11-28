@@ -34,7 +34,70 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(top);
     draw_builds(app, frame, left);
     draw_reviews(app, frame, right);
-    draw_events(app, frame, bottom);
+    let [costs, events] =
+        Layout::horizontal([Constraint::Length(44), Constraint::Fill(1)]).areas(bottom);
+    draw_costs(app, frame, costs);
+    draw_events(app, frame, events);
+}
+
+/// `▁▂▃▄▅▆▇█`: each day's cost against the largest.
+fn sparkline(days: &[vett_api::CostDayDto]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max = days.iter().map(|d| d.cost_usd).fold(0.0_f64, f64::max);
+    days.iter()
+        .map(|d| {
+            if max <= 0.0 || d.cost_usd <= 0.0 {
+                BARS[0]
+            } else {
+                // 0..=7 by construction.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = ((d.cost_usd / max) * 7.0).round() as usize;
+                BARS[i.min(7)]
+            }
+        })
+        .collect()
+}
+
+fn draw_costs(app: &App, frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = match &app.data.costs {
+        None => vec![Line::from("loading…".dim())],
+        Some(c) => {
+            let mut lines = vec![Line::from(vec![
+                Span::from("today ").dim(),
+                Span::from(format!("${:.2}", c.today_total.cost_usd)).bold(),
+                Span::from("  7d ").dim(),
+                Span::from(format!("${:.2}", c.week_total.cost_usd)).bold(),
+                Span::from(format!("  {}", sparkline(&c.daily))),
+            ])];
+            if let Some(cap) = c.cap.cap_usd {
+                let text = format!("cap ${cap:.2} ({}): {}", c.cap.scope, c.cap.level);
+                lines.push(match c.cap.level.as_str() {
+                    "reached" => Line::from(text.red().bold()),
+                    "warn" => Line::from(text.yellow()),
+                    _ => Line::from(text.dim()),
+                });
+            }
+            for week in &c.week {
+                let today = c
+                    .today
+                    .iter()
+                    .find(|t| t.key == week.key)
+                    .map_or(0.0, |t| t.cost_usd);
+                lines.push(Line::from(format!(
+                    "{:<10} today ${today:>7.2}  7d ${:>7.2}",
+                    week.key, week.cost_usd
+                )));
+            }
+            lines.push(Line::from("launched sessions are not tracked".dim()));
+            lines
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(Block::bordered().title(" Agent cost ")),
+        area,
+    );
 }
 
 fn summary_line(app: &App) -> Line<'static> {
@@ -234,6 +297,59 @@ mod tests {
         let screen = render(&app, 200, 30);
         assert!(screen.contains('☕'), "{screen}");
         assert!(screen.contains("awake: 2 reviews running"), "{screen}");
+    }
+
+    #[test]
+    fn renders_the_cost_panel_with_the_cap_and_a_sparkline() {
+        let mut app = app();
+        let row = |key: &str, usd: f64| vett_api::CostRowDto {
+            key: key.into(),
+            calls: 1,
+            cost_usd: usd,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        let summary = vett_api::CostSummaryDto {
+            today: vec![row("review", 1.5)],
+            today_total: row("total", 1.5),
+            week: vec![row("review", 4.25), row("helper", 0.5)],
+            week_total: row("total", 4.75),
+            daily: (0..7)
+                .map(|i| vett_api::CostDayDto {
+                    day: format!("2026-11-2{i}"),
+                    cost_usd: f64::from(i),
+                })
+                .collect(),
+            cap: vett_api::CostCapDto {
+                cap_usd: Some(2.0),
+                spent_usd: 1.5,
+                level: "warn".into(),
+                scope: "global".into(),
+            },
+            note: "n".into(),
+        };
+        update(&mut app, Msg::Loaded(crate::msg::Loaded::Costs(summary)));
+        let screen = render(&app, 160, 40);
+        assert!(screen.contains("Agent cost"), "{screen}");
+        assert!(
+            screen.contains("today $1.50  7d $4.75  ▁▂▃▅▆▇█"),
+            "{screen}"
+        );
+        assert!(screen.contains("cap $2.00 (global): warn"), "{screen}");
+        assert!(
+            screen.contains("review     today $   1.50  7d $   4.25"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("helper     today $   0.00  7d $   0.50"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("launched sessions are not tracked"),
+            "{screen}"
+        );
     }
 
     #[test]

@@ -88,7 +88,7 @@ impl BaseService {
         ctx: &BaseContext,
         profile: &AgentProfile,
     ) -> CoreResult<BaseSuggestion> {
-        let raw = advisor.suggest_base(ctx, profile).await?;
+        let raw = advisor.suggest_base(ctx, profile).await?.value;
         Ok(base::validate(ctx, raw))
     }
 }

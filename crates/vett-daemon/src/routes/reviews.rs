@@ -87,6 +87,7 @@ pub async fn start(
                 &profile,
                 &guides,
                 priority,
+                req.force_over_cap,
             )
             .await?
     } else {
@@ -100,6 +101,7 @@ pub async fn start(
                 profile,
                 guides,
                 priority,
+                force_over_cap: req.force_over_cap,
             })
             .await?
     };

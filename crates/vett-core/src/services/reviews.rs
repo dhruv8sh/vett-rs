@@ -31,6 +31,7 @@ use crate::review::{
     ReviewState, StartedReview, strip_frontmatter,
 };
 use crate::services::boards::{BoardPrefs, Boards};
+use crate::services::costs::CostService;
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
 use crate::services::settings::SettingsService;
@@ -78,6 +79,8 @@ pub struct StartReview {
     pub guides: GuidePlan,
     /// The runs' queue priority; `high` (a person asked for these) when `None`.
     pub priority: Option<TaskPriority>,
+    /// Start (and run) them even past the daily cost cap.
+    pub force_over_cap: bool,
 }
 
 /// The review context files the default selection uses when nothing is stored.
@@ -143,6 +146,8 @@ struct Slot {
     /// Set when a cancel was requested; checked before the agent starts and applied right
     /// after it started.
     cancel: Option<String>,
+    /// What the agent call cost, once it ended.
+    usage: Option<crate::cost::AgentUsage>,
 }
 
 pub struct ReviewService {
@@ -159,6 +164,8 @@ pub struct ReviewService {
     max_running: usize,
     boards: Boards,
     settings: Arc<SettingsService>,
+    /// Records each run's cost and holds the queue at the daily cap (none: no tracking).
+    costs: Option<Arc<CostService>>,
     /// Reviews being driven. Held while admitting, cancelling and finishing, so those never
     /// interleave; never held across an agent start or a git command.
     running: futures::lock::Mutex<HashMap<ReviewId, Slot>>,
@@ -193,6 +200,7 @@ impl ReviewService {
         let settings = Arc::new(SettingsService::new(projects.clone(), guides.clone()));
         Self {
             settings,
+            costs: None,
             store,
             projects,
             guides,
@@ -226,6 +234,28 @@ impl ReviewService {
     pub fn with_settings(mut self, settings: Arc<SettingsService>) -> Self {
         self.settings = settings;
         self
+    }
+
+    /// Records what each run cost and enforces `cost.daily_cap_usd`.
+    #[must_use]
+    pub fn with_costs(mut self, costs: Arc<CostService>) -> Self {
+        self.costs = Some(costs);
+        self
+    }
+
+    /// `Refused` when the daily cap of a project among `projects` is reached (unless
+    /// `force`).
+    async fn gate(&self, projects: Vec<ProjectId>, force: bool) -> CoreResult<()> {
+        let Some(costs) = &self.costs else {
+            return Ok(());
+        };
+        let mut seen = HashSet::new();
+        for id in projects {
+            if seen.insert(id) {
+                costs.gate(Some(id), force).await?;
+            }
+        }
+        Ok(())
     }
 
     pub fn paths(&self) -> &ReviewPaths {
@@ -320,9 +350,20 @@ impl ReviewService {
             };
             targets.push((project.clone(), request));
         }
+        self.gate(
+            targets.iter().map(|(p, _)| p.id).collect(),
+            start.force_over_cap,
+        )
+        .await?;
         let priority = start.priority.unwrap_or(TaskPriority::High);
-        self.enqueue(targets, &start.profile, &start.guides, priority)
-            .await
+        self.enqueue(
+            targets,
+            &start.profile,
+            &start.guides,
+            priority,
+            start.force_over_cap,
+        )
+        .await
     }
 
     /// Queues a review of every non-draft PR awaiting the current user's review whose last
@@ -336,6 +377,7 @@ impl ReviewService {
         profile: &ProfileOverride,
         guides: &GuidePlan,
         priority: Option<TaskPriority>,
+        force_over_cap: bool,
     ) -> CoreResult<Vec<ReviewRun>> {
         let listing = self.requests(project).await?;
         let cutoff = older_than.map(|d| {
@@ -352,8 +394,16 @@ impl ReviewService {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.enqueue(targets, profile, guides, priority.unwrap_or_default())
-            .await
+        self.gate(targets.iter().map(|(p, _)| p.id).collect(), force_over_cap)
+            .await?;
+        self.enqueue(
+            targets,
+            profile,
+            guides,
+            priority.unwrap_or_default(),
+            force_over_cap,
+        )
+        .await
     }
 
     /// The guide of every project among `targets`, read now.
@@ -556,6 +606,7 @@ impl ReviewService {
         over: &ProfileOverride,
         plan: &GuidePlan,
         priority: TaskPriority,
+        force_over_cap: bool,
     ) -> CoreResult<Vec<ReviewRun>> {
         // Each project's profile, with the start's overrides; checked before anything is
         // queued.
@@ -622,6 +673,8 @@ impl ReviewService {
                 guide: guides.get(&project.id).cloned().flatten(),
                 model,
                 priority,
+                cost_micros: None,
+                force_over_cap,
             };
             let queued = async {
                 self.store.insert_review(&run).await?;
@@ -674,10 +727,22 @@ impl ReviewService {
             .store
             .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
             .await?;
+        // Past the daily cost cap only forced runs start; the others wait (until midnight
+        // or a higher cap).
+        let mut held: HashSet<ProjectId> = HashSet::new();
+        if let Some(costs) = &self.costs {
+            let mut checked = HashSet::new();
+            for r in queued.iter().filter(|r| !r.force_over_cap) {
+                if checked.insert(r.project) && costs.gate(Some(r.project), false).await.is_err() {
+                    held.insert(r.project);
+                }
+            }
+        }
         // A row whose `running` write failed may still say queued; never start it twice.
-        let Some(mut run) =
-            crate::review::next_queued(&queued, |r| running.contains_key(&r.id)).cloned()
-        else {
+        let Some(mut run) = crate::review::next_queued(&queued, |r| {
+            running.contains_key(&r.id) || (!r.force_over_cap && held.contains(&r.project))
+        })
+        .cloned() else {
             return Ok(None);
         };
         let mut started = run.clone();
@@ -803,7 +868,11 @@ impl ReviewService {
         if self.cancel_requested(id).await {
             return ReviewOutcome::Cancelled;
         }
-        let StartedReview { cancel, done } = match self.agent.start(spec).await {
+        let StartedReview {
+            cancel,
+            done,
+            usage,
+        } = match self.agent.start(spec).await {
             Ok(started) => started,
             Err(e) => return ReviewOutcome::Failed(format!("could not start the agent: {e}")),
         };
@@ -818,7 +887,15 @@ impl ReviewService {
             }
             slot.stop = Some(cancel);
         }
-        done.await
+        let outcome = done.await;
+        let used = usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(slot) = self.running.lock().await.get_mut(&id) {
+            slot.usage = used;
+        }
+        outcome
     }
 
     async fn cancel_requested(&self, id: ReviewId) -> bool {
@@ -838,11 +915,24 @@ impl ReviewService {
 
     async fn finish(&self, id: ReviewId, outcome: ReviewOutcome) -> CoreResult<()> {
         let mut running = self.running.lock().await;
-        let cancel = running.remove(&id).and_then(|slot| slot.cancel);
+        let (cancel, usage) = running
+            .remove(&id)
+            .map_or((None, None), |slot| (slot.cancel, slot.usage));
         let mut run = self.get(id).await?;
+        if let (Some(costs), Some(usage)) = (&self.costs, &usage) {
+            costs
+                .record_quietly(
+                    Some(run.project),
+                    AgentClass::Review,
+                    &id.to_string(),
+                    Some(usage),
+                )
+                .await;
+        }
         if run.state != ReviewState::Running {
             return Ok(());
         }
+        run.cost_micros = usage.as_ref().map(|u| u.cost_micros);
         // A requested cancel wins over a failure it caused (a killed agent, an interrupted
         // fetch): record the reason the user gave.
         let outcome = match (outcome, cancel.is_some()) {
@@ -1237,6 +1327,9 @@ impl ReviewService {
         }
         if let Some(reason) = &run.reason {
             payload["reason"] = json!(reason);
+        }
+        if let Some(micros) = run.cost_micros {
+            payload["cost_usd"] = json!(crate::cost::usd(micros));
         }
         if let Some(url) = url {
             payload["url"] = json!(url);

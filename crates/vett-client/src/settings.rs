@@ -19,6 +19,23 @@ fn with_project(path: &str, project: Option<&str>) -> Result<String, ClientError
 }
 
 impl Client {
+    /// `GET /v1/costs`: agent cost totals.
+    pub async fn costs(
+        &self,
+        params: &vett_api::CostParams,
+    ) -> Result<vett_api::CostReportDto, ClientError> {
+        self.get_query(routes::COSTS, params).await
+    }
+
+    /// `GET /v1/costs/summary`: today and the last 7 days, and the daily cap.
+    pub async fn cost_summary(
+        &self,
+        project: Option<&str>,
+    ) -> Result<vett_api::CostSummaryDto, ClientError> {
+        self.get(&with_project(routes::COSTS_SUMMARY, project)?)
+            .await
+    }
+
     /// `POST /v1/notify/test`: the daemon sends one test desktop notification.
     pub async fn notify_test(&self) -> Result<vett_api::NotifyTestDto, ClientError> {
         self.post_empty(routes::NOTIFY_TEST).await

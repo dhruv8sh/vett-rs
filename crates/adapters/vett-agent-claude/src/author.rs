@@ -221,7 +221,7 @@ impl ClaudeReviewAgent {
         guidance: &[ReviewGuide],
         profile: &AgentProfile,
         cwd: &Path,
-    ) -> Result<Draft, PortError> {
+    ) -> Result<vett_core::cost::Metered<Draft>, PortError> {
         let guidance_path = match guidance_text(request, guidance) {
             Some(text) => {
                 let path = cwd.join(GUIDANCE_FILE);
@@ -248,7 +248,8 @@ impl ClaudeReviewAgent {
                 &format!("write the {what}"),
             )
             .await?;
-        parse_draft(&out, ok, &err, what)
+        let usage = crate::parse_usage(&out);
+        parse_draft(&out, ok, &err, what).map(|v| vett_core::cost::Metered::new(v, usage))
     }
 }
 
@@ -259,7 +260,7 @@ impl DraftWriter for ClaudeReviewAgent {
         request: &DraftRequest,
         guidance: &[ReviewGuide],
         profile: &AgentProfile,
-    ) -> Result<Draft, PortError> {
+    ) -> Result<vett_core::cost::Metered<Draft>, PortError> {
         let scratch = scratch_dir("author")?;
         let result = self.run_author(request, guidance, profile, &scratch).await;
         let _ = std::fs::remove_dir_all(&scratch);
@@ -347,7 +348,10 @@ mod tests {
             .write_draft(&pr_request(), &guidance, &profile)
             .await
             .unwrap();
-        assert_eq!((d.title.as_str(), d.body.as_str()), ("Fix login", "Body"));
+        assert_eq!(
+            (d.value.title.as_str(), d.value.body.as_str()),
+            ("Fix login", "Body")
+        );
         let raw = std::fs::read_to_string(dir.path().join("argv")).unwrap();
         let argv: Vec<&str> = raw.trim_end_matches('\0').split('\0').collect();
         let value = |flag: &str| argv[argv.iter().position(|a| *a == flag).unwrap() + 1];
@@ -395,7 +399,7 @@ mod tests {
             templates: vec![],
         });
         let d = agent.write_draft(&req, &[], &profile).await.unwrap();
-        assert_eq!(d.title, "T");
+        assert_eq!(d.value.title, "T");
         let raw = std::fs::read_to_string(dir.path().join("argv")).unwrap();
         assert!(!raw.contains("--append-system-prompt-file"));
         assert!(raw.contains("--effort\0high\0"));

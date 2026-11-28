@@ -105,6 +105,12 @@ pub struct ReviewsState {
     pub starting: bool,
     /// The start being planned: its review guides are being chosen.
     pub plan: Option<StartPlan>,
+    /// The last start sent (prs, effort, guides), to resend past the cost cap.
+    pub last_start: Option<(
+        Vec<ReviewPrRef>,
+        String,
+        BTreeMap<String, GuideSelectionDto>,
+    )>,
     /// A bulk post in flight; `P` waits for it.
     pub bulk: Option<BulkPost>,
 }
@@ -553,10 +559,30 @@ pub fn continue_start(app: &mut App) -> Vec<Effect> {
         plan.prs.len(),
         plan.effort
     ));
+    app.reviews.last_start = Some((plan.prs.clone(), plan.effort.clone(), plan.guides.clone()));
     vec![Effect::StartReviews {
         prs: plan.prs,
         effort: plan.effort,
         guides: plan.guides,
+        force_over_cap: false,
+    }]
+}
+
+/// The user confirmed starting past the daily cost cap: resend the refused start, forced.
+pub fn force_start(app: &mut App) -> Vec<Effect> {
+    let Some((prs, effort, guides)) = app.reviews.last_start.take() else {
+        return Vec::new();
+    };
+    app.reviews.starting = true;
+    app.info(format!(
+        "starting {} review(s) past the daily cost cap…",
+        prs.len()
+    ));
+    vec![Effect::StartReviews {
+        prs,
+        effort,
+        guides,
+        force_over_cap: true,
     }]
 }
 
@@ -1401,6 +1427,22 @@ pub fn on_save_failed(app: &mut App, id: &str, error: &ErrorBody) {
 
 pub fn on_start_failed(app: &mut App, error: &ErrorBody) {
     app.reviews.starting = false;
+    if error.code == vett_api::ErrorCode::Refused && app.reviews.last_start.is_some() {
+        let count = app.reviews.last_start.as_ref().map_or(0, |s| s.0.len());
+        app.confirm(
+            ConfirmDialog::new(
+                "Daily cost cap reached",
+                vec![
+                    error.message.clone(),
+                    String::new(),
+                    format!("Start these {count} review(s) anyway, past the cap?"),
+                ],
+            ),
+            crate::app::Action::ForceStartReviews,
+        );
+        return;
+    }
+    app.reviews.last_start = None;
     app.error(format!("cannot start the reviews: {}", describe(error)));
 }
 
@@ -1728,6 +1770,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(r.effort.as_str()),
                     guide_cell(r.guide.as_ref()),
                     Cell::from(fmt::age(when, app.wall)),
+                    Cell::from(r.cost_usd.map(|c| format!("${c:.2}")).unwrap_or_default()),
                     note_cell(r, note),
                 ],
             )
@@ -1760,6 +1803,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
             "effort",
             "guide",
             "age",
+            "cost",
             "title / reason",
         ],
         vec![
@@ -1769,6 +1813,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
             Constraint::Length(6),
             Constraint::Length(16),
             Constraint::Length(5),
+            Constraint::Length(6),
             Constraint::Fill(1),
         ],
         rows,
@@ -2357,6 +2402,7 @@ mod tests {
                 ],
                 effort: "high".into(),
                 guides: BTreeMap::new(),
+                force_over_cap: false,
             }]
         );
     }
@@ -2375,6 +2421,7 @@ mod tests {
             }],
             effort: "medium".into(),
             guides: BTreeMap::new(),
+            force_over_cap: false,
         }));
     }
 
@@ -2623,6 +2670,41 @@ mod tests {
         assert!(app.status.as_ref().unwrap().text.contains("claude"));
         update(&mut app, key('s'));
         assert!(matches!(app.modal, Some(Modal::Picker { .. })));
+    }
+
+    #[test]
+    fn a_cost_cap_refusal_asks_and_y_resends_the_start_forced() {
+        let mut app = on_reviews();
+        app.reviews.last_start = Some((Vec::new(), "medium".into(), BTreeMap::new()));
+        app.modal = None;
+        update(
+            &mut app,
+            Msg::ReviewsStartFailed {
+                error: error(
+                    ErrorCode::Refused,
+                    "daily cost cap $5.00 reached (spent $5.10); raise cost.daily_cap_usd or wait until midnight",
+                    None,
+                ),
+            },
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::Confirm { .. })),
+            "{:?}",
+            app.modal
+        );
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::StartReviews {
+                    force_over_cap: true,
+                    ..
+                }
+            )),
+            "{fx:?}"
+        );
+        // Nothing is left to resend: a second refusal cannot loop.
+        assert!(app.reviews.last_start.is_none());
     }
 
     #[test]

@@ -111,7 +111,8 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         tasks: store.clone(),
         builds: store.clone(),
         reviews: store.clone(),
-        state: store,
+        state: store.clone(),
+        costs: store,
         agent: Arc::new(ClaudeLocator {
             configured: config.agents.claude.clone(),
             user_settings: config.agents.claude_user_settings,

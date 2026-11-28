@@ -604,12 +604,14 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             prs,
             effort,
             guides,
+            force_over_cap,
         } => {
             let requested_at = jiff::Timestamp::now();
             let request = StartReviewsRequest {
                 prs,
                 effort: Some(effort),
                 guides,
+                force_over_cap,
                 ..StartReviewsRequest::default()
             };
             match client.start_reviews(&request).await {
@@ -726,6 +728,7 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
         Resource::Milestones => {
             Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
         }
+        Resource::Costs => Loaded::Costs(client.cost_summary(None).await?),
     })
 }
 

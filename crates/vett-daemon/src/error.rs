@@ -64,6 +64,11 @@ impl From<CoreError> for ApiError {
                 message,
                 hint,
             },
+            CoreError::Refused { message, hint } => ErrorBody {
+                code: ErrorCode::Refused,
+                message,
+                hint,
+            },
             e @ CoreError::InvalidTransition { .. } => {
                 ErrorBody::new(ErrorCode::Refused, e.to_string())
             }

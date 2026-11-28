@@ -96,7 +96,7 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         Resource::Tasks => tasks::on_loaded(app),
         Resource::MyPrs | Resource::ReviewRequests => prs::on_loaded(app),
         Resource::Milestones => milestones::on_loaded(app),
-        Resource::Status | Resource::Reviews => {}
+        Resource::Status | Resource::Reviews | Resource::Costs => {}
     }
     reviews::on_loaded(app, resource);
 }

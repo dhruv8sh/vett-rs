@@ -67,6 +67,11 @@ pub fn review_guide(selector: &str) -> String {
 /// Sends one test desktop notification (`POST`), whatever the settings say.
 pub const NOTIFY_TEST: &str = "/v1/notify/test";
 
+/// Agent cost totals (`GET`, [`crate::CostParams`]).
+pub const COSTS: &str = "/v1/costs";
+/// Today and the last 7 days by action, and the daily cap (`GET`, `?project=`).
+pub const COSTS_SUMMARY: &str = "/v1/costs/summary";
+
 pub const SETTINGS: &str = "/v1/settings";
 /// axum route pattern; build concrete paths with [`setting`].
 pub const SETTING: &str = "/v1/settings/{key}";

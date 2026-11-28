@@ -139,6 +139,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
                 agent: args.launch_opts.agent.clone(),
                 model: args.launch_opts.model.clone(),
                 effort: args.launch_opts.effort.clone(),
+                force_over_cap: args.force_over_cap,
             })
             .await?;
         let base = choose(ctx.json, &suggested, args.launch_opts.yes)?;

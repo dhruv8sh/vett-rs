@@ -338,6 +338,9 @@ pub struct SuggestBaseReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Run the agent even past `cost.daily_cap_usd` (else refused, exit 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_over_cap: bool,
 }
 
 /// The checked suggestion: `base` is a known branch (else the default branch, and `reason`
@@ -527,7 +530,7 @@ pub struct ReviewDraftDto {
     pub comments: Vec<DraftCommentDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewDto {
     pub id: String,
     /// Last 8 characters of `id`; accepted wherever a review id is.
@@ -567,6 +570,9 @@ pub struct ReviewDto {
     /// Its place in the agent queue, one of [`PRIORITIES`].
     #[serde(default = "normal")]
     pub priority: String,
+    /// What the agent call cost in US dollars, once it ended (`null`: not reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// A review guide given to a review run (its content stays in the daemon).
@@ -752,6 +758,9 @@ pub struct StartReviewsRequest {
     /// `normal` with `pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// Start (and run) them even past `cost.daily_cap_usd` (else refused, exit 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_over_cap: bool,
 }
 
 fn default_review_limit() -> u32 {
@@ -956,6 +965,7 @@ pub const SETTING_SECTIONS: &[&str] = &[
     "toggles",
     "reviews",
     "notifications",
+    "cost",
 ];
 /// Where a setting's value came from, as [`SettingDto::source`] spells it.
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
@@ -1073,6 +1083,9 @@ pub struct PrDraftReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Run the agent even past `cost.daily_cap_usd` (else refused, exit 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_over_cap: bool,
 }
 
 /// The issue a task is for (its name starts with the number), as the forge has it.
@@ -1175,6 +1188,9 @@ pub struct IssueDraftReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Run the agent even past `cost.daily_cap_usd` (else refused, exit 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_over_cap: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1251,4 +1267,85 @@ pub struct BoardDto {
     pub title: Option<String>,
     #[serde(default)]
     pub statuses: Vec<String>,
+}
+
+/// How cost totals are grouped, as [`CostParams::by`] spells them.
+pub const COST_GROUPS: &[&str] = &["project", "action", "day", "model"];
+
+/// Query of `GET /v1/costs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CostParams {
+    /// `today` (default: since local midnight), `24h`, `7d`, `30d`, or a date (`2026-11-01`,
+    /// from its local midnight).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Only this project (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// One of [`COST_GROUPS`] (default `action`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// A cost total: of one group, or of everything (`key` = `total`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostRowDto {
+    pub key: String,
+    pub calls: u64,
+    pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// Today's spending against `cost.daily_cap_usd`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostCapDto {
+    /// `null`: no cap.
+    pub cap_usd: Option<f64>,
+    pub spent_usd: f64,
+    /// `under`, `warn` (80% or more) or `reached`.
+    pub level: String,
+    /// `project` when the project's own cap applies (and `spent_usd` is that project's),
+    /// else `global`.
+    pub scope: String,
+}
+
+/// Answer of `GET /v1/costs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostReportDto {
+    /// RFC 3339.
+    pub since: String,
+    /// One of [`COST_GROUPS`].
+    pub by: String,
+    /// Largest first (days oldest first).
+    pub rows: Vec<CostRowDto>,
+    pub total: CostRowDto,
+    pub cap: CostCapDto,
+    /// What is not counted.
+    pub note: String,
+}
+
+/// One local day's total.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostDayDto {
+    /// `2026-11-28`.
+    pub day: String,
+    pub cost_usd: f64,
+}
+
+/// Answer of `GET /v1/costs/summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostSummaryDto {
+    /// Today by action.
+    pub today: Vec<CostRowDto>,
+    pub today_total: CostRowDto,
+    /// The last 7 local days (today included) by action.
+    pub week: Vec<CostRowDto>,
+    pub week_total: CostRowDto,
+    /// The last 7 local days, oldest first.
+    pub daily: Vec<CostDayDto>,
+    pub cap: CostCapDto,
+    pub note: String,
 }

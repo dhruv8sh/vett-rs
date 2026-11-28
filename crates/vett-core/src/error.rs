@@ -62,6 +62,12 @@ pub enum CoreError {
         message: String,
         hint: Option<String>,
     },
+    /// Not done now, by policy (e.g. the daily cost cap); the user can change that.
+    #[error("{message}")]
+    Refused {
+        message: String,
+        hint: Option<String>,
+    },
     #[error("cannot move {what} from {from} to {to}")]
     InvalidTransition {
         what: String,

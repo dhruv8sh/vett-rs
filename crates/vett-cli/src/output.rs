@@ -491,6 +491,31 @@ pub fn keep_awake(k: &vett_api::KeepAwakeDto) -> String {
     }
 }
 
+/// Cost totals as a table, the total last.
+pub fn cost_table(r: &vett_api::CostReportDto) -> Table {
+    let mut t = table(&[
+        &r.by.to_uppercase(),
+        "CALLS",
+        "COST",
+        "INPUT",
+        "OUTPUT",
+        "CACHE READ",
+        "CACHE WRITE",
+    ]);
+    for row in r.rows.iter().chain(std::iter::once(&r.total)) {
+        t.add_row(vec![
+            row.key.clone(),
+            row.calls.to_string(),
+            format!("${:.2}", row.cost_usd),
+            row.input_tokens.to_string(),
+            row.output_tokens.to_string(),
+            row.cache_read_tokens.to_string(),
+            row.cache_write_tokens.to_string(),
+        ]);
+    }
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_uptime, guide_cell, truncate, write_outcome};

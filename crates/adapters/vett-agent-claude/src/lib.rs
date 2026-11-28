@@ -392,6 +392,40 @@ fn draft_from_value(v: Value, diff: &DiffInfo, max_comments: usize) -> Result<Re
     Ok(draft)
 }
 
+/// What a `claude -p --output-format json` run cost, from its JSON document:
+/// `total_cost_usd`, the token counts of `usage`, and the model from `modelUsage` (the one
+/// that cost the most). `None` when the output is not such a document or reports neither a
+/// cost nor usage. Error results (`is_error`) report their cost too.
+pub fn parse_usage(stdout: &str) -> Option<vett_core::cost::AgentUsage> {
+    let doc = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let cost = doc.get("total_cost_usd").and_then(Value::as_f64);
+    let usage = doc.get("usage").filter(|u| u.is_object());
+    if cost.is_none() && usage.is_none() {
+        return None;
+    }
+    let count = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+    let model = doc
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|models| {
+            models
+                .iter()
+                .max_by(|(_, a), (_, b)| {
+                    let cost = |m: &Value| m.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0);
+                    cost(a).total_cmp(&cost(b))
+                })
+                .map(|(name, _)| name.clone())
+        });
+    Some(vett_core::cost::AgentUsage {
+        model,
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cache_read_tokens: count("cache_read_input_tokens"),
+        cache_write_tokens: count("cache_creation_input_tokens"),
+        cost_micros: cost.map_or(0, vett_core::cost::micros),
+    })
+}
+
 /// Turns the process's stdout into an outcome; `stderr_tail` is added to failures.
 #[allow(clippy::single_match_else)]
 fn interpret(
@@ -692,6 +726,7 @@ impl ClaudeReviewAgent {
 
 #[async_trait]
 impl ReviewAgent for ClaudeReviewAgent {
+    #[allow(clippy::too_many_lines)]
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
         if !spec.cwd.is_dir() {
             return Err(PortError::new(
@@ -710,6 +745,7 @@ impl ReviewAgent for ClaudeReviewAgent {
                 return Ok(StartedReview {
                     cancel: Box::new(|| {}),
                     done: async move { ReviewOutcome::Failed(reason) }.boxed(),
+                    usage: vett_core::cost::usage_slot(),
                 });
             }
         };
@@ -769,6 +805,8 @@ impl ReviewAgent for ClaudeReviewAgent {
         let max_comments = spec.max_comments;
         let cancelled = Arc::new(Notify::new());
         let trigger = cancelled.clone();
+        let usage = vett_core::cost::usage_slot();
+        let used = usage.clone();
         let done = async move {
             // Capture the whole guard (not just its field) so it drops with this future.
             let mut guard = guard;
@@ -787,7 +825,7 @@ impl ReviewAgent for ClaudeReviewAgent {
                     let capture = tokio::time::timeout(READ_GRACE, &mut reader).await;
                     (status, capture)
                 } => {
-                    finish(out, &log_path, header_end, &diff_info, max_comments)
+                    finish(out, &log_path, header_end, &diff_info, max_comments, &used)
                 }
             };
             guard.disarm();
@@ -798,6 +836,7 @@ impl ReviewAgent for ClaudeReviewAgent {
             // `notify_one` stores a permit, so a cancel before `done` is polled still counts.
             cancel: Box::new(move || trigger.notify_one()),
             done,
+            usage,
         })
     }
 }
@@ -813,6 +852,7 @@ fn finish(
     header_end: u64,
     diff: &DiffInfo,
     max_comments: usize,
+    usage: &vett_core::cost::UsageSlot,
 ) -> ReviewOutcome {
     let (status, capture) = out;
     let status = match status {
@@ -839,6 +879,9 @@ fn finish(
         |c| format!("exited with status {c}"),
     );
     let stderr_tail = log_tail(log_path, header_end, STDERR_TAIL_LINES);
+    *usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = parse_usage(&capture.text);
     let outcome = interpret(
         &capture.text,
         status.success(),

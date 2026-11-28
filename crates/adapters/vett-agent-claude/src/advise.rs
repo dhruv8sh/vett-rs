@@ -210,7 +210,7 @@ impl BaseAdvisor for ClaudeReviewAgent {
         &self,
         ctx: &BaseContext,
         profile: &AgentProfile,
-    ) -> Result<BaseSuggestion, PortError> {
+    ) -> Result<vett_core::cost::Metered<BaseSuggestion>, PortError> {
         let scratch = scratch_dir("advise")?;
         let result = self.run_advise(ctx, profile, &scratch).await;
         let _ = std::fs::remove_dir_all(&scratch);
@@ -243,7 +243,7 @@ impl ClaudeReviewAgent {
         ctx: &BaseContext,
         profile: &AgentProfile,
         cwd: &std::path::Path,
-    ) -> Result<BaseSuggestion, PortError> {
+    ) -> Result<vett_core::cost::Metered<BaseSuggestion>, PortError> {
         let args = advise_args(
             &suggestion_schema().to_string(),
             self.user_settings,
@@ -258,7 +258,8 @@ impl ClaudeReviewAgent {
                 "pick a base branch",
             )
             .await?;
-        parse_suggestion(&out, ok, &err)
+        let usage = crate::parse_usage(&out);
+        parse_suggestion(&out, ok, &err).map(|v| vett_core::cost::Metered::new(v, usage))
     }
 
     /// Runs claude once with `args` in `cwd`, `prompt` on stdin, killing its whole process
@@ -406,8 +407,8 @@ mod tests {
             .suggest_base(&ctx(), &AgentProfile::default())
             .await
             .unwrap();
-        assert_eq!(s.base, "release/2.1");
-        assert_eq!(s.reason, "linked PR");
+        assert_eq!(s.value.base, "release/2.1");
+        assert_eq!(s.value.reason, "linked PR");
         let raw = recorded(dir.path(), "argv");
         let argv: Vec<String> = raw
             .strip_suffix('\0')
@@ -462,6 +463,7 @@ mod tests {
             a.suggest_base(&ctx(), &AgentProfile::default())
                 .await
                 .unwrap()
+                .value
                 .base,
             "main"
         );

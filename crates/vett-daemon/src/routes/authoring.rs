@@ -17,6 +17,27 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::AppState;
 
+/// The agent writer, recording what each call costs against `project` and `reference`.
+fn metered(
+    s: &AppState,
+    project: vett_core::ids::ProjectId,
+    reference: String,
+) -> impl FnOnce() -> vett_core::services::authoring::WriterResult + use<> {
+    let agent = s.agent.clone();
+    let costs = s.costs.clone();
+    move || {
+        let inner = agent.writer()?;
+        let writer: std::sync::Arc<dyn vett_core::ports::DraftWriter> =
+            std::sync::Arc::new(vett_core::services::costs::MeteredWriter {
+                inner,
+                costs,
+                project: Some(project),
+                reference,
+            });
+        Ok(writer)
+    }
+}
+
 /// The project's `pr_issue` profile with this request's overrides, checked.
 async fn profile(
     s: &AppState,
@@ -49,12 +70,15 @@ pub async fn pr_draft(
         },
     )
     .await?;
-    let agent = s.agent.clone();
+    if req.title.is_none() || req.body.is_none() {
+        s.costs.gate(Some(task.project), req.force_over_cap).await?;
+    }
+    let writer = metered(&s, task.project, format!("pr:{}", task.slug));
     let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
         .plan_pr(
-            move || agent.writer(),
+            writer,
             task.id,
             PrOptions {
                 base: req.base,
@@ -166,12 +190,18 @@ pub async fn issue_draft(
         },
     )
     .await?;
-    let agent = s.agent.clone();
+    if description.is_some() && (req.title.is_none() || req.body.is_none()) {
+        s.costs.gate(Some(project.id), req.force_over_cap).await?;
+    }
+    let reference = source
+        .clone()
+        .unwrap_or_else(|| format!("issue:{}", project.repo));
+    let writer = metered(&s, project.id, reference);
     let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
         .plan_issue(
-            move || agent.writer(),
+            writer,
             project.id,
             IssueOptions {
                 description,
