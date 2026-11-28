@@ -86,11 +86,16 @@ pub enum Effect {
         name: String,
         project: Option<String>,
         base: Option<String>,
+        /// `urgent`, `high`, `normal` or `low`.
+        priority: String,
         /// Open the launch form for it once created.
         launch: bool,
         /// The launch form's prompt, prefilled (e.g. from an issue).
         prompt: Option<String>,
     },
+    /// Set task `id`'s priority; answered with `Msg::Done(Done::TaskUpdated)` or
+    /// `Msg::Failed`.
+    SetTaskPriority { id: String, priority: String },
     /// Ask the agent for a new task's base branch in `project` (none: the project vett was
     /// started in), for `issue` (`owner/name`, number) if given; answered with
     /// `Msg::BaseSuggested`.

@@ -210,6 +210,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) => "a claude launch",
         Effect::CreateTask { .. } => "a task creation",
+        Effect::SetTaskPriority { .. } => "a task priority change",
         Effect::SuggestBase { .. } => "a base suggestion",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
         Effect::LoadMilestoneChoices { .. } | Effect::LoadLabelChoices { .. } => {
@@ -296,6 +297,21 @@ async fn execute(
         }
         Effect::Launch(spec) => launch(client, options, spec).await,
         create @ Effect::CreateTask { .. } => create_task(client, create).await,
+        Effect::SetTaskPriority { id, priority } => {
+            match client
+                .put::<_, TaskDto>(
+                    &routes::task_priority(&id),
+                    &vett_api::SetPriorityReq { priority },
+                )
+                .await
+            {
+                Ok(task) => Msg::Done(Done::TaskUpdated(Box::new(task))),
+                Err(e) => Msg::Failed {
+                    what: "cannot change the task's priority".to_string(),
+                    error: e.body(),
+                },
+            }
+        }
         Effect::SuggestBase { project, issue } => suggest_base(client, project, issue).await,
         settings @ (Effect::FetchSettings { .. }
         | Effect::SetSetting { .. }
@@ -392,6 +408,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         name,
         project,
         base,
+        priority,
         launch,
         prompt,
     } = effect
@@ -414,6 +431,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         kind: None,
         base,
         owned_paths: Vec::new(),
+        priority: Some(priority),
     };
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
         Ok(task) => Msg::Done(Done::TaskCreated {

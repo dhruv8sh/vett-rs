@@ -1115,6 +1115,7 @@ mod tests {
                 name: "1613-crash-on-start".into(),
                 project: Some("o/a".into()),
                 base: Some("release/2.2".into()),
+                priority: "normal".into(),
                 launch: true,
                 prompt: Some(prompt.into()),
             }),

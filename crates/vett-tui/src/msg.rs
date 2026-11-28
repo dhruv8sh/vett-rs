@@ -158,6 +158,8 @@ pub enum Done {
         /// The launch form's prompt, prefilled.
         prompt: Option<String>,
     },
+    /// A task's priority was changed.
+    TaskUpdated(Box<TaskDto>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

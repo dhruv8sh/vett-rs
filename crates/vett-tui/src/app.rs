@@ -542,6 +542,10 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             launch,
             prompt,
         } => new_task::on_created(app, &task, launch, prompt),
+        Done::TaskUpdated(task) => {
+            app.info(format!("{} is now {}", task.slug, task.priority));
+            app.request(&[Resource::Tasks])
+        }
         other => reviews::on_done(app, other),
     }
 }

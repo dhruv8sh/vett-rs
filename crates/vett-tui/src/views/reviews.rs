@@ -1293,7 +1293,8 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
         Done::BuildCancelled(_)
         | Done::ItemUpdated(_)
         | Done::Launched { .. }
-        | Done::TaskCreated { .. } => Vec::new(),
+        | Done::TaskCreated { .. }
+        | Done::TaskUpdated(_) => Vec::new(),
         Done::ReviewsStarted { runs, requested_at } => {
             app.reviews.starting = false;
             let existing = runs
@@ -1691,6 +1692,20 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
     .render(frame, area);
 }
 
+/// The title or reason, after the run's queue priority when it is not `normal`.
+fn note_cell(r: &ReviewDto, note: &str) -> Cell<'static> {
+    let mut spans = Vec::new();
+    if r.priority != "normal" {
+        let marker = super::tasks::priority_span(&r.priority);
+        spans.push(Span::styled(
+            format!("{} {} ", marker.content, r.priority),
+            marker.style,
+        ));
+    }
+    spans.push(Span::from(one_line(note)).dim());
+    Cell::from(Line::from(spans))
+}
+
 fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
     let runs = visible_runs(app);
     let filter = &app.reviews.runs_filter;
@@ -1713,7 +1728,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(r.effort.as_str()),
                     guide_cell(r.guide.as_ref()),
                     Cell::from(fmt::age(when, app.wall)),
-                    Cell::from(one_line(note)).dim(),
+                    note_cell(r, note),
                 ],
             )
             .checkable(is_postable(r))
@@ -2251,6 +2266,23 @@ mod tests {
             text.contains("guide .claude/agents/pr-reviewer.md (4.0 KiB)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_runs_pane_shows_a_queue_priority_only_when_it_is_not_normal() {
+        let mut app = on_reviews();
+        let mut runs = reviews();
+        runs[0].priority = "urgent".into();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs.clone())));
+        let text = render(&app, 140, 30);
+        let line = |id: &str| {
+            text.lines()
+                .find(|l| l.contains(id) && l.contains("medium"))
+                .unwrap()
+                .to_string()
+        };
+        assert!(line(&runs[0].short_id).contains("!! urgent"), "{text}");
+        assert!(!line(&runs[1].short_id).contains("normal"), "{text}");
     }
 
     fn error(code: ErrorCode, message: &str, hint: Option<&str>) -> ErrorBody {

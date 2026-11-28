@@ -1,4 +1,4 @@
-//! Tasks: every task with its state, branch and worktree.
+//! Tasks: every task with its priority, state, branch and worktree, most urgent first.
 
 use std::collections::HashMap;
 
@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Stylize;
+use ratatui::text::Span;
 use ratatui::widgets::Cell;
 
 use crate::app::App;
@@ -21,12 +22,20 @@ pub const KEYS: &[(&str, &str)] = &[
     ("l", "launch claude for the task in a new terminal window"),
     ("n", "new task (then launch, optionally)"),
     (
+        "+ / -",
+        "raise / lower the task's priority (urgent, high, normal, low)",
+    ),
+    (
         "p",
         "open the task's pull request (the agent drafts it; asks before pushing)",
     ),
     (
         "  space",
         "in the new task form's base: default branch / auto (the agent picks) / a branch",
+    ),
+    (
+        "  + / -",
+        "in the new task form's priority: raise / lower it",
     ),
     ("  @", "in the prompt: complete a file of the worktree"),
     ("  ctrl-f", "in the launch form: pick several files"),
@@ -71,6 +80,39 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.error("no task selected");
             Some(Vec::new())
         }
+        KeyCode::Char(c @ ('+' | '-')) => {
+            let tasks = visible(app);
+            let Some(task) = app
+                .tasks
+                .sel
+                .selected(tasks.len())
+                .map(|i| tasks[i].clone())
+            else {
+                app.error("no task selected");
+                return Some(Vec::new());
+            };
+            let priority = step_priority(&task.priority, c == '+');
+            if priority == task.priority {
+                app.info(format!("{} is already {priority}", task.slug));
+                return Some(Vec::new());
+            }
+            // Shown at once (the cursor stays on the task as it moves); the refetch after
+            // the change confirms it.
+            remember(app);
+            if let Some(t) = app
+                .data
+                .tasks
+                .as_mut()
+                .and_then(|ts| ts.iter_mut().find(|t| t.id == task.id))
+            {
+                t.priority = priority.to_string();
+            }
+            on_loaded(app);
+            Some(vec![Effect::SetTaskPriority {
+                id: task.id,
+                priority: priority.to_string(),
+            }])
+        }
         KeyCode::Char('n') => {
             let tasks = visible(app);
             let project = app
@@ -107,11 +149,12 @@ pub struct TasksState {
     pub filter: Filter,
 }
 
-/// The texts `/` matches: every column.
-fn fields(t: &TaskDto) -> [&str; 6] {
+/// The texts `/` matches: every column, and the priority's name.
+fn fields(t: &TaskDto) -> [&str; 7] {
     [
         &t.slug,
         &t.project,
+        &t.priority,
         &t.status,
         &t.kind,
         &t.branch,
@@ -119,13 +162,50 @@ fn fields(t: &TaskDto) -> [&str; 6] {
     ]
 }
 
-/// The tasks the filter lets through, in order.
+/// 0 for `urgent` up to 3 for `low`; an unknown one ranks as `normal`.
+fn rank(priority: &str) -> usize {
+    vett_api::PRIORITIES
+        .iter()
+        .position(|p| *p == priority)
+        .unwrap_or(2)
+}
+
+/// The priority one step more (`up`) or less urgent, stopping at urgent and low.
+pub fn step_priority(priority: &str, up: bool) -> &'static str {
+    let i = rank(priority);
+    let i = if up {
+        i.saturating_sub(1)
+    } else {
+        (i + 1).min(vett_api::PRIORITIES.len() - 1)
+    };
+    vett_api::PRIORITIES[i]
+}
+
+/// `!!` urgent (red), `!` high (yellow), nothing for normal, `↓` low (dim).
+pub fn priority_span(priority: &str) -> Span<'static> {
+    match priority {
+        "urgent" => Span::from("!!").red().bold(),
+        "high" => Span::from("!").yellow().bold(),
+        "low" => Span::from("↓").dim(),
+        _ => Span::from(""),
+    }
+}
+
+/// The tasks the filter lets through, most urgent first, then most recently updated.
 pub fn visible(app: &App) -> Vec<&TaskDto> {
     let tasks = app.data.tasks.as_deref().unwrap_or_default();
-    tasks
+    let mut shown: Vec<&TaskDto> = tasks
         .iter()
         .filter(|t| app.tasks.filter.matches(fields(t)))
-        .collect()
+        .collect();
+    let updated = |t: &TaskDto| t.updated_at.parse::<jiff::Timestamp>().ok();
+    shown.sort_by(|a, b| {
+        rank(&a.priority)
+            .cmp(&rank(&b.priority))
+            .then_with(|| updated(b).cmp(&updated(a)))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    shown
 }
 
 fn len(app: &App) -> usize {
@@ -165,6 +245,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             TableRow::new(
                 t.id.clone(),
                 [
+                    Cell::from(priority_span(&t.priority)),
                     Cell::from(t.slug.as_str()),
                     Cell::from(t.project.as_str()),
                     Cell::from(t.status.as_str()).style(fmt::state_style(&t.status)),
@@ -187,9 +268,10 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             filter.suffix()
         ),
         &[
-            "task", "project", "state", "kind", "launched", "branch", "worktree",
+            "!", "task", "project", "state", "kind", "launched", "branch", "worktree",
         ],
         vec![
+            Constraint::Length(2),
             Constraint::Fill(2),
             Constraint::Fill(1),
             Constraint::Length(11),
@@ -250,6 +332,110 @@ mod tests {
                 .find(|l| l.contains("fix-login"))
                 .unwrap()
                 .contains("plan")
+        );
+    }
+
+    fn slugs(app: &crate::app::App) -> Vec<String> {
+        super::visible(app).iter().map(|t| t.slug.clone()).collect()
+    }
+
+    #[test]
+    fn tasks_sort_by_priority_then_most_recent() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        assert_eq!(slugs(&app), ["fix-login", "docs"], "newer first");
+        let mut urgent = task("hotfix", "planned");
+        urgent.priority = "urgent".into();
+        let mut low = task("someday", "planned");
+        low.priority = "low".into();
+        low.updated_at = "2026-11-27T10:00:00Z".into();
+        let mut tasks = tasks();
+        tasks.extend([low, urgent]);
+        update(
+            &mut app,
+            crate::msg::Msg::Loaded(crate::msg::Loaded::Tasks(tasks)),
+        );
+        assert_eq!(slugs(&app), ["hotfix", "fix-login", "docs", "someday"]);
+        let screen = render(&app, 160, 12);
+        let row = |slug: &str| {
+            screen
+                .lines()
+                .find(|l| l.contains(slug))
+                .unwrap()
+                .to_string()
+        };
+        assert!(row("hotfix").contains("!!"), "{screen}");
+        assert!(row("someday").contains('↓'), "{screen}");
+        assert!(!row("docs").contains('!'), "{screen}");
+        let buffer = render_buffer(&app, 160, 12);
+        let marks = find_symbol(&buffer, "↓");
+        assert_eq!(marks.len(), 1, "{marks:?}");
+    }
+
+    #[test]
+    fn plus_and_minus_change_the_selected_tasks_priority() {
+        use crate::effect::Effect;
+        let mut app = app();
+        update(&mut app, key('5'));
+        // The cursor is on fix-login (normal).
+        let fx = update(&mut app, key('+'));
+        assert_eq!(
+            fx,
+            [Effect::SetTaskPriority {
+                id: "task-fix-login".into(),
+                priority: "high".into(),
+            }]
+        );
+        let shown = super::visible(&app);
+        assert_eq!(shown[0].priority, "high", "shown at once");
+        let fx = update(&mut app, key('+'));
+        assert!(fx.contains(&Effect::SetTaskPriority {
+            id: "task-fix-login".into(),
+            priority: "urgent".into(),
+        }));
+        assert_eq!(
+            update(&mut app, key('+')),
+            Vec::<Effect>::new(),
+            "already urgent"
+        );
+        // The cursor follows the task as it moves; docs is now second.
+        update(&mut app, key('j'));
+        let fx = update(&mut app, key('-'));
+        assert!(fx.contains(&Effect::SetTaskPriority {
+            id: "task-docs".into(),
+            priority: "low".into(),
+        }));
+        let mut done = task("fix-login", "in_progress");
+        done.priority = "urgent".into();
+        let fx = update(
+            &mut app,
+            crate::msg::Msg::Done(crate::msg::Done::TaskUpdated(Box::new(done))),
+        );
+        assert!(
+            fx.contains(&Effect::Fetch(crate::msg::Resource::Tasks)),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn the_filter_matches_the_priority_name() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('+'));
+        update(&mut app, key('/'));
+        type_text(&mut app, "high");
+        assert_eq!(slugs(&app), ["fix-login"]);
+    }
+
+    #[test]
+    fn help_lists_the_priority_keys() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('?'));
+        let screen = render(&app, 120, 50);
+        assert!(
+            screen.contains("raise / lower the task's priority"),
+            "{screen}"
         );
     }
 

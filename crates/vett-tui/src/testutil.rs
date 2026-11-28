@@ -243,6 +243,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         draft: None,
         guide: None,
         model: None,
+        priority: "normal".into(),
     }
 }
 
@@ -307,13 +308,17 @@ pub fn task(slug: &str, status: &str) -> TaskDto {
         worktree: format!("/wt/{slug}"),
         owned_paths: vec![],
         status: status.into(),
+        priority: "normal".into(),
         created_at: "2026-11-26T10:00:00Z".into(),
         updated_at: "2026-11-26T10:00:00Z".into(),
     }
 }
 
 pub fn tasks() -> Vec<TaskDto> {
-    vec![task("fix-login", "in_progress"), task("docs", "planned")]
+    // Both normal: the more recently updated one is listed first.
+    let mut fix = task("fix-login", "in_progress");
+    fix.updated_at = "2026-11-26T11:00:00Z".into();
+    vec![fix, task("docs", "planned")]
 }
 
 pub fn my_prs() -> ListDto<PullRequestDto> {

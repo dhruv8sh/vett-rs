@@ -1,5 +1,5 @@
-//! The new task form (`n` in Tasks, `l` on a milestone issue): name, project, base, and
-//! whether to open the launch form for it once created.
+//! The new task form (`n` in Tasks, `l` on a milestone issue): name, project, base,
+//! priority, and whether to open the launch form for it once created.
 //!
 //! The base cycles with `space`: the project's default branch, `auto` (the agent picks one;
 //! its pick and reason are filled in and stay editable), or a typed branch. Creating waits
@@ -45,8 +45,10 @@ pub struct NewTaskForm {
     pub suggesting: Option<Instant>,
     /// The agent's reason for its pick (or why there is none).
     pub reason: Option<String>,
+    /// `urgent`, `high`, `normal` (default) or `low`; `space`, `+` and `-` change it.
+    pub priority: String,
     pub launch: bool,
-    /// 0 name, 1 project, 2 base, 3 launch.
+    /// 0 name, 1 project, 2 base, 3 priority, 4 launch.
     pub focus: usize,
     /// The launch form's prompt, prefilled (from an issue); shown as `from`.
     pub prompt: Option<String>,
@@ -65,6 +67,7 @@ impl NewTaskForm {
             base_mode: BaseMode::Default,
             suggesting: None,
             reason: None,
+            priority: "normal".to_string(),
             launch: true,
             focus: 0,
             prompt: None,
@@ -108,7 +111,10 @@ impl NewTaskForm {
     }
 }
 
-const FIELDS: usize = 4;
+const FIELDS: usize = 5;
+/// Focus index of the priority and launch fields.
+const PRIORITY: usize = 3;
+const LAUNCH: usize = 4;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn some(s: &str) -> Option<String> {
@@ -164,13 +170,20 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
                 name: form.name.trim().to_string(),
                 project: form.project_opt(),
                 base,
+                priority: form.priority.clone(),
                 launch: form.launch,
                 prompt: form.prompt.clone(),
             }];
         }
         KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % FIELDS,
         KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + FIELDS - 1) % FIELDS,
-        KeyCode::Char(' ') if form.focus == 3 => form.launch = !form.launch,
+        KeyCode::Char(' ') if form.focus == LAUNCH => form.launch = !form.launch,
+        KeyCode::Char(' ' | '-') if form.focus == PRIORITY => {
+            form.priority = super::tasks::step_priority(&form.priority, false).to_string();
+        }
+        KeyCode::Char('+') if form.focus == PRIORITY => {
+            form.priority = super::tasks::step_priority(&form.priority, true).to_string();
+        }
         KeyCode::Char(' ') if form.focus == 2 => effects.extend(form.cycle_base(app.now)),
         KeyCode::Backspace => {
             if let Some(text) = text_mut(&mut form) {
@@ -242,7 +255,10 @@ pub fn click_option(app: &mut App, index: usize) -> Vec<Effect> {
     let mut effects = Vec::new();
     match index {
         2 if form.focus == 2 => effects.extend(form.cycle_base(now)),
-        3 => form.launch = !form.launch,
+        PRIORITY if form.focus == PRIORITY => {
+            form.priority = super::tasks::step_priority(&form.priority, false).to_string();
+        }
+        LAUNCH => form.launch = !form.launch,
         _ => {}
     }
     form.focus = index.min(FIELDS - 1);
@@ -323,7 +339,7 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame, now: Instant) -> ModalHit {
         .reason
         .as_ref()
         .filter(|_| form.base_mode == BaseMode::Auto);
-    let height = 8 + u16::from(form.from.is_some()) + u16::from(reason.is_some());
+    let height = 9 + u16::from(form.from.is_some()) + u16::from(reason.is_some());
     let area = centered(frame.area(), 72, height);
     frame.render_widget(Clear, area);
     let field = |i: usize, name: &str, value: &str, placeholder: &str| {
@@ -340,8 +356,19 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame, now: Instant) -> ModalHit {
         Line::from(spans)
     };
     let check = if form.launch { "[x]" } else { "[ ]" };
+    let priority = Line::from(vec![
+        label("priority", form.focus == PRIORITY),
+        super::tasks::priority_span(&form.priority),
+        Span::from(format!(" {}", form.priority)),
+        Span::from(if form.focus == PRIORITY {
+            "  +/-: raise / lower"
+        } else {
+            ""
+        })
+        .dim(),
+    ]);
     let launch = Line::from(vec![
-        label("launch", form.focus == 3),
+        label("launch", form.focus == LAUNCH),
         Span::from(format!("{check} open the launch form when created (space)")),
     ]);
     let mut lines = vec![
@@ -362,7 +389,9 @@ pub fn render(form: &NewTaskForm, frame: &mut Frame, now: Instant) -> ModalHit {
             Span::from(reason.clone()).dim().italic(),
         ]));
     }
-    rows.push((u16::try_from(lines.len()).unwrap_or(u16::MAX), 3));
+    rows.push((u16::try_from(lines.len()).unwrap_or(u16::MAX), PRIORITY));
+    lines.push(priority);
+    rows.push((u16::try_from(lines.len()).unwrap_or(u16::MAX), LAUNCH));
     lines.push(launch);
     if let Some(from) = &form.from {
         lines.push(Line::from(vec![
@@ -434,6 +463,7 @@ mod tests {
                 name: "Fix it".into(),
                 project: Some("vett".into()),
                 base: Some("dev".into()),
+                priority: "normal".into(),
                 launch: true,
                 prompt: None,
             }),
@@ -461,7 +491,7 @@ mod tests {
         update(&mut app, key('5'));
         update(&mut app, key('n'));
         type_text(&mut app, "x");
-        for _ in 0..3 {
+        for _ in 0..4 {
             update(&mut app, code(KeyCode::Tab));
         }
         update(&mut app, key(' '));
@@ -605,6 +635,34 @@ mod tests {
         let (x, y) = find_text(&buf, "[x] open the launch form").unwrap();
         update(&mut app, click(x, y));
         assert!(!form(&app).launch);
-        assert_eq!(form(&app).focus, 3);
+        assert_eq!(form(&app).focus, 4);
+    }
+
+    #[test]
+    fn the_priority_field_raises_and_lowers_and_is_sent() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('n'));
+        type_text(&mut app, "Hotfix");
+        for _ in 0..3 {
+            update(&mut app, code(KeyCode::Tab));
+        }
+        assert!(render(&app, 100, 20).contains("normal"));
+        update(&mut app, key('+'));
+        update(&mut app, key('+'));
+        update(&mut app, key('+'));
+        assert_eq!(form(&app).priority, "urgent", "stops at urgent");
+        update(&mut app, key('-'));
+        assert_eq!(form(&app).priority, "high");
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains("! high"), "{screen}");
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::CreateTask { priority, .. } if priority == "high"
+            )),
+            "{fx:?}"
+        );
     }
 }
