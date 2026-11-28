@@ -54,6 +54,16 @@ pub enum Command {
         #[command(subcommand)]
         command: ReviewCommand,
     },
+    /// Open pull requests for tasks (an agent drafts the title and body)
+    Pr {
+        #[command(subcommand)]
+        command: PrCommand,
+    },
+    /// Open issues (an agent drafts them from a rough description or a review comment)
+    Issue {
+        #[command(subcommand)]
+        command: IssueCommand,
+    },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Stream daemon events as JSON lines
@@ -679,4 +689,94 @@ mod review_tests {
         assert_eq!(args.older_than, Some(14_400));
         assert!(args.pending);
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrCommand {
+    /// Push a task's branch (never forced) and open its pull request
+    #[command(after_help = AUTHOR_HELP)]
+    Create(PrCreateArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IssueCommand {
+    /// Open an issue; its milestone, labels and board status must exist
+    #[command(after_help = AUTHOR_HELP)]
+    Create(IssueCreateArgs),
+}
+
+pub const AUTHOR_HELP: &str = "\
+The agent (the project's agent.pr_issue.* settings) writes what --title and --body-file leave
+out. On a terminal the draft opens in your editor (first line: the title) and vett asks before
+creating anything; elsewhere pass --yes.";
+
+/// The agent that drafts the text.
+#[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
+pub struct AuthorArgs {
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
+    /// The model (default: the project's `agent.pr_issue.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Effort level (default: the project's `agent.pr_issue.effort`)
+    #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(EFFORTS))]
+    pub effort: Option<String>,
+    /// Do not open the editor or ask; copy the linked issue's milestone and labels
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PrCreateArgs {
+    /// The task (slug, id or branch)
+    pub task: String,
+    /// Project of the task (name, id, root or owner/name)
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Open it as a draft
+    #[arg(long)]
+    pub draft: bool,
+    /// The base branch (default: the task's)
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Read the body from FILE
+    #[arg(long, value_name = "FILE")]
+    pub body_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub author: AuthorArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueCreateArgs {
+    /// Project (name, id, root or owner/name); default: the current directory's
+    #[arg(long)]
+    pub project: Option<String>,
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Read the body from FILE
+    #[arg(long, value_name = "FILE")]
+    pub body_file: Option<PathBuf>,
+    /// An existing milestone (title)
+    #[arg(long)]
+    pub milestone: Option<String>,
+    /// An existing label; repeatable
+    #[arg(long = "label", value_name = "LABEL")]
+    pub labels: Vec<String>,
+    /// The Status on the project's board (`[projects."owner/name"] board`)
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Draft it from a review's comment (with --comment)
+    #[arg(long, value_name = "RUN", requires = "comment")]
+    pub from_review: Option<String>,
+    /// The comment's number, as `vett review show` lists it
+    #[arg(long, value_name = "N", requires = "from_review")]
+    pub comment: Option<usize>,
+    /// A rough description for the agent to write up
+    #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
+    pub description: Option<String>,
+    #[command(flatten)]
+    pub author: AuthorArgs,
 }

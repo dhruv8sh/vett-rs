@@ -1,4 +1,5 @@
 mod apps;
+mod author;
 mod build;
 mod config;
 pub mod daemon;
@@ -36,6 +37,8 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Config { command } => config::run(&ctx, command).await,
         Command::Review { command } => review::run(&ctx, command).await,
         Command::Events { after } => events::run(&ctx, after).await,
+        Command::Pr { command } => author::pr(&ctx, command).await,
+        Command::Issue { command } => author::issue(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
     };
     if check_version {

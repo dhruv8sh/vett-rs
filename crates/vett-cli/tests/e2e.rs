@@ -19,6 +19,14 @@ for a in "$@"; do
   marker="$(dirname "$0")/fail-$(printf '%s' "$a" | tr / -)"
   if [ -f "$marker" ]; then cat "$marker" >&2; exit 1; fi
 done
+case "$*" in
+  "pr list "*--head=*) echo '[]'; exit 0 ;;
+  "pr create "*|"issue create "*)
+    printf '%s\n' "$*" >> "$(dirname "$0")/created.log"
+    cat >> "$(dirname "$0")/created.log"
+    if [ "$1" = pr ]; then echo https://github.com/acme/widget/pull/7; else echo https://github.com/acme/widget/issues/8; fi
+    exit 0 ;;
+esac
 case "$1 $2" in
   "pr list") cat "$VETT_FAKE_GH_DIR/prs.json" ;;
   "issue list") cat "$VETT_FAKE_GH_DIR/issues.json" ;;
@@ -1543,4 +1551,117 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
         argv[claude..],
         ["claude", "--effort", "low", "--model", "sonnet", "--", "go"]
     );
+}
+
+impl Env {
+    /// A fake `claude` on PATH that drafts `{title, body}` and records its stdin.
+    fn fake_writer(&self) {
+        let log = self.bin.join("claude.stdin");
+        let script = format!(
+            "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"is_error\":false,\"structured_output\":{{\"title\":\"Agent title\",\"body\":\"Agent body\"}}}}'\n",
+            log.display()
+        );
+        let tmp = self.bin.join(".claude.tmp");
+        std::fs::write(&tmp, script).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, self.bin.join("claude")).unwrap();
+    }
+
+    /// Pushes to github.com/acme/widget land in a local bare repository.
+    fn bare_remote(&self) -> PathBuf {
+        let bare = self.home.path().join("remote.git");
+        git(self.home.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        let config = format!(
+            "[url \"{}\"]\n\tpushInsteadOf = https://github.com/acme/widget.git\n[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n",
+            bare.display()
+        );
+        std::fs::write(self.home.path().join("user/.gitconfig"), config).unwrap();
+        bare
+    }
+
+    fn created_log(&self) -> String {
+        std::fs::read_to_string(self.bin.join("created.log")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn pr_create_refuses_a_branch_without_commits_then_pushes_and_opens_it() {
+    let env = Env::new();
+    env.fake_writer();
+    let bare = env.bare_remote();
+    let (code, task) = env.json(&["task", "new", "Fix login"]);
+    assert_eq!(code, 0, "{task}");
+    let (code, err) = env.json(&["pr", "create", "fix-login", "--yes"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err["error"]["message"].as_str().unwrap().contains("ahead"), "{err}");
+
+    let worktree = PathBuf::from(task["worktree"].as_str().unwrap());
+    std::fs::write(worktree.join("a.txt"), "a\n").unwrap();
+    git(&worktree, &["add", "."]);
+    git(&worktree, &["commit", "-q", "-m", "Add a"]);
+    let (code, created) = env.json(&["pr", "create", "fix-login", "--draft", "--yes"]);
+    assert_eq!(code, 0, "{created}");
+    assert_eq!(created["number"], 7);
+    assert_eq!(created["draft"], true);
+    assert_eq!(created["task"]["pr_number"], 7);
+    let log = env.created_log();
+    assert!(log.contains("--title=Agent title"), "{log}");
+    assert!(log.contains("--draft"), "{log}");
+    assert!(log.contains("Agent body"), "{log}");
+    let stdin = std::fs::read_to_string(env.bin.join("claude.stdin")).unwrap();
+    assert!(stdin.contains("Add a"), "{stdin}");
+    let pushed = StdCommand::new("git")
+        .arg("-C")
+        .arg(&bare)
+        .args(["rev-parse", "--verify", "refs/heads/vett/fix-login"])
+        .output()
+        .unwrap();
+    assert!(pushed.status.success());
+}
+
+#[test]
+fn pr_create_without_a_terminal_or_yes_is_refused() {
+    let env = Env::new();
+    let out = env
+        .std_trd()
+        .args(["pr", "create", "anything"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+}
+
+#[test]
+fn issue_create_with_an_explicit_title_and_body_skips_the_agent() {
+    let env = Env::new();
+    let body = env.home.path().join("body.md");
+    std::fs::write(&body, "It crashes on start.").unwrap();
+    let (code, created) = env.json(&[
+        "issue",
+        "create",
+        "--title",
+        "Crash",
+        "--body-file",
+        body.to_str().unwrap(),
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{created}");
+    assert_eq!(created["number"], 8);
+    assert_eq!(created["open_in_browser"], false);
+    let log = env.created_log();
+    assert!(log.contains("--title=Crash"), "{log}");
+    assert!(log.contains("It crashes on start."), "{log}");
+    assert!(!env.bin.join("claude.stdin").exists());
+}
+
+#[test]
+fn issue_create_drafts_from_a_rough_description() {
+    let env = Env::new();
+    env.fake_writer();
+    let (code, created) = env.json(&["issue", "create", "-p", "login breaks", "--yes"]);
+    assert_eq!(code, 0, "{created}");
+    assert_eq!(created["title"], "Agent title");
+    let stdin = std::fs::read_to_string(env.bin.join("claude.stdin")).unwrap();
+    assert!(stdin.contains("login breaks"), "{stdin}");
 }
