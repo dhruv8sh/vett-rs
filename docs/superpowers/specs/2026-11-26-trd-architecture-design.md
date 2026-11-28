@@ -147,6 +147,7 @@ Each port is a trait in `vett-core::ports`, has a fake in `vett-testkit`, and ha
 | `Vcs` | discover repo (root, remote, default branch), create/remove/list worktrees, create branches, diff/changed files since base, trial merge into a scratch worktree, fetch PR head. |
 | `BuildRunner` | `run(BuildSpec) -> BuildHandle` (output stream + exit), `fetch_artifacts(handle, paths)`. Implementations: local and SSH. |
 | `Notifier` | `notify(Notification { title, body, urgency, action_url?, tag, open_with })`, never blocking (§14). |
+| `CostStore` | `insert_cost(CostEntry)` / `list_costs(since, project?)`: one row per metered agent call (`cost_entries`, §14a). |
 | `StateStore` | `get_state(key)` / `put_state(key, value?)`: small JSON values the daemon keeps across restarts (the seen review requests, the cost cap warnings). |
 | `Store` | repositories per aggregate plus `append_event` / `events_since(seq, filter)`; single-writer transactions. |
 | `ScriptEngine` | load and validate a workflow, `run(WorkflowRun, HostApi) -> outcome`; `HostApi` is the core-side facade that Lua calls into. |
@@ -564,6 +565,15 @@ min_level = "info"
 - **Delivery:** failures are retried 3 times with backoff and logged. A delivery failure never fails the originating operation.
 - **Desktop actions:** desktop notifications show action buttons on Linux/freedesktop, e.g. "Start review (medium)". Each action calls back into the daemon API. On macOS the notification only informs.
 
+## 14a. Agent cost
+
+**Implemented.** Every agent call vett runs in the background is metered and capped.
+
+- **Recording.** The Claude adapter reads `total_cost_usd`, `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`) and `modelUsage` from claude's JSON result (`parse_usage`; the model is the `modelUsage` entry with the largest `costUSD`). It reads them from error results too; a result without `total_cost_usd` and `usage` records nothing. `BaseAdvisor` and `DraftWriter` return `Metered<T> { value, usage }`; a review's agent leaves its usage in the run's `UsageSlot`. `CostService` writes one `cost_entries` row per call (migration 10): `ts, project_id?, action (review|planning|pr_issue|launch|helper), reference, model, token counts, cost_micros`. Amounts are integer micro-dollars, so sums are exact. A review run also keeps its own `cost_micros` (`cost_usd` in `ReviewDto`), shown by `vett review show` and in the TUI runs pane. References: the review run id, `pr:<task slug>`, `issue:<owner/repo>` or the review finding, `base:<project>` or `base:<owner/repo#N>`.
+- **Not tracked:** interactive sessions launched in a terminal (`vett task launch`, the TUI launch form) report no cost to vett. `vett cost` and the dashboard say so. Calls that fail before claude prints a result (a timeout, a crash) record nothing; neither do failed base or draft calls, whose error carries no usage.
+- **Totals:** `vett cost [--since today|24h|7d|30d|DATE] [--project P] [--by project|action|day|model] [--json]` (`GET /v1/costs?since=&project=&by=`, `CostReportDto { since, by, rows, total, cap, note }`) prints a table (calls, cost, token counts), the total, today's spending against the cap, and the untracked note. `--since` defaults to `today`; a date starts at its local midnight. The TUI dashboard has an "Agent cost" panel (`GET /v1/costs/summary`): today and the last 7 days, by action, a 7-day sparkline, the cap level, and the untracked note.
+- **Daily cap:** `cost.daily_cap_usd` (a money setting; empty means no cap) resolves project → global. A project's own cap compares with that project's spending today; a global cap compares with everyone's. A day is the local day of the daemon's time zone, starting at midnight. When a recorded call takes the spending to 80% or to 100% of the cap, a `cost.cap` event is emitted, once per local day per level and scope (remembered in the `StateStore` under `cost.cap_notified.<scope>.<level>`); it notifies under `notifications.cost_cap`. Once the cap is reached, new background agent calls are refused with `refused` (exit 4): `daily cost cap $X reached (spent $Y); raise cost.daily_cap_usd or wait until midnight`. This covers review starts (named or `--pending`), queued reviews (the pump skips them, so they wait until midnight or a raised cap), base advice (`--base auto`), and PR and issue drafts. Calls already running finish. `--force-over-cap` (`vett review start`, `vett task new --base auto`, `vett pr create`, `vett issue create`; `force_over_cap` in the API) lets one start through, and a forced review run stays forced while it is queued. In the TUI a refused review start asks for confirmation and resends forced.
+
 ## 15. CLI surface
 
 Global flags: `--json`, `--project <name|path>`, `--current`, `-q/--quiet`, `-v`, `--yes`, `--no-color`.
@@ -581,6 +591,8 @@ trd watch <ticket>                stream a ticket's events
 trd agent list|show|logs|cancel
 trd msg send|inbox   vett note post|list|show   vett progress   vett ask
 trd review start|list|show|edit|post|dismiss
+trd cost [--since] [--project] [--by project|action|day|model]
+trd notify test
 trd pr create <task>              push (never forced) and open the task's PR; agent-drafted
 trd issue create                  agent-drafted from -p TEXT or --from-review RUN --comment N
 trd pr draft|ready <pr>
@@ -629,7 +641,7 @@ trd api schema
 | 1 | unexpected/internal error |
 | 2 | usage error / missing required non-interactive input |
 | 3 | not found (incl. not inside a project for `--current`) |
-| 4 | refused: conflict, unmet gate, untrusted workflow, stale draft, confirmation required |
+| 4 | refused: conflict, unmet gate, untrusted workflow, stale draft, confirmation required, daily cost cap reached (`refused`, §14a; `--force-over-cap` overrides) |
 | 5 | dependency missing or unauthenticated (`gh`, `claude`, `mise`, `git`, `ssh`) |
 | 6 | daemon unavailable |
 | 7 | remote/forge unavailable or rate-limited |
@@ -706,6 +718,7 @@ User-editable settings resolve **project → global → system default**, and ev
 | `notifications.{review_drafted,review_failed,review_requested,build_finished,created,cost_cap}` | bool | on |
 | `notifications.build_success` | bool | off |
 | `notifications.poll_secs` | 60–86400 | 300 |
+| `cost.daily_cap_usd` | money (`5`, `$5`, `2.50`; empty or `none`: no cap), 0–1000000 | no cap |
 | `review.allow_stale_post` | bool | off |
 | `review.max_comments` | 1–200 | 30 |
 
@@ -718,6 +731,7 @@ User-editable settings resolve **project → global → system default**, and ev
 - `review.allow_stale_post` lets a post go through on a moved head without `--allow-stale`. `confirm.bulk` off skips the TUI's bulk post confirmation; the bypassPermissions confirmation is never configurable. `open_in_browser.after_review_post` opens a posted review's PR (bulk: one question for all, on a terminal only).
 - `context.pr_create` and `context.issue_create` are the PR/issue writer's guidance (a system-prompt file); `open_in_browser.on_create_pr` and `on_create_issue` open what was created (CLI and TUI).
 - `notifications.*` are read by the daemon for every event (§14).
+- `cost.daily_cap_usd` is checked before every background agent call (§14a).
 - Other `context.*` actions are stored and editable only, for the features that will read them.
 
 ## 19. Error handling
