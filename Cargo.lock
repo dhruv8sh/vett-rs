@@ -2816,9 +2816,13 @@ name = "vett-system"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "rustix",
  "sysinfo",
+ "tempfile",
+ "tracing",
  "uuid",
  "vett-core",
+ "which",
 ]
 
 [[package]]
