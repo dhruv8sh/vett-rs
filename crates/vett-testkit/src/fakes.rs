@@ -120,6 +120,7 @@ impl TaskStore for MemStore {
         stored.owned_paths.clone_from(&task.owned_paths);
         stored.status = task.status;
         stored.pr_number = task.pr_number;
+        stored.priority = task.priority;
         stored.updated_at = task.updated_at;
         Ok(true)
     }

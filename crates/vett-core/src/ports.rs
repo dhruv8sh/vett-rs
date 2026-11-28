@@ -266,7 +266,7 @@ pub trait TaskStore: Send + Sync {
     /// `Conflict` when the id, or the slug within the project, is already used.
     async fn insert_task(&self, task: &Task) -> Result<(), PortError>;
     /// Replaces the mutable fields of the task with `task.id` (kind, owner, owned paths,
-    /// status, `pr_number`, `updated_at`). Returns whether it existed.
+    /// status, `pr_number`, `priority`, `updated_at`). Returns whether it existed.
     async fn update_task(&self, task: &Task) -> Result<bool, PortError>;
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.

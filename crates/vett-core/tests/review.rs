@@ -256,3 +256,35 @@ fn frontmatter_is_stripped() {
         "x\n---\ny\n"
     );
 }
+
+#[test]
+fn the_queue_starts_the_most_urgent_review_then_the_oldest() {
+    use vett_core::review::next_queued;
+    use vett_core::task::TaskPriority;
+    let old_normal = review_run(1, 1, "2026-11-26T12:00:00Z");
+    let mut new_high = review_run(2, 2, "2026-11-26T12:05:00Z");
+    new_high.priority = TaskPriority::High;
+    let mut newer_high = review_run(3, 3, "2026-11-26T12:06:00Z");
+    newer_high.priority = TaskPriority::High;
+    let mut oldest_low = review_run(4, 4, "2026-11-26T11:00:00Z");
+    oldest_low.priority = TaskPriority::Low;
+    let mut running_urgent = review_run(5, 5, "2026-11-26T10:00:00Z");
+    running_urgent.priority = TaskPriority::Urgent;
+    running_urgent.state = ReviewState::Running;
+    let queue = vec![
+        old_normal.clone(),
+        newer_high.clone(),
+        oldest_low.clone(),
+        new_high.clone(),
+        running_urgent,
+    ];
+    let order: Vec<u64> = {
+        let mut taken = Vec::new();
+        while let Some(r) = next_queued(&queue, |r| taken.contains(&r.number)) {
+            taken.push(r.number);
+        }
+        taken
+    };
+    assert_eq!(order, [2, 3, 1, 4], "high FIFO, then normal, then low");
+    assert!(next_queued(&[], |_| false).is_none());
+}

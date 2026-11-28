@@ -309,6 +309,19 @@ pub struct ReviewRun {
     /// The model the agent runs with; `None`: the agent's default.
     #[serde(default)]
     pub model: Option<String>,
+    /// Its place in the agent queue: the most urgent queued review starts first, then the
+    /// oldest.
+    #[serde(default)]
+    pub priority: crate::task::TaskPriority,
+}
+
+/// The queued review to start next: the most urgent, then the oldest (then by id), among
+/// `queued` without those `skip` says are already being started.
+pub fn next_queued(queued: &[ReviewRun], skip: impl Fn(&ReviewRun) -> bool) -> Option<&ReviewRun> {
+    queued
+        .iter()
+        .filter(|r| r.state == ReviewState::Queued && !skip(r))
+        .min_by_key(|r| (r.priority.rank(), r.queued_at, r.id))
 }
 
 impl ReviewRun {

@@ -220,6 +220,7 @@ async fn tasks_round_trip<S: Store + TaskStore>(store: &S) {
     a.owner = Some(TaskOwner::Agent);
     a.owned_paths.clear();
     a.pr_number = Some(42);
+    a.priority = vett_core::task::TaskPriority::Urgent;
     a.updated_at = ts("2026-11-26T14:00:00Z");
     assert!(store.update_task(&a).await.unwrap());
     assert_eq!(store.get_task(a.id).await.unwrap(), Some(a.clone()));
@@ -355,12 +356,14 @@ pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> 
         path: ".claude/agents/pr-reviewer.md".into(),
         content: "---\nname: x\n---\n# Standards ü\n{title}\n".into(),
     });
-    let b = review_run(2, 11, "2026-11-26T12:00:01Z");
+    let mut b = review_run(2, 11, "2026-11-26T12:00:01Z");
+    b.priority = vett_core::task::TaskPriority::High;
     let c = review_run(3, 12, "2026-11-26T12:00:02Z");
     for run in [&a, &b, &c] {
         store.insert_review(run).await.unwrap();
     }
     assert_eq!(store.get_review(a.id).await.unwrap(), Some(a.clone()));
+    assert_eq!(store.get_review(b.id).await.unwrap(), Some(b.clone()));
     let dup = store.insert_review(&a).await.unwrap_err();
     assert_eq!(dup.kind, PortErrorKind::Conflict);
 

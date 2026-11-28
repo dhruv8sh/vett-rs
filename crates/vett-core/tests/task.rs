@@ -4,7 +4,9 @@ use uuid::Uuid;
 use vett_core::error::CoreError;
 use vett_core::event::EventKind;
 use vett_core::ids::{ProjectId, TaskId};
-use vett_core::task::{Task, TaskKind, TaskOwner, TaskStatus, branch_for, slugify};
+use vett_core::task::{
+    Task, TaskKind, TaskOwner, TaskPriority, TaskStatus, branch_for, slugify, sort_by_priority,
+};
 use vett_testkit::builders::ts;
 
 #[test]
@@ -82,6 +84,7 @@ fn task() -> Task {
         owned_paths: vec!["src/login/**".into()],
         status: TaskStatus::Planned,
         pr_number: None,
+        priority: TaskPriority::Normal,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
     }
@@ -149,4 +152,50 @@ fn every_event_kind_round_trips_by_its_name() {
     names.dedup();
     assert_eq!(names.len(), EventKind::ALL.len(), "duplicate event names");
     assert!(EventKind::parse("build.failed").is_some());
+}
+
+#[test]
+fn priorities_parse_step_and_rank() {
+    for p in TaskPriority::ALL {
+        assert_eq!(TaskPriority::parse(p.as_str()), Some(p));
+        assert_eq!(p.as_str().parse::<TaskPriority>(), Ok(p));
+    }
+    assert!(
+        "soon"
+            .parse::<TaskPriority>()
+            .unwrap_err()
+            .contains("urgent, high")
+    );
+    assert_eq!(TaskPriority::default(), TaskPriority::Normal);
+    assert_eq!(TaskPriority::Normal.raised(), TaskPriority::High);
+    assert_eq!(TaskPriority::Urgent.raised(), TaskPriority::Urgent);
+    assert_eq!(TaskPriority::Normal.lowered(), TaskPriority::Low);
+    assert_eq!(TaskPriority::Low.lowered(), TaskPriority::Low);
+    assert!(TaskPriority::Urgent.rank() < TaskPriority::Low.rank());
+    let old: Task = serde_json::from_value({
+        let mut v = serde_json::to_value(task()).unwrap();
+        v.as_object_mut().unwrap().remove("priority");
+        v
+    })
+    .unwrap();
+    assert_eq!(old.priority, TaskPriority::Normal, "older rows default");
+}
+
+#[test]
+fn tasks_sort_by_priority_then_most_recent() {
+    let mk = |slug: &str, p: TaskPriority, updated: &str| Task {
+        slug: slug.into(),
+        priority: p,
+        updated_at: ts(updated),
+        ..task()
+    };
+    let mut tasks = vec![
+        mk("old-normal", TaskPriority::Normal, "2026-11-26T12:00:00Z"),
+        mk("low", TaskPriority::Low, "2026-11-27T12:00:00Z"),
+        mk("new-normal", TaskPriority::Normal, "2026-11-27T12:00:00Z"),
+        mk("urgent", TaskPriority::Urgent, "2026-11-20T12:00:00Z"),
+    ];
+    sort_by_priority(&mut tasks);
+    let slugs: Vec<_> = tasks.iter().map(|t| t.slug.as_str()).collect();
+    assert_eq!(slugs, ["urgent", "new-normal", "old-normal", "low"]);
 }

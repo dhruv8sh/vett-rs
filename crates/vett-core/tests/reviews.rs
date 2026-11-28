@@ -16,6 +16,7 @@ use vett_core::review::{
 use vett_core::services::events::EventLog;
 use vett_core::services::reviews::{GuidePlan, Pumped, ReviewPaths, ReviewService, StartReview};
 use vett_core::settings::{ProfileOverride, Scope};
+use vett_core::task::TaskPriority;
 use vett_testkit::builders::{project, review_request, review_run, slug};
 use vett_testkit::fakes::{
     FakeForge, FakeGuides, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher,
@@ -156,6 +157,7 @@ impl H {
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides: GuidePlan::default(),
+                priority: None,
             })
             .await
     }
@@ -286,6 +288,7 @@ async fn start_refuses_unknown_prs_and_projects() {
             items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
             profile: over("low"),
             guides: GuidePlan::default(),
+            priority: None,
         })
         .await
         .unwrap_err();
@@ -327,6 +330,74 @@ async fn max_running_caps_concurrent_reviews() {
     let second = pump(&h).await;
     assert_eq!(second.len(), 1);
     assert_eq!(h.get(&runs2[0]).await.state, ReviewState::Running);
+}
+
+#[tokio::test]
+async fn single_starts_are_high_bulk_starts_normal_and_high_goes_first() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    h.request(3, "2026-11-26T08:00:00Z");
+    let blocker = h.start(&[1]).await.unwrap();
+    assert_eq!(blocker[0].priority, TaskPriority::High);
+    let first = pump(&h).await;
+    assert_eq!(first.len(), 1, "the only slot");
+    // Queued while the slot is full: a bulk start first, then a single one.
+    h.clock.advance_secs(1);
+    let bulk = h
+        .reviews
+        .start_pending(None, None, &over("low"), &GuidePlan::default(), None)
+        .await
+        .unwrap();
+    let bulk: Vec<_> = bulk.into_iter().filter(|r| r.number != 1).collect();
+    assert!(bulk.iter().all(|r| r.priority == TaskPriority::Normal));
+    h.clock.advance_secs(1);
+    let urgent = h
+        .reviews
+        .start(StartReview {
+            items: vec![(h.widget.id, 3)],
+            profile: over("low"),
+            guides: GuidePlan::default(),
+            priority: Some(TaskPriority::Urgent),
+        })
+        .await
+        .unwrap();
+    // #3 was already queued by the bulk start: the existing run is returned.
+    assert_eq!(urgent[0].priority, TaskPriority::Normal);
+
+    let task = tokio::spawn(first.into_iter().next().unwrap());
+    until(|| h.agent.running() == vec![url(1)]).await;
+    h.agent
+        .finish(&url(1), ReviewOutcome::Failed("boom".into()));
+    task.await.unwrap().unwrap();
+    let next = pump(&h).await;
+    assert_eq!(next.len(), 1);
+    let running = h.reviews.list(&[ReviewState::Running], 10).await.unwrap();
+    assert_eq!(running[0].number, 2, "normal FIFO: #2 was queued before #3");
+}
+
+#[tokio::test]
+async fn a_higher_priority_review_overtakes_older_queued_ones() {
+    let h = harness(1).await;
+    for n in 1..=3 {
+        h.request(n, "2026-11-26T08:00:00Z");
+    }
+    let low = |n: u64, p: TaskPriority| StartReview {
+        items: vec![(h.widget.id, n)],
+        profile: over("low"),
+        guides: GuidePlan::default(),
+        priority: Some(p),
+    };
+    h.reviews.start(low(1, TaskPriority::Low)).await.unwrap();
+    h.clock.advance_secs(1);
+    h.reviews.start(low(2, TaskPriority::Normal)).await.unwrap();
+    h.clock.advance_secs(1);
+    h.reviews.start(low(3, TaskPriority::Urgent)).await.unwrap();
+    let started = pump(&h).await;
+    assert_eq!(started.len(), 1);
+    let running = h.reviews.list(&[ReviewState::Running], 10).await.unwrap();
+    assert_eq!(running[0].number, 3);
+    drop(started);
 }
 
 #[tokio::test]
@@ -786,6 +857,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
             Some(Duration::from_secs(4 * 3600)),
             &over("low"),
             &GuidePlan::default(),
+            None,
         )
         .await
         .unwrap();
@@ -794,7 +866,13 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
 
     let all = h
         .reviews
-        .start_pending(Some(h.widget.id), None, &over("low"), &GuidePlan::default())
+        .start_pending(
+            Some(h.widget.id),
+            None,
+            &over("low"),
+            &GuidePlan::default(),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(all.iter().map(|r| r.number).collect::<Vec<_>>(), vec![1, 2]);
@@ -808,6 +886,7 @@ async fn start_pending_filters_by_age_and_skips_draft_prs() {
             Some(Duration::from_secs(365 * 86_400)),
             &over("low"),
             &GuidePlan::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1128,6 +1207,7 @@ impl H {
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides,
+                priority: None,
             })
             .await
     }
@@ -1259,6 +1339,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: path(GUIDE),
+            priority: None,
         })
         .await
         .unwrap_err();
@@ -1274,6 +1355,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: plan,
+            priority: None,
         })
         .await
         .unwrap();
@@ -1288,7 +1370,7 @@ async fn start_pending_reads_guides_per_project() {
     h.request(1, "2026-11-26T08:00:00Z");
     let runs = h
         .reviews
-        .start_pending(None, None, &over("low"), &path(GUIDE))
+        .start_pending(None, None, &over("low"), &path(GUIDE), None)
         .await
         .unwrap();
     assert_eq!(runs[0].guide.as_ref().unwrap().path, GUIDE);
@@ -1362,6 +1444,7 @@ impl H {
                 items: vec![(self.widget.id, number)],
                 profile,
                 guides: GuidePlan::default(),
+                priority: None,
             })
             .await
             .unwrap()
@@ -1446,6 +1529,7 @@ async fn the_review_profile_sets_effort_and_model_unless_the_start_overrides_the
                 items: vec![(h.widget.id, 4)],
                 profile: bad,
                 guides: GuidePlan::default(),
+                priority: None,
             })
             .await
             .unwrap_err();

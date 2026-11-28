@@ -99,6 +99,7 @@ pub fn task(n: u128, project: &Project, slug: &str) -> vett_core::task::Task {
         owned_paths: Vec::new(),
         status: TaskStatus::Planned,
         pr_number: None,
+        priority: vett_core::task::TaskPriority::Normal,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
     }
@@ -166,6 +167,7 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> vett_core::review::Revi
         posted_at: None,
         guide: None,
         model: None,
+        priority: vett_core::task::TaskPriority::Normal,
     }
 }
 

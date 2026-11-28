@@ -38,6 +38,91 @@ impl TaskKind {
     }
 }
 
+/// How urgent a task is; also a review's place in the agent queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPriority {
+    Urgent,
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl TaskPriority {
+    /// Most urgent first.
+    pub const ALL: [TaskPriority; 4] = [Self::Urgent, Self::High, Self::Normal, Self::Low];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// 0 for urgent up to 3 for low: sorting by it puts the most urgent first.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Urgent => 0,
+            Self::High => 1,
+            Self::Normal => 2,
+            Self::Low => 3,
+        }
+    }
+
+    /// One step more urgent (urgent stays urgent).
+    #[must_use]
+    pub fn raised(self) -> Self {
+        match self {
+            Self::Urgent | Self::High => Self::Urgent,
+            Self::Normal => Self::High,
+            Self::Low => Self::Normal,
+        }
+    }
+
+    /// One step less urgent (low stays low).
+    #[must_use]
+    pub fn lowered(self) -> Self {
+        match self {
+            Self::Urgent => Self::High,
+            Self::High => Self::Normal,
+            Self::Normal | Self::Low => Self::Low,
+        }
+    }
+}
+
+impl fmt::Display for TaskPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskPriority {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!("`{s}` is not a priority (expected one of: urgent, high, normal, low)")
+        })
+    }
+}
+
+/// Most urgent first, then most recently updated first.
+pub fn sort_by_priority(tasks: &mut [Task]) {
+    tasks.sort_by(|a, b| {
+        (a.priority.rank(), std::cmp::Reverse(a.updated_at), &a.slug).cmp(&(
+            b.priority.rank(),
+            std::cmp::Reverse(b.updated_at),
+            &b.slug,
+        ))
+    });
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskOwner {
@@ -131,6 +216,8 @@ pub struct Task {
     /// The pull request vett opened for the task's branch, if any.
     #[serde(default)]
     pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub priority: TaskPriority,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

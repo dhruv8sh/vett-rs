@@ -57,6 +57,7 @@ fn new(project: ProjectId, name: &str) -> NewTask {
         kind: TaskKind::Dev,
         base: None,
         owned_paths: vec!["src/login/**".into()],
+        priority: vett_core::task::TaskPriority::Normal,
     }
 }
 
@@ -344,4 +345,35 @@ async fn record_launch_emits_task_launched_without_the_prompt() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn set_priority_stores_it_and_emits_task_updated() {
+    use vett_core::task::TaskPriority;
+    let h = harness().await;
+    let mut urgent = new(h.widget, "Hotfix");
+    urgent.priority = TaskPriority::Urgent;
+    let task = h.tasks.create(urgent).await.unwrap();
+    assert_eq!(task.priority, TaskPriority::Urgent);
+    let before = h.publisher.events().len();
+    let task = h
+        .tasks
+        .set_priority(task.id, TaskPriority::Low)
+        .await
+        .unwrap();
+    assert_eq!(task.priority, TaskPriority::Low);
+    assert_eq!(
+        h.store.get_task(task.id).await.unwrap().unwrap().priority,
+        TaskPriority::Low
+    );
+    let events = h.publisher.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events[before].kind, EventKind::TaskUpdated);
+    assert_eq!(events[before].payload["priority"]["to"], "low");
+    // The same priority again changes nothing.
+    h.tasks
+        .set_priority(task.id, TaskPriority::Low)
+        .await
+        .unwrap();
+    assert_eq!(h.publisher.events().len(), before + 1);
 }

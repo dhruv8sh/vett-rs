@@ -11,7 +11,7 @@ use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, IdGen, Store, TaskStore, Vcs};
 use crate::project::Project;
 use crate::services::events::EventLog;
-use crate::task::{Task, TaskKind, TaskStatus, branch_for, slugify};
+use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, slugify};
 
 #[derive(Debug, Clone)]
 pub struct NewTask {
@@ -21,6 +21,7 @@ pub struct NewTask {
     /// Defaults to the project's default branch.
     pub base: Option<String>,
     pub owned_paths: Vec<String>,
+    pub priority: TaskPriority,
 }
 
 /// What a launched Claude Code session was started with. The prompt is deliberately not
@@ -97,6 +98,7 @@ impl TaskService {
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
             pr_number: None,
+            priority: new.priority,
             created_at: now,
             updated_at: now,
         };
@@ -202,6 +204,31 @@ impl TaskService {
             )
             .await?;
         }
+        Ok(task)
+    }
+
+    /// Sets the task's priority and emits `task.updated` (also for a finished task: it only
+    /// orders lists). Unchanged when it already has `priority`.
+    pub async fn set_priority(&self, id: TaskId, priority: TaskPriority) -> CoreResult<Task> {
+        let _guard = self.write_lock.lock().await;
+        let mut task = self.get(id).await?;
+        if task.priority == priority {
+            return Ok(task);
+        }
+        let from = task.priority;
+        task.priority = priority;
+        task.updated_at = self.clock.now();
+        if !self.tasks.update_task(&task).await? {
+            return Err(CoreError::NotFound {
+                what: format!("task {id}"),
+            });
+        }
+        self.emit(
+            EventKind::TaskUpdated,
+            &task,
+            json!({ "task": task.id, "priority": { "from": from, "to": priority } }),
+        )
+        .await?;
         Ok(task)
     }
 

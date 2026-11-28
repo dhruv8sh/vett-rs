@@ -35,6 +35,7 @@ use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
 use crate::services::settings::SettingsService;
 use crate::settings::{AgentClass, ProfileOverride, Scope, Source};
+use crate::task::TaskPriority;
 
 /// More active reviews than this is not a queue any more; `pump` and dedup look at this many.
 const QUEUE_WINDOW: u32 = 10_000;
@@ -75,6 +76,8 @@ pub struct StartReview {
     /// Overrides each project's review profile (`agent.review.*`) for this start.
     pub profile: ProfileOverride,
     pub guides: GuidePlan,
+    /// The runs' queue priority; `high` (a person asked for these) when `None`.
+    pub priority: Option<TaskPriority>,
 }
 
 /// The review context files the default selection uses when nothing is stored.
@@ -317,18 +320,22 @@ impl ReviewService {
             };
             targets.push((project.clone(), request));
         }
-        self.enqueue(targets, &start.profile, &start.guides).await
+        let priority = start.priority.unwrap_or(TaskPriority::High);
+        self.enqueue(targets, &start.profile, &start.guides, priority)
+            .await
     }
 
     /// Queues a review of every non-draft PR awaiting the current user's review whose last
     /// update is at least `older_than` ago (all of them when `None`). Deduplicated like
-    /// `start`; repositories that fail to list are skipped.
+    /// `start`; repositories that fail to list are skipped. Queued at `priority`, `normal`
+    /// when `None`.
     pub async fn start_pending(
         &self,
         project: Option<ProjectId>,
         older_than: Option<Duration>,
         profile: &ProfileOverride,
         guides: &GuidePlan,
+        priority: Option<TaskPriority>,
     ) -> CoreResult<Vec<ReviewRun>> {
         let listing = self.requests(project).await?;
         let cutoff = older_than.map(|d| {
@@ -345,7 +352,8 @@ impl ReviewService {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.enqueue(targets, profile, guides).await
+        self.enqueue(targets, profile, guides, priority.unwrap_or_default())
+            .await
     }
 
     /// The guide of every project among `targets`, read now.
@@ -547,6 +555,7 @@ impl ReviewService {
         targets: Vec<(Project, ReviewRequest)>,
         over: &ProfileOverride,
         plan: &GuidePlan,
+        priority: TaskPriority,
     ) -> CoreResult<Vec<ReviewRun>> {
         // Each project's profile, with the start's overrides; checked before anything is
         // queued.
@@ -612,6 +621,7 @@ impl ReviewService {
                 posted_at: None,
                 guide: guides.get(&project.id).cloned().flatten(),
                 model,
+                priority,
             };
             let queued = async {
                 self.store.insert_review(&run).await?;
@@ -638,7 +648,7 @@ impl ReviewService {
         Ok(out)
     }
 
-    /// Starts queued reviews, oldest first, while fewer than `max_running` run. See
+    /// Starts queued reviews, most urgent then oldest first, while fewer than `max_running` run. See
     /// [`Pumped`]: each returned future must be spawned. After `shutdown` nothing starts.
     pub async fn pump(self: &Arc<Self>) -> Pumped {
         let mut running = self.running.lock().await;
@@ -665,10 +675,8 @@ impl ReviewService {
             .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
             .await?;
         // A row whose `running` write failed may still say queued; never start it twice.
-        let Some(mut run) = queued
-            .into_iter()
-            .filter(|r| !running.contains_key(&r.id))
-            .min_by_key(|r| (r.queued_at, r.id))
+        let Some(mut run) =
+            crate::review::next_queued(&queued, |r| running.contains_key(&r.id)).cloned()
         else {
             return Ok(None);
         };
