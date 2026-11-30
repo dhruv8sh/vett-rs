@@ -553,6 +553,65 @@ impl BuildService {
             .len())
     }
 
+    /// Copies `paths` (relative to the build's source tree) from a successful remote build into
+    /// the existing absolute directory `destination`. Returns the build and the normalized
+    /// paths. `Invalid` for a build that ran locally (or fell back), has not succeeded, whose
+    /// host is no longer configured, or for unsafe paths.
+    pub async fn fetch(
+        &self,
+        id: BuildJobId,
+        destination: &std::path::Path,
+        paths: &[String],
+    ) -> CoreResult<(BuildJob, Vec<PathBuf>)> {
+        let invalid = |message: String, hint: &str| CoreError::Invalid {
+            message,
+            hint: Some(hint.to_string()),
+        };
+        let job = self.get(id).await?;
+        let BuildTarget::Remote { host } = job.ran_on() else {
+            return Err(invalid(
+                format!("build {} ran locally; its files are already here", job.id),
+                "fetch only from builds that ran on a remote",
+            ));
+        };
+        if job.state != BuildState::Succeeded {
+            return Err(invalid(
+                format!("build {} is {}, not succeeded", job.id, job.state.as_str()),
+                "fetch only from a build that succeeded",
+            ));
+        }
+        let (Some(source), Some(remote)) = (&job.remote_source, self.remotes.get(&host)) else {
+            return Err(invalid(
+                format!(
+                    "remote `{host}` of build {} is not configured any more",
+                    job.id
+                ),
+                "add it back to the daemon's config.toml",
+            ));
+        };
+        if !destination.is_absolute() {
+            return Err(invalid(
+                format!("destination {} is not absolute", destination.display()),
+                "pass an absolute directory",
+            ));
+        }
+        if paths.is_empty() {
+            return Err(invalid(
+                "name at least one path to fetch".to_string(),
+                "e.g. `vett build fetch ID --destination out target/release/app`",
+            ));
+        }
+        let paths = paths
+            .iter()
+            .map(|p| crate::build::validate_artifact_path(p))
+            .collect::<CoreResult<Vec<_>>>()?;
+        remote
+            .runner
+            .fetch_artifacts(source, destination, &paths)
+            .await?;
+        Ok((job, paths))
+    }
+
     /// Per configured host, sorted by name: (name, running, queued). Queued counts only builds
     /// still bound for that host (not ones that fell back).
     pub async fn host_counts(&self) -> CoreResult<Vec<(String, usize, usize)>> {

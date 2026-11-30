@@ -151,6 +151,8 @@ pub const BUILD: &str = "/v1/builds/{key}";
 pub const BUILD_CANCEL: &str = "/v1/builds/{key}/cancel";
 /// axum route pattern; build concrete paths with [`build_log`].
 pub const BUILD_LOG: &str = "/v1/builds/{key}/log";
+/// axum route pattern; build concrete paths with [`build_fetch`].
+pub const BUILD_FETCH: &str = "/v1/builds/{key}/fetch";
 
 pub fn build(key: &str) -> String {
     format!("/v1/builds/{}", utf8_percent_encode(key, NON_ALPHANUMERIC))
@@ -162,6 +164,11 @@ pub fn build_cancel(key: &str) -> String {
 
 pub fn build_log(key: &str) -> String {
     format!("{}/log", build(key))
+}
+
+/// Copy files from a remote build (`POST`).
+pub fn build_fetch(key: &str) -> String {
+    format!("{}/fetch", build(key))
 }
 
 pub const REVIEWS: &str = "/v1/reviews";

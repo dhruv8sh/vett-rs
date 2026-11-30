@@ -137,6 +137,8 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
                 priority: Some(priority.to_string()),
                 task: None,
                 requested_by: session.map(|s| format!("agent:{s}")),
+                remote: None,
+                local: false,
             },
         )
         .await?;

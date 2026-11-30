@@ -44,7 +44,32 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
             active: awake.active,
             reason: awake.reason,
         },
+        remotes: remote_status(&s).await?,
     }))
+}
+
+async fn remote_status(s: &AppState) -> Result<Vec<vett_api::RemoteStatusDto>, ApiError> {
+    let max: std::collections::HashMap<String, usize> = s
+        .config
+        .read()
+        .map(|c| {
+            c.remote
+                .iter()
+                .map(|(n, r)| (n.clone(), r.max_concurrent))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(s.builds
+        .host_counts()
+        .await?
+        .into_iter()
+        .map(|(name, running, queued)| vett_api::RemoteStatusDto {
+            max_concurrent: max.get(&name).copied().unwrap_or(1),
+            name,
+            running,
+            queued,
+        })
+        .collect())
 }
 
 pub async fn shutdown(

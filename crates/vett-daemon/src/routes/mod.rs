@@ -67,6 +67,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::BUILD, get(builds::show))
         .route(routes::BUILD_CANCEL, post(builds::cancel))
         .route(routes::BUILD_LOG, get(builds::log))
+        .route(routes::BUILD_FETCH, post(builds::fetch))
         .route(routes::REVIEWS, get(reviews::list))
         .route(routes::REVIEW_REQUESTS, get(reviews::requests))
         .route(routes::REVIEWS_START, post(reviews::start))

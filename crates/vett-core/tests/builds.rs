@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1018,4 +1018,78 @@ async fn a_remote_command_that_exits_or_is_cancelled_never_falls_back() {
     let c = b.get(cancelled.id).await.unwrap();
     assert_eq!((e.state, e.fallback), (BuildState::Failed, None));
     assert_eq!((c.state, c.fallback), (BuildState::Cancelled, None));
+}
+
+#[tokio::test]
+async fn fetch_needs_a_successful_remote_build() {
+    let r = remote_harness(1, &[("a", 2, true)]);
+    let b = &r.h.builds;
+    let ok = b
+        .submit(remote("ok", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let bad = b
+        .submit(remote("bad", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let local = b
+        .submit(new("local", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let tasks: Vec<_> = pump(&r.h).await.into_iter().map(tokio::spawn).collect();
+
+    // Still running.
+    let err = b
+        .fetch(ok.id, Path::new("/out"), &["dist".into()])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+
+    r.host("a").inner.finish("ok", BuildOutcome::Exited(0));
+    r.host("a").inner.finish("bad", BuildOutcome::Exited(1));
+    r.h.runner.finish("local", BuildOutcome::Exited(0));
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+
+    let (job, paths) = b
+        .fetch(
+            ok.id,
+            Path::new("/out"),
+            &["dist/app".into(), "./README".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.id, ok.id);
+    assert_eq!(
+        paths,
+        vec![PathBuf::from("dist/app"), PathBuf::from("README")]
+    );
+    assert_eq!(
+        r.host("a").fetches(),
+        vec![(
+            format!("/remote/widget/{}/source", ok.id),
+            PathBuf::from("/out"),
+            paths
+        )]
+    );
+
+    for (id, dest, paths) in [
+        (bad.id, "/out", vec!["dist".to_string()]),
+        (local.id, "/out", vec!["dist".to_string()]),
+        (ok.id, "relative", vec!["dist".to_string()]),
+        (ok.id, "/out", vec![]),
+        (ok.id, "/out", vec!["../etc".to_string()]),
+    ] {
+        let err = b.fetch(id, Path::new(dest), &paths).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::Invalid { .. }),
+            "{dest} {paths:?}: {err:?}"
+        );
+    }
+    assert_eq!(
+        r.host("a").fetches().len(),
+        1,
+        "refused fetches never reach the host"
+    );
 }

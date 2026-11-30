@@ -198,3 +198,23 @@ fn guide_selection_is_a_word_or_a_path() {
         GuideChoiceDto::Never
     );
 }
+
+#[test]
+fn builds_from_older_daemons_read_as_local() {
+    let old = serde_json::json!({
+        "id": "x", "short_id": "x", "project": null, "task": null, "command": "make",
+        "cwd": "/src", "priority": "interactive", "state": "queued", "requested_by": "me",
+        "queued_at": "t", "started_at": null, "finished_at": null, "exit_code": null,
+        "reason": null, "log": "/l", "waiting": null
+    });
+    let dto: vett_api::BuildDto = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        (dto.target.as_str(), dto.ran_on.as_str()),
+        ("local", "local")
+    );
+    assert_eq!(dto.fallback, None);
+    assert_eq!(routes::build_fetch("ab/c"), "/v1/builds/ab%2Fc/fetch");
+    let req: vett_api::SubmitBuildReq =
+        serde_json::from_value(serde_json::json!({"command": "make", "cwd": "/src"})).unwrap();
+    assert_eq!((req.remote, req.local), (None, false));
+}

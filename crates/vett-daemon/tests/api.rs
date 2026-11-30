@@ -14,8 +14,8 @@ use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
 use vett_testkit::builders::{pr, repo_info};
 use vett_testkit::fakes::{
-    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeReviewAgent,
-    FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
+    FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeRemoteRunner,
+    FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
 };
 
 pub struct Harness {
@@ -32,6 +32,16 @@ pub struct Harness {
     pub inhibitor: Arc<FakeInhibitor>,
     pub notifier: Arc<vett_testkit::fakes::FakeNotifier>,
     pub clock: Arc<FixedClock>,
+    /// The fake runner of each configured remote, by name.
+    pub remotes: Remotes,
+}
+
+type Remotes = Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<FakeRemoteRunner>>>>;
+
+impl Harness {
+    fn remote(&self, name: &str) -> Arc<FakeRemoteRunner> {
+        self.remotes.lock().unwrap()[name].clone()
+    }
 }
 
 pub fn harness() -> Harness {
@@ -64,6 +74,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let inhibitor = Arc::new(FakeInhibitor::default());
     let notifier = Arc::new(vett_testkit::fakes::FakeNotifier::default());
     let clock = Arc::new(FixedClock::default());
+    let remotes = Remotes::default();
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -80,6 +91,17 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         notifier: notifier.clone(),
         state: store.clone(),
         costs: store.clone(),
+        remotes: {
+            let remotes = remotes.clone();
+            Arc::new(move |name: &str, _: &vett_daemon::config::RemoteConfig| {
+                let runner = Arc::new(FakeRemoteRunner::default());
+                remotes
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), runner.clone());
+                Ok(runner as Arc<dyn vett_core::ports::RemoteBuildRunner>)
+            })
+        },
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());
@@ -97,6 +119,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         inhibitor,
         notifier,
         clock,
+        remotes,
     }
 }
 
@@ -290,6 +313,7 @@ async fn listed_prs_issues_and_review_requests_carry_the_configured_board_status
         "acme/widget".into(),
         vett_daemon::config::RepoConfig {
             board: Some(vett_core::forge::BoardRef::Number(7)),
+            ..Default::default()
         },
     );
     let h = harness_with(config);
@@ -3170,4 +3194,178 @@ mod notifications {
         assert_eq!(body, json!({"sent": true, "enabled": false}));
         assert_eq!(h.notifier.titles(), ["vett: test notification"]);
     }
+}
+
+fn remote_config(default: Option<&str>) -> Config {
+    let mut config = Config::default();
+    config.builds.max_concurrent = Some(1);
+    config.builds.default_remote = default.map(str::to_string);
+    for (name, max) in [("buildbox", 2), ("spare", 1)] {
+        config.remote.insert(
+            name.to_string(),
+            vett_daemon::config::RemoteConfig {
+                kind: "ssh".into(),
+                host: format!("builder@{name}"),
+                root: "/var/tmp/vett".into(),
+                max_concurrent: max,
+                use_mise: false,
+                fallback_local: false,
+                excludes: Vec::new(),
+            },
+        );
+    }
+    config
+}
+
+async fn submit_json(h: &Harness, body: Value) -> (StatusCode, Value) {
+    call(&h.app, "POST", "/v1/builds", Some(body)).await
+}
+
+#[tokio::test]
+async fn remote_builds_follow_flags_then_project_then_global_defaults() {
+    let mut config = remote_config(Some("buildbox"));
+    config.projects.insert(
+        "acme/gadget".into(),
+        vett_daemon::config::RepoConfig {
+            builds: vett_daemon::config::RepoBuildsConfig {
+                default_remote: Some("spare".into()),
+            },
+            ..Default::default()
+        },
+    );
+    let h = harness_with(config);
+    h.register("/src/widget", "acme/widget").await;
+    h.register("/src/gadget", "acme/gadget").await;
+
+    let cases = [
+        (
+            json!({"command": "w", "cwd": "/src/widget/app"}),
+            "remote:buildbox",
+        ),
+        (
+            json!({"command": "g", "cwd": "/src/gadget"}),
+            "remote:spare",
+        ),
+        (
+            json!({"command": "x", "cwd": "/src/gadget", "remote": "buildbox"}),
+            "remote:buildbox",
+        ),
+        (
+            json!({"command": "l", "cwd": "/src/widget", "local": true}),
+            "local",
+        ),
+        // Outside every project the default does not apply.
+        (json!({"command": "o", "cwd": "/elsewhere"}), "local"),
+    ];
+    for (body, target) in cases {
+        let (status, job) = submit_json(&h, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {job}");
+        assert_eq!(job["target"], target, "{body}: {job}");
+    }
+    let w = started_on(&h, "buildbox", "w").await;
+    assert_eq!(w.project, "widget");
+    assert_eq!(w.source_root, std::path::PathBuf::from("/src/widget"));
+    assert_eq!(w.rel_cwd, std::path::PathBuf::from("app"));
+
+    // The pump runs after each submit in the background: wait until both have started.
+    let mut status = Value::Null;
+    for _ in 0..200 {
+        status = call(&h.app, "GET", "/v1/status", None).await.1;
+        if status["remotes"][0]["running"] == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let remotes = status["remotes"].as_array().unwrap();
+    assert_eq!(remotes.len(), 2, "{status}");
+    assert_eq!(remotes[0]["name"], "buildbox");
+    assert_eq!(remotes[0]["max_concurrent"], 2);
+    assert_eq!(remotes[0]["running"], 2, "{status}");
+    assert_eq!(remotes[1]["name"], "spare");
+}
+
+#[tokio::test]
+async fn remote_build_requests_are_validated() {
+    let h = harness_with(remote_config(None));
+    h.register("/src/widget", "acme/widget").await;
+    let bad = [
+        (
+            json!({"command": "m", "cwd": "/src/widget", "remote": "buildbox", "local": true}),
+            "usage",
+        ),
+        (
+            json!({"command": "m", "cwd": "/src/widget", "remote": "nowhere"}),
+            "invalid",
+        ),
+        (
+            json!({"command": "m", "cwd": "/src/widget", "remote": "bad name"}),
+            "invalid",
+        ),
+        // A remote build copies a registered project; there is none here.
+        (
+            json!({"command": "m", "cwd": "/elsewhere", "remote": "buildbox"}),
+            "invalid",
+        ),
+    ];
+    for (body, code) in bad {
+        let (status, err) = submit_json(&h, body.clone()).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert_eq!(err["error"]["code"], code, "{body}: {err}");
+    }
+    let (_, list) = call(&h.app, "GET", "/v1/builds?all=true", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn fetch_copies_from_a_succeeded_remote_build_only() {
+    let h = harness_with(remote_config(None));
+    h.register("/src/widget", "acme/widget").await;
+    let (_, job) = submit_json(
+        &h,
+        json!({"command": "make", "cwd": "/src/widget", "remote": "buildbox"}),
+    )
+    .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_for_state(&h.app, &id, "running").await;
+    let (status, err) = fetch(&h, &id, "/out", json!(["dist"])).await;
+    assert_ne!(status, StatusCode::OK, "still running: {err}");
+    assert_eq!(err["error"]["code"], "invalid", "{err}");
+
+    h.remote("buildbox")
+        .inner
+        .finish("make", vett_core::build::BuildOutcome::Exited(0));
+    wait_for_state(&h.app, &id, "succeeded").await;
+    let (status, done) = fetch(&h, &id, "/out", json!(["dist/app", "./README"])).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["paths"], json!(["dist/app", "README"]));
+    assert_eq!(done["build"]["id"], id.as_str());
+    assert_eq!(h.remote("buildbox").fetches().len(), 1);
+
+    for (dest, paths) in [
+        ("/out", json!(["../x"])),
+        ("rel", json!(["a"])),
+        ("/out", json!([])),
+    ] {
+        let (status, err) = fetch(&h, &id, dest, paths.clone()).await;
+        assert_ne!(status, StatusCode::OK, "{dest} {paths}: {err}");
+        assert_eq!(err["error"]["code"], "invalid", "{dest} {paths}: {err}");
+    }
+    assert_eq!(h.remote("buildbox").fetches().len(), 1);
+}
+
+async fn started_on(h: &Harness, host: &str, cmd: &str) -> vett_core::ports::RemoteStage {
+    for _ in 0..200 {
+        let stages = h.remote(host).stages();
+        if let Some(stage) = stages.into_iter().find(|s| s.command == cmd) {
+            return stage;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{cmd} never started on {host}");
+}
+
+async fn fetch(h: &Harness, id: &str, dest: &str, paths: Value) -> (StatusCode, Value) {
+    let uri = vett_api::routes::build_fetch(id);
+    let body = json!({"destination": dest, "paths": paths});
+    call(&h.app, "POST", &uri, Some(body)).await
 }

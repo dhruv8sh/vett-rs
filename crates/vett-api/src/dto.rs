@@ -40,6 +40,18 @@ pub struct StatusDto {
     /// Whether the daemon keeps the machine awake (`power.keep_awake`).
     #[serde(default)]
     pub keep_awake: KeepAwakeDto,
+    /// Each configured `[remote.NAME]` build host, by name.
+    #[serde(default)]
+    pub remotes: Vec<RemoteStatusDto>,
+}
+
+/// A remote build host's load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStatusDto {
+    pub name: String,
+    pub running: usize,
+    pub queued: usize,
+    pub max_concurrent: usize,
 }
 
 /// `power.keep_awake` and what it does right now. Also the payload of `power.keep_awake`
@@ -400,6 +412,19 @@ pub struct BuildDto {
     pub log: String,
     /// Why a queued build is not running yet.
     pub waiting: Option<String>,
+    /// Where it was asked to run: `local` or `remote:<name>`.
+    #[serde(default = "local_target")]
+    pub target: String,
+    /// Where it runs: `target`, or `local` when a remote build fell back.
+    #[serde(default = "local_target")]
+    pub ran_on: String,
+    /// Why a remote build ran locally instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+fn local_target() -> String {
+    "local".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +440,29 @@ pub struct SubmitBuildReq {
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// Run on this `[remote.NAME]` instead of the project's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Run locally even when the project has a default remote. Not with `remote`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+}
+
+/// `POST /v1/builds/{key}/fetch`: copy files from a remote build's source tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchBuildReq {
+    /// An existing absolute local directory.
+    pub destination: String,
+    /// Relative to the build's source tree; their layout is kept below `destination`.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchBuildDto {
+    pub build: BuildDto,
+    pub destination: String,
+    /// The fetched paths, normalized.
+    pub paths: Vec<String>,
 }
 
 fn default_build_limit() -> u32 {

@@ -253,6 +253,9 @@ pub fn build(
         waiting: (j.state == vett_core::build::BuildState::Queued)
             .then(|| waiting.map(str::to_string))
             .flatten(),
+        target: j.target.to_string(),
+        ran_on: j.ran_on().to_string(),
+        fallback: j.fallback.clone(),
     }
 }
 
