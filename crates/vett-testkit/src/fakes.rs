@@ -1423,6 +1423,8 @@ impl BuildStore for MemStore {
                 stored.finished_at = job.finished_at;
                 stored.exit_code = job.exit_code;
                 stored.reason.clone_from(&job.reason);
+                stored.remote_source.clone_from(&job.remote_source);
+                stored.fallback.clone_from(&job.fallback);
                 Ok(true)
             }
             None => Ok(false),

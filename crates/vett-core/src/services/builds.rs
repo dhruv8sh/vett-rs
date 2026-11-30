@@ -139,6 +139,9 @@ impl BuildService {
             exit_code: None,
             reason: None,
             log: self.log_dir.join(format!("{id}.log")),
+            target: crate::build::BuildTarget::Local,
+            remote_source: None,
+            fallback: None,
         };
         self.store.insert_build(&job).await?;
         self.emit(EventKind::BuildQueued, &job).await?;

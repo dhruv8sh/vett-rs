@@ -1,7 +1,7 @@
 //! Traits the core calls. Adapters implement them; `vett-testkit` provides fakes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -285,6 +285,48 @@ pub trait BuildRunner: Send + Sync {
     /// `cancel` ends the whole process tree; `done` then resolves to `Cancelled`.
     async fn start(&self, command: &str, cwd: &Path, log: &Path)
     -> Result<StartedBuild, PortError>;
+}
+
+/// What a remote runner needs to stage and run one build. Never holds credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteStage {
+    pub job: BuildJobId,
+    /// Names the job's directory on the remote, e.g. the project's name.
+    pub project: String,
+    /// The local tree copied to the remote: the task's worktree or the project's root.
+    pub source_root: PathBuf,
+    /// Where to run, relative to `source_root` (empty for the root itself).
+    pub rel_cwd: PathBuf,
+    /// Run with `sh -c`.
+    pub command: String,
+    /// Combined stdout and stderr are appended here.
+    pub log: PathBuf,
+}
+
+pub struct StartedRemoteBuild {
+    pub build: StartedBuild,
+    /// The staged source tree on the remote, kept so artifacts can be fetched later.
+    pub source: String,
+}
+
+/// Runs builds on one configured remote host.
+///
+/// `start` returns only once the command's remote process exists. Every `Err` from it means
+/// no remote process was started (staging or connecting failed), which is what makes a
+/// fallback to a local build safe.
+#[async_trait]
+pub trait RemoteBuildRunner: Send + Sync {
+    async fn start(&self, stage: &RemoteStage) -> Result<StartedRemoteBuild, PortError>;
+
+    /// Copies `paths` (relative, already checked by `build::validate_artifact_path`) from the
+    /// staged `source` into the existing local `destination`, keeping their layout. Refuses
+    /// paths that resolve outside `source` through a symlink.
+    async fn fetch_artifacts(
+        &self,
+        source: &str,
+        destination: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), PortError>;
 }
 
 #[async_trait]

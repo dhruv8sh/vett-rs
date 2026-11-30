@@ -185,7 +185,8 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
             '.claude/agents/pr-reviewer.md');
          INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000002', 'never',
             NULL);
-         PRAGMA user_version = 5;",
+         ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback; PRAGMA user_version = 5;",
     )
     .unwrap();
     drop(conn);
@@ -239,7 +240,8 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
          VALUES ('0192aaaa-bbbb-7ccc-8ddd-0000000000a1', '0192aaaa-bbbb-7ccc-8ddd-000000000001',
             'fix', 'fix', 'dev', NULL, 'vett/fix', 'main', '/wt/fix', '[]', 'planned',
             '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z');
-         PRAGMA user_version = 6;",
+         ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback; PRAGMA user_version = 6;",
     )
     .unwrap();
     drop(conn);
@@ -287,7 +289,8 @@ async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
          DROP TABLE daemon_state;
          ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
-         PRAGMA user_version = 7;",
+         ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback; PRAGMA user_version = 7;",
     )
     .unwrap();
     drop(conn);
@@ -323,7 +326,8 @@ async fn version_8_migrates_with_an_empty_daemon_state() {
     conn.execute_batch(
         "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
          ALTER TABLE reviews DROP COLUMN force_over_cap; DROP TABLE daemon_state;
-         PRAGMA user_version = 8;",
+         ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback; PRAGMA user_version = 8;",
     )
     .unwrap();
     drop(conn);
@@ -359,11 +363,41 @@ async fn version_9_migrates_with_no_costs() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
-         ALTER TABLE reviews DROP COLUMN force_over_cap; PRAGMA user_version = 9;",
+         ALTER TABLE reviews DROP COLUMN force_over_cap; ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback; PRAGMA user_version = 9;",
     )
     .unwrap();
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
     let since = "2000-01-01T00:00:00Z".parse().unwrap();
     assert_eq!(store.list_costs(since, None).await.unwrap(), Vec::new());
+}
+
+/// Version 10 builds have no target; they migrate as local builds.
+#[tokio::test]
+async fn version_10_builds_migrate_as_local() {
+    use vett_core::build::BuildTarget;
+    use vett_core::ports::BuildStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
+         ALTER TABLE builds DROP COLUMN fallback;
+         INSERT INTO builds (id, command, cwd, priority, state, requested_by, queued_at, log)
+         VALUES ('00000000-0000-0000-0000-000000000001', 'make', '/src', 'interactive',
+                 'succeeded', 'octocat', '2026-11-26T12:00:00.000000000Z', '/logs/1.log');
+         PRAGMA user_version = 10;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let jobs = store.list_builds(&[], 10).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].target, BuildTarget::Local);
+    assert_eq!(
+        (jobs[0].remote_source.clone(), jobs[0].fallback.clone()),
+        (None, None)
+    );
 }

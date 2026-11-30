@@ -325,6 +325,25 @@ pub async fn build_store_contract<S: BuildStore + 'static>(make: impl Fn() -> Ar
     expected.reason = Some("changed".into());
     assert_eq!(store.get_build(b.id).await.unwrap(), Some(expected));
 
+    // A remote job keeps its target; where it was staged and any fallback are changeable.
+    let mut remote = build_job(4, "make r", "2026-11-26T12:00:03Z");
+    remote.target = vett_core::build::BuildTarget::Remote {
+        host: "buildbox".into(),
+    };
+    store.insert_build(&remote).await.unwrap();
+    assert_eq!(
+        store.get_build(remote.id).await.unwrap(),
+        Some(remote.clone())
+    );
+    let mut moved = remote.clone();
+    moved.remote_source = Some("/var/tmp/vett-builds/widget/4/source".into());
+    moved.fallback = Some("ran locally".into());
+    moved.target = vett_core::build::BuildTarget::Local;
+    assert!(store.update_build(&moved).await.unwrap());
+    let mut expected = moved;
+    expected.target = remote.target.clone();
+    assert_eq!(store.get_build(remote.id).await.unwrap(), Some(expected));
+
     ordering_within_one_second(&*make()).await;
 }
 
