@@ -207,12 +207,7 @@ async fn cancel_kills_the_process_group() {
         .expect("cancel did not finish in time");
     assert_eq!(outcome, ReviewOutcome::Cancelled);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !std::path::Path::new(&format!("/proc/{grandchild}")).exists()
-            || std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
-                .is_ok_and(|s| s.contains(") Z ")),
-        "grandchild survived"
-    );
+    assert!(!pid_alive(grandchild), "grandchild survived");
 }
 
 const RECORD_ARGV: &str = "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > argv.txt";
@@ -423,8 +418,28 @@ fn schema_is_object_with_required_fields() {
     );
 }
 
-fn pid_alive(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+/// Whether `pid` is a live process (a zombie counts as gone). Linux reads `/proc`; other
+/// systems (macOS has no `/proc`) ask `ps`.
+pub(crate) fn pid_alive(pid: i32) -> bool {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.contains(") Z "));
+    }
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| {
+            let state = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+        })
+}
+
+/// A shell function printing a file's permission bits in octal: GNU `stat -c`, else
+/// BSD/macOS `stat -f`.
+macro_rules! stat_mode_fn {
+    () => {
+        "stat_mode() { stat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"; }\n"
+    };
 }
 
 async fn read_pid(path: &Path) -> i32 {
@@ -554,13 +569,16 @@ fn a_guide_is_framed_as_trusted_in_its_own_file_and_its_markers_are_not_substitu
 }
 
 /// Records argv, copies the system-prompt file and stdin while the handoff still exists.
-const RECORD_ALL: &str = "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > argv.txt\n\
+const RECORD_ALL: &str = concat!(
+    stat_mode_fn!(),
+    "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > argv.txt\n\
 prev=''\n\
 for a in \"$@\"; do\n\
-  if [ \"$prev\" = --append-system-prompt-file ]; then cp \"$a\" guide.txt; stat -c %a \"$a\" > guide.mode; fi\n\
+  if [ \"$prev\" = --append-system-prompt-file ]; then cp \"$a\" guide.txt; stat_mode \"$a\" > guide.mode; fi\n\
   prev=\"$a\"\n\
 done\n\
-cat > stdin.txt";
+cat > stdin.txt"
+);
 
 #[tokio::test]
 async fn a_large_guide_goes_in_a_file_and_the_prompt_on_stdin() {
@@ -656,8 +674,9 @@ async fn oversized_diff_fails_without_running_claude() {
 async fn the_diff_is_handed_over_outside_the_checkout_and_removed_after() {
     let doc = json!({"is_error": false, "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
     let f = fixture(&format!(
-        "cp '{{input}}/diff.txt' seen.patch\ncp '{{input}}/files.txt' seen.txt\n\
-         stat -c %a '{{input}}' > mode.txt\n{}",
+        "{}cp '{{input}}/diff.txt' seen.patch\ncp '{{input}}/files.txt' seen.txt\n\
+         stat_mode '{{input}}' > mode.txt\n{}",
+        stat_mode_fn!(),
         echo_json(&doc)
     ));
     assert!(matches!(run(&f).await, ReviewOutcome::Drafted(_)));

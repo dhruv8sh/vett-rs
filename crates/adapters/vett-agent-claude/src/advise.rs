@@ -451,7 +451,13 @@ mod tests {
         assert!(stdin.contains("\"release/2.1\""));
         assert!(stdin.contains("\"open_prs\": 3"));
         let cwd = PathBuf::from(recorded(dir.path(), "cwd").trim());
-        assert!(cwd.starts_with(std::env::temp_dir()), "{}", cwd.display());
+        // macOS's temp dir is under /var, a symlink to /private/var: compare resolved paths.
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let resolved = cwd
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .unwrap_or_else(|| cwd.clone());
+        assert!(resolved.starts_with(&tmp), "{}", cwd.display());
         assert!(!cwd.exists(), "the scratch directory is removed");
     }
 
@@ -525,9 +531,7 @@ mod tests {
         let pid = recorded(dir.path(), "pid");
         let pid = pid.trim();
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists()
-                || std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .is_ok_and(|s| s.contains(") Z ")),
+            !crate::tests::pid_alive(pid.parse().unwrap()),
             "the background sleep survived"
         );
     }
