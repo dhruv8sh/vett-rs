@@ -1,0 +1,151 @@
+# vett
+
+`vett` orchestrates agentic development and agentic code review on GitHub repositories.
+It runs coding agents (Claude Code) in isolated git worktrees, drafts pull request reviews
+locally for you to edit, and posts nothing to GitHub until you confirm.
+
+It is built for two kinds of user:
+
+- **People**: a CLI with sensible defaults, and a terminal UI.
+- **Agents**: every command takes `--json`, exit codes are stable, and nothing prompts when
+  stdin is not a terminal, so an agent can drive `vett` to orchestrate other agents.
+
+## What it does
+
+- **Reviews.** Queue agent reviews of pull requests (the ones that ask for your review, or any
+  you name). Each review produces a draft: a verdict, a summary and inline comments anchored to
+  the diff. Edit it, then post it. A project's own review guide (for example
+  `.claude/agents/pr-reviewer.md`) decides how the agent reviews and how the review reads.
+- **Tasks.** One task is one branch (`trd/<slug>`) and one worktree. Launch an interactive Claude
+  Code session for a task in a new terminal window, then open its pull request, with an
+  agent drafting the title and body.
+- **Issues.** Open issues drafted by an agent from a rough description or a review comment.
+- **Builds.** A machine-wide build queue, so parallel agents don't all compile at once.
+- **Cost.** Every agent call's cost is recorded. See totals by project, action, day or model,
+  and set a daily cap.
+- **Notifications.** Desktop notifications when a review is requested, drafted or fails, or a
+  build finishes.
+
+A background daemon owns all state (SQLite) and the agent queue. The CLI and TUI start it
+when needed and talk to it over a Unix socket.
+
+## Safety
+
+- Nothing goes to GitHub without explicit confirmation (`vett review post` and
+  `vett pr create` ask first; `--yes` is required when there is no terminal).
+- Review agents only get read-only tools (`Read`, `Grep`, `Glob`). They load no settings,
+  hooks, MCP servers or memory from the pull request's checkout, and the pull request's
+  content is treated as untrusted data.
+- A branch is never force-pushed.
+- Every agent run is logged, together with its output.
+
+## Requirements
+
+- Linux or macOS
+- [`git`](https://git-scm.com/)
+- [`gh`](https://cli.github.com/), signed in (`gh auth login`)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude` on your `PATH`), signed in
+- Optional, Linux: `notify-send` for desktop notifications, `systemd-inhibit` to keep the
+  machine awake while agents run (`power.keep_awake`)
+
+## Install
+
+There are no prebuilt releases yet. Build from source with Rust 1.89 or newer:
+
+```sh
+git clone https://github.com/dhruv8sh/vett-rs
+cd vett-rs
+cargo install --locked --path crates/vett-cli
+```
+
+This installs the `vett` binary into `~/.cargo/bin`.
+
+## Quick start
+
+```sh
+cd path/to/your/repo
+vett setup                  # check tools, record your GitHub login, register this repo
+vett                        # open the terminal UI
+```
+
+Or from the CLI:
+
+```sh
+# Reviews
+vett review requests                  # pull requests that ask for your review
+vett review start 123                 # review PR #123 of the current project
+vett review start --pending           # review everything waiting on you
+vett review list
+vett review show <id>                 # the draft
+vett review edit <id>                 # edit it as TOML in $EDITOR
+vett review post <id>                 # post it (asks first)
+
+# Tasks
+vett task new "Fix login"             # branch trd/fix-login + worktree
+vett task launch fix-login            # Claude Code session in a new terminal
+vett pr create fix-login              # push and open the PR (asks first)
+
+# Everything else
+vett status                           # daemon status
+vett cost                             # what agent calls cost
+vett config list                      # every setting, its value and where it comes from
+```
+
+Run `vett <command> --help` for all options.
+
+## Review guides
+
+A review guide is a Markdown file in the project's clone that steers the review agent: what to
+check, how findings are labelled, how comments are written and how the review body is laid out.
+`vett review start` offers to remember a guide per project. Manage the choice with:
+
+```sh
+vett review guide                                   # show the current choice
+vett review guide set .claude/agents/pr-reviewer.md # always use this file
+vett review guide never                             # never use a guide here
+vett review guide forget                            # ask again next time
+```
+
+When a guide is set, it decides the review's depth, finding categories and format. vett keeps
+control of only what it has to: the verdict is approve or request changes, the agent can't run
+commands or post anything, and every inline comment sits on a line of the diff.
+
+## Settings
+
+Settings live in the daemon's database at two levels: global, and per project (a project value
+wins). Change them with `vett config set` or in the TUI's settings view. Some examples:
+
+| Setting | What it does |
+|---|---|
+| `agent.review.effort` | How thorough reviews are (`low` … `max`, default `medium`) |
+| `agent.review.model` | The model reviews use |
+| `cost.daily_cap_usd` | Refuse new agent runs past this daily spend |
+| `power.keep_awake` | Keep the machine awake: `while_busy` (default), `always` or `off` (Linux) |
+| `notifications.*` | Which events send desktop notifications |
+
+## Files
+
+| What | Linux | macOS |
+|---|---|---|
+| Database, logs, review and task worktrees | `~/.local/share/vett` | `~/Library/Application Support/vett` |
+| `config.toml` (daemon-only settings) | `~/.config/vett` | `~/Library/Application Support/vett` |
+| Daemon socket and pid file | `$XDG_RUNTIME_DIR/vett` | `$TMPDIR/vett-<uid>` |
+
+Set `VETT_HOME` to keep everything under one directory, or `VETT_RUNTIME_DIR` to move the
+socket.
+
+## Development
+
+The workspace is hexagonal: `vett-core` holds the domain, services and port traits; adapter
+crates under `crates/adapters/` implement the ports (Claude Code, GitHub via `gh`, git, SQLite,
+builds, system integration); `vett-daemon` wires them together and serves the API; `vett-cli`
+and `vett-tui` are clients. The full design is in
+[`docs/superpowers/specs/2026-11-26-trd-architecture-design.md`](docs/superpowers/specs/2026-11-26-trd-architecture-design.md).
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+CI runs the same three commands, plus `cargo deny`.
