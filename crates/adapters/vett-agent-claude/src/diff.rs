@@ -181,7 +181,27 @@ fn insert_left(info: &mut DiffInfo, old: Option<&String>, new: Option<&String>, 
     }
 }
 
+#[cfg(test)]
 pub fn parse_diff(diff: &str) -> DiffInfo {
+    walk(diff, None)
+}
+
+/// The diff with each hunk line prefixed by its old- and new-file line numbers and a `│`
+/// (blank where the line has none), so the agent never counts lines itself. Header lines are
+/// unchanged. Also returns what [`parse_diff`] does.
+pub fn number_diff(diff: &str) -> (String, DiffInfo) {
+    let mut out = String::with_capacity(diff.len() + diff.len() / 2);
+    let info = walk(diff, Some(&mut out));
+    (out, info)
+}
+
+fn number_line(out: &mut String, old: Option<u32>, new: Option<u32>, line: &str) {
+    use std::fmt::Write as _;
+    let col = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
+    let _ = writeln!(out, "{:>6} {:>6} \u{2502}{line}", col(old), col(new));
+}
+
+fn walk(diff: &str, mut numbered: Option<&mut String>) -> DiffInfo {
     let mut info = DiffInfo::default();
     let mut old_path: Option<String> = None;
     let mut new_path: Option<String> = None;
@@ -194,6 +214,9 @@ pub fn parse_diff(diff: &str) -> DiffInfo {
             // Inside a hunk, so "--- x" is a removed line, not a header.
             match line.as_bytes().first() {
                 Some(b'+') => {
+                    if let Some(out) = numbered.as_deref_mut() {
+                        number_line(out, None, Some(new_line), line);
+                    }
                     if let Some(p) = &new_path {
                         info.valid.insert((p.clone(), Side::Right, new_line));
                     }
@@ -201,12 +224,22 @@ pub fn parse_diff(diff: &str) -> DiffInfo {
                     new_left = new_left.saturating_sub(1);
                 }
                 Some(b'-') => {
+                    if let Some(out) = numbered.as_deref_mut() {
+                        number_line(out, Some(old_line), None, line);
+                    }
                     insert_left(&mut info, old_path.as_ref(), new_path.as_ref(), old_line);
                     old_line += 1;
                     old_left = old_left.saturating_sub(1);
                 }
-                Some(b'\\') => {}
+                Some(b'\\') => {
+                    if let Some(out) = numbered.as_deref_mut() {
+                        number_line(out, None, None, line);
+                    }
+                }
                 _ => {
+                    if let Some(out) = numbered.as_deref_mut() {
+                        number_line(out, Some(old_line), Some(new_line), line);
+                    }
                     // Context line (an empty line is a context line whose space was trimmed).
                     insert_left(&mut info, old_path.as_ref(), new_path.as_ref(), old_line);
                     if let Some(p) = &new_path {
@@ -219,6 +252,10 @@ pub fn parse_diff(diff: &str) -> DiffInfo {
                 }
             }
             continue;
+        }
+        if let Some(out) = numbered.as_deref_mut() {
+            out.push_str(line);
+            out.push('\n');
         }
         if line.starts_with("diff --git ") {
             old_path = None;
@@ -270,6 +307,23 @@ mod tests {
         assert!(!has(&i, "x.rs", Side::Left, 12));
         assert!(!has(&i, "x.rs", Side::Right, 4));
         assert!(!has(&i, "x.rs", Side::Right, 9));
+    }
+
+    #[test]
+    fn numbered_diff_gives_each_hunk_line_its_file_line_numbers() {
+        let d = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n\
+@@ -10,3 +10,3 @@ fn f()\n a\n-b\n+B\n c\n\\ No newline at end of file\n";
+        let (text, info) = number_diff(d);
+        assert_eq!(info, parse_diff(d));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[3], "@@ -10,3 +10,3 @@ fn f()");
+        assert_eq!(lines[4], "    10     10 \u{2502} a");
+        assert_eq!(lines[5], "    11        \u{2502}-b");
+        assert_eq!(lines[6], "           11 \u{2502}+B");
+        assert_eq!(lines[7], "    12     12 \u{2502} c");
+        // After the hunk's last line, so it stays a header-like line.
+        assert_eq!(lines[8], "\\ No newline at end of file");
+        assert_eq!(lines[0], "diff --git a/x.rs b/x.rs");
     }
 
     #[test]

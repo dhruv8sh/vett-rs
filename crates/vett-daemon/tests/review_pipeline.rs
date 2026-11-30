@@ -51,7 +51,7 @@ fn write_script(path: &Path, body: &str) {
 }
 
 /// `<base>/widget`, a clone of an origin whose pull request #1 adds symlinks to `secret`
-/// and `victim` (as `.vett-review` and `input/diff.patch`) and changes `a.txt`.
+/// and `victim` (as `.vett-review` and `input/diff.txt`) and changes `a.txt`.
 fn hostile_repo(base: &Path, secret: &Path, victim: &Path) -> PathBuf {
     // origin with main and a pull request that adds symlinks out of the checkout.
     let origin = base.join("origin.git");
@@ -73,7 +73,7 @@ fn hostile_repo(base: &Path, secret: &Path, victim: &Path) -> PathBuf {
     std::os::unix::fs::symlink(secret, seed.join("leak")).unwrap();
     std::os::unix::fs::symlink(victim, seed.join(".vett-review")).unwrap();
     std::fs::create_dir(seed.join("input")).unwrap();
-    std::os::unix::fs::symlink(victim, seed.join("input/diff.patch")).unwrap();
+    std::os::unix::fs::symlink(victim, seed.join("input/diff.txt")).unwrap();
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "-q", "-m", "evil"]);
     git(&seed, &["push", "-q", "origin", "evil:refs/pull/1/head"]);
