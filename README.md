@@ -149,3 +149,11 @@ cargo test --workspace
 ```
 
 CI runs the same three commands, plus `cargo deny`.
+
+## License
+
+Copyright (C) 2026 dhruv8sh.
+
+vett is free software, licensed under the [GNU General Public License v3.0](LICENSE). You may
+use, study, change and share it. If you distribute it or a modified version, you must release
+the source under the same license.

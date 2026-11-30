@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 repository = "https://github.com/dhruv8sh/vett-rs"
+license = "GPL-3.0-only"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
