@@ -157,7 +157,10 @@ async fn a_drafted_review_logs_claudes_output() {
     let f = fixture(&echo_json(&doc));
     assert!(matches!(run(&f).await, ReviewOutcome::Drafted(_)));
     let log = std::fs::read_to_string(&f.spec.log).unwrap();
-    assert!(log.contains("# stdout\n") && log.contains("structured_output"), "{log}");
+    assert!(
+        log.contains("# stdout\n") && log.contains("structured_output"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -348,7 +351,9 @@ fn the_prompt_names_two_verdicts() {
     let g = build_prompt(&guided_spec("g"), &guided_spec("g").input.clone());
     assert!(
         g.contains("\"request_changes\" when the guide's own verdict rules ask for changes")
-            && g.contains("There is no comment verdict: where the guide says COMMENT, use \"approve\""),
+            && g.contains(
+                "There is no comment verdict: where the guide says COMMENT, use \"approve\""
+            ),
         "{g}"
     );
 }
@@ -371,7 +376,10 @@ fn with_a_guide_the_prompt_drops_its_own_format_rules_and_defers_to_the_guide() 
     // Without a guide, vett's own rules apply.
     let spec = fixture("true").spec;
     let d = build_prompt(&spec, &spec.input.clone());
-    assert!(d.contains("No praise") && d.contains("short plain-text overview"), "{d}");
+    assert!(
+        d.contains("No praise") && d.contains("short plain-text overview"),
+        "{d}"
+    );
 }
 
 #[tokio::test]
@@ -515,7 +523,8 @@ fn guided_spec(content: &str) -> ReviewSpec {
 
 #[test]
 fn a_guide_is_framed_as_trusted_in_its_own_file_and_its_markers_are_not_substituted() {
-    let spec = guided_spec("# Our standards\nFlag {title} and {diff_path} and {standards_section}.\n");
+    let spec =
+        guided_spec("# Our standards\nFlag {title} and {diff_path} and {standards_section}.\n");
     let g = guide_file(&spec).unwrap();
     assert!(
         g.contains(
