@@ -191,9 +191,11 @@ impl Env {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let pid = std::fs::read_to_string(self.home.path().join("run/trd.pid")).unwrap();
+            // No pid file: no daemon running.
+            let pid =
+                std::fs::read_to_string(self.home.path().join("run/vett.pid")).unwrap_or_default();
             let pid = pid.trim();
-            if alive(pid) {
+            if !pid.is_empty() && alive(pid) {
                 vec![pid.parse().unwrap()]
             } else {
                 Vec::new()
@@ -1688,6 +1690,8 @@ fn issue_create_drafts_from_a_rough_description() {
     assert!(stdin.contains("login breaks"), "{stdin}");
 }
 
+/// Keeping the machine awake uses `systemd-inhibit`, so it only exists on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn keep_awake_always_holds_an_inhibitor_and_status_says_so() {
     let env = Env::new();
