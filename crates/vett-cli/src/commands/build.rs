@@ -5,7 +5,7 @@ use serde::Serialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
-    SubmitBuildReq, routes,
+    FetchBuildDto, FetchBuildReq, SubmitBuildReq, routes,
 };
 use vett_client::ClientError;
 
@@ -36,6 +36,11 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             Ok(())
         }
         BuildCommand::Log { build, follow } => log(ctx, &build, follow).await,
+        BuildCommand::Fetch {
+            build,
+            destination,
+            paths,
+        } => fetch(ctx, &build, &destination, paths).await,
         BuildCommand::Cancel { build } => {
             let job: BuildDto = ctx
                 .client
@@ -53,6 +58,47 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             }
             Ok(())
         }
+    }
+}
+
+async fn fetch(
+    ctx: &Ctx,
+    build: &str,
+    destination: &std::path::Path,
+    paths: Vec<String>,
+) -> CmdResult {
+    let destination = if destination.is_absolute() {
+        destination.to_path_buf()
+    } else {
+        cwd()?.join(destination)
+    };
+    let done: FetchBuildDto = ctx
+        .client
+        .post(
+            &routes::build_fetch(build),
+            &FetchBuildReq {
+                destination: destination.display().to_string(),
+                paths,
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&done);
+    } else {
+        out!(
+            "Fetched {} from build {} into {}",
+            done.paths.join(", "),
+            done.build.short_id,
+            done.destination
+        );
+    }
+    Ok(())
+}
+
+/// Says on stderr why a remote build ran locally.
+fn warn_fallback(job: &BuildDto) {
+    if let Some(why) = &job.fallback {
+        eprintln!("vett: warning: build {}: {why}", job.short_id);
     }
 }
 
@@ -137,8 +183,8 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
                 priority: Some(priority.to_string()),
                 task: None,
                 requested_by: session.map(|s| format!("agent:{s}")),
-                remote: None,
-                local: false,
+                remote: args.remote,
+                local: args.local,
             },
         )
         .await?;
@@ -146,7 +192,12 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
         if ctx.json {
             output::print_json(&job);
         } else {
-            out!("Queued build {} ({})", job.short_id, job.command);
+            out!(
+                "Queued build {} ({}) on {}",
+                job.short_id,
+                job.command,
+                job.target
+            );
         }
         return Ok(());
     }
@@ -202,6 +253,7 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
     }
 
     let done: BuildDto = ctx.client.get(&routes::build(&job.id)).await?;
+    warn_fallback(&done);
     match done.state.as_str() {
         "succeeded" => {
             if ctx.json {

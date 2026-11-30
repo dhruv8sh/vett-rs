@@ -1,6 +1,8 @@
 # vett remote builds design
 
-- **Status:** proposed design; no implementation has started.
+- **Status:** implemented (plan `docs/superpowers/plans/2026-11-28-vett-remote-builds.md`).
+  The staged source tree is kept after a build so `vett build fetch` can read it; only the
+  job's pid file is removed (step 4 below).
 - **Scope:** SSH/rsync remote builds, host configuration, artifact retrieval, local fallback,
   per-host concurrency, and the extension boundary for later runner kinds.
 
@@ -100,8 +102,8 @@ daemon restart; credentials and raw SSH command lines are never stored.
    only when `use_mise` is true. Combined output is appended to the local build log. Artifacts
    are source-tree files selected later by `fetch`; no special artifacts directory exists.
 4. Cancellation sends TERM to that remote process group, waits the configured grace, then KILLs
-   it. Cleanup removes only the job's remote directory after the process has ended; failure to
-   clean up is logged but does not overwrite the build outcome.
+   it. Cleanup removes only the job's pid file after the process has ended (the staged source
+   stays for `fetch`); failure to clean up is logged but does not overwrite the build outcome.
 5. Fetch uses rsync with path validation and writes only below the caller-selected local
    destination. It may run only after a successful remote build.
 

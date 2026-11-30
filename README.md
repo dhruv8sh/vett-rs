@@ -20,7 +20,9 @@ It is built for two kinds of user:
   Code session for a task in a new terminal window, then open its pull request, with an
   agent drafting the title and body.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
-- **Builds.** A machine-wide build queue, so parallel agents don't all compile at once.
+- **Builds.** A machine-wide build queue, so parallel agents don't all compile at once. Builds
+  can also run on remote machines over SSH (`vett build run --remote NAME`), and their outputs
+  can be copied back with `vett build fetch`.
 - **Cost.** Every agent call's cost is recorded. See totals by project, action, day or model,
   and set a daily cap.
 - **Notifications.** Desktop notifications when a review is requested, drafted or fails, or a
@@ -109,6 +111,35 @@ vett review guide forget                            # ask again next time
 When a guide is set, it decides the review's depth, finding categories and format. vett keeps
 control of only what it has to: the verdict is approve or request changes, the agent can't run
 commands or post anything, and every inline comment sits on a line of the diff.
+
+## Remote builds
+
+Declare build machines in `config.toml` (see [Files](#files)). vett copies the project or task
+tree there with rsync, runs the command over SSH, and streams its output into the usual build
+log. SSH must already work without prompting (keys or an agent); the remote needs `rsync` and
+`setsid`.
+
+```toml
+[builds]
+default_remote = "buildbox"          # optional: builds inside a project run here by default
+
+[remote.buildbox]
+host = "builder@buildbox"            # or an alias from ~/.ssh/config
+root = "/var/tmp/vett-builds"
+max_concurrent = 4
+use_mise = false
+fallback_local = false               # run locally if the host can't be reached
+excludes = ["target/", "node_modules/"]
+
+[projects."owner/repo".builds]
+default_remote = "buildbox"          # per-repository override
+```
+
+```sh
+vett build run --remote buildbox -- cargo build --release
+vett build run --local -- make       # ignore the default remote this once
+vett build fetch <id> --destination out target/release/app
+```
 
 ## Settings
 

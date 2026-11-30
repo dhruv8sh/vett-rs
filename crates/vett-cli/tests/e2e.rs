@@ -1793,3 +1793,180 @@ fn notify_test_goes_through_the_daemon_to_notify_send() {
     }
     panic!("notify-send was never run");
 }
+
+/// Runs the "remote" side on this machine; hosts named `down*` refuse connections.
+const FAKE_SSH: &str = r#"#!/bin/sh
+case "$*" in *" down"*) echo 'ssh: connect to host down: Connection refused' >&2; exit 255 ;; esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+[ "$1" = "--" ] && shift
+exec sh -c "$*"
+"#;
+
+/// Copies like the two forms vett uses: `SRC/ HOST:DST/` and `-R HOST:BASE/./REL DEST/`.
+const FAKE_RSYNC: &str = r#"#!/bin/sh
+relative=no
+files=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -e) shift 2; continue ;;
+    -R) relative=yes ;;
+    -*) ;;
+    *) files="$files$(printf '%s' "$1" | sed 's/^[^/]*://')
+" ;;
+  esac
+  shift
+done
+src=$(printf '%s' "$files" | sed -n 1p)
+dst=$(printf '%s' "$files" | sed -n 2p)
+if [ "$relative" = yes ]; then
+  base=${src%%/./*}; rel=${src#*/./}
+  mkdir -p "$dst/$(dirname "$rel")"; cp -RP "$base/$rel" "$dst/$rel"
+else
+  mkdir -p "$dst"; cp -RP "$src." "$dst"
+fi
+"#;
+
+/// An env with fake `ssh` and `rsync`, the remotes `buildbox` and `flaky` (unreachable, falls
+/// back to local), and the repository registered. Also returns the remote root.
+fn remote_env() -> (Env, PathBuf) {
+    let env = Env::new();
+    for (name, body) in [("ssh", FAKE_SSH), ("rsync", FAKE_RSYNC)] {
+        let p = env.bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let remote_root = env.home.path().join("remote");
+    env.write_config(&format!(
+        "[remote.buildbox]\nhost = \"builder@buildbox\"\nroot = \"{root}\"\n\n\
+         [remote.flaky]\nhost = \"down\"\nroot = \"{root}\"\nfallback_local = true\n",
+        root = remote_root.display()
+    ));
+    env.vett().args(["project", "add"]).assert().success();
+    (env, remote_root)
+}
+
+#[test]
+fn remote_builds_run_and_fetch() {
+    let (env, remote_root) = remote_env();
+    let (code, err) = env.json(&[
+        "build", "run", "--remote", "buildbox", "--local", "--", "true",
+    ]);
+    assert_eq!(code, 2, "{err}");
+
+    let (code, job) = env.json(&[
+        "build",
+        "run",
+        "--remote",
+        "buildbox",
+        "--",
+        "mkdir -p out && echo built > out/app && pwd",
+    ]);
+    assert_eq!(code, 0, "{job}");
+    assert_eq!(job["state"], "succeeded");
+    assert_eq!(
+        (job["target"].as_str(), job["ran_on"].as_str()),
+        (Some("remote:buildbox"), Some("remote:buildbox"))
+    );
+    let id = job["short_id"].as_str().unwrap();
+    let log = env.vett().args(["build", "log", id]).output().unwrap();
+    let ran_in = String::from_utf8(log.stdout).unwrap();
+    assert!(
+        ran_in.trim().starts_with(remote_root.to_str().unwrap()),
+        "{ran_in}"
+    );
+
+    let dest = env.home.path().join("artifacts");
+    std::fs::create_dir(&dest).unwrap();
+    let (code, fetched) = env.json(&[
+        "build",
+        "fetch",
+        id,
+        "--destination",
+        dest.to_str().unwrap(),
+        "out/app",
+    ]);
+    assert_eq!(code, 0, "{fetched}");
+    assert_eq!(fetched["paths"], json!(["out/app"]));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("out/app")).unwrap(),
+        "built\n"
+    );
+
+    // No destination: a usage error; an escaping path or a local build: invalid.
+    let (code, _) = env.json(&["build", "fetch", id, "out/app"]);
+    assert_eq!(code, 2);
+    let (code, err) = env.json(&["build", "fetch", id, "-d", dest.to_str().unwrap(), "../x"]);
+    assert_eq!(
+        (code, err["error"]["code"].as_str()),
+        (2, Some("invalid")),
+        "{err}"
+    );
+    let (_, local) = env.json(&["build", "run", "--", "true"]);
+    let (code, err) = env.json(&[
+        "build",
+        "fetch",
+        local["short_id"].as_str().unwrap(),
+        "-d",
+        dest.to_str().unwrap(),
+        "x",
+    ]);
+    assert_eq!(
+        (code, err["error"]["code"].as_str()),
+        (2, Some("invalid")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unreachable_remote_falls_back_and_says_so() {
+    let (env, _) = remote_env();
+    env.vett()
+        .args(["build", "run", "--remote", "buildbox", "--", "true"])
+        .assert()
+        .success();
+    // An unreachable host with `fallback_local` runs the build here and says so.
+    let out = env
+        .vett()
+        .args(["build", "run", "--remote", "flaky", "--", "echo here"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "here\n");
+    assert!(
+        stderr.contains("ran locally") && stderr.contains("Connection refused"),
+        "{stderr}"
+    );
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    let flaky = &all.as_array().unwrap()[0];
+    assert_eq!(
+        (flaky["target"].as_str(), flaky["ran_on"].as_str()),
+        (Some("remote:flaky"), Some("local"))
+    );
+    let table = env
+        .vett()
+        .args(["build", "list", "--all"])
+        .output()
+        .unwrap();
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(
+        table.contains("remote:buildbox") && table.contains("remote:flaky (ran local)"),
+        "{table}"
+    );
+
+    let (_, status) = env.json(&["status"]);
+    let names: Vec<_> = status["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("buildbox"), json!("flaky")], "{status}");
+}

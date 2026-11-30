@@ -516,6 +516,17 @@ pub enum BuildCommand {
         /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
         build: String,
     },
+    /// Copy files from a remote build's source tree after it succeeded
+    Fetch {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Existing local directory to copy into; each path keeps its layout below it
+        #[arg(long, short = 'd')]
+        destination: std::path::PathBuf,
+        /// Files or directories, relative to the build's source tree
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -526,6 +537,12 @@ pub struct BuildRunArgs {
     /// Queue the build and return without waiting
     #[arg(long)]
     pub detach: bool,
+    /// Run on this `[remote.NAME]` from the daemon's config.toml
+    #[arg(long, value_name = "NAME", conflicts_with = "local")]
+    pub remote: Option<String>,
+    /// Run locally even when the project builds on a remote by default
+    #[arg(long)]
+    pub local: bool,
     /// The command; a single argument is run as a shell command line
     #[arg(last = true, required = true, num_args = 1..)]
     pub command: Vec<String>,
