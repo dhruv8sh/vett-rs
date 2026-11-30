@@ -93,6 +93,8 @@ pub async fn submit(
             cwd,
             priority,
             requested_by,
+            target: vett_core::build::BuildTarget::Local,
+            stage: None,
         })
         .await?;
     s.pump_builds();

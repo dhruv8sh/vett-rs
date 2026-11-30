@@ -1526,6 +1526,58 @@ impl BuildRunner for FakeRunner {
     }
 }
 
+/// A `RemoteBuildRunner` the test drives, like [`FakeRunner`]. Its staged source is
+/// `/remote/<project>/<job>/source`; fetches are recorded.
+#[derive(Default)]
+pub struct FakeRemoteRunner {
+    pub inner: FakeRunner,
+    stages: Mutex<Vec<vett_core::ports::RemoteStage>>,
+    fetches: Mutex<Vec<(String, PathBuf, Vec<PathBuf>)>>,
+}
+
+impl FakeRemoteRunner {
+    /// Stages of started builds, in start order.
+    pub fn stages(&self) -> Vec<vett_core::ports::RemoteStage> {
+        self.stages.lock().unwrap().clone()
+    }
+
+    pub fn fetches(&self) -> Vec<(String, PathBuf, Vec<PathBuf>)> {
+        self.fetches.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl vett_core::ports::RemoteBuildRunner for FakeRemoteRunner {
+    async fn start(
+        &self,
+        stage: &vett_core::ports::RemoteStage,
+    ) -> Result<vett_core::ports::StartedRemoteBuild, PortError> {
+        let build = self
+            .inner
+            .start(&stage.command, &stage.source_root, &stage.log)
+            .await?;
+        self.stages.lock().unwrap().push(stage.clone());
+        Ok(vett_core::ports::StartedRemoteBuild {
+            build,
+            source: format!("/remote/{}/{}/source", stage.project, stage.job),
+        })
+    }
+
+    async fn fetch_artifacts(
+        &self,
+        source: &str,
+        destination: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), PortError> {
+        self.fetches.lock().unwrap().push((
+            source.to_string(),
+            destination.to_path_buf(),
+            paths.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
 pub struct FakeLoad(Mutex<LoadSnapshot>);
 
 impl FakeLoad {

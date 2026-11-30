@@ -6,16 +6,20 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use vett_core::Timestamp;
 use vett_core::build::BuildJob;
+use vett_core::build::BuildTarget;
 use vett_core::build::{BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot};
 use vett_core::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
 use vett_core::ids::{BuildJobId, ProjectId};
+use vett_core::ports::RemoteBuildRunner;
 use vett_core::ports::{BuildStore, Store};
 use vett_core::project::Project;
-use vett_core::services::builds::{BuildService, NewBuild, Pumped};
+use vett_core::services::builds::{BuildService, NewBuild, Pumped, RemoteHost, StagePlan};
 use vett_core::services::events::EventLog;
 use vett_testkit::builders::build_job;
-use vett_testkit::fakes::{FakeLoad, FakeRunner, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_testkit::fakes::{
+    FakeLoad, FakeRemoteRunner, FakeRunner, FixedClock, MemStore, RecordingPublisher, SeqIds,
+};
 
 /// Event store that fails the n-th `build.started` append (1-based; 0 = never).
 #[derive(Default)]
@@ -165,7 +169,61 @@ fn new(command: &str, priority: BuildPriority) -> NewBuild {
         cwd: PathBuf::from("/src/widget"),
         priority,
         requested_by: "octocat".to_string(),
+        target: BuildTarget::Local,
+        stage: None,
     }
+}
+
+/// A build for remote `host`, staged from `/src/widget` and run in its `app` directory.
+fn remote(command: &str, host: &str, priority: BuildPriority) -> NewBuild {
+    NewBuild {
+        cwd: PathBuf::from("/src/widget/app"),
+        target: BuildTarget::Remote {
+            host: host.to_string(),
+        },
+        stage: Some(StagePlan {
+            project: "widget".to_string(),
+            source_root: PathBuf::from("/src/widget"),
+        }),
+        ..new(command, priority)
+    }
+}
+
+struct R {
+    h: H,
+    boxes: Vec<(String, Arc<FakeRemoteRunner>)>,
+}
+
+impl R {
+    fn host(&self, name: &str) -> &FakeRemoteRunner {
+        &self.boxes.iter().find(|(n, _)| n == name).unwrap().1
+    }
+}
+
+/// A harness with `local` local slots and the given remotes: (name, slots, `fallback_local`).
+fn remote_harness(local: usize, hosts: &[(&str, usize, bool)]) -> R {
+    let mut h = harness(local);
+    let boxes: Vec<(String, Arc<FakeRemoteRunner>)> = hosts
+        .iter()
+        .map(|(n, _, _)| (n.to_string(), Arc::new(FakeRemoteRunner::default())))
+        .collect();
+    let remotes = hosts
+        .iter()
+        .zip(&boxes)
+        .map(|((name, max, fallback), (_, runner))| {
+            (
+                name.to_string(),
+                RemoteHost {
+                    runner: runner.clone() as Arc<dyn RemoteBuildRunner>,
+                    max_concurrent: *max,
+                    fallback_local: *fallback,
+                },
+            )
+        })
+        .collect();
+    let builds = Arc::into_inner(h.builds).expect("only the harness holds it");
+    h.builds = Arc::new(builds.with_remotes(remotes));
+    R { h, boxes }
 }
 
 fn kinds(h: &H) -> Vec<EventKind> {
@@ -730,4 +788,234 @@ async fn wait_reason_says_the_daemon_is_stopping() {
         h.builds.wait_reason().as_deref(),
         Some("the daemon is stopping")
     );
+}
+
+#[tokio::test]
+async fn remote_builds_stage_the_source_and_keep_their_cwd() {
+    let r = remote_harness(1, &[("buildbox", 1, false)]);
+    let job =
+        r.h.builds
+            .submit(remote("make r", "buildbox", BuildPriority::Interactive))
+            .await
+            .unwrap();
+    assert_eq!(job.target.to_string(), "remote:buildbox");
+    let running = pump(&r.h).await;
+    assert_eq!(running.len(), 1);
+    assert!(r.h.runner.started().is_empty(), "nothing ran locally");
+    let stages = r.host("buildbox").stages();
+    assert_eq!(stages.len(), 1);
+    assert_eq!(stages[0].job, job.id);
+    assert_eq!(stages[0].project, "widget");
+    assert_eq!(stages[0].source_root, PathBuf::from("/src/widget"));
+    assert_eq!(stages[0].rel_cwd, PathBuf::from("app"));
+    assert_eq!(stages[0].log, job.log);
+    let started = r.h.builds.get(job.id).await.unwrap();
+    assert_eq!(started.state, BuildState::Running);
+    assert_eq!(
+        started.remote_source,
+        Some(format!("/remote/widget/{}/source", job.id))
+    );
+
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    r.host("buildbox")
+        .inner
+        .finish("make r", BuildOutcome::Exited(0));
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        r.h.builds.get(job.id).await.unwrap().state,
+        BuildState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn a_remote_build_needs_a_known_host_and_a_stage() {
+    let r = remote_harness(1, &[("buildbox", 1, false)]);
+    let err =
+        r.h.builds
+            .submit(remote("make x", "elsewhere", BuildPriority::Interactive))
+            .await
+            .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+    let mut no_stage = remote("make y", "buildbox", BuildPriority::Interactive);
+    no_stage.stage = None;
+    let err = r.h.builds.submit(no_stage).await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+    let mut outside = remote("make z", "buildbox", BuildPriority::Interactive);
+    outside.cwd = PathBuf::from("/elsewhere");
+    let err = r.h.builds.submit(outside).await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+    assert_eq!(r.h.builds.queued_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn hosts_and_local_have_independent_slots() {
+    let r = remote_harness(1, &[("a", 1, false), ("b", 2, false)]);
+    let b = &r.h.builds;
+    for (cmd, host) in [
+        ("a1", "a"),
+        ("a2", "a"),
+        ("b1", "b"),
+        ("b2", "b"),
+        ("b3", "b"),
+    ] {
+        b.submit(remote(cmd, host, BuildPriority::Interactive))
+            .await
+            .unwrap();
+    }
+    b.submit(new("l1", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    b.submit(new("l2", BuildPriority::Interactive))
+        .await
+        .unwrap();
+
+    let running = pump(&r.h).await;
+    assert_eq!(
+        running.len(),
+        4,
+        "a1, b1, b2 and l1 start; a2, b3 and l2 wait"
+    );
+    assert_eq!(r.host("a").inner.started(), vec!["a1"]);
+    assert_eq!(r.host("b").inner.started(), vec!["b1", "b2"]);
+    assert_eq!(r.h.runner.started(), vec!["l1"]);
+    let reason = b.wait_reason().unwrap();
+    for part in [
+        "all 1 build slots are busy",
+        "a: all 1 slots are busy",
+        "b: all 2 slots are busy",
+    ] {
+        assert!(reason.contains(part), "{reason:?} lacks {part:?}");
+    }
+    let counts = b.host_counts().await.unwrap();
+    assert_eq!(
+        counts,
+        vec![("a".to_string(), 1, 1), ("b".to_string(), 2, 1),]
+    );
+
+    // Freeing a slot on `b` starts only `b3`.
+    let tasks: Vec<_> = running.into_iter().map(tokio::spawn).collect();
+    r.host("b").inner.finish("b1", BuildOutcome::Exited(0));
+    let more = loop {
+        let more = pump(&r.h).await;
+        if !more.is_empty() {
+            break more;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(more.len(), 1);
+    assert_eq!(r.host("b").inner.started(), vec!["b1", "b2", "b3"]);
+    assert_eq!(r.host("a").inner.started(), vec!["a1"]);
+    drop(tasks);
+}
+
+#[tokio::test]
+async fn a_host_queue_is_fifo_within_priority() {
+    let r = remote_harness(1, &[("a", 1, false)]);
+    let b = &r.h.builds;
+    b.submit(remote("first", "a", BuildPriority::Background))
+        .await
+        .unwrap();
+    b.submit(remote("urgent", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    b.submit(remote("second", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let running = pump(&r.h).await;
+    assert_eq!(r.host("a").inner.started(), vec!["urgent"]);
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    r.host("a").inner.finish("urgent", BuildOutcome::Exited(0));
+    task.await.unwrap().unwrap();
+    let running = pump(&r.h).await;
+    assert_eq!(r.host("a").inner.started(), vec!["urgent", "second"]);
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_failed_remote_start_falls_back_once_when_allowed() {
+    let r = remote_harness(1, &[("a", 1, true)]);
+    let b = &r.h.builds;
+    let job = b
+        .submit(remote("make f", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    r.host("a").inner.fail_next_start(PortError::new(
+        PortErrorKind::Unavailable,
+        "ssh: connect to host a: refused",
+    ));
+    let running = pump(&r.h).await;
+    assert_eq!(running.len(), 1);
+    assert_eq!(r.h.runner.started(), vec!["make f"], "it ran locally");
+    let got = b.get(job.id).await.unwrap();
+    assert_eq!(got.state, BuildState::Running);
+    assert_eq!(
+        got.target.to_string(),
+        "remote:a",
+        "the target never changes"
+    );
+    assert_eq!(got.ran_on(), BuildTarget::Local);
+    let warning = got.fallback.unwrap();
+    assert!(
+        warning.contains("ssh: connect to host a: refused"),
+        "{warning}"
+    );
+    assert_eq!(got.remote_source, None);
+
+    // Its outcome is the local outcome; nothing retries it remotely.
+    let task = tokio::spawn(running.into_iter().next().unwrap());
+    r.h.runner.finish("make f", BuildOutcome::Exited(2));
+    task.await.unwrap().unwrap();
+    assert_eq!(b.get(job.id).await.unwrap().state, BuildState::Failed);
+    assert!(pump(&r.h).await.is_empty());
+    assert_eq!(r.host("a").inner.started(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_failed_remote_start_fails_the_build_without_fallback() {
+    let r = remote_harness(1, &[("a", 1, false), ("b", 1, false)]);
+    let b = &r.h.builds;
+    let ja = b
+        .submit(remote("on a", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    b.submit(remote("on b", "b", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    r.host("a")
+        .inner
+        .fail_next_start(PortError::new(PortErrorKind::Unavailable, "rsync failed"));
+    let running = pump(&r.h).await;
+    assert_eq!(running.len(), 1, "the other host still starts");
+    assert_eq!(r.host("b").inner.started(), vec!["on b"]);
+    assert!(r.h.runner.started().is_empty(), "no fallback");
+    let failed = b.get(ja.id).await.unwrap();
+    assert_eq!(failed.state, BuildState::Failed);
+    assert!(failed.reason.unwrap().contains("rsync failed"));
+    assert_eq!(failed.fallback, None);
+}
+
+#[tokio::test]
+async fn a_remote_command_that_exits_or_is_cancelled_never_falls_back() {
+    let r = remote_harness(1, &[("a", 2, true)]);
+    let b = &r.h.builds;
+    let exits = b
+        .submit(remote("exits", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let cancelled = b
+        .submit(remote("cancelled", "a", BuildPriority::Interactive))
+        .await
+        .unwrap();
+    let tasks: Vec<_> = pump(&r.h).await.into_iter().map(tokio::spawn).collect();
+    r.host("a").inner.finish("exits", BuildOutcome::Exited(1));
+    b.cancel(cancelled.id, "interrupted".into()).await.unwrap();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    assert!(pump(&r.h).await.is_empty());
+    assert_eq!(r.h.runner.started(), Vec::<String>::new());
+    let e = b.get(exits.id).await.unwrap();
+    let c = b.get(cancelled.id).await.unwrap();
+    assert_eq!((e.state, e.fallback), (BuildState::Failed, None));
+    assert_eq!((c.state, c.fallback), (BuildState::Cancelled, None));
 }
