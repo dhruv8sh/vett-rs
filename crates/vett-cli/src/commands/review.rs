@@ -92,6 +92,10 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             }
         }
         ReviewCommand::Log { review, follow } => log(ctx, &review, follow).await?,
+        ReviewCommand::Open { review, print } => {
+            let run: ReviewDto = ctx.client.get(&routes::review(&review)).await?;
+            super::item::open_or_print(ctx, Some(&run.project_id), &run.url, print).await?;
+        }
         ReviewCommand::Retry {
             review,
             force_over_cap,

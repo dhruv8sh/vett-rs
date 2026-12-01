@@ -1661,3 +1661,44 @@ fn pr_ready_draft_labels_and_milestone() {
         "{doc}"
     );
 }
+
+#[test]
+fn open_and_print_urls_of_prs_issues_and_reviews() {
+    let f = fixture();
+    let (code, doc) = f.json(&["pr", "open", "7", "--print"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["url"], PR7);
+    assert_eq!(doc["opened"], false);
+    let out = f
+        .vett()
+        .args(["issue", "open", "acme/widget#12", "--print"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "https://github.com/acme/widget/issues/12\n"
+    );
+
+    let record = f.home.path().join("browser-argv");
+    let browser = script(
+        f.home.path(),
+        "browser.sh",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            record.display()
+        ),
+    );
+    let (code, doc) = f.json(&[
+        "config",
+        "set",
+        "apps.browser",
+        &browser.display().to_string(),
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let (_, runs) = f.json(&["review", "start", "acme/widget#7"]);
+    let id = runs[0]["short_id"].as_str().unwrap().to_string();
+    let (code, doc) = f.json(&["review", "open", &id]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["opened"], true);
+    assert_eq!(wait_file(&record), format!("{PR7}\n"));
+}

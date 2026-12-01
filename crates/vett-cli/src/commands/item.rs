@@ -3,7 +3,7 @@
 use vett_api::{ErrorBody, ErrorCode, ItemChangeDto, ItemKindDto, ItemUpdateDto};
 
 use super::CmdResult;
-use crate::cli::{ItemLabelArgs, ItemMilestoneArgs, ItemRefArgs};
+use crate::cli::{ItemLabelArgs, ItemMilestoneArgs, ItemOpenArgs, ItemRefArgs};
 use crate::ctx::Ctx;
 use crate::output;
 use crate::review_fmt::parse_pr_ref;
@@ -93,5 +93,37 @@ pub async fn milestone(ctx: &Ctx, kind: ItemKindDto, args: ItemMilestoneArgs) ->
         .set_milestone(&repo, kind, number, args.milestone.as_deref())
         .await?;
     report(ctx, &update);
+    Ok(())
+}
+
+/// `vett pr open` and `vett issue open`.
+pub async fn open(ctx: &Ctx, kind: ItemKindDto, args: ItemOpenArgs) -> CmdResult {
+    let (repo, number) = resolve(ctx, &args.item, kind).await?;
+    let path = match kind {
+        ItemKindDto::Pr => "pull",
+        ItemKindDto::Issue => "issues",
+    };
+    let url = format!("https://github.com/{repo}/{path}/{number}");
+    open_or_print(ctx, args.item.project.as_deref(), &url, args.print).await
+}
+
+/// Opens `url` with `apps.browser` (of `project`, else the global setting) unless `print`;
+/// always reports it.
+pub async fn open_or_print(ctx: &Ctx, project: Option<&str>, url: &str, print: bool) -> CmdResult {
+    let opened = if print {
+        false
+    } else {
+        let settings = super::apps::settings(ctx, project).await;
+        super::apps::open_url(settings.as_ref(), url)
+            .map_err(|e| ErrorBody::internal(e).with_hint("set apps.browser, or use --print"))?;
+        true
+    };
+    if ctx.json {
+        output::print_json(&serde_json::json!({ "url": url, "opened": opened }));
+    } else if opened {
+        out!("Opened {url}");
+    } else {
+        out!("{url}");
+    }
     Ok(())
 }

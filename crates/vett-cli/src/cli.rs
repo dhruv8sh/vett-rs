@@ -678,6 +678,14 @@ pub enum ReviewCommand {
         #[arg(help = REVIEW_KEY_HELP)]
         review: String,
     },
+    /// Open a review's pull request in the browser (`apps.browser`)
+    Open {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Only print the URL
+        #[arg(long)]
+        print: bool,
+    },
     /// Start a failed or cancelled review again: same pull request, effort, model and priority
     Retry {
         #[arg(help = REVIEW_KEY_HELP)]
@@ -858,6 +866,8 @@ pub enum PrCommand {
     /// Push a task's branch (never forced) and open its pull request
     #[command(after_help = AUTHOR_HELP)]
     Create(PrCreateArgs),
+    /// Open a pull request in the browser (`apps.browser`)
+    Open(ItemOpenArgs),
     /// Mark a pull request ready for review
     Ready(ItemRefArgs),
     /// Turn a pull request back into a draft
@@ -876,6 +886,15 @@ pub struct ItemRefArgs {
     /// Project (name, id, root path or owner/repo) for a bare `N`
     #[arg(long)]
     pub project: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ItemOpenArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// Only print the URL
+    #[arg(long)]
+    pub print: bool,
 }
 
 #[derive(Debug, Args)]
@@ -907,6 +926,8 @@ pub enum IssueCommand {
     /// Open an issue; its milestone, labels and board status must exist
     #[command(after_help = AUTHOR_HELP)]
     Create(IssueCreateArgs),
+    /// Open an issue in the browser (`apps.browser`)
+    Open(ItemOpenArgs),
     /// Add or remove existing labels of an issue
     Label(ItemLabelArgs),
     /// Put an issue in an open milestone, or take it out with --none
