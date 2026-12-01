@@ -448,6 +448,23 @@ pub struct SubmitBuildReq {
     pub local: bool,
 }
 
+impl SubmitBuildReq {
+    /// The request that queues `build` again: same command, directory, task, priority and
+    /// target (a build asked to run locally stays local).
+    pub fn again(build: &BuildDto, requested_by: Option<String>) -> Self {
+        let remote = build.target.strip_prefix("remote:").map(str::to_string);
+        Self {
+            command: build.command.clone(),
+            cwd: build.cwd.clone(),
+            priority: Some(build.priority.clone()),
+            task: build.task.clone(),
+            requested_by,
+            local: remote.is_none(),
+            remote,
+        }
+    }
+}
+
 /// `POST /v1/builds/{key}/fetch`: copy files from a remote build's source tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchBuildReq {

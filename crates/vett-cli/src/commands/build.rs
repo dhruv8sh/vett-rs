@@ -170,19 +170,7 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
 /// `vett build rerun`: the same command, directory, task, priority and target as `build`.
 async fn rerun(ctx: &Ctx, build: &str, detach: bool) -> CmdResult {
     let old: BuildDto = ctx.client.get(&routes::build(build)).await?;
-    let (remote, local) = match old.target.strip_prefix("remote:") {
-        Some(name) => (Some(name.to_string()), false),
-        None => (None, true),
-    };
-    let req = SubmitBuildReq {
-        command: old.command,
-        cwd: old.cwd,
-        priority: Some(old.priority),
-        task: old.task,
-        requested_by: session().map(|s| format!("agent:{s}")),
-        remote,
-        local,
-    };
+    let req = SubmitBuildReq::again(&old, session().map(|s| format!("agent:{s}")));
     submit(ctx, req, detach).await
 }
 

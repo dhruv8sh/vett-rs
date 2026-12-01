@@ -904,18 +904,6 @@ async fn execute_build(client: &Client, effect: Effect) -> Msg {
 /// The build's request again: same command, directory, task, priority and target.
 async fn rerun_build(client: &Client, id: &str) -> Result<BuildDto, ClientError> {
     let old: BuildDto = client.get(&routes::build(id)).await?;
-    let (remote, local) = match old.target.strip_prefix("remote:") {
-        Some(name) => (Some(name.to_string()), false),
-        None => (None, true),
-    };
-    let req = vett_api::SubmitBuildReq {
-        command: old.command,
-        cwd: old.cwd,
-        priority: Some(old.priority),
-        task: old.task,
-        requested_by: None,
-        remote,
-        local,
-    };
+    let req = vett_api::SubmitBuildReq::again(&old, None);
     client.post(routes::BUILDS, &req).await
 }

@@ -218,4 +218,22 @@ fn builds_from_older_daemons_read_as_local() {
     let req: vett_api::SubmitBuildReq =
         serde_json::from_value(serde_json::json!({"command": "make", "cwd": "/src"})).unwrap();
     assert_eq!((req.remote, req.local), (None, false));
+
+    // Queued again: the same target, a remote one by name and a local one pinned local.
+    let mut remote = dto.clone();
+    remote.target = "remote:buildbox".into();
+    remote.task = Some("task-1".into());
+    let again = vett_api::SubmitBuildReq::again(&remote, Some("agent:s".into()));
+    assert_eq!(
+        (again.remote.as_deref(), again.local, again.task.as_deref()),
+        (Some("buildbox"), false, Some("task-1"))
+    );
+    assert_eq!(again.requested_by.as_deref(), Some("agent:s"));
+    assert_eq!(
+        (again.command, again.cwd),
+        (dto.command.clone(), dto.cwd.clone())
+    );
+    let again = vett_api::SubmitBuildReq::again(&dto, None);
+    assert_eq!((again.remote, again.local), (None, true));
+    assert_eq!(again.priority, Some(dto.priority.clone()));
 }
