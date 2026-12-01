@@ -27,11 +27,14 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             musl: true
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-          # Native Intel runners (a separate pool from the often-busy Apple Silicon one).
+          # Both macOS builds use the Intel pool: GitHub's Apple Silicon runners are often too
+          # busy to pick a job up at all. Xcode cross-compiles the arm64 binary; it cannot run
+          # here, so its smoke test checks the architecture (the x86_64 build runs for real).
           - target: x86_64-apple-darwin
             runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15-intel
+            cross: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -47,6 +50,10 @@ jobs:
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/dist/vett
+          if [ -n "${{ matrix.cross }}" ]; then
+            lipo -archs "$bin" | tee /dev/stderr | grep -qx "${{ matrix.cross }}"
+            exit 0
+          fi
           "$bin" --version
           "$bin" completions bash > /dev/null
       - name: Static check
