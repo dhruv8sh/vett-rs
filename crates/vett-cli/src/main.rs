@@ -50,6 +50,14 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
+    // Needs no daemon and no runtime.
+    if let cli::Command::Completions { shell } = command {
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut cli::Cli::command(), "vett", &mut script);
+        // A closed pipe (`| head`) is not an error worth a panic.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), &script);
+        return ExitCode::SUCCESS;
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {

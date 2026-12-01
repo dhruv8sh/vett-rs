@@ -73,6 +73,12 @@ pub enum Command {
     },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
+    /// Print a shell completion script, e.g. `vett completions fish | source`
+    #[command(after_help = COMPLETIONS_HELP)]
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
@@ -81,6 +87,12 @@ pub enum Command {
         after: Option<u64>,
     },
 }
+
+pub const COMPLETIONS_HELP: &str = "\
+Install, for example:
+  bash: vett completions bash > ~/.local/share/bash-completion/completions/vett
+  zsh:  vett completions zsh > \"${fpath[1]}/_vett\"
+  fish: vett completions fish > ~/.config/fish/completions/vett.fish";
 
 pub const CONFIG_HELP: &str = "\
 Each setting resolves project, then global, then the system default; `list` shows where each

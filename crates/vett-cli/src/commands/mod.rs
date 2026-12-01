@@ -44,6 +44,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Cost(args) => cost::run(&ctx, args).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
+        Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {
         crate::version::check(&ctx).await;
