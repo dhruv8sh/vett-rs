@@ -144,6 +144,8 @@ pub fn describe(error: &ErrorBody) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Done {
     BuildCancelled(Box<BuildDto>),
+    /// A build queued again (`Effect::RerunBuild`).
+    BuildQueued(Box<BuildDto>),
     /// The runs `start_reviews` returned (new and deduplicated), and when it was asked.
     ReviewsStarted {
         runs: Vec<ReviewDto>,

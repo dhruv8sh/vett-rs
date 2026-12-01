@@ -1317,6 +1317,7 @@ pub fn remember(app: &mut App) {
 pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
     match done {
         Done::BuildCancelled(_)
+        | Done::BuildQueued(_)
         | Done::ItemUpdated(_)
         | Done::Launched { .. }
         | Done::TaskCreated { .. }

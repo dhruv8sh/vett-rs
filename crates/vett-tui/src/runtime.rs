@@ -197,6 +197,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Fetch(_) => "a fetch",
         Effect::FetchBuildLog { .. } | Effect::FetchReviewLog { .. } => "a log read",
         Effect::CancelBuild { .. } => "a build cancel",
+        Effect::RerunBuild { .. } => "a build rerun",
         Effect::StartReviews { .. } => "a review start",
         Effect::FetchReviewGuides { .. } => "a review guide lookup",
         Effect::RememberGuide { .. } => "a review guide change",
@@ -258,20 +259,8 @@ async fn execute(
                 },
             }
         }
-        Effect::CancelBuild { id } => {
-            let req = CancelBuildReq {
-                reason: Some("cancelled from the TUI".to_string()),
-            };
-            match client
-                .post::<_, BuildDto>(&routes::build_cancel(&id), &req)
-                .await
-            {
-                Ok(build) => Msg::Done(Done::BuildCancelled(Box::new(build))),
-                Err(e) => Msg::Failed {
-                    what: "cannot cancel the build".to_string(),
-                    error: e.body(),
-                },
-            }
+        build @ (Effect::CancelBuild { .. } | Effect::RerunBuild { .. }) => {
+            execute_build(client, build).await
         }
         review @ (Effect::StartReviews { .. }
         | Effect::FetchReviewGuides { .. }
@@ -881,4 +870,52 @@ async fn author(client: &Client, call: AuthorCall) -> AuthorReply {
             }
         }
     }
+}
+
+/// Build effects (cancel, rerun).
+async fn execute_build(client: &Client, effect: Effect) -> Msg {
+    match effect {
+        Effect::CancelBuild { id } => {
+            let req = CancelBuildReq {
+                reason: Some("cancelled from the TUI".to_string()),
+            };
+            match client
+                .post::<_, BuildDto>(&routes::build_cancel(&id), &req)
+                .await
+            {
+                Ok(build) => Msg::Done(Done::BuildCancelled(Box::new(build))),
+                Err(e) => Msg::Failed {
+                    what: "cannot cancel the build".to_string(),
+                    error: e.body(),
+                },
+            }
+        }
+        Effect::RerunBuild { id } => match rerun_build(client, &id).await {
+            Ok(build) => Msg::Done(Done::BuildQueued(Box::new(build))),
+            Err(e) => Msg::Failed {
+                what: "cannot queue the build again".to_string(),
+                error: e.body(),
+            },
+        },
+        other => unreachable!("not a build effect: {other:?}"),
+    }
+}
+
+/// The build's request again: same command, directory, task, priority and target.
+async fn rerun_build(client: &Client, id: &str) -> Result<BuildDto, ClientError> {
+    let old: BuildDto = client.get(&routes::build(id)).await?;
+    let (remote, local) = match old.target.strip_prefix("remote:") {
+        Some(name) => (Some(name.to_string()), false),
+        None => (None, true),
+    };
+    let req = vett_api::SubmitBuildReq {
+        command: old.command,
+        cwd: old.cwd,
+        priority: Some(old.priority),
+        task: old.task,
+        requested_by: None,
+        remote,
+        local,
+    };
+    client.post(routes::BUILDS, &req).await
 }

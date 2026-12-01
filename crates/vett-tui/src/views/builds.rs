@@ -25,6 +25,7 @@ use crate::widgets::{
 pub const SHOWN: &[Resource] = &[Resource::Builds];
 pub const KEYS: &[(&str, &str)] = &[
     ("c", "cancel the selected build (asks first)"),
+    ("R", "run the selected build again (asks first)"),
     ("f", "how to fetch files from the selected remote build"),
 ];
 
@@ -263,6 +264,23 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             );
             let id = build.id.clone();
             app.confirm(dialog, Action::CancelBuild { id });
+            Some(Vec::new())
+        }
+        KeyCode::Char('R') => {
+            let Some(build) = selected(app) else {
+                app.info("no build selected");
+                return Some(Vec::new());
+            };
+            let dialog = ConfirmDialog::new(
+                format!("Run build {} again?", build.short_id),
+                vec![
+                    format!("command  {}", build.command),
+                    format!("cwd      {}", build.cwd),
+                    format!("on       {}", build.target),
+                ],
+            );
+            let id = build.id.clone();
+            app.confirm(dialog, Action::RerunBuild { id });
             Some(Vec::new())
         }
         KeyCode::Char('f') => {
@@ -573,6 +591,32 @@ mod tests {
         let fx = update(
             &mut app,
             Msg::Done(Done::BuildCancelled(Box::new(build("run00001", "running")))),
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
+    }
+
+    #[test]
+    fn rerun_asks_first_and_y_queues_it_again() {
+        // `r` stays the global refresh.
+        let mut refresh = on_builds();
+        let fx = update(&mut refresh, key('r'));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)), "{fx:?}");
+        assert_eq!(refresh.modal, None);
+
+        let mut app = on_builds();
+        let fx = update(&mut app, key('R'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::RerunBuild { .. })));
+        let Some(Modal::Confirm { dialog, .. }) = &app.modal else {
+            panic!("no confirm dialog: {:?}", app.modal);
+        };
+        assert!(dialog.title.contains("run00001"));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::RerunBuild {
+            id: "build-run00001".into()
+        }));
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::BuildQueued(Box::new(build("new00009", "queued")))),
         );
         assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
     }

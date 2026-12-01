@@ -124,6 +124,10 @@ pub enum Action {
     CancelBuild {
         id: String,
     },
+    /// Queue the build again (same command, directory, task, priority and target).
+    RerunBuild {
+        id: String,
+    },
     /// Start reviews of `prs` (one bulk call) at `effort`.
     StartReviews {
         prs: Vec<ReviewPrRef>,
@@ -526,6 +530,13 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             ));
             app.request(&[Resource::Builds, Resource::Status])
         }
+        Done::BuildQueued(build) => {
+            app.info(format!(
+                "queued build {} ({}) on {}",
+                build.short_id, build.command, build.target
+            ));
+            app.request(&[Resource::Builds, Resource::Status])
+        }
         Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
         Done::Launched {
             slug,
@@ -886,6 +897,10 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         Action::CancelBuild { id } => {
             app.info("cancelling build…");
             vec![Effect::CancelBuild { id }]
+        }
+        Action::RerunBuild { id } => {
+            app.info("queueing the build again…");
+            vec![Effect::RerunBuild { id }]
         }
         Action::StartReviews { prs, effort } => reviews::plan_start(app, prs, effort),
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
