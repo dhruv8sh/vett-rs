@@ -92,9 +92,54 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             }
         }
         ReviewCommand::Log { review, follow } => log(ctx, &review, follow).await?,
+        ReviewCommand::Retry {
+            review,
+            force_over_cap,
+        } => retry(ctx, &review, force_over_cap).await?,
         ReviewCommand::Guide(args) => review_guide::run(ctx, args).await?,
     }
     Ok(())
+}
+
+// ---- retry ----
+
+/// `vett review retry`: `vett review start` for the same pull request with the old run's
+/// effort, model and priority. The guide is chosen as `start` chooses it (remembered or asked).
+async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
+    use clap::ValueEnum;
+    let old: ReviewDto = ctx.client.get(&routes::review(key)).await?;
+    if !matches!(old.state.as_str(), "failed" | "cancelled") {
+        let hint = match old.state.as_str() {
+            "drafted" => format!("show the draft with `vett review show {}`", old.short_id),
+            "posted" => format!(
+                "review the pull request afresh with `vett review start {}#{}`",
+                old.repo, old.number
+            ),
+            _ => format!("follow it with `vett review log {} -f`", old.short_id),
+        };
+        return Err(ErrorBody::new(
+            ErrorCode::Refused,
+            format!(
+                "review {} is {}; only failed or cancelled reviews are retried",
+                old.short_id, old.state
+            ),
+        )
+        .with_hint(hint));
+    }
+    let args = ReviewStartArgs {
+        prs: vec![format!("{}#{}", old.repo, old.number)],
+        pending: false,
+        older_than: None,
+        effort: crate::cli::EffortArg::from_str(&old.effort, true).ok(),
+        model: old.model,
+        agent: None,
+        project: None,
+        guide: None,
+        no_guide: false,
+        priority: crate::cli::PriorityArg::from_str(&old.priority, true).ok(),
+        force_over_cap,
+    };
+    start(ctx, args).await
 }
 
 // ---- start ----

@@ -1511,3 +1511,61 @@ fn a_review_records_its_cost_and_the_daily_cap_refuses_new_starts_unless_forced(
     let (_, report) = f.json(&["cost"]);
     assert_eq!(report["cap"]["level"], "reached", "{report}");
 }
+
+#[test]
+fn retry_restarts_a_cancelled_review_with_its_settings() {
+    let f = fixture();
+    let (_, runs) = f.json(&[
+        "review",
+        "start",
+        "acme/widget#7",
+        "--effort",
+        "high",
+        "--priority",
+        "urgent",
+        "--no-guide",
+    ]);
+    let id = runs[0]["id"].as_str().unwrap().to_string();
+    f.wait_state(&id, "running");
+
+    // Still running: nothing to retry.
+    let (code, doc) = f.json(&["review", "retry", &id]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert!(
+        doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("review log")
+    );
+
+    f.json(&["review", "cancel", &id]);
+    f.wait_state(&id, "cancelled");
+    let (code, again) = f.json(&["review", "retry", &id[id.len() - 8..]]);
+    assert_eq!(code, 0, "{again}");
+    assert_ne!(again[0]["id"], id.as_str());
+    assert_eq!(again[0]["number"], 7);
+    assert_eq!(again[0]["effort"], "high");
+    assert_eq!(again[0]["priority"], "urgent");
+}
+
+#[test]
+fn retry_refuses_a_draft() {
+    let f = fixture();
+    let id = f.drafted();
+    let (code, doc) = f.json(&["review", "retry", &id]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert!(
+        doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("review show")
+    );
+}

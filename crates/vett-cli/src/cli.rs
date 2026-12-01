@@ -678,6 +678,14 @@ pub enum ReviewCommand {
         #[arg(help = REVIEW_KEY_HELP)]
         review: String,
     },
+    /// Start a failed or cancelled review again: same pull request, effort, model and priority
+    Retry {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+        #[arg(long)]
+        force_over_cap: bool,
+    },
     /// Print a review's agent output
     Log {
         #[arg(help = REVIEW_KEY_HELP)]
