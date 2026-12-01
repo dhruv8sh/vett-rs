@@ -182,6 +182,20 @@ pub struct DaemonArgs {
 pub enum DaemonCommand {
     /// Stop the running daemon
     Stop,
+    /// Stop the running daemon and start a new one (e.g. after installing a new vett)
+    Restart,
+    /// Print the end of the daemon's log
+    Logs {
+        /// How many lines from the end
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: usize,
+        /// Keep printing new lines until Ctrl-C
+        #[arg(long, short = 'f', conflicts_with = "path")]
+        follow: bool,
+        /// Only print where the log file is
+        #[arg(long)]
+        path: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

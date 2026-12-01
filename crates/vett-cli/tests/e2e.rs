@@ -402,6 +402,30 @@ fn human_status_shows_queues() {
 }
 
 #[test]
+fn daemon_restart_and_logs() {
+    let env = Env::new();
+    let (_, first) = env.json(&["status"]);
+    let (code, restarted) = env.json(&["daemon", "restart"]);
+    assert_eq!(code, 0, "{restarted}");
+    assert_eq!(restarted["stopped"], true);
+    assert_ne!(restarted["pid"], first["pid"]);
+    let (_, now) = env.json(&["status"]);
+    assert_eq!(now["pid"], restarted["pid"]);
+
+    let (code, path) = env.json(&["daemon", "logs", "--path"]);
+    assert_eq!(code, 0, "{path}");
+    assert!(
+        path["path"].as_str().unwrap().ends_with("daemon.log"),
+        "{path}"
+    );
+    let (code, logs) = env.json(&["daemon", "logs", "-n", "3"]);
+    assert_eq!(code, 0, "{logs}");
+    assert!(logs["lines"].as_array().unwrap().len() <= 3, "{logs}");
+    let (code, body) = env.json(&["daemon", "logs", "--follow"]);
+    assert_eq!(code, 2, "{body}");
+}
+
+#[test]
 fn killed_daemon_is_replaced_by_the_next_command() {
     let env = Env::new();
     let (_, first) = env.json(&["status"]);

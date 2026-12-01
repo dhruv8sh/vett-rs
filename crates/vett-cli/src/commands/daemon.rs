@@ -11,7 +11,39 @@ use crate::output;
 
 pub async fn run(ctx: &Ctx, args: DaemonArgs) -> CmdResult {
     match (args.command, args.detach) {
-        (Some(DaemonCommand::Stop), _) => stop(ctx).await,
+        (Some(DaemonCommand::Stop), _) => {
+            let stopped = stop(ctx).await?;
+            if ctx.json {
+                output::print_json(&StopDto { stopped });
+            } else if stopped {
+                out!("vett daemon stopped");
+            } else {
+                out!("vett daemon was not running");
+            }
+            Ok(())
+        }
+        (Some(DaemonCommand::Restart), _) => {
+            let stopped = stop(ctx).await?;
+            // The client starts a daemon when none is running.
+            let health: HealthDto = ctx.client.get(routes::HEALTH).await?;
+            if ctx.json {
+                output::print_json(&serde_json::json!({
+                    "stopped": stopped,
+                    "pid": health.pid,
+                }));
+            } else {
+                out!("vett daemon restarted (pid {})", health.pid);
+            }
+            Ok(())
+        }
+        (
+            Some(DaemonCommand::Logs {
+                lines,
+                follow,
+                path,
+            }),
+            _,
+        ) => logs(ctx, lines, follow, path).await,
         (None, true) => {
             let health: HealthDto = ctx.client.get(routes::HEALTH).await?;
             if ctx.json {
@@ -50,7 +82,7 @@ const STOP_WAIT: Duration = Duration::from_secs(45);
 /// Asks the daemon to shut down. If it does not answer or does not exit, and it still holds
 /// the instance lock, sends it SIGTERM (and SIGCONT). "Stopped" means the process released
 /// the lock, which it does only by exiting.
-async fn stop(ctx: &Ctx) -> CmdResult {
+async fn stop(ctx: &Ctx) -> Result<bool, ErrorBody> {
     let pid_file = ctx.paths.pid_file();
     let client = ctx
         .plain_client
@@ -85,14 +117,101 @@ async fn stop(ctx: &Ctx) -> CmdResult {
         // Nothing holds the lock: either no daemon was running, or it exited just now.
         asked
     };
-    if ctx.json {
-        output::print_json(&StopDto { stopped });
-    } else if stopped {
-        out!("vett daemon stopped");
-    } else {
-        out!("vett daemon was not running");
+    Ok(stopped)
+}
+
+/// `vett daemon logs`: the last `lines` lines of the daemon log, then (with `follow`) what
+/// is appended, until Ctrl-C. Reads the file directly: it works when the daemon is down.
+async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResult {
+    let path = ctx.paths.daemon_log();
+    if path_only {
+        if ctx.json {
+            output::print_json(&serde_json::json!({ "path": path }));
+        } else {
+            out!("{}", path.display());
+        }
+        return Ok(());
     }
-    Ok(())
+    if follow && ctx.json {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "`--follow` prints lines as they come; it cannot be one JSON document",
+        ));
+    }
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && follow => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("no daemon log at {}", path.display()),
+            )
+            .with_hint("the daemon writes it once it has started in the background"));
+        }
+        Err(e) => {
+            return Err(ErrorBody::internal(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let tail = last_lines(&text, lines);
+    if ctx.json {
+        output::print_json(&serde_json::json!({
+            "path": path,
+            "lines": tail.lines().collect::<Vec<_>>(),
+        }));
+        return Ok(());
+    }
+    output::emit_raw(tail);
+    if !follow {
+        return Ok(());
+    }
+    let mut offset = text.len() as u64;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let len = bytes.len() as u64;
+        // Truncated or replaced: start over from its beginning.
+        if len < offset {
+            offset = 0;
+        }
+        if len > offset {
+            output::emit_raw(&String::from_utf8_lossy(&bytes[offset as usize..]));
+            offset = len;
+        }
+    }
+}
+
+/// The last `n` lines of `text` (all of it when it has fewer).
+fn last_lines(text: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    match body.rmatch_indices('\n').nth(n - 1) {
+        Some((i, _)) => &text[i + 1..],
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_lines;
+
+    #[test]
+    fn last_lines_keeps_the_tail() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc\n");
+        assert_eq!(last_lines("a\nb\nc", 2), "b\nc");
+        assert_eq!(last_lines("a\nb\n", 5), "a\nb\n");
+        assert_eq!(last_lines("a\n", 0), "");
+        assert_eq!(last_lines("", 3), "");
+    }
 }
 
 /// Waits up to [`STOP_WAIT`] for the daemon to release its instance lock.
