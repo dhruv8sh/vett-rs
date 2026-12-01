@@ -1,0 +1,60 @@
+# Maintainer: dhruv8sh
+# Builds vett from the latest commit on main. CI (.github/workflows/bins.yml) points
+# `_source` at the commit under test instead.
+pkgname=vett-git
+_name=vett
+pkgver=0.2.0.r0.g0000000
+pkgrel=1
+pkgdesc='Orchestrate agentic development and review'
+arch=('x86_64' 'aarch64')
+url='https://github.com/dhruv8sh/vett-rs'
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'glibc' 'git')
+optdepends=('github-cli: pull requests, issues and reviews'
+            'openssh: remote builds'
+            'rsync: remote builds')
+makedepends=('cargo' 'git')
+provides=("$_name")
+conflicts=("$_name" "$_name-bin")
+options=('!lto' '!debug')
+_source="git+$url.git"
+source=("$_name::$_source")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_name"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --profile dist -p vett-cli
+  local shell
+  for shell in bash zsh fish; do
+    target/dist/vett completions "$shell" > "completions.$shell"
+  done
+}
+
+check() {
+  cd "$_name"
+  target/dist/vett --version
+}
+
+package() {
+  cd "$_name"
+  install -Dm755 target/dist/vett "$pkgdir/usr/bin/vett"
+  install -Dm644 completions.bash "$pkgdir/usr/share/bash-completion/completions/vett"
+  install -Dm644 completions.zsh "$pkgdir/usr/share/zsh/site-functions/_vett"
+  install -Dm644 completions.fish "$pkgdir/usr/share/fish/vendor_completions.d/vett.fish"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

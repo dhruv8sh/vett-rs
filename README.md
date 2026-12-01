@@ -62,6 +62,19 @@ cargo install --locked --path crates/vett-cli
 
 This installs the `vett` binary into `~/.cargo/bin`.
 
+**Arch Linux:** `packaging/arch/PKGBUILD` builds `vett-git` from the latest commit on main,
+with completions for bash, zsh and fish:
+
+```sh
+mkdir vett-pkg && cp packaging/arch/PKGBUILD vett-pkg/ && cd vett-pkg && makepkg -si
+```
+
+**Binaries from CI:** every push and pull request builds `vett` for Linux (static, so any
+distribution) and macOS, on x86_64 and arm64, plus the Arch package. Download them from the
+run's **Artifacts** on the [bins workflow](https://github.com/dhruv8sh/vett-rs/actions/workflows/bins.yml)
+page (signed in to GitHub; kept 14 days). On macOS, clear the quarantine flag of a downloaded
+binary first: `xattr -d com.apple.quarantine vett`.
+
 ## Quick start
 
 ```sh
