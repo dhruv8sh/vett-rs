@@ -1236,6 +1236,12 @@ fn build_rerun_repeats_a_build() {
 
     let (code, missing) = env.json(&["build", "rerun", "nope-nope"]);
     assert_ne!(code, 0, "{missing}");
+
+    let (code, mine) = env.json(&["build", "list", "--all", "--project", "widget"]);
+    assert_eq!(code, 0, "{mine}");
+    assert!(mine.as_array().unwrap().len() >= 4, "{mine}");
+    let (code, none) = env.json(&["build", "list", "--all", "--project", "nope"]);
+    assert_eq!(code, 3, "{none}");
 }
 
 /// `vett build log --json` prints exactly one JSON document, with or without --follow.

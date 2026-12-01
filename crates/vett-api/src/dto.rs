@@ -476,6 +476,9 @@ pub struct BuildListParams {
     pub all: bool,
     #[serde(default = "default_build_limit")]
     pub limit: u32,
+    /// Only this project's builds (name, id, root path or `owner/repo`), among the 500 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Default for BuildListParams {
@@ -483,6 +486,7 @@ impl Default for BuildListParams {
         Self {
             all: false,
             limit: default_build_limit(),
+            project: None,
         }
     }
 }
@@ -824,6 +828,9 @@ pub struct ReviewListParams {
     /// Newest first; clamped to 1..=500.
     #[serde(default = "default_review_limit")]
     pub limit: u32,
+    /// Only this project (name, id, root path or `owner/repo`), among the 500 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Default for ReviewListParams {
@@ -831,6 +838,7 @@ impl Default for ReviewListParams {
         Self {
             state: None,
             limit: default_review_limit(),
+            project: None,
         }
     }
 }

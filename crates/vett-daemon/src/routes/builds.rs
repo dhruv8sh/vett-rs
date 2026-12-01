@@ -34,7 +34,17 @@ pub async fn list(
     } else {
         &[BuildState::Queued, BuildState::Running]
     };
-    let jobs = s.builds.list(states, q.limit.clamp(1, 500)).await?;
+    let limit = q.limit.clamp(1, 500);
+    let jobs = match q.project.as_deref() {
+        None => s.builds.list(states, limit).await?,
+        Some(selector) => {
+            let project = super::reviews::find_project(&s, selector).await?.id;
+            let mut jobs = s.builds.list(states, 500).await?;
+            jobs.retain(|j| j.project == Some(project));
+            jobs.truncate(limit as usize);
+            jobs
+        }
+    };
     dtos(&s, &jobs).await.map(Json)
 }
 

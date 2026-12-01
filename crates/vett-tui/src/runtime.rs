@@ -695,6 +695,7 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
             let params = BuildListParams {
                 all: true,
                 limit: BUILD_LIMIT,
+                project: None,
             };
             Loaded::Builds(client.get_query(routes::BUILDS, &params).await?)
         }
@@ -702,6 +703,7 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
             let params = ReviewListParams {
                 state: None,
                 limit: REVIEW_LIMIT,
+                project: None,
             };
             Loaded::Reviews(client.reviews(&params).await?)
         }

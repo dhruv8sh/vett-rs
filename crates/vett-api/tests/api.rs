@@ -125,6 +125,7 @@ fn review_params_round_trip_and_default() {
     let p = vett_api::ReviewListParams {
         state: Some("queued,running".into()),
         limit: 7,
+        project: Some("widget".into()),
     };
     let qs = serde_urlencoded::to_string(&p).unwrap();
     assert_eq!(

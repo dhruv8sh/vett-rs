@@ -547,6 +547,9 @@ pub enum BuildCommand {
         /// Recent finished builds too
         #[arg(long)]
         all: bool,
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Print a build's output
     Log {
@@ -651,6 +654,9 @@ pub enum ReviewCommand {
         /// Maximum number of reviews
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
         limit: u32,
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Show a review and its draft
     Show {

@@ -2023,6 +2023,7 @@ async fn client_review_methods_work_against_the_daemon() {
         .reviews(&vett_api::ReviewListParams {
             state: Some("drafted".into()),
             limit: 10,
+            project: None,
         })
         .await
         .unwrap();

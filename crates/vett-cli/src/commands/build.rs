@@ -21,13 +21,14 @@ const CANCEL_WAIT: Duration = Duration::from_secs(10);
 pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
     match command {
         BuildCommand::Run(args) => run_build(ctx, args).await,
-        BuildCommand::List { all } => {
+        BuildCommand::List { all, project } => {
             let builds: Vec<BuildDto> = ctx
                 .client
                 .get_query(
                     routes::BUILDS,
                     &BuildListParams {
                         all,
+                        project,
                         ..Default::default()
                     },
                 )

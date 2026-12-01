@@ -160,7 +160,17 @@ pub async fn list(
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
-    let runs = s.reviews.list(&states, q.limit.clamp(1, 500)).await?;
+    let limit = q.limit.clamp(1, 500);
+    let runs = match q.project.as_deref() {
+        None => s.reviews.list(&states, limit).await?,
+        Some(selector) => {
+            let project = find_project(&s, selector).await?.id;
+            let mut runs = s.reviews.list(&states, 500).await?;
+            runs.retain(|r| r.project == project);
+            runs.truncate(limit as usize);
+            runs
+        }
+    };
     dtos(&s, &runs).await.map(Json)
 }
 

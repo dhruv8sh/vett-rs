@@ -32,12 +32,17 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             output::review_requests(ctx.json, &list);
         }
         ReviewCommand::Start(args) => start(ctx, args).await?,
-        ReviewCommand::List { state, limit } => {
+        ReviewCommand::List {
+            state,
+            limit,
+            project,
+        } => {
             let runs = ctx
                 .client
                 .reviews(&ReviewListParams {
                     state: (!state.is_empty()).then(|| state.join(",")),
                     limit,
+                    project,
                 })
                 .await?;
             output::reviews(ctx.json, &runs, |_| false);
@@ -556,6 +561,7 @@ async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, Err
                 .reviews(&ReviewListParams {
                     state: Some("drafted".to_string()),
                     limit: 500,
+                    project: None,
                 })
                 .await?;
             runs.retain(|r| {
