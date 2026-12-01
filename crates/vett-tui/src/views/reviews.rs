@@ -47,6 +47,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "s and P skip selected rows the filter hides (kept selected)",
     ),
     ("c", "cancel the highlighted run (asks first)"),
+    (
+        "R",
+        "retry the highlighted failed or cancelled run (asks first)",
+    ),
     ("l", "show / hide the highlighted run's log"),
     ("o", "open the PR in the browser"),
     ("m", "requests: set the PR's milestone (asks first)"),
@@ -379,6 +383,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             cancel(app);
             Vec::new()
         }
+        KeyCode::Char('R') => {
+            retry(app);
+            Vec::new()
+        }
         KeyCode::Char('l') => {
             app.reviews.log_open = !app.reviews.log_open;
             if !app.reviews.log_open {
@@ -694,6 +702,47 @@ fn cancel(app: &mut App) {
     let dialog = ConfirmDialog::new(format!("Cancel review {}?", run.short_id), lines);
     let id = run.id.clone();
     app.confirm(dialog, Action::CancelReview { id });
+}
+
+/// Starts the highlighted failed or cancelled run's PR again at its effort, after asking.
+fn retry(app: &mut App) {
+    if app.reviews.focus != Pane::Runs {
+        app.info("R retries a review run (J focuses the runs)");
+        return;
+    }
+    let Some(run) = highlighted_run(app) else {
+        app.info("no review run selected");
+        return;
+    };
+    if !matches!(run.state.as_str(), "failed" | "cancelled") {
+        let text = format!(
+            "review {} is {}; only failed or cancelled runs are retried",
+            run.short_id, run.state
+        );
+        app.info(text);
+        return;
+    }
+    let mut lines = vec![
+        format!(
+            "PR      {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!("effort  {}", run.effort),
+    ];
+    if let Some(reason) = &run.reason {
+        lines.push(format!("was     {}: {}", run.state, one_line(reason)));
+    }
+    let dialog = ConfirmDialog::new(format!("Retry review {}?", run.short_id), lines);
+    let action = Action::StartReviews {
+        prs: vec![ReviewPrRef {
+            project: run.project_id.clone(),
+            number: run.number,
+        }],
+        effort: run.effort.clone(),
+    };
+    app.confirm(dialog, action);
 }
 
 fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
@@ -2970,6 +3019,40 @@ mod tests {
         update(&mut app, key('c'));
         assert!(app.modal.is_none());
         assert!(app.status.as_ref().unwrap().text.contains("already posted"));
+    }
+
+    #[test]
+    fn retry_asks_first_and_only_for_failed_or_cancelled_runs() {
+        let mut app = on_reviews();
+        let mut failed = review("rev00009", "failed", "o/b", 9);
+        failed.reason = Some("the agent crashed".into());
+        failed.effort = "high".into();
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::Reviews(vec![
+                failed,
+                review("rev00002", "running", "o/a", 3),
+            ])),
+        );
+        update(&mut app, shift('J'));
+        update(&mut app, shift('R'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Retry review rev00009?");
+        assert!(dialog.lines.iter().any(|l| l.contains("agent crashed")));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::FetchReviewGuides {
+            projects: vec!["p1".into()]
+        }));
+        let plan = app.reviews.plan.as_ref().unwrap();
+        assert_eq!((plan.prs[0].number, plan.effort.as_str()), (9, "high"));
+
+        // A running run is not retried.
+        app.reviews.plan = None;
+        app.reviews.starting = false;
+        update(&mut app, key('j'));
+        update(&mut app, shift('R'));
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("only failed"));
     }
 
     #[test]
