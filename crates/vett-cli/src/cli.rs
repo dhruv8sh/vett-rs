@@ -85,7 +85,7 @@ pub enum Command {
         /// Replay events after this sequence number first (default: only new events)
         #[arg(long)]
         after: Option<u64>,
-        /// Only these kinds: `build.finished`, or `build` for every `build.*`; repeatable
+        /// Only these kinds: `build.failed`, or `build` for every `build.*`; repeatable
         #[arg(long = "kind", value_name = "KIND")]
         kinds: Vec<String>,
     },
