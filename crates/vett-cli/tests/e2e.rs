@@ -388,6 +388,20 @@ fn stale_socket_is_replaced() {
 }
 
 #[test]
+fn human_status_shows_queues() {
+    let env = Env::new();
+    let out = env.vett().args(["status"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("builds    0 running, 0 queued"), "{text}");
+    assert!(
+        text.contains("reviews   0 running, 0 queued, 0 drafted"),
+        "{text}"
+    );
+    assert!(!text.contains("vett review post"), "{text}");
+}
+
+#[test]
 fn killed_daemon_is_replaced_by_the_next_command() {
     let env = Env::new();
     let (_, first) = env.json(&["status"]);
