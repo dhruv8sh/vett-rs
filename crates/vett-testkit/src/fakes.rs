@@ -354,6 +354,11 @@ pub enum ForgeEdit {
         number: u64,
         edit: LabelEdit,
     },
+    Draft {
+        repo: RepoSlug,
+        number: u64,
+        draft: bool,
+    },
 }
 
 #[derive(Default)]
@@ -788,6 +793,35 @@ impl Forge for FakeForge {
             kind,
             number,
             milestone: milestone.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    async fn set_pr_draft(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        draft: bool,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(pr) = data
+            .prs
+            .iter_mut()
+            .find(|p| &p.repo == repo && p.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        pr.is_draft = draft;
+        data.edits.push(ForgeEdit::Draft {
+            repo: repo.clone(),
+            number,
+            draft,
         });
         Ok(())
     }

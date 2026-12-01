@@ -48,6 +48,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
         .route(routes::FORGE_LABELS, get(forge::labels))
         .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
+        .route(routes::FORGE_PR_DRAFT, post(forge::set_pr_draft))
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::IDENTITY, post(setup::identity))

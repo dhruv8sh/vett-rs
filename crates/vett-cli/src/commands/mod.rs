@@ -5,6 +5,7 @@ mod config;
 mod cost;
 pub mod daemon;
 mod events;
+mod item;
 mod launch;
 mod list;
 mod notify;

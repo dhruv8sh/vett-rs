@@ -205,6 +205,17 @@ impl Forge for GhForge {
         Ok(())
     }
 
+    async fn set_pr_draft(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        draft: bool,
+    ) -> Result<(), PortError> {
+        self.gh(args::set_pr_draft_args(repo, number, draft))
+            .await?;
+        Ok(())
+    }
+
     async fn edit_labels(
         &self,
         repo: &RepoSlug,

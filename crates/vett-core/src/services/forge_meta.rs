@@ -23,6 +23,8 @@ pub enum ItemChange {
     /// The item is now in `milestone` (`None`: in none).
     Milestone(Option<String>),
     Labels(LabelEdit),
+    /// The pull request is now a draft (`true`) or ready for review (`false`).
+    Draft(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +176,25 @@ impl ForgeMetaService {
         Ok(update)
     }
 
+    /// Marks pull request `number` as a draft or ready for review.
+    pub async fn set_pr_draft(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        draft: bool,
+    ) -> CoreResult<ItemUpdate> {
+        let project = self.project_of(repo).await?;
+        self.forge.set_pr_draft(repo, number, draft).await?;
+        let update = ItemUpdate {
+            repo: repo.clone(),
+            kind: ItemKind::Pr,
+            number,
+            change: ItemChange::Draft(draft),
+        };
+        self.emit(&project, &update).await?;
+        Ok(update)
+    }
+
     /// Adds and removes labels of an item. `Invalid` when the edit is empty, names a label
     /// twice, or names a label `repo` does not have.
     pub async fn edit_labels(
@@ -231,6 +252,7 @@ impl ForgeMetaService {
                 payload["add"] = json!(edit.add);
                 payload["remove"] = json!(edit.remove);
             }
+            ItemChange::Draft(draft) => payload["draft"] = json!(draft),
         }
         self.events
             .emit(NewEvent {

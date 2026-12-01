@@ -142,6 +142,13 @@ pub trait Forge: Send + Sync {
         number: u64,
         milestone: Option<&str>,
     ) -> Result<(), PortError>;
+    /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
+    async fn set_pr_draft(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        draft: bool,
+    ) -> Result<(), PortError>;
     /// Adds and removes existing labels of item `number`. Never creates a label.
     async fn edit_labels(
         &self,

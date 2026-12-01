@@ -35,6 +35,12 @@ pub fn forge_item_milestone(repo: &str, number: u64) -> String {
 pub fn forge_item_labels(repo: &str, number: u64) -> String {
     format!("{}/labels", forge_item(repo, number))
 }
+/// axum route pattern; build concrete paths with [`forge_pr_draft`].
+pub const FORGE_PR_DRAFT: &str = "/v1/forge/prs/{owner}/{name}/{number}/draft";
+pub fn forge_pr_draft(repo: &str, number: u64) -> String {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    format!("/v1/forge/prs/{owner}/{name}/{number}/draft")
+}
 pub const WORKTREES: &str = "/v1/worktrees";
 pub const EVENTS: &str = "/v1/events";
 /// SSE event name of the frame the daemon sends just before it ends event streams on

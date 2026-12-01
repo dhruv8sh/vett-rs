@@ -16,12 +16,24 @@ use crate::output;
 pub async fn pr(ctx: &Ctx, command: PrCommand) -> CmdResult {
     match command {
         PrCommand::Create(args) => create_pr(ctx, args).await,
+        PrCommand::Ready(item) => super::item::set_draft(ctx, item, false).await,
+        PrCommand::Draft(item) => super::item::set_draft(ctx, item, true).await,
+        PrCommand::Label(args) => super::item::labels(ctx, vett_api::ItemKindDto::Pr, args).await,
+        PrCommand::Milestone(args) => {
+            super::item::milestone(ctx, vett_api::ItemKindDto::Pr, args).await
+        }
     }
 }
 
 pub async fn issue(ctx: &Ctx, command: IssueCommand) -> CmdResult {
     match command {
         IssueCommand::Create(args) => create_issue(ctx, args).await,
+        IssueCommand::Label(args) => {
+            super::item::labels(ctx, vett_api::ItemKindDto::Issue, args).await
+        }
+        IssueCommand::Milestone(args) => {
+            super::item::milestone(ctx, vett_api::ItemKindDto::Issue, args).await
+        }
     }
 }
 

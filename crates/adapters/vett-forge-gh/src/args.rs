@@ -246,6 +246,21 @@ pub fn set_milestone_args(
     args
 }
 
+/// `gh pr ready N` (ready for review), or `gh pr ready N --undo` (back to draft).
+pub fn set_pr_draft_args(repo: &RepoSlug, number: u64, draft: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "pr".into(),
+        "ready".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+    ];
+    if draft {
+        args.push("--undo".into());
+    }
+    args
+}
+
 /// `gh issue|pr edit N --add-label A --remove-label B ...`, one flag per label. `gh` splits
 /// flag values on commas, so callers must refuse label names containing one.
 pub fn edit_labels_args(

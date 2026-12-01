@@ -971,6 +971,13 @@ pub struct SetMilestoneReq {
     pub milestone: Option<String>,
 }
 
+/// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/draft`: `true` marks the pull request
+/// a draft, `false` ready for review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDraftReq {
+    pub draft: bool,
+}
+
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
 /// and to remove (at least one; no name twice).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,6 +999,9 @@ pub enum ItemChangeDto {
     Labels {
         add: Vec<String>,
         remove: Vec<String>,
+    },
+    Draft {
+        draft: bool,
     },
 }
 

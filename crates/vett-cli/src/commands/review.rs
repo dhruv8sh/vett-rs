@@ -569,6 +569,11 @@ async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, Err
 
 /// The id of a registered project named by its name, id, root path or `owner/repo`.
 async fn project_id(ctx: &Ctx, selector: &str) -> Result<String, ErrorBody> {
+    find_project(ctx, selector).await.map(|p| p.id)
+}
+
+/// The registered project named by its name, id, root path or `owner/repo`.
+pub(super) async fn find_project(ctx: &Ctx, selector: &str) -> Result<ProjectDto, ErrorBody> {
     let projects: Vec<ProjectDto> = ctx.client.get(routes::PROJECTS).await?;
     let path = std::fs::canonicalize(selector)
         .ok()
@@ -579,7 +584,6 @@ async fn project_id(ctx: &Ctx, selector: &str) -> Result<String, ErrorBody> {
             [&p.name, &p.id, &p.repo, &p.root].contains(&&selector.to_string())
                 || path.as_ref() == Some(&p.root)
         })
-        .map(|p| p.id)
         .ok_or_else(|| {
             ErrorBody::new(ErrorCode::NotFound, format!("no project `{selector}`"))
                 .with_hint("see the registered projects with `vett project list`")

@@ -2,7 +2,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use vett_api::{
     EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto, ListDto,
-    ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetMilestoneReq, StateParam,
+    ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq, SetMilestoneReq,
+    StateParam,
 };
 use vett_core::forge::{LabelEdit, ListQuery, StateFilter};
 use vett_core::project::{Project, RepoSlug};
@@ -115,6 +116,17 @@ pub async fn set_milestone(
             req.milestone,
         )
         .await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/prs/{owner}/{name}/{number}/draft`.
+pub async fn set_pr_draft(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetDraftReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s.forge_meta.set_pr_draft(&repo, number, req.draft).await?;
     Ok(Json(convert::item_update(update)))
 }
 

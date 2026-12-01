@@ -1,4 +1,4 @@
-//! `vett review ...` against an in-process daemon wired with the testkit fakes (forge, git,
+//! `vett review ...` (and the small PR and issue edits, `vett pr ready` etc.) against an in-process daemon wired with the testkit fakes (forge, git,
 //! store and review agent). The real `vett` binary talks to it over the daemon's socket, so
 //! these tests cover argument parsing, exit codes, output and the editor flow, but not `gh`
 //! or `claude` themselves (those have their own adapter tests).
@@ -1567,5 +1567,97 @@ fn retry_refuses_a_draft() {
             .as_str()
             .unwrap()
             .contains("review show")
+    );
+}
+
+#[test]
+fn pr_ready_draft_labels_and_milestone() {
+    use vett_core::forge::ItemState;
+    use vett_testkit::builders::{label, milestone, pr};
+    use vett_testkit::fakes::ForgeEdit;
+    let f = fixture();
+    let mut draft = pr(
+        "acme/widget",
+        7,
+        "alice",
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    );
+    draft.is_draft = true;
+    f.forge.add_pr(draft);
+    f.forge.add_label(label("acme/widget", "bug"));
+    f.forge.add_milestone(milestone("acme/widget", 1, "v2.1"));
+
+    // `N` resolves to the current directory's project.
+    let (code, doc) = f.json(&["pr", "ready", "7"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["repo"], "acme/widget");
+    assert_eq!(doc["change"], "draft");
+    assert_eq!(doc["draft"], false);
+    let out = f
+        .vett()
+        .args(["pr", "draft", "acme/widget#7"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("acme/widget#7 is now a draft"), "{text}");
+
+    let (code, doc) = f.json(&["pr", "label", "7", "--add", "bug"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["add"], json!(["bug"]));
+    let (code, doc) = f.json(&["issue", "milestone", "7", "v2.1"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["kind"], "issue");
+    let (code, doc) = f.json(&["pr", "milestone", "7", "--none"]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(doc["milestone"].is_null(), "{doc}");
+
+    let edits = f.forge.edits();
+    assert!(
+        matches!(
+            edits[0],
+            ForgeEdit::Draft {
+                number: 7,
+                draft: false,
+                ..
+            }
+        ),
+        "{edits:?}"
+    );
+    assert!(
+        matches!(
+            edits[1],
+            ForgeEdit::Draft {
+                number: 7,
+                draft: true,
+                ..
+            }
+        ),
+        "{edits:?}"
+    );
+    assert_eq!(edits.len(), 5, "{edits:?}");
+
+    // Usage errors: nothing to change, an unknown label, no milestone given, a bad ref.
+    let (code, doc) = f.json(&["pr", "label", "7"]);
+    assert_eq!((code, &doc["error"]["code"]), (2, &json!("usage")), "{doc}");
+    let (code, doc) = f.json(&["pr", "label", "7", "--add", "nope"]);
+    assert_eq!(code, 2, "{doc}");
+    let (code, doc) = f.json(&["issue", "milestone", "7"]);
+    assert_eq!(code, 2, "{doc}");
+    let (code, doc) = f.json(&["issue", "label", "x7", "--add", "bug"]);
+    assert_eq!(code, 2, "{doc}");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("an issue"),
+        "{doc}"
+    );
+    let (code, doc) = f.json(&["pr", "ready", "99"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
     );
 }
