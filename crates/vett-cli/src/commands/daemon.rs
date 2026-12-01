@@ -167,7 +167,7 @@ async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResu
     if !follow {
         return Ok(());
     }
-    let mut offset = text.len() as u64;
+    let mut offset = text.len();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -176,13 +176,13 @@ async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResu
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let len = bytes.len() as u64;
+        let len = bytes.len();
         // Truncated or replaced: start over from its beginning.
         if len < offset {
             offset = 0;
         }
         if len > offset {
-            output::emit_raw(&String::from_utf8_lossy(&bytes[offset as usize..]));
+            output::emit_raw(&String::from_utf8_lossy(&bytes[offset..]));
             offset = len;
         }
     }
@@ -197,20 +197,6 @@ fn last_lines(text: &str, n: usize) -> &str {
     match body.rmatch_indices('\n').nth(n - 1) {
         Some((i, _)) => &text[i + 1..],
         None => text,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::last_lines;
-
-    #[test]
-    fn last_lines_keeps_the_tail() {
-        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc\n");
-        assert_eq!(last_lines("a\nb\nc", 2), "b\nc");
-        assert_eq!(last_lines("a\nb\n", 5), "a\nb\n");
-        assert_eq!(last_lines("a\n", 0), "");
-        assert_eq!(last_lines("", 3), "");
     }
 }
 
@@ -230,5 +216,19 @@ pub async fn wait_for_exit(pid_file: &std::path::Path, limit: Duration) -> bool 
             return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_lines;
+
+    #[test]
+    fn last_lines_keeps_the_tail() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc\n");
+        assert_eq!(last_lines("a\nb\nc", 2), "b\nc");
+        assert_eq!(last_lines("a\nb\n", 5), "a\nb\n");
+        assert_eq!(last_lines("a\n", 0), "");
+        assert_eq!(last_lines("", 3), "");
     }
 }
