@@ -288,6 +288,18 @@ pub enum TaskCommand {
     /// Open an interactive Claude Code session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
     Launch(TaskLaunchArgs),
+    /// Remove the worktrees abandoned tasks left behind (branches are kept)
+    Prune {
+        /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+        /// Also remove worktrees with local changes (they are lost)
+        #[arg(long)]
+        force: bool,
+        /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Mark a task abandoned (its branch is kept)
     Abandon {
         /// Task slug or id

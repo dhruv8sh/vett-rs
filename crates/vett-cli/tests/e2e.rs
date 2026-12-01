@@ -1027,6 +1027,49 @@ fn task_new_creates_branch_and_worktree() {
 }
 
 #[test]
+fn task_prune_removes_worktrees_of_abandoned_tasks() {
+    let env = Env::new();
+    let (_, clean) = env.json(&["task", "new", "clean"]);
+    let (_, dirty) = env.json(&["task", "new", "dirty"]);
+    let (_, live) = env.json(&["task", "new", "live"]);
+    env.json(&["task", "abandon", "clean"]);
+    env.json(&["task", "abandon", "dirty"]);
+    let dirty_wt = std::path::PathBuf::from(dirty["worktree"].as_str().unwrap());
+    std::fs::write(dirty_wt.join("README.md"), "changed\n").unwrap();
+
+    let (code, doc) = env.json(&["task", "prune", "--dry-run"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["results"].as_array().unwrap().len(), 2, "{doc}");
+    assert!(dirty_wt.exists());
+
+    let (code, doc) = env.json(&["task", "prune"]);
+    assert_eq!(code, 4, "{doc}");
+    let outcome = |slug: &str| {
+        doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task"] == slug)
+            .unwrap()["outcome"]
+            .clone()
+    };
+    assert_eq!(outcome("clean"), "removed");
+    assert_eq!(outcome("dirty"), "kept");
+    assert!(!std::path::Path::new(clean["worktree"].as_str().unwrap()).exists());
+    assert!(dirty_wt.exists());
+    assert!(std::path::Path::new(live["worktree"].as_str().unwrap()).exists());
+
+    let (code, doc) = env.json(&["task", "prune", "--force"]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(!dirty_wt.exists());
+    let (code, doc) = env.json(&["task", "prune"]);
+    assert_eq!((code, doc["results"].as_array().unwrap().len()), (0, 0));
+    // Branches are kept.
+    let branches = git_stdout(&env.repo, &["branch", "--list", "vett/*"]);
+    assert_eq!(branches.lines().count(), 3, "{branches}");
+}
+
+#[test]
 fn duplicate_task_is_refused_and_leaves_nothing() {
     let env = Env::new();
     git(&env.repo, &["branch", "vett/taken"]);

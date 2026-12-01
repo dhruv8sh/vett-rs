@@ -169,6 +169,8 @@ impl TaskService {
 
     /// Marks the task abandoned. With `remove_worktree`, removes its worktree first (refused
     /// with `Conflict` if it has local changes, unless `force`). The branch is always kept.
+    /// An already abandoned task with `remove_worktree` only has its worktree removed (no
+    /// `task.updated`), so a worktree left behind can be cleaned up later.
     pub async fn abandon(
         &self,
         id: TaskId,
@@ -178,24 +180,29 @@ impl TaskService {
         let _guard = self.write_lock.lock().await;
         let mut task = self.get(id).await?;
         let from = task.status;
-        task.move_to(TaskStatus::Abandoned, self.clock.now())?;
+        let already = from == TaskStatus::Abandoned && remove_worktree;
+        if !already {
+            task.move_to(TaskStatus::Abandoned, self.clock.now())?;
+        }
         if remove_worktree {
             let project = self.project(task.project).await?;
             self.vcs
                 .remove_worktree(&project.root, &task.worktree, force)
                 .await?;
         }
-        if !self.tasks.update_task(&task).await? {
-            return Err(CoreError::NotFound {
-                what: format!("task {id}"),
-            });
+        if !already {
+            if !self.tasks.update_task(&task).await? {
+                return Err(CoreError::NotFound {
+                    what: format!("task {id}"),
+                });
+            }
+            self.emit(
+                EventKind::TaskUpdated,
+                &task,
+                json!({ "task": task.id, "from": from, "to": task.status }),
+            )
+            .await?;
         }
-        self.emit(
-            EventKind::TaskUpdated,
-            &task,
-            json!({ "task": task.id, "from": from, "to": task.status }),
-        )
-        .await?;
         if remove_worktree {
             self.emit(
                 EventKind::WorktreeRemoved,
