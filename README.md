@@ -16,7 +16,7 @@ It is built for two kinds of user:
   you name). Each review produces a draft: a verdict, a summary and inline comments anchored to
   the diff. Edit it, then post it. A project's own review guide (for example
   `.claude/agents/pr-reviewer.md`) decides how the agent reviews and how the review reads.
-- **Tasks.** One task is one branch (`trd/<slug>`) and one worktree. Launch an interactive Claude
+- **Tasks.** One task is one branch (`vett/<slug>`) and one worktree. Launch an interactive Claude
   Code session for a task in a new terminal window, then open its pull request, with an
   agent drafting the title and body.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
@@ -81,19 +81,45 @@ vett review list
 vett review show <id>                 # the draft
 vett review edit <id>                 # edit it as TOML in $EDITOR
 vett review post <id>                 # post it (asks first)
+vett review retry <id>                # start a failed or cancelled review again
+vett review open <id>                 # its pull request in the browser
 
 # Tasks
-vett task new "Fix login"             # branch trd/fix-login + worktree
+vett task new "Fix login"             # branch vett/fix-login + worktree
 vett task launch fix-login            # Claude Code session in a new terminal
+cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first)
+vett task prune                       # remove worktrees abandoned tasks left behind
+
+# Pull requests and issues
+vett pr ready 123                     # or `vett pr draft 123`
+vett pr label 123 --add bug --remove wip
+vett issue milestone 45 v2.1          # or `--none`
+vett pr open 123                      # in the browser; --print just prints the URL
+
+# Builds
+vett build run -- cargo test          # through the machine-wide queue
+vett build run --detach -- make       # queue it and return
+vett build wait <id>                  # follow it; exits with its outcome
+vett build rerun <id>                 # same command, place and target again
 
 # Everything else
-vett status                           # daemon status
+vett status                           # daemon status, build and review queues
+vett daemon restart                   # e.g. after installing a new vett
+vett daemon logs -f                   # follow the daemon log
 vett cost                             # what agent calls cost
 vett config list                      # every setting, its value and where it comes from
 ```
 
 Run `vett <command> --help` for all options.
+
+### Shell completions
+
+```sh
+vett completions bash > ~/.local/share/bash-completion/completions/vett
+vett completions zsh > "${fpath[1]}/_vett"
+vett completions fish > ~/.config/fish/completions/vett.fish
+```
 
 ## Review guides
 

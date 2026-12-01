@@ -254,7 +254,7 @@ pub struct SetupArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
-    /// Create a task: a branch `trd/<slug>` and a worktree for it
+    /// Create a task: a branch `vett/<slug>` and a worktree for it
     New(TaskNewArgs),
     /// List tasks, most urgent first, then most recently updated
     List {
