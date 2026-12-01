@@ -234,18 +234,55 @@ async fn cancel_stops_the_remote_process_group() {
         .trim()
         .parse()
         .unwrap();
+    assert!(
+        !live_group_members(pgid).is_empty(),
+        "the remote group {pgid} is running before the cancel"
+    );
     (started.build.cancel)();
     let outcome = tokio::time::timeout(Duration::from_secs(10), started.build.done)
         .await
         .expect("cancel ends the build");
     assert_eq!(outcome, BuildOutcome::Cancelled);
-    let alive = std::process::Command::new("kill")
-        .args(["-0", "--", &format!("-{pgid}")])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    assert!(!alive, "the remote group {pgid} is gone");
+    // The build ends when the group's leader does; its other members got the same signal but
+    // may take a moment to die, and are zombies until init reaps them. Wait for the group to
+    // have no live member rather than asserting the instant the outcome arrives.
+    let t0 = Instant::now();
+    loop {
+        let live = live_group_members(pgid);
+        if live.is_empty() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the remote group {pgid} still has live members: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The pids in process group `pgid` that are not zombies, from `/proc/*/stat`.
+fn live_group_members(pgid: i32) -> Vec<i32> {
+    let mut live = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        // Gone between listing and reading: not live.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parentheses.
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = rest.split(' ');
+        let state = fields.next();
+        let group = fields.nth(1).and_then(|g| g.parse::<i32>().ok());
+        if group == Some(pgid) && state != Some("Z") {
+            live.push(pid);
+        }
+    }
+    live
 }
 
 #[tokio::test]
