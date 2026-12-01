@@ -128,10 +128,13 @@ pub enum Action {
     RerunBuild {
         id: String,
     },
-    /// Start reviews of `prs` (one bulk call) at `effort`.
+    /// Start reviews of `prs` (one bulk call) at `effort`; `model` and `priority` (`None`:
+    /// the defaults) are kept by a retry.
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: String,
+        model: Option<String>,
+        priority: Option<String>,
     },
     CancelReview {
         id: String,
@@ -902,7 +905,12 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("queueing the build again…");
             vec![Effect::RerunBuild { id }]
         }
-        Action::StartReviews { prs, effort } => reviews::plan_start(app, prs, effort),
+        Action::StartReviews {
+            prs,
+            effort,
+            model,
+            priority,
+        } => reviews::plan_start(app, prs, effort, model, priority),
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
         Action::RememberGuide { project, choice } => {
             let mut effects = vec![Effect::RememberGuide { project, choice }];

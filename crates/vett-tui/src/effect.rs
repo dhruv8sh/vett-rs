@@ -23,6 +23,10 @@ pub enum Effect {
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: String,
+        /// `None`: the agent's default.
+        model: Option<String>,
+        /// `None`: normal.
+        priority: Option<String>,
         guides: BTreeMap<String, GuideSelectionDto>,
         /// Past `cost.daily_cap_usd` (the user confirmed after a refusal).
         force_over_cap: bool,

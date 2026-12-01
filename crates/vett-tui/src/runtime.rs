@@ -592,6 +592,8 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
         Effect::StartReviews {
             prs,
             effort,
+            model,
+            priority,
             guides,
             force_over_cap,
         } => {
@@ -599,6 +601,8 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             let request = StartReviewsRequest {
                 prs,
                 effort: Some(effort),
+                model,
+                priority,
                 guides,
                 force_over_cap,
                 ..StartReviewsRequest::default()
