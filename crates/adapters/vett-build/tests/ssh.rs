@@ -260,8 +260,8 @@ async fn cancel_stops_the_remote_process_group() {
     }
 }
 
-/// The pids in process group `pgid` that are not zombies, from `/proc/*/stat`.
-fn live_group_members(pgid: i32) -> Vec<i32> {
+/// The pids in process group `group_id` that are not zombies, from `/proc/*/stat`.
+fn live_group_members(group_id: i32) -> Vec<i32> {
     let mut live = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
@@ -278,7 +278,7 @@ fn live_group_members(pgid: i32) -> Vec<i32> {
         let mut fields = rest.split(' ');
         let state = fields.next();
         let group = fields.nth(1).and_then(|g| g.parse::<i32>().ok());
-        if group == Some(pgid) && state != Some("Z") {
+        if group == Some(group_id) && state != Some("Z") {
             live.push(pid);
         }
     }
