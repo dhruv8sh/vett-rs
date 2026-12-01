@@ -302,9 +302,12 @@ impl SshRemoteRunner {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
+        // No `--`: dash's `kill` (Debian's and Ubuntu's `sh`) reads every argument after the
+        // signal as a pid, so `--` is an "Illegal number" and nothing is signalled. A leading
+        // `-` after the signal is a process group in every shell.
         let kill = |signal: &str| {
             format!(
-                "p=$(cat {} 2>/dev/null) && kill -{signal} -- -\"$p\" 2>/dev/null; true",
+                "p=$(cat {} 2>/dev/null) && kill -{signal} -\"$p\" 2>/dev/null; true",
                 quote(pid_file)
             )
         };
