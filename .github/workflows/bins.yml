@@ -14,6 +14,8 @@ concurrency:
 jobs:
   binary:
     name: ${{ matrix.target }}
+    # A push already builds branches of this repository; pull requests only add forks.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -25,13 +27,11 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             musl: true
-          # Apple Silicon runner; the Intel binary is cross-compiled with Xcode's toolchain.
           - target: aarch64-apple-darwin
             runner: macos-latest
+          # Native Intel runners (a separate pool from the often-busy Apple Silicon one).
           - target: x86_64-apple-darwin
-            runner: macos-latest
-            # Runs under Rosetta 2 where the runner has it; skipped where it does not.
-            rosetta: true
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -47,11 +47,6 @@ jobs:
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/dist/vett
-          if [ "${{ matrix.rosetta }}" = true ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            echo "no Rosetta 2 on this runner; checking the binary's architecture only"
-            file "$bin" | tee /dev/stderr | grep -q x86_64
-            exit 0
-          fi
           "$bin" --version
           "$bin" completions bash > /dev/null
       - name: Static check
@@ -78,6 +73,7 @@ jobs:
 
   arch:
     name: archlinux package
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
