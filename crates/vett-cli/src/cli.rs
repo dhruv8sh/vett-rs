@@ -264,6 +264,13 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Print a task's worktree path, e.g. `cd (vett task path fix-login)`
+    Path {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Open an interactive Claude Code session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
     Launch(TaskLaunchArgs),

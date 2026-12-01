@@ -51,6 +51,17 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
                 .await?;
             output::task(ctx.json, &task);
         }
+        TaskCommand::Path { task, project } => {
+            let task: TaskDto = ctx
+                .client
+                .get_query(&routes::task(&task), &TaskQuery { project })
+                .await?;
+            if ctx.json {
+                output::print_json(&serde_json::json!({ "path": task.worktree }));
+            } else {
+                out!("{}", task.worktree);
+            }
+        }
         TaskCommand::Launch(args) => {
             let task: TaskDto = ctx
                 .client

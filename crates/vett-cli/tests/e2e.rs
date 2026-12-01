@@ -973,6 +973,19 @@ fn task_new_creates_branch_and_worktree() {
     let (code, shown) = env.json(&["task", "show", "fix-login"]);
     assert_eq!(code, 0);
     assert_eq!(shown["id"], task["id"]);
+
+    let (code, path) = env.json(&["task", "path", "fix-login"]);
+    assert_eq!(code, 0, "{path}");
+    assert_eq!(path["path"], shown["worktree"]);
+    let out = env
+        .vett()
+        .args(["task", "path", "fix-login"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim_end(),
+        shown["worktree"].as_str().unwrap()
+    );
 }
 
 #[test]
