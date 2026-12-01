@@ -104,7 +104,9 @@ pub async fn open(ctx: &Ctx, kind: ItemKindDto, args: ItemOpenArgs) -> CmdResult
         ItemKindDto::Issue => "issues",
     };
     let url = format!("https://github.com/{repo}/{path}/{number}");
-    open_or_print(ctx, args.item.project.as_deref(), &url, args.print).await
+    // The settings of the item's project (`apps.browser` may be set per project).
+    let project = args.item.project.clone().unwrap_or_else(|| repo.clone());
+    open_or_print(ctx, Some(&project), &url, args.print).await
 }
 
 /// Opens `url` with `apps.browser` (of `project`, else the global setting) unless `print`;

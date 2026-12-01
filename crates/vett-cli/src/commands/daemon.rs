@@ -138,9 +138,9 @@ async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResu
             "`--follow` prints lines as they come; it cannot be one JSON document",
         ));
     }
-    let text = match std::fs::read(&path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && follow => String::new(),
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && follow => Vec::new(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ErrorBody::new(
                 ErrorCode::NotFound,
@@ -155,6 +155,7 @@ async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResu
             )));
         }
     };
+    let text = String::from_utf8_lossy(&bytes);
     let tail = last_lines(&text, lines);
     if ctx.json {
         output::print_json(&serde_json::json!({
@@ -167,10 +168,13 @@ async fn logs(ctx: &Ctx, lines: usize, follow: bool, path_only: bool) -> CmdResu
     if !follow {
         return Ok(());
     }
-    let mut offset = text.len();
+    // In file bytes: the lossy text can be longer than the file.
+    let mut offset = bytes.len();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = &mut ctrl_c => return Ok(()),
             () = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
         let Ok(bytes) = std::fs::read(&path) else {

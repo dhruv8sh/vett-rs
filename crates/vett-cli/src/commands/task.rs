@@ -56,6 +56,16 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
                 .client
                 .get_query(&routes::task(&task), &TaskQuery { project })
                 .await?;
+            if !std::path::Path::new(&task.worktree).exists() {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "task {} has no worktree any more ({})",
+                        task.slug, task.worktree
+                    ),
+                )
+                .with_hint("its branch is kept; start a new task to work on it"));
+            }
             if ctx.json {
                 output::print_json(&serde_json::json!({ "path": task.worktree }));
             } else {
@@ -128,7 +138,7 @@ struct Pruned {
     task: String,
     project: String,
     worktree: String,
-    /// `removed`, `would_remove`, or `kept` (with `error`).
+    /// `removed`, `would_remove`, `kept` (local changes) or `error` (both with `error`).
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
@@ -167,11 +177,16 @@ async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -
                     },
                 )
                 .await;
-            match reply {
+            match reply.map_err(ErrorBody::from) {
                 Ok(_) => result.outcome = "removed",
-                Err(e) => {
+                // Local changes (and no --force): kept on purpose.
+                Err(e) if e.code == ErrorCode::Conflict => {
                     result.outcome = "kept";
-                    result.error = Some(e.into());
+                    result.error = Some(e);
+                }
+                Err(e) => {
+                    result.outcome = "error";
+                    result.error = Some(e);
                 }
             }
         }
@@ -186,8 +201,8 @@ async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -
             match r.outcome {
                 "removed" => out!("removed  {} ({})", r.worktree, r.task),
                 "would_remove" => out!("would remove  {} ({})", r.worktree, r.task),
-                _ => out!(
-                    "kept     {} ({}): {}",
+                outcome => out!(
+                    "{outcome:<8} {} ({}): {}",
                     r.worktree,
                     r.task,
                     r.error.as_ref().map_or("", |e| e.message.as_str())
@@ -198,8 +213,15 @@ async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -
             out!("Worktrees with local changes are kept; --force removes them too.");
         }
     }
-    // Already reported above (one JSON document): only the exit code says it.
-    if results.iter().any(|r| r.outcome == "kept") {
+    // Already reported above (one JSON document): only the exit code says it. Another
+    // error wins over a kept worktree.
+    if let Some(e) = results
+        .iter()
+        .filter(|r| r.outcome == "error")
+        .find_map(|r| r.error.as_ref())
+    {
+        output::set_exit_code(e.code.exit_code());
+    } else if results.iter().any(|r| r.outcome == "kept") {
         output::set_exit_code(ErrorCode::Conflict.exit_code());
     }
     Ok(())

@@ -37,14 +37,23 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             limit,
             project,
         } => {
-            let runs = ctx
+            // Resolved here: a path like `.` works, and an older daemon that ignores the
+            // filter is filtered after it.
+            let project = match project {
+                Some(selector) => Some(find_project(ctx, &selector).await?.id),
+                None => None,
+            };
+            let mut runs = ctx
                 .client
                 .reviews(&ReviewListParams {
                     state: (!state.is_empty()).then(|| state.join(",")),
                     limit,
-                    project,
+                    project: project.clone(),
                 })
                 .await?;
+            if let Some(id) = &project {
+                runs.retain(|r| &r.project_id == id);
+            }
             output::reviews(ctx.json, &runs, |_| false);
         }
         ReviewCommand::Show { review } => {
@@ -136,13 +145,14 @@ async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
         .with_hint(hint));
     }
     let args = ReviewStartArgs {
-        prs: vec![format!("{}#{}", old.repo, old.number)],
+        // By the run's project id: the repository may be registered as several projects.
+        prs: vec![old.number.to_string()],
         pending: false,
         older_than: None,
         effort: crate::cli::EffortArg::from_str(&old.effort, true).ok(),
         model: old.model,
         agent: None,
-        project: None,
+        project: Some(old.project_id),
         guide: None,
         no_guide: false,
         priority: crate::cli::PriorityArg::from_str(&old.priority, true).ok(),

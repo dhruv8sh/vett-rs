@@ -22,17 +22,26 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
     match command {
         BuildCommand::Run(args) => run_build(ctx, args).await,
         BuildCommand::List { all, project } => {
-            let builds: Vec<BuildDto> = ctx
+            // Resolved here: a path like `.` works, and an older daemon that ignores the
+            // filter is filtered after it.
+            let project = match project {
+                Some(selector) => Some(super::review::find_project(ctx, &selector).await?),
+                None => None,
+            };
+            let mut builds: Vec<BuildDto> = ctx
                 .client
                 .get_query(
                     routes::BUILDS,
                     &BuildListParams {
                         all,
-                        project,
+                        project: project.as_ref().map(|p| p.id.clone()),
                         ..Default::default()
                     },
                 )
                 .await?;
+            if let Some(p) = &project {
+                builds.retain(|b| b.project.as_deref() == Some(p.name.as_str()));
+            }
             output::builds(ctx.json, &builds);
             Ok(())
         }

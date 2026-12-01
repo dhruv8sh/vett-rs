@@ -1062,6 +1062,12 @@ fn task_prune_removes_worktrees_of_abandoned_tasks() {
     let (code, doc) = env.json(&["task", "prune", "--force"]);
     assert_eq!(code, 0, "{doc}");
     assert!(!dirty_wt.exists());
+    let (code, doc) = env.json(&["task", "path", "dirty"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &serde_json::json!("not_found")),
+        "{doc}"
+    );
     let (code, doc) = env.json(&["task", "prune"]);
     assert_eq!((code, doc["results"].as_array().unwrap().len()), (0, 0));
     // Branches are kept.

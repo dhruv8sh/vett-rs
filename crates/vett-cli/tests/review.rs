@@ -1707,7 +1707,7 @@ fn open_and_print_urls_of_prs_issues_and_reviews() {
 fn list_filters_by_project() {
     let f = fixture();
     f.json(&["review", "start", "acme/widget#7"]);
-    for selector in ["widget", "acme/widget"] {
+    for selector in ["widget", "acme/widget", "."] {
         let (code, runs) = f.json(&["review", "list", "--project", selector]);
         assert_eq!(code, 0, "{runs}");
         assert_eq!(runs.as_array().unwrap().len(), 1, "{selector}: {runs}");
