@@ -38,6 +38,7 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
         }
         BuildCommand::Log { build, follow } => log(ctx, &build, follow).await,
         BuildCommand::Rerun { build, detach } => rerun(ctx, &build, detach).await,
+        BuildCommand::Wait { build } => wait(ctx, &build).await,
         BuildCommand::Fetch {
             build,
             destination,
@@ -227,13 +228,23 @@ async fn submit(ctx: &Ctx, req: SubmitBuildReq, detach: bool) -> CmdResult {
         return Ok(());
     }
     match sigint.as_mut() {
-        Some(sigint) => wait_for_build(ctx, &job, sigint).await,
+        Some(sigint) => wait_for_build(ctx, &job, sigint, true).await,
         None => Ok(()),
     }
 }
 
-/// Streams the build's output until it ends, cancelling it on Ctrl-C, and reports the outcome.
-async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdResult {
+/// `vett build wait`: follows an existing build like `run` does; Ctrl-C stops waiting and
+/// leaves the build alone.
+async fn wait(ctx: &Ctx, build: &str) -> CmdResult {
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?;
+    let job: BuildDto = ctx.client.get(&routes::build(build)).await?;
+    wait_for_build(ctx, &job, &mut sigint, false).await
+}
+
+/// Streams the build's output until it ends and reports the outcome. On Ctrl-C, cancels it
+/// when `cancel`, else stops waiting at once.
+async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal, cancel: bool) -> CmdResult {
     let mut offset = 0;
     let mut said_waiting: Option<String> = None;
     let mut interrupted_at: Option<tokio::time::Instant> = None;
@@ -242,7 +253,7 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
         let chunk = tokio::select! {
             chunk = next_chunk(ctx, &job.id, offset) => chunk?,
             _ = sigint.recv() => {
-                on_ctrl_c(ctx, job, &mut interrupted_at).await?;
+                on_ctrl_c(ctx, job, &mut interrupted_at, cancel).await?;
                 continue;
             }
         };
@@ -271,7 +282,7 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}
                 _ = sigint.recv() => {
-                    on_ctrl_c(ctx, job, &mut interrupted_at).await?;
+                    on_ctrl_c(ctx, job, &mut interrupted_at, cancel).await?;
                 }
             }
         }
@@ -309,12 +320,27 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
     }
 }
 
-/// First Ctrl-C cancels the build; a second one stops waiting at once.
+/// First Ctrl-C cancels the build (when `cancel`); a second one, or the first without
+/// `cancel`, stops waiting at once.
 async fn on_ctrl_c(
     ctx: &Ctx,
     job: &BuildDto,
     interrupted_at: &mut Option<tokio::time::Instant>,
+    cancel: bool,
 ) -> Result<(), ErrorBody> {
+    if !cancel {
+        return Err(ErrorBody::new(
+            ErrorCode::Interrupted,
+            format!(
+                "stopped waiting for build {}; it keeps running",
+                job.short_id
+            ),
+        )
+        .with_hint(format!(
+            "wait again with `vett build wait {}`",
+            job.short_id
+        )));
+    }
     if interrupted_at.is_some() {
         return Err(ErrorBody::new(
             ErrorCode::Interrupted,

@@ -1244,6 +1244,28 @@ fn build_rerun_repeats_a_build() {
     assert_eq!(code, 3, "{none}");
 }
 
+/// `vett build wait` follows a detached build and exits with its outcome.
+#[test]
+fn build_wait_follows_a_detached_build() {
+    let env = Env::new();
+    env.vett().args(["project", "add"]).assert().success();
+    let (code, queued) = env.json(&["build", "run", "--detach", "--", "sleep 0.5; echo late"]);
+    assert_eq!(code, 0, "{queued}");
+    let id = queued["short_id"].as_str().unwrap();
+    let out = env.vett().args(["build", "wait", id]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "late\n");
+
+    let (_, failing) = env.json(&["build", "run", "--detach", "--", "sleep 0.5; exit 3"]);
+    let (code, doc) = env.json(&["build", "wait", failing["short_id"].as_str().unwrap()]);
+    assert_eq!(code, 10, "{doc}");
+    assert_eq!(doc["error"]["code"], "build_failed");
+    // Waiting on a finished build reports it at once.
+    let (code, done) = env.json(&["build", "wait", id]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["state"], "succeeded");
+}
+
 /// `vett build log --json` prints exactly one JSON document, with or without --follow.
 #[test]
 fn build_log_json_is_one_document() {

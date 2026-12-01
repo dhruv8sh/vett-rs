@@ -559,6 +559,11 @@ pub enum BuildCommand {
         #[arg(long, short = 'f')]
         follow: bool,
     },
+    /// Follow a build until it ends, exiting like `build run` (Ctrl-C stops waiting only)
+    Wait {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+    },
     /// Queue a build again: same command, directory, task, priority and target
     Rerun {
         /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
