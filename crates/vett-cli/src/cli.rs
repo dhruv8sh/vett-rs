@@ -530,6 +530,14 @@ pub enum BuildCommand {
         #[arg(long, short = 'f')]
         follow: bool,
     },
+    /// Queue a build again: same command, directory, task, priority and target
+    Rerun {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Queue the build and return without waiting
+        #[arg(long)]
+        detach: bool,
+    },
     /// Cancel a queued or running build
     Cancel {
         /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)

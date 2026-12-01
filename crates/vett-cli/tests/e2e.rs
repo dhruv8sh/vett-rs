@@ -1119,6 +1119,44 @@ fn build_run_streams_output_and_reports_failure() {
     assert_eq!(String::from_utf8(log.stdout).unwrap(), "failing\n");
 }
 
+/// `vett build rerun` queues the same command in the same place and reports like `build run`.
+#[test]
+fn build_rerun_repeats_a_build() {
+    let env = Env::new();
+    env.vett().args(["project", "add"]).assert().success();
+    let (code, first) = env.json(&["build", "run", "--", "echo again"]);
+    assert_eq!(code, 0, "{first}");
+    let id = first["short_id"].as_str().unwrap();
+
+    let (code, second) = env.json(&["build", "rerun", id]);
+    assert_eq!(code, 0, "{second}");
+    assert_ne!(second["id"], first["id"]);
+    for field in ["command", "cwd", "priority", "target", "project"] {
+        assert_eq!(second[field], first[field], "{field}: {second}");
+    }
+    let log = env
+        .vett()
+        .args(["build", "log", second["short_id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(log.stdout).unwrap(), "again\n");
+
+    let (code, failed) = env.json(&["build", "run", "--", "exit 4"]);
+    assert_eq!(code, 10, "{failed}");
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    let failed_id = all[0]["short_id"].as_str().unwrap().to_string();
+    let (code, again) = env.json(&["build", "rerun", &failed_id]);
+    assert_eq!(code, 10, "{again}");
+    assert_eq!(again["error"]["code"], "build_failed");
+
+    let (code, queued) = env.json(&["build", "rerun", "--detach", id]);
+    assert_eq!(code, 0, "{queued}");
+    assert!(queued["state"].is_string(), "{queued}");
+
+    let (code, missing) = env.json(&["build", "rerun", "nope-nope"]);
+    assert_ne!(code, 0, "{missing}");
+}
+
 /// `vett build log --json` prints exactly one JSON document, with or without --follow.
 #[test]
 fn build_log_json_is_one_document() {

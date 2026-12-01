@@ -36,6 +36,7 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             Ok(())
         }
         BuildCommand::Log { build, follow } => log(ctx, &build, follow).await,
+        BuildCommand::Rerun { build, detach } => rerun(ctx, &build, detach).await,
         BuildCommand::Fetch {
             build,
             destination,
@@ -148,10 +149,61 @@ async fn log(ctx: &Ctx, build: &str, follow: bool) -> CmdResult {
 }
 
 async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
+    let session = session();
+    let priority = args
+        .priority
+        .map_or_else(|| default_priority(session.as_deref()), |p| p.as_str());
+    let req = SubmitBuildReq {
+        command: shell_join(&args.command),
+        cwd: cwd()?.display().to_string(),
+        priority: Some(priority.to_string()),
+        task: None,
+        requested_by: session.map(|s| format!("agent:{s}")),
+        remote: args.remote,
+        local: args.local,
+    };
+    submit(ctx, req, args.detach).await
+}
+
+/// `vett build rerun`: the same command, directory, task, priority and target as `build`.
+async fn rerun(ctx: &Ctx, build: &str, detach: bool) -> CmdResult {
+    let old: BuildDto = ctx.client.get(&routes::build(build)).await?;
+    let (remote, local) = match old.target.strip_prefix("remote:") {
+        Some(name) => (Some(name.to_string()), false),
+        None => (None, true),
+    };
+    let req = SubmitBuildReq {
+        command: old.command,
+        cwd: old.cwd,
+        priority: Some(old.priority),
+        task: old.task,
+        requested_by: session().map(|s| format!("agent:{s}")),
+        remote,
+        local,
+    };
+    submit(ctx, req, detach).await
+}
+
+fn session() -> Option<String> {
+    std::env::var("VETT_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn default_priority(session: Option<&str>) -> &'static str {
+    if session.is_some() {
+        "workflow"
+    } else {
+        "interactive"
+    }
+}
+
+/// Queues `req`, then (unless `detach`) streams it until it ends.
+async fn submit(ctx: &Ctx, req: SubmitBuildReq, detach: bool) -> CmdResult {
     // Listening starts here, before the build exists: a SIGINT at any later point is queued
     // and handled, never left to the default handler that would kill `vett` and leave the
     // build running in the daemon. With --detach nothing waits, so the default applies.
-    let mut sigint = if args.detach {
+    let mut sigint = if detach {
         None
     } else {
         Some(
@@ -159,36 +211,8 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
                 .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?,
         )
     };
-
-    let session = std::env::var("VETT_SESSION_ID")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let priority = args.priority.map_or_else(
-        || {
-            if session.is_some() {
-                "workflow"
-            } else {
-                "interactive"
-            }
-        },
-        |p| p.as_str(),
-    );
-    let job: BuildDto = ctx
-        .client
-        .post(
-            routes::BUILDS,
-            &SubmitBuildReq {
-                command: shell_join(&args.command),
-                cwd: cwd()?.display().to_string(),
-                priority: Some(priority.to_string()),
-                task: None,
-                requested_by: session.map(|s| format!("agent:{s}")),
-                remote: args.remote,
-                local: args.local,
-            },
-        )
-        .await?;
-    if args.detach {
+    let job: BuildDto = ctx.client.post(routes::BUILDS, &req).await?;
+    if detach {
         if ctx.json {
             output::print_json(&job);
         } else {
