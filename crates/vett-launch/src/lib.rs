@@ -331,7 +331,19 @@ mod tests {
             program: fake,
         };
         let p = plan(&r, &t, &dir.path().join("launchers"));
-        spawn(&p).unwrap();
+        // Another test thread forking while the fake was open for writing leaves its child
+        // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly.
+        for attempt in 0.. {
+            match spawn(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => {
+                    other.unwrap();
+                    break;
+                }
+            }
+        }
         let script = p.script.unwrap();
         let mode = std::fs::metadata(&script.path).unwrap().permissions();
         assert_eq!(
