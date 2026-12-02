@@ -502,7 +502,7 @@ mod milestones_and_labels {
     use vett_forge_gh::args::{
         LINKED_PRS_QUERY, PROJECT_ITEMS_BATCH, edit_labels_args, issue_args, labels_args,
         milestone_items_args, milestone_linked_prs_args, milestones_args, project_items_args,
-        project_items_query, set_milestone_args,
+        project_items_query, set_milestone_args, set_pr_draft_args,
     };
     use vett_forge_gh::parse::{
         parse_issue, parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
@@ -602,6 +602,18 @@ mod milestones_and_labels {
                 "--limit",
                 "500",
             ]
+        );
+    }
+
+    #[test]
+    fn pr_ready_and_back_to_draft() {
+        assert_eq!(
+            set_pr_draft_args(&repo(), 7, false),
+            ["pr", "ready", "7", "--repo", "acme/widget"]
+        );
+        assert_eq!(
+            set_pr_draft_args(&repo(), 7, true),
+            ["pr", "ready", "7", "--repo", "acme/widget", "--undo"]
         );
     }
 

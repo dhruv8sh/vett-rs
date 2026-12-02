@@ -16,6 +16,10 @@ use vett_core::build::{BuildOutcome, StartedBuild};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::ports::BuildRunner;
 
+mod ssh;
+
+pub use ssh::{SshHost, SshRemoteRunner};
+
 /// How long a cancelled build gets after SIGTERM before its group is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
@@ -28,7 +32,7 @@ impl LocalRunner {
     }
 }
 
-fn signal_group(pgid: Option<Pid>, signal: Signal) {
+pub(crate) fn signal_group(pgid: Option<Pid>, signal: Signal) {
     if let Some(pgid) = pgid {
         // The group may already be gone; nothing to do then.
         let _ = kill_process_group(pgid, signal);

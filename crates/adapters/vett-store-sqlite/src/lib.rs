@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use vett_core::Timestamp;
-use vett_core::build::{BuildJob, BuildPriority, BuildState};
+use vett_core::build::{BuildJob, BuildPriority, BuildState, BuildTarget};
 use vett_core::cost::{AgentUsage, CostEntry};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
@@ -162,6 +162,12 @@ CREATE TABLE cost_entries (
 CREATE INDEX cost_entries_by_ts ON cost_entries (ts);
 ALTER TABLE reviews ADD COLUMN cost_micros INTEGER;
 ALTER TABLE reviews ADD COLUMN force_over_cap INTEGER NOT NULL DEFAULT 0;
+",
+    // Where a build runs; older builds were all local.
+    r"
+ALTER TABLE builds ADD COLUMN target TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE builds ADD COLUMN remote_source TEXT;
+ALTER TABLE builds ADD COLUMN fallback TEXT;
 ",
 ];
 
@@ -689,7 +695,7 @@ impl TaskStore for SqliteStore {
 
 const BUILD_COLUMNS: &str = "id, project_id, task_id, command, cwd, priority, state, \
                              requested_by, queued_at, started_at, finished_at, exit_code, \
-                             reason, log";
+                             reason, log, target, remote_source, fallback";
 
 /// Fixed-width (nine fractional digits) so the text sorts like the instant it names.
 fn build_ts(t: Timestamp) -> String {
@@ -725,6 +731,9 @@ fn build_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BuildJob, PortE
     let exit_code: Option<i32> = row.get(11)?;
     let reason: Option<String> = row.get(12)?;
     let log: String = row.get(13)?;
+    let target: String = row.get(14)?;
+    let remote_source: Option<String> = row.get(15)?;
+    let fallback: Option<String> = row.get(16)?;
     Ok((|| {
         Ok(BuildJob {
             id: id.parse::<BuildJobId>().map_err(corrupt)?,
@@ -747,6 +756,10 @@ fn build_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BuildJob, PortE
             exit_code,
             reason,
             log: PathBuf::from(log),
+            target: BuildTarget::parse(&target)
+                .ok_or_else(|| corrupt(format!("build target {target}")))?,
+            remote_source,
+            fallback,
         })
     })())
 }
@@ -759,7 +772,7 @@ impl BuildStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO builds ({BUILD_COLUMNS}) VALUES \
-                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
                 ),
                 params![
                     j.id.to_string(),
@@ -776,6 +789,9 @@ impl BuildStore for SqliteStore {
                     j.exit_code,
                     j.reason,
                     path_text(&j.log, "log")?,
+                    j.target.to_string(),
+                    j.remote_source,
+                    j.fallback,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -789,7 +805,8 @@ impl BuildStore for SqliteStore {
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE builds SET priority = ?2, state = ?3, started_at = ?4, \
-                 finished_at = ?5, exit_code = ?6, reason = ?7 WHERE id = ?1",
+                 finished_at = ?5, exit_code = ?6, reason = ?7, remote_source = ?8, \
+                 fallback = ?9 WHERE id = ?1",
                 params![
                     j.id.to_string(),
                     j.priority.as_str(),
@@ -798,6 +815,8 @@ impl BuildStore for SqliteStore {
                     j.finished_at.map(build_ts),
                     j.exit_code,
                     j.reason,
+                    j.remote_source,
+                    j.fallback,
                 ],
             )
             .map_err(|e| sql_err(&e))?

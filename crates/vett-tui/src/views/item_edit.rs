@@ -228,6 +228,9 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
         ItemChangeDto::Milestone { milestone } => {
             format!("milestone → {}", milestone.as_deref().unwrap_or("none"))
         }
+        ItemChangeDto::Draft { draft } => {
+            if *draft { "draft" } else { "ready for review" }.to_string()
+        }
         ItemChangeDto::Labels { add, remove } => {
             let parts: Vec<String> = add
                 .iter()

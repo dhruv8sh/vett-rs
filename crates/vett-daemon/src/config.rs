@@ -24,6 +24,63 @@ pub struct Config {
     /// Per repository (`"owner/name"`) settings.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, RepoConfig>,
+    /// `[remote.NAME]`: machines builds can run on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<String, RemoteConfig>,
+}
+
+/// `[remote.NAME]`: a machine builds can run on (`vett build run --remote NAME`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteConfig {
+    /// Only `ssh` exists.
+    #[serde(default = "default_remote_kind")]
+    pub kind: String,
+    /// What `ssh` connects to: `user@host` or an alias from `~/.ssh/config`.
+    pub host: String,
+    /// Absolute directory on the host builds are staged under (not `/`).
+    pub root: String,
+    /// Builds running there at once; at least 1.
+    #[serde(default = "default_remote_max")]
+    pub max_concurrent: usize,
+    /// Run the command under `mise exec --`.
+    #[serde(default)]
+    pub use_mise: bool,
+    /// Run locally when the build cannot be started there (never after it started).
+    #[serde(default)]
+    pub fallback_local: bool,
+    /// rsync `--exclude` patterns, relative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excludes: Vec<String>,
+}
+
+fn default_remote_kind() -> String {
+    "ssh".to_string()
+}
+
+fn default_remote_max() -> usize {
+    1
+}
+
+impl RemoteConfig {
+    /// The SSH adapter's settings; its control sockets go in `control_dir`.
+    pub fn ssh_host(&self, name: &str, control_dir: &Path) -> vett_build::SshHost {
+        let mut host =
+            vett_build::SshHost::new(name, self.host.clone(), self.root.clone(), control_dir);
+        host.use_mise = self.use_mise;
+        host.excludes.clone_from(&self.excludes);
+        host
+    }
+}
+
+/// `[projects."owner/name".builds]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepoBuildsConfig {
+    /// The remote this repository's builds run on unless `--local` or `--remote` says
+    /// otherwise; overrides `[builds] default_remote`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_remote: Option<String>,
 }
 
 /// `[projects."owner/name"]`: settings of one GitHub repository.
@@ -34,6 +91,12 @@ pub struct RepoConfig {
     /// issue or PR is on several projects. Default: the first project that has a Status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub builds: RepoBuildsConfig,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 impl Config {
@@ -55,6 +118,50 @@ impl Config {
             );
         }
         layer
+    }
+
+    /// Checks every `[remote.NAME]` and that each `default_remote` names one.
+    pub fn check_remotes(&self) -> Result<(), ConfigError> {
+        for (name, remote) in &self.remote {
+            vett_core::build::validate_remote_name(name)
+                .map_err(|e| ConfigError(format!("remote.{name}: {e}")))?;
+            if remote.kind != "ssh" {
+                return Err(ConfigError(format!(
+                    "remote.{name}: unknown kind `{}`; only \"ssh\" exists",
+                    remote.kind
+                )));
+            }
+            if remote.max_concurrent == 0 {
+                return Err(ConfigError(format!(
+                    "remote.{name}: max_concurrent must be at least 1"
+                )));
+            }
+            remote
+                .ssh_host(name, Path::new("/"))
+                .validate()
+                .map_err(|e| ConfigError(e.message))?;
+        }
+        let known = |key: &str, name: &Option<String>| match name {
+            Some(n) if !self.remote.contains_key(n) => Err(ConfigError(format!(
+                "{key} `{n}` is not a configured [remote.{n}]"
+            ))),
+            _ => Ok(()),
+        };
+        known("builds.default_remote", &self.builds.default_remote)?;
+        for (repo, cfg) in &self.projects {
+            known(
+                &format!("projects.\"{repo}\".builds.default_remote"),
+                &cfg.builds.default_remote,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The remote a repository's builds use by default: its own, else the global one.
+    pub fn default_remote(&self, repo: Option<&str>) -> Option<String> {
+        repo.and_then(|r| self.projects.get(r))
+            .and_then(|c| c.builds.default_remote.clone())
+            .or_else(|| self.builds.default_remote.clone())
     }
 
     /// The configured board of each repository. Fails on a key that is not `owner/name`.
@@ -121,6 +228,9 @@ pub struct BuildsConfig {
     pub min_free_mem: String,
     /// How long a stopping daemon lets running builds finish before cancelling them.
     pub stop_grace_secs: u64,
+    /// The `[remote.NAME]` builds inside a registered project run on by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_remote: Option<String>,
 }
 
 impl Default for BuildsConfig {
@@ -130,6 +240,7 @@ impl Default for BuildsConfig {
             max_load_factor: 0.8,
             min_free_mem: "2GiB".to_string(),
             stop_grace_secs: 30,
+            default_remote: None,
         }
     }
 }
@@ -240,6 +351,8 @@ impl Config {
                     .limits(1)
                     .with_context(|| format!("invalid config file {}", path.display()))?;
                 cfg.board_prefs()
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                cfg.check_remotes()
                     .with_context(|| format!("invalid config file {}", path.display()))?;
                 Ok(cfg)
             }
@@ -408,5 +521,100 @@ mod tests {
         std::fs::write(&path, "[builds]\nmin_free_mem = \"2 gigs\"\n").unwrap();
         let err = Config::load(&path).unwrap_err();
         assert!(format!("{err:#}").contains("min_free_mem"), "{err:#}");
+    }
+
+    fn load_text(text: &str) -> anyhow::Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load(&path)
+    }
+
+    #[test]
+    fn remotes_parse_with_defaults_and_round_trip() {
+        let cfg = load_text(
+            r#"
+[builds]
+default_remote = "buildbox"
+
+[remote.buildbox]
+host = "builder@buildbox"
+root = "/var/tmp/vett-builds"
+max_concurrent = 4
+use_mise = true
+excludes = ["target/"]
+
+[remote.spare]
+kind = "ssh"
+host = "spare"
+root = "/srv/builds"
+fallback_local = true
+
+[projects."octo/widget".builds]
+default_remote = "spare"
+"#,
+        )
+        .unwrap();
+        let bb = &cfg.remote["buildbox"];
+        assert_eq!(
+            (bb.max_concurrent, bb.use_mise, bb.fallback_local),
+            (4, true, false)
+        );
+        assert_eq!(cfg.remote["spare"].max_concurrent, 1);
+        assert_eq!(
+            cfg.default_remote(Some("octo/widget")).as_deref(),
+            Some("spare")
+        );
+        assert_eq!(
+            cfg.default_remote(Some("octo/other")).as_deref(),
+            Some("buildbox")
+        );
+        assert_eq!(cfg.default_remote(None).as_deref(), Some("buildbox"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn bad_remotes_fail_load() {
+        let ok = "host = \"h\"\nroot = \"/srv/b\"\n";
+        for (text, needle) in [
+            (format!("[remote.\"bad name\"]\n{ok}"), "bad name"),
+            (
+                format!("[remote.b]\nkind = \"docker\"\n{ok}"),
+                "unknown kind",
+            ),
+            (
+                format!("[remote.b]\n{ok}max_concurrent = 0\n"),
+                "max_concurrent",
+            ),
+            (
+                "[remote.b]\nhost = \"h\"\nroot = \"/\"\n".to_string(),
+                "root",
+            ),
+            (
+                "[remote.b]\nhost = \"h\"\nroot = \"rel\"\n".to_string(),
+                "root",
+            ),
+            (
+                "[remote.b]\nhost = \"-oProxyCommand=x\"\nroot = \"/srv\"\n".to_string(),
+                "host",
+            ),
+            (
+                format!("[remote.b]\n{ok}excludes = [\"../x\"]\n"),
+                "exclude",
+            ),
+            (format!("[remote.b]\n{ok}password = \"x\"\n"), "password"),
+            ("[builds]\ndefault_remote = \"nope\"\n".to_string(), "nope"),
+            (
+                "[projects.\"o/r\".builds]\ndefault_remote = \"nope\"\n".to_string(),
+                "nope",
+            ),
+        ] {
+            let err = load_text(&text).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{text}: {err:#}");
+        }
     }
 }

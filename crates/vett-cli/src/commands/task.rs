@@ -51,6 +51,27 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
                 .await?;
             output::task(ctx.json, &task);
         }
+        TaskCommand::Path { task, project } => {
+            let task: TaskDto = ctx
+                .client
+                .get_query(&routes::task(&task), &TaskQuery { project })
+                .await?;
+            if !std::path::Path::new(&task.worktree).exists() {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "task {} has no worktree any more ({})",
+                        task.slug, task.worktree
+                    ),
+                )
+                .with_hint("its branch is kept; start a new task to work on it"));
+            }
+            if ctx.json {
+                output::print_json(&serde_json::json!({ "path": task.worktree }));
+            } else {
+                out!("{}", task.worktree);
+            }
+        }
         TaskCommand::Launch(args) => {
             let task: TaskDto = ctx
                 .client
@@ -63,36 +84,145 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
                 .await?;
             super::launch::run(ctx, &task, args.project, args.opts).await?;
         }
+        TaskCommand::Prune {
+            project,
+            force,
+            dry_run,
+        } => prune(ctx, project, force, dry_run).await?,
         TaskCommand::Abandon {
             task,
             project,
             remove_worktree,
             force,
-        } => {
-            let task: TaskDto = ctx
+        } => abandon(ctx, &task, project, remove_worktree, force).await?,
+    }
+    Ok(())
+}
+
+async fn abandon(
+    ctx: &Ctx,
+    task: &str,
+    project: Option<String>,
+    remove_worktree: bool,
+    force: bool,
+) -> CmdResult {
+    let task: TaskDto = ctx
+        .client
+        .post_query(
+            &routes::task_abandon(task),
+            &TaskQuery { project },
+            &AbandonTaskReq {
+                remove_worktree,
+                force,
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&task);
+    } else if remove_worktree {
+        out!(
+            "Abandoned {}; removed {} (branch {} kept)",
+            task.slug,
+            task.worktree,
+            task.branch
+        );
+    } else {
+        out!("Abandoned {} (worktree and branch kept)", task.slug);
+    }
+    Ok(())
+}
+
+/// One task's outcome in `vett task prune`.
+#[derive(serde::Serialize)]
+struct Pruned {
+    task: String,
+    project: String,
+    worktree: String,
+    /// `removed`, `would_remove`, `kept` (local changes) or `error` (both with `error`).
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+}
+
+/// Removes the worktree of every abandoned task that still has one. A worktree with local
+/// changes is kept unless `force`; the others are still removed.
+async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -> CmdResult {
+    let tasks: Vec<TaskDto> = ctx
+        .client
+        .get_query(routes::TASKS, &TaskQuery { project })
+        .await?;
+    let mut results = Vec::new();
+    for task in tasks
+        .into_iter()
+        .filter(|t| t.status == "abandoned" && std::path::Path::new(&t.worktree).exists())
+    {
+        let mut result = Pruned {
+            task: task.slug.clone(),
+            project: task.project.clone(),
+            worktree: task.worktree.clone(),
+            outcome: "would_remove",
+            error: None,
+        };
+        if !dry_run {
+            let reply: Result<TaskDto, _> = ctx
                 .client
                 .post_query(
-                    &routes::task_abandon(&task),
-                    &TaskQuery { project },
+                    &routes::task_abandon(&task.id),
+                    &TaskQuery {
+                        project: Some(task.project_id.clone()),
+                    },
                     &AbandonTaskReq {
-                        remove_worktree,
+                        remove_worktree: true,
                         force,
                     },
                 )
-                .await?;
-            if ctx.json {
-                output::print_json(&task);
-            } else if remove_worktree {
-                out!(
-                    "Abandoned {}; removed {} (branch {} kept)",
-                    task.slug,
-                    task.worktree,
-                    task.branch
-                );
-            } else {
-                out!("Abandoned {} (worktree and branch kept)", task.slug);
+                .await;
+            match reply.map_err(ErrorBody::from) {
+                Ok(_) => result.outcome = "removed",
+                // Local changes (and no --force): kept on purpose.
+                Err(e) if e.code == ErrorCode::Conflict => {
+                    result.outcome = "kept";
+                    result.error = Some(e);
+                }
+                Err(e) => {
+                    result.outcome = "error";
+                    result.error = Some(e);
+                }
             }
         }
+        results.push(result);
+    }
+    if ctx.json {
+        output::print_json(&serde_json::json!({ "results": results }));
+    } else if results.is_empty() {
+        out!("No abandoned task has a worktree left.");
+    } else {
+        for r in &results {
+            match r.outcome {
+                "removed" => out!("removed  {} ({})", r.worktree, r.task),
+                "would_remove" => out!("would remove  {} ({})", r.worktree, r.task),
+                outcome => out!(
+                    "{outcome:<8} {} ({}): {}",
+                    r.worktree,
+                    r.task,
+                    r.error.as_ref().map_or("", |e| e.message.as_str())
+                ),
+            }
+        }
+        if results.iter().any(|r| r.outcome == "kept") && !force {
+            out!("Worktrees with local changes are kept; --force removes them too.");
+        }
+    }
+    // Already reported above (one JSON document): only the exit code says it. Another
+    // error wins over a kept worktree.
+    if let Some(e) = results
+        .iter()
+        .filter(|r| r.outcome == "error")
+        .find_map(|r| r.error.as_ref())
+    {
+        output::set_exit_code(e.code.exit_code());
+    } else if results.iter().any(|r| r.outcome == "kept") {
+        output::set_exit_code(ErrorCode::Conflict.exit_code());
     }
     Ok(())
 }

@@ -6,11 +6,13 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use vett_api::{
-    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, SubmitBuildReq,
+    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, FetchBuildDto,
+    FetchBuildReq, SubmitBuildReq,
 };
-use vett_core::build::{BuildJob, BuildPriority, BuildState};
+use vett_core::build::{BuildJob, BuildPriority, BuildState, BuildTarget};
 use vett_core::ids::{ProjectId, TaskId};
-use vett_core::services::builds::NewBuild;
+use vett_core::project::Project;
+use vett_core::services::builds::{NewBuild, StagePlan};
 use vett_core::task::{Task, TaskStatus};
 
 use crate::convert;
@@ -32,7 +34,17 @@ pub async fn list(
     } else {
         &[BuildState::Queued, BuildState::Running]
     };
-    let jobs = s.builds.list(states, q.limit.clamp(1, 500)).await?;
+    let limit = q.limit.clamp(1, 500);
+    let jobs = match q.project.as_deref() {
+        None => s.builds.list(states, limit).await?,
+        Some(selector) => {
+            let project = super::reviews::find_project(&s, selector).await?.id;
+            let mut jobs = s.builds.list(states, 500).await?;
+            jobs.retain(|j| j.project == Some(project));
+            jobs.truncate(limit as usize);
+            jobs
+        }
+    };
     dtos(&s, &jobs).await.map(Json)
 }
 
@@ -55,6 +67,9 @@ pub async fn submit(
             ))
         })?,
     };
+    if req.local && req.remote.is_some() {
+        return Err(ApiError::usage("`local` and `remote` cannot both be set"));
+    }
     let task = match req.task.as_deref() {
         None => task_owning(&s, &cwd).await?,
         Some(t) => {
@@ -66,17 +81,31 @@ pub async fn submit(
     };
     // The task's project, else the registered project containing `cwd`. Never registers one:
     // a build outside any project is fine, it just has none.
-    let project = match &task {
-        Some(t) => Some(t.project),
-        None => s
-            .projects
-            .list()
-            .await?
-            .into_iter()
+    let projects = s.projects.list().await?;
+    let project: Option<&Project> = match &task {
+        Some(t) => projects.iter().find(|p| p.id == t.project),
+        None => projects
+            .iter()
             .filter(|p| cwd.starts_with(&p.root))
-            .max_by_key(|p| p.root.components().count())
-            .map(|p| p.id),
+            .max_by_key(|p| p.root.components().count()),
     };
+    let target = build_target(&s, &req, project)?;
+    // A remote build copies the task's worktree, else the project's clone; never anything
+    // outside a registered project.
+    let (cwd, stage) = match (&target, project) {
+        (BuildTarget::Remote { .. }, Some(p)) => {
+            let root = task.as_ref().map_or(&p.root, |t| &t.worktree);
+            let source_root = canonical(root).await;
+            let cwd = canonical(&cwd).await;
+            let plan = StagePlan {
+                project: p.name.clone(),
+                source_root,
+            };
+            (cwd, Some(plan))
+        }
+        _ => (cwd, None),
+    };
+    let project = project.map(|p| p.id);
     let requested_by = req.requested_by.unwrap_or_else(|| {
         s.config
             .read()
@@ -93,10 +122,38 @@ pub async fn submit(
             cwd,
             priority,
             requested_by,
+            target,
+            stage,
         })
         .await?;
     s.pump_builds();
     one(&s, &job).await.map(Json)
+}
+
+/// `local`, else `remote`, else the project's default remote, else local. A default applies
+/// only inside a registered project: it names a remote for that project's builds.
+fn build_target(
+    s: &AppState,
+    req: &SubmitBuildReq,
+    project: Option<&Project>,
+) -> Result<BuildTarget, ApiError> {
+    if req.local {
+        return Ok(BuildTarget::Local);
+    }
+    let name = match (&req.remote, project) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(p)) => s
+            .config
+            .read()
+            .ok()
+            .and_then(|c| c.default_remote(Some(&p.repo.to_string()))),
+        (None, None) => None,
+    };
+    match name {
+        None => Ok(BuildTarget::Local),
+        Some(name) => BuildTarget::parse(&format!("remote:{name}"))
+            .ok_or_else(|| ApiError::invalid(format!("`{name}` is not a valid remote name"))),
+    }
 }
 
 /// The active (not abandoned) task whose worktree is `cwd` or contains it. Both sides are
@@ -140,6 +197,21 @@ pub async fn cancel(
     let reason = req.reason.unwrap_or_else(|| "cancelled".to_string());
     let job = s.builds.cancel(job.id, reason).await?;
     one(&s, &job).await.map(Json)
+}
+
+pub async fn fetch(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiJson(req): ApiJson<FetchBuildReq>,
+) -> Result<Json<FetchBuildDto>, ApiError> {
+    let job = s.builds.resolve(&key).await?;
+    let destination = PathBuf::from(&req.destination);
+    let (job, paths) = s.builds.fetch(job.id, &destination, &req.paths).await?;
+    Ok(Json(FetchBuildDto {
+        build: one(&s, &job).await?,
+        destination: req.destination,
+        paths: paths.iter().map(|p| p.display().to_string()).collect(),
+    }))
 }
 
 pub async fn log(

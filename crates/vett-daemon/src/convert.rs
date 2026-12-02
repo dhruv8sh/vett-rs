@@ -143,6 +143,7 @@ pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
         number: u.number,
         change: match u.change {
             ItemChange::Milestone(milestone) => ItemChangeDto::Milestone { milestone },
+            ItemChange::Draft(draft) => ItemChangeDto::Draft { draft },
             ItemChange::Labels(edit) => ItemChangeDto::Labels {
                 add: edit.add,
                 remove: edit.remove,
@@ -253,6 +254,9 @@ pub fn build(
         waiting: (j.state == vett_core::build::BuildState::Queued)
             .then(|| waiting.map(str::to_string))
             .flatten(),
+        target: j.target.to_string(),
+        ran_on: j.ran_on().to_string(),
+        fallback: j.fallback.clone(),
     }
 }
 

@@ -505,6 +505,8 @@ None of the built-ins defines a `notify` hook.
 
 ## 13. Remote builds
 
+**Implemented** as designed in `2026-11-28-vett-remote-builds-design.md`, which supersedes the sketch below where they differ (`--remote NAME | --local`, `vett build fetch BUILD --destination DIR PATH...`, `[remote.NAME] kind = "ssh"`).
+
 - **Config:**
 
 ```toml

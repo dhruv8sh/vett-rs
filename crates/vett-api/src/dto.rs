@@ -40,6 +40,18 @@ pub struct StatusDto {
     /// Whether the daemon keeps the machine awake (`power.keep_awake`).
     #[serde(default)]
     pub keep_awake: KeepAwakeDto,
+    /// Each configured `[remote.NAME]` build host, by name.
+    #[serde(default)]
+    pub remotes: Vec<RemoteStatusDto>,
+}
+
+/// A remote build host's load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStatusDto {
+    pub name: String,
+    pub running: usize,
+    pub queued: usize,
+    pub max_concurrent: usize,
 }
 
 /// `power.keep_awake` and what it does right now. Also the payload of `power.keep_awake`
@@ -400,6 +412,19 @@ pub struct BuildDto {
     pub log: String,
     /// Why a queued build is not running yet.
     pub waiting: Option<String>,
+    /// Where it was asked to run: `local` or `remote:<name>`.
+    #[serde(default = "local_target")]
+    pub target: String,
+    /// Where it runs: `target`, or `local` when a remote build fell back.
+    #[serde(default = "local_target")]
+    pub ran_on: String,
+    /// Why a remote build ran locally instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+fn local_target() -> String {
+    "local".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +440,46 @@ pub struct SubmitBuildReq {
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// Run on this `[remote.NAME]` instead of the project's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Run locally even when the project has a default remote. Not with `remote`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+}
+
+impl SubmitBuildReq {
+    /// The request that queues `build` again: same command, directory, task, priority and
+    /// target (a build asked to run locally stays local).
+    pub fn again(build: &BuildDto, requested_by: Option<String>) -> Self {
+        let remote = build.target.strip_prefix("remote:").map(str::to_string);
+        Self {
+            command: build.command.clone(),
+            cwd: build.cwd.clone(),
+            priority: Some(build.priority.clone()),
+            task: build.task.clone(),
+            requested_by,
+            local: remote.is_none(),
+            remote,
+        }
+    }
+}
+
+/// `POST /v1/builds/{key}/fetch`: copy files from a remote build's source tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchBuildReq {
+    /// An existing absolute local directory.
+    pub destination: String,
+    /// Relative to the build's source tree; their layout is kept below `destination`.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchBuildDto {
+    pub build: BuildDto,
+    pub destination: String,
+    /// The fetched paths, normalized.
+    pub paths: Vec<String>,
 }
 
 fn default_build_limit() -> u32 {
@@ -428,6 +493,9 @@ pub struct BuildListParams {
     pub all: bool,
     #[serde(default = "default_build_limit")]
     pub limit: u32,
+    /// Only this project's builds (name, id, root path or `owner/repo`), among the 500 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Default for BuildListParams {
@@ -435,6 +503,7 @@ impl Default for BuildListParams {
         Self {
             all: false,
             limit: default_build_limit(),
+            project: None,
         }
     }
 }
@@ -776,6 +845,9 @@ pub struct ReviewListParams {
     /// Newest first; clamped to 1..=500.
     #[serde(default = "default_review_limit")]
     pub limit: u32,
+    /// Only this project (name, id, root path or `owner/repo`), among the 500 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Default for ReviewListParams {
@@ -783,6 +855,7 @@ impl Default for ReviewListParams {
         Self {
             state: None,
             limit: default_review_limit(),
+            project: None,
         }
     }
 }
@@ -923,6 +996,13 @@ pub struct SetMilestoneReq {
     pub milestone: Option<String>,
 }
 
+/// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/draft`: `true` marks the pull request
+/// a draft, `false` ready for review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDraftReq {
+    pub draft: bool,
+}
+
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
 /// and to remove (at least one; no name twice).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,6 +1024,9 @@ pub enum ItemChangeDto {
     Labels {
         add: Vec<String>,
         remove: Vec<String>,
+    },
+    Draft {
+        draft: bool,
     },
 }
 

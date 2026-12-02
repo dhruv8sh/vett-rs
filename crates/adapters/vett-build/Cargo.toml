@@ -8,13 +8,16 @@ publish.workspace = true
 
 [dependencies]
 vett-core.workspace = true
+vett-proc.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 rustix.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

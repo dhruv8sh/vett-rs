@@ -2,8 +2,8 @@
 
 use vett_api::{
     EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto, ItemUpdateDto, LabelDto,
-    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetMilestoneReq,
-    routes,
+    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
+    SetMilestoneReq, routes,
 };
 
 use crate::{Client, ClientError};
@@ -60,6 +60,21 @@ impl Client {
         };
         self.post(&routes::forge_item_milestone(repo, number), &req)
             .await
+    }
+
+    /// `POST /v1/forge/prs/{owner}/{name}/{number}/draft`: marks the pull request a draft
+    /// (`true`) or ready for review (`false`).
+    pub async fn set_pr_draft(
+        &self,
+        repo: &str,
+        number: u64,
+        draft: bool,
+    ) -> Result<ItemUpdateDto, ClientError> {
+        self.post(
+            &routes::forge_pr_draft(repo, number),
+            &SetDraftReq { draft },
+        )
+        .await
     }
 
     /// `POST /v1/forge/items/{owner}/{name}/{number}/labels`: adds and removes existing

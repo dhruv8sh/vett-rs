@@ -174,6 +174,7 @@ pub fn status() -> StatusDto {
         reviews_queued: 0,
         reviews_drafted: 1,
         keep_awake: vett_api::KeepAwakeDto::default(),
+        remotes: Vec::new(),
     }
 }
 
@@ -195,6 +196,9 @@ pub fn build(short: &str, state: &str) -> BuildDto {
         reason: None,
         log: format!("/logs/{short}.log"),
         waiting: None,
+        target: "local".into(),
+        ran_on: "local".into(),
+        fallback: None,
     }
 }
 

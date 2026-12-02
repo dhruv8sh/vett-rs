@@ -47,6 +47,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "s and P skip selected rows the filter hides (kept selected)",
     ),
     ("c", "cancel the highlighted run (asks first)"),
+    (
+        "R",
+        "retry the highlighted failed or cancelled run (asks first)",
+    ),
     ("l", "show / hide the highlighted run's log"),
     ("o", "open the PR in the browser"),
     ("m", "requests: set the PR's milestone (asks first)"),
@@ -105,12 +109,8 @@ pub struct ReviewsState {
     pub starting: bool,
     /// The start being planned: its review guides are being chosen.
     pub plan: Option<StartPlan>,
-    /// The last start sent (prs, effort, guides), to resend past the cost cap.
-    pub last_start: Option<(
-        Vec<ReviewPrRef>,
-        String,
-        BTreeMap<String, GuideSelectionDto>,
-    )>,
+    /// The last start sent (an [`Effect::StartReviews`]), to resend past the cost cap.
+    pub last_start: Option<Effect>,
     /// A bulk post in flight; `P` waits for it.
     pub bulk: Option<BulkPost>,
 }
@@ -140,6 +140,8 @@ pub struct BulkResult {
 pub struct StartPlan {
     pub prs: Vec<ReviewPrRef>,
     pub effort: String,
+    pub model: Option<String>,
+    pub priority: Option<String>,
     /// Projects (with no remembered choice and some candidates) still to ask about.
     pub ask: VecDeque<ReviewGuidesDto>,
     /// Project names by id, for the questions.
@@ -379,6 +381,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             cancel(app);
             Vec::new()
         }
+        KeyCode::Char('R') => {
+            retry(app);
+            Vec::new()
+        }
         KeyCode::Char('l') => {
             app.reviews.log_open = !app.reviews.log_open;
             if !app.reviews.log_open {
@@ -452,6 +458,8 @@ fn start(app: &mut App) {
         .map(|e| Action::StartReviews {
             prs: prs.clone(),
             effort: (*e).to_string(),
+            model: None,
+            priority: None,
         })
         .collect();
     // The review profile's effort (of the one project, when all are in one), else medium.
@@ -470,7 +478,13 @@ fn start(app: &mut App) {
 }
 
 /// After the effort picker: looks up each project's review guides first.
-pub fn plan_start(app: &mut App, prs: Vec<ReviewPrRef>, effort: String) -> Vec<Effect> {
+pub fn plan_start(
+    app: &mut App,
+    prs: Vec<ReviewPrRef>,
+    effort: String,
+    model: Option<String>,
+    priority: Option<String>,
+) -> Vec<Effect> {
     let mut projects: Vec<String> = Vec::new();
     for pr in &prs {
         if !projects.contains(&pr.project) {
@@ -480,6 +494,8 @@ pub fn plan_start(app: &mut App, prs: Vec<ReviewPrRef>, effort: String) -> Vec<E
     app.reviews.plan = Some(StartPlan {
         prs,
         effort,
+        model,
+        priority,
         ask: VecDeque::new(),
         names: BTreeMap::new(),
         guides: BTreeMap::new(),
@@ -559,18 +575,29 @@ pub fn continue_start(app: &mut App) -> Vec<Effect> {
         plan.prs.len(),
         plan.effort
     ));
-    app.reviews.last_start = Some((plan.prs.clone(), plan.effort.clone(), plan.guides.clone()));
-    vec![Effect::StartReviews {
+    let start = Effect::StartReviews {
         prs: plan.prs,
         effort: plan.effort,
+        model: plan.model,
+        priority: plan.priority,
         guides: plan.guides,
         force_over_cap: false,
-    }]
+    };
+    app.reviews.last_start = Some(start.clone());
+    vec![start]
 }
 
 /// The user confirmed starting past the daily cost cap: resend the refused start, forced.
 pub fn force_start(app: &mut App) -> Vec<Effect> {
-    let Some((prs, effort, guides)) = app.reviews.last_start.take() else {
+    let Some(Effect::StartReviews {
+        prs,
+        effort,
+        model,
+        priority,
+        guides,
+        ..
+    }) = app.reviews.last_start.take()
+    else {
         return Vec::new();
     };
     app.reviews.starting = true;
@@ -581,6 +608,8 @@ pub fn force_start(app: &mut App) -> Vec<Effect> {
     vec![Effect::StartReviews {
         prs,
         effort,
+        model,
+        priority,
         guides,
         force_over_cap: true,
     }]
@@ -688,12 +717,67 @@ fn cancel(app: &mut App) {
         format!("state   {}", run.state),
         format!("effort  {}", run.effort),
     ];
+    if let Some(model) = &run.model {
+        lines.push(format!("model   {model}"));
+    }
+    if run.priority != "normal" {
+        lines.push(format!("priority {}", run.priority));
+    }
     if run.state == "drafted" {
         lines.push("The draft is discarded; nothing is posted.".to_string());
     }
     let dialog = ConfirmDialog::new(format!("Cancel review {}?", run.short_id), lines);
     let id = run.id.clone();
     app.confirm(dialog, Action::CancelReview { id });
+}
+
+/// Starts the highlighted failed or cancelled run's PR again at its effort, after asking.
+fn retry(app: &mut App) {
+    if app.reviews.focus != Pane::Runs {
+        app.info("R retries a review run (J focuses the runs)");
+        return;
+    }
+    let Some(run) = highlighted_run(app) else {
+        app.info("no review run selected");
+        return;
+    };
+    if !matches!(run.state.as_str(), "failed" | "cancelled") {
+        let text = format!(
+            "review {} is {}; only failed or cancelled runs are retried",
+            run.short_id, run.state
+        );
+        app.info(text);
+        return;
+    }
+    let mut lines = vec![
+        format!(
+            "PR      {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!("effort  {}", run.effort),
+    ];
+    if let Some(model) = &run.model {
+        lines.push(format!("model   {model}"));
+    }
+    if run.priority != "normal" {
+        lines.push(format!("priority {}", run.priority));
+    }
+    if let Some(reason) = &run.reason {
+        lines.push(format!("was     {}: {}", run.state, one_line(reason)));
+    }
+    let dialog = ConfirmDialog::new(format!("Retry review {}?", run.short_id), lines);
+    let action = Action::StartReviews {
+        prs: vec![ReviewPrRef {
+            project: run.project_id.clone(),
+            number: run.number,
+        }],
+        effort: run.effort.clone(),
+        model: run.model.clone(),
+        priority: Some(run.priority.clone()),
+    };
+    app.confirm(dialog, action);
 }
 
 fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
@@ -1317,6 +1401,7 @@ pub fn remember(app: &mut App) {
 pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
     match done {
         Done::BuildCancelled(_)
+        | Done::BuildQueued(_)
         | Done::ItemUpdated(_)
         | Done::Launched { .. }
         | Done::TaskCreated { .. }
@@ -1428,7 +1513,10 @@ pub fn on_save_failed(app: &mut App, id: &str, error: &ErrorBody) {
 pub fn on_start_failed(app: &mut App, error: &ErrorBody) {
     app.reviews.starting = false;
     if error.code == vett_api::ErrorCode::Refused && app.reviews.last_start.is_some() {
-        let count = app.reviews.last_start.as_ref().map_or(0, |s| s.0.len());
+        let count = match &app.reviews.last_start {
+            Some(Effect::StartReviews { prs, .. }) => prs.len(),
+            _ => 0,
+        };
         app.confirm(
             ConfirmDialog::new(
                 "Daily cost cap reached",
@@ -2401,6 +2489,8 @@ mod tests {
                     },
                 ],
                 effort: "high".into(),
+                model: None,
+                priority: None,
                 guides: BTreeMap::new(),
                 force_over_cap: false,
             }]
@@ -2420,6 +2510,8 @@ mod tests {
                 number: 8
             }],
             effort: "medium".into(),
+            model: None,
+            priority: None,
             guides: BTreeMap::new(),
             force_over_cap: false,
         }));
@@ -2675,7 +2767,14 @@ mod tests {
     #[test]
     fn a_cost_cap_refusal_asks_and_y_resends_the_start_forced() {
         let mut app = on_reviews();
-        app.reviews.last_start = Some((Vec::new(), "medium".into(), BTreeMap::new()));
+        app.reviews.last_start = Some(Effect::StartReviews {
+            prs: Vec::new(),
+            effort: "medium".into(),
+            model: None,
+            priority: None,
+            guides: BTreeMap::new(),
+            force_over_cap: false,
+        });
         app.modal = None;
         update(
             &mut app,
@@ -2969,6 +3068,44 @@ mod tests {
         update(&mut app, key('c'));
         assert!(app.modal.is_none());
         assert!(app.status.as_ref().unwrap().text.contains("already posted"));
+    }
+
+    #[test]
+    fn retry_asks_first_and_only_for_failed_or_cancelled_runs() {
+        let mut app = on_reviews();
+        let mut failed = review("rev00009", "failed", "o/b", 9);
+        failed.reason = Some("the agent crashed".into());
+        failed.effort = "high".into();
+        failed.model = Some("opus".into());
+        failed.priority = "high".into();
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::Reviews(vec![
+                failed,
+                review("rev00002", "running", "o/a", 3),
+            ])),
+        );
+        update(&mut app, shift('J'));
+        update(&mut app, shift('R'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Retry review rev00009?");
+        assert!(dialog.lines.iter().any(|l| l.contains("agent crashed")));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::FetchReviewGuides {
+            projects: vec!["p1".into()]
+        }));
+        let plan = app.reviews.plan.as_ref().unwrap();
+        assert_eq!((plan.prs[0].number, plan.effort.as_str()), (9, "high"));
+        assert_eq!(plan.model.as_deref(), Some("opus"));
+        assert_eq!(plan.priority.as_deref(), Some("high"));
+
+        // A running run is not retried.
+        app.reviews.plan = None;
+        app.reviews.starting = false;
+        update(&mut app, key('j'));
+        update(&mut app, shift('R'));
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("only failed"));
     }
 
     #[test]

@@ -32,14 +32,28 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             output::review_requests(ctx.json, &list);
         }
         ReviewCommand::Start(args) => start(ctx, args).await?,
-        ReviewCommand::List { state, limit } => {
-            let runs = ctx
+        ReviewCommand::List {
+            state,
+            limit,
+            project,
+        } => {
+            // Resolved here: a path like `.` works, and an older daemon that ignores the
+            // filter is filtered after it.
+            let project = match project {
+                Some(selector) => Some(find_project(ctx, &selector).await?.id),
+                None => None,
+            };
+            let mut runs = ctx
                 .client
                 .reviews(&ReviewListParams {
                     state: (!state.is_empty()).then(|| state.join(",")),
                     limit,
+                    project: project.clone(),
                 })
                 .await?;
+            if let Some(id) = &project {
+                runs.retain(|r| &r.project_id == id);
+            }
             output::reviews(ctx.json, &runs, |_| false);
         }
         ReviewCommand::Show { review } => {
@@ -92,9 +106,59 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             }
         }
         ReviewCommand::Log { review, follow } => log(ctx, &review, follow).await?,
+        ReviewCommand::Open { review, print } => {
+            let run: ReviewDto = ctx.client.get(&routes::review(&review)).await?;
+            super::item::open_or_print(ctx, Some(&run.project_id), &run.url, print).await?;
+        }
+        ReviewCommand::Retry {
+            review,
+            force_over_cap,
+        } => retry(ctx, &review, force_over_cap).await?,
         ReviewCommand::Guide(args) => review_guide::run(ctx, args).await?,
     }
     Ok(())
+}
+
+// ---- retry ----
+
+/// `vett review retry`: `vett review start` for the same pull request with the old run's
+/// effort, model and priority. The guide is chosen as `start` chooses it (remembered or asked).
+async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
+    use clap::ValueEnum;
+    let old: ReviewDto = ctx.client.get(&routes::review(key)).await?;
+    if !matches!(old.state.as_str(), "failed" | "cancelled") {
+        let hint = match old.state.as_str() {
+            "drafted" => format!("show the draft with `vett review show {}`", old.short_id),
+            "posted" => format!(
+                "review the pull request afresh with `vett review start {}#{}`",
+                old.repo, old.number
+            ),
+            _ => format!("follow it with `vett review log {} -f`", old.short_id),
+        };
+        return Err(ErrorBody::new(
+            ErrorCode::Refused,
+            format!(
+                "review {} is {}; only failed or cancelled reviews are retried",
+                old.short_id, old.state
+            ),
+        )
+        .with_hint(hint));
+    }
+    let args = ReviewStartArgs {
+        // By the run's project id: the repository may be registered as several projects.
+        prs: vec![old.number.to_string()],
+        pending: false,
+        older_than: None,
+        effort: crate::cli::EffortArg::from_str(&old.effort, true).ok(),
+        model: old.model,
+        agent: None,
+        project: Some(old.project_id),
+        guide: None,
+        no_guide: false,
+        priority: crate::cli::PriorityArg::from_str(&old.priority, true).ok(),
+        force_over_cap,
+    };
+    start(ctx, args).await
 }
 
 // ---- start ----
@@ -507,6 +571,7 @@ async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, Err
                 .reviews(&ReviewListParams {
                     state: Some("drafted".to_string()),
                     limit: 500,
+                    project: None,
                 })
                 .await?;
             runs.retain(|r| {
@@ -524,6 +589,11 @@ async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, Err
 
 /// The id of a registered project named by its name, id, root path or `owner/repo`.
 async fn project_id(ctx: &Ctx, selector: &str) -> Result<String, ErrorBody> {
+    find_project(ctx, selector).await.map(|p| p.id)
+}
+
+/// The registered project named by its name, id, root path or `owner/repo`.
+pub(super) async fn find_project(ctx: &Ctx, selector: &str) -> Result<ProjectDto, ErrorBody> {
     let projects: Vec<ProjectDto> = ctx.client.get(routes::PROJECTS).await?;
     let path = std::fs::canonicalize(selector)
         .ok()
@@ -534,7 +604,6 @@ async fn project_id(ctx: &Ctx, selector: &str) -> Result<String, ErrorBody> {
             [&p.name, &p.id, &p.repo, &p.root].contains(&&selector.to_string())
                 || path.as_ref() == Some(&p.root)
         })
-        .map(|p| p.id)
         .ok_or_else(|| {
             ErrorBody::new(ErrorCode::NotFound, format!("no project `{selector}`"))
                 .with_hint("see the registered projects with `vett project list`")

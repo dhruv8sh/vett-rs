@@ -388,6 +388,44 @@ fn stale_socket_is_replaced() {
 }
 
 #[test]
+fn human_status_shows_queues() {
+    let env = Env::new();
+    let out = env.vett().args(["status"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("builds    0 running, 0 queued"), "{text}");
+    assert!(
+        text.contains("reviews   0 running, 0 queued, 0 drafted"),
+        "{text}"
+    );
+    assert!(!text.contains("vett review post"), "{text}");
+}
+
+#[test]
+fn daemon_restart_and_logs() {
+    let env = Env::new();
+    let (_, first) = env.json(&["status"]);
+    let (code, restarted) = env.json(&["daemon", "restart"]);
+    assert_eq!(code, 0, "{restarted}");
+    assert_eq!(restarted["stopped"], true);
+    assert_ne!(restarted["pid"], first["pid"]);
+    let (_, now) = env.json(&["status"]);
+    assert_eq!(now["pid"], restarted["pid"]);
+
+    let (code, path) = env.json(&["daemon", "logs", "--path"]);
+    assert_eq!(code, 0, "{path}");
+    assert!(
+        path["path"].as_str().unwrap().ends_with("daemon.log"),
+        "{path}"
+    );
+    let (code, logs) = env.json(&["daemon", "logs", "-n", "3"]);
+    assert_eq!(code, 0, "{logs}");
+    assert!(logs["lines"].as_array().unwrap().len() <= 3, "{logs}");
+    let (code, body) = env.json(&["daemon", "logs", "--follow"]);
+    assert_eq!(code, 2, "{body}");
+}
+
+#[test]
 fn killed_daemon_is_replaced_by_the_next_command() {
     let env = Env::new();
     let (_, first) = env.json(&["status"]);
@@ -973,6 +1011,68 @@ fn task_new_creates_branch_and_worktree() {
     let (code, shown) = env.json(&["task", "show", "fix-login"]);
     assert_eq!(code, 0);
     assert_eq!(shown["id"], task["id"]);
+
+    let (code, path) = env.json(&["task", "path", "fix-login"]);
+    assert_eq!(code, 0, "{path}");
+    assert_eq!(path["path"], shown["worktree"]);
+    let out = env
+        .vett()
+        .args(["task", "path", "fix-login"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim_end(),
+        shown["worktree"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn task_prune_removes_worktrees_of_abandoned_tasks() {
+    let env = Env::new();
+    let (_, clean) = env.json(&["task", "new", "clean"]);
+    let (_, dirty) = env.json(&["task", "new", "dirty"]);
+    let (_, live) = env.json(&["task", "new", "live"]);
+    env.json(&["task", "abandon", "clean"]);
+    env.json(&["task", "abandon", "dirty"]);
+    let dirty_wt = std::path::PathBuf::from(dirty["worktree"].as_str().unwrap());
+    std::fs::write(dirty_wt.join("README.md"), "changed\n").unwrap();
+
+    let (code, doc) = env.json(&["task", "prune", "--dry-run"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["results"].as_array().unwrap().len(), 2, "{doc}");
+    assert!(dirty_wt.exists());
+
+    let (code, doc) = env.json(&["task", "prune"]);
+    assert_eq!(code, 4, "{doc}");
+    let outcome = |slug: &str| {
+        doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task"] == slug)
+            .unwrap()["outcome"]
+            .clone()
+    };
+    assert_eq!(outcome("clean"), "removed");
+    assert_eq!(outcome("dirty"), "kept");
+    assert!(!std::path::Path::new(clean["worktree"].as_str().unwrap()).exists());
+    assert!(dirty_wt.exists());
+    assert!(std::path::Path::new(live["worktree"].as_str().unwrap()).exists());
+
+    let (code, doc) = env.json(&["task", "prune", "--force"]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(!dirty_wt.exists());
+    let (code, doc) = env.json(&["task", "path", "dirty"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &serde_json::json!("not_found")),
+        "{doc}"
+    );
+    let (code, doc) = env.json(&["task", "prune"]);
+    assert_eq!((code, doc["results"].as_array().unwrap().len()), (0, 0));
+    // Branches are kept.
+    let branches = git_stdout(&env.repo, &["branch", "--list", "vett/*"]);
+    assert_eq!(branches.lines().count(), 3, "{branches}");
 }
 
 #[test]
@@ -1104,6 +1204,72 @@ fn build_run_streams_output_and_reports_failure() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(log.stdout).unwrap(), "failing\n");
+}
+
+/// `vett build rerun` queues the same command in the same place and reports like `build run`.
+#[test]
+fn build_rerun_repeats_a_build() {
+    let env = Env::new();
+    env.vett().args(["project", "add"]).assert().success();
+    let (code, first) = env.json(&["build", "run", "--", "echo again"]);
+    assert_eq!(code, 0, "{first}");
+    let id = first["short_id"].as_str().unwrap();
+
+    let (code, second) = env.json(&["build", "rerun", id]);
+    assert_eq!(code, 0, "{second}");
+    assert_ne!(second["id"], first["id"]);
+    for field in ["command", "cwd", "priority", "target", "project"] {
+        assert_eq!(second[field], first[field], "{field}: {second}");
+    }
+    let log = env
+        .vett()
+        .args(["build", "log", second["short_id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(log.stdout).unwrap(), "again\n");
+
+    let (code, failed) = env.json(&["build", "run", "--", "exit 4"]);
+    assert_eq!(code, 10, "{failed}");
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    let failed_id = all[0]["short_id"].as_str().unwrap().to_string();
+    let (code, again) = env.json(&["build", "rerun", &failed_id]);
+    assert_eq!(code, 10, "{again}");
+    assert_eq!(again["error"]["code"], "build_failed");
+
+    let (code, queued) = env.json(&["build", "rerun", "--detach", id]);
+    assert_eq!(code, 0, "{queued}");
+    assert!(queued["state"].is_string(), "{queued}");
+
+    let (code, missing) = env.json(&["build", "rerun", "nope-nope"]);
+    assert_ne!(code, 0, "{missing}");
+
+    let (code, mine) = env.json(&["build", "list", "--all", "--project", "widget"]);
+    assert_eq!(code, 0, "{mine}");
+    assert!(mine.as_array().unwrap().len() >= 4, "{mine}");
+    let (code, none) = env.json(&["build", "list", "--all", "--project", "nope"]);
+    assert_eq!(code, 3, "{none}");
+}
+
+/// `vett build wait` follows a detached build and exits with its outcome.
+#[test]
+fn build_wait_follows_a_detached_build() {
+    let env = Env::new();
+    env.vett().args(["project", "add"]).assert().success();
+    let (code, queued) = env.json(&["build", "run", "--detach", "--", "sleep 0.5; echo late"]);
+    assert_eq!(code, 0, "{queued}");
+    let id = queued["short_id"].as_str().unwrap();
+    let out = env.vett().args(["build", "wait", id]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "late\n");
+
+    let (_, failing) = env.json(&["build", "run", "--detach", "--", "sleep 0.5; exit 3"]);
+    let (code, doc) = env.json(&["build", "wait", failing["short_id"].as_str().unwrap()]);
+    assert_eq!(code, 10, "{doc}");
+    assert_eq!(doc["error"]["code"], "build_failed");
+    // Waiting on a finished build reports it at once.
+    let (code, done) = env.json(&["build", "wait", id]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["state"], "succeeded");
 }
 
 /// `vett build log --json` prints exactly one JSON document, with or without --follow.
@@ -1792,4 +1958,181 @@ fn notify_test_goes_through_the_daemon_to_notify_send() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("notify-send was never run");
+}
+
+/// Runs the "remote" side on this machine; hosts named `down*` refuse connections.
+const FAKE_SSH: &str = r#"#!/bin/sh
+case "$*" in *" down"*) echo 'ssh: connect to host down: Connection refused' >&2; exit 255 ;; esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+[ "$1" = "--" ] && shift
+exec sh -c "$*"
+"#;
+
+/// Copies like the two forms vett uses: `SRC/ HOST:DST/` and `-R HOST:BASE/./REL DEST/`.
+const FAKE_RSYNC: &str = r#"#!/bin/sh
+relative=no
+files=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -e) shift 2; continue ;;
+    -R) relative=yes ;;
+    -*) ;;
+    *) files="$files$(printf '%s' "$1" | sed 's/^[^/]*://')
+" ;;
+  esac
+  shift
+done
+src=$(printf '%s' "$files" | sed -n 1p)
+dst=$(printf '%s' "$files" | sed -n 2p)
+if [ "$relative" = yes ]; then
+  base=${src%%/./*}; rel=${src#*/./}
+  mkdir -p "$dst/$(dirname "$rel")"; cp -RP "$base/$rel" "$dst/$rel"
+else
+  mkdir -p "$dst"; cp -RP "$src." "$dst"
+fi
+"#;
+
+/// An env with fake `ssh` and `rsync`, the remotes `buildbox` and `flaky` (unreachable, falls
+/// back to local), and the repository registered. Also returns the remote root.
+fn remote_env() -> (Env, PathBuf) {
+    let env = Env::new();
+    for (name, body) in [("ssh", FAKE_SSH), ("rsync", FAKE_RSYNC)] {
+        let p = env.bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let remote_root = env.home.path().join("remote");
+    env.write_config(&format!(
+        "[remote.buildbox]\nhost = \"builder@buildbox\"\nroot = \"{root}\"\n\n\
+         [remote.flaky]\nhost = \"down\"\nroot = \"{root}\"\nfallback_local = true\n",
+        root = remote_root.display()
+    ));
+    env.vett().args(["project", "add"]).assert().success();
+    (env, remote_root)
+}
+
+#[test]
+fn remote_builds_run_and_fetch() {
+    let (env, remote_root) = remote_env();
+    let (code, err) = env.json(&[
+        "build", "run", "--remote", "buildbox", "--local", "--", "true",
+    ]);
+    assert_eq!(code, 2, "{err}");
+
+    let (code, job) = env.json(&[
+        "build",
+        "run",
+        "--remote",
+        "buildbox",
+        "--",
+        "mkdir -p out && echo built > out/app && pwd",
+    ]);
+    assert_eq!(code, 0, "{job}");
+    assert_eq!(job["state"], "succeeded");
+    assert_eq!(
+        (job["target"].as_str(), job["ran_on"].as_str()),
+        (Some("remote:buildbox"), Some("remote:buildbox"))
+    );
+    let id = job["short_id"].as_str().unwrap();
+    let log = env.vett().args(["build", "log", id]).output().unwrap();
+    let ran_in = String::from_utf8(log.stdout).unwrap();
+    assert!(
+        ran_in.trim().starts_with(remote_root.to_str().unwrap()),
+        "{ran_in}"
+    );
+
+    let dest = env.home.path().join("artifacts");
+    std::fs::create_dir(&dest).unwrap();
+    let (code, fetched) = env.json(&[
+        "build",
+        "fetch",
+        id,
+        "--destination",
+        dest.to_str().unwrap(),
+        "out/app",
+    ]);
+    assert_eq!(code, 0, "{fetched}");
+    assert_eq!(fetched["paths"], json!(["out/app"]));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("out/app")).unwrap(),
+        "built\n"
+    );
+
+    // No destination: a usage error; an escaping path or a local build: invalid.
+    let (code, _) = env.json(&["build", "fetch", id, "out/app"]);
+    assert_eq!(code, 2);
+    let (code, err) = env.json(&["build", "fetch", id, "-d", dest.to_str().unwrap(), "../x"]);
+    assert_eq!(
+        (code, err["error"]["code"].as_str()),
+        (2, Some("invalid")),
+        "{err}"
+    );
+    let (_, local) = env.json(&["build", "run", "--", "true"]);
+    let (code, err) = env.json(&[
+        "build",
+        "fetch",
+        local["short_id"].as_str().unwrap(),
+        "-d",
+        dest.to_str().unwrap(),
+        "x",
+    ]);
+    assert_eq!(
+        (code, err["error"]["code"].as_str()),
+        (2, Some("invalid")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unreachable_remote_falls_back_and_says_so() {
+    let (env, _) = remote_env();
+    env.vett()
+        .args(["build", "run", "--remote", "buildbox", "--", "true"])
+        .assert()
+        .success();
+    // An unreachable host with `fallback_local` runs the build here and says so.
+    let out = env
+        .vett()
+        .args(["build", "run", "--remote", "flaky", "--", "echo here"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "here\n");
+    assert!(
+        stderr.contains("ran locally") && stderr.contains("Connection refused"),
+        "{stderr}"
+    );
+    let (_, all) = env.json(&["build", "list", "--all"]);
+    let flaky = &all.as_array().unwrap()[0];
+    assert_eq!(
+        (flaky["target"].as_str(), flaky["ran_on"].as_str()),
+        (Some("remote:flaky"), Some("local"))
+    );
+    let table = env
+        .vett()
+        .args(["build", "list", "--all"])
+        .output()
+        .unwrap();
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(
+        table.contains("remote:buildbox") && table.contains("remote:flaky (ran local)"),
+        "{table}"
+    );
+
+    let (_, status) = env.json(&["status"]);
+    let names: Vec<_> = status["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("buildbox"), json!("flaky")], "{status}");
 }

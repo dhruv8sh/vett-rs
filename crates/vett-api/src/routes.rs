@@ -35,6 +35,12 @@ pub fn forge_item_milestone(repo: &str, number: u64) -> String {
 pub fn forge_item_labels(repo: &str, number: u64) -> String {
     format!("{}/labels", forge_item(repo, number))
 }
+/// axum route pattern; build concrete paths with [`forge_pr_draft`].
+pub const FORGE_PR_DRAFT: &str = "/v1/forge/prs/{owner}/{name}/{number}/draft";
+pub fn forge_pr_draft(repo: &str, number: u64) -> String {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    format!("/v1/forge/prs/{owner}/{name}/{number}/draft")
+}
 pub const WORKTREES: &str = "/v1/worktrees";
 pub const EVENTS: &str = "/v1/events";
 /// SSE event name of the frame the daemon sends just before it ends event streams on
@@ -151,6 +157,8 @@ pub const BUILD: &str = "/v1/builds/{key}";
 pub const BUILD_CANCEL: &str = "/v1/builds/{key}/cancel";
 /// axum route pattern; build concrete paths with [`build_log`].
 pub const BUILD_LOG: &str = "/v1/builds/{key}/log";
+/// axum route pattern; build concrete paths with [`build_fetch`].
+pub const BUILD_FETCH: &str = "/v1/builds/{key}/fetch";
 
 pub fn build(key: &str) -> String {
     format!("/v1/builds/{}", utf8_percent_encode(key, NON_ALPHANUMERIC))
@@ -162,6 +170,11 @@ pub fn build_cancel(key: &str) -> String {
 
 pub fn build_log(key: &str) -> String {
     format!("{}/log", build(key))
+}
+
+/// Copy files from a remote build (`POST`).
+pub fn build_fetch(key: &str) -> String {
+    format!("{}/fetch", build(key))
 }
 
 pub const REVIEWS: &str = "/v1/reviews";

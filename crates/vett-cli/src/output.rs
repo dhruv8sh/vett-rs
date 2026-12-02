@@ -345,7 +345,7 @@ pub fn builds(json: bool, builds: &[vett_api::BuildDto]) {
         return out!("No builds.");
     }
     let mut t = table(&[
-        "BUILD", "STATE", "PRIORITY", "PROJECT", "QUEUED", "COMMAND", "NOTE",
+        "BUILD", "STATE", "PRIORITY", "PROJECT", "TARGET", "QUEUED", "COMMAND", "NOTE",
     ]);
     for b in builds {
         let note = match (b.state.as_str(), b.exit_code) {
@@ -358,6 +358,11 @@ pub fn builds(json: bool, builds: &[vett_api::BuildDto]) {
             b.state.clone(),
             b.priority.clone(),
             b.project.clone().unwrap_or_else(|| "-".to_string()),
+            if b.fallback.is_some() {
+                format!("{} (ran local)", b.target)
+            } else {
+                b.target.clone()
+            },
             b.queued_at.get(11..19).unwrap_or(&b.queued_at).to_string(),
             truncate(&b.command, 50),
             note,

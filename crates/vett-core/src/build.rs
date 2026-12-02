@@ -1,6 +1,7 @@
 //! Build jobs and the pure rules deciding which queued build may start.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,112 @@ impl BuildPriority {
             .into_iter()
             .find(|p| p.as_str() == s)
     }
+}
+
+/// Longest remote name accepted.
+const MAX_REMOTE_NAME: usize = 64;
+
+/// Checks a configured remote's name: 1 to 64 ASCII letters, digits, `-` or `_`.
+pub fn validate_remote_name(name: &str) -> CoreResult<()> {
+    let ok = !name.is_empty()
+        && name.len() <= MAX_REMOTE_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid {
+            message: format!("`{name}` is not a valid remote name"),
+            hint: Some("use 1 to 64 ASCII letters, digits, `-` or `_`".to_string()),
+        })
+    }
+}
+
+/// Where a build was asked to run. Written `local` or `remote:<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum BuildTarget {
+    #[default]
+    Local,
+    /// A remote configured as `[remote.<host>]`.
+    Remote { host: String },
+}
+
+impl BuildTarget {
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "local" {
+            return Some(Self::Local);
+        }
+        let host = s.strip_prefix("remote:")?;
+        validate_remote_name(host).ok()?;
+        Some(Self::Remote {
+            host: host.to_string(),
+        })
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { host } => Some(host),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+}
+
+impl fmt::Display for BuildTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local => f.write_str("local"),
+            Self::Remote { host } => write!(f, "remote:{host}"),
+        }
+    }
+}
+
+impl Serialize for BuildTarget {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid build target `{s}`")))
+    }
+}
+
+/// Checks a path to fetch from a remote build's source tree and returns it normalized
+/// (without `.` parts). Refuses empty, absolute, `~`-prefixed and NUL-containing paths, and
+/// any `..` part, so the result names something inside the tree. Symlinks are the fetching
+/// adapter's to refuse: only it can see them.
+pub fn validate_artifact_path(path: &str) -> CoreResult<PathBuf> {
+    let refuse = |why: &str| CoreError::Invalid {
+        message: format!("artifact path `{path}` {why}"),
+        hint: Some("name a file or directory relative to the build's source tree".to_string()),
+    };
+    if path.contains('\0') {
+        return Err(refuse("contains a NUL byte"));
+    }
+    if path.starts_with('~') {
+        return Err(refuse("starts with `~`"));
+    }
+    let mut out = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            Component::ParentDir => return Err(refuse("leaves the source tree (`..`)")),
+            Component::RootDir | Component::Prefix(_) => return Err(refuse("is absolute")),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(refuse("names no file"));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,9 +211,28 @@ pub struct BuildJob {
     pub reason: Option<String>,
     /// Combined stdout and stderr.
     pub log: PathBuf,
+    /// Where it was asked to run. Set when queued and never changed.
+    #[serde(default)]
+    pub target: BuildTarget,
+    /// A remote build's staged source tree, as its runner named it once started. Artifacts
+    /// are fetched from here.
+    #[serde(default)]
+    pub remote_source: Option<String>,
+    /// Set when a remote build could not start there and ran locally instead: why.
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 impl BuildJob {
+    /// Where it ran (or will run): local when a remote build fell back.
+    pub fn ran_on(&self) -> BuildTarget {
+        if self.fallback.is_some() {
+            BuildTarget::Local
+        } else {
+            self.target.clone()
+        }
+    }
+
     fn check_move(&self, to: BuildState) -> CoreResult<()> {
         if self.state.can_move_to(to) {
             return Ok(());

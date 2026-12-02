@@ -5,7 +5,7 @@ use serde::Serialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ErrorBody, ErrorCode,
-    SubmitBuildReq, routes,
+    FetchBuildDto, FetchBuildReq, SubmitBuildReq, routes,
 };
 use vett_client::ClientError;
 
@@ -21,21 +21,38 @@ const CANCEL_WAIT: Duration = Duration::from_secs(10);
 pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
     match command {
         BuildCommand::Run(args) => run_build(ctx, args).await,
-        BuildCommand::List { all } => {
-            let builds: Vec<BuildDto> = ctx
+        BuildCommand::List { all, project } => {
+            // Resolved here: a path like `.` works, and an older daemon that ignores the
+            // filter is filtered after it.
+            let project = match project {
+                Some(selector) => Some(super::review::find_project(ctx, &selector).await?),
+                None => None,
+            };
+            let mut builds: Vec<BuildDto> = ctx
                 .client
                 .get_query(
                     routes::BUILDS,
                     &BuildListParams {
                         all,
+                        project: project.as_ref().map(|p| p.id.clone()),
                         ..Default::default()
                     },
                 )
                 .await?;
+            if let Some(p) = &project {
+                builds.retain(|b| b.project.as_deref() == Some(p.name.as_str()));
+            }
             output::builds(ctx.json, &builds);
             Ok(())
         }
         BuildCommand::Log { build, follow } => log(ctx, &build, follow).await,
+        BuildCommand::Rerun { build, detach } => rerun(ctx, &build, detach).await,
+        BuildCommand::Wait { build } => wait(ctx, &build).await,
+        BuildCommand::Fetch {
+            build,
+            destination,
+            paths,
+        } => fetch(ctx, &build, &destination, paths).await,
         BuildCommand::Cancel { build } => {
             let job: BuildDto = ctx
                 .client
@@ -53,6 +70,47 @@ pub async fn run(ctx: &Ctx, command: BuildCommand) -> CmdResult {
             }
             Ok(())
         }
+    }
+}
+
+async fn fetch(
+    ctx: &Ctx,
+    build: &str,
+    destination: &std::path::Path,
+    paths: Vec<String>,
+) -> CmdResult {
+    let destination = if destination.is_absolute() {
+        destination.to_path_buf()
+    } else {
+        cwd()?.join(destination)
+    };
+    let done: FetchBuildDto = ctx
+        .client
+        .post(
+            &routes::build_fetch(build),
+            &FetchBuildReq {
+                destination: destination.display().to_string(),
+                paths,
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&done);
+    } else {
+        out!(
+            "Fetched {} from build {} into {}",
+            done.paths.join(", "),
+            done.build.short_id,
+            done.destination
+        );
+    }
+    Ok(())
+}
+
+/// Says on stderr why a remote build ran locally.
+fn warn_fallback(job: &BuildDto) {
+    if let Some(why) = &job.fallback {
+        eprintln!("vett: warning: build {}: {why}", job.short_id);
     }
 }
 
@@ -102,10 +160,49 @@ async fn log(ctx: &Ctx, build: &str, follow: bool) -> CmdResult {
 }
 
 async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
+    let session = session();
+    let priority = args
+        .priority
+        .map_or_else(|| default_priority(session.as_deref()), |p| p.as_str());
+    let req = SubmitBuildReq {
+        command: shell_join(&args.command),
+        cwd: cwd()?.display().to_string(),
+        priority: Some(priority.to_string()),
+        task: None,
+        requested_by: session.map(|s| format!("agent:{s}")),
+        remote: args.remote,
+        local: args.local,
+    };
+    submit(ctx, req, args.detach).await
+}
+
+/// `vett build rerun`: the same command, directory, task, priority and target as `build`.
+async fn rerun(ctx: &Ctx, build: &str, detach: bool) -> CmdResult {
+    let old: BuildDto = ctx.client.get(&routes::build(build)).await?;
+    let req = SubmitBuildReq::again(&old, session().map(|s| format!("agent:{s}")));
+    submit(ctx, req, detach).await
+}
+
+fn session() -> Option<String> {
+    std::env::var("VETT_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn default_priority(session: Option<&str>) -> &'static str {
+    if session.is_some() {
+        "workflow"
+    } else {
+        "interactive"
+    }
+}
+
+/// Queues `req`, then (unless `detach`) streams it until it ends.
+async fn submit(ctx: &Ctx, req: SubmitBuildReq, detach: bool) -> CmdResult {
     // Listening starts here, before the build exists: a SIGINT at any later point is queued
     // and handled, never left to the default handler that would kill `vett` and leave the
     // build running in the daemon. With --detach nothing waits, so the default applies.
-    let mut sigint = if args.detach {
+    let mut sigint = if detach {
         None
     } else {
         Some(
@@ -113,49 +210,38 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
                 .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?,
         )
     };
-
-    let session = std::env::var("VETT_SESSION_ID")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let priority = args.priority.map_or_else(
-        || {
-            if session.is_some() {
-                "workflow"
-            } else {
-                "interactive"
-            }
-        },
-        |p| p.as_str(),
-    );
-    let job: BuildDto = ctx
-        .client
-        .post(
-            routes::BUILDS,
-            &SubmitBuildReq {
-                command: shell_join(&args.command),
-                cwd: cwd()?.display().to_string(),
-                priority: Some(priority.to_string()),
-                task: None,
-                requested_by: session.map(|s| format!("agent:{s}")),
-            },
-        )
-        .await?;
-    if args.detach {
+    let job: BuildDto = ctx.client.post(routes::BUILDS, &req).await?;
+    if detach {
         if ctx.json {
             output::print_json(&job);
         } else {
-            out!("Queued build {} ({})", job.short_id, job.command);
+            out!(
+                "Queued build {} ({}) on {}",
+                job.short_id,
+                job.command,
+                job.target
+            );
         }
         return Ok(());
     }
     match sigint.as_mut() {
-        Some(sigint) => wait_for_build(ctx, &job, sigint).await,
+        Some(sigint) => wait_for_build(ctx, &job, sigint, true).await,
         None => Ok(()),
     }
 }
 
-/// Streams the build's output until it ends, cancelling it on Ctrl-C, and reports the outcome.
-async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdResult {
+/// `vett build wait`: follows an existing build like `run` does; Ctrl-C stops waiting and
+/// leaves the build alone.
+async fn wait(ctx: &Ctx, build: &str) -> CmdResult {
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| ErrorBody::internal(format!("cannot listen for Ctrl-C: {e}")))?;
+    let job: BuildDto = ctx.client.get(&routes::build(build)).await?;
+    wait_for_build(ctx, &job, &mut sigint, false).await
+}
+
+/// Streams the build's output until it ends and reports the outcome. On Ctrl-C, cancels it
+/// when `cancel`, else stops waiting at once.
+async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal, cancel: bool) -> CmdResult {
     let mut offset = 0;
     let mut said_waiting: Option<String> = None;
     let mut interrupted_at: Option<tokio::time::Instant> = None;
@@ -164,7 +250,7 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
         let chunk = tokio::select! {
             chunk = next_chunk(ctx, &job.id, offset) => chunk?,
             _ = sigint.recv() => {
-                on_ctrl_c(ctx, job, &mut interrupted_at).await?;
+                on_ctrl_c(ctx, job, &mut interrupted_at, cancel).await?;
                 continue;
             }
         };
@@ -193,13 +279,14 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}
                 _ = sigint.recv() => {
-                    on_ctrl_c(ctx, job, &mut interrupted_at).await?;
+                    on_ctrl_c(ctx, job, &mut interrupted_at, cancel).await?;
                 }
             }
         }
     }
 
     let done: BuildDto = ctx.client.get(&routes::build(&job.id)).await?;
+    warn_fallback(&done);
     match done.state.as_str() {
         "succeeded" => {
             if ctx.json {
@@ -230,12 +317,27 @@ async fn wait_for_build(ctx: &Ctx, job: &BuildDto, sigint: &mut Signal) -> CmdRe
     }
 }
 
-/// First Ctrl-C cancels the build; a second one stops waiting at once.
+/// First Ctrl-C cancels the build (when `cancel`); a second one, or the first without
+/// `cancel`, stops waiting at once.
 async fn on_ctrl_c(
     ctx: &Ctx,
     job: &BuildDto,
     interrupted_at: &mut Option<tokio::time::Instant>,
+    cancel: bool,
 ) -> Result<(), ErrorBody> {
+    if !cancel {
+        return Err(ErrorBody::new(
+            ErrorCode::Interrupted,
+            format!(
+                "stopped waiting for build {}; it keeps running",
+                job.short_id
+            ),
+        )
+        .with_hint(format!(
+            "wait again with `vett build wait {}`",
+            job.short_id
+        )));
+    }
     if interrupted_at.is_some() {
         return Err(ErrorBody::new(
             ErrorCode::Interrupted,

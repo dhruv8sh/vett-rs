@@ -16,11 +16,13 @@ It is built for two kinds of user:
   you name). Each review produces a draft: a verdict, a summary and inline comments anchored to
   the diff. Edit it, then post it. A project's own review guide (for example
   `.claude/agents/pr-reviewer.md`) decides how the agent reviews and how the review reads.
-- **Tasks.** One task is one branch (`trd/<slug>`) and one worktree. Launch an interactive Claude
+- **Tasks.** One task is one branch (`vett/<slug>`) and one worktree. Launch an interactive Claude
   Code session for a task in a new terminal window, then open its pull request, with an
   agent drafting the title and body.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
-- **Builds.** A machine-wide build queue, so parallel agents don't all compile at once.
+- **Builds.** A machine-wide build queue, so parallel agents don't all compile at once. Builds
+  can also run on remote machines over SSH (`vett build run --remote NAME`), and their outputs
+  can be copied back with `vett build fetch`.
 - **Cost.** Every agent call's cost is recorded. See totals by project, action, day or model,
   and set a daily cap.
 - **Notifications.** Desktop notifications when a review is requested, drafted or fails, or a
@@ -60,6 +62,19 @@ cargo install --locked --path crates/vett-cli
 
 This installs the `vett` binary into `~/.cargo/bin`.
 
+**Arch Linux:** `packaging/arch/PKGBUILD` builds `vett-git` from the latest commit on main,
+with completions for bash, zsh and fish:
+
+```sh
+mkdir vett-pkg && cp packaging/arch/PKGBUILD vett-pkg/ && cd vett-pkg && makepkg -si
+```
+
+**Binaries from CI:** every push and pull request builds `vett` for Linux (static, so any
+distribution) and macOS, on x86_64 and arm64, plus the Arch package. Download them from the
+run's **Artifacts** on the [bins workflow](https://github.com/dhruv8sh/vett-rs/actions/workflows/bins.yml)
+page (signed in to GitHub; kept 14 days). On macOS, clear the quarantine flag of a downloaded
+binary first: `xattr -d com.apple.quarantine vett`.
+
 ## Quick start
 
 ```sh
@@ -79,19 +94,45 @@ vett review list
 vett review show <id>                 # the draft
 vett review edit <id>                 # edit it as TOML in $EDITOR
 vett review post <id>                 # post it (asks first)
+vett review retry <id>                # start a failed or cancelled review again
+vett review open <id>                 # its pull request in the browser
 
 # Tasks
-vett task new "Fix login"             # branch trd/fix-login + worktree
+vett task new "Fix login"             # branch vett/fix-login + worktree
 vett task launch fix-login            # Claude Code session in a new terminal
+cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first)
+vett task prune                       # remove worktrees abandoned tasks left behind
+
+# Pull requests and issues
+vett pr ready 123                     # or `vett pr draft 123`
+vett pr label 123 --add bug --remove wip
+vett issue milestone 45 v2.1          # or `--none`
+vett pr open 123                      # in the browser; --print just prints the URL
+
+# Builds
+vett build run -- cargo test          # through the machine-wide queue
+vett build run --detach -- make       # queue it and return
+vett build wait <id>                  # follow it; exits with its outcome
+vett build rerun <id>                 # same command, place and target again
 
 # Everything else
-vett status                           # daemon status
+vett status                           # daemon status, build and review queues
+vett daemon restart                   # e.g. after installing a new vett
+vett daemon logs -f                   # follow the daemon log
 vett cost                             # what agent calls cost
 vett config list                      # every setting, its value and where it comes from
 ```
 
 Run `vett <command> --help` for all options.
+
+### Shell completions
+
+```sh
+vett completions bash > ~/.local/share/bash-completion/completions/vett
+vett completions zsh > "${fpath[1]}/_vett"
+vett completions fish > ~/.config/fish/completions/vett.fish
+```
 
 ## Review guides
 
@@ -109,6 +150,35 @@ vett review guide forget                            # ask again next time
 When a guide is set, it decides the review's depth, finding categories and format. vett keeps
 control of only what it has to: the verdict is approve or request changes, the agent can't run
 commands or post anything, and every inline comment sits on a line of the diff.
+
+## Remote builds
+
+Declare build machines in `config.toml` (see [Files](#files)). vett copies the project or task
+tree there with rsync, runs the command over SSH, and streams its output into the usual build
+log. SSH must already work without prompting (keys or an agent); the remote needs `rsync` and
+`setsid`.
+
+```toml
+[builds]
+default_remote = "buildbox"          # optional: builds inside a project run here by default
+
+[remote.buildbox]
+host = "builder@buildbox"            # or an alias from ~/.ssh/config
+root = "/var/tmp/vett-builds"
+max_concurrent = 4
+use_mise = false
+fallback_local = false               # run locally if the host can't be reached
+excludes = ["target/", "node_modules/"]
+
+[projects."owner/repo".builds]
+default_remote = "buildbox"          # per-repository override
+```
+
+```sh
+vett build run --remote buildbox -- cargo build --release
+vett build run --local -- make       # ignore the default remote this once
+vett build fetch <id> --destination out target/release/app
+```
 
 ## Settings
 

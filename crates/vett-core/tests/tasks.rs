@@ -256,6 +256,28 @@ async fn abandon_keeps_or_removes_the_worktree_and_keeps_the_branch() {
     );
 }
 
+#[tokio::test]
+async fn an_abandoned_task_can_have_its_worktree_removed_later() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "later")).await.unwrap();
+    let abandoned = h.tasks.abandon(task.id, false, false).await.unwrap();
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+    let before = h.publisher.events().len();
+
+    let again = h.tasks.abandon(task.id, true, false).await.unwrap();
+    assert_eq!(again.status, TaskStatus::Abandoned);
+    assert_eq!(
+        again.updated_at, abandoned.updated_at,
+        "not abandoned twice"
+    );
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+    let kinds: Vec<EventKind> = h.publisher.events()[before..]
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, [EventKind::WorktreeRemoved]);
+}
+
 /// A store whose task update finds no row, as if it was deleted after the task was read.
 struct VanishingTasks(Arc<MemStore>);
 

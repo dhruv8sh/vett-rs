@@ -73,14 +73,29 @@ pub enum Command {
     },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
+    /// Print a shell completion script, e.g. `vett completions fish | source`
+    #[command(after_help = COMPLETIONS_HELP)]
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Stream daemon events as JSON lines
     #[command(hide = true)]
     Events {
         /// Replay events after this sequence number first (default: only new events)
         #[arg(long)]
         after: Option<u64>,
+        /// Only these kinds: `build.failed`, or `build` for every `build.*`; repeatable
+        #[arg(long = "kind", value_name = "KIND")]
+        kinds: Vec<String>,
     },
 }
+
+pub const COMPLETIONS_HELP: &str = "\
+Install, for example:
+  bash: vett completions bash > ~/.local/share/bash-completion/completions/vett
+  zsh:  vett completions zsh > \"${fpath[1]}/_vett\"
+  fish: vett completions fish > ~/.config/fish/completions/vett.fish";
 
 pub const CONFIG_HELP: &str = "\
 Each setting resolves project, then global, then the system default; `list` shows where each
@@ -170,6 +185,20 @@ pub struct DaemonArgs {
 pub enum DaemonCommand {
     /// Stop the running daemon
     Stop,
+    /// Stop the running daemon and start a new one (e.g. after installing a new vett)
+    Restart,
+    /// Print the end of the daemon's log
+    Logs {
+        /// How many lines from the end
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: usize,
+        /// Keep printing new lines until Ctrl-C
+        #[arg(long, short = 'f', conflicts_with = "path")]
+        follow: bool,
+        /// Only print where the log file is
+        #[arg(long)]
+        path: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -225,7 +254,7 @@ pub struct SetupArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
-    /// Create a task: a branch `trd/<slug>` and a worktree for it
+    /// Create a task: a branch `vett/<slug>` and a worktree for it
     New(TaskNewArgs),
     /// List tasks, most urgent first, then most recently updated
     List {
@@ -252,9 +281,28 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Print a task's worktree path, e.g. `cd (vett task path fix-login)`
+    Path {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Open an interactive Claude Code session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
     Launch(TaskLaunchArgs),
+    /// Remove the worktrees abandoned tasks left behind (branches are kept)
+    Prune {
+        /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+        /// Also remove worktrees with local changes (they are lost)
+        #[arg(long)]
+        force: bool,
+        /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Mark a task abandoned (its branch is kept)
     Abandon {
         /// Task slug or id
@@ -502,6 +550,9 @@ pub enum BuildCommand {
         /// Recent finished builds too
         #[arg(long)]
         all: bool,
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Print a build's output
     Log {
@@ -511,10 +562,34 @@ pub enum BuildCommand {
         #[arg(long, short = 'f')]
         follow: bool,
     },
+    /// Follow a build until it ends, exiting like `build run` (Ctrl-C stops waiting only)
+    Wait {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+    },
+    /// Queue a build again: same command, directory, task, priority and target
+    Rerun {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Queue the build and return without waiting
+        #[arg(long)]
+        detach: bool,
+    },
     /// Cancel a queued or running build
     Cancel {
         /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
         build: String,
+    },
+    /// Copy files from a remote build's source tree after it succeeded
+    Fetch {
+        /// Build id, or a unique prefix or suffix of at least 4 characters (the 8-character short id works)
+        build: String,
+        /// Existing local directory to copy into; each path keeps its layout below it
+        #[arg(long, short = 'd')]
+        destination: std::path::PathBuf,
+        /// Files or directories, relative to the build's source tree
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
     },
 }
 
@@ -526,6 +601,12 @@ pub struct BuildRunArgs {
     /// Queue the build and return without waiting
     #[arg(long)]
     pub detach: bool,
+    /// Run on this `[remote.NAME]` from the daemon's config.toml
+    #[arg(long, value_name = "NAME", conflicts_with = "local")]
+    pub remote: Option<String>,
+    /// Run locally even when the project builds on a remote by default
+    #[arg(long)]
+    pub local: bool,
     /// The command; a single argument is run as a shell command line
     #[arg(last = true, required = true, num_args = 1..)]
     pub command: Vec<String>,
@@ -581,6 +662,9 @@ pub enum ReviewCommand {
         /// Maximum number of reviews
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
         limit: u32,
+        /// Only this project (name, id, root path or owner/repo)
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Show a review and its draft
     Show {
@@ -619,6 +703,22 @@ pub enum ReviewCommand {
     Cancel {
         #[arg(help = REVIEW_KEY_HELP)]
         review: String,
+    },
+    /// Open a review's pull request in the browser (`apps.browser`)
+    Open {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Only print the URL
+        #[arg(long)]
+        print: bool,
+    },
+    /// Start a failed or cancelled review again: same pull request, effort, model and priority
+    Retry {
+        #[arg(help = REVIEW_KEY_HELP)]
+        review: String,
+        /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+        #[arg(long)]
+        force_over_cap: bool,
     },
     /// Print a review's agent output
     Log {
@@ -792,6 +892,59 @@ pub enum PrCommand {
     /// Push a task's branch (never forced) and open its pull request
     #[command(after_help = AUTHOR_HELP)]
     Create(PrCreateArgs),
+    /// Open a pull request in the browser (`apps.browser`)
+    Open(ItemOpenArgs),
+    /// Mark a pull request ready for review
+    Ready(ItemRefArgs),
+    /// Turn a pull request back into a draft
+    Draft(ItemRefArgs),
+    /// Add or remove existing labels of a pull request
+    Label(ItemLabelArgs),
+    /// Put a pull request in an open milestone, or take it out with --none
+    Milestone(ItemMilestoneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ItemRefArgs {
+    /// `N` (in --project, or the project of the current directory) or `owner/repo#N`
+    #[arg(value_name = "NUMBER")]
+    pub item: String,
+    /// Project (name, id, root path or owner/repo) for a bare `N`
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ItemOpenArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// Only print the URL
+    #[arg(long)]
+    pub print: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ItemLabelArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// Label to add (it must exist); repeatable
+    #[arg(long, value_name = "LABEL")]
+    pub add: Vec<String>,
+    /// Label to remove; repeatable
+    #[arg(long, value_name = "LABEL")]
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ItemMilestoneArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// Title of an open milestone
+    #[arg(required_unless_present = "none", conflicts_with = "none")]
+    pub milestone: Option<String>,
+    /// Take it out of its milestone
+    #[arg(long)]
+    pub none: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -799,6 +952,12 @@ pub enum IssueCommand {
     /// Open an issue; its milestone, labels and board status must exist
     #[command(after_help = AUTHOR_HELP)]
     Create(IssueCreateArgs),
+    /// Open an issue in the browser (`apps.browser`)
+    Open(ItemOpenArgs),
+    /// Add or remove existing labels of an issue
+    Label(ItemLabelArgs),
+    /// Put an issue in an open milestone, or take it out with --none
+    Milestone(ItemMilestoneArgs),
 }
 
 pub const AUTHOR_HELP: &str = "\

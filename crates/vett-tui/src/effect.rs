@@ -15,12 +15,18 @@ pub enum Effect {
     FetchBuildLog { id: String, offset: u64 },
     /// Answered with `Msg::Done(Done::BuildCancelled)` or `Msg::Failed`.
     CancelBuild { id: String },
+    /// Queue build `id` again; answered with `Msg::Done(Done::BuildQueued)` or `Msg::Failed`.
+    RerunBuild { id: String },
     /// One bulk `start_reviews` call at `effort`, with per-project guide selections (keyed
     /// by project id; projects not in it use their remembered choice); answered with
     /// `Msg::Done(Done::ReviewsStarted)` or `Msg::ReviewsStartFailed`.
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: String,
+        /// `None`: the agent's default.
+        model: Option<String>,
+        /// `None`: normal.
+        priority: Option<String>,
         guides: BTreeMap<String, GuideSelectionDto>,
         /// Past `cost.daily_cap_usd` (the user confirmed after a refusal).
         force_over_cap: bool,

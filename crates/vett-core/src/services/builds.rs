@@ -5,7 +5,7 @@
 //! every future `pump` returns and call `pump` again when one resolves); on stop, `shutdown`,
 //! wait (with a grace period) for `running_count() == 0`, then `cancel_running`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,13 +14,16 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 
 use crate::build::{
-    Admission, BuildJob, BuildLimits, BuildOutcome, BuildPriority, BuildState, StartedBuild,
-    next_admission,
+    Admission, BuildJob, BuildLimits, BuildOutcome, BuildPriority, BuildState, BuildTarget,
+    StartedBuild, next_admission, queue_order,
 };
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::{BuildJobId, ProjectId, TaskId};
-use crate::ports::{BuildRunner, BuildStore, Clock, IdGen, SystemLoad};
+use crate::ports::{
+    BuildRunner, BuildStore, Clock, IdGen, RemoteBuildRunner, RemoteStage, StartedRemoteBuild,
+    SystemLoad,
+};
 use crate::services::events::EventLog;
 
 /// More queued builds than this is not a queue any more; `pump` looks at this many.
@@ -38,6 +41,27 @@ pub struct NewBuild {
     pub cwd: PathBuf,
     pub priority: BuildPriority,
     pub requested_by: String,
+    /// Where to run it. A remote target needs `stage`.
+    pub target: BuildTarget,
+    pub stage: Option<StagePlan>,
+}
+
+/// What a remote build copies to its host: `source_root` (a task's worktree or a project's
+/// root), which must contain the build's `cwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagePlan {
+    /// Names the job's directory on the remote.
+    pub project: String,
+    pub source_root: PathBuf,
+}
+
+/// A configured remote host.
+pub struct RemoteHost {
+    pub runner: Arc<dyn RemoteBuildRunner>,
+    /// At least 1.
+    pub max_concurrent: usize,
+    /// Run locally when the build cannot be started on the host.
+    pub fallback_local: bool,
 }
 
 /// What one `pump` round did.
@@ -59,6 +83,19 @@ pub struct Pumped {
 
 type Stop = Box<dyn Fn() + Send + Sync>;
 
+/// A running build's stop handle and where it runs.
+struct Slot {
+    stop: Stop,
+    on: BuildTarget,
+}
+
+/// What `pick` chose.
+enum Pick {
+    Start(BuildJob),
+    /// The job's host is not configured: fail it.
+    UnknownHost(BuildJob),
+}
+
 pub struct BuildService {
     store: Arc<dyn BuildStore>,
     runner: Arc<dyn BuildRunner>,
@@ -70,7 +107,11 @@ pub struct BuildService {
     limits: BuildLimits,
     /// Running builds' stop handles. Held while submitting, admitting, cancelling and
     /// finishing, so those never interleave.
-    running: futures::lock::Mutex<HashMap<BuildJobId, Stop>>,
+    running: futures::lock::Mutex<HashMap<BuildJobId, Slot>>,
+    remotes: HashMap<String, RemoteHost>,
+    /// Queued remote builds' stages. Kept in memory only: queued builds do not survive a
+    /// restart (`recover`).
+    stages: Mutex<HashMap<BuildJobId, RemoteStage>>,
     /// Set by `shutdown`: no new submissions, nothing new starts.
     closed: AtomicBool,
     wait_reason: Mutex<Option<String>>,
@@ -98,9 +139,61 @@ impl BuildService {
             log_dir,
             limits,
             running: futures::lock::Mutex::new(HashMap::new()),
+            remotes: HashMap::new(),
+            stages: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             wait_reason: Mutex::new(None),
         }
+    }
+
+    /// Adds the configured remote hosts, by name.
+    #[must_use]
+    pub fn with_remotes(mut self, remotes: HashMap<String, RemoteHost>) -> Self {
+        self.remotes = remotes;
+        self
+    }
+
+    /// Names of the configured remote hosts, sorted.
+    pub fn remote_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.remotes.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The staging a remote build needs. `Invalid` for an unknown host, a missing stage plan,
+    /// or a `cwd` outside the staged tree.
+    fn plan_stage(&self, new: &NewBuild) -> CoreResult<Option<(PathBuf, StagePlan)>> {
+        let BuildTarget::Remote { host } = &new.target else {
+            return Ok(None);
+        };
+        if !self.remotes.contains_key(host) {
+            let known = self.remote_names();
+            return Err(CoreError::Invalid {
+                message: format!("no remote named `{host}` is configured"),
+                hint: Some(if known.is_empty() {
+                    "add a `[remote.NAME]` table to the daemon's config.toml".to_string()
+                } else {
+                    format!("configured remotes: {}", known.join(", "))
+                }),
+            });
+        }
+        let Some(plan) = new.stage.clone() else {
+            return Err(CoreError::Invalid {
+                message: "a remote build must run inside a registered project or task".to_string(),
+                hint: Some("run it from a project's clone or a task's worktree".to_string()),
+            });
+        };
+        let Ok(rel) = new.cwd.strip_prefix(&plan.source_root) else {
+            return Err(CoreError::Invalid {
+                message: format!(
+                    "{} is outside {}, the tree a remote build copies",
+                    new.cwd.display(),
+                    plan.source_root.display()
+                ),
+                hint: Some("run it from inside the project or task".to_string()),
+            });
+        };
+        Ok(Some((rel.to_path_buf(), plan)))
     }
 
     /// Queues a build and emits `build.queued`. `Invalid` for an empty command; a
@@ -123,6 +216,7 @@ impl BuildService {
                     .into(),
             );
         }
+        let staged = self.plan_stage(&new)?;
         let id = BuildJobId(self.ids.new_uuid());
         let job = BuildJob {
             id,
@@ -139,8 +233,24 @@ impl BuildService {
             exit_code: None,
             reason: None,
             log: self.log_dir.join(format!("{id}.log")),
+            target: new.target,
+            remote_source: None,
+            fallback: None,
         };
         self.store.insert_build(&job).await?;
+        if let Some((rel_cwd, plan)) = staged {
+            self.stages_lock().insert(
+                id,
+                RemoteStage {
+                    job: id,
+                    project: plan.project,
+                    source_root: plan.source_root,
+                    rel_cwd,
+                    command: job.command.clone(),
+                    log: job.log.clone(),
+                },
+            );
+        }
         self.emit(EventKind::BuildQueued, &job).await?;
         Ok(job)
     }
@@ -168,10 +278,44 @@ impl BuildService {
         Pumped { started, error }
     }
 
+    /// Picks the build to start next: the head of each target's queue (by where it will
+    /// run), in queue order, the first whose target has room. Records why the others wait.
+    fn pick(&self, queued: &mut [BuildJob], running: &HashMap<BuildJobId, Slot>) -> Option<Pick> {
+        queue_order(queued);
+        let load = self.load.snapshot();
+        let mut seen = HashSet::new();
+        let mut reasons = Vec::new();
+        for job in queued.iter() {
+            let on = job.ran_on();
+            if !seen.insert(on.clone()) {
+                continue;
+            }
+            let busy = running.values().filter(|s| s.on == on).count();
+            match &on {
+                BuildTarget::Local => {
+                    match next_admission(std::slice::from_ref(job), busy, &self.limits, &load) {
+                        Admission::Start(_) => return Some(Pick::Start(job.clone())),
+                        Admission::Wait(reason) => reasons.push(reason),
+                        Admission::Idle => {}
+                    }
+                }
+                BuildTarget::Remote { host } => match self.remotes.get(host) {
+                    None => return Some(Pick::UnknownHost(job.clone())),
+                    Some(h) if busy >= h.max_concurrent => {
+                        reasons.push(format!("{host}: all {} slots are busy", h.max_concurrent));
+                    }
+                    Some(_) => return Some(Pick::Start(job.clone())),
+                },
+            }
+        }
+        self.set_wait_reason((!reasons.is_empty()).then(|| reasons.join("; ")));
+        None
+    }
+
     /// Starts the next admitted build. `Ok(false)` when nothing more may start now.
     async fn admit_one(
         self: &Arc<Self>,
-        running: &mut HashMap<BuildJobId, Stop>,
+        running: &mut HashMap<BuildJobId, Slot>,
         started: &mut Vec<BoxFuture<'static, CoreResult<()>>>,
     ) -> CoreResult<bool> {
         let mut queued = self
@@ -180,43 +324,72 @@ impl BuildService {
             .await?;
         // A row whose `running` write failed may still say queued; never start it twice.
         queued.retain(|j| !running.contains_key(&j.id));
-        let admission = next_admission(&queued, running.len(), &self.limits, &self.load.snapshot());
-        let id = match admission {
-            Admission::Idle => {
-                self.set_wait_reason(None);
-                return Ok(false);
+        let mut job = match self.pick(&mut queued, running) {
+            None => return Ok(false),
+            Some(Pick::UnknownHost(mut job)) => {
+                self.stages_lock().remove(&job.id);
+                let reason = format!("`{}` is not a configured remote", job.target);
+                self.record_failure(&mut job, reason).await?;
+                return Ok(true);
             }
-            Admission::Wait(reason) => {
-                self.set_wait_reason(Some(reason));
-                return Ok(false);
-            }
-            Admission::Start(id) => id,
+            Some(Pick::Start(job)) => job,
         };
-        let mut job = queued
-            .into_iter()
-            .find(|j| j.id == id)
-            .expect("the admitted build is queued");
+        let id = job.id;
+        let on = job.ran_on();
         let mut started_job = job.clone();
         started_job.start(self.clock.now())?;
 
-        let StartedBuild { cancel, done } =
-            match self.runner.start(&job.command, &job.cwd, &job.log).await {
-                Ok(build) => build,
-                Err(e) => {
-                    // Best effort: the start error is what the caller needs to see.
-                    let _ = self.record_failure(&mut job, e.message.clone()).await;
-                    return Err(e.into());
+        let StartedBuild { cancel, done } = match &on {
+            BuildTarget::Local => {
+                match self.runner.start(&job.command, &job.cwd, &job.log).await {
+                    Ok(build) => build,
+                    Err(e) => {
+                        // Best effort: the start error is what the caller needs to see.
+                        let _ = self.record_failure(&mut job, e.message.clone()).await;
+                        return Err(e.into());
+                    }
                 }
-            };
+            }
+            BuildTarget::Remote { host } => {
+                let stage = self.stages_lock().remove(&id);
+                let result = match &stage {
+                    Some(stage) => self.remotes[host].runner.start(stage).await,
+                    None => Err(PortError::internal(
+                        "its staging plan was lost; submit it again",
+                    )),
+                };
+                match result {
+                    Ok(StartedRemoteBuild { build, source }) => {
+                        started_job.remote_source = Some(source);
+                        build
+                    }
+                    // Nothing started on the host, so running it locally is safe. It happens
+                    // once: from now on the job runs (and queues) as a local build.
+                    Err(e) if self.remotes[host].fallback_local && stage.is_some() => {
+                        job.fallback = Some(format!(
+                            "could not start on `{host}` ({}); ran locally instead",
+                            e.message
+                        ));
+                        self.save(&job).await?;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        let reason = format!("could not start on `{host}`: {}", e.message);
+                        self.record_failure(&mut job, reason).await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        };
         // From here the build runs: it is tracked and its future returned whatever happens.
-        running.insert(id, cancel);
+        running.insert(id, Slot { stop: cancel, on });
         started.push(self.watch(id, done));
 
         if let Err(e) = self.record(EventKind::BuildStarted, &started_job).await {
             // A build the records do not show as running must not run: stop it, mark it
             // failed. Its future then frees the slot.
-            if let Some(stop) = running.get(&id) {
-                stop();
+            if let Some(slot) = running.get(&id) {
+                (slot.stop)();
             }
             let _ = self
                 .record_failure(&mut started_job, format!("could not record the start: {e}"))
@@ -280,13 +453,14 @@ impl BuildService {
     pub async fn cancel(&self, id: BuildJobId, reason: String) -> CoreResult<BuildJob> {
         let running = self.running.lock().await;
         let mut job = self.get(id).await?;
-        if let (BuildState::Running, Some(stop)) = (job.state, running.get(&id)) {
-            stop();
+        if let (BuildState::Running, Some(slot)) = (job.state, running.get(&id)) {
+            (slot.stop)();
             job.reason = Some(reason);
             self.save(&job).await?;
         } else {
             // Queued, finished (refused by `cancel`), or a `running` row no process belongs to.
             job.cancel(self.clock.now(), Some(reason))?;
+            self.stages_lock().remove(&id);
             self.record(EventKind::BuildCancelled, &job).await?;
         }
         Ok(job)
@@ -345,8 +519,8 @@ impl BuildService {
     pub async fn cancel_running(&self, reason: String) -> CoreResult<usize> {
         let running = self.running.lock().await;
         let mut first_error = None;
-        for (id, stop) in running.iter() {
-            stop();
+        for (id, slot) in running.iter() {
+            (slot.stop)();
             if let Err(e) = self.keep_reason(*id, &reason).await {
                 first_error.get_or_insert(e);
             }
@@ -377,6 +551,85 @@ impl BuildService {
             .list_builds(&[BuildState::Queued], QUEUE_WINDOW)
             .await?
             .len())
+    }
+
+    /// Copies `paths` (relative to the build's source tree) from a successful remote build into
+    /// the existing absolute directory `destination`. Returns the build and the normalized
+    /// paths. `Invalid` for a build that ran locally (or fell back), has not succeeded, whose
+    /// host is no longer configured, or for unsafe paths.
+    pub async fn fetch(
+        &self,
+        id: BuildJobId,
+        destination: &std::path::Path,
+        paths: &[String],
+    ) -> CoreResult<(BuildJob, Vec<PathBuf>)> {
+        let invalid = |message: String, hint: &str| CoreError::Invalid {
+            message,
+            hint: Some(hint.to_string()),
+        };
+        let job = self.get(id).await?;
+        let BuildTarget::Remote { host } = job.ran_on() else {
+            return Err(invalid(
+                format!("build {} ran locally; its files are already here", job.id),
+                "fetch only from builds that ran on a remote",
+            ));
+        };
+        if job.state != BuildState::Succeeded {
+            return Err(invalid(
+                format!("build {} is {}, not succeeded", job.id, job.state.as_str()),
+                "fetch only from a build that succeeded",
+            ));
+        }
+        let (Some(source), Some(remote)) = (&job.remote_source, self.remotes.get(&host)) else {
+            return Err(invalid(
+                format!(
+                    "remote `{host}` of build {} is not configured any more",
+                    job.id
+                ),
+                "add it back to the daemon's config.toml",
+            ));
+        };
+        if !destination.is_absolute() {
+            return Err(invalid(
+                format!("destination {} is not absolute", destination.display()),
+                "pass an absolute directory",
+            ));
+        }
+        if paths.is_empty() {
+            return Err(invalid(
+                "name at least one path to fetch".to_string(),
+                "e.g. `vett build fetch ID --destination out target/release/app`",
+            ));
+        }
+        let paths = paths
+            .iter()
+            .map(|p| crate::build::validate_artifact_path(p))
+            .collect::<CoreResult<Vec<_>>>()?;
+        remote
+            .runner
+            .fetch_artifacts(source, destination, &paths)
+            .await?;
+        Ok((job, paths))
+    }
+
+    /// Per configured host, sorted by name: (name, running, queued). Queued counts only builds
+    /// still bound for that host (not ones that fell back).
+    pub async fn host_counts(&self) -> CoreResult<Vec<(String, usize, usize)>> {
+        let queued = self
+            .store
+            .list_builds(&[BuildState::Queued], QUEUE_WINDOW)
+            .await?;
+        let running = self.running.lock().await;
+        Ok(self
+            .remote_names()
+            .into_iter()
+            .map(|name| {
+                let here = |t: &BuildTarget| t.host() == Some(name.as_str());
+                let r = running.values().filter(|s| here(&s.on)).count();
+                let q = queued.iter().filter(|j| here(&j.ran_on())).count();
+                (name, r, q)
+            })
+            .collect())
     }
 
     /// Why the head of the queue is not running, as of the last `pump`; `the daemon is
@@ -443,6 +696,10 @@ impl BuildService {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    fn stages_lock(&self) -> std::sync::MutexGuard<'_, HashMap<BuildJobId, RemoteStage>> {
+        self.stages.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_wait_reason(&self, reason: Option<String>) {

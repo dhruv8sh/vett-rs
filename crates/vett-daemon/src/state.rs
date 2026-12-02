@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 use vett_core::Timestamp;
+use vett_core::error::PortError;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, ReviewStore, SleepInhibitor,
-    StateStore, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, RemoteBuildRunner,
+    ReviewStore, SleepInhibitor, StateStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
 use vett_core::services::boards::BoardPrefs;
-use vett_core::services::builds::{BuildService, Pumped};
+use vett_core::services::builds::{BuildService, Pumped, RemoteHost};
 use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
@@ -53,7 +54,16 @@ pub struct Ports {
     pub state: Arc<dyn StateStore>,
     /// What every agent call cost.
     pub costs: Arc<dyn CostStore>,
+    /// Makes the runner of each configured `[remote.NAME]`.
+    pub remotes: RemoteFactory,
 }
+
+/// Makes a remote build runner from its name and `[remote.NAME]` settings.
+pub type RemoteFactory = Arc<
+    dyn Fn(&str, &crate::config::RemoteConfig) -> Result<Arc<dyn RemoteBuildRunner>, PortError>
+        + Send
+        + Sync,
+>;
 
 pub struct Inner {
     pub projects: ProjectService,
@@ -150,6 +160,28 @@ fn keep_awake_service(
 }
 
 /// The event bus, the newest published sequence number, and the log that publishes on it.
+/// The runner and limits of each configured `[remote.NAME]`.
+fn remote_hosts(
+    ports: &Ports,
+    config: &Config,
+) -> anyhow::Result<std::collections::HashMap<String, RemoteHost>> {
+    config.check_remotes()?;
+    let mut remotes = std::collections::HashMap::new();
+    for (name, remote) in &config.remote {
+        let runner = (ports.remotes)(name, remote)
+            .map_err(|e| anyhow::anyhow!("remote `{name}`: {}", e.message))?;
+        remotes.insert(
+            name.clone(),
+            RemoteHost {
+                runner,
+                max_concurrent: remote.max_concurrent,
+                fallback_local: remote.fallback_local,
+            },
+        );
+    }
+    Ok(remotes)
+}
+
 fn event_log(ports: &Ports) -> (broadcast::Sender<Event>, Arc<AtomicU64>, Arc<EventLog>) {
     let (bus, _) = broadcast::channel(1024);
     let last_seq = Arc::new(AtomicU64::new(0));
@@ -240,16 +272,20 @@ impl AppState {
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
         let limits = config.builds.limits(ports.load.snapshot().cpus)?;
-        let builds = Arc::new(BuildService::new(
-            ports.builds.clone(),
-            ports.runner.clone(),
-            ports.load.clone(),
-            ports.clock.clone(),
-            ports.ids.clone(),
-            events.clone(),
-            paths.log_dir().join("builds"),
-            limits,
-        ));
+        let remotes = remote_hosts(&ports, &config)?;
+        let builds = Arc::new(
+            BuildService::new(
+                ports.builds.clone(),
+                ports.runner.clone(),
+                ports.load.clone(),
+                ports.clock.clone(),
+                ports.ids.clone(),
+                events.clone(),
+                paths.log_dir().join("builds"),
+                limits,
+            )
+            .with_remotes(remotes),
+        );
 
         let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
         let settings = settings_service(&ports, guides.clone(), &config)?;

@@ -122,6 +122,9 @@ pub fn build_job(n: u128, command: &str, queued: &str) -> vett_core::build::Buil
         exit_code: None,
         reason: None,
         log: PathBuf::from(format!("/logs/{n}.log")),
+        target: vett_core::build::BuildTarget::Local,
+        remote_source: None,
+        fallback: None,
     }
 }
 

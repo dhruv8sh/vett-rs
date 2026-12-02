@@ -41,8 +41,8 @@ The request and response schemas are the `PrDraft*`, `CreatePr*`, `IssueDraft*`,
 
 ## CLI and TUI contract
 
-- The CLI exposes `vett task pr draft <task>` and `vett task pr create <task>`, plus `vett issue draft` and `vett issue create`. Draft commands accept optional title/body and profile overrides; create commands require final title/body and use `--yes` for their normal TTY/non-TTY confirmation policy.
-- A draft is rendered for editing before the caller invokes create. The CLI never chains drafting into creation automatically. `--json` returns the corresponding draft or creation DTO exactly once.
+- The CLI exposes `vett pr create <task>` and `vett issue create`, as the architecture spec (§9.1) has them. Each drafts, edits and creates in one command: the agent writes whatever `--title` and `--body-file` leave out; on a terminal the draft opens in the editor and vett asks before creating; elsewhere `--yes` is required and skips both. `--json` returns the creation DTO exactly once. (An earlier version of this design had separate `vett task pr draft|create` and `vett issue draft` commands; they were folded into `create`. The draft routes stay in the API for the TUI and other clients.)
+- Small edits of existing items: `vett pr ready|draft`, `vett pr|issue label`, `vett pr|issue milestone` and `vett pr|issue open`.
 - The TUI presents the same sequence: draft, edit title/body and metadata, confirm, create. It opens a returned URL only when the resolved project setting allows it.
 
 ## Non-goals

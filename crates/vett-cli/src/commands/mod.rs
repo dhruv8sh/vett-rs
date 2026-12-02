@@ -5,6 +5,7 @@ mod config;
 mod cost;
 pub mod daemon;
 mod events;
+mod item;
 mod launch;
 mod list;
 mod notify;
@@ -38,12 +39,13 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Build { command } => build::run(&ctx, command).await,
         Command::Config { command } => config::run(&ctx, command).await,
         Command::Review { command } => review::run(&ctx, command).await,
-        Command::Events { after } => events::run(&ctx, after).await,
+        Command::Events { after, kinds } => events::run(&ctx, after, &kinds).await,
         Command::Pr { command } => author::pr(&ctx, command).await,
         Command::Issue { command } => author::issue(&ctx, command).await,
         Command::Cost(args) => cost::run(&ctx, args).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
+        Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {
         crate::version::check(&ctx).await;

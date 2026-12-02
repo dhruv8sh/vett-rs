@@ -1,4 +1,4 @@
-//! `vett review ...` against an in-process daemon wired with the testkit fakes (forge, git,
+//! `vett review ...` (and the small PR and issue edits, `vett pr ready` etc.) against an in-process daemon wired with the testkit fakes (forge, git,
 //! store and review agent). The real `vett` binary talks to it over the daemon's socket, so
 //! these tests cover argument parsing, exit codes, output and the editor flow, but not `gh`
 //! or `claude` themselves (those have their own adapter tests).
@@ -79,6 +79,7 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
         notifier: Arc::new(vett_testkit::fakes::FakeNotifier::default()),
         state: store.clone(),
         costs: store.clone(),
+        remotes: Arc::new(|_, _| unreachable!("no remotes configured")),
     };
     let state = AppState::new(ports, paths, Config::default()).unwrap();
     let app = vett_daemon::app(state);
@@ -1509,4 +1510,212 @@ fn a_review_records_its_cost_and_the_daily_cap_refuses_new_starts_unless_forced(
     assert_eq!(runs[0]["number"], 8);
     let (_, report) = f.json(&["cost"]);
     assert_eq!(report["cap"]["level"], "reached", "{report}");
+}
+
+#[test]
+fn retry_restarts_a_cancelled_review_with_its_settings() {
+    let f = fixture();
+    let (_, runs) = f.json(&[
+        "review",
+        "start",
+        "acme/widget#7",
+        "--effort",
+        "high",
+        "--priority",
+        "urgent",
+        "--no-guide",
+    ]);
+    let id = runs[0]["id"].as_str().unwrap().to_string();
+    f.wait_state(&id, "running");
+
+    // Still running: nothing to retry.
+    let (code, doc) = f.json(&["review", "retry", &id]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert!(
+        doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("review log")
+    );
+
+    f.json(&["review", "cancel", &id]);
+    f.wait_state(&id, "cancelled");
+    let (code, again) = f.json(&["review", "retry", &id[id.len() - 8..]]);
+    assert_eq!(code, 0, "{again}");
+    assert_ne!(again[0]["id"], id.as_str());
+    assert_eq!(again[0]["number"], 7);
+    assert_eq!(again[0]["effort"], "high");
+    assert_eq!(again[0]["priority"], "urgent");
+}
+
+#[test]
+fn retry_refuses_a_draft() {
+    let f = fixture();
+    let id = f.drafted();
+    let (code, doc) = f.json(&["review", "retry", &id]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert!(
+        doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("review show")
+    );
+}
+
+#[test]
+fn pr_ready_draft_labels_and_milestone() {
+    use vett_core::forge::ItemState;
+    use vett_testkit::builders::{label, milestone, pr};
+    use vett_testkit::fakes::ForgeEdit;
+    let f = fixture();
+    let mut draft = pr(
+        "acme/widget",
+        7,
+        "alice",
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    );
+    draft.is_draft = true;
+    f.forge.add_pr(draft);
+    f.forge.add_label(label("acme/widget", "bug"));
+    f.forge.add_milestone(milestone("acme/widget", 1, "v2.1"));
+
+    // `N` resolves to the current directory's project.
+    let (code, doc) = f.json(&["pr", "ready", "7"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["repo"], "acme/widget");
+    assert_eq!(doc["change"], "draft");
+    assert_eq!(doc["draft"], false);
+    let out = f
+        .vett()
+        .args(["pr", "draft", "acme/widget#7"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("acme/widget#7 is now a draft"), "{text}");
+
+    let (code, doc) = f.json(&["pr", "label", "7", "--add", "bug"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["add"], json!(["bug"]));
+    let (code, doc) = f.json(&["issue", "milestone", "7", "v2.1"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["kind"], "issue");
+    let (code, doc) = f.json(&["pr", "milestone", "7", "--none"]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(doc["milestone"].is_null(), "{doc}");
+
+    let edits = f.forge.edits();
+    assert!(
+        matches!(
+            edits[0],
+            ForgeEdit::Draft {
+                number: 7,
+                draft: false,
+                ..
+            }
+        ),
+        "{edits:?}"
+    );
+    assert!(
+        matches!(
+            edits[1],
+            ForgeEdit::Draft {
+                number: 7,
+                draft: true,
+                ..
+            }
+        ),
+        "{edits:?}"
+    );
+    assert_eq!(edits.len(), 5, "{edits:?}");
+
+    // Usage errors: nothing to change, an unknown label, no milestone given, a bad ref.
+    let (code, doc) = f.json(&["pr", "label", "7"]);
+    assert_eq!((code, &doc["error"]["code"]), (2, &json!("usage")), "{doc}");
+    let (code, doc) = f.json(&["pr", "label", "7", "--add", "nope"]);
+    assert_eq!(code, 2, "{doc}");
+    let (code, doc) = f.json(&["issue", "milestone", "7"]);
+    assert_eq!(code, 2, "{doc}");
+    let (code, doc) = f.json(&["issue", "label", "x7", "--add", "bug"]);
+    assert_eq!(code, 2, "{doc}");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("an issue"),
+        "{doc}"
+    );
+    let (code, doc) = f.json(&["pr", "ready", "99"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
+}
+
+#[test]
+fn open_and_print_urls_of_prs_issues_and_reviews() {
+    let f = fixture();
+    let (code, doc) = f.json(&["pr", "open", "7", "--print"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["url"], PR7);
+    assert_eq!(doc["opened"], false);
+    let out = f
+        .vett()
+        .args(["issue", "open", "acme/widget#12", "--print"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "https://github.com/acme/widget/issues/12\n"
+    );
+
+    let record = f.home.path().join("browser-argv");
+    let browser = script(
+        f.home.path(),
+        "browser.sh",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            record.display()
+        ),
+    );
+    let (code, doc) = f.json(&[
+        "config",
+        "set",
+        "apps.browser",
+        &browser.display().to_string(),
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let (_, runs) = f.json(&["review", "start", "acme/widget#7"]);
+    let id = runs[0]["short_id"].as_str().unwrap().to_string();
+    let (code, doc) = f.json(&["review", "open", &id]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["opened"], true);
+    assert_eq!(wait_file(&record), format!("{PR7}\n"));
+}
+
+#[test]
+fn list_filters_by_project() {
+    let f = fixture();
+    f.json(&["review", "start", "acme/widget#7"]);
+    for selector in ["widget", "acme/widget", "."] {
+        let (code, runs) = f.json(&["review", "list", "--project", selector]);
+        assert_eq!(code, 0, "{runs}");
+        assert_eq!(runs.as_array().unwrap().len(), 1, "{selector}: {runs}");
+    }
+    let (code, doc) = f.json(&["review", "list", "--project", "nope"]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (3, &json!("not_found")),
+        "{doc}"
+    );
 }

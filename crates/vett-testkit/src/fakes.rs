@@ -354,6 +354,11 @@ pub enum ForgeEdit {
         number: u64,
         edit: LabelEdit,
     },
+    Draft {
+        repo: RepoSlug,
+        number: u64,
+        draft: bool,
+    },
 }
 
 #[derive(Default)]
@@ -788,6 +793,35 @@ impl Forge for FakeForge {
             kind,
             number,
             milestone: milestone.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    async fn set_pr_draft(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        draft: bool,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(pr) = data
+            .prs
+            .iter_mut()
+            .find(|p| &p.repo == repo && p.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        pr.is_draft = draft;
+        data.edits.push(ForgeEdit::Draft {
+            repo: repo.clone(),
+            number,
+            draft,
         });
         Ok(())
     }
@@ -1423,6 +1457,8 @@ impl BuildStore for MemStore {
                 stored.finished_at = job.finished_at;
                 stored.exit_code = job.exit_code;
                 stored.reason.clone_from(&job.reason);
+                stored.remote_source.clone_from(&job.remote_source);
+                stored.fallback.clone_from(&job.fallback);
                 Ok(true)
             }
             None => Ok(false),
@@ -1521,6 +1557,58 @@ impl BuildRunner for FakeRunner {
                     .unwrap_or_else(|_| BuildOutcome::Error("fake runner dropped".into()))
             }),
         })
+    }
+}
+
+/// A `RemoteBuildRunner` the test drives, like [`FakeRunner`]. Its staged source is
+/// `/remote/<project>/<job>/source`; fetches are recorded.
+#[derive(Default)]
+pub struct FakeRemoteRunner {
+    pub inner: FakeRunner,
+    stages: Mutex<Vec<vett_core::ports::RemoteStage>>,
+    fetches: Mutex<Vec<(String, PathBuf, Vec<PathBuf>)>>,
+}
+
+impl FakeRemoteRunner {
+    /// Stages of started builds, in start order.
+    pub fn stages(&self) -> Vec<vett_core::ports::RemoteStage> {
+        self.stages.lock().unwrap().clone()
+    }
+
+    pub fn fetches(&self) -> Vec<(String, PathBuf, Vec<PathBuf>)> {
+        self.fetches.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl vett_core::ports::RemoteBuildRunner for FakeRemoteRunner {
+    async fn start(
+        &self,
+        stage: &vett_core::ports::RemoteStage,
+    ) -> Result<vett_core::ports::StartedRemoteBuild, PortError> {
+        let build = self
+            .inner
+            .start(&stage.command, &stage.source_root, &stage.log)
+            .await?;
+        self.stages.lock().unwrap().push(stage.clone());
+        Ok(vett_core::ports::StartedRemoteBuild {
+            build,
+            source: format!("/remote/{}/{}/source", stage.project, stage.job),
+        })
+    }
+
+    async fn fetch_artifacts(
+        &self,
+        source: &str,
+        destination: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), PortError> {
+        self.fetches.lock().unwrap().push((
+            source.to_string(),
+            destination.to_path_buf(),
+            paths.to_vec(),
+        ));
+        Ok(())
     }
 }
 

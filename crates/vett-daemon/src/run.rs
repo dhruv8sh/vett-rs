@@ -125,6 +125,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         ids: Arc::new(UuidV7Ids),
         inhibitor: Arc::from(vett_system::inhibit::system_inhibitor()),
         notifier: Arc::from(vett_system::notify::system_notifier()),
+        remotes: ssh_remotes(paths.runtime_dir.join("ssh")),
     };
     // Before binding: an invalid `[builds]` section must not leave a socket behind.
     // `Config::load` validated it already; a `ConfigError` here still reports as `invalid`.
@@ -205,4 +206,12 @@ fn record_startup_error(paths: &Paths, e: &anyhow::Error) {
     } else {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+/// Remote runners over SSH, their control sockets in `control_dir`.
+fn ssh_remotes(control_dir: std::path::PathBuf) -> crate::state::RemoteFactory {
+    Arc::new(move |name, remote| {
+        let runner = vett_build::SshRemoteRunner::new(remote.ssh_host(name, &control_dir))?;
+        Ok(Arc::new(runner) as Arc<dyn vett_core::ports::RemoteBuildRunner>)
+    })
 }

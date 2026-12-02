@@ -23,7 +23,11 @@ use crate::widgets::{
 };
 
 pub const SHOWN: &[Resource] = &[Resource::Builds];
-pub const KEYS: &[(&str, &str)] = &[("c", "cancel the selected build (asks first)")];
+pub const KEYS: &[(&str, &str)] = &[
+    ("c", "cancel the selected build (asks first)"),
+    ("R", "run the selected build again (asks first)"),
+    ("f", "how to fetch files from the selected remote build"),
+];
 
 /// Poll a running build's log this often.
 const LOG_POLL: Duration = Duration::from_secs(1);
@@ -170,15 +174,46 @@ fn state_text(b: &BuildDto) -> String {
 }
 
 fn note(b: &BuildDto) -> &str {
-    b.waiting.as_deref().or(b.reason.as_deref()).unwrap_or("")
+    b.waiting
+        .as_deref()
+        .or(b.fallback.as_deref())
+        .or(b.reason.as_deref())
+        .unwrap_or("")
+}
+
+/// The "where" column: `local`, the remote's name, or `name→local` after a fallback.
+fn where_text(b: &BuildDto) -> String {
+    let host = b.target.strip_prefix("remote:");
+    match (host, b.fallback.is_some()) {
+        (Some(h), true) => format!("{h}→local"),
+        (Some(h), false) => h.to_string(),
+        (None, _) => "local".to_string(),
+    }
+}
+
+/// Each remote host's load for the queue's title: ` · buildbox 1/2 +3`.
+fn hosts_text(app: &App) -> String {
+    let Some(status) = &app.data.status else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for r in &status.remotes {
+        let _ = write!(out, " · {} {}/{}", r.name, r.running, r.max_concurrent);
+        if r.queued > 0 {
+            let _ = write!(out, " +{}", r.queued);
+        }
+    }
+    out
 }
 
 /// Whether `/` lets `b` through: its columns (but its relative age).
 fn matches(filter: &Filter, b: &BuildDto) -> bool {
     let state = state_text(b);
+    let place = where_text(b);
     filter.matches([
         b.short_id.as_str(),
         &state,
+        &place,
         b.project.as_deref().unwrap_or("-"),
         &b.command,
         note(b),
@@ -229,6 +264,44 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             );
             let id = build.id.clone();
             app.confirm(dialog, Action::CancelBuild { id });
+            Some(Vec::new())
+        }
+        KeyCode::Char('R') => {
+            let Some(build) = selected(app) else {
+                app.info("no build selected");
+                return Some(Vec::new());
+            };
+            let dialog = ConfirmDialog::new(
+                format!("Run build {} again?", build.short_id),
+                vec![
+                    format!("command  {}", build.command),
+                    format!("cwd      {}", build.cwd),
+                    format!("on       {}", build.target),
+                ],
+            );
+            let id = build.id.clone();
+            app.confirm(dialog, Action::RerunBuild { id });
+            Some(Vec::new())
+        }
+        KeyCode::Char('f') => {
+            let text = match selected(app) {
+                None => "no build selected".to_string(),
+                Some(b) if b.ran_on == "local" => {
+                    format!(
+                        "build {} ran locally; its files are already here",
+                        b.short_id
+                    )
+                }
+                Some(b) if b.state != "succeeded" => format!(
+                    "build {} is {}; only a succeeded remote build can be fetched from",
+                    b.short_id, b.state
+                ),
+                Some(b) => format!(
+                    "fetch with: vett build fetch {} --destination DIR PATH…",
+                    b.short_id
+                ),
+            };
+            app.info(text);
             Some(Vec::new())
         }
         _ => None,
@@ -296,6 +369,7 @@ fn row<'a>(b: &'a BuildDto, app: &App) -> TableRow<'a> {
             Cell::from(b.short_id.as_str()),
             Cell::from(state).style(fmt::state_style(&b.state)),
             Cell::from(b.project.as_deref().unwrap_or("-")),
+            Cell::from(where_text(b)),
             Cell::from(b.command.as_str()),
             Cell::from(fmt::age(when, app.wall)),
             Cell::from(note).dim(),
@@ -303,13 +377,14 @@ fn row<'a>(b: &'a BuildDto, app: &App) -> TableRow<'a> {
     )
 }
 
-const HEADER: &[&str] = &["id", "state", "project", "command", "age", "note"];
+const HEADER: &[&str] = &["id", "state", "project", "where", "command", "age", "note"];
 
 fn widths() -> Vec<Constraint> {
     vec![
         Constraint::Length(8),
         Constraint::Length(12),
         Constraint::Length(14),
+        Constraint::Length(12),
         Constraint::Fill(2),
         Constraint::Length(5),
         Constraint::Fill(1),
@@ -332,8 +407,9 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let queue_len = queue.len();
     SelectableTable::new(
         format!(
-            " Queue ({}){} ",
+            " Queue ({}){}{} ",
             filter.count(queue_len, all_queue.len()),
+            hosts_text(app),
             filter.suffix()
         ),
         HEADER,
@@ -520,6 +596,32 @@ mod tests {
     }
 
     #[test]
+    fn rerun_asks_first_and_y_queues_it_again() {
+        // `r` stays the global refresh.
+        let mut refresh = on_builds();
+        let fx = update(&mut refresh, key('r'));
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)), "{fx:?}");
+        assert_eq!(refresh.modal, None);
+
+        let mut app = on_builds();
+        let fx = update(&mut app, key('R'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::RerunBuild { .. })));
+        let Some(Modal::Confirm { dialog, .. }) = &app.modal else {
+            panic!("no confirm dialog: {:?}", app.modal);
+        };
+        assert!(dialog.title.contains("run00001"));
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::RerunBuild {
+            id: "build-run00001".into()
+        }));
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::BuildQueued(Box::new(build("new00009", "queued")))),
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
+    }
+
+    #[test]
     fn cancel_n_or_esc_does_nothing() {
         for k in [key('n'), code(KeyCode::Esc)] {
             let mut app = on_builds();
@@ -634,5 +736,94 @@ mod tests {
         let screen = render(&app, 100, 30);
         assert!(screen.contains("Cancel build run00001?"), "{screen}");
         assert!(screen.contains("confirm"));
+    }
+
+    fn remote_build(short: &str, state: &str, host: &str, fell_back: bool) -> BuildDto {
+        let mut b = build(short, state);
+        b.target = format!("remote:{host}");
+        if fell_back {
+            b.ran_on = "local".into();
+            b.fallback = Some(format!("could not start on `{host}`; ran locally instead"));
+        } else {
+            b.ran_on = b.target.clone();
+        }
+        b
+    }
+
+    #[test]
+    fn where_column_and_note_show_targets_and_fallbacks() {
+        assert_eq!(where_text(&build("a", "running")), "local");
+        assert_eq!(
+            where_text(&remote_build("b", "running", "buildbox", false)),
+            "buildbox"
+        );
+        let fell = remote_build("c", "succeeded", "flaky", true);
+        assert_eq!(where_text(&fell), "flaky→local");
+        assert!(note(&fell).contains("ran locally"));
+    }
+
+    #[test]
+    fn the_queue_title_shows_each_hosts_load() {
+        let mut app = on_builds();
+        let mut status = status();
+        status.remotes = vec![
+            vett_api::RemoteStatusDto {
+                name: "buildbox".into(),
+                running: 1,
+                queued: 3,
+                max_concurrent: 2,
+            },
+            vett_api::RemoteStatusDto {
+                name: "spare".into(),
+                running: 0,
+                queued: 0,
+                max_concurrent: 1,
+            },
+        ];
+        app.data.status = Some(status);
+        assert_eq!(hosts_text(&app), " · buildbox 1/2 +3 · spare 0/1");
+    }
+
+    #[test]
+    fn fetch_explains_itself_or_refuses() {
+        let cases = [
+            (build("loc00001", "succeeded"), "ran locally"),
+            (
+                remote_build("run00002", "running", "buildbox", false),
+                "is running",
+            ),
+            (
+                remote_build("fel00003", "succeeded", "flaky", true),
+                "ran locally",
+            ),
+            (
+                remote_build("rem00004", "succeeded", "buildbox", false),
+                "vett build fetch rem00004 --destination",
+            ),
+        ];
+        for (b, expected) in cases {
+            let mut app = on_builds();
+            update(&mut app, Msg::Loaded(Loaded::Builds(vec![b])));
+            let fx = update(&mut app, key('f'));
+            assert!(fx.is_empty(), "{fx:?}");
+            let text = app.status.unwrap().text;
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_filter_matches_the_host() {
+        let mut app = on_builds();
+        let mut list = builds();
+        list.push(remote_build("rem00009", "succeeded", "buildbox", false));
+        update(&mut app, Msg::Loaded(Loaded::Builds(list)));
+        app.builds.filter.open();
+        for c in "buildbox".chars() {
+            app.builds
+                .filter
+                .key(crossterm::event::KeyEvent::from(KeyCode::Char(c)));
+        }
+        let ids: Vec<&str> = ordered(&app).iter().map(|b| b.short_id.as_str()).collect();
+        assert_eq!(ids, vec!["rem00009"]);
     }
 }

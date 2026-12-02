@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use uuid::Uuid;
 use vett_core::build::{
-    Admission, BuildJob, BuildLimits, BuildOutcome, BuildPriority, BuildState, LoadSnapshot,
-    next_admission, queue_order,
+    Admission, BuildJob, BuildLimits, BuildOutcome, BuildPriority, BuildState, BuildTarget,
+    LoadSnapshot, next_admission, queue_order, validate_artifact_path, validate_remote_name,
 };
 use vett_core::error::CoreError;
 use vett_core::ids::BuildJobId;
@@ -27,6 +27,9 @@ fn job(n: u128, priority: BuildPriority, queued: &str) -> BuildJob {
         exit_code: None,
         reason: None,
         log: PathBuf::from(format!("/logs/{n}.log")),
+        target: BuildTarget::Local,
+        remote_source: None,
+        fallback: None,
     }
 }
 
@@ -274,4 +277,69 @@ fn cancelled_outcome_keeps_the_requested_reason_or_says_cancelled() {
     j.reason = Some("interrupted".into());
     j.finish(at, &BuildOutcome::Exited(0)).unwrap();
     assert_eq!((j.state, j.reason), (BuildState::Succeeded, None));
+}
+
+#[test]
+fn targets_round_trip_as_text() {
+    let remote = BuildTarget::Remote {
+        host: "buildbox".into(),
+    };
+    assert_eq!(BuildTarget::Local.to_string(), "local");
+    assert_eq!(remote.to_string(), "remote:buildbox");
+    assert_eq!(BuildTarget::parse("local"), Some(BuildTarget::Local));
+    assert_eq!(BuildTarget::parse("remote:buildbox"), Some(remote.clone()));
+    for bad in ["", "remote", "remote:", "remote:bad host", "elsewhere"] {
+        assert_eq!(BuildTarget::parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(remote.host(), Some("buildbox"));
+    assert_eq!(BuildTarget::Local.host(), None);
+    let json = serde_json::to_value(&remote).unwrap();
+    assert_eq!(json, serde_json::json!("remote:buildbox"));
+    assert_eq!(serde_json::from_value::<BuildTarget>(json).unwrap(), remote);
+    assert!(serde_json::from_value::<BuildTarget>(serde_json::json!("remote:")).is_err());
+}
+
+#[test]
+fn remote_names_are_ascii_identifiers() {
+    for good in ["buildbox", "box-2", "a_b", "X"] {
+        assert!(validate_remote_name(good).is_ok(), "{good}");
+    }
+    for bad in ["", "two words", "box.local", "ünï", "a/b", &"x".repeat(65)] {
+        assert!(validate_remote_name(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_remote_job_says_where_it_ran() {
+    let mut j = job(1, BuildPriority::Interactive, "2026-11-26T12:00:00Z");
+    assert_eq!(j.ran_on(), BuildTarget::Local);
+    j.target = BuildTarget::Remote {
+        host: "buildbox".into(),
+    };
+    assert_eq!(j.ran_on(), j.target);
+    j.fallback = Some("buildbox unreachable; ran locally".into());
+    assert_eq!(j.ran_on(), BuildTarget::Local);
+}
+
+#[test]
+fn artifact_paths_stay_inside_the_source_tree() {
+    for good in ["target/release/app", "dist", "a/b/c.txt", "./out"] {
+        assert!(validate_artifact_path(good).is_ok(), "{good}");
+    }
+    assert_eq!(
+        validate_artifact_path("./out/x").unwrap(),
+        PathBuf::from("out/x")
+    );
+    for bad in [
+        "",
+        ".",
+        "/etc/passwd",
+        "../x",
+        "a/../../x",
+        "a/..",
+        "a\0b",
+        "~/x",
+    ] {
+        assert!(validate_artifact_path(bad).is_err(), "{bad:?}");
+    }
 }
