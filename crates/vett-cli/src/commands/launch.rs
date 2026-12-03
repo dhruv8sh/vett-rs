@@ -58,6 +58,7 @@ pub async fn run(
 }
 
 /// [`run`], with the base suggestion the task was created from in the `--json` document.
+#[allow(clippy::too_many_lines)]
 pub async fn run_with(
     ctx: &Ctx,
     task: &TaskDto,
@@ -68,6 +69,15 @@ pub async fn run_with(
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     check_agent(&opts)?;
+    if opts.selection.dry_run_selection {
+        return super::selection_args::dry_run(
+            ctx,
+            &task.project_id,
+            "task",
+            selection_request(&opts),
+        )
+        .await;
+    }
     // The project's apps (terminal, editor).
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
     let term = choose_terminal(settings.as_ref(), &config)?;
@@ -202,6 +212,18 @@ fn vett_core_quote(command: &str) -> String {
     }
 }
 
+/// The flags as the daemon's selection request: the selection flags, and the launch's own
+/// `--model`, `--effort` and `--mode`. `--no-context` and `--no-context-defaults` are the same.
+fn selection_request(opts: &LaunchArgs) -> SelectionRequestDto {
+    SelectionRequestDto {
+        model: opts.model.clone(),
+        effort: opts.effort.clone(),
+        permission_mode: opts.mode.clone(),
+        no_context_defaults: opts.no_context || opts.selection.no_context_defaults,
+        ..opts.selection.to_dto()
+    }
+}
+
 /// What the session runs as, and the files it gets: the daemon resolves the flags, the task
 /// profile and the project's settings, and reads the persona and context files from the
 /// clone. The context files go before `attached` (the files of `--file`).
@@ -223,13 +245,7 @@ async fn resolve(
             &TaskQuery { project },
             &TaskLaunchReq {
                 mentions: refs::extract(prompt),
-                selection: SelectionRequestDto {
-                    model: opts.model.clone(),
-                    effort: opts.effort.clone(),
-                    permission_mode: opts.mode.clone(),
-                    no_context_defaults: opts.no_context,
-                    ..SelectionRequestDto::default()
-                },
+                selection: selection_request(opts),
             },
         )
         .await?;

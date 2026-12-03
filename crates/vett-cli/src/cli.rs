@@ -24,6 +24,11 @@ pub enum Command {
     Daemon(DaemonArgs),
     /// Show daemon status
     Status,
+    /// List profiles and personas, and choose default profiles
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     /// Manage registered projects
     Project {
         #[command(subcommand)]
@@ -198,6 +203,41 @@ pub enum DaemonCommand {
         /// Only print where the log file is
         #[arg(long)]
         path: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// List the profiles and personas of a project, and its default profiles
+    List {
+        /// Project (name, id or root path; default: the current directory's project)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Show one profile
+    Show {
+        /// The profile's name
+        name: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Set (or with --forget, clear) the default profile for a kind of work
+    Default {
+        /// The kind of work
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(["task", "review", "build"]))]
+        kind: String,
+        /// The profile (not with --forget)
+        #[arg(required_unless_present = "forget", conflicts_with = "forget")]
+        name: Option<String>,
+        /// For every project (the user's default) instead of this one
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Clear the default of this scope: it inherits again
+        #[arg(long)]
+        forget: bool,
+        /// Project (name, id or root path; default: the current directory's project)
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -407,6 +447,9 @@ pub struct LaunchArgs {
     /// Allow --mode bypassPermissions without typing `yes`
     #[arg(long)]
     pub i_understand_bypass: bool,
+    /// Profile, persona and context (`--mode`, `--effort` and `--model` also apply)
+    #[command(flatten)]
+    pub selection: crate::commands::SelectionArgs,
 }
 
 /// Permission modes, as `claude --permission-mode` names them (`default` passes none).
@@ -793,6 +836,9 @@ pub struct ReviewStartArgs {
     /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
     #[arg(long)]
     pub force_over_cap: bool,
+    /// Profile, persona and context (`--effort` and `--model` also apply)
+    #[command(flatten)]
+    pub selection: crate::commands::SelectionArgs,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

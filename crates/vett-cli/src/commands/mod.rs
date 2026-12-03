@@ -9,14 +9,17 @@ mod item;
 mod launch;
 mod list;
 mod notify;
+mod profile;
 mod project;
 mod review;
 mod review_guide;
+mod selection_args;
 pub mod setup;
 mod status;
 mod task;
 mod tui;
 
+pub use selection_args::SelectionArgs;
 use vett_api::ErrorBody;
 
 use crate::cli::Command;
@@ -32,6 +35,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
         Command::Status => status::run(&ctx).await,
+        Command::Profile { command } => profile::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,
         Command::List(args) => list::run(&ctx, args).await,
         Command::Setup(args) => setup::run(&ctx, args).await,

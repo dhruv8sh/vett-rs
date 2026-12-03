@@ -369,8 +369,14 @@ pub async fn run(ctx: &Ctx, args: ReviewGuideArgs) -> CmdResult {
         Some(GuideAction::Forget) => ctx.client.forget_review_guide(&project).await?,
     };
     if ctx.json {
+        // One DTO on stdout; its `warnings` are in it.
         output::print_json(&info);
-    } else if show {
+        return Ok(());
+    }
+    for w in &info.warnings {
+        eprintln!("warning: {w}");
+    }
+    if show {
         output::emit_raw(&render_guides(&info));
     } else {
         out!("{}", remembered_line(&info));
