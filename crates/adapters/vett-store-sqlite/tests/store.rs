@@ -199,9 +199,11 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
         )
     };
     let widget = store.settings(scope(1)).await.unwrap();
+    // The remembered guide lands in `context.review`, then the persona migration moves it.
+    assert_eq!(widget["context.review"], serde_json::json!([]));
     assert_eq!(
-        widget["context.review"],
-        serde_json::json!([".claude/agents/pr-reviewer.md"])
+        widget["persona.review"],
+        serde_json::json!(".claude/agents/pr-reviewer.md")
     );
     let gadget = store.settings(scope(2)).await.unwrap();
     assert_eq!(gadget["context.review"], serde_json::json!([]));
@@ -399,5 +401,95 @@ async fn version_10_builds_migrate_as_local() {
     assert_eq!(
         (jobs[0].remote_source.clone(), jobs[0].fallback.clone()),
         (None, None)
+    );
+}
+
+/// Opens a store, rewinds it to version 11 (before the review persona), runs `seed`
+/// against the raw connection, then reopens it so the persona migration runs.
+fn migrate_from_version_11(seed: &str) -> rusqlite::Connection {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(&format!("{seed} PRAGMA user_version = 11;"))
+        .unwrap();
+    drop(conn);
+    drop(SqliteStore::open(&path).unwrap());
+    // Keep the directory alive for the connection by leaking it; tests are short-lived.
+    std::mem::forget(dir);
+    rusqlite::Connection::open(&path).unwrap()
+}
+
+fn setting(conn: &rusqlite::Connection, scope: &str, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE scope = ?1 AND key = ?2",
+        [scope, key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn guide_shaped_review_context_becomes_the_review_persona() {
+    let conn = migrate_from_version_11(
+        r#"INSERT INTO settings VALUES
+            ('p1', 'context.review',
+             '[".claude/agents/code-review.md","docs/x.md",".vett/prompts/review.md"]'),
+            ('p2', 'context.review', '["docs/y.md"]'),
+            ('p3', 'context.review', '[]'),
+            ('global', 'context.review', '[".vett/prompts/review.md"]'),
+            ('p4', 'context.review', '[".claude/agents/planner.md","docs/z.md"]');"#,
+    );
+    // The first guide-shaped entry becomes the persona; the rest stay as context.
+    assert_eq!(
+        setting(&conn, "p1", "persona.review").as_deref(),
+        Some(r#"".claude/agents/code-review.md""#)
+    );
+    assert_eq!(
+        setting(&conn, "p1", "context.review").as_deref(),
+        Some(r#"["docs/x.md",".vett/prompts/review.md"]"#)
+    );
+    // No guide-shaped entry: nothing moves.
+    assert_eq!(setting(&conn, "p2", "persona.review"), None);
+    assert_eq!(
+        setting(&conn, "p2", "context.review").as_deref(),
+        Some(r#"["docs/y.md"]"#)
+    );
+    assert_eq!(setting(&conn, "p3", "persona.review"), None);
+    assert_eq!(
+        setting(&conn, "p3", "context.review").as_deref(),
+        Some("[]")
+    );
+    // Global scope works the same, leaving an empty list behind.
+    assert_eq!(
+        setting(&conn, "global", "persona.review").as_deref(),
+        Some(r#"".vett/prompts/review.md""#)
+    );
+    assert_eq!(
+        setting(&conn, "global", "context.review").as_deref(),
+        Some("[]")
+    );
+    // An agent file that is not a review guide is ordinary context.
+    assert_eq!(setting(&conn, "p4", "persona.review"), None);
+    assert_eq!(
+        setting(&conn, "p4", "context.review").as_deref(),
+        Some(r#"[".claude/agents/planner.md","docs/z.md"]"#)
+    );
+}
+
+#[test]
+fn an_already_set_review_persona_is_kept_and_context_untouched() {
+    let conn = migrate_from_version_11(
+        r#"INSERT INTO settings VALUES
+            ('p1', 'persona.review', '"mine"'),
+            ('p1', 'context.review', '[".vett/prompts/review.md","docs/x.md"]');"#,
+    );
+    assert_eq!(
+        setting(&conn, "p1", "persona.review").as_deref(),
+        Some(r#""mine""#)
+    );
+    assert_eq!(
+        setting(&conn, "p1", "context.review").as_deref(),
+        Some(r#"[".vett/prompts/review.md","docs/x.md"]"#)
     );
 }
