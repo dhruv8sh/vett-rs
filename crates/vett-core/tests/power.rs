@@ -11,7 +11,9 @@ use vett_core::services::events::EventLog;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::settings::SettingsService;
 use vett_core::settings::Scope;
-use vett_testkit::fakes::{FakeGuides, FakeInhibitor, FixedClock, MemStore, RecordingPublisher};
+use vett_testkit::fakes::{
+    FakeInhibitor, FakeSelectionFiles, FixedClock, MemStore, RecordingPublisher,
+};
 
 fn at(secs: i64) -> Timestamp {
     Timestamp::from_second(1_800_000_000 + secs).unwrap()
@@ -153,7 +155,10 @@ fn harness() -> H {
         clock.clone(),
         publisher.clone(),
     ));
-    let settings = Arc::new(SettingsService::new(store, Arc::new(FakeGuides::default())));
+    let settings = Arc::new(SettingsService::new(
+        store,
+        Arc::new(FakeSelectionFiles::default()),
+    ));
     let inhibitor = Arc::new(FakeInhibitor::default());
     let service = KeepAwakeService::new(
         inhibitor.clone(),

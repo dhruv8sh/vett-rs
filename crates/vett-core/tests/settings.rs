@@ -10,13 +10,13 @@ use vett_core::settings::{
     self, AgentClass, AgentProfile, Kind, ProfileOverride, SETTINGS, Scope, Source,
 };
 use vett_testkit::builders::project;
-use vett_testkit::fakes::{FakeGuides, MemStore};
+use vett_testkit::fakes::{FakeSelectionFiles, MemStore};
 
 const ROOT: &str = "/src/widget";
 
 struct H {
     store: Arc<MemStore>,
-    guides: Arc<FakeGuides>,
+    guides: Arc<FakeSelectionFiles>,
     settings: SettingsService,
     widget: ProjectId,
 }
@@ -25,7 +25,7 @@ async fn harness(config: &[(&str, Value)]) -> H {
     let store = Arc::new(MemStore::default());
     let widget = project(1, "widget", ROOT, "acme/widget");
     store.insert_project(&widget).await.unwrap();
-    let guides = Arc::new(FakeGuides::default());
+    let guides = Arc::new(FakeSelectionFiles::default());
     let config: BTreeMap<String, Value> = config
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))

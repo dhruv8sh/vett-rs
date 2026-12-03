@@ -1838,12 +1838,39 @@ impl ReviewAgent for FakeReviewAgent {
 /// missing file. Candidates are every guide added under the root whose path matches the real
 /// discovery rule.
 #[derive(Default)]
-pub struct FakeGuides {
+pub struct FakeSelectionFiles {
     files: Mutex<Vec<(PathBuf, String, String)>>,
     fail_next: Mutex<Option<PortError>>,
+    profiles: Mutex<BTreeMap<String, Profile>>,
+    personas: Mutex<BTreeMap<String, String>>,
+    broken_profiles: Mutex<BTreeMap<String, String>>,
 }
 
-impl FakeGuides {
+impl FakeSelectionFiles {
+    /// Adds (or replaces) a profile, found by its name.
+    pub fn add_profile(&self, profile: Profile) {
+        self.profiles
+            .lock()
+            .unwrap()
+            .insert(profile.name.to_string(), profile);
+    }
+
+    /// Makes reading the profile `name` fail as an unparseable file (`message`).
+    pub fn break_profile(&self, name: &str, message: &str) {
+        self.broken_profiles
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), message.to_string());
+    }
+
+    /// Adds (or replaces) the persona text found under `key` (a name or a path).
+    pub fn add_persona(&self, key: &str, text: &str) {
+        self.personas
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), text.to_string());
+    }
+
     /// Adds (or replaces) the guide at `path` (relative) in the project at `root`.
     pub fn add(&self, root: &str, path: &str, content: &str) {
         let mut files = self.files.lock().unwrap();
@@ -1878,7 +1905,7 @@ fn is_candidate(path: &str) -> bool {
 }
 
 #[async_trait]
-impl SelectionFiles for FakeGuides {
+impl SelectionFiles for FakeSelectionFiles {
     async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
         let mut out: Vec<GuideCandidate> = self
             .files
@@ -1933,10 +1960,15 @@ impl SelectionFiles for FakeGuides {
         _: Option<&Path>,
         name: &ProfileName,
     ) -> Result<Profile, PortError> {
-        Err(PortError::new(
-            PortErrorKind::NotFound,
-            format!("no profile `{name}`"),
-        ))
+        if let Some(message) = self.broken_profiles.lock().unwrap().get(name.as_str()) {
+            return Err(PortError::new(PortErrorKind::Invalid, message.clone()));
+        }
+        self.profiles
+            .lock()
+            .unwrap()
+            .get(name.as_str())
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("no profile `{name}`")))
     }
 
     async fn read_persona(
@@ -1944,10 +1976,17 @@ impl SelectionFiles for FakeGuides {
         _: Option<&Path>,
         persona: &PersonaRef,
     ) -> Result<String, PortError> {
-        Err(PortError::new(
-            PortErrorKind::NotFound,
-            format!("no persona `{}`", persona.path),
-        ))
+        self.personas
+            .lock()
+            .unwrap()
+            .get(&persona.path)
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no persona `{}`", persona.path),
+                )
+            })
     }
 }
 

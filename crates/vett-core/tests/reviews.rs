@@ -19,8 +19,8 @@ use vett_core::settings::{ProfileOverride, Scope};
 use vett_core::task::TaskPriority;
 use vett_testkit::builders::{project, review_request, review_run, slug};
 use vett_testkit::fakes::{
-    FakeForge, FakeGuides, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher,
-    SeqIds,
+    FakeForge, FakeReviewAgent, FakeSelectionFiles, FakeVcs, FixedClock, MemStore,
+    RecordingPublisher, SeqIds,
 };
 
 const ROOT: &str = "/src/widget";
@@ -81,7 +81,7 @@ struct H {
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
     agent: Arc<FakeReviewAgent>,
-    guides: Arc<FakeGuides>,
+    guides: Arc<FakeSelectionFiles>,
     clock: Arc<FixedClock>,
     publisher: Arc<RecordingPublisher>,
     reviews: Arc<ReviewService>,
@@ -110,7 +110,7 @@ async fn harness(max: usize) -> H {
         fail_posted: Mutex::new(0),
         inserts_left: Mutex::new(None),
     });
-    let guides = Arc::new(FakeGuides::default());
+    let guides = Arc::new(FakeSelectionFiles::default());
     let reviews = Arc::new(ReviewService::new(
         flaky.clone(),
         store.clone(),

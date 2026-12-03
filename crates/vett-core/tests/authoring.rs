@@ -16,7 +16,7 @@ use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
 use vett_testkit::builders::{forge_item, label, milestone, project, task};
 use vett_testkit::fakes::{
-    FakeDraftWriter, FakeForge, FakeGuides, FakeVcs, FixedClock, ForgeEdit, MemStore,
+    FakeDraftWriter, FakeForge, FakeSelectionFiles, FakeVcs, FixedClock, ForgeEdit, MemStore,
     RecordingPublisher,
 };
 
@@ -26,7 +26,7 @@ struct World {
     store: Arc<MemStore>,
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
-    guides: Arc<FakeGuides>,
+    guides: Arc<FakeSelectionFiles>,
     writer: Arc<FakeDraftWriter>,
     events: Arc<RecordingPublisher>,
     service: AuthoringService,
@@ -49,7 +49,7 @@ async fn world_with(boards: &[(&str, BoardRef)]) -> World {
     let store = Arc::new(MemStore::default());
     let forge = Arc::new(FakeForge::with_user("me"));
     let vcs = Arc::new(FakeVcs::default());
-    let guides = Arc::new(FakeGuides::default());
+    let guides = Arc::new(FakeSelectionFiles::default());
     let writer = Arc::new(FakeDraftWriter::default());
     let events = Arc::new(RecordingPublisher::default());
     let project = project(1, "widget", ROOT, "acme/widget");

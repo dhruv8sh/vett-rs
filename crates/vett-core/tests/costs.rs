@@ -15,7 +15,7 @@ use vett_core::services::events::EventLog;
 use vett_core::services::settings::SettingsService;
 use vett_core::settings::{AgentClass, Scope};
 use vett_testkit::builders::project;
-use vett_testkit::fakes::{FakeGuides, FixedClock, MemStore, RecordingPublisher};
+use vett_testkit::fakes::{FakeSelectionFiles, FixedClock, MemStore, RecordingPublisher};
 
 fn usage(model: &str, micros: u64) -> AgentUsage {
     AgentUsage {
@@ -174,7 +174,7 @@ async fn harness() -> H {
     ));
     let settings = Arc::new(SettingsService::new(
         store.clone(),
-        Arc::new(FakeGuides::default()),
+        Arc::new(FakeSelectionFiles::default()),
     ));
     let costs = CostService::new(
         store.clone(),
