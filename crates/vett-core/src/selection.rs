@@ -193,3 +193,132 @@ pub fn split_frontmatter(text: &str) -> Result<&str, String> {
         Ok(stripped)
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "profile", rename_all = "snake_case")]
+pub enum ContextOrigin {
+    Mention,
+    Flag,
+    Profile(ProfileName),
+    Default,
+    Automatic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContextItem {
+    File { path: String, origin: ContextOrigin },
+    Generated { label: String, text: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRequest {
+    pub profile: Option<ProfileName>,
+    pub persona: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub context: Vec<String>,
+    pub no_context_defaults: bool,
+    pub on_fail: Option<OnFail>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuiltinDefaults {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub context: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSelection {
+    pub kind: WorkKind,
+    pub profile: Option<(ProfileName, Origin)>,
+    pub persona: Option<PersonaRef>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub context: Vec<ContextItem>,
+    pub on_fail: OnFail,
+    pub rebuild_after_fix: bool,
+    pub effort_explicit: bool,
+}
+
+/// Resolves a selection: flags, then the chosen profile, the project default and the user
+/// default (first level that sets a field wins), then the built-in defaults. Context is the
+/// union of flags, profiles and built-ins, de-duplicated by path in that order.
+pub fn resolve(
+    kind: WorkKind,
+    req: &SelectionRequest,
+    chosen: Option<&Profile>,
+    project_default: Option<&Profile>,
+    user_default: Option<&Profile>,
+    builtin: &BuiltinDefaults,
+) -> ResolvedSelection {
+    let levels: Vec<&Profile> = [chosen, project_default, user_default]
+        .into_iter()
+        .flatten()
+        .collect();
+    let pick = |f: fn(&Profile) -> Option<String>| levels.iter().find_map(|p| f(p));
+    let effort_from_levels = req.effort.clone().or_else(|| pick(|p| p.effort.clone()));
+    let effort_explicit = effort_from_levels.is_some();
+    let mut context: Vec<ContextItem> = Vec::new();
+    let mut push = |path: &str, origin: ContextOrigin| {
+        if !context
+            .iter()
+            .any(|i| matches!(i, ContextItem::File { path: p, .. } if p == path))
+        {
+            context.push(ContextItem::File {
+                path: path.to_string(),
+                origin,
+            });
+        }
+    };
+    for p in &req.context {
+        push(p, ContextOrigin::Flag);
+    }
+    if !req.no_context_defaults {
+        for p in &levels {
+            for c in &p.context {
+                push(c, ContextOrigin::Profile(p.name.clone()));
+            }
+        }
+        for c in &builtin.context {
+            push(c, ContextOrigin::Default);
+        }
+    }
+    ResolvedSelection {
+        kind,
+        profile: levels.first().map(|p| (p.name.clone(), p.origin)),
+        persona: req
+            .persona
+            .clone()
+            .map(|path| PersonaRef { origin: None, path })
+            .or_else(|| levels.iter().find_map(|p| p.persona.clone())),
+        model: req
+            .model
+            .clone()
+            .or_else(|| pick(|p| p.model.clone()))
+            .or_else(|| builtin.model.clone()),
+        effort: effort_from_levels.or_else(|| builtin.effort.clone()),
+        permission_mode: match kind {
+            WorkKind::Review => None,
+            _ => req
+                .permission_mode
+                .clone()
+                .or_else(|| pick(|p| p.permission_mode.clone()))
+                .or_else(|| builtin.permission_mode.clone()),
+        },
+        context,
+        on_fail: req
+            .on_fail
+            .or_else(|| levels.iter().find_map(|p| p.build.on_fail))
+            .unwrap_or(OnFail::Explain),
+        rebuild_after_fix: levels
+            .iter()
+            .find_map(|p| p.build.rebuild_after_fix)
+            .unwrap_or(false),
+        effort_explicit,
+    }
+}

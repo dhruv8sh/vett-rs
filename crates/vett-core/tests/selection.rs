@@ -63,3 +63,123 @@ fn frontmatter_is_split_and_unclosed_is_refused() {
     assert_eq!(split_frontmatter("Body only\n").unwrap(), "Body only\n");
     assert!(split_frontmatter("---\nname: r\nBody\n").is_err());
 }
+
+fn prof(n: &str, f: impl FnOnce(&mut Profile)) -> Profile {
+    let mut p = Profile::parse(name(n), Origin::Project, "").unwrap();
+    f(&mut p);
+    p
+}
+fn builtin() -> BuiltinDefaults {
+    BuiltinDefaults {
+        model: None,
+        effort: Some("medium".into()),
+        permission_mode: Some("default".into()),
+        context: vec!["b.md".into()],
+    }
+}
+
+#[test]
+fn first_level_wins_per_field() {
+    let chosen = prof("c", |p| p.model = Some("opus".into()));
+    let proj = prof("p", |p| {
+        p.model = Some("sonnet".into());
+        p.effort = Some("high".into());
+    });
+    let user = prof("u", |p| p.permission_mode = Some("plan".into()));
+    let req = SelectionRequest::default();
+    let r = resolve(
+        WorkKind::Task,
+        &req,
+        Some(&chosen),
+        Some(&proj),
+        Some(&user),
+        &builtin(),
+    );
+    assert_eq!(r.model.as_deref(), Some("opus"));
+    assert_eq!(r.effort.as_deref(), Some("high"));
+    assert_eq!(r.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(r.profile.map(|(n, _)| n.to_string()).as_deref(), Some("c"));
+    assert!(r.effort_explicit);
+}
+
+#[test]
+fn flags_beat_profiles_and_builtin_effort_is_not_explicit() {
+    let req = SelectionRequest {
+        model: Some("haiku".into()),
+        ..Default::default()
+    };
+    let p = prof("c", |p| p.model = Some("opus".into()));
+    let r = resolve(WorkKind::Build, &req, Some(&p), None, None, &builtin());
+    assert_eq!(r.model.as_deref(), Some("haiku"));
+    assert_eq!(r.effort.as_deref(), Some("medium"));
+    assert!(!r.effort_explicit);
+}
+
+#[test]
+fn context_is_a_union_and_no_context_defaults_keeps_flags() {
+    let c = prof("c", |p| p.context = vec!["c.md".into(), "x.md".into()]);
+    let d = prof("d", |p| p.context = vec!["x.md".into()]);
+    let req = SelectionRequest {
+        context: vec!["f.md".into()],
+        ..Default::default()
+    };
+    let r = resolve(WorkKind::Task, &req, Some(&c), Some(&d), None, &builtin());
+    let paths: Vec<_> = r
+        .context
+        .iter()
+        .filter_map(|i| match i {
+            ContextItem::File { path, .. } => Some(path.as_str()),
+            ContextItem::Generated { .. } => None,
+        })
+        .collect();
+    assert_eq!(paths, ["f.md", "c.md", "x.md", "b.md"]);
+    let req = SelectionRequest {
+        context: vec!["f.md".into()],
+        no_context_defaults: true,
+        ..Default::default()
+    };
+    let r = resolve(WorkKind::Task, &req, Some(&c), Some(&d), None, &builtin());
+    assert_eq!(r.context.len(), 1);
+}
+
+#[test]
+fn reviews_ignore_permission_mode_and_builds_default_to_explain() {
+    let p = prof("c", |p| {
+        p.permission_mode = Some("bypassPermissions".into());
+    });
+    let r = resolve(
+        WorkKind::Review,
+        &SelectionRequest::default(),
+        Some(&p),
+        None,
+        None,
+        &builtin(),
+    );
+    assert_eq!(r.permission_mode, None);
+    let r = resolve(
+        WorkKind::Build,
+        &SelectionRequest::default(),
+        None,
+        None,
+        None,
+        &builtin(),
+    );
+    assert_eq!(r.on_fail, OnFail::Explain);
+    assert!(!r.rebuild_after_fix);
+}
+
+#[test]
+fn explicit_persona_replaces_profile_persona() {
+    let p = prof("c", |p| {
+        p.persona = Some(PersonaRef {
+            origin: None,
+            path: "a.md".into(),
+        });
+    });
+    let req = SelectionRequest {
+        persona: Some("b".into()),
+        ..Default::default()
+    };
+    let r = resolve(WorkKind::Review, &req, Some(&p), None, None, &builtin());
+    assert_eq!(r.persona.unwrap().path, "b");
+}
