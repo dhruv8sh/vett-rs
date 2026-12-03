@@ -50,6 +50,7 @@ impl Filter {
                                 || values.iter().all(|v| {
                                     known(&v.to_ascii_lowercase()) || is_plural_builtin(v)
                                 }))
+                            && values_readable(qualifier, values, ctx)
                     }
                 });
         self.terms = keep;
@@ -76,6 +77,43 @@ impl Filter {
                 ..
             } => values.iter().any(|v| qualified(qualifier, v, e, ctx)) != *negated,
         })
+    }
+}
+
+/// Whether every value of `qualifier` can be interpreted against `ctx`. Terms that fail are
+/// skipped and reported rather than silently matching nothing.
+fn values_readable(qualifier: &str, values: &[String], ctx: &EvalCtx) -> bool {
+    let today = ctx.today;
+    match qualifier {
+        "is" => values.iter().all(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "open" | "closed" | "merged" | "draft" | "issue" | "pr"
+            )
+        }),
+        "updated" | "created" | "closed" => values.iter().all(|v| parse_date(v, today).is_some()),
+        // A built-in that reads a project field is only usable when the project has it.
+        "status" => {
+            ctx.fields.iter().any(|f| f.is_named("status"))
+                && field_values_readable("status", values, ctx)
+        }
+        "label" | "assignee" | "author" | "milestone" | "repo" | "reason" | "type"
+        | "parent-issue" | "title" | "no" | "has" => true,
+        field => field_values_readable(field, values, ctx),
+    }
+}
+
+fn field_values_readable(field: &str, values: &[String], ctx: &EvalCtx) -> bool {
+    let Some(def) = ctx.fields.iter().find(|f| f.is_named(field)) else {
+        return true;
+    };
+    match &def.kind {
+        FieldKind::Number => values.iter().all(|v| parse_number(v).is_some()),
+        FieldKind::Date => values.iter().all(|v| parse_date(v, ctx.today).is_some()),
+        FieldKind::Iteration { iterations } => values
+            .iter()
+            .all(|v| iteration_ids(v, iterations, ctx.today).is_some()),
+        _ => true,
     }
 }
 
@@ -284,6 +322,36 @@ mod tests {
         ] {
             assert_eq!(check(filter).0, want, "{filter}");
         }
+    }
+    #[test]
+    fn unreadable_values_are_skipped_and_match() {
+        for t in [
+            "updated:foo",
+            "estimate:abc",
+            "sprint:@later",
+            "is:foo",
+            "-estimate:abc",
+        ] {
+            let (ok, skipped) = check(t);
+            assert!(ok, "{t}");
+            assert_eq!(skipped, vec![t.to_string()], "{t}");
+        }
+    }
+    #[test]
+    fn status_needs_a_status_field() {
+        let fields: Vec<FieldDef> = fields()
+            .into_iter()
+            .filter(|f| f.name != "Status")
+            .collect();
+        let ctx = EvalCtx {
+            today: "2026-12-03".parse().unwrap(),
+            me: "me",
+            fields: &fields,
+        };
+        let mut f = Filter::parse("-status:Done");
+        f.prepare(&ctx);
+        assert!(f.matches(&entry(1), &ctx));
+        assert_eq!(f.skipped, vec!["-status:Done".to_string()]);
     }
     #[test]
     fn unknown_terms_are_skipped_and_match() {
