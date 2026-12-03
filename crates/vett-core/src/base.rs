@@ -204,6 +204,7 @@ mod tests {
             labels: vec![],
             updated_at: ts(),
             board_status: None,
+            reviews: crate::forge::PrReviews::default(),
         }
     }
 

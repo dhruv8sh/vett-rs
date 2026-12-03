@@ -430,6 +430,9 @@ pub struct ReviewRequest {
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<crate::forge::BoardStatus>,
+    /// Review requests and reviews; empty when not fetched.
+    #[serde(default)]
+    pub reviews: crate::forge::PrReviews,
 }
 
 /// A review as GitHub receives it.

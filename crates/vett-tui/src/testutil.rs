@@ -341,6 +341,10 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             labels: vec!["bug".into()],
             updated_at: "2026-11-26T11:00:00Z".into(),
             board_status: Some(board("In Review", "PURPLE")),
+            review_status: Some(vett_api::ReviewStatusDto {
+                status: "approved".into(),
+                comments: 2,
+            }),
         }],
         warnings: vec![],
     }
@@ -384,6 +388,7 @@ pub fn request(repo: &str, number: u64, title: &str) -> ReviewRequestDto {
         labels: vec![],
         review: None,
         board_status: None,
+        review_status: None,
     }
 }
 
@@ -395,6 +400,10 @@ pub fn requests() -> ListDto<ReviewRequestDto> {
         state: "drafted".into(),
     });
     first.board_status = Some(board("Backlog", "GREEN"));
+    first.review_status = Some(vett_api::ReviewStatusDto {
+        status: "changes_requested".into(),
+        comments: 0,
+    });
     ListDto {
         items: vec![first, request("o/b", 8, "Another one")],
         warnings: vec![WarningDto {

@@ -8,7 +8,7 @@ use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr,
-    Milestone, MilestoneState, ProjectItem, PullRequest,
+    Milestone, MilestoneState, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::review::ReviewRequest;
@@ -36,6 +36,53 @@ fn label_names(labels: Vec<GhLabel>) -> Vec<String> {
     labels.into_iter().map(|l| l.name).collect()
 }
 
+/// A requested reviewer: a user (`login`) or a team (`slug`, else `name`).
+#[derive(Deserialize)]
+struct GhRequestedReviewer {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhPrReview {
+    author: Option<GhUser>,
+    state: String,
+}
+
+fn pr_review_state(raw: &str) -> Option<PrReviewState> {
+    Some(match raw {
+        "APPROVED" => PrReviewState::Approved,
+        "CHANGES_REQUESTED" => PrReviewState::ChangesRequested,
+        "COMMENTED" => PrReviewState::Commented,
+        "DISMISSED" => PrReviewState::Dismissed,
+        "PENDING" => PrReviewState::Pending,
+        _ => return None,
+    })
+}
+
+/// `reviewRequests` and `reviews` (oldest first, as gh lists them); unknown states are skipped.
+fn pr_reviews(requests: Vec<GhRequestedReviewer>, reviews: Vec<GhPrReview>) -> PrReviews {
+    PrReviews {
+        requested: requests
+            .into_iter()
+            .filter_map(|r| r.login.or(r.slug).or(r.name))
+            .collect(),
+        reviews: reviews
+            .into_iter()
+            .filter_map(|r| {
+                Some(SubmittedReview {
+                    state: pr_review_state(&r.state)?,
+                    author: login(r.author),
+                })
+            })
+            .collect(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhPr {
@@ -53,6 +100,10 @@ struct GhPr {
     #[serde(default)]
     labels: Vec<GhLabel>,
     updated_at: Timestamp,
+    #[serde(default)]
+    review_requests: Vec<GhRequestedReviewer>,
+    #[serde(default)]
+    reviews: Vec<GhPrReview>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +123,10 @@ struct GhReviewRequest {
     milestone: Option<GhMilestoneRef>,
     #[serde(default)]
     labels: Vec<GhLabel>,
+    #[serde(default)]
+    review_requests: Vec<GhRequestedReviewer>,
+    #[serde(default)]
+    reviews: Vec<GhPrReview>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +193,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             labels: label_names(p.labels),
             updated_at: p.updated_at,
             board_status: None,
+            reviews: pr_reviews(p.review_requests, p.reviews),
         })
         .collect())
 }
@@ -177,6 +233,7 @@ fn review_request(repo: &RepoSlug, p: GhReviewRequest) -> ReviewRequest {
         milestone: milestone_title(p.milestone),
         labels: label_names(p.labels),
         board_status: None,
+        reviews: pr_reviews(p.review_requests, p.reviews),
     }
 }
 

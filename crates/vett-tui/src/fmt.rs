@@ -2,7 +2,7 @@
 
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Span;
-use vett_api::{BoardStatusDto, ItemStateDto, ReviewDto};
+use vett_api::{BoardStatusDto, ItemStateDto, ReviewDto, ReviewStatusDto};
 
 /// How long ago `at` (RFC 3339) was, compactly: `42s`, `5m`, `3h`, `2d`. `?` if unparsable.
 pub fn age(at: &str, now: jiff::Timestamp) -> String {
@@ -200,6 +200,34 @@ pub fn tail_lines(text: &str, max: usize) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines.len().saturating_sub(max);
     lines[skip..].to_vec()
+}
+
+/// A pull request's review status: green `✔ approved`, red `✘ changes`, yellow `● pending`,
+/// grey `– none` (also when unknown), then `, ✎ N` in blue when reviews only commented.
+/// Uses the verdict markers' glyphs so a tick means the same everywhere.
+pub fn review_status_spans(status: Option<&ReviewStatusDto>) -> Vec<Span<'static>> {
+    let Some(s) = status else {
+        return vec![Span::raw("–").dark_gray()];
+    };
+    let mut spans = vec![match s.status.as_str() {
+        "approved" => "✔ approved".green(),
+        "changes_requested" => "✘ changes".red(),
+        "pending" => "● pending".yellow(),
+        _ => "– none".dark_gray(),
+    }];
+    if s.comments > 0 {
+        spans.push(Span::raw(", "));
+        spans.push(Span::raw(format!("✎ {}", s.comments)).blue());
+    }
+    spans
+}
+
+/// [`review_status_spans`] as plain text, for the filter.
+pub fn review_status_text(status: Option<&ReviewStatusDto>) -> String {
+    review_status_spans(status)
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
 }
 
 #[cfg(test)]

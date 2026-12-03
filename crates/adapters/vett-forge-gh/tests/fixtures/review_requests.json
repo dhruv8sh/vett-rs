@@ -10,7 +10,9 @@
     "updatedAt": "2026-11-20T10:30:00Z",
     "isDraft": false,
     "milestone": {"number": 3, "title": "v2.1"},
-    "labels": [{"name": "bug"}]
+    "labels": [{"name": "bug"}],
+    "reviewRequests": [{"__typename": "User", "login": "me"}],
+    "reviews": [{"author": {"login": "dave"}, "state": "APPROVED"}]
   },
   {
     "number": 32,

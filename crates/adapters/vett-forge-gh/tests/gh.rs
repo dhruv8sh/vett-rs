@@ -2,7 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use vett_core::error::PortErrorKind;
-use vett_core::forge::{ItemState, ListQuery, StateFilter};
+use vett_core::forge::{ItemState, ListQuery, PrReviewState, PrReviews, StateFilter};
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
 use vett_forge_gh::GhForge;
@@ -40,7 +40,7 @@ fn open_pr_args() {
             "--limit",
             "25",
             "--json",
-            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt",
+            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews",
             "--state",
             "open",
             "--author",
@@ -88,6 +88,26 @@ fn parses_prs_including_ghost_author_and_unicode() {
     assert_eq!(prs[1].labels.len(), 0);
     assert_eq!(prs[0].base_ref, "develop");
     assert_eq!(prs[1].base_ref, "", "an absent base is empty");
+    assert_eq!(prs[0].reviews.requested, ["carol", "core"]);
+    let states: Vec<_> = prs[0]
+        .reviews
+        .reviews
+        .iter()
+        .map(|r| (r.author.as_str(), r.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("dave", PrReviewState::Commented),
+            ("erin", PrReviewState::ChangesRequested)
+        ],
+        "an unknown state is skipped"
+    );
+    assert_eq!(
+        prs[1].reviews,
+        PrReviews::default(),
+        "absent fields are empty"
+    );
 }
 
 #[test]
@@ -254,7 +274,7 @@ mod reviews {
                 "--limit",
                 "100",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews",
                 "--state",
                 "open",
                 "--search",
@@ -274,7 +294,7 @@ mod reviews {
                 "--repo",
                 "acme/widget",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews",
             ]
         );
         assert_eq!(
@@ -334,6 +354,8 @@ mod reviews {
         assert!(!first.is_draft);
         assert_eq!(first.milestone.as_deref(), Some("v2.1"));
         assert_eq!(first.labels, ["bug"]);
+        assert_eq!(first.reviews.requested, ["me"]);
+        assert_eq!(first.reviews.reviews[0].state, PrReviewState::Approved);
         assert_eq!(requests[1].milestone, None);
         assert_eq!(requests[1].labels.len(), 0);
         assert_eq!(requests[1].author, "ghost");

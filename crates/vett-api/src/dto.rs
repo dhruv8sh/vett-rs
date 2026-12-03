@@ -120,6 +120,18 @@ pub struct PullRequestDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// The overall review status; `null` when unknown (an older daemon).
+    #[serde(default)]
+    pub review_status: Option<ReviewStatusDto>,
+}
+
+/// A pull request's overall review status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewStatusDto {
+    /// `approved`, `changes_requested`, `pending` (requested reviews outstanding) or `none`.
+    pub status: String,
+    /// Submitted reviews that only comment.
+    pub comments: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,6 +824,9 @@ pub struct ReviewRequestDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// The overall review status; `null` when unknown (an older daemon).
+    #[serde(default)]
+    pub review_status: Option<ReviewStatusDto>,
 }
 
 /// Query for `GET /v1/reviews/requests`.

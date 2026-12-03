@@ -4,8 +4,7 @@ use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFil
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
-pub const PR_FIELDS: &str =
-    "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt";
+pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews";
 pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
@@ -52,8 +51,7 @@ pub fn issue_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
     args
 }
 
-pub const REVIEW_FIELDS: &str =
-    "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels";
+pub const REVIEW_FIELDS: &str = "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews";
 
 /// Open PRs that request the current user's review.
 pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
