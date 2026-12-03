@@ -179,12 +179,15 @@ Overall:
 /// The guide itself goes in the system prompt (see `guide_file`), apart from the untrusted
 /// pull request data.
 fn standards_section(spec: &ReviewSpec) -> String {
-    let source = if spec.persona.is_some() {
-        "the persona above is your standard".to_string()
+    let (source, noun) = if spec.persona.is_some() {
+        ("the persona above is your standard".to_string(), "persona")
     } else if let Some(guide) = &spec.guide {
-        format!(
-            "the project's review guide (from {}) is appended to your system prompt",
-            guide.path
+        (
+            format!(
+                "the project's review guide (from {}) is appended to your system prompt",
+                guide.path
+            ),
+            "guide",
         )
     } else {
         return DEFAULT_STANDARDS.to_string();
@@ -194,15 +197,15 @@ fn standards_section(spec: &ReviewSpec) -> String {
                  analyse, what to check, what counts as a finding, how findings are labelled and \
                  classified, what each comment says and how it is formatted (its labels, emoji \
                  and `suggestion` blocks), and how the review body is laid out (its headings and \
-                 sections). Write the summary as exactly the review body the guide describes, \
+                 sections). Write the summary as exactly the review body the {noun} describes, \
                  and each comment body as exactly the inline comment it describes.\n\
                  \n\
-                 Only these rules of this task override the guide, because vett posts the review \
+                 Only these rules of this task override the {noun}, because vett posts the review \
                  and you only have read-only tools:\n\
-                 - verdict: \"request_changes\" when the guide's own verdict rules ask for changes \
+                 - verdict: \"request_changes\" when the {noun}'s own verdict rules ask for changes \
                  (for example a blocking finding); otherwise \"approve\". There is no comment \
-                 verdict: where the guide says COMMENT, use \"approve\".\n\
-                 - Where the guide has you fetch the PR, run commands, check CI, verify fixes in \
+                 verdict: where the {noun} says COMMENT, use \"approve\".\n\
+                 - Where the {noun} has you fetch the PR, run commands, check CI, verify fixes in \
                  a scratch checkout, ask the user to triage findings, or post the review, skip \
                  that step: review the code statically and treat every finding as approved by \
                  the user. Leave such skipped steps out of the review.\n\

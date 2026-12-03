@@ -590,9 +590,6 @@ impl ReviewService {
         }
     }
 
-    /// Queues `targets`, deduplicated against active runs. Each fresh run's selection (see
-    /// [`GuidePlan`]) is read only for the projects of runs that will be queued; one that
-    /// cannot be read fails the start before anything is queued.
     /// A queued run of `request` that keeps the persona of `chosen` (and its model).
     fn new_run(
         &self,
@@ -637,6 +634,9 @@ impl ReviewService {
         }
     }
 
+    /// Queues `targets`, deduplicated against active runs. Each fresh run's selection (see
+    /// [`GuidePlan`]) is read only for the projects of runs that will be queued; one that
+    /// cannot be read fails the start before anything is queued.
     async fn enqueue(
         &self,
         targets: Vec<(Project, ReviewRequest)>,
@@ -696,12 +696,10 @@ impl ReviewService {
             }
             let (chosen, effort) = &prepared[&project.id];
             let run = self.new_run(&project, request, chosen, *effort, priority, force_over_cap);
-            if !chosen.context_files.is_empty() {
-                self.frozen
-                    .lock()
-                    .expect("frozen context poisoned")
-                    .insert(run.id, chosen.context_files.clone());
-            }
+            self.frozen
+                .lock()
+                .expect("frozen context poisoned")
+                .insert(run.id, chosen.context_files.clone());
             let queued = async {
                 self.store.insert_review(&run).await?;
                 self.emit(EventKind::ReviewQueued, &run, None).await
@@ -877,7 +875,14 @@ impl ReviewService {
             .lock()
             .expect("frozen context poisoned")
             .remove(&run.id)
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    review = %run.id,
+                    "no frozen context for this review (the daemon restarted since it was queued); \
+                     running it without context files"
+                );
+                Vec::new()
+            });
         let spec = ReviewSpec {
             model: run.model.clone(),
             max_comments: usize::try_from(max_comments).unwrap_or(1).max(1),
@@ -1027,6 +1032,10 @@ impl ReviewService {
         } else {
             run.cancel(self.clock.now(), Some(reason))?;
             self.record(EventKind::ReviewCancelled, &run).await?;
+            self.frozen
+                .lock()
+                .expect("frozen context poisoned")
+                .remove(&id);
         }
         Ok(run)
     }

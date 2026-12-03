@@ -1727,3 +1727,36 @@ async fn allow_stale_post_lets_a_stale_draft_post() {
     let posted = h.reviews.post(run.id, false, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
 }
+
+#[tokio::test]
+async fn never_stops_a_global_persona_and_a_global_review_profile() {
+    let h = harness(1).await;
+    h.persona("g.md", "Global persona.");
+    h.guides.add(ROOT, "g.md", "x");
+    h.set(Scope::Global, "persona.review", serde_json::json!("g.md"))
+        .await;
+    // Without a choice of its own the project uses the global persona.
+    let (run, spec) = h.spec_of(1, ProfileOverride::default()).await;
+    assert_eq!(spec.persona.as_deref(), Some("Global persona."));
+    assert_eq!(run.guide.unwrap().path, "g.md");
+
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Never)
+        .await
+        .unwrap();
+    let (run, spec) = h.spec_of(2, ProfileOverride::default()).await;
+    assert_eq!((run.guide, spec.persona, spec.guide), (None, None, None));
+
+    // The same holds for a global review profile.
+    let mut strict = Profile::parse("strict".parse().unwrap(), Origin::User, "").unwrap();
+    strict.persona = Some(PersonaRef {
+        origin: None,
+        path: "g.md".into(),
+    });
+    h.guides.add_profile(strict);
+    h.set(Scope::Global, "profile.review", serde_json::json!("strict"))
+        .await;
+    let (_, spec) = h.spec_of(3, ProfileOverride::default()).await;
+    assert_eq!(spec.persona, None);
+}

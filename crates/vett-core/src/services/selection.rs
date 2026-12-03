@@ -145,7 +145,20 @@ impl SelectionService {
         let project_default = self
             .default_in(Scope::Project(project), &root, kind)
             .await?;
-        let user_default = self.default_in(Scope::Global, &root, kind).await?;
+        // An explicitly empty `persona.review` of the project (the shim's "never") means no
+        // persona and no user-level default for reviews.
+        let never = kind == WorkKind::Review && project_default.is_none() && {
+            let p = self
+                .settings
+                .get(Scope::Project(project), "persona.review")
+                .await?;
+            p.source == Source::Project && p.value.as_str() == Some("")
+        };
+        let user_default = if never {
+            None
+        } else {
+            self.default_in(Scope::Global, &root, kind).await?
+        };
 
         let (class, action) = class_of(kind);
         let agent = self.settings.profile(Some(project), class).await?;

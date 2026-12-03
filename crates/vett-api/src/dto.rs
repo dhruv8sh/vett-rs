@@ -681,8 +681,8 @@ pub struct ReviewGuidesDto {
     /// Project name.
     pub project: String,
     pub project_id: String,
-    /// `.claude/agents/*review*.md` and `.vett/prompts/review.md` found in the project's
-    /// clone, by path.
+    /// The personas found in the project's clone (`.vett/personas`, `.claude/agents`, ...),
+    /// by path relative to the project root.
     pub candidates: Vec<GuideCandidateDto>,
     /// `null` when nothing is remembered (clients ask).
     pub remembered: Option<GuideChoiceDto>,
@@ -862,6 +862,7 @@ pub struct StartReviewsRequest {
     pub force_over_cap: bool,
     /// The profile, persona and context of the reviews. Its `model` and `effort` are
     /// shadowed by the fields above, which take those names in the body.
+    // `model` and `effort` here are shadowed: only the outer fields above are used.
     #[serde(flatten, default)]
     pub selection: SelectionRequestDto,
 }
