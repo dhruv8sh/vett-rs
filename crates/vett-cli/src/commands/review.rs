@@ -157,6 +157,7 @@ async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
         no_guide: false,
         priority: crate::cli::PriorityArg::from_str(&old.priority, true).ok(),
         force_over_cap,
+        selection: super::SelectionArgs::default(),
     };
     start(ctx, args).await
 }
@@ -200,8 +201,25 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         agent: args.agent.clone(),
         priority: args.priority.map(|p| p.as_str().to_string()),
         force_over_cap: args.force_over_cap,
+        // The outer `model` and `effort` are the authoritative ones: the selection's stay unset.
+        selection: args.selection.to_dto(),
         ..Default::default()
     };
+    if args.selection.dry_run_selection {
+        // The real start's precedence: an `owner/repo#N` slug, then --project, then here.
+        let slug = match args.prs.first() {
+            Some(pr) => parse_pr_ref(pr)?.repo,
+            None => None,
+        };
+        let project = match slug.or_else(|| args.project.clone()) {
+            Some(p) => p,
+            None => current_project(ctx).await?,
+        };
+        let mut selection = request.selection.clone();
+        selection.model.clone_from(&request.model);
+        selection.effort.clone_from(&request.effort);
+        return super::selection_args::dry_run(ctx, &project, "review", selection).await;
+    }
     if args.pending {
         request.pending = true;
         request.older_than_secs = args.older_than;

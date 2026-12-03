@@ -211,6 +211,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) => "a claude launch",
         Effect::LaunchPlan { .. } => "a launch profile lookup",
+        Effect::FetchSelection { .. } => "a profile list",
+        Effect::ResolveSelection { .. } => "a selection preview",
         Effect::CreateTask { .. } => "a task creation",
         Effect::SetTaskPriority { .. } => "a task priority change",
         Effect::SuggestBase { .. } => "a base suggestion",
@@ -290,7 +292,12 @@ async fn execute(
             task_id,
             project,
             mentions,
-        } => launch_plan(client, task_id, project, mentions).await,
+            seq,
+            selection,
+        } => launch_plan(client, task_id, project, mentions, seq, selection).await,
+        selection @ (Effect::FetchSelection { .. } | Effect::ResolveSelection { .. }) => {
+            execute_selection(client, selection).await
+        }
         create @ Effect::CreateTask { .. } => create_task(client, create).await,
         Effect::SetTaskPriority { id, priority } => {
             match client
@@ -441,12 +448,38 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
     }
 }
 
+/// The start dialogs' catalog and preview effects of [`execute`].
+async fn execute_selection(client: &Client, effect: Effect) -> Msg {
+    match effect {
+        Effect::FetchSelection { project } => {
+            let result = client.selection(&project).await.map_err(|e| e.body());
+            Msg::Selection { project, result }
+        }
+        Effect::ResolveSelection {
+            seq,
+            project,
+            kind,
+            selection,
+        } => {
+            let request = vett_api::ResolveRequestDto { kind, selection };
+            let result = client
+                .resolve_selection(&project, &request)
+                .await
+                .map_err(|e| e.body());
+            Msg::SelectionResolved { seq, result }
+        }
+        other => unreachable!("not a selection effect: {other:?}"),
+    }
+}
+
 /// Resolves the profile, persona and context of a task's session.
 async fn launch_plan(
     client: &Client,
     task_id: String,
     project: String,
     mentions: Vec<String>,
+    seq: u64,
+    selection: vett_api::SelectionRequestDto,
 ) -> Msg {
     let result = client
         .post_query::<_, _, vett_api::TaskLaunchPlanDto>(
@@ -456,12 +489,13 @@ async fn launch_plan(
             },
             &vett_api::TaskLaunchReq {
                 mentions,
-                selection: vett_api::SelectionRequestDto::default(),
+                selection,
             },
         )
         .await;
     Msg::LaunchPlan {
         task_id,
+        seq,
         result: result.map_err(|e| e.body()),
     }
 }
@@ -631,15 +665,17 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             priority,
             guides,
             force_over_cap,
+            selection,
         } => {
             let requested_at = jiff::Timestamp::now();
             let request = StartReviewsRequest {
                 prs,
-                effort: Some(effort),
+                effort,
                 model,
                 priority,
                 guides,
                 force_over_cap,
+                selection,
                 ..StartReviewsRequest::default()
             };
             match client.start_reviews(&request).await {

@@ -3526,6 +3526,37 @@ async fn the_selection_catalog_lists_profiles_personas_and_defaults() {
 }
 
 #[tokio::test]
+async fn the_catalog_shows_a_broken_profile_with_its_error_and_a_shadowed_one_as_shadowed() {
+    let h = harness();
+    let root = launchable(&h).await;
+    // A malformed project profile.
+    std::fs::write(
+        root.join(".vett/profiles/broken.toml"),
+        "model = [unclosed\n",
+    )
+    .unwrap();
+    // A user profile under the name of a project one.
+    let dir = h.state.paths.config_dir.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fast.toml"), "model = \"sonnet\"\n").unwrap();
+
+    let (status, cat) = call(&h.app, "GET", "/v1/projects/widget/selection", None).await;
+    assert_eq!(status, StatusCode::OK, "{cat}");
+    let profiles = cat["profiles"].as_array().unwrap();
+    let broken = profiles.iter().find(|p| p["name"] == "broken").unwrap();
+    assert!(
+        broken["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{broken}"
+    );
+    let fast: Vec<&Value> = profiles.iter().filter(|p| p["name"] == "fast").collect();
+    assert_eq!(fast.len(), 2, "{cat}");
+    let project = fast.iter().find(|p| p["origin"] == "project").unwrap();
+    let user = fast.iter().find(|p| p["origin"] == "user").unwrap();
+    assert_eq!(project["shadowed"], false);
+    assert_eq!(user["shadowed"], true);
+}
+
+#[tokio::test]
 async fn one_profile_is_shown_and_a_missing_one_is_not_found() {
     let h = harness();
     with_user_profile(&h).await;
@@ -3630,7 +3661,7 @@ async fn defaults_are_set_and_forgotten_per_scope_and_report_what_they_cleared()
     let (status, d) = call(&h.app, "DELETE", "/v1/defaults/build", None).await;
     assert_eq!(status, StatusCode::OK, "{d}");
 
-    // Bad kind and bad profile name are usage errors; an unknown profile is refused.
+    // A bad kind and a bad profile name are both usage errors.
     let (status, _) = call(
         &h.app,
         "PUT",

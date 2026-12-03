@@ -1738,6 +1738,33 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
 }
 
 #[test]
+fn task_new_dry_run_selection_creates_nothing() {
+    let env = Env::new();
+    let (code, preview) = env.json(&[
+        "task",
+        "new",
+        "Fix login",
+        "--launch",
+        "--dry-run-selection",
+        "--model",
+        "opus",
+    ]);
+    assert_eq!(code, 0, "{preview}");
+    assert_eq!(preview["model"], "opus", "{preview}");
+    let (_, tasks) = env.json(&["task", "list"]);
+    assert_eq!(tasks, serde_json::json!([]), "{tasks}");
+    let (_, listed) = env.json(&["list", "worktrees"]);
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["managed"] != true),
+        "{listed}"
+    );
+}
+
+#[test]
 fn task_launch_runs_as_the_task_profile_with_its_persona_and_context() {
     let env = Env::new();
     let record = fake_terminal(&env);

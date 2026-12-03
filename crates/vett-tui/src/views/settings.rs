@@ -1294,16 +1294,24 @@ mod tests {
         assert_eq!(form.mode, vett_launch::Mode::Plan);
         assert_eq!(form.effort, Some("high"));
         assert_eq!(form.model.as_deref(), Some("opus"));
-        assert_eq!(form.files, ["docs/plan.md"]);
+        assert_eq!(form.context, ["docs/plan.md"]);
         let screen = render(&app, 120, 30);
         assert!(screen.contains("model opus"), "{screen}");
-        // The files can still be removed for this launch.
+        // The files can still be removed for this launch: the defaults are turned off.
         update(&mut app, code(KeyCode::Tab));
-        update(&mut app, key('d'));
+        update(&mut app, code(KeyCode::Tab));
+        let fx = update(&mut app, key('d'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::LaunchPlan { selection, .. } if selection.no_context_defaults
+            )),
+            "{fx:?}"
+        );
         let Some(Modal::Launch(form)) = &app.modal else {
             panic!("no launch form");
         };
-        assert_eq!(form.files, Vec::<String>::new());
+        assert_eq!(form.context, Vec::<String>::new());
         // Reopened, it is prefilled at once from the cache.
         update(&mut app, code(KeyCode::Esc));
         app.modal = None;
@@ -1312,7 +1320,7 @@ mod tests {
         let Some(Modal::Launch(form)) = &app.modal else {
             panic!("no launch form");
         };
-        assert_eq!(form.files, ["docs/plan.md"]);
+        assert_eq!(form.context, ["docs/plan.md"]);
     }
 
     #[test]
@@ -1332,10 +1340,10 @@ mod tests {
             Msg::Loaded(crate::msg::Loaded::ReviewRequests(requests())),
         );
         update(&mut app, key('s'));
-        let Some(Modal::Picker { picker, .. }) = &app.modal else {
-            panic!("no picker: {:?}", app.modal);
+        let Some(Modal::ReviewStart(form)) = &app.modal else {
+            panic!("no start dialog: {:?}", app.modal);
         };
-        assert_eq!(picker.options[picker.chosen().unwrap()], "xhigh");
+        assert_eq!(vett_api::REVIEW_EFFORTS[form.effort], "xhigh");
     }
 
     #[test]

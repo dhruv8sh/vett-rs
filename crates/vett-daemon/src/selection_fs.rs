@@ -693,6 +693,42 @@ mod tests {
     }
 
     #[test]
+    fn a_persona_name_prefers_the_vett_review_prompt_over_the_claude_review_agent() {
+        // Pins the lookup order of `persona_sources`: `.vett/personas`, then
+        // `.vett/prompts/review.md` (only the name `review`), then `.claude/agents`.
+        let (_dir, root) = project();
+        write(
+            &root,
+            ".claude/agents/review.md",
+            b"---\nname: review\n---\nfrom agents\n",
+        );
+        write(&root, ".vett/prompts/review.md", b"from vett prompts\n");
+        let files = FsSelection::new([], dirs(&root.join("no-user")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let persona = PersonaRef {
+            path: "review".to_string(),
+            origin: None,
+        };
+        let text = rt
+            .block_on(files.read_persona(Some(&root), &persona))
+            .unwrap();
+        assert!(text.contains("from vett prompts"), "{text}");
+        assert!(!text.contains("from agents"), "{text}");
+        // As guide candidates both are listed, sorted by path.
+        let paths: Vec<String> = candidates(&root)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [".claude/agents/review.md", ".vett/prompts/review.md"]
+        );
+    }
+
+    #[test]
     fn guides_under_trds_own_directories_are_invalid_even_inside_the_project() {
         let (_dir, root) = project();
         // A project whose root contains vett's data directory (say, a dotfiles repo).

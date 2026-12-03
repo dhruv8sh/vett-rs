@@ -87,6 +87,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Notice(notice)) => Some(notice.render(frame)),
         Some(Modal::LabelPicker { picker, .. }) => Some(picker.render(frame)),
         Some(Modal::Launch(form)) => Some(crate::views::launch::render(form, frame)),
+        Some(Modal::ReviewStart(form)) => Some(crate::views::review_start::render(form, frame)),
         Some(Modal::NewTask(form)) => Some(crate::views::new_task::render(form, frame, app.now)),
         Some(Modal::Author(form)) => Some(crate::views::author::render(form, frame, app.now)),
     };

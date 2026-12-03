@@ -5,12 +5,14 @@
 //! - [`modal`]: [`modal::ConfirmDialog`], [`modal::Notice`], [`modal::Picker`] and their [`modal::Button`]s.
 //! - [`filter::Filter`]: a list pane's `/` filter.
 //! - [`hits::HitMap`]: what the last frame drew where, for mouse clicks.
+//! - [`who::Who`]: the Who and Context rows of the start dialogs.
 
 pub mod filter;
 pub mod hits;
 pub mod modal;
 pub mod selection;
 pub mod table;
+pub mod who;
 
 pub use filter::{Filter, FilterKey};
 pub use hits::{Hit, HitMap, LogPane, ModalHit, PaneId};

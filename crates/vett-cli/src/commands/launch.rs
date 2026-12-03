@@ -58,6 +58,7 @@ pub async fn run(
 }
 
 /// [`run`], with the base suggestion the task was created from in the `--json` document.
+#[allow(clippy::too_many_lines)]
 pub async fn run_with(
     ctx: &Ctx,
     task: &TaskDto,
@@ -68,6 +69,9 @@ pub async fn run_with(
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     check_agent(&opts)?;
+    if opts.selection.dry_run_selection {
+        return dry_run(ctx, &task.project_id, &opts).await;
+    }
     // The project's apps (terminal, editor).
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
     let term = choose_terminal(settings.as_ref(), &config)?;
@@ -202,6 +206,23 @@ fn vett_core_quote(command: &str) -> String {
     }
 }
 
+/// `--dry-run-selection` of a task launch: what the flags resolve to for `project`.
+pub async fn dry_run(ctx: &Ctx, project: &str, opts: &LaunchArgs) -> CmdResult {
+    super::selection_args::dry_run(ctx, project, "task", selection_request(opts)).await
+}
+
+/// The flags as the daemon's selection request: the selection flags, and the launch's own
+/// `--model`, `--effort` and `--mode`. `--no-context` and `--no-context-defaults` are the same.
+fn selection_request(opts: &LaunchArgs) -> SelectionRequestDto {
+    SelectionRequestDto {
+        model: opts.model.clone(),
+        effort: opts.effort.clone(),
+        permission_mode: opts.mode.clone(),
+        no_context_defaults: opts.no_context || opts.selection.no_context_defaults,
+        ..opts.selection.to_dto()
+    }
+}
+
 /// What the session runs as, and the files it gets: the daemon resolves the flags, the task
 /// profile and the project's settings, and reads the persona and context files from the
 /// clone. The context files go before `attached` (the files of `--file`).
@@ -223,13 +244,7 @@ async fn resolve(
             &TaskQuery { project },
             &TaskLaunchReq {
                 mentions: refs::extract(prompt),
-                selection: SelectionRequestDto {
-                    model: opts.model.clone(),
-                    effort: opts.effort.clone(),
-                    permission_mode: opts.mode.clone(),
-                    no_context_defaults: opts.no_context,
-                    ..SelectionRequestDto::default()
-                },
+                selection: selection_request(opts),
             },
         )
         .await?;
@@ -402,6 +417,45 @@ pub fn any_set(opts: &LaunchArgs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_request_merges_the_launch_flags_and_the_selection_flags() {
+        let opts = LaunchArgs {
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            mode: Some("plan".into()),
+            selection: crate::commands::SelectionArgs {
+                profile: Some("fast".into()),
+                context: vec!["a.md".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = selection_request(&opts);
+        assert_eq!(r.model.as_deref(), Some("opus"));
+        assert_eq!(r.effort.as_deref(), Some("high"));
+        assert_eq!(r.permission_mode.as_deref(), Some("plan"));
+        assert_eq!(r.profile.as_deref(), Some("fast"));
+        assert_eq!(r.context, ["a.md"]);
+        assert!(!r.no_context_defaults);
+    }
+
+    #[test]
+    fn either_no_context_flag_leaves_out_the_default_context() {
+        let old = LaunchArgs {
+            no_context: true,
+            ..Default::default()
+        };
+        let new = LaunchArgs {
+            selection: crate::commands::SelectionArgs {
+                no_context_defaults: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(selection_request(&old).no_context_defaults);
+        assert!(selection_request(&new).no_context_defaults);
+    }
 
     #[test]
     fn comment_lines_are_dropped_from_edited_prompts() {

@@ -489,14 +489,9 @@ fn bulk_start_leaves_out_checked_requests_the_filter_hides() {
     type_text(&mut app, "another");
     update(&mut app, code(KeyCode::Enter));
     update(&mut app, key('s'));
-    let Some(Modal::Picker { picker, actions }) = &app.modal else {
-        panic!("{:?}", app.modal);
-    };
-    assert_eq!(picker.title, "Review o/b#8 at effort");
-    let Action::StartReviews { prs, .. } = &actions[0] else {
-        panic!("{actions:?}");
-    };
-    let numbers: Vec<u64> = prs.iter().map(|p| p.number).collect();
+    let form = review_form(&app);
+    assert_eq!(form.title, "Review o/b#8");
+    let numbers: Vec<u64> = form.prs.iter().map(|p| p.number).collect();
     assert_eq!(numbers, [8]);
 }
 
@@ -542,4 +537,188 @@ fn the_layout_cache_matches_the_rendered_rows() {
             format!("{} {}", i + 1, ViewId::ALL[*i].title())
         );
     }
+}
+
+// ---- who and context rows ----
+
+fn launch_form(app: &App) -> &crate::views::launch::LaunchForm {
+    match &app.modal {
+        Some(Modal::Launch(f)) => f,
+        other => panic!("no launch form: {other:?}"),
+    }
+}
+
+fn review_form(app: &App) -> &crate::views::review_start::ReviewStartForm {
+    match &app.modal {
+        Some(Modal::ReviewStart(f)) => f,
+        other => panic!("no review start form: {other:?}"),
+    }
+}
+
+#[test]
+fn tab_reaches_who_and_enter_picks_a_profile() {
+    use crate::views::launch::Field;
+    let mut app = app();
+    update(&mut app, key('5'));
+    let fx = update(&mut app, key('l'));
+    assert!(
+        fx.contains(&Effect::FetchSelection {
+            project: "p1".into()
+        }),
+        "{fx:?}"
+    );
+    update(
+        &mut app,
+        Msg::Selection {
+            project: "p1".into(),
+            result: Ok(selection_catalog()),
+        },
+    );
+    update(&mut app, code(KeyCode::Tab));
+    assert_eq!(launch_form(&app).focus, Field::Who);
+    update(&mut app, code(KeyCode::Enter));
+    let screen = render(&app, W, H);
+    assert!(screen.contains("none (defaults)"), "{screen}");
+    assert!(screen.contains("fast (project)"), "{screen}");
+    assert!(screen.contains("terse (user)"), "{screen}");
+    assert!(
+        screen.contains("broken (user)") && screen.contains("bad toml"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("fast (user)"),
+        "shadowed entries are hidden: {screen}"
+    );
+    update(&mut app, code(KeyCode::Down));
+    let fx = update(&mut app, code(KeyCode::Enter));
+    let selection = &launch_form(&app).who.selection;
+    assert_eq!(selection.profile.as_deref(), Some("fast"));
+    assert!(
+        fx.contains(&Effect::LaunchPlan {
+            task_id: "task-fix-login".into(),
+            project: "vett".into(),
+            mentions: Vec::new(),
+            seq: 2,
+            selection: vett_api::SelectionRequestDto {
+                profile: Some("fast".into()),
+                ..Default::default()
+            },
+        }),
+        "{fx:?}"
+    );
+
+    // The review start dialog: the same row, previewed through the resolve call.
+    let mut app = on_reviews();
+    update(&mut app, key('j'));
+    let fx = update(&mut app, key('s'));
+    assert!(
+        fx.contains(&Effect::FetchSelection {
+            project: "p1".into()
+        }),
+        "{fx:?}"
+    );
+    update(
+        &mut app,
+        Msg::Selection {
+            project: "p1".into(),
+            result: Ok(selection_catalog()),
+        },
+    );
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Enter));
+    update(&mut app, code(KeyCode::Down));
+    let fx = update(&mut app, code(KeyCode::Enter));
+    assert_eq!(
+        review_form(&app)
+            .who
+            .as_ref()
+            .unwrap()
+            .selection
+            .profile
+            .as_deref(),
+        Some("fast")
+    );
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            Effect::ResolveSelection { kind, selection, .. }
+                if kind == "review" && selection.profile.as_deref() == Some("fast")
+        )),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn removing_a_profile_context_item_switches_to_explicit_context() {
+    let mut app = on_reviews();
+    update(&mut app, key('j'));
+    update(&mut app, key('s'));
+    let seq = review_form(&app).seq;
+    update(
+        &mut app,
+        Msg::SelectionResolved {
+            seq,
+            result: Ok(resolved(&[("a", "flag"), ("b", "profile:fast")])),
+        },
+    );
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Down));
+    let fx = update(&mut app, key('d'));
+    let selection = &review_form(&app).who.as_ref().unwrap().selection;
+    assert!(selection.no_context_defaults);
+    assert_eq!(selection.context, ["a"]);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            Effect::ResolveSelection { selection, .. } if selection.no_context_defaults
+        )),
+        "{fx:?}"
+    );
+}
+
+/// Opens the review dialog on the second request, picks the profile `fast`, and answers the
+/// resolve with `effort`.
+fn review_dialog_with_resolved_effort(effort: &str) -> App {
+    let mut app = on_reviews();
+    update(&mut app, key('j'));
+    update(&mut app, key('s'));
+    update(
+        &mut app,
+        Msg::Selection {
+            project: "p1".into(),
+            result: Ok(selection_catalog()),
+        },
+    );
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Enter));
+    update(&mut app, code(KeyCode::Down));
+    update(&mut app, code(KeyCode::Enter));
+    let seq = review_form(&app).seq;
+    let mut r = resolved(&[]);
+    r.profile = Some("fast".into());
+    r.effort = Some(effort.into());
+    update(&mut app, Msg::SelectionResolved { seq, result: Ok(r) });
+    app
+}
+
+#[test]
+fn review_dialog_keeps_the_profiles_effort_unless_touched() {
+    let mut app = review_dialog_with_resolved_effort("high");
+    let screen = render(&app, W, H);
+    assert!(screen.contains("‹ high ›"), "{screen}");
+    assert!(screen.contains("from profile fast"), "{screen}");
+    assert!(screen.contains("effort high"), "preview: {screen}");
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Enter));
+    let plan = app.reviews.plan.as_ref().expect("the start was planned");
+    assert_eq!(plan.effort, None);
+
+    // Touching the Effort row sends the chosen value (stepping from the shown one).
+    let mut app = review_dialog_with_resolved_effort("high");
+    update(&mut app, code(KeyCode::BackTab));
+    update(&mut app, code(KeyCode::Left));
+    update(&mut app, code(KeyCode::Enter));
+    let plan = app.reviews.plan.as_ref().expect("the start was planned");
+    assert_eq!(plan.effort.as_deref(), Some("medium"));
 }

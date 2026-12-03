@@ -267,7 +267,19 @@ pub enum Msg {
     /// The answer to `Effect::LaunchPlan` for the task `task_id`.
     LaunchPlan {
         task_id: String,
+        /// The `seq` of the request answered.
+        seq: u64,
         result: Result<vett_api::TaskLaunchPlanDto, ErrorBody>,
+    },
+    /// The answer to `Effect::FetchSelection` for `project`.
+    Selection {
+        project: String,
+        result: Result<vett_api::SelectionCatalogDto, ErrorBody>,
+    },
+    /// The answer to `Effect::ResolveSelection` number `seq`.
+    SelectionResolved {
+        seq: u64,
+        result: Result<vett_api::ResolvedSelectionDto, ErrorBody>,
     },
     /// The answer to `Effect::SuggestBase` for `project`.
     BaseSuggested {
