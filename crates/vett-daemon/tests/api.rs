@@ -2172,9 +2172,9 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
         .await;
     assert_eq!(
         run["guide"],
-        json!({ "path": ".claude/agents/pr-reviewer.md", "size": 38 })
+        json!({ "path": ".claude/agents/pr-reviewer.md", "size": 12 })
     );
-    // The agent gets it without the frontmatter.
+    // The stored size is the persona's (frontmatter removed); the agent gets that text.
     let id = run["id"].as_str().unwrap().to_string();
     let agent = h.agent.clone();
     wait_until(|| agent.started().len() == 2, "the second review to start").await;
@@ -2183,7 +2183,7 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
     let (_, shown) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
     assert_eq!(shown["guide"]["path"], ".claude/agents/pr-reviewer.md");
     let (_, listed) = call(&h.app, "GET", "/v1/reviews", None).await;
-    assert_eq!(listed[0]["guide"]["size"], 38);
+    assert_eq!(listed[0]["guide"]["size"], 12);
 
     // "none" overrides the remembered guide; a per-project path overrides "none".
     let run = h
@@ -2249,7 +2249,7 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
         "{err}"
     );
     assert!(
-        hint.contains("it is the remembered guide of widget"),
+        hint.contains("it is part of the review selection of widget"),
         "{err}"
     );
 }

@@ -190,6 +190,15 @@ impl SelectionService {
         req: &SelectionRequest,
     ) -> CoreResult<Prepared> {
         let selection = self.resolve(project, kind, req).await?;
+        self.load(project, selection).await
+    }
+
+    /// Reads the persona and context files of an already resolved `selection`.
+    pub async fn load(
+        &self,
+        project: ProjectId,
+        selection: ResolvedSelection,
+    ) -> CoreResult<Prepared> {
         let root = self.root(project).await?;
         let persona_text = match &selection.persona {
             Some(persona) => Some(self.files.read_persona(Some(&root), persona).await?),

@@ -375,6 +375,39 @@ pub fn guide_selection(s: vett_api::GuideSelectionDto) -> vett_core::review::Gui
     }
 }
 
+/// The selection a request body asks for; `Invalid` for a bad profile name or `on_fail`.
+pub fn selection_request(
+    dto: vett_api::SelectionRequestDto,
+) -> Result<vett_core::selection::SelectionRequest, crate::error::ApiError> {
+    use vett_core::selection::OnFail;
+    let profile = dto
+        .profile
+        .map(|name| name.parse())
+        .transpose()
+        .map_err(crate::error::ApiError::invalid)?;
+    let on_fail = match dto.on_fail.as_deref() {
+        None => None,
+        Some("explain") => Some(OnFail::Explain),
+        Some("fix") => Some(OnFail::Fix),
+        Some("off") => Some(OnFail::Off),
+        Some(other) => {
+            return Err(crate::error::ApiError::invalid(format!(
+                "on_fail `{other}`: expected one of explain, fix, off"
+            )));
+        }
+    };
+    Ok(vett_core::selection::SelectionRequest {
+        profile,
+        persona: dto.persona,
+        model: dto.model,
+        effort: dto.effort,
+        permission_mode: dto.permission_mode,
+        context: dto.context,
+        no_context_defaults: dto.no_context_defaults,
+        on_fail,
+    })
+}
+
 pub fn guides(info: &vett_core::services::reviews::GuideInfo) -> vett_api::ReviewGuidesDto {
     vett_api::ReviewGuidesDto {
         project: info.project.name.clone(),
@@ -388,6 +421,7 @@ pub fn guides(info: &vett_core::services::reviews::GuideInfo) -> vett_api::Revie
             })
             .collect(),
         remembered: info.remembered.as_ref().map(guide_choice),
+        warnings: info.warnings.clone(),
     }
 }
 

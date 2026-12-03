@@ -179,12 +179,18 @@ Overall:
 /// The guide itself goes in the system prompt (see `guide_file`), apart from the untrusted
 /// pull request data.
 fn standards_section(spec: &ReviewSpec) -> String {
-    spec.guide.as_ref().map_or_else(
-        || DEFAULT_STANDARDS.to_string(),
-        |guide| {
-            format!(
-                "Review standards: the project's review guide (from {path}) is appended to your \
-                 system prompt. Follow it for everything about the review itself: how deep to \
+    let source = if spec.persona.is_some() {
+        "the persona above is your standard".to_string()
+    } else if let Some(guide) = &spec.guide {
+        format!(
+            "the project's review guide (from {}) is appended to your system prompt",
+            guide.path
+        )
+    } else {
+        return DEFAULT_STANDARDS.to_string();
+    };
+    format!(
+        "Review standards: {source}. Follow it for everything about the review itself: how deep to \
                  analyse, what to check, what counts as a finding, how findings are labelled and \
                  classified, what each comment says and how it is formatted (its labels, emoji \
                  and `suggestion` blocks), and how the review body is laid out (its headings and \
@@ -201,15 +207,16 @@ fn standards_section(spec: &ReviewSpec) -> String {
                  that step: review the code statically and treat every finding as approved by \
                  the user. Leave such skipped steps out of the review.\n\
                  - The output must follow the JSON schema, and the anchoring rules below.\n\n",
-                path = guide.path,
-            )
-        },
     )
 }
 
 /// The text of the system-prompt file that hands claude the project's review guide, framed
 /// as trusted configuration, or `None` without a guide.
 fn guide_file(spec: &ReviewSpec) -> Option<String> {
+    // A persona is rendered in the prompt itself; its guide is only the shim's record of it.
+    if spec.persona.is_some() {
+        return None;
+    }
     let guide = spec.guide.as_ref()?;
     let content = guide.content.trim_end();
     Some(format!(
@@ -230,10 +237,15 @@ fn guide_file(spec: &ReviewSpec) -> Option<String> {
 }
 
 fn build_prompt(spec: &ReviewSpec, input: &Path) -> String {
+    use std::fmt::Write as _;
     let diff_path = input.join(DIFF_FILE).display().to_string();
     let files_path = input.join(FILES_FILE).display().to_string();
     let standards = standards_section(spec);
-    fill(
+    let mut prompt = String::new();
+    if let Some(persona) = &spec.persona {
+        let _ = write!(prompt, "## Persona\n\n{}\n\n", persona.trim_end());
+    }
+    prompt.push_str(&fill(
         PROMPT_TEMPLATE,
         &[
             ("title", &spec.pr_title),
@@ -244,7 +256,18 @@ fn build_prompt(spec: &ReviewSpec, input: &Path) -> String {
             ("files_path", &files_path),
             ("standards_section", &standards),
         ],
-    )
+    ));
+    if !spec.context.is_empty() {
+        prompt.push_str("\n## Context\n");
+        for file in &spec.context {
+            let content = file.content.trim_end();
+            // A fence longer than any run of backticks inside, so the file cannot close it.
+            let longest = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(2) + 1);
+            let _ = write!(prompt, "\n{}\n{fence}\n{content}\n{fence}\n", file.path);
+        }
+    }
+    prompt
 }
 
 /// Removes ANSI escape sequences and hidden characters (see `is_hidden_char`) from agent
@@ -541,7 +564,7 @@ fn build_args(spec: &ReviewSpec, schema: &str, input: &Path, user_settings: bool
         "--permission-mode".into(),
         "dontAsk".into(),
     ]);
-    if spec.guide.is_some() {
+    if guide_file(spec).is_some() {
         args.push("--append-system-prompt-file".into());
         args.push(input.join(GUIDE_FILE).display().to_string());
     }

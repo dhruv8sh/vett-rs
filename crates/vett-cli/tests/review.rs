@@ -732,7 +732,7 @@ fn a_relative_guide_is_read_from_each_project_root_in_a_bulk_start() {
             .unwrap_or_else(|| panic!("no run for {repo}: {runs:?}"))["guide"]
             .clone()
     };
-    assert_eq!(size("acme/widget"), json!({ "path": GUIDE, "size": 28 }));
+    assert_eq!(size("acme/widget"), json!({ "path": GUIDE, "size": 12 }));
     assert_eq!(size("acme/gadget"), json!({ "path": GUIDE, "size": 32 }));
 }
 
@@ -746,7 +746,7 @@ fn a_relative_guide_typed_in_a_subdirectory_is_rebased_to_the_project_root() {
     let typed = format!("../{GUIDE}");
     let (code, runs) = f.json_in(&src, &["review", "start", "8", "--guide", &typed]);
     assert_eq!(code, 0, "{runs}");
-    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 28 }));
+    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 12 }));
     // Another project's PR: relative to that project's root, not rebased.
     let (code, runs) = f.json_in(
         &src,
@@ -832,7 +832,7 @@ fn start_with_guide_no_guide_and_without_a_terminal() {
 
     let (code, runs) = f.json(&["review", "start", "8", "--guide", GUIDE]);
     assert_eq!(code, 0, "{runs}");
-    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 28 }));
+    assert_eq!(runs[0]["guide"], json!({ "path": GUIDE, "size": 12 }));
     // Not remembered without a terminal to ask on.
     let (_, doc) = f.json(&["review", "guide"]);
     assert!(doc["remembered"].is_null(), "{doc}");

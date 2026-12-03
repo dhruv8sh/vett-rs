@@ -1844,9 +1844,15 @@ pub struct FakeSelectionFiles {
     profiles: Mutex<BTreeMap<String, Profile>>,
     personas: Mutex<BTreeMap<String, String>>,
     broken_profiles: Mutex<BTreeMap<String, String>>,
+    persona_entries: Mutex<Vec<PersonaEntry>>,
 }
 
 impl FakeSelectionFiles {
+    /// Adds a persona that `personas` lists (reading goes through `add_persona`).
+    pub fn add_persona_entry(&self, entry: PersonaEntry) {
+        self.persona_entries.lock().unwrap().push(entry);
+    }
+
     /// Adds (or replaces) a profile, found by its name.
     pub fn add_profile(&self, profile: Profile) {
         self.profiles
@@ -1952,7 +1958,7 @@ impl SelectionFiles for FakeSelectionFiles {
     }
 
     async fn personas(&self, _: Option<&Path>) -> Result<Vec<PersonaEntry>, PortError> {
-        Ok(Vec::new())
+        Ok(self.persona_entries.lock().unwrap().clone())
     }
 
     async fn read_profile(

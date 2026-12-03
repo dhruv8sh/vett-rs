@@ -74,6 +74,8 @@ fn fixture(script: &str) -> Fixture {
         max_comments: 30,
         log: dir.path().join("logs/review.log"),
         guide: None,
+        persona: None,
+        context: Vec::new(),
     };
     Fixture {
         agent: ClaudeReviewAgent::new(bin),
@@ -566,6 +568,27 @@ fn a_guide_is_framed_as_trusted_in_its_own_file_and_its_markers_are_not_substitu
     );
     assert!(p.contains("system prompt"), "{p}");
     assert!(p.trim_end().ends_with("JSON schema."), "{p}");
+}
+
+#[test]
+fn the_persona_section_comes_first_and_context_follows_the_body() {
+    let mut spec = fixture("true").spec;
+    spec.persona = Some("Be strict.".into());
+    spec.context = vec![vett_core::review::ReviewGuide {
+        path: "docs/arch.md".into(),
+        content: "ARCH".into(),
+    }];
+    let p = build_prompt(&spec, Path::new("/in"));
+    assert!(p.starts_with("## Persona\n\nBe strict.\n"), "{p}");
+    let body = p.find("## Context").expect("a context section");
+    assert!(p[body..].contains("docs/arch.md") && p[body..].contains("ARCH"));
+    // The persona decides the review, so the built-in standards are not given.
+    assert!(!p.contains("What to report:"), "{p}");
+    // Without persona or context the prompt has neither section.
+    let plain = build_prompt(&fixture("true").spec, Path::new("/in"));
+    assert!(!plain.contains("## Persona") && !plain.contains("## Context"));
+    // The persona is the prompt's own; no system-prompt file duplicates it.
+    assert_eq!(guide_file(&spec), None);
 }
 
 /// Records argv, copies the system-prompt file and stdin while the handoff still exists.

@@ -19,6 +19,8 @@ fn spec(url: &str) -> ReviewSpec {
         effort: Effort::Low,
         log: PathBuf::from("/l"),
         guide: None,
+        persona: None,
+        context: Vec::new(),
     }
 }
 

@@ -686,6 +686,9 @@ pub struct ReviewGuidesDto {
     pub candidates: Vec<GuideCandidateDto>,
     /// `null` when nothing is remembered (clients ask).
     pub remembered: Option<GuideChoiceDto>,
+    /// Why this route is going away (and what a change dropped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Which review guide a start uses for a project: `"default"` (the project's remembered
@@ -789,6 +792,33 @@ pub struct ReviewPrRef {
     pub number: u64,
 }
 
+/// What a piece of agent work runs as, as chosen on the command line; flattened into the
+/// start requests. Every field is optional: `{}` is the default selection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionRequestDto {
+    /// A profile name (`vett profile list`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// A persona: a name or a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Extra context files, paths in the project clone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
+    /// Leave out the default context files of profiles and settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_context_defaults: bool,
+    /// What a failed build does: `explain`, `fix` or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fail: Option<String>,
+}
+
 /// Body of `POST /v1/reviews/start`: either `prs` (non-empty), or `pending: true` (with
 /// `prs` empty) to review every non-draft pull request awaiting your review, optionally only
 /// those last updated at least `older_than_secs` ago and only in `project`.
@@ -830,6 +860,10 @@ pub struct StartReviewsRequest {
     /// Start (and run) them even past `cost.daily_cap_usd` (else refused, exit 4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_over_cap: bool,
+    /// The profile, persona and context of the reviews. Its `model` and `effort` are
+    /// shadowed by the fields above, which take those names in the body.
+    #[serde(flatten, default)]
+    pub selection: SelectionRequestDto,
 }
 
 fn default_review_limit() -> u32 {

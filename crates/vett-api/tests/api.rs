@@ -171,7 +171,7 @@ fn guide_selection_is_a_word_or_a_path() {
     );
 
     // Absent means "default"; the default is not serialized, so old daemons accept it.
-    let req: StartReviewsRequest =
+    let req: vett_api::StartReviewsRequest =
         serde_json::from_value(serde_json::json!({ "prs": [] })).unwrap();
     assert_eq!(req.guide, GuideSelectionDto::Default);
     assert!(req.guides.is_empty());
@@ -236,4 +236,26 @@ fn builds_from_older_daemons_read_as_local() {
     let again = vett_api::SubmitBuildReq::again(&dto, None);
     assert_eq!((again.remote, again.local), (None, true));
     assert_eq!(again.priority, Some(dto.priority.clone()));
+}
+
+#[test]
+fn a_selection_request_is_all_optional_and_flattens_into_the_review_start() {
+    use vett_api::StartReviewsRequest;
+    let none: vett_api::SelectionRequestDto =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(none, vett_api::SelectionRequestDto::default());
+    assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({}));
+
+    let req: StartReviewsRequest = serde_json::from_value(serde_json::json!({
+        "prs": [], "profile": "strict", "persona": "p.md", "context": ["a.md"],
+        "no_context_defaults": true
+    }))
+    .unwrap();
+    assert_eq!(req.selection.profile.as_deref(), Some("strict"));
+    assert_eq!(req.selection.persona.as_deref(), Some("p.md"));
+    assert_eq!(req.selection.context, vec!["a.md".to_string()]);
+    assert!(req.selection.no_context_defaults);
+    let back: StartReviewsRequest =
+        serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
 }
