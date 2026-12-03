@@ -24,6 +24,7 @@ use vett_core::ports::{
     SleepInhibitor, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
+use vett_core::project_view::{ProjectSnapshot, ProjectView};
 use vett_core::review::{
     FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun,
     ReviewSpec, ReviewState, StartedReview,
@@ -310,6 +311,11 @@ impl Store for MemStore {
 
 #[derive(Default)]
 struct ForgeData {
+    linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
+    views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
+    snapshots: HashMap<(RepoSlug, u64), ProjectSnapshot>,
+    snapshot_calls: usize,
+    fail_views: HashMap<RepoSlug, PortError>,
     prs: Vec<PullRequest>,
     issues: Vec<Issue>,
     failures: HashMap<RepoSlug, PortError>,
@@ -522,6 +528,59 @@ impl FakeForge {
     /// Every later `add_to_board` fails with `error`.
     pub fn fail_board_add(&self, error: PortError) {
         self.0.lock().unwrap().fail_board_add = Some(error);
+    }
+    /// A project linked to `repo`, found by `linked_boards` and by title.
+    pub fn link_board(&self, repo: &str, number: u64, title: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .linked_boards
+            .entry(slug(repo))
+            .or_default()
+            .push((number, title.to_string()));
+    }
+    /// Adds views to project `board` of `repo`.
+    pub fn add_views(&self, repo: &str, board: u64, views: Vec<ProjectView>) {
+        self.0
+            .lock()
+            .unwrap()
+            .views
+            .entry((slug(repo), board))
+            .or_default()
+            .extend(views);
+    }
+    /// The snapshot of project `snapshot.number` of `repo`.
+    pub fn set_snapshot(&self, repo: &str, snapshot: ProjectSnapshot) {
+        self.0
+            .lock()
+            .unwrap()
+            .snapshots
+            .insert((slug(repo), snapshot.number), snapshot);
+    }
+    /// How many times `project_snapshot` was called.
+    pub fn snapshot_calls(&self) -> usize {
+        self.0.lock().unwrap().snapshot_calls
+    }
+    /// `project_views` and `project_snapshot` of `repo` fail with `e`.
+    pub fn fail_views(&self, repo: &str, e: PortError) {
+        self.0.lock().unwrap().fail_views.insert(slug(repo), e);
+    }
+}
+
+fn resolve_project(data: &ForgeData, repo: &RepoSlug, board: &BoardRef) -> Result<u64, PortError> {
+    match board {
+        BoardRef::Number(n) => Ok(*n),
+        BoardRef::Title(t) => find_board(data, repo, board)
+            .map(|b| b.number)
+            .ok()
+            .or_else(|| {
+                data.linked_boards
+                    .get(repo)?
+                    .iter()
+                    .find(|(_, title)| title.eq_ignore_ascii_case(t))
+                    .map(|(n, _)| *n)
+            })
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such board")),
     }
 }
 
@@ -942,6 +1001,51 @@ impl Forge for FakeForge {
         data.board_adds
             .push((repo.clone(), url.to_string(), status.map(str::to_string)));
         Ok(())
+    }
+
+    async fn linked_boards(&self, repo: &RepoSlug) -> Result<Vec<(u64, String)>, PortError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .linked_boards
+            .get(repo)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn project_views(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+    ) -> Result<Vec<ProjectView>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.fail_views.get(repo) {
+            return Err(err.clone());
+        }
+        let number = resolve_project(&data, repo, board)?;
+        Ok(data
+            .views
+            .get(&(repo.clone(), number))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn project_snapshot(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+    ) -> Result<ProjectSnapshot, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.snapshot_calls += 1;
+        if let Some(err) = data.fail_views.get(repo) {
+            return Err(err.clone());
+        }
+        let number = resolve_project(&data, repo, board)?;
+        data.snapshots
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such board"))
     }
 }
 
@@ -2179,5 +2283,34 @@ impl vett_core::ports::Notifier for FakeNotifier {
         }
         self.sent.lock().unwrap().push(notification.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod project_view_tests {
+    use super::*;
+    use crate::builders::view;
+    use vett_core::forge::BoardRef;
+    use vett_core::project_view::ViewLayout;
+
+    #[tokio::test]
+    async fn fake_project_views_resolve_by_title_and_fail() {
+        let f = FakeForge::default();
+        f.link_board("o/a", 7, "Roadmap");
+        f.add_views(
+            "o/a",
+            7,
+            vec![view(1, "Bugs", ViewLayout::Table, Some("label:bug"))],
+        );
+        let r = slug("o/a");
+        assert_eq!(
+            f.project_views(&r, &BoardRef::Title("roadmap".into()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        f.fail_views("o/a", PortError::internal("boom"));
+        assert!(f.project_views(&r, &BoardRef::Number(7)).await.is_err());
     }
 }

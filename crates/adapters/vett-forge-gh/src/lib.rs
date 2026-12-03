@@ -335,6 +335,26 @@ impl Forge for GhForge {
         }
         Ok(())
     }
+
+    async fn linked_boards(&self, _repo: &RepoSlug) -> Result<Vec<(u64, String)>, PortError> {
+        Err(PortError::internal("not yet implemented"))
+    }
+
+    async fn project_views(
+        &self,
+        _repo: &RepoSlug,
+        _board: &BoardRef,
+    ) -> Result<Vec<vett_core::project_view::ProjectView>, PortError> {
+        Err(PortError::internal("not yet implemented"))
+    }
+
+    async fn project_snapshot(
+        &self,
+        _repo: &RepoSlug,
+        _board: &BoardRef,
+    ) -> Result<vett_core::project_view::ProjectSnapshot, PortError> {
+        Err(PortError::internal("not yet implemented"))
+    }
 }
 
 impl GhForge {
