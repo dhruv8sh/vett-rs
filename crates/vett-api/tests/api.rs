@@ -259,3 +259,38 @@ fn a_selection_request_is_all_optional_and_flattens_into_the_review_start() {
         serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
     assert_eq!(back, req);
 }
+
+#[test]
+fn a_resolve_request_flattens_the_selection_and_keeps_its_kind() {
+    use vett_api::ResolveRequestDto;
+    let req: ResolveRequestDto = serde_json::from_value(serde_json::json!({
+        "kind": "review", "profile": "strict", "context": ["a.md"], "on_fail": "fix"
+    }))
+    .unwrap();
+    assert_eq!(req.kind, "review");
+    assert_eq!(req.selection.profile.as_deref(), Some("strict"));
+    assert_eq!(req.selection.on_fail.as_deref(), Some("fix"));
+    let back: ResolveRequestDto =
+        serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+    let bare: ResolveRequestDto =
+        serde_json::from_value(serde_json::json!({"kind": "task"})).unwrap();
+    assert_eq!(bare.selection, vett_api::SelectionRequestDto::default());
+}
+
+#[test]
+fn selection_paths_are_encoded() {
+    assert_eq!(
+        routes::project_selection("a/b"),
+        "/v1/projects/a%2Fb/selection"
+    );
+    assert_eq!(
+        routes::project_profile("p", "fast"),
+        "/v1/projects/p/profiles/fast"
+    );
+    assert_eq!(
+        routes::project_default("p", "task"),
+        "/v1/projects/p/defaults/task"
+    );
+    assert_eq!(routes::user_default("review"), "/v1/defaults/review");
+}

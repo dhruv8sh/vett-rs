@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::error::{CoreError, CoreResult, PortErrorKind};
 use crate::ids::ProjectId;
-use crate::ports::{SelectionFiles, Store};
+use crate::ports::{PersonaEntry, ProfileEntry, SelectionFiles, Store};
 use crate::review::ReviewGuide;
 use crate::selection::{
     BuiltinDefaults, MAX_SELECTION_FILE_BYTES, Origin, PersonaRef, Profile, ProfileName,
@@ -120,6 +120,37 @@ impl SelectionService {
             }
         }
         Ok(None)
+    }
+
+    /// The profiles and personas found for `project`, in lookup order, shadowed ones included.
+    pub async fn catalog(
+        &self,
+        project: ProjectId,
+    ) -> CoreResult<(Vec<ProfileEntry>, Vec<PersonaEntry>)> {
+        let root = self.root(project).await?;
+        Ok((
+            self.files.profiles(Some(&root)).await?,
+            self.files.personas(Some(&root)).await?,
+        ))
+    }
+
+    /// The profile `name` as `project` sees it, and the file it is read from.
+    pub async fn profile(
+        &self,
+        project: ProjectId,
+        name: &ProfileName,
+    ) -> CoreResult<(Profile, PathBuf)> {
+        let root = self.root(project).await?;
+        let profile = self.files.read_profile(Some(&root), name).await?;
+        let path = self
+            .files
+            .profiles(Some(&root))
+            .await?
+            .into_iter()
+            .find(|e| &e.name == name && !e.shadowed)
+            .map(|e| e.path)
+            .unwrap_or_default();
+        Ok((profile, path))
     }
 
     pub async fn resolve(

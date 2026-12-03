@@ -4,6 +4,7 @@ mod authoring;
 mod error;
 mod forge;
 mod reviews;
+mod selection;
 mod settings;
 mod sse;
 mod tasks;
