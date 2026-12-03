@@ -171,8 +171,8 @@ ALTER TABLE builds ADD COLUMN fallback TEXT;
 ",
     // The first guide-shaped review context file (`.vett/prompts/review.md` or a
     // `.claude/agents/*review*.md`) becomes the review persona; every other context entry
-    // stays in `context.review`. A scope that already has a `persona.review` is left alone,
-    // context included: the user's own choice wins and nothing is dropped.
+    // stays in `context.review`. A scope that already has a `persona.review` or `profile.review` is left
+    // alone, context included: the user's own choice wins and nothing is dropped.
     r"
 CREATE TEMP TABLE guide_move AS
 SELECT s.scope AS scope, (
@@ -182,12 +182,15 @@ SELECT s.scope AS scope, (
     ORDER BY j.key LIMIT 1) AS path
 FROM settings s
 WHERE s.key = 'context.review'
-  AND NOT EXISTS (SELECT 1 FROM settings p WHERE p.scope = s.scope AND p.key = 'persona.review');
+  AND json_valid(s.value) AND json_type(s.value) = 'array'
+  AND NOT EXISTS (SELECT 1 FROM settings p WHERE p.scope = s.scope
+                  AND p.key IN ('persona.review', 'profile.review'));
 DELETE FROM guide_move WHERE path IS NULL;
 INSERT INTO settings (scope, key, value)
     SELECT scope, 'persona.review', json_quote(path) FROM guide_move;
 UPDATE settings SET value = (
-    SELECT json_group_array(j.value) FROM json_each(settings.value) j
+    SELECT json_group_array(j.value)
+    FROM (SELECT value FROM json_each(settings.value) ORDER BY key) j
     WHERE j.value <> (SELECT path FROM guide_move g WHERE g.scope = settings.scope))
 WHERE key = 'context.review'
   AND scope IN (SELECT scope FROM guide_move);

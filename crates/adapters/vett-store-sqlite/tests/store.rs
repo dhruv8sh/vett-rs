@@ -493,3 +493,42 @@ fn an_already_set_review_persona_is_kept_and_context_untouched() {
         Some(r#"[".vett/prompts/review.md","docs/x.md"]"#)
     );
 }
+
+#[test]
+fn malformed_review_context_does_not_block_the_persona_migration() {
+    let conn = migrate_from_version_11(
+        r#"INSERT INTO settings VALUES
+            ('p1', 'context.review', 'not json'),
+            ('p2', 'context.review', '"scalar"'),
+            ('p3', 'context.review', '[".vett/prompts/review.md"]');"#,
+    );
+    assert_eq!(
+        setting(&conn, "p1", "context.review").as_deref(),
+        Some("not json")
+    );
+    assert_eq!(
+        setting(&conn, "p2", "context.review").as_deref(),
+        Some(r#""scalar""#)
+    );
+    assert_eq!(setting(&conn, "p1", "persona.review"), None);
+    assert_eq!(setting(&conn, "p2", "persona.review"), None);
+    // Valid rows still migrate.
+    assert_eq!(
+        setting(&conn, "p3", "persona.review").as_deref(),
+        Some(r#"".vett/prompts/review.md""#)
+    );
+}
+
+#[test]
+fn a_scope_with_a_review_profile_keeps_its_context_and_gets_no_persona() {
+    let conn = migrate_from_version_11(
+        r#"INSERT INTO settings VALUES
+            ('p1', 'profile.review', '"strict"'),
+            ('p1', 'context.review', '[".vett/prompts/review.md","docs/x.md"]');"#,
+    );
+    assert_eq!(setting(&conn, "p1", "persona.review"), None);
+    assert_eq!(
+        setting(&conn, "p1", "context.review").as_deref(),
+        Some(r#"[".vett/prompts/review.md","docs/x.md"]"#)
+    );
+}
