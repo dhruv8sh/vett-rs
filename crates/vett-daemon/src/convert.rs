@@ -47,6 +47,15 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         labels: p.labels,
         updated_at: p.updated_at.to_string(),
         board_status: board_status(p.board_status),
+        review_status: Some(review_status(&p.reviews)),
+    }
+}
+
+pub fn review_status(r: &vett_core::forge::PrReviews) -> vett_api::ReviewStatusDto {
+    let summary = r.summary();
+    vett_api::ReviewStatusDto {
+        status: summary.status.as_str().to_string(),
+        comments: summary.comments,
     }
 }
 
@@ -412,6 +421,7 @@ pub fn review_request(
         milestone: r.milestone,
         labels: r.labels,
         board_status: board_status(r.board_status),
+        review_status: Some(review_status(&r.reviews)),
         review: review.map(|run| {
             let id = run.id.to_string();
             vett_api::ReviewRefDto {

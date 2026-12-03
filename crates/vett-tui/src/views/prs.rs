@@ -1,6 +1,7 @@
 //! PRs: open pull requests you authored and those awaiting your review, across projects.
 //! One cursor runs over both sections; `o` opens the selected PR in the browser. The status
-//! column is the PR's GitHub Projects board Status (`-` on no board).
+//! column is the PR's GitHub Projects board Status (`-` on no board); the reviews column is
+//! its GitHub review status (see [`fmt::review_status_spans`]).
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -25,6 +26,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "status",
         "the GitHub Projects board column (- on no board; colour from the board)",
+    ),
+    (
+        "reviews",
+        "✔ approved, ✘ changes requested, ● reviews pending, – none requested; ✎ N comments",
     ),
     ("m", "set the selected PR's milestone (asks first)"),
     ("L", "add / remove the selected PR's labels (asks first)"),
@@ -97,6 +102,7 @@ impl Entry<'_> {
                     pr.title.clone(),
                     (if pr.draft { "draft" } else { "ready" }).to_string(),
                     fmt::board_text(pr.board_status.as_ref()).to_string(),
+                    fmt::review_status_text(pr.review_status.as_ref()),
                     pr.head_ref.clone(),
                 ]);
                 (&pr.milestone, &pr.labels)
@@ -107,6 +113,7 @@ impl Entry<'_> {
                     r.title.clone(),
                     r.author.clone(),
                     fmt::board_text(r.board_status.as_ref()).to_string(),
+                    fmt::review_status_text(r.review_status.as_ref()),
                     review_text(r),
                 ]);
                 (&r.milestone, &r.labels)
@@ -280,6 +287,13 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), warn);
 }
 
+/// Fits `✘ changes, ✎ 99`.
+const REVIEWS_WIDTH: u16 = 17;
+
+fn reviews_cell(status: Option<&vett_api::ReviewStatusDto>) -> Cell<'static> {
+    Cell::from(Line::from(fmt::review_status_spans(status)))
+}
+
 /// The PRs you authored; `cursor` when it is on one of them.
 fn draw_mine(
     app: &App,
@@ -300,6 +314,7 @@ fn draw_mine(
                     Cell::from(pr.title.as_str()),
                     Cell::from(if pr.draft { "draft" } else { "ready" }),
                     Cell::from(fmt::board_span(pr.board_status.as_ref())),
+                    reviews_cell(pr.review_status.as_ref()),
                     Cell::from(pr.head_ref.as_str()),
                     Cell::from(fmt::age(&pr.updated_at, app.wall)),
                 ],
@@ -308,13 +323,16 @@ fn draw_mine(
         .collect();
     SelectableTable::new(
         title("Mine", data.my_prs.as_ref(), mine.len(), filter),
-        &["repo", "#", "title", "", "status", "branch", "updated"],
+        &[
+            "repo", "#", "title", "", "status", "reviews", "branch", "updated",
+        ],
         vec![
             Constraint::Fill(1),
             Constraint::Length(6),
             Constraint::Fill(3),
             Constraint::Length(5),
             Constraint::Length(STATUS_WIDTH),
+            Constraint::Length(REVIEWS_WIDTH),
             Constraint::Fill(1),
             Constraint::Length(7),
         ],
@@ -353,6 +371,7 @@ fn draw_requested(
                     Cell::from(format!("#{}", r.number)),
                     Cell::from(r.title.as_str()),
                     Cell::from(fmt::board_span(r.board_status.as_ref())),
+                    reviews_cell(r.review_status.as_ref()),
                     Cell::from(r.author.as_str()),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
                     Cell::from(review),
@@ -368,13 +387,14 @@ fn draw_requested(
             filter,
         ),
         &[
-            "repo", "#", "title", "status", "author", "updated", "review",
+            "repo", "#", "title", "status", "reviews", "author", "updated", "review",
         ],
         vec![
             Constraint::Fill(1),
             Constraint::Length(6),
             Constraint::Fill(3),
             Constraint::Length(STATUS_WIDTH),
+            Constraint::Length(REVIEWS_WIDTH),
             Constraint::Length(12),
             Constraint::Length(7),
             Constraint::Length(18),
@@ -504,6 +524,20 @@ mod tests {
         assert!(!screen.contains("⚠ o/b"), "{screen}");
         let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
         assert!(mine.contains("ready") && mine.contains(" - "), "{mine}");
+    }
+
+    #[test]
+    fn the_reviews_column_shows_the_status_and_comments_in_colour() {
+        let app = on_prs();
+        let buffer = render_buffer(&app, 140, 24);
+        assert_eq!(fg_of(&buffer, "✔ approved"), Color::Green);
+        assert_eq!(fg_of(&buffer, "✎ 2"), Color::Blue);
+        assert_eq!(fg_of(&buffer, "✘ changes"), Color::Red);
+        let screen = render(&app, 140, 24);
+        let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
+        assert!(mine.contains("✔ approved, ✎ 2"), "{mine}");
+        let other = screen.lines().find(|l| l.contains("Another one")).unwrap();
+        assert!(other.contains("–"), "unknown shows a dash: {other}");
     }
 
     #[test]
