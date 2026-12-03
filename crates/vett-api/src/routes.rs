@@ -122,6 +122,15 @@ pub fn task_launched(key: &str) -> String {
     format!("{}/launched", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_launch_plan`].
+pub const TASK_LAUNCH_PLAN: &str = "/v1/tasks/{key}/launch-plan";
+
+/// Resolves the profile, persona and context a task's session runs with (`POST`; changes
+/// nothing).
+pub fn task_launch_plan(key: &str) -> String {
+    format!("{}/launch-plan", task(key))
+}
+
 /// axum route pattern; build concrete paths with [`task_pr_draft`].
 pub const TASK_PR_DRAFT: &str = "/v1/tasks/{key}/pr/draft";
 /// axum route pattern; build concrete paths with [`task_pr`].

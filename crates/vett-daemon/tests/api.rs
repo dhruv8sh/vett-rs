@@ -3370,3 +3370,106 @@ async fn fetch(h: &Harness, id: &str, dest: &str, paths: Value) -> (StatusCode, 
     let body = json!({"destination": dest, "paths": paths});
     call(&h.app, "POST", &uri, Some(body)).await
 }
+
+// ---- task launch plans ----
+
+/// A registered project with a real root holding the launch profile `fast`, its persona and a
+/// context file, and a task `fix-login`.
+async fn launchable(h: &Harness) -> std::path::PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("widget");
+    std::fs::create_dir_all(root.join(".vett/profiles")).unwrap();
+    std::fs::create_dir_all(root.join(".claude/agents")).unwrap();
+    std::fs::write(
+        root.join(".vett/profiles/fast.toml"),
+        "model = \"haiku\"\neffort = \"low\"\npermission_mode = \"plan\"\n\
+         persona = \".claude/agents/terse.md\"\ncontext = [\"docs/arch.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".claude/agents/terse.md"),
+        "---\nname: terse\n---\nBe terse.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/arch.md"), "architecture").unwrap();
+    std::fs::write(root.join("README.md"), "readme").unwrap();
+    std::fs::write(dir.path().join("outside.md"), "secret").unwrap();
+    // The directory lives as long as the test process needs it.
+    std::mem::forget(dir);
+    h.register(root.to_str().unwrap(), "acme/widget").await;
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "Fix login", "project": "widget" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    root
+}
+
+#[tokio::test]
+async fn a_launch_plan_follows_the_task_profile() {
+    let h = harness();
+    launchable(&h).await;
+    let plan = |body: Value| {
+        call(
+            &h.app,
+            "POST",
+            "/v1/tasks/fix-login/launch-plan",
+            Some(body),
+        )
+    };
+
+    // Nothing selected: the defaults, no persona or context.
+    let (status, none) = plan(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert_eq!(none["mode"], "default");
+    assert_eq!(none["persona"], Value::Null);
+    assert_eq!(none["context"], json!([]));
+
+    let (status, set) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/profile.task?project=widget",
+        Some(json!({ "value": "fast" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, fast) = plan(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{fast}");
+    assert_eq!(fast["profile"], "fast");
+    assert_eq!(
+        (&fast["model"], &fast["effort"], &fast["mode"]),
+        (&json!("haiku"), &json!("low"), &json!("plan"))
+    );
+    assert_eq!(fast["persona"], "Be terse.\n");
+    assert_eq!(fast["context"], json!(["docs/arch.md"]));
+
+    // The flattened flags win over the profile; mentions are not read, and a mention of a
+    // profile file takes it over.
+    let (status, flags) = plan(json!({
+        "model": "opus", "permission_mode": "acceptEdits",
+        "mentions": ["./README.md", "docs/arch.md", "not/in/the/clone.rs"],
+        "context": ["README.md"],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flags}");
+    assert_eq!(flags["model"], "opus");
+    assert_eq!(flags["effort"], "low");
+    assert_eq!(flags["mode"], "acceptEdits");
+    assert_eq!(flags["context"], json!([]));
+
+    let (status, no_defaults) = plan(json!({ "no_context_defaults": true })).await;
+    assert_eq!(status, StatusCode::OK, "{no_defaults}");
+    assert_eq!(no_defaults["context"], json!([]));
+
+    // Files come only from the clone: an escape or a missing file fails the plan.
+    let (status, escape) = plan(json!({ "context": ["../outside.md"] })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{escape}");
+    let (status, missing) = plan(json!({ "context": ["nope.md"] })).await;
+    assert!(!status.is_success(), "{missing}");
+    let (status, unknown) = plan(json!({ "profile": "ghost" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unknown}");
+}

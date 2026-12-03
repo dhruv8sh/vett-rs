@@ -5,10 +5,11 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
     AbandonTaskReq, CreateTaskReq, SetPriorityReq, SuggestBaseDto, SuggestBaseReq, TaskDto,
-    TaskLaunchedReq, TaskQuery,
+    TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery,
 };
 use vett_core::ids::ProjectId;
 use vett_core::project::{ParseSlugError, Project, RepoSlug};
+use vett_core::selection::{ContextItem, ContextOrigin, WorkKind};
 use vett_core::services::tasks::{Launch, NewTask};
 use vett_core::settings::{AgentClass, ProfileOverride};
 use vett_core::task::{Task, TaskKind};
@@ -192,6 +193,49 @@ pub async fn launched(
         )
         .await?;
     one(&s, &task).await.map(Json)
+}
+
+/// Resolves what a task's session runs as (`WorkKind::Task`): the persona and context files
+/// are read from the project's clone and checked, the model, effort and mode are the
+/// selection's. The prompt's `@` mentions come first in the context and are not read here.
+/// Nothing is recorded.
+pub async fn launch_plan(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<TaskLaunchReq>,
+) -> Result<Json<TaskLaunchPlanDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let request = convert::selection_request(req.selection)?;
+    let selection = s
+        .selection
+        .resolve(task.project, WorkKind::Task, &request)
+        .await?
+        .with_mentions(&req.mentions);
+    // The mentions are in the prompt, which Claude Code reads from the worktree.
+    let mut files = selection.clone();
+    files.context.retain(|item| {
+        !matches!(
+            item,
+            ContextItem::File {
+                origin: ContextOrigin::Mention,
+                ..
+            }
+        )
+    });
+    let prepared = s.selection.load(task.project, files).await?;
+    let selection = prepared.selection;
+    Ok(Json(TaskLaunchPlanDto {
+        profile: selection.profile.map(|(name, _)| name.to_string()),
+        mode: selection
+            .permission_mode
+            .unwrap_or_else(|| "default".to_string()),
+        effort: selection.effort,
+        model: selection.model,
+        persona: prepared.persona_text,
+        context: prepared.context_files.into_iter().map(|g| g.path).collect(),
+    }))
 }
 
 pub(crate) async fn project_filter(

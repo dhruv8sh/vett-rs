@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use vett_api::{
-    ErrorBody, ErrorCode, SettingsDto, SuggestBaseDto, TaskDto, TaskLaunchedReq, TaskQuery, routes,
+    ErrorBody, ErrorCode, SelectionRequestDto, SettingsDto, SuggestBaseDto, TaskDto,
+    TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
 };
 use vett_daemon::config::Config;
 use vett_launch::{Attached, Mode, Request, refs, terminal};
@@ -66,27 +67,33 @@ pub async fn run_with(
 ) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
-    // The project's launch profile, apps and context files; flags override the profile.
+    if let Some(agent) = &opts.agent
+        && agent != "claude"
+    {
+        return Err(usage(format!("--agent {agent}: the only agent is claude")));
+    }
+    // The project's apps (terminal, editor).
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
-    let launch = Profile::of(settings.as_ref(), &opts)?;
     let term = choose_terminal(settings.as_ref(), &config)?;
-    let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let tty = std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
+    let (worktree, attached, prompt, mut warnings) = gather(ctx, task, &opts, tty).await?;
+
+    let (launch, attached) = resolve(
+        ctx,
+        &task.id,
+        project.clone(),
+        &opts,
+        &worktree,
+        &prompt,
+        attached,
+        &mut warnings,
+    )
+    .await?;
+    let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let asks =
         vett_launch::confirmations(mode, tty, opts.yes, opts.i_understand_bypass).map_err(usage)?;
-
-    let context = if opts.no_context {
-        Vec::new()
-    } else {
-        settings
-            .as_ref()
-            .and_then(|s| s.get("context.launch"))
-            .map(vett_api::SettingDto::files)
-            .unwrap_or_default()
-    };
-    let (worktree, attached, prompt, warnings) = gather(ctx, task, &opts, &context, tty).await?;
 
     let req = Request {
         task: task.slug.clone(),
@@ -96,6 +103,7 @@ pub async fn run_with(
         mode,
         effort: launch.effort.clone(),
         model: launch.model.clone(),
+        persona: launch.persona.clone(),
         claude: config
             .agents
             .claude
@@ -188,32 +196,57 @@ fn vett_core_quote(command: &str) -> String {
     }
 }
 
-/// The launch's mode, effort and model: the flags, else the project's `agent.launch.*`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Profile {
-    pub mode: String,
-    pub effort: Option<String>,
-    pub model: Option<String>,
-}
-
-impl Profile {
-    pub fn of(settings: Option<&SettingsDto>, opts: &LaunchArgs) -> Result<Self, ErrorBody> {
-        if let Some(agent) = &opts.agent
-            && agent != "claude"
-        {
-            return Err(usage(format!("--agent {agent}: the only agent is claude")));
+/// What the session runs as, and the files it gets: the daemon resolves the flags, the task
+/// profile and the project's settings, and reads the persona and context files from the
+/// clone. The context files go before `attached` (the files of `--file`).
+#[allow(clippy::too_many_arguments)]
+async fn resolve(
+    ctx: &Ctx,
+    task_id: &str,
+    project: Option<String>,
+    opts: &LaunchArgs,
+    worktree: &std::path::Path,
+    prompt: &str,
+    attached: Vec<Attached>,
+    warnings: &mut Vec<String>,
+) -> Result<(TaskLaunchPlanDto, Vec<Attached>), ErrorBody> {
+    let launch: TaskLaunchPlanDto = ctx
+        .client
+        .post_query(
+            &routes::task_launch_plan(task_id),
+            &TaskQuery { project },
+            &TaskLaunchReq {
+                mentions: refs::extract(prompt),
+                selection: SelectionRequestDto {
+                    model: opts.model.clone(),
+                    effort: opts.effort.clone(),
+                    permission_mode: opts.mode.clone(),
+                    no_context_defaults: opts.no_context,
+                    ..SelectionRequestDto::default()
+                },
+            },
+        )
+        .await?;
+    let mut files = Vec::new();
+    for file in &launch.context {
+        if worktree.join(file).exists() {
+            let a = refs::attach(worktree, worktree, std::path::Path::new(file));
+            if !files.contains(&a) {
+                files.push(a);
+            }
+        } else {
+            let warning =
+                format!("context file {file} does not exist in the worktree; not attached");
+            eprintln!("warning: {warning}");
+            warnings.push(warning);
         }
-        let text = |key: &str| apps::text(settings, key);
-        Ok(Self {
-            mode: opts
-                .mode
-                .clone()
-                .or_else(|| text("agent.launch.permission_mode"))
-                .unwrap_or_else(|| "default".to_string()),
-            effort: opts.effort.clone().or_else(|| text("agent.launch.effort")),
-            model: opts.model.clone().or_else(|| text("agent.launch.model")),
-        })
     }
+    for a in attached {
+        if !files.contains(&a) {
+            files.push(a);
+        }
+    }
+    Ok((launch, files))
 }
 
 /// Asks what `asks` says must be asked; an answer other than yes stops the launch.
@@ -242,13 +275,11 @@ fn ask(
     Ok(())
 }
 
-/// The worktree, attached files (the `context` files of the project first, relative to the
-/// worktree), prompt and warnings about the prompt's references.
+/// The worktree, the files of `--file`, the prompt and warnings about the prompt's references.
 async fn gather(
     ctx: &Ctx,
     task: &TaskDto,
     opts: &LaunchArgs,
-    context: &[String],
     tty: bool,
 ) -> Result<(PathBuf, Vec<Attached>, String, Vec<String>), ErrorBody> {
     let worktree = PathBuf::from(&task.worktree);
@@ -263,19 +294,6 @@ async fn gather(
     }
     let here = cwd()?;
     let mut attached: Vec<Attached> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    for file in context {
-        if worktree.join(file).exists() {
-            let a = refs::attach(&worktree, &worktree, std::path::Path::new(file));
-            if !attached.contains(&a) {
-                attached.push(a);
-            }
-        } else {
-            warnings.push(format!(
-                "context file {file} does not exist in the worktree; not attached"
-            ));
-        }
-    }
     for file in &opts.files {
         let path = here.join(file);
         if !path.exists() {
@@ -301,11 +319,10 @@ async fn gather(
         (None, None) if tty => edit_prompt(ctx, task, &attached).await?,
         (None, None) => String::new(),
     };
-    warnings.extend(
-        refs::missing(&worktree, &prompt)
-            .into_iter()
-            .map(|r| format!("@{r} does not exist in the worktree; passed on as written")),
-    );
+    let warnings: Vec<String> = refs::missing(&worktree, &prompt)
+        .into_iter()
+        .map(|r| format!("@{r} does not exist in the worktree; passed on as written"))
+        .collect();
     for w in &warnings {
         eprintln!("warning: {w}");
     }
@@ -400,63 +417,5 @@ mod tests {
             Mode::ALL.map(Mode::as_str).to_vec()
         );
         assert_eq!(vett_core::settings::EFFORTS, vett_launch::EFFORTS);
-    }
-
-    fn settings(values: &[(&str, &str)]) -> SettingsDto {
-        SettingsDto {
-            scope: "p".into(),
-            project_id: None,
-            project_root: None,
-            settings: values
-                .iter()
-                .map(|(k, v)| vett_api::SettingDto {
-                    key: (*k).into(),
-                    section: "agents".into(),
-                    kind: "text".into(),
-                    value: serde_json::Value::from(*v),
-                    source: "project".into(),
-                    from_config: false,
-                    inherited: serde_json::Value::Null,
-                    inherited_source: "system".into(),
-                    default: serde_json::Value::Null,
-                    default_hint: None,
-                    choices: Vec::new(),
-                    min: None,
-                    max: None,
-                    description: String::new(),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn the_launch_profile_fills_what_the_flags_leave_out() {
-        let s = settings(&[
-            ("agent.launch.permission_mode", "plan"),
-            ("agent.launch.effort", "high"),
-            ("agent.launch.model", "opus"),
-        ]);
-        let p = Profile::of(Some(&s), &LaunchArgs::default()).unwrap();
-        assert_eq!(p.mode, "plan");
-        assert_eq!(p.effort.as_deref(), Some("high"));
-        assert_eq!(p.model.as_deref(), Some("opus"));
-        let mut opts = LaunchArgs {
-            mode: Some("acceptEdits".into()),
-            ..LaunchArgs::default()
-        };
-        opts.model = Some("sonnet".into());
-        opts.effort = Some("max".into());
-        let p = Profile::of(Some(&s), &opts).unwrap();
-        assert_eq!(
-            (p.mode.as_str(), p.effort.as_deref(), p.model.as_deref()),
-            ("acceptEdits", Some("max"), Some("sonnet"))
-        );
-        let p = Profile::of(None, &LaunchArgs::default()).unwrap();
-        assert_eq!(
-            (p.mode.as_str(), p.effort, p.model),
-            ("default", None, None)
-        );
-        opts.agent = Some("codex".into());
-        assert!(Profile::of(None, &opts).is_err());
     }
 }

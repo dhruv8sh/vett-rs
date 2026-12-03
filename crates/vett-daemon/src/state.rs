@@ -24,6 +24,7 @@ use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::projects::ProjectService;
 use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
+use vett_core::services::selection::SelectionService;
 use vett_core::services::settings::SettingsService;
 use vett_core::services::tasks::TaskService;
 use vett_core::services::worktrees::WorktreeService;
@@ -75,6 +76,7 @@ pub struct Inner {
     pub authoring: AuthoringService,
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
+    pub selection: Arc<SelectionService>,
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
     pub notify: Arc<NotifyService>,
@@ -122,6 +124,18 @@ fn settings_service(
         SettingsService::new(ports.store.clone(), guides)
             .with_config(&config.settings_layer())
             .map_err(|e| crate::config::ConfigError(format!("invalid config file: {e}")))?,
+    ))
+}
+
+fn selection_service(
+    ports: &Ports,
+    guides: &Arc<crate::selection_fs::FsSelection>,
+    settings: &Arc<SettingsService>,
+) -> Arc<SelectionService> {
+    Arc::new(SelectionService::new(
+        guides.clone(),
+        settings.clone(),
+        ports.store.clone(),
     ))
 }
 
@@ -294,6 +308,7 @@ impl AppState {
         let settings = settings_service(&ports, guides.clone(), &config)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
+        let selection = selection_service(&ports, &guides, &settings);
         let reviews = Arc::new(
             ReviewService::new(
                 ports.reviews.clone(),
@@ -327,6 +342,7 @@ impl AppState {
             authoring,
             builds,
             reviews,
+            selection,
             settings,
             keep_awake,
             notify,

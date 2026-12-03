@@ -470,6 +470,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         mode: spec.mode,
         effort: spec.effort.clone(),
         model: spec.model.clone(),
+        persona: None,
         claude: options
             .claude
             .clone()

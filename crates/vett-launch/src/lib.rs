@@ -41,14 +41,21 @@ pub struct Request {
     pub effort: Option<String>,
     /// The model (`--model`); `None`: claude's default.
     pub model: Option<String>,
+    /// The persona's text: goes first in the prompt, under `## Persona`.
+    pub persona: Option<String>,
     /// The Claude Code program (default `claude`).
     pub claude: PathBuf,
 }
 
 impl Request {
-    /// The prompt Claude Code receives (attached files appended as `@` references).
+    /// The prompt Claude Code receives: the persona first, if any, then the prompt with the
+    /// attached files appended as `@` references.
     pub fn full_prompt(&self) -> String {
-        refs::prompt_with(&self.prompt, &self.attached)
+        let body = refs::prompt_with(&self.prompt, &self.attached);
+        match &self.persona {
+            Some(persona) => format!("## Persona\n\n{persona}\n\n{body}"),
+            None => body,
+        }
     }
 
     /// The window title.
@@ -211,12 +218,31 @@ mod tests {
             mode: Mode::AcceptEdits,
             effort: Some("high".into()),
             model: None,
+            persona: None,
             claude: PathBuf::from("claude"),
         }
     }
 
     fn strs(v: &[OsString]) -> Vec<String> {
         v.iter().map(|s| s.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn the_persona_comes_before_the_prompt() {
+        let mut req = req();
+        req.persona = Some("Be terse.".into());
+        assert!(req.full_prompt().starts_with("## Persona\n\nBe terse.\n\n"));
+        assert!(req.full_prompt().contains("-rf; fix @src/a.rs"));
+        let argv = strs(&claude_argv(&req));
+        assert_eq!(argv.last().unwrap(), &req.full_prompt());
+        assert_eq!(
+            argv[argv.len() - 2],
+            "--",
+            "the persona is part of the prompt"
+        );
+        req.prompt.clear();
+        req.attached.clear();
+        assert_eq!(req.full_prompt(), "## Persona\n\nBe terse.\n\n");
     }
 
     #[test]

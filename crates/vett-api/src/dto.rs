@@ -390,6 +390,44 @@ pub struct TaskLaunchedReq {
     pub terminal: String,
 }
 
+/// Body of `POST /v1/tasks/{key}/launch-plan`: what the session of a task runs as. Nothing
+/// is recorded; the client opens the window.
+///
+/// The selection's `model`, `effort` and `permission_mode` are the launch's own: the client
+/// puts its flags there, and there are no separate outer fields (so no duplicate JSON keys).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TaskLaunchReq {
+    /// The `@path` references of the prompt (without the `@`), in order. They come first in
+    /// the context and are never read by the daemon: the prompt carries them. The prompt
+    /// itself is never sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// The profile, persona, context and the launch's model, effort and mode.
+    #[serde(flatten, default)]
+    pub selection: SelectionRequestDto,
+}
+
+/// What `POST /v1/tasks/{key}/launch-plan` resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLaunchPlanDto {
+    /// The profile that applies, if any.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// The permission mode; `default` when nothing sets one.
+    pub mode: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The persona's text.
+    #[serde(default)]
+    pub persona: Option<String>,
+    /// Context files (paths in the project clone, `/`-separated) to attach, read and checked by
+    /// the daemon; the `@` mentions of the prompt are not among them.
+    #[serde(default)]
+    pub context: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildDto {
     pub id: String,

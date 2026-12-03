@@ -183,3 +183,39 @@ fn explicit_persona_replaces_profile_persona() {
     let r = resolve(WorkKind::Review, &req, Some(&p), None, None, &builtin());
     assert_eq!(r.persona.unwrap().path, "b");
 }
+
+#[test]
+fn mentions_come_first_and_take_over_the_same_file() {
+    let profile = Profile::parse(
+        name("fast"),
+        Origin::Project,
+        "context = [\"docs/arch.md\", \"b.md\"]",
+    )
+    .unwrap();
+    let req = SelectionRequest {
+        context: vec!["flag.md".into()],
+        ..SelectionRequest::default()
+    };
+    let selection = resolve(
+        WorkKind::Task,
+        &req,
+        Some(&profile),
+        None,
+        None,
+        &BuiltinDefaults::default(),
+    )
+    .with_mentions(&["./b.md".into(), "src/a.rs".into(), "b.md".into()]);
+    let file = |path: &str, origin: ContextOrigin| ContextItem::File {
+        path: path.into(),
+        origin,
+    };
+    assert_eq!(
+        selection.context,
+        [
+            file("b.md", ContextOrigin::Mention),
+            file("src/a.rs", ContextOrigin::Mention),
+            file("flag.md", ContextOrigin::Flag),
+            file("docs/arch.md", ContextOrigin::Profile(name("fast"))),
+        ]
+    );
+}

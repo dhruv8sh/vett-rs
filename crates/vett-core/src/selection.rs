@@ -245,6 +245,44 @@ pub struct ResolvedSelection {
     pub effort_explicit: bool,
 }
 
+impl ResolvedSelection {
+    /// Puts the `@` mentions of a prompt first in the context, as [`ContextOrigin::Mention`]
+    /// items, in order. A file of the same path further down is dropped: the prompt already
+    /// carries it.
+    #[must_use]
+    pub fn with_mentions(mut self, mentions: &[String]) -> Self {
+        let clean = |p: &str| {
+            let mut p = p;
+            while let Some(rest) = p.strip_prefix("./") {
+                p = rest;
+            }
+            p.to_string()
+        };
+        let mut first: Vec<ContextItem> = Vec::new();
+        for mention in mentions {
+            let path = clean(mention);
+            let seen = first
+                .iter()
+                .any(|i| matches!(i, ContextItem::File { path: p, .. } if *p == path));
+            if !path.is_empty() && !seen {
+                first.push(ContextItem::File {
+                    path,
+                    origin: ContextOrigin::Mention,
+                });
+            }
+        }
+        self.context.retain(|item| match item {
+            ContextItem::File { path, .. } => !first
+                .iter()
+                .any(|f| matches!(f, ContextItem::File { path: p, .. } if p == path)),
+            ContextItem::Generated { .. } => true,
+        });
+        first.append(&mut self.context);
+        self.context = first;
+        self
+    }
+}
+
 /// Resolves a selection: flags, then the chosen profile, the project default and the user
 /// default (first level that sets a field wins), then the built-in defaults. Context is the
 /// union of flags, profiles and built-ins, de-duplicated by path in that order.
