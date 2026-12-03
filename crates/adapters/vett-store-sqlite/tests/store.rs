@@ -181,6 +181,10 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
             'acme', 'gadget', 'main', '2026-11-20T00:00:00Z');
          INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000003', 'other', '/o',
             'acme', 'other', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO projects VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000004', 'deep', '/d',
+            'acme', 'deep', 'main', '2026-11-20T00:00:00Z');
+         INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000004', 'always',
+            '.claude/agents/sub/x-review.md');
          INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000001', 'always',
             '.claude/agents/pr-reviewer.md');
          INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000002', 'never',
@@ -207,6 +211,16 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
     );
     let gadget = store.settings(scope(2)).await.unwrap();
     assert_eq!(gadget["context.review"], serde_json::json!([]));
+    // `never` stays "no persona": an explicitly empty project `persona.review`.
+    assert_eq!(gadget["persona.review"], serde_json::json!(""));
+    // A moved guide is a persona, not `never`; a nested agent file is no guide at all.
+    assert_ne!(widget["persona.review"], serde_json::json!(""));
+    let deep = store.settings(scope(4)).await.unwrap();
+    assert_eq!(
+        deep["context.review"],
+        serde_json::json!([".claude/agents/sub/x-review.md"])
+    );
+    assert!(!deep.contains_key("persona.review"));
     assert!(store.settings(scope(3)).await.unwrap().is_empty());
     let conn = rusqlite::Connection::open(&path).unwrap();
     let left: i64 = conn
@@ -455,7 +469,11 @@ fn guide_shaped_review_context_becomes_the_review_persona() {
         setting(&conn, "p2", "context.review").as_deref(),
         Some(r#"["docs/y.md"]"#)
     );
-    assert_eq!(setting(&conn, "p3", "persona.review"), None);
+    // An empty project list is the old `never`: an explicitly empty persona keeps it so.
+    assert_eq!(
+        setting(&conn, "p3", "persona.review").as_deref(),
+        Some("\"\"")
+    );
     assert_eq!(
         setting(&conn, "p3", "context.review").as_deref(),
         Some("[]")
@@ -531,4 +549,19 @@ fn a_scope_with_a_review_profile_keeps_its_context_and_gets_no_persona() {
         setting(&conn, "p1", "context.review").as_deref(),
         Some(r#"[".vett/prompts/review.md","docs/x.md"]"#)
     );
+}
+
+#[test]
+fn an_empty_global_list_is_no_never_and_nested_agents_are_no_guides() {
+    let conn = migrate_from_version_11(
+        r#"INSERT INTO settings VALUES
+            ('global', 'context.review', '[]'),
+            ('p1', 'context.review', '[".claude/agents/sub/x-review.md"]'),
+            ('p2', 'context.review', '[]'),
+            ('p2', 'profile.review', '"strict"');"#,
+    );
+    assert_eq!(setting(&conn, "global", "persona.review"), None);
+    assert_eq!(setting(&conn, "p1", "persona.review"), None);
+    // A project that chose a profile keeps it and gets no persona.
+    assert_eq!(setting(&conn, "p2", "persona.review"), None);
 }

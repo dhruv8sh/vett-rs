@@ -173,12 +173,22 @@ ALTER TABLE builds ADD COLUMN fallback TEXT;
     // `.claude/agents/*review*.md`) becomes the review persona; every other context entry
     // stays in `context.review`. A scope that already has a `persona.review` or `profile.review` is left
     // alone, context included: the user's own choice wins and nothing is dropped.
+    // A project whose `context.review` is exactly empty (the old `never`) and that chose
+    // nothing else gets an explicitly empty `persona.review`, which keeps meaning no persona.
+    // The global scope's empty list is no `never`.
     r"
+INSERT INTO settings (scope, key, value)
+    SELECT s.scope, 'persona.review', json_quote('') FROM settings s
+    WHERE s.key = 'context.review' AND s.scope <> 'global'
+      AND json_valid(s.value) AND json_type(s.value) = 'array' AND json_array_length(s.value) = 0
+      AND NOT EXISTS (SELECT 1 FROM settings p WHERE p.scope = s.scope
+                      AND p.key IN ('persona.review', 'profile.review'));
 CREATE TEMP TABLE guide_move AS
 SELECT s.scope AS scope, (
     SELECT j.value FROM json_each(s.value) j
     WHERE j.value = '.vett/prompts/review.md'
-       OR (j.value LIKE '.claude/agents/%.md' AND lower(substr(j.value, 16)) LIKE '%review%')
+       OR (j.value LIKE '.claude/agents/%.md' AND lower(substr(j.value, 16)) LIKE '%review%'
+           AND instr(substr(j.value, 16), '/') = 0)
     ORDER BY j.key LIMIT 1) AS path
 FROM settings s
 WHERE s.key = 'context.review'
