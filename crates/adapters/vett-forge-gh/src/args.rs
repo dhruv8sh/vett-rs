@@ -412,7 +412,7 @@ pub fn project_snapshot_query(org: bool) -> String {
 fields(first: 50) {{ nodes {{ __typename ... on ProjectV2FieldCommon {{ name dataType }} ... on ProjectV2SingleSelectField {{ options {{ name }} }} \
 ... on ProjectV2IterationField {{ configuration {{ iterations {{ id title startDate duration }} completedIterations {{ id title startDate duration }} }} }} }} }} \
 items(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived \
-fieldValues(first: 30) {{ nodes {{ __typename \
+fieldValues(first: 50) {{ nodes {{ __typename \
 ... on ProjectV2ItemFieldTextValue {{ text field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
 ... on ProjectV2ItemFieldNumberValue {{ number field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
 ... on ProjectV2ItemFieldDateValue {{ date field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
@@ -421,11 +421,11 @@ fieldValues(first: 30) {{ nodes {{ __typename \
 content {{ __typename \
 ... on DraftIssue {{ title createdAt updatedAt author: creator {{ login }} }} \
 ... on Issue {{ number title url state stateReason createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
-  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 20) {{ nodes {{ name }} }} milestone {{ title }} issueType {{ name }} \
+  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} issueType {{ name }} \
   parent {{ number repository {{ nameWithOwner }} }} \
   closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {{ nodes {{ number title state url baseRefName author {{ login }} }} }} }} \
 ... on PullRequest {{ number title url state isDraft createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
-  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 20) {{ nodes {{ name }} }} milestone {{ title }} }} }} }} }} }} }} }}"
+  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} }} }} }} }} }} }} }}"
     )
 }
 

@@ -1314,6 +1314,21 @@ mod project_views {
         assert!(vett_forge_gh::args::project_snapshot_query(false).contains("user(login: $login)"));
     }
 
+    #[test]
+    fn snapshot_query_fetches_all_field_values() {
+        let q = vett_forge_gh::args::project_snapshot_query(true);
+        assert!(q.contains("fieldValues(first: 50)"));
+        assert!(!q.contains("labels(first: 20)"));
+    }
+
+    #[test]
+    fn missing_project_is_not_found_with_scope_hint() {
+        let e = parse_project_snapshot(r#"[{"data":{"organization":{"projectV2":null}}}]"#)
+            .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::NotFound);
+        assert!(format!("{e:?}").contains("read:project"));
+    }
+
     #[tokio::test]
     async fn snapshot_resolves_board_then_pages() {
         let dir = tempfile::tempdir().unwrap();

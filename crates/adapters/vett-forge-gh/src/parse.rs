@@ -836,6 +836,9 @@ pub fn parse_board(
     Err(board_not_found(repo, board))
 }
 
+/// Where to look when a board cannot be found.
+const BOARD_HINT: &str = "check `board` under [projects] in the vett config (gh needs the `read:project` scope: `gh auth refresh -s project`)";
+
 /// The `NotFound` error for a board no query result matches.
 fn board_not_found(repo: &RepoSlug, board: &BoardRef) -> PortError {
     let name = match board {
@@ -846,7 +849,7 @@ fn board_not_found(repo: &RepoSlug, board: &BoardRef) -> PortError {
         PortErrorKind::NotFound,
         format!("no GitHub Projects board {name} for {repo}"),
     )
-    .with_hint("check `board` under [projects] in the vett config (gh needs the `read:project` scope: `gh auth refresh -s project`)")
+    .with_hint(BOARD_HINT)
 }
 
 /// The first of `nodes` that `board` names: by number, or by title ignoring case.
@@ -1295,10 +1298,10 @@ pub fn parse_project_snapshot(json: &str) -> Result<ProjectSnapshot, PortError> 
             .and_then(|d| d.organization.or(d.user))
             .and_then(|o| o.project_v2)
         else {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                "GitHub Projects board not found",
-            ));
+            return Err(
+                PortError::new(PortErrorKind::NotFound, "GitHub Projects board not found")
+                    .with_hint(BOARD_HINT),
+            );
         };
         let first = snapshot.is_none();
         let s = snapshot.get_or_insert_with(|| ProjectSnapshot {
