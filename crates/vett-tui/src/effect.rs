@@ -144,6 +144,14 @@ pub enum Effect {
         suffix: String,
         target: EditTarget,
     },
+    /// Resolve the profile, persona and context of a task's session (`launch-plan`);
+    /// answered with `Msg::LaunchPlan`.
+    LaunchPlan {
+        task_id: String,
+        project: String,
+        /// The `@` references of the prompt so far.
+        mentions: Vec<String>,
+    },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.
     Author {
         session: u64,
@@ -165,6 +173,8 @@ pub struct LaunchSpec {
     pub effort: Option<String>,
     /// `None`: claude's default.
     pub model: Option<String>,
+    /// The persona's text, from the task's profile.
+    pub persona: Option<String>,
 }
 
 /// An issue or pull request whose milestone or labels may be changed, with what it has now.

@@ -3469,7 +3469,7 @@ async fn a_launch_plan_follows_the_task_profile() {
     let (status, escape) = plan(json!({ "context": ["../outside.md"] })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{escape}");
     let (status, missing) = plan(json!({ "context": ["nope.md"] })).await;
-    assert!(!status.is_success(), "{missing}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
     let (status, unknown) = plan(json!({ "profile": "ghost" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unknown}");
 }

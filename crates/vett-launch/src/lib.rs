@@ -26,6 +26,30 @@ pub use mode::{BYPASS_FLAG, Confirmations, EFFORTS, Mode, confirmations, parse_e
 pub use refs::Attached;
 pub use terminal::{Kind, Terminal, TerminalError};
 
+/// The longest prompt passed to Claude Code. The prompt is one argument of the command, and
+/// Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`); this leaves room for the rest.
+pub const MAX_PROMPT_BYTES: usize = 120 * 1024;
+
+/// The prompt (persona, text and `@` references) does not fit in one argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptTooLong {
+    pub size: usize,
+}
+
+impl std::fmt::Display for PromptTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the prompt with its persona is {} KiB; the limit for a launch is {} KiB \
+             (use a shorter persona, a shorter prompt or fewer context files)",
+            self.size.div_ceil(1024),
+            MAX_PROMPT_BYTES / 1024
+        )
+    }
+}
+
+impl std::error::Error for PromptTooLong {}
+
 /// What to launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -116,9 +140,14 @@ pub struct Script {
     pub text: String,
 }
 
-/// The terminal invocation for `req`. Launcher scripts go in `script_dir`, named uniquely;
-/// a script deletes itself when it runs.
-pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Plan {
+/// The terminal invocation for `req`, or why there is none: a prompt over
+/// [`MAX_PROMPT_BYTES`]. Launcher scripts go in `script_dir`, named uniquely; a script deletes
+/// itself when it runs.
+pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Result<Plan, PromptTooLong> {
+    let size = req.full_prompt().len();
+    if size > MAX_PROMPT_BYTES {
+        return Err(PromptTooLong { size });
+    }
     let claude = claude_argv(req);
     let (cmd, script) = if terminal.kind.needs_script() {
         let path = script_dir.join(format!(
@@ -136,13 +165,13 @@ pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Plan {
     } else {
         (claude.clone(), None)
     };
-    Plan {
+    Ok(Plan {
         args: terminal.kind.args(&req.worktree, &req.title(), &cmd),
         terminal: terminal.clone(),
         cwd: req.worktree.clone(),
         claude,
         script,
-    }
+    })
 }
 
 /// A POSIX shell script that removes itself, changes into `dir` and execs `argv`, every
@@ -246,6 +275,25 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_too_long_for_one_argument_is_refused_before_spawning() {
+        let t = Terminal {
+            kind: Kind::Kitty,
+            program: PathBuf::from("kitty"),
+        };
+        let mut r = req();
+        r.persona = Some("p".repeat(MAX_PROMPT_BYTES));
+        let e = plan(&r, &t, Path::new("/data/launchers")).unwrap_err();
+        assert!(e.size > MAX_PROMPT_BYTES);
+        let text = e.to_string();
+        assert!(
+            text.contains("120 KiB") && text.contains("shorter persona"),
+            "{text}"
+        );
+        r.persona = Some("p".repeat(MAX_PROMPT_BYTES / 2));
+        assert!(plan(&r, &t, Path::new("/data/launchers")).is_ok());
+    }
+
+    #[test]
     fn claude_command_is_interactive_with_flags_dirs_and_prompt_last() {
         let argv = strs(&claude_argv(&req()));
         assert_eq!(
@@ -283,7 +331,7 @@ mod tests {
             kind: Kind::Kitty,
             program: "kitty".into(),
         };
-        let p = plan(&req(), &t, Path::new("/data/launchers"));
+        let p = plan(&req(), &t, Path::new("/data/launchers")).unwrap();
         assert!(p.script.is_none());
         let args = strs(&p.args);
         assert_eq!(
@@ -306,7 +354,7 @@ mod tests {
             kind: Kind::Xterm,
             program: "xterm".into(),
         };
-        let p = plan(&req(), &t, Path::new("/data/launchers"));
+        let p = plan(&req(), &t, Path::new("/data/launchers")).unwrap();
         let script = p.script.clone().unwrap();
         assert!(script.path.starts_with("/data/launchers"));
         let args = strs(&p.args);
@@ -356,7 +404,7 @@ mod tests {
             kind: Kind::Xterm,
             program: fake,
         };
-        let p = plan(&r, &t, &dir.path().join("launchers"));
+        let p = plan(&r, &t, &dir.path().join("launchers")).unwrap();
         // Another test thread forking while the fake was open for writing leaves its child
         // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly.
         for attempt in 0.. {

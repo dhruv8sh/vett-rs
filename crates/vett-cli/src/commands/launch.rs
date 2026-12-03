@@ -67,11 +67,7 @@ pub async fn run_with(
 ) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
-    if let Some(agent) = &opts.agent
-        && agent != "claude"
-    {
-        return Err(usage(format!("--agent {agent}: the only agent is claude")));
-    }
+    check_agent(&opts)?;
     // The project's apps (terminal, editor).
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
     let term = choose_terminal(settings.as_ref(), &config)?;
@@ -110,9 +106,10 @@ pub async fn run_with(
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
+    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
     ask(asks, mode, &task.slug, term.kind.name())?;
 
-    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers());
     let pid = vett_launch::spawn(&plan).map_err(|e| {
         ErrorBody::new(
             ErrorCode::DependencyMissing,
@@ -168,6 +165,15 @@ pub async fn run_with(
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
+}
+
+fn check_agent(opts: &LaunchArgs) -> Result<(), ErrorBody> {
+    match &opts.agent {
+        Some(agent) if agent != "claude" => {
+            Err(usage(format!("--agent {agent}: the only agent is claude")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `apps.terminal`, else `$TERMINAL`, else the first terminal found. A value the daemon took

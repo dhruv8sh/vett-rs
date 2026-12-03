@@ -210,6 +210,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetSetting { .. } | Effect::UnsetSetting { .. } => "a settings change",
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) => "a claude launch",
+        Effect::LaunchPlan { .. } => "a launch profile lookup",
         Effect::CreateTask { .. } => "a task creation",
         Effect::SetTaskPriority { .. } => "a task priority change",
         Effect::SuggestBase { .. } => "a base suggestion",
@@ -285,6 +286,11 @@ async fn execute(
             Msg::Files { worktree, entries }
         }
         Effect::Launch(spec) => launch(client, options, spec).await,
+        Effect::LaunchPlan {
+            task_id,
+            project,
+            mentions,
+        } => launch_plan(client, task_id, project, mentions).await,
         create @ Effect::CreateTask { .. } => create_task(client, create).await,
         Effect::SetTaskPriority { id, priority } => {
             match client
@@ -435,6 +441,31 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
     }
 }
 
+/// Resolves the profile, persona and context of a task's session.
+async fn launch_plan(
+    client: &Client,
+    task_id: String,
+    project: String,
+    mentions: Vec<String>,
+) -> Msg {
+    let result = client
+        .post_query::<_, _, vett_api::TaskLaunchPlanDto>(
+            &routes::task_launch_plan(&task_id),
+            &TaskQuery {
+                project: Some(project),
+            },
+            &vett_api::TaskLaunchReq {
+                mentions,
+                selection: vett_api::SelectionRequestDto::default(),
+            },
+        )
+        .await;
+    Msg::LaunchPlan {
+        task_id,
+        result: result.map_err(|e| e.body()),
+    }
+}
+
 /// Opens the claude window for `spec` and records the launch with the daemon.
 async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchSpec) -> Msg {
     let failed = |error: ErrorBody| Msg::Failed {
@@ -470,13 +501,16 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         mode: spec.mode,
         effort: spec.effort.clone(),
         model: spec.model.clone(),
-        persona: None,
+        persona: spec.persona.clone(),
         claude: options
             .claude
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = vett_launch::plan(&req, &terminal, &options.launchers);
+    let plan = match vett_launch::plan(&req, &terminal, &options.launchers) {
+        Ok(plan) => plan,
+        Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
+    };
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(ErrorBody::new(
             ErrorCode::DependencyMissing,
