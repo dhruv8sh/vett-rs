@@ -23,6 +23,8 @@ pub enum PaneId {
     Tasks,
     Milestones,
     MilestoneItems,
+    /// A project view's items.
+    ViewItems,
     Requests,
     Runs,
     /// The draft editor's comments.

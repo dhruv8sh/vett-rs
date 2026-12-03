@@ -15,6 +15,7 @@ pub mod item_edit;
 pub mod launch;
 pub mod milestones;
 pub mod new_task;
+pub mod project_views;
 pub mod prs;
 pub mod review_start;
 pub mod reviews;
@@ -48,6 +49,9 @@ pub fn keys(app: &App) -> (&'static str, &'static [(&'static str, &'static str)]
     match app.view {
         ViewId::Reviews if app.reviews.editor.is_some() => {
             ("Reviews: draft editor", reviews::EDITOR_KEYS)
+        }
+        ViewId::Milestones if app.milestones.view.is_some() => {
+            ("Milestones: project view", project_views::KEYS)
         }
         view => (view.title(), view_keys(view)),
     }
@@ -114,6 +118,9 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
         ViewId::Prs => Some(&mut app.prs.filter),
         ViewId::Builds => Some(&mut app.builds.filter),
         ViewId::Tasks => Some(&mut app.tasks.filter),
+        ViewId::Milestones if app.milestones.view.is_some() => {
+            app.milestones.view.as_mut().map(|v| &mut v.filter)
+        }
         ViewId::Milestones if app.milestones.open.is_some() => {
             app.milestones.open.as_mut().map(|o| &mut o.filter)
         }
@@ -129,6 +136,7 @@ pub fn refollow(app: &mut App) {
     tasks::on_loaded(app);
     prs::on_loaded(app);
     milestones::on_loaded(app);
+    project_views::follow(app);
     reviews::follow(app);
     let len = settings::rows(app).len();
     app.settings.sel.clamp(len);
@@ -140,7 +148,8 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
         PaneId::Prs => prs::entries(app).len(),
         PaneId::Builds => builds::ordered(app).len(),
         PaneId::Tasks => tasks::visible(app).len(),
-        PaneId::Milestones => milestones::listed(app).len(),
+        PaneId::Milestones => milestones::list_rows(app).len(),
+        PaneId::ViewItems => app.milestones.view.as_ref().map_or(0, |v| v.items().len()),
         PaneId::MilestoneItems => app.milestones.open.as_ref().map_or(0, |o| o.rows().len()),
         PaneId::Requests => reviews::visible_requests(app).len(),
         PaneId::Runs => reviews::visible_runs(app).len(),
@@ -160,6 +169,7 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
         PaneId::Tasks => &mut app.tasks.sel,
         PaneId::Milestones => &mut app.milestones.sel,
         PaneId::MilestoneItems => &mut app.milestones.open.as_mut()?.sel,
+        PaneId::ViewItems => &mut app.milestones.view.as_mut()?.sel,
         PaneId::Requests => &mut app.reviews.requests,
         PaneId::Runs => &mut app.reviews.runs,
         PaneId::Comments => &mut app.reviews.editor.as_mut()?.sel,
@@ -220,7 +230,11 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
     match app.view {
         ViewId::Builds => builds::poll(app),
         ViewId::Reviews => reviews::poll(app),
-        ViewId::Milestones => milestones::poll(app),
+        ViewId::Milestones => {
+            let mut fx = milestones::poll(app);
+            fx.extend(project_views::poll(app));
+            fx
+        }
         ViewId::Settings => settings::on_show(app),
         _ => Vec::new(),
     }

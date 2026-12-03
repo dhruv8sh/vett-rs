@@ -68,6 +68,14 @@ pub enum Effect {
     /// The issues of milestone `number` of `repo`; answered with
     /// `Msg::MilestoneItems`.
     FetchMilestoneItems { repo: String, number: u64 },
+    /// The issues of view `view` of board `board` of `repo` (`refresh`: past the daemon's
+    /// cached board); answered with `Msg::ViewItems`.
+    FetchViewItems {
+        repo: String,
+        board: u64,
+        view: u64,
+        refresh: bool,
+    },
     /// Every milestone of `item`'s repo, for the milestone picker; answered with
     /// `Msg::MilestoneChoices`.
     LoadMilestoneChoices { item: ItemRef },

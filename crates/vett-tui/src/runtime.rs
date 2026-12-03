@@ -217,6 +217,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetTaskPriority { .. } => "a task priority change",
         Effect::SuggestBase { .. } => "a base suggestion",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
+        Effect::FetchViewItems { .. } => "a project view fetch",
         Effect::LoadMilestoneChoices { .. } | Effect::LoadLabelChoices { .. } => {
             "a milestone or label lookup"
         }
@@ -242,6 +243,7 @@ async fn execute(
     effect: Effect,
 ) -> Option<Msg> {
     Some(match effect {
+        Effect::Fetch(Resource::Milestones) => fetch_milestones(client, tx).await,
         Effect::Fetch(resource) => match fetch(client, resource).await {
             Ok(loaded) => Msg::Loaded(loaded),
             Err(e) => Msg::FetchFailed {
@@ -276,6 +278,7 @@ async fn execute(
             post_reviews(client, tx, items, allow_stale).await
         }
         forge @ (Effect::FetchMilestoneItems { .. }
+        | Effect::FetchViewItems { .. }
         | Effect::LoadMilestoneChoices { .. }
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
@@ -594,6 +597,34 @@ async fn post_reviews(
     Msg::BulkPostFinished { error: None }
 }
 
+/// Milestones and the GitHub Projects views at once: sends the views (a failure as a board
+/// warning) and answers with the milestones.
+async fn fetch_milestones(client: &Client, tx: &UnboundedSender<Msg>) -> Msg {
+    let all = ForgeMetaParams::default();
+    let (milestones, views) = futures::join!(
+        fetch(client, Resource::Milestones),
+        client.project_views(&all)
+    );
+    let views = views.unwrap_or_else(|e| ListDto {
+        items: Vec::new(),
+        warnings: vec![vett_api::WarningDto {
+            repo: String::new(),
+            code: e.body().code,
+            message: format!("project views unavailable: {}", error_text(&e)),
+            hint: None,
+            board: true,
+        }],
+    });
+    let _ = tx.send(Msg::Loaded(Loaded::ProjectViews(views)));
+    match milestones {
+        Ok(loaded) => Msg::Loaded(loaded),
+        Err(e) => Msg::FetchFailed {
+            resource: Resource::Milestones,
+            error: error_text(&e),
+        },
+    }
+}
+
 /// The milestone and label effects of [`execute`].
 async fn execute_forge(client: &Client, effect: Effect) -> Msg {
     let only = |item: &crate::effect::ItemRef| ForgeMetaParams {
@@ -609,6 +640,29 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
             Msg::MilestoneItems {
                 repo,
                 number,
+                result,
+            }
+        }
+        Effect::FetchViewItems {
+            repo,
+            board,
+            view,
+            refresh,
+        } => {
+            let params = vett_api::ViewItemsParams {
+                repo: repo.clone(),
+                board,
+                view,
+                refresh,
+            };
+            let result = client
+                .project_view_items(&params)
+                .await
+                .map_err(|e| error_text(&e));
+            Msg::ViewItems {
+                repo,
+                board,
+                view,
                 result,
             }
         }

@@ -673,3 +673,66 @@ pub fn resolved(context: &[(&str, &str)]) -> vett_api::ResolvedSelectionDto {
         rebuild_after_fix: false,
     }
 }
+
+pub fn board_views() -> ListDto<vett_api::BoardViewsDto> {
+    use vett_api::{BoardViewsDto, ProjectViewDto};
+    ListDto {
+        items: vec![BoardViewsDto {
+            repo: "o/a".into(),
+            board: 7,
+            title: "Roadmap".into(),
+            views: vec![
+                ProjectViewDto {
+                    number: 1,
+                    name: "Bugs".into(),
+                    filter: Some("label:bug".into()),
+                },
+                ProjectViewDto {
+                    number: 2,
+                    name: "Backlog".into(),
+                    filter: None,
+                },
+            ],
+        }],
+        warnings: vec![],
+    }
+}
+
+pub fn view_items() -> vett_api::ViewItemsDto {
+    use vett_api::{BoardStatusDto, ItemStateDto, ViewItemDto, ViewItemsDto};
+    ViewItemsDto {
+        skipped_terms: vec![],
+        items: vec![
+            ViewItemDto {
+                repo: "o/a".into(),
+                number: 1613,
+                title: "Crash on start".into(),
+                url: "https://github.com/o/a/issues/1613".into(),
+                state: ItemStateDto::Open,
+                milestone: Some("v2.1".into()),
+                labels: vec!["bug".into()],
+                who: "ann +1".into(),
+                status: Some(board("In Progress", "YELLOW")),
+                priority: Some(BoardStatusDto {
+                    project: "Roadmap".into(),
+                    name: "P1".into(),
+                    color: "RED".into(),
+                }),
+                linked_prs: vec![30, 31],
+            },
+            ViewItemDto {
+                repo: "o/a".into(),
+                number: 9,
+                title: "Fix the typo".into(),
+                url: "https://github.com/o/a/issues/9".into(),
+                state: ItemStateDto::Open,
+                milestone: None,
+                labels: vec![],
+                who: "rep".into(),
+                status: None,
+                priority: None,
+                linked_prs: vec![],
+            },
+        ],
+    }
+}

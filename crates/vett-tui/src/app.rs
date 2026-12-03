@@ -99,6 +99,8 @@ pub struct Data {
     pub my_prs: Option<ListDto<PullRequestDto>>,
     pub review_requests: Option<ListDto<ReviewRequestDto>>,
     pub milestones: Option<ListDto<MilestoneDto>>,
+    /// GitHub Projects boards and their table views.
+    pub project_views: Option<ListDto<vett_api::BoardViewsDto>>,
     /// Agent cost today and over the last 7 days.
     pub costs: Option<vett_api::CostSummaryDto>,
 }
@@ -114,6 +116,7 @@ impl Data {
             Loaded::MyPrs(v) => self.my_prs = Some(v),
             Loaded::ReviewRequests(v) => self.review_requests = Some(v),
             Loaded::Milestones(v) => self.milestones = Some(v),
+            Loaded::ProjectViews(v) => self.project_views = Some(v),
         }
     }
 }
@@ -461,6 +464,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         }
         Msg::Done(done) => on_done(app, done),
         msg @ (Msg::MilestoneItems { .. }
+        | Msg::ViewItems { .. }
         | Msg::MilestoneChoices { .. }
         | Msg::LabelChoices { .. }) => handle_forge(app, msg),
         msg @ (Msg::ReviewLog { .. } | Msg::ReviewLogFailed { .. }) => {
@@ -620,6 +624,15 @@ fn handle_forge(app: &mut App, msg: Msg) -> Vec<Effect> {
             result,
         } => {
             milestones::on_items(app, &repo, number, result);
+            Vec::new()
+        }
+        Msg::ViewItems {
+            repo,
+            board,
+            view,
+            result,
+        } => {
+            crate::views::project_views::on_items(app, &repo, board, view, result);
             Vec::new()
         }
         Msg::MilestoneChoices { item, result } => {
