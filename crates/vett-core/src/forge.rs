@@ -485,119 +485,122 @@ mod review_status_tests {
         }
     }
 
+    use ReviewStatus as S;
+
+    /// (name, outstanding requests, reviews oldest first, status, comment count)
+    const CASES: &[Case<'static>] = &[
+        ("nothing", &[], &[], S::None, 0),
+        (
+            "only comments",
+            &[],
+            &[("a", Commented), ("b", Commented)],
+            S::None,
+            2,
+        ),
+        ("requested, none yet", &["a"], &[], S::Pending, 0),
+        (
+            "one of two approved",
+            &["b"],
+            &[("a", Approved)],
+            S::Pending,
+            0,
+        ),
+        (
+            "all approved",
+            &[],
+            &[("a", Approved), ("b", Approved)],
+            S::Approved,
+            0,
+        ),
+        (
+            "approved by someone unasked",
+            &[],
+            &[("x", Approved)],
+            S::Approved,
+            0,
+        ),
+        (
+            "changes beat approval",
+            &[],
+            &[("a", Approved), ("b", ChangesRequested)],
+            S::ChangesRequested,
+            0,
+        ),
+        (
+            "changes beat pending",
+            &["c"],
+            &[("b", ChangesRequested)],
+            S::ChangesRequested,
+            0,
+        ),
+        (
+            "latest verdict: approved after changes",
+            &[],
+            &[("a", ChangesRequested), ("a", Approved)],
+            S::Approved,
+            0,
+        ),
+        (
+            "latest verdict: changes after approval",
+            &[],
+            &[("a", Approved), ("a", ChangesRequested)],
+            S::ChangesRequested,
+            0,
+        ),
+        (
+            "comment after approval keeps it",
+            &[],
+            &[("a", Approved), ("a", Commented)],
+            S::Approved,
+            1,
+        ),
+        (
+            "re-requested after approval",
+            &["a"],
+            &[("a", Approved)],
+            S::Pending,
+            0,
+        ),
+        (
+            "re-requested after changes",
+            &["a"],
+            &[("a", ChangesRequested)],
+            S::Pending,
+            0,
+        ),
+        (
+            "dismissed changes",
+            &[],
+            &[("a", ChangesRequested), ("a", Dismissed)],
+            S::None,
+            0,
+        ),
+        (
+            "unsubmitted draft ignored",
+            &["a"],
+            &[("a", Pending)],
+            S::Pending,
+            0,
+        ),
+        (
+            "team request pending",
+            &["core-team"],
+            &[("a", Approved)],
+            S::Pending,
+            0,
+        ),
+        (
+            "approved with comments",
+            &[],
+            &[("a", Commented), ("a", Approved), ("b", Commented)],
+            S::Approved,
+            2,
+        ),
+    ];
+
     #[test]
     fn summary_table() {
-        use ReviewStatus as S;
-        let cases: &[Case] = &[
-            ("nothing", &[], &[], S::None, 0),
-            (
-                "only comments",
-                &[],
-                &[("a", Commented), ("b", Commented)],
-                S::None,
-                2,
-            ),
-            ("requested, none yet", &["a"], &[], S::Pending, 0),
-            (
-                "one of two approved",
-                &["b"],
-                &[("a", Approved)],
-                S::Pending,
-                0,
-            ),
-            (
-                "all approved",
-                &[],
-                &[("a", Approved), ("b", Approved)],
-                S::Approved,
-                0,
-            ),
-            (
-                "approved by someone unasked",
-                &[],
-                &[("x", Approved)],
-                S::Approved,
-                0,
-            ),
-            (
-                "changes beat approval",
-                &[],
-                &[("a", Approved), ("b", ChangesRequested)],
-                S::ChangesRequested,
-                0,
-            ),
-            (
-                "changes beat pending",
-                &["c"],
-                &[("b", ChangesRequested)],
-                S::ChangesRequested,
-                0,
-            ),
-            (
-                "latest verdict: approved after changes",
-                &[],
-                &[("a", ChangesRequested), ("a", Approved)],
-                S::Approved,
-                0,
-            ),
-            (
-                "latest verdict: changes after approval",
-                &[],
-                &[("a", Approved), ("a", ChangesRequested)],
-                S::ChangesRequested,
-                0,
-            ),
-            (
-                "comment after approval keeps it",
-                &[],
-                &[("a", Approved), ("a", Commented)],
-                S::Approved,
-                1,
-            ),
-            (
-                "re-requested after approval",
-                &["a"],
-                &[("a", Approved)],
-                S::Pending,
-                0,
-            ),
-            (
-                "re-requested after changes",
-                &["a"],
-                &[("a", ChangesRequested)],
-                S::Pending,
-                0,
-            ),
-            (
-                "dismissed changes",
-                &[],
-                &[("a", ChangesRequested), ("a", Dismissed)],
-                S::None,
-                0,
-            ),
-            (
-                "unsubmitted draft ignored",
-                &["a"],
-                &[("a", Pending)],
-                S::Pending,
-                0,
-            ),
-            (
-                "team request pending",
-                &["core-team"],
-                &[("a", Approved)],
-                S::Pending,
-                0,
-            ),
-            (
-                "approved with comments",
-                &[],
-                &[("a", Commented), ("a", Approved), ("b", Commented)],
-                S::Approved,
-                2,
-            ),
-        ];
-        for (name, requested, reviews, status, comments) in cases {
+        for (name, requested, reviews, status, comments) in CASES {
             let got = prs(requested, reviews).summary();
             assert_eq!(got.status, *status, "{name}");
             assert_eq!(got.comments, *comments, "{name}");
