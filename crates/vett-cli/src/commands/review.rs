@@ -206,13 +206,14 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         ..Default::default()
     };
     if args.selection.dry_run_selection {
-        let project = match (&args.project, args.prs.first()) {
-            (Some(p), _) => p.clone(),
-            (None, Some(pr)) => match parse_pr_ref(pr)?.repo {
-                Some(slug) => slug,
-                None => current_project(ctx).await?,
-            },
-            (None, None) => current_project(ctx).await?,
+        // The real start's precedence: an `owner/repo#N` slug, then --project, then here.
+        let slug = match args.prs.first() {
+            Some(pr) => parse_pr_ref(pr)?.repo,
+            None => None,
+        };
+        let project = match slug.or_else(|| args.project.clone()) {
+            Some(p) => p,
+            None => current_project(ctx).await?,
         };
         let mut selection = request.selection.clone();
         selection.model.clone_from(&request.model);

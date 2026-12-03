@@ -5,7 +5,7 @@
 //! stay where they are: they are not repeated here. `--on-fail` is not offered anywhere yet:
 //! builds take a selection in a later phase.
 
-use vett_api::{ErrorBody, ResolveRequestDto, ResolvedSelectionDto, SelectionRequestDto};
+use vett_api::{ResolveRequestDto, ResolvedSelectionDto, SelectionRequestDto};
 
 use super::CmdResult;
 use crate::ctx::Ctx;
@@ -60,8 +60,7 @@ pub async fn dry_run(
                 selection,
             },
         )
-        .await
-        .map_err(ErrorBody::from)?;
+        .await?;
     if ctx.json {
         output::print_json(&resolved);
     } else {
@@ -98,6 +97,7 @@ fn render(kind: &str, r: &ResolvedSelectionDto) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use vett_api::{ContextItemDto, ResolvedSelectionDto};
 
     use crate::cli::{Cli, Command, ReviewCommand, TaskCommand};
 
@@ -111,6 +111,30 @@ mod tests {
             }) => a.selection.clone(),
             _ => panic!("no selection on this command"),
         }
+    }
+
+    #[test]
+    fn a_resolved_selection_renders_one_line_per_field() {
+        let r = ResolvedSelectionDto {
+            profile: Some("fast".into()),
+            profile_origin: Some("project".into()),
+            persona: None,
+            model: Some("haiku".into()),
+            effort: None,
+            permission_mode: Some("plan".into()),
+            context: vec![ContextItemDto {
+                path: "README.md".into(),
+                origin: "flag".into(),
+            }],
+            on_fail: "explain".into(),
+            rebuild_after_fix: false,
+        };
+        assert_eq!(
+            super::render("task", &r),
+            "kind: task\nprofile: fast (project)\npersona: -\nmodel: haiku\neffort: -\n\
+             context: README.md (flag)\npermission mode: plan\non fail: explain\n\
+             rebuild after fix: false\n"
+        );
     }
 
     #[test]

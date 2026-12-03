@@ -12,6 +12,9 @@ use crate::output;
 
 pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
     match command {
+        TaskCommand::New(args) if args.launch_opts.selection.dry_run_selection => {
+            new_dry_run(ctx, &args).await?;
+        }
         TaskCommand::New(args) => new(ctx, args).await?,
         TaskCommand::List { project, sort } => {
             let mut tasks: Vec<TaskDto> = ctx
@@ -229,6 +232,15 @@ async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -
 
 /// `--base auto`: asks the agent for the base before anything is created.
 const AUTO: &str = "auto";
+
+/// `task new --dry-run-selection`: starts nothing, not even the task, its branch or worktree.
+async fn new_dry_run(ctx: &Ctx, args: &TaskNewArgs) -> CmdResult {
+    let project = match args.project.clone() {
+        Some(p) => p,
+        None => super::review::current_project(ctx).await?,
+    };
+    super::launch::dry_run(ctx, &project, &args.launch_opts).await
+}
 
 async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     let auto = args.base.as_deref() == Some(AUTO);
