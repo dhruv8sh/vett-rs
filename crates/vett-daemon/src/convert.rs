@@ -1,7 +1,7 @@
 use vett_api::{
-    EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto, ItemUpdateDto,
-    LabelDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto, PullRequestDto,
-    WarningDto, WorktreeDto,
+    BoardViewsDto, EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto,
+    ItemUpdateDto, LabelDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto,
+    ProjectViewDto, PullRequestDto, ViewItemDto, WarningDto, WorktreeDto,
 };
 use vett_core::event::Event;
 use vett_core::forge::{
@@ -188,6 +188,39 @@ pub fn board_status(s: Option<vett_core::forge::BoardStatus>) -> Option<vett_api
         name: s.name,
         color: s.color,
     })
+}
+
+pub fn board_views(b: vett_core::services::project_views::BoardViews) -> BoardViewsDto {
+    BoardViewsDto {
+        repo: b.repo.to_string(),
+        board: b.board,
+        title: b.title,
+        views: b
+            .views
+            .into_iter()
+            .map(|v| ProjectViewDto {
+                number: v.number,
+                name: v.name,
+                filter: v.filter,
+            })
+            .collect(),
+    }
+}
+
+pub fn view_item(i: vett_core::project_view::ViewItem) -> ViewItemDto {
+    ViewItemDto {
+        repo: i.repo.to_string(),
+        number: i.number,
+        title: i.title,
+        url: i.url,
+        state: state(i.state),
+        milestone: i.milestone,
+        labels: i.labels,
+        who: i.who,
+        status: board_status(i.status),
+        priority: board_status(i.priority),
+        linked_prs: i.linked_prs,
+    }
 }
 
 pub fn listing<T, U>(l: Listing<T>, f: impl Fn(T) -> U) -> ListDto<U> {

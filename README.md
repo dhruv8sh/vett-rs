@@ -180,6 +180,23 @@ vett build run --local -- make       # ignore the default remote this once
 vett build fetch <id> --destination out target/release/app
 ```
 
+## Project views
+
+In the TUI's Milestones screen, each repository's GitHub Projects board is listed below the
+milestones, with its table views (`▤`). Press `enter` on a view to list its issues: status, #,
+priority, assignee, title and linked PRs, with the view's filter and sort applied. Filter terms
+vett cannot apply are skipped and named in the footer.
+
+Reading a project needs the `read:project` scope: run `gh auth refresh -s project`.
+
+The priority column reads a single-select field named `Priority` by default. Point it at another
+field per repository in `config.toml` (see [Files](#files)):
+
+```toml
+[projects."owner/name"]
+priority_field = "Priority"          # the project field shown in the prio column
+```
+
 ## Settings
 
 Settings live in the daemon's database at two levels: global, and per project (a project value

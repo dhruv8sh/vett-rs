@@ -15,7 +15,8 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
 use vett_api::{
-    ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, TaskDto,
+    BoardViewsDto, ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto,
+    MilestoneStateDto, ProjectViewDto, TaskDto,
 };
 
 use crate::app::{Action, App};
@@ -25,6 +26,7 @@ use crate::msg::Resource;
 use crate::refresh::FORGE_INTERVAL;
 use crate::views::item_edit;
 use crate::views::new_task::{self, BaseMode, NewTaskForm};
+use crate::views::project_views;
 use crate::widgets::filter::NO_MATCH;
 use crate::widgets::modal::ConfirmDialog;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
@@ -101,6 +103,93 @@ pub struct MilestonesState {
     /// Per project (as the new task form names it): whether a task started from an issue
     /// lets the agent pick its base (the default) or uses the default branch.
     pub auto_base: std::collections::HashMap<String, bool>,
+    /// The project view whose items are listed, if any.
+    pub view: Option<project_views::OpenView>,
+    /// Item counts of the project views fetched so far, by `(repo, board, view)`.
+    pub view_counts: std::collections::HashMap<(String, u64, u64), usize>,
+}
+
+/// A row of the milestones list: a milestone, then per GitHub Projects board a heading
+/// and its table views.
+#[derive(Debug, Clone)]
+pub enum ListRow<'a> {
+    Milestone(&'a MilestoneDto),
+    Heading {
+        title: &'a str,
+        warning: Option<String>,
+    },
+    View {
+        board: &'a BoardViewsDto,
+        view: &'a ProjectViewDto,
+    },
+}
+
+impl ListRow<'_> {
+    fn key(&self) -> String {
+        match self {
+            ListRow::Milestone(m) => key_of(m),
+            ListRow::Heading { title, .. } => format!("project: {title}"),
+            ListRow::View { board, view } => {
+                format!("view: {}#{}#{}", board.repo, board.board, view.number)
+            }
+        }
+    }
+}
+
+/// A project warning's row text: the message, then the hint when there is one.
+fn warning_text(w: &vett_api::WarningDto) -> String {
+    match &w.hint {
+        Some(h) => format!("{} \u{2014} {h}", w.message),
+        None => w.message.clone(),
+    }
+}
+
+/// The milestones the filter shows, then each board's heading (with its warning, if any)
+/// and its views (matched on their name and the board title).
+pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
+    let mut rows: Vec<ListRow> = listed(app).into_iter().map(ListRow::Milestone).collect();
+    let Some(data) = app.data.project_views.as_ref() else {
+        return rows;
+    };
+    let warning_of = |repo: &str| {
+        data.warnings
+            .iter()
+            .find(|w| w.repo == repo)
+            .map(warning_text)
+    };
+    for board in &data.items {
+        let views: Vec<&ProjectViewDto> = board
+            .views
+            .iter()
+            .filter(|v| {
+                app.milestones
+                    .filter
+                    .matches([v.name.as_str(), &board.title])
+            })
+            .collect();
+        let warning = warning_of(&board.repo);
+        if views.is_empty() && warning.is_none() {
+            continue;
+        }
+        rows.push(ListRow::Heading {
+            title: &board.title,
+            warning,
+        });
+        rows.extend(views.into_iter().map(|view| ListRow::View { board, view }));
+    }
+    for w in &data.warnings {
+        if !data.items.iter().any(|b| b.repo == w.repo) {
+            rows.push(ListRow::Heading {
+                title: if w.repo.is_empty() {
+                    "GitHub Projects"
+                } else {
+                    &w.repo
+                },
+                warning: Some(warning_text(w)),
+            });
+        }
+    }
+    rows
 }
 
 #[derive(Debug)]
@@ -253,15 +342,31 @@ pub fn item_ref(item: &ForgeItemDto) -> ItemRef {
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if app.milestones.view.is_some() {
+        return project_views::on_key(app, key);
+    }
     if app.milestones.open.is_some() {
         return items_key(app, key);
     }
     match key.code {
         KeyCode::Enter => {
-            let list = listed(app);
-            let Some(m) = app.milestones.sel.selected(list.len()).map(|i| list[i]) else {
-                app.info("no milestone selected");
-                return Some(Vec::new());
+            let list = list_rows(app);
+            let m = match app
+                .milestones
+                .sel
+                .selected(list.len())
+                .map(|i| list[i].clone())
+            {
+                Some(ListRow::Milestone(m)) => m,
+                Some(ListRow::View { board, view }) => {
+                    app.milestones.view = Some(project_views::OpenView::new(board, view));
+                    return Some(Vec::new());
+                }
+                Some(ListRow::Heading { .. }) => return Some(Vec::new()),
+                None => {
+                    app.info("no milestone selected");
+                    return Some(Vec::new());
+                }
             };
             app.milestones.open = Some(OpenMilestone {
                 repo: m.repo.clone(),
@@ -278,21 +383,11 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Some(Vec::new())
         }
         KeyCode::Char('o') => {
-            let list = listed(app);
-            let url = app
-                .milestones
-                .sel
-                .selected(list.len())
-                .map(|i| list[i].url.clone());
+            let url = selected_milestone(app).map(|m| m.url.clone());
             Some(open_url(app, url))
         }
         KeyCode::Char('I') => {
-            let list = listed(app);
-            let m = app
-                .milestones
-                .sel
-                .selected(list.len())
-                .map(|i| (list[i].repo.clone(), list[i].title.clone()));
+            let m = selected_milestone(app).map(|m| (m.repo.clone(), m.title.clone()));
             let Some((repo, title)) = m else {
                 app.info("no milestone selected");
                 return Some(Vec::new());
@@ -303,6 +398,19 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info("open a milestone (enter) and select an issue to launch it");
             Some(Vec::new())
         }
+        _ => None,
+    }
+}
+
+fn selected_milestone(app: &App) -> Option<&MilestoneDto> {
+    let list = list_rows(app);
+    match app
+        .milestones
+        .sel
+        .selected(list.len())
+        .map(|i| list[i].clone())
+    {
+        Some(ListRow::Milestone(m)) => Some(m),
         _ => None,
     }
 }
@@ -490,17 +598,46 @@ fn open_url(app: &mut App, url: Option<String>) -> Vec<Effect> {
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
-    if let Some(open) = app.milestones.open.as_mut() {
+    if app.milestones.view.is_some() {
+        project_views::nav(app, nav);
+    } else if let Some(open) = app.milestones.open.as_mut() {
         let len = open.rows().len();
         open.sel.nav(nav, len);
     } else {
-        let len = listed(app).len();
-        app.milestones.sel.nav(nav, len);
+        let headings: Vec<bool> = list_rows(app)
+            .iter()
+            .map(|r| matches!(r, ListRow::Heading { .. }))
+            .collect();
+        let rows = &headings;
+        let sel = &mut app.milestones.sel;
+        sel.nav(nav, rows.len());
+        // Headings are not selectable: move on past them (back when at the end).
+        let on_heading = |i: usize| rows.get(i).copied().unwrap_or(false);
+        let back = matches!(nav, Nav::Up | Nav::PageUp | Nav::Top);
+        let mut i = sel.cursor();
+        while on_heading(i) {
+            let next = if back { i.checked_sub(1) } else { Some(i + 1) };
+            match next.filter(|n| *n < rows.len()) {
+                Some(n) => i = n,
+                None => break,
+            }
+        }
+        if on_heading(i) {
+            i = sel.cursor();
+            while on_heading(i) {
+                let next = if back { Some(i + 1) } else { i.checked_sub(1) };
+                match next.filter(|n| *n < rows.len()) {
+                    Some(n) => i = n,
+                    None => break,
+                }
+            }
+        }
+        sel.set_cursor(i, rows.len());
     }
 }
 
 pub fn on_loaded(app: &mut App) {
-    let keys: Vec<String> = listed(app).iter().map(|m| key_of(m)).collect();
+    let keys: Vec<String> = list_rows(app).iter().map(ListRow::key).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.milestones.sel.follow(&keys);
     if let Some(open) = app.milestones.open.as_mut() {
@@ -509,17 +646,18 @@ pub fn on_loaded(app: &mut App) {
 }
 
 pub fn remember(app: &mut App) {
-    let list = listed(app);
+    let list = list_rows(app);
     let key = app
         .milestones
         .sel
         .selected(list.len())
-        .map(|i| key_of(list[i]));
+        .map(|i| list[i].key());
     app.milestones.sel.remember(key.as_deref());
     if let Some(open) = app.milestones.open.as_mut() {
         let key = open.selected().map(|r| r.key());
         open.sel.remember(key.as_deref());
     }
+    project_views::remember(app);
 }
 
 /// The open milestone's items arrived. A board Status failure is said in the status line.
@@ -556,6 +694,9 @@ fn follow_items(open: &mut OpenMilestone) {
 pub fn mark_items_stale(app: &mut App) {
     if let Some(open) = app.milestones.open.as_mut() {
         open.stale = true;
+    }
+    if let Some(view) = app.milestones.view.as_mut() {
+        view.stale = true;
     }
 }
 
@@ -599,10 +740,43 @@ fn day(rfc3339: Option<&str>) -> String {
 }
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    match &app.milestones.open {
-        Some(open) => draw_items(app, open, frame, area),
-        None => draw_list(app, frame, area),
+    match (&app.milestones.open, &app.milestones.view) {
+        (_, Some(view)) => project_views::draw(app, view, frame, area),
+        (Some(open), None) => draw_items(app, open, frame, area),
+        (None, None) => draw_list(app, frame, area),
     }
+}
+
+/// The row of a project heading or view in the milestones list.
+fn project_row(app: &App, row: &ListRow) -> TableRow<'static> {
+    let (first, second) = match row {
+        ListRow::Milestone(_) => (Cell::from(""), Cell::from("")),
+        ListRow::Heading { title, warning } => (
+            Cell::from(format!("Project: {title}")).bold(),
+            Cell::from(
+                warning
+                    .as_ref()
+                    .map(|w| format!("⚠ {w}"))
+                    .unwrap_or_default(),
+            )
+            .yellow(),
+        ),
+        ListRow::View { board, view } => (
+            Cell::from(format!("  ▤ {}", view.name)),
+            Cell::from(
+                app.milestones
+                    .view_counts
+                    .get(&(board.repo.clone(), board.board, view.number))
+                    .map(|n| format!("{n} items"))
+                    .unwrap_or_default(),
+            ),
+        ),
+    };
+    let empty = || Cell::from("");
+    TableRow::new(
+        row.key(),
+        [first, second, empty(), empty(), empty(), empty(), empty()],
+    )
 }
 
 fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
@@ -612,10 +786,14 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
     let [table, warn] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(warn_h)]).areas(area);
     let list = listed(app);
+    let shown = list_rows(app);
     let filter = &app.milestones.filter;
-    let rows = list
+    let rows = shown
         .iter()
-        .map(|m| {
+        .map(|row| {
+            let ListRow::Milestone(m) = *row else {
+                return project_row(app, row);
+            };
             let state = match m.state {
                 MilestoneStateDto::Open => Cell::from("open").green(),
                 MilestoneStateDto::Closed => Cell::from("closed").dim(),
@@ -665,7 +843,7 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
         ],
         rows,
     )
-    .cursor(app.milestones.sel.selected(list.len()))
+    .cursor(app.milestones.sel.selected(shown.len()))
     .record(&app.hits, PaneId::Milestones, 0)
     .empty(if data.is_none() {
         "loading…"
@@ -1370,8 +1548,7 @@ mod tests {
         );
         let status = app.status.clone().unwrap();
         assert!(
-            status.text.contains("board status unavailable")
-                && status.text.contains("read:project"),
+            status.text.contains("board status unavailable") && status.text.contains("-s project"),
             "{status:?}"
         );
         let screen = render(&app, 120, 20);

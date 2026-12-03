@@ -22,6 +22,7 @@ use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
 use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
+use vett_core::services::project_views::ProjectViewsService;
 use vett_core::services::projects::ProjectService;
 use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
 use vett_core::services::selection::SelectionService;
@@ -70,6 +71,7 @@ pub struct Inner {
     pub projects: ProjectService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
+    pub project_views: ProjectViewsService,
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
     pub base: BaseService,
@@ -173,7 +175,29 @@ fn keep_awake_service(
     ))
 }
 
-/// The event bus, the newest published sequence number, and the log that publishes on it.
+/// The services over the forge's issues, pull requests, milestones, labels and projects.
+fn forge_services(
+    ports: &Ports,
+    events: &Arc<EventLog>,
+    boards: &BoardPrefs,
+    config: &Config,
+) -> Result<(ForgeQueryService, ForgeMetaService, ProjectViewsService), crate::config::ConfigError>
+{
+    let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone())
+        .with_board_prefs(boards.clone());
+    let forge_meta =
+        ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone())
+            .with_board_prefs(boards.clone());
+    let project_views = ProjectViewsService::new(
+        ports.store.clone(),
+        ports.forge.clone(),
+        ports.clock.clone(),
+    )
+    .with_board_prefs(boards.clone())
+    .with_priority_fields(config.priority_fields()?);
+    Ok((forge_query, forge_meta, project_views))
+}
+
 /// The runner and limits of each configured `[remote.NAME]`.
 fn remote_hosts(
     ports: &Ports,
@@ -196,6 +220,7 @@ fn remote_hosts(
     Ok(remotes)
 }
 
+/// The event bus, the newest published sequence number, and the log that publishes on it.
 fn event_log(ports: &Ports) -> (broadcast::Sender<Event>, Arc<AtomicU64>, Arc<EventLog>) {
     let (bus, _) = broadcast::channel(1024);
     let last_seq = Arc::new(AtomicU64::new(0));
@@ -262,11 +287,8 @@ impl AppState {
             events.clone(),
         );
         let boards = config.board_prefs()?;
-        let forge_query = ForgeQueryService::new(ports.store.clone(), ports.forge.clone())
-            .with_board_prefs(boards.clone());
-        let forge_meta =
-            ForgeMetaService::new(ports.store.clone(), ports.forge.clone(), events.clone())
-                .with_board_prefs(boards.clone());
+        let (forge_query, forge_meta, project_views) =
+            forge_services(&ports, &events, &boards, &config)?;
         let worktree_root = worktree_root(&paths);
         let worktrees = WorktreeService::new(
             ports.store.clone(),
@@ -336,6 +358,7 @@ impl AppState {
             projects,
             forge_query,
             forge_meta,
+            project_views,
             worktrees,
             tasks,
             base,

@@ -1178,6 +1178,66 @@ pub struct ForgeMetaParams {
     pub repo: Option<String>,
 }
 
+/// A table view of a GitHub Projects board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectViewDto {
+    pub number: u64,
+    pub name: String,
+    /// The view's filter query, if it has one.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// Item of `GET /v1/forge/project-views`: a repository's board and its table views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardViewsDto {
+    pub repo: String,
+    pub board: u64,
+    pub title: String,
+    pub views: Vec<ProjectViewDto>,
+}
+
+/// An issue of a project view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewItemDto {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: ItemStateDto,
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub who: String,
+    #[serde(default)]
+    pub status: Option<BoardStatusDto>,
+    #[serde(default)]
+    pub priority: Option<BoardStatusDto>,
+    #[serde(default)]
+    pub linked_prs: Vec<u64>,
+}
+
+/// Body of `GET /v1/forge/project-views/items`: the view's issues and the filter terms
+/// that could not be applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewItemsDto {
+    pub items: Vec<ViewItemDto>,
+    #[serde(default)]
+    pub skipped_terms: Vec<String>,
+}
+
+/// Query of `GET /v1/forge/project-views/items`: view `view` of board `board` of `repo`
+/// (`owner/name`); `refresh` bypasses the cached board snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewItemsParams {
+    pub repo: String,
+    pub board: u64,
+    pub view: u64,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
 /// Query of `GET /v1/forge/milestones/items`: milestone `number` of `repo` (`owner/name`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MilestoneItemsParams {

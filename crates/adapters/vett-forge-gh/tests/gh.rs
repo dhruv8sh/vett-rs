@@ -156,6 +156,15 @@ fn classifies_failures() {
     for (stderr, kind) in cases {
         assert_eq!(classify_failure(stderr).kind, kind, "{stderr}");
     }
+    let scope = classify_failure(
+        "gh: Your token has not been granted the required scopes to execute this query. \
+         The 'login' field requires one of the following scopes: ['read:project'] (INSUFFICIENT_SCOPES)",
+    );
+    assert_eq!(scope.kind, PortErrorKind::Auth);
+    assert_eq!(
+        scope.hint.as_deref(),
+        Some("run `gh auth refresh -s project`")
+    );
     assert_eq!(
         classify_failure("gh auth login").hint.as_deref(),
         Some("run `gh auth login`")
@@ -1198,5 +1207,162 @@ mod create {
             .unwrap_err();
         assert_eq!(e.kind, PortErrorKind::Invalid);
         assert!(!dir2.path().join("call1").exists());
+    }
+}
+
+mod project_views {
+    use super::*;
+    use vett_core::forge::BoardRef;
+    use vett_core::project_view::*;
+    use vett_forge_gh::parse::{parse_linked_boards, parse_project_snapshot, parse_project_views};
+
+    const BOARDS_REPO: &str = "acme/widget";
+    const BOARDS_NUMBER: u64 = 3;
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(fixture(name)).unwrap()
+    }
+
+    fn slug(s: &str) -> RepoSlug {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn views_of_the_board_by_title() {
+        let views = parse_project_views(
+            &read("project_views.json"),
+            &slug("o/a"),
+            &BoardRef::Title("roadmap".into()),
+        )
+        .unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views[0],
+            ProjectView {
+                number: 1,
+                name: "Bugs".into(),
+                layout: ViewLayout::Table,
+                filter: Some("label:bug -status:Done".into()),
+                sort: vec![SortField {
+                    field: "Priority".into(),
+                    direction: SortDirection::Desc
+                }]
+            }
+        );
+        assert_eq!(views[1].layout, ViewLayout::Board);
+        assert_eq!(views[1].filter, None);
+    }
+
+    #[test]
+    fn unknown_board_is_not_found_with_hint() {
+        let e = parse_project_views(
+            &read("project_views.json"),
+            &slug("o/a"),
+            &BoardRef::Number(99),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::NotFound);
+        assert!(format!("{e:?}").contains("read:project"));
+    }
+
+    #[test]
+    fn linked_boards_are_the_repository_ones() {
+        assert_eq!(
+            parse_linked_boards(&read("boards.json")).unwrap(),
+            vec![(3, "Roadmap".to_string())]
+        );
+    }
+
+    #[test]
+    fn snapshot_pages_fields_and_items() {
+        let s = parse_project_snapshot(&read("project_snapshot.json")).unwrap();
+        assert_eq!((s.number, s.title.as_str()), (7, "Roadmap"));
+        assert_eq!(s.fields.len(), 5);
+        assert!(
+            matches!(s.fields.iter().find(|f| f.name == "Sprint").unwrap().kind, FieldKind::Iteration { ref iterations } if iterations.len() == 2)
+        );
+        assert_eq!(
+            s.fields.iter().find(|f| f.name == "Title").unwrap().kind,
+            FieldKind::Builtin
+        );
+        let nums: Vec<_> = s.entries.iter().map(|e| (e.kind, e.number)).collect();
+        assert_eq!(
+            nums,
+            vec![
+                (ContentKind::Issue, 12),
+                (ContentKind::Pr, 30),
+                (ContentKind::Draft, 0),
+                (ContentKind::Issue, 13)
+            ]
+        );
+        let e = &s.entries[0];
+        assert_eq!(
+            e.field("Priority"),
+            Some(&FieldValue::SingleSelect {
+                name: "P1".into(),
+                color: "RED".into()
+            })
+        );
+        assert_eq!(e.field("Estimate"), Some(&FieldValue::Number(3.0)));
+        assert_eq!(e.assignees, vec!["ann".to_string()]);
+        assert_eq!(e.linked_prs[0].number, 30);
+        assert_eq!(e.parent.as_deref(), Some("acme/widget#5"));
+        assert_eq!(e.issue_type.as_deref(), Some("Bug"));
+        assert_eq!(e.repo, Some(slug("acme/widget")));
+        assert!(s.entries[1].is_draft_pr);
+        assert_eq!(s.entries[2].author, "carol");
+        assert!(s.entries[3].fields.is_empty());
+    }
+
+    #[test]
+    fn snapshot_query_picks_owner_kind() {
+        assert!(
+            vett_forge_gh::args::project_snapshot_query(true)
+                .contains("organization(login: $login)")
+        );
+        assert!(vett_forge_gh::args::project_snapshot_query(false).contains("user(login: $login)"));
+    }
+
+    #[test]
+    fn snapshot_query_fetches_all_field_values() {
+        let q = vett_forge_gh::args::project_snapshot_query(true);
+        assert!(q.contains("fieldValues(first: 50)"));
+        assert!(!q.contains("labels(first: 20)"));
+    }
+
+    #[test]
+    fn missing_project_is_not_found_with_scope_hint() {
+        let e = parse_project_snapshot(r#"[{"data":{"organization":{"projectV2":null}}}]"#)
+            .unwrap_err();
+        assert_eq!(e.kind, PortErrorKind::NotFound);
+        assert!(format!("{e:?}").contains("read:project"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_resolves_board_then_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            &format!(
+                "echo \"$*\" >> {calls}\ncase \"$*\" in *--paginate*) cat {snap};; *) cat {boards};; esac",
+                calls = dir.path().join("calls").display(),
+                snap = fixture("project_snapshot.json").display(),
+                boards = fixture("boards.json").display()
+            ),
+        );
+        let forge = GhForge::new(gh);
+        let s = forge
+            .project_snapshot(&slug(BOARDS_REPO), &BoardRef::Number(BOARDS_NUMBER))
+            .await
+            .unwrap();
+        assert_eq!(s.entries.len(), 4);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        let last = calls.lines().nth(1).unwrap();
+        assert!(
+            last.contains("organization(login: $login)")
+                && last.contains("login=acme")
+                && last.contains("number=3")
+        );
     }
 }

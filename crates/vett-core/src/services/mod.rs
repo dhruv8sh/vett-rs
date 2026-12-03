@@ -8,6 +8,7 @@ pub mod forge_meta;
 pub mod forge_query;
 pub mod notify;
 pub mod power;
+pub mod project_views;
 pub mod projects;
 pub mod reviews;
 pub mod selection;

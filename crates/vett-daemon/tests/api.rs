@@ -3744,3 +3744,126 @@ async fn resolving_a_selection_previews_without_storing_anything() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+mod project_views {
+    use vett_core::project_view::{
+        ContentKind, FieldDef, FieldKind, FieldValue, ProjectSnapshot, SortDirection, SortField,
+        ViewLayout,
+    };
+    use vett_testkit::builders::{project_entry, view};
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.link_board("acme/widget", 7, "Roadmap");
+        let mut bugs = view(1, "Bugs", ViewLayout::Table, Some("label:bug"));
+        bugs.sort = vec![SortField {
+            field: "Priority".into(),
+            direction: SortDirection::Asc,
+        }];
+        h.forge.add_views(
+            "acme/widget",
+            7,
+            vec![bugs, view(2, "Kanban", ViewLayout::Board, None)],
+        );
+        let mut one = project_entry("acme/widget", ContentKind::Issue, 1);
+        one.labels = vec!["bug".into()];
+        one.fields.insert(
+            "Priority".into(),
+            FieldValue::SingleSelect {
+                name: "P1".into(),
+                color: "RED".into(),
+            },
+        );
+        let mut two = project_entry("acme/widget", ContentKind::Issue, 2);
+        two.labels = vec!["bug".into()];
+        two.fields.insert(
+            "Priority".into(),
+            FieldValue::SingleSelect {
+                name: "P0".into(),
+                color: "RED".into(),
+            },
+        );
+        let three = project_entry("acme/widget", ContentKind::Issue, 3);
+        h.forge.set_snapshot(
+            "acme/widget",
+            ProjectSnapshot {
+                number: 7,
+                title: "Roadmap".into(),
+                fields: vec![FieldDef {
+                    name: "Priority".into(),
+                    kind: FieldKind::SingleSelect {
+                        options: vec!["P0".into(), "P1".into()],
+                    },
+                }],
+                entries: vec![one, two, three],
+            },
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn lists_only_table_views() {
+        let h = world().await;
+        let (status, body) = call(&h.app, "GET", "/v1/forge/project-views", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["repo"], "acme/widget");
+        assert_eq!(body["items"][0]["board"], 7);
+        assert_eq!(body["items"][0]["title"], "Roadmap");
+        assert_eq!(body["items"][0]["views"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["views"][0]["name"], "Bugs");
+        assert_eq!(body["items"][0]["views"][0]["filter"], "label:bug");
+        assert_eq!(body["warnings"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn view_items_route() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/project-views/items?repo=acme%2Fwidget&board=7&view=1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let numbers: Vec<u64> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [2, 1]);
+        assert_eq!(body["items"][0]["state"], "open");
+        assert_eq!(body["skipped_terms"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn unregistered_repo_is_not_found() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/project-views/items?repo=nope%2Fx&board=7&view=1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn unknown_view_is_not_found() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/project-views/items?repo=acme%2Fwidget&board=7&view=99",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+}

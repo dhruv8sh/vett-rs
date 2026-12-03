@@ -336,7 +336,7 @@ pub fn create_issue_args(repo: &RepoSlug, issue: &NewIssue) -> Vec<String> {
 }
 
 /// The fragment of [`BOARDS_QUERY`]: a board with its id, owner and Status field options.
-pub const BOARD_FRAGMENT: &str = "fragment F on ProjectV2 { id number title owner { ... on Organization { login } ... on User { login } } field(name: \"Status\") { ... on ProjectV2SingleSelectField { id options { id name } } } }";
+pub const BOARD_FRAGMENT: &str = "fragment F on ProjectV2 { id number title owner { __typename ... on Organization { login } ... on User { login } } field(name: \"Status\") { ... on ProjectV2SingleSelectField { id options { id name } } } }";
 
 /// The boards linked to the repository and those of its owner, each with its Status field.
 pub fn boards_query() -> String {
@@ -381,5 +381,66 @@ pub fn item_edit_args(item: &str, project: &str, field: &str, option: &str) -> V
         format!("--project-id={project}"),
         format!("--field-id={field}"),
         format!("--single-select-option-id={option}"),
+    ]
+}
+
+/// The fragment of [`project_views_args`]: a board with its saved views.
+pub const VIEWS_FRAGMENT: &str = "fragment V on ProjectV2 { number title views(first: 50) { nodes { number name layout filter sortByFields(first: 10) { nodes { direction field { ... on ProjectV2FieldCommon { name } } } } } } }";
+
+/// The repository's linked boards and its owner's, each with its views.
+pub fn project_views_args(repo: &RepoSlug) -> Vec<String> {
+    let q = format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ projectsV2(first: 50) {{ nodes {{ ...V }} }} }} repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectsV2(first: 100) {{ nodes {{ ...V }} }} }} }} }} {VIEWS_FRAGMENT}"
+    );
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={q}"),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+/// A board's fields and every item with its field values, paginated over items.
+pub fn project_snapshot_query(org: bool) -> String {
+    let owner = if org { "organization" } else { "user" };
+    format!(
+        "query($login: String!, $number: Int!, $endCursor: String) {{ {owner}(login: $login) {{ projectV2(number: $number) {{ number title \
+fields(first: 50) {{ nodes {{ __typename ... on ProjectV2FieldCommon {{ name dataType }} ... on ProjectV2SingleSelectField {{ options {{ name }} }} \
+... on ProjectV2IterationField {{ configuration {{ iterations {{ id title startDate duration }} completedIterations {{ id title startDate duration }} }} }} }} }} \
+items(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived \
+fieldValues(first: 50) {{ nodes {{ __typename \
+... on ProjectV2ItemFieldTextValue {{ text field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
+... on ProjectV2ItemFieldNumberValue {{ number field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
+... on ProjectV2ItemFieldDateValue {{ date field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
+... on ProjectV2ItemFieldSingleSelectValue {{ name color field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
+... on ProjectV2ItemFieldIterationValue {{ title iterationId field {{ ... on ProjectV2FieldCommon {{ name }} }} }} }} }} \
+content {{ __typename \
+... on DraftIssue {{ title createdAt updatedAt author: creator {{ login }} }} \
+... on Issue {{ number title url state stateReason createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
+  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} issueType {{ name }} \
+  parent {{ number repository {{ nameWithOwner }} }} \
+  closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {{ nodes {{ number title state url baseRefName author {{ login }} }} }} }} \
+... on PullRequest {{ number title url state isDraft createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
+  assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} }} }} }} }} }} }} }}"
+    )
+}
+
+/// `--paginate --slurp` over [`project_snapshot_query`] for board `number` of `login`.
+pub fn project_snapshot_args(login: &str, org: bool, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "--paginate".into(),
+        "--slurp".into(),
+        "-f".into(),
+        format!("query={}", project_snapshot_query(org)),
+        "-f".into(),
+        format!("login={login}"),
+        "-F".into(),
+        format!("number={number}"),
     ]
 }

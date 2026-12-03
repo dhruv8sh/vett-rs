@@ -265,7 +265,7 @@ async fn milestone_items_keep_their_state_and_warn_when_the_board_fetch_fails() 
             .hint
             .as_deref()
             .unwrap()
-            .contains("read:project"),
+            .contains("gh auth refresh -s project"),
         "{warning:?}"
     );
 }

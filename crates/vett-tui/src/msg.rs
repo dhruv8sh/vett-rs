@@ -103,6 +103,8 @@ pub enum Loaded {
     MyPrs(ListDto<PullRequestDto>),
     ReviewRequests(ListDto<ReviewRequestDto>),
     Milestones(ListDto<MilestoneDto>),
+    /// The GitHub Projects boards and their table views (fetched with the milestones).
+    ProjectViews(ListDto<vett_api::BoardViewsDto>),
     Costs(vett_api::CostSummaryDto),
 }
 
@@ -115,7 +117,7 @@ impl Loaded {
             Self::Tasks(_) => Resource::Tasks,
             Self::MyPrs(_) => Resource::MyPrs,
             Self::ReviewRequests(_) => Resource::ReviewRequests,
-            Self::Milestones(_) => Resource::Milestones,
+            Self::Milestones(_) | Self::ProjectViews(_) => Resource::Milestones,
             Self::Costs(_) => Resource::Costs,
         }
     }
@@ -248,6 +250,13 @@ pub enum Msg {
         repo: String,
         number: u64,
         result: Result<ListDto<ForgeItemDto>, String>,
+    },
+    /// The answer to `Effect::FetchViewItems`.
+    ViewItems {
+        repo: String,
+        board: u64,
+        view: u64,
+        result: Result<vett_api::ViewItemsDto, String>,
     },
     /// The answer to `Effect::LoadMilestoneChoices`: every milestone of the item's repo.
     MilestoneChoices {

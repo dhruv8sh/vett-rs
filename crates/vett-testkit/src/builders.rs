@@ -5,6 +5,7 @@ use vett_core::Timestamp;
 use vett_core::forge::{Issue, ItemState, PullRequest};
 use vett_core::ids::ProjectId;
 use vett_core::project::{Project, RepoSlug};
+use vett_core::project_view::{ContentKind, ProjectEntry, ProjectView, ViewLayout};
 use vett_core::vcs::{RepoInfo, WorktreeEntry};
 
 pub fn ts(s: &str) -> Timestamp {
@@ -228,5 +229,39 @@ pub fn forge_item(
         body: String::new(),
         linked_prs: Vec::new(),
         board_status: None,
+    }
+}
+
+pub fn view(number: u64, name: &str, layout: ViewLayout, filter: Option<&str>) -> ProjectView {
+    ProjectView {
+        number,
+        name: name.to_string(),
+        layout,
+        filter: filter.map(str::to_string),
+        sort: Vec::new(),
+    }
+}
+
+pub fn project_entry(repo: &str, kind: ContentKind, number: u64) -> ProjectEntry {
+    ProjectEntry {
+        kind,
+        repo: Some(slug(repo)),
+        number,
+        title: format!("Item {number}"),
+        url: format!("https://github.com/{repo}/issues/{number}"),
+        state: ItemState::Open,
+        state_reason: String::new(),
+        issue_type: None,
+        parent: None,
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        author: "reporter".to_string(),
+        milestone: None,
+        created_at: ts("2026-11-01T00:00:00Z"),
+        updated_at: ts("2026-11-01T00:00:00Z"),
+        closed_at: None,
+        is_draft_pr: false,
+        linked_prs: Vec::new(),
+        fields: std::collections::BTreeMap::default(),
     }
 }

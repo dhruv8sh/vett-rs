@@ -20,6 +20,7 @@ use crate::forge::{
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
+use crate::project_view::{ProjectSnapshot, ProjectView};
 use crate::review::{
     FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewRequest, ReviewRun, ReviewSpec,
     ReviewState, StartedReview,
@@ -219,6 +220,20 @@ pub trait Forge: Send + Sync {
         url: &str,
         status: Option<&str>,
     ) -> Result<(), PortError>;
+    /// The projects linked to `repo` (`repository.projectsV2`), as (number, title).
+    async fn linked_boards(&self, repo: &RepoSlug) -> Result<Vec<(u64, String)>, PortError>;
+    /// The views of project `board` (resolved like [`Forge::board`]).
+    async fn project_views(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+    ) -> Result<Vec<ProjectView>, PortError>;
+    /// Every item of project `board` with its field values, and the project's fields.
+    async fn project_snapshot(
+        &self,
+        repo: &RepoSlug,
+        board: &BoardRef,
+    ) -> Result<ProjectSnapshot, PortError>;
 }
 
 #[async_trait]
