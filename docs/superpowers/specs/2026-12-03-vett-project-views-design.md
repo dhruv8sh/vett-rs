@@ -81,7 +81,7 @@ Project: vett roadmap
   - `view_items(repo, board, view)`: fetch items, evaluate the filter, keep issues, sort,
     map to `ViewItem` rows; returns the rows and the skipped filter terms.
   - Items are cached per board for the forge refresh interval.
-- Config: `priority_field` (default `"Priority"`) under `[projects]`.
+- Config: `priority_field` (default `"Priority"`) under `[projects."owner/name"]`.
 
 ### API and daemon
 
