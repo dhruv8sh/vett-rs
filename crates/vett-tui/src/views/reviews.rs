@@ -2210,6 +2210,7 @@ mod tests {
                 })
                 .collect(),
             remembered,
+            warnings: Vec::new(),
         }
     }
 

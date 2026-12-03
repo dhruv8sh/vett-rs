@@ -24,6 +24,7 @@ use crate::review::{
     FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewRequest, ReviewRun, ReviewSpec,
     ReviewState, StartedReview,
 };
+use crate::selection::{Origin, PersonaRef, Profile, ProfileName};
 use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
 use crate::vcs::{RepoInfo, WorktreeEntry};
@@ -61,19 +62,61 @@ pub trait Store: Send + Sync {
     async fn delete_setting(&self, scope: Scope, key: &str) -> Result<bool, PortError>;
 }
 
-/// Review guides in a project's own clone (its registered root, never a pull request
-/// checkout).
+/// A profile file found by [`SelectionFiles::profiles`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileEntry {
+    pub name: ProfileName,
+    pub origin: Origin,
+    pub path: PathBuf,
+    /// A same-named profile from a higher-precedence place wins.
+    pub shadowed: bool,
+    /// Why the file cannot be used (unreadable, escapes its root, does not parse).
+    pub error: Option<String>,
+}
+
+/// A persona file found by [`SelectionFiles::personas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaEntry {
+    pub name: String,
+    pub origin: Origin,
+    pub path: PathBuf,
+    pub size: u64,
+    pub shadowed: bool,
+}
+
+/// Profiles, personas, context and review guides: trusted configuration read only from a
+/// project's own clone (its registered root, never a pull request checkout, task worktree or
+/// vett data directory) and the user's own directories.
 #[async_trait]
-pub trait GuideFiles: Send + Sync {
+pub trait SelectionFiles: Send + Sync {
     /// Guides found under `root`: `.claude/agents/*review*.md` (file name matched
     /// case-insensitively) and `.vett/prompts/review.md`, sorted by path. Only regular files
     /// inside `root` count.
     async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError>;
-    /// Reads the guide at `path`, relative to `root` or absolute. `Invalid` when it resolves
+    /// Reads the file at `path`, relative to `root` or absolute. `Invalid` when it resolves
     /// (symlinks followed) outside `root`, is not a regular file, is larger than
-    /// `MAX_GUIDE_BYTES` or is not UTF-8; `NotFound` when it does not exist. The returned
-    /// path is relative to `root`.
+    /// `MAX_SELECTION_FILE_BYTES` or is not UTF-8; `NotFound` when it does not exist. The
+    /// returned path is relative to `root`.
     async fn read(&self, root: &Path, path: &str) -> Result<ReviewGuide, PortError>;
+    /// Profiles from `<project>/.vett/profiles` then the user's directory; a project profile
+    /// shadows a user one of the same name.
+    async fn profiles(&self, project: Option<&Path>) -> Result<Vec<ProfileEntry>, PortError>;
+    /// Personas in lookup order: project `.vett/personas`, legacy `.vett/prompts/review.md`
+    /// (as `review`), project `.claude/agents`, user personas, user agents.
+    async fn personas(&self, project: Option<&Path>) -> Result<Vec<PersonaEntry>, PortError>;
+    async fn read_profile(
+        &self,
+        project: Option<&Path>,
+        name: &ProfileName,
+    ) -> Result<Profile, PortError>;
+    /// The persona text (frontmatter of agent files removed). A path containing `/` is a
+    /// path in the project clone (or, for `Origin::User`, in the user's personas directory);
+    /// it goes through the same escape and size checks as every other file.
+    async fn read_persona(
+        &self,
+        project: Option<&Path>,
+        persona: &PersonaRef,
+    ) -> Result<String, PortError>;
 }
 
 #[async_trait]

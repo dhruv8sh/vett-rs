@@ -390,6 +390,44 @@ pub struct TaskLaunchedReq {
     pub terminal: String,
 }
 
+/// Body of `POST /v1/tasks/{key}/launch-plan`: what the session of a task runs as. Nothing
+/// is recorded; the client opens the window.
+///
+/// The selection's `model`, `effort` and `permission_mode` are the launch's own: the client
+/// puts its flags there, and there are no separate outer fields (so no duplicate JSON keys).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TaskLaunchReq {
+    /// The `@path` references of the prompt (without the `@`), in order. They come first in
+    /// the context and are never read by the daemon: the prompt carries them. The prompt
+    /// itself is never sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// The profile, persona, context and the launch's model, effort and mode.
+    #[serde(flatten, default)]
+    pub selection: SelectionRequestDto,
+}
+
+/// What `POST /v1/tasks/{key}/launch-plan` resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLaunchPlanDto {
+    /// The profile that applies, if any.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// The permission mode; `default` when nothing sets one.
+    pub mode: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The persona's text.
+    #[serde(default)]
+    pub persona: Option<String>,
+    /// Context files (paths in the project clone, `/`-separated) to attach, read and checked by
+    /// the daemon; the `@` mentions of the prompt are not among them.
+    #[serde(default)]
+    pub context: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildDto {
     pub id: String,
@@ -681,11 +719,14 @@ pub struct ReviewGuidesDto {
     /// Project name.
     pub project: String,
     pub project_id: String,
-    /// `.claude/agents/*review*.md` and `.vett/prompts/review.md` found in the project's
-    /// clone, by path.
+    /// The personas found in the project's clone (`.vett/personas`, `.claude/agents`, ...),
+    /// by path relative to the project root.
     pub candidates: Vec<GuideCandidateDto>,
     /// `null` when nothing is remembered (clients ask).
     pub remembered: Option<GuideChoiceDto>,
+    /// Why this route is going away (and what a change dropped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Which review guide a start uses for a project: `"default"` (the project's remembered
@@ -789,6 +830,142 @@ pub struct ReviewPrRef {
     pub number: u64,
 }
 
+/// What a piece of agent work runs as, as chosen on the command line; flattened into the
+/// start requests. Every field is optional: `{}` is the default selection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionRequestDto {
+    /// A profile name (`vett profile list`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// A persona: a name or a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Extra context files, paths in the project clone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
+    /// Leave out the default context files of profiles and settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_context_defaults: bool,
+    /// What a failed build does: `explain`, `fix` or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fail: Option<String>,
+}
+
+/// A profile or persona file found for a project (`GET /v1/projects/{p}/selection`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionEntryDto {
+    pub name: String,
+    /// `project` or `user`.
+    pub origin: String,
+    pub path: String,
+    /// A same-named entry from a higher-precedence place wins.
+    pub shadowed: bool,
+    /// Why the file cannot be used.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The profiles and personas of a project, and its effective defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionCatalogDto {
+    pub profiles: Vec<SelectionEntryDto>,
+    pub personas: Vec<SelectionEntryDto>,
+    /// The effective `profile.task`, `profile.review`, `profile.build` and `persona.review`
+    /// of the project (inherited ones included); only those that are set.
+    pub defaults: std::collections::BTreeMap<String, String>,
+}
+
+/// One profile (`GET /v1/projects/{p}/profiles/{name}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDto {
+    pub name: String,
+    /// `project` or `user`.
+    pub origin: String,
+    /// The persona path or name.
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub context: Vec<String>,
+    /// `explain`, `fix` or `off`.
+    #[serde(default)]
+    pub on_fail: Option<String>,
+    #[serde(default)]
+    pub rebuild_after_fix: Option<bool>,
+    pub path: String,
+}
+
+/// Body of `PUT /v1/projects/{p}/defaults/{kind}` and `PUT /v1/defaults/{kind}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDefaultReq {
+    pub profile: String,
+}
+
+/// A default profile after it was set or forgotten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultDto {
+    /// `task`, `review` or `build`.
+    pub kind: String,
+    /// The profile the scope now names; `None` after forgetting.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// The setting cleared in the same scope because it excludes this one
+    /// (`persona.review` when a review profile was set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<String>,
+}
+
+/// Body of `POST /v1/projects/{p}/selection/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveRequestDto {
+    /// `task`, `review` or `build`.
+    pub kind: String,
+    #[serde(flatten, default)]
+    pub selection: SelectionRequestDto,
+}
+
+/// One context entry of a resolved selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextItemDto {
+    /// The file path in the project clone; the label of a generated item.
+    pub path: String,
+    /// `mention`, `flag`, `profile:<name>`, `default`, `automatic` or `generated`.
+    pub origin: String,
+}
+
+/// What a selection resolves to (nothing is stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSelectionDto {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub profile_origin: Option<String>,
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub context: Vec<ContextItemDto>,
+    /// `explain`, `fix` or `off`.
+    pub on_fail: String,
+    pub rebuild_after_fix: bool,
+}
+
 /// Body of `POST /v1/reviews/start`: either `prs` (non-empty), or `pending: true` (with
 /// `prs` empty) to review every non-draft pull request awaiting your review, optionally only
 /// those last updated at least `older_than_secs` ago and only in `project`.
@@ -830,6 +1007,11 @@ pub struct StartReviewsRequest {
     /// Start (and run) them even past `cost.daily_cap_usd` (else refused, exit 4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_over_cap: bool,
+    /// The profile, persona and context of the reviews. Its `model` and `effort` are
+    /// shadowed by the fields above, which take those names in the body.
+    // `model` and `effort` here are shadowed: only the outer fields above are used.
+    #[serde(flatten, default)]
+    pub selection: SelectionRequestDto,
 }
 
 fn default_review_limit() -> u32 {

@@ -10,6 +10,7 @@ pub mod notify;
 pub mod power;
 pub mod projects;
 pub mod reviews;
+pub mod selection;
 pub mod settings;
 pub mod tasks;
 pub mod worktrees;

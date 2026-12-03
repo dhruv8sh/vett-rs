@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult, PortErrorKind};
 use crate::ids::ProjectId;
-use crate::ports::{GuideFiles, Store};
+use crate::ports::{SelectionFiles, Store};
 use crate::project::Project;
 use crate::settings::{
     self, AgentClass, AgentProfile, Kind, Resolved, SETTINGS, Scope, SettingDef, Source,
@@ -18,7 +18,7 @@ use crate::settings::{
 
 pub struct SettingsService {
     store: Arc<dyn Store>,
-    files: Arc<dyn GuideFiles>,
+    files: Arc<dyn SelectionFiles>,
     /// Global values from `config.toml`, used when no global value is stored.
     config: BTreeMap<String, Value>,
 }
@@ -39,7 +39,7 @@ fn invalid(message: String) -> CoreError {
 }
 
 impl SettingsService {
-    pub fn new(store: Arc<dyn Store>, files: Arc<dyn GuideFiles>) -> Self {
+    pub fn new(store: Arc<dyn Store>, files: Arc<dyn SelectionFiles>) -> Self {
         Self {
             store,
             files,
@@ -116,8 +116,26 @@ impl SettingsService {
         if def.kind == Kind::Files {
             value = self.check_files(scope, def, value).await?;
         }
+        if def.key == "explain.max_concurrent" && scope != Scope::Global {
+            return Err(invalid("explain.max_concurrent is global only".to_string()));
+        }
         self.store.set_setting(scope, def.key, &value).await?;
-        self.resolve(scope, def).await
+        // A persona and a profile for reviews exclude each other within a scope.
+        let other = match def.key {
+            "persona.review" => Some("profile.review"),
+            "profile.review" => Some("persona.review"),
+            _ => None,
+        };
+        let non_empty = value.as_str().is_some_and(|s| !s.is_empty());
+        let mut cleared = None;
+        if let (Some(other), true) = (other, non_empty)
+            && self.store.delete_setting(scope, other).await?
+        {
+            cleared = Some(other);
+        }
+        let mut r = self.resolve(scope, def).await?;
+        r.cleared = cleared;
+        Ok(r)
     }
 
     async fn check_files(&self, scope: Scope, def: &SettingDef, value: Value) -> CoreResult<Value> {

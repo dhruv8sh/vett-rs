@@ -132,7 +132,7 @@ async fn a_hostile_pull_request_cannot_redirect_the_review() {
     let reviews = Arc::new(ReviewService::new(
         store.clone(),
         store.clone(),
-        Arc::new(vett_testkit::fakes::FakeGuides::default()),
+        Arc::new(vett_testkit::fakes::FakeSelectionFiles::default()),
         forge,
         Arc::new(GitVcs::new("git")),
         Arc::new(ClaudeReviewAgent::new(claude)),

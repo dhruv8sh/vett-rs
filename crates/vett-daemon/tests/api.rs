@@ -2172,9 +2172,9 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
         .await;
     assert_eq!(
         run["guide"],
-        json!({ "path": ".claude/agents/pr-reviewer.md", "size": 38 })
+        json!({ "path": ".claude/agents/pr-reviewer.md", "size": 12 })
     );
-    // The agent gets it without the frontmatter.
+    // The stored size is the persona's (frontmatter removed); the agent gets that text.
     let id = run["id"].as_str().unwrap().to_string();
     let agent = h.agent.clone();
     wait_until(|| agent.started().len() == 2, "the second review to start").await;
@@ -2183,7 +2183,7 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
     let (_, shown) = call(&h.app, "GET", &format!("/v1/reviews/{id}"), None).await;
     assert_eq!(shown["guide"]["path"], ".claude/agents/pr-reviewer.md");
     let (_, listed) = call(&h.app, "GET", "/v1/reviews", None).await;
-    assert_eq!(listed[0]["guide"]["size"], 38);
+    assert_eq!(listed[0]["guide"]["size"], 12);
 
     // "none" overrides the remembered guide; a per-project path overrides "none".
     let run = h
@@ -2249,7 +2249,7 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
         "{err}"
     );
     assert!(
-        hint.contains("it is the remembered guide of widget"),
+        hint.contains("it is part of the review selection of widget"),
         "{err}"
     );
 }
@@ -3369,4 +3369,347 @@ async fn fetch(h: &Harness, id: &str, dest: &str, paths: Value) -> (StatusCode, 
     let uri = vett_api::routes::build_fetch(id);
     let body = json!({"destination": dest, "paths": paths});
     call(&h.app, "POST", &uri, Some(body)).await
+}
+
+// ---- task launch plans ----
+
+/// A registered project with a real root holding the launch profile `fast`, its persona and a
+/// context file, and a task `fix-login`.
+async fn launchable(h: &Harness) -> std::path::PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("widget");
+    std::fs::create_dir_all(root.join(".vett/profiles")).unwrap();
+    std::fs::create_dir_all(root.join(".claude/agents")).unwrap();
+    std::fs::write(
+        root.join(".vett/profiles/fast.toml"),
+        "model = \"haiku\"\neffort = \"low\"\npermission_mode = \"plan\"\n\
+         persona = \".claude/agents/terse.md\"\ncontext = [\"docs/arch.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".claude/agents/terse.md"),
+        "---\nname: terse\n---\nBe terse.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/arch.md"), "architecture").unwrap();
+    std::fs::write(root.join("README.md"), "readme").unwrap();
+    std::fs::write(dir.path().join("outside.md"), "secret").unwrap();
+    // The directory lives as long as the test process needs it.
+    std::mem::forget(dir);
+    h.register(root.to_str().unwrap(), "acme/widget").await;
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "Fix login", "project": "widget" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    root
+}
+
+#[tokio::test]
+async fn a_launch_plan_follows_the_task_profile() {
+    let h = harness();
+    launchable(&h).await;
+    let plan = |body: Value| {
+        call(
+            &h.app,
+            "POST",
+            "/v1/tasks/fix-login/launch-plan",
+            Some(body),
+        )
+    };
+
+    // Nothing selected: the defaults, no persona or context.
+    let (status, none) = plan(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert_eq!(none["mode"], "default");
+    assert_eq!(none["persona"], Value::Null);
+    assert_eq!(none["context"], json!([]));
+
+    let (status, set) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/profile.task?project=widget",
+        Some(json!({ "value": "fast" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, fast) = plan(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{fast}");
+    assert_eq!(fast["profile"], "fast");
+    assert_eq!(
+        (&fast["model"], &fast["effort"], &fast["mode"]),
+        (&json!("haiku"), &json!("low"), &json!("plan"))
+    );
+    assert_eq!(fast["persona"], "Be terse.\n");
+    assert_eq!(fast["context"], json!(["docs/arch.md"]));
+
+    // The flattened flags win over the profile; mentions are not read, and a mention of a
+    // profile file takes it over.
+    let (status, flags) = plan(json!({
+        "model": "opus", "permission_mode": "acceptEdits",
+        "mentions": ["./README.md", "docs/arch.md", "not/in/the/clone.rs"],
+        "context": ["README.md"],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flags}");
+    assert_eq!(flags["model"], "opus");
+    assert_eq!(flags["effort"], "low");
+    assert_eq!(flags["mode"], "acceptEdits");
+    assert_eq!(flags["context"], json!([]));
+
+    let (status, no_defaults) = plan(json!({ "no_context_defaults": true })).await;
+    assert_eq!(status, StatusCode::OK, "{no_defaults}");
+    assert_eq!(no_defaults["context"], json!([]));
+
+    // Files come only from the clone: an escape or a missing file fails the plan.
+    let (status, escape) = plan(json!({ "context": ["../outside.md"] })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{escape}");
+    let (status, missing) = plan(json!({ "context": ["nope.md"] })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    let (status, unknown) = plan(json!({ "profile": "ghost" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unknown}");
+}
+
+// ---- selection catalog, defaults and resolve ----
+
+/// `launchable`'s project plus a user profile `calm` under the daemon's config directory.
+async fn with_user_profile(h: &Harness) {
+    launchable(h).await;
+    let dir = h.state.paths.config_dir.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("calm.toml"), "model = \"sonnet\"\n").unwrap();
+}
+
+#[tokio::test]
+async fn the_selection_catalog_lists_profiles_personas_and_defaults() {
+    let h = harness();
+    with_user_profile(&h).await;
+    let (status, cat) = call(&h.app, "GET", "/v1/projects/widget/selection", None).await;
+    assert_eq!(status, StatusCode::OK, "{cat}");
+    let profiles = cat["profiles"].as_array().unwrap();
+    let find = |n: &str| profiles.iter().find(|p| p["name"] == n).unwrap();
+    assert_eq!(find("fast")["origin"], "project");
+    assert_eq!(find("fast")["shadowed"], false);
+    assert_eq!(find("fast")["error"], Value::Null);
+    assert!(
+        find("fast")["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("fast.toml")
+    );
+    assert_eq!(find("calm")["origin"], "user");
+    assert!(
+        cat["personas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "terse")
+    );
+    assert_eq!(cat["defaults"], json!({}));
+
+    call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/defaults/task",
+        Some(json!({"profile": "fast"})),
+    )
+    .await;
+    let (_, cat) = call(&h.app, "GET", "/v1/projects/widget/selection", None).await;
+    assert_eq!(cat["defaults"], json!({"profile.task": "fast"}));
+
+    let (status, err) = call(&h.app, "GET", "/v1/projects/nope/selection", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+}
+
+#[tokio::test]
+async fn one_profile_is_shown_and_a_missing_one_is_not_found() {
+    let h = harness();
+    with_user_profile(&h).await;
+    let (status, p) = call(&h.app, "GET", "/v1/projects/widget/profiles/fast", None).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(p["name"], "fast");
+    assert_eq!(p["origin"], "project");
+    assert_eq!(p["model"], "haiku");
+    assert_eq!(p["effort"], "low");
+    assert_eq!(p["permission_mode"], "plan");
+    assert_eq!(p["persona"], ".claude/agents/terse.md");
+    assert_eq!(p["context"], json!(["docs/arch.md"]));
+    assert!(
+        p["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".vett/profiles/fast.toml")
+    );
+    let (_, calm) = call(&h.app, "GET", "/v1/projects/widget/profiles/calm", None).await;
+    assert_eq!(calm["origin"], "user");
+
+    let (status, err) = call(&h.app, "GET", "/v1/projects/widget/profiles/ghost", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        "/v1/projects/widget/profiles/bad%20name",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn defaults_are_set_and_forgotten_per_scope_and_report_what_they_cleared() {
+    let h = harness();
+    with_user_profile(&h).await;
+    let (status, d) = call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/defaults/task",
+        Some(json!({"profile": "fast"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(
+        (&d["kind"], &d["profile"]),
+        (&json!("task"), &json!("fast"))
+    );
+    assert!(d.get("cleared").is_none());
+    let (_, s) = call(&h.app, "GET", "/v1/settings?project=widget", None).await;
+    let task = s["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "profile.task")
+        .unwrap();
+    assert_eq!(
+        (&task["value"], &task["source"]),
+        (&json!("fast"), &json!("project"))
+    );
+
+    // A review profile clears the review persona of the same scope.
+    call(
+        &h.app,
+        "PUT",
+        "/v1/settings/persona.review?project=widget",
+        Some(json!({"value": "docs/arch.md"})),
+    )
+    .await;
+    let (status, d) = call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/defaults/review",
+        Some(json!({"profile": "fast"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(d["cleared"], "persona.review");
+
+    // The user scope.
+    let (status, d) = call(
+        &h.app,
+        "PUT",
+        "/v1/defaults/build",
+        Some(json!({"profile": "calm"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    let (_, s) = call(&h.app, "GET", "/v1/settings", None).await;
+    let build = s["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "profile.build")
+        .unwrap();
+    assert_eq!(build["value"], "calm");
+
+    let (status, d) = call(&h.app, "DELETE", "/v1/projects/widget/defaults/task", None).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!((&d["kind"], &d["profile"]), (&json!("task"), &Value::Null));
+    let (status, d) = call(&h.app, "DELETE", "/v1/defaults/build", None).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+
+    // Bad kind and bad profile name are usage errors; an unknown profile is refused.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/defaults/chat",
+        Some(json!({"profile": "fast"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/projects/widget/defaults/task",
+        Some(json!({"profile": "bad name"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn resolving_a_selection_previews_without_storing_anything() {
+    let h = harness();
+    with_user_profile(&h).await;
+    let (status, none) = call(
+        &h.app,
+        "POST",
+        "/v1/projects/widget/selection/resolve",
+        Some(json!({"kind": "task"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert_eq!(none["profile"], Value::Null);
+    assert_eq!(none["context"], json!([]));
+    assert_eq!(none["on_fail"], "explain");
+
+    let (status, r) = call(
+        &h.app,
+        "POST",
+        "/v1/projects/widget/selection/resolve",
+        Some(
+            json!({"kind": "task", "profile": "fast", "context": ["README.md"], "effort": "high"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(
+        (&r["profile"], &r["profile_origin"]),
+        (&json!("fast"), &json!("project"))
+    );
+    assert_eq!(r["model"], "haiku");
+    assert_eq!(r["effort"], "high");
+    assert_eq!(r["permission_mode"], "plan");
+    assert_eq!(r["persona"], ".claude/agents/terse.md");
+    let context = r["context"].as_array().unwrap();
+    assert!(
+        context
+            .iter()
+            .any(|c| c["path"] == "README.md" && c["origin"] == "flag")
+    );
+    assert!(
+        context
+            .iter()
+            .any(|c| c["path"] == "docs/arch.md" && c["origin"] == "profile:fast")
+    );
+    assert_eq!(r["rebuild_after_fix"], false);
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects/widget/selection/resolve",
+        Some(json!({"kind": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects/widget/selection/resolve",
+        Some(json!({"kind": "task", "profile": "ghost"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

@@ -264,6 +264,11 @@ pub enum Msg {
         worktree: String,
         entries: Vec<String>,
     },
+    /// The answer to `Effect::LaunchPlan` for the task `task_id`.
+    LaunchPlan {
+        task_id: String,
+        result: Result<vett_api::TaskLaunchPlanDto, ErrorBody>,
+    },
     /// The answer to `Effect::SuggestBase` for `project`.
     BaseSuggested {
         project: Option<String>,

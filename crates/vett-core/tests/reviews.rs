@@ -7,20 +7,21 @@ use futures::future::BoxFuture;
 use vett_core::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use vett_core::event::EventKind;
 use vett_core::ids::{ProjectId, ReviewId};
-use vett_core::ports::{Clock, ReviewStore, Store, Vcs};
+use vett_core::ports::{Clock, PersonaEntry, ReviewStore, Store, Vcs};
 use vett_core::project::Project;
 use vett_core::review::{
     DraftComment, Effort, GuideCandidate, GuideChoice, GuideSelection, PostComment, ReviewDraft,
     ReviewGuide, ReviewOutcome, ReviewRun, ReviewSpec, ReviewState, Severity, Side, Verdict,
 };
+use vett_core::selection::{Origin, PersonaRef, Profile};
 use vett_core::services::events::EventLog;
 use vett_core::services::reviews::{GuidePlan, Pumped, ReviewPaths, ReviewService, StartReview};
 use vett_core::settings::{ProfileOverride, Scope};
 use vett_core::task::TaskPriority;
 use vett_testkit::builders::{project, review_request, review_run, slug};
 use vett_testkit::fakes::{
-    FakeForge, FakeGuides, FakeReviewAgent, FakeVcs, FixedClock, MemStore, RecordingPublisher,
-    SeqIds,
+    FakeForge, FakeReviewAgent, FakeSelectionFiles, FakeVcs, FixedClock, MemStore,
+    RecordingPublisher, SeqIds,
 };
 
 const ROOT: &str = "/src/widget";
@@ -81,7 +82,7 @@ struct H {
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
     agent: Arc<FakeReviewAgent>,
-    guides: Arc<FakeGuides>,
+    guides: Arc<FakeSelectionFiles>,
     clock: Arc<FixedClock>,
     publisher: Arc<RecordingPublisher>,
     reviews: Arc<ReviewService>,
@@ -110,7 +111,7 @@ async fn harness(max: usize) -> H {
         fail_posted: Mutex::new(0),
         inserts_left: Mutex::new(None),
     });
-    let guides = Arc::new(FakeGuides::default());
+    let guides = Arc::new(FakeSelectionFiles::default());
     let reviews = Arc::new(ReviewService::new(
         flaky.clone(),
         store.clone(),
@@ -1202,10 +1203,11 @@ async fn a_slow_agent_start_does_not_block_the_service_and_honours_a_cancel() {
     assert_eq!(h.agent.running(), Vec::<String>::new());
 }
 
-// ---- review guides ----
+// ---- review guides (personas) ----
 
 const GUIDE: &str = ".claude/agents/pr-reviewer.md";
-const GUIDE_TEXT: &str = "---\nname: pr-reviewer\ntools: Bash\n---\n# Standards\nBe strict.\n";
+/// A persona as the port returns it: frontmatter already removed.
+const GUIDE_TEXT: &str = "# Standards\nBe strict.\n";
 
 impl H {
     async fn start_with(&self, numbers: &[u64], guides: GuidePlan) -> CoreResult<Vec<ReviewRun>> {
@@ -1219,6 +1221,12 @@ impl H {
             })
             .await
     }
+
+    /// Makes `path` a readable file of the widget clone and a persona.
+    fn persona(&self, path: &str, text: &str) {
+        self.guides.add(ROOT, path, text);
+        self.guides.add_persona(path, text);
+    }
 }
 
 fn path(p: &str) -> GuidePlan {
@@ -1226,9 +1234,9 @@ fn path(p: &str) -> GuidePlan {
 }
 
 #[tokio::test]
-async fn a_guide_is_snapshotted_with_the_run_and_given_to_the_agent_without_frontmatter() {
+async fn a_persona_is_snapshotted_with_the_run_and_given_to_the_agent() {
     let h = harness(1).await;
-    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.persona(GUIDE, GUIDE_TEXT);
     h.request(7, "2026-11-26T08:00:00Z");
     let run = h.start_with(&[7], path(GUIDE)).await.unwrap().remove(0);
     let stored = h.get(&run).await;
@@ -1239,16 +1247,17 @@ async fn a_guide_is_snapshotted_with_the_run_and_given_to_the_agent_without_fron
             content: GUIDE_TEXT.into()
         })
     );
-    // Changing the file later does not change the run.
-    h.guides.add(ROOT, GUIDE, "changed");
+    // Changing the persona later does not change the run.
+    h.guides.add_persona(GUIDE, "changed");
     let tasks: Vec<_> = pump(&h).await.into_iter().map(tokio::spawn).collect();
     until(|| !h.agent.running().is_empty()).await;
     let spec = h.agent.started().remove(0);
+    assert_eq!(spec.persona.as_deref(), Some(GUIDE_TEXT));
     assert_eq!(
         spec.guide,
         Some(ReviewGuide {
             path: GUIDE.into(),
-            content: "# Standards\nBe strict.\n".into()
+            content: GUIDE_TEXT.into()
         })
     );
     h.agent.finish(&url(7), ReviewOutcome::Drafted(draft()));
@@ -1258,13 +1267,13 @@ async fn a_guide_is_snapshotted_with_the_run_and_given_to_the_agent_without_fron
 }
 
 #[tokio::test]
-async fn default_uses_the_remembered_guide_none_uses_none() {
+async fn default_uses_the_remembered_persona_none_uses_none() {
     let h = harness(2).await;
-    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
-    h.request(1, "2026-11-26T08:00:00Z");
-    h.request(2, "2026-11-26T08:00:00Z");
-    h.request(3, "2026-11-26T08:00:00Z");
-    // Nothing remembered: no guide.
+    h.persona(GUIDE, GUIDE_TEXT);
+    for n in 1..=4 {
+        h.request(n, "2026-11-26T08:00:00Z");
+    }
+    // Nothing remembered: no persona.
     let run = h
         .start_with(&[1], GuidePlan::default())
         .await
@@ -1289,18 +1298,20 @@ async fn default_uses_the_remembered_guide_none_uses_none() {
         .remove(0);
     assert_eq!(run.guide, None);
 
-    // A remembered guide that is gone fails the start with a hint, queueing nothing.
-    h.guides.remove(ROOT, GUIDE);
-    h.request(4, "2026-11-26T08:00:00Z");
+    // A remembered persona that is gone fails the start, queueing nothing.
+    h.guides.add(ROOT, "gone.md", "x");
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Always("gone.md".into()))
+        .await
+        .unwrap();
     let Err(CoreError::Port(e)) = h.start_with(&[4], GuidePlan::default()).await else {
         panic!("expected a port error");
     };
     assert_eq!(e.kind, PortErrorKind::NotFound);
     assert!(e.message.contains("widget"), "{e}");
-    assert!(e.hint.unwrap().contains("vett review guide"));
     assert_eq!(h.reviews.list(&[], 10).await.unwrap().len(), 3);
 
-    // `Never` is no guide.
+    // `Never` is no persona.
     h.reviews
         .remember_guide(h.widget.id, GuideChoice::Never)
         .await
@@ -1312,10 +1323,10 @@ async fn default_uses_the_remembered_guide_none_uses_none() {
 }
 
 #[tokio::test]
-async fn a_deduplicated_start_keeps_the_original_guide() {
+async fn a_deduplicated_start_keeps_the_original_persona() {
     let h = harness(1).await;
-    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
-    h.guides.add(ROOT, ".vett/prompts/review.md", "other");
+    h.persona(GUIDE, GUIDE_TEXT);
+    h.persona(".vett/prompts/review.md", "other");
     h.request(7, "2026-11-26T08:00:00Z");
     let first = h.start_with(&[7], path(GUIDE)).await.unwrap().remove(0);
     let again = h
@@ -1335,19 +1346,22 @@ async fn a_deduplicated_start_keeps_the_original_guide() {
 }
 
 #[tokio::test]
-async fn a_path_missing_in_one_project_fails_the_whole_start() {
+async fn a_file_missing_in_one_project_fails_the_whole_start() {
     let h = harness(2).await;
-    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.persona(GUIDE, GUIDE_TEXT);
+    h.guides.add(ROOT, "docs/arch.md", "ARCH");
     h.request(1, "2026-11-26T08:00:00Z");
     h.forge
         .add_review_request(review_request("acme/gadget", 5, "2026-11-26T08:00:00Z"));
+    let mut plan = path(GUIDE);
+    plan.request.context = vec!["docs/arch.md".into()];
     let err = h
         .reviews
         .start(StartReview {
             force_over_cap: false,
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
-            guides: path(GUIDE),
+            guides: plan,
             priority: None,
         })
         .await
@@ -1355,7 +1369,7 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
     assert!(err.to_string().contains("gadget"), "{err}");
     assert_eq!(h.reviews.list(&[], 10).await.unwrap(), vec![]);
 
-    // A per-project override fixes it.
+    // A per-project override of the persona is applied project by project.
     let mut plan = path(GUIDE);
     plan.projects.insert(h.gadget.id, GuideSelection::None);
     let runs = h
@@ -1374,9 +1388,9 @@ async fn a_path_missing_in_one_project_fails_the_whole_start() {
 }
 
 #[tokio::test]
-async fn start_pending_reads_guides_per_project() {
+async fn start_pending_reads_personas_per_project() {
     let h = harness(1).await;
-    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.persona(GUIDE, GUIDE_TEXT);
     h.request(1, "2026-11-26T08:00:00Z");
     let runs = h
         .reviews
@@ -1390,9 +1404,25 @@ async fn start_pending_reads_guides_per_project() {
 async fn remembered_choices_are_validated_listed_and_forgotten() {
     let h = harness(1).await;
     h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
-    h.guides.add(ROOT, "docs/notes.md", "not a candidate");
+    h.guides
+        .add(ROOT, "docs/notes.md", "a persona, if you say so");
+    h.guides.add_persona_entry(PersonaEntry {
+        name: "pr-reviewer".into(),
+        origin: Origin::Project,
+        path: PathBuf::from(ROOT).join(GUIDE),
+        size: GUIDE_TEXT.len() as u64,
+        shadowed: false,
+    });
+    h.guides.add_persona_entry(PersonaEntry {
+        name: "mine".into(),
+        origin: Origin::User,
+        path: PathBuf::from("/home/me/.config/vett/personas/mine.md"),
+        size: 3,
+        shadowed: false,
+    });
     let info = h.reviews.guides(h.widget.id).await.unwrap();
     assert_eq!(info.project.name, "widget");
+    // Only personas of the clone can be remembered by path.
     assert_eq!(
         info.candidates,
         vec![GuideCandidate {
@@ -1401,6 +1431,7 @@ async fn remembered_choices_are_validated_listed_and_forgotten() {
         }]
     );
     assert_eq!(info.remembered, None);
+    assert!(info.warnings[0].starts_with("deprecated: use"), "{info:?}");
 
     let err = h
         .reviews
@@ -1555,7 +1586,7 @@ fn over_effort(e: &str) -> ProfileOverride {
 }
 
 #[tokio::test]
-async fn several_review_context_files_are_joined_and_global_ones_apply_everywhere() {
+async fn review_context_files_reach_the_agent_and_global_ones_apply_everywhere() {
     let h = harness(1).await;
     h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
     h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
@@ -1568,54 +1599,116 @@ async fn several_review_context_files_are_joined_and_global_ones_apply_everywher
         serde_json::json!([GUIDE, "docs/style.md"]),
     )
     .await;
-    let run = h
-        .start_with(&[1], GuidePlan::default())
-        .await
-        .unwrap()
-        .remove(0);
-    let guide = run.guide.unwrap();
-    assert_eq!(guide.path, format!("{GUIDE}, docs/style.md"));
+    let (run, spec) = h.spec_of(1, ProfileOverride::default()).await;
+    // Context is not a persona: the run has no guide, the agent gets the files whole.
+    assert_eq!(run.guide, None);
+    assert_eq!(spec.persona, None);
     assert_eq!(
-        guide.content,
-        format!("### {GUIDE}\n\n# Standards\nBe strict.\n\n### docs/style.md\n\nUse tabs.")
-    );
-    // The remembered choice the guide routes show is the first file.
-    assert_eq!(
-        h.reviews.guides(h.widget.id).await.unwrap().remembered,
-        Some(GuideChoice::Always(GUIDE.into()))
+        spec.context,
+        vec![
+            ReviewGuide {
+                path: GUIDE.into(),
+                content: GUIDE_TEXT.into()
+            },
+            ReviewGuide {
+                path: "docs/style.md".into(),
+                content: "Use tabs.\n".into()
+            }
+        ]
     );
     // Too much together is refused.
-    let big = "x".repeat(200 * 1024);
+    let big = "x".repeat(600 * 1024);
     h.guides.add(ROOT, "docs/style.md", &big);
     h.guides.add(ROOT, GUIDE, &big);
     let err = h.start_with(&[2], GuidePlan::default()).await.unwrap_err();
-    assert!(err.to_string().contains("together"), "{err}");
+    assert!(err.to_string().contains("total"), "{err}");
 }
 
 #[tokio::test]
-async fn remembering_a_guide_writes_the_review_context_setting() {
+async fn a_review_profile_sets_model_effort_persona_and_context() {
+    let h = harness(1).await;
+    h.persona("p.md", "Be strict.");
+    h.guides.add(ROOT, "docs/arch.md", "ARCH");
+    let mut strict = Profile::parse("strict".parse().unwrap(), Origin::Project, "").unwrap();
+    strict.model = Some("opus".into());
+    strict.effort = Some("high".into());
+    strict.persona = Some(PersonaRef {
+        origin: None,
+        path: "p.md".into(),
+    });
+    strict.context = vec!["docs/arch.md".into()];
+    h.guides.add_profile(strict);
+    h.set(
+        Scope::Project(h.widget.id),
+        "profile.review",
+        serde_json::json!("strict"),
+    )
+    .await;
+    let (run, spec) = h.spec_of(1, ProfileOverride::default()).await;
+    assert_eq!(
+        (run.effort, run.model.as_deref()),
+        (Effort::High, Some("opus"))
+    );
+    assert_eq!(
+        (spec.effort, spec.model.as_deref(), spec.persona.as_deref()),
+        (Effort::High, Some("opus"), Some("Be strict."))
+    );
+    assert_eq!(spec.guide.unwrap().path, "p.md");
+    assert_eq!(spec.context.len(), 1);
+    assert_eq!(spec.context[0].path, "docs/arch.md");
+
+    // The start's own flags still win over the profile.
+    let (_, spec) = h
+        .spec_of(
+            2,
+            ProfileOverride {
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                ..ProfileOverride::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        (spec.effort, spec.model.as_deref()),
+        (Effort::Low, Some("haiku"))
+    );
+}
+
+#[tokio::test]
+async fn the_review_guides_shim_writes_persona_review() {
     let h = harness(1).await;
     h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
-    h.reviews
+    let scope = Scope::Project(h.widget.id);
+    h.set(scope, "profile.review", serde_json::json!("strict"))
+        .await;
+
+    let info = h
+        .reviews
         .remember_guide(h.widget.id, GuideChoice::Always(GUIDE.into()))
         .await
         .unwrap();
-    let stored = h.store.settings(Scope::Project(h.widget.id)).await.unwrap();
-    assert_eq!(stored["context.review"], serde_json::json!([GUIDE]));
+    let stored = h.store.settings(scope).await.unwrap();
+    assert_eq!(stored["persona.review"], serde_json::json!(GUIDE));
+    // A persona and a profile exclude each other; the shim says what it dropped.
+    assert!(!stored.contains_key("profile.review"));
+    assert!(
+        info.warnings.iter().any(|w| w.contains("profile.review")),
+        "{info:?}"
+    );
+    assert!(
+        info.warnings[0].contains("vett profile default review"),
+        "{info:?}"
+    );
+    assert_eq!(info.remembered, Some(GuideChoice::Always(GUIDE.into())));
+
     h.reviews
         .remember_guide(h.widget.id, GuideChoice::Never)
         .await
         .unwrap();
-    let stored = h.store.settings(Scope::Project(h.widget.id)).await.unwrap();
-    assert_eq!(stored["context.review"], serde_json::json!([]));
+    let stored = h.store.settings(scope).await.unwrap();
+    assert_eq!(stored["persona.review"], serde_json::json!(""));
     h.reviews.forget_guide(h.widget.id).await.unwrap();
-    assert!(
-        h.store
-            .settings(Scope::Project(h.widget.id))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(h.store.settings(scope).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1633,4 +1726,120 @@ async fn allow_stale_post_lets_a_stale_draft_post() {
     .await;
     let posted = h.reviews.post(run.id, false, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
+}
+
+#[tokio::test]
+async fn never_stops_a_global_persona_and_a_global_review_profile() {
+    let h = harness(1).await;
+    h.persona("g.md", "Global persona.");
+    h.guides.add(ROOT, "g.md", "x");
+    h.set(Scope::Global, "persona.review", serde_json::json!("g.md"))
+        .await;
+    // Without a choice of its own the project uses the global persona.
+    let (run, spec) = h.spec_of(1, ProfileOverride::default()).await;
+    assert_eq!(spec.persona.as_deref(), Some("Global persona."));
+    assert_eq!(run.guide.unwrap().path, "g.md");
+
+    h.guides.add(ROOT, GUIDE, GUIDE_TEXT);
+    h.reviews
+        .remember_guide(h.widget.id, GuideChoice::Never)
+        .await
+        .unwrap();
+    let (run, spec) = h.spec_of(2, ProfileOverride::default()).await;
+    assert_eq!((run.guide, spec.persona, spec.guide), (None, None, None));
+
+    // The same holds for a global review profile.
+    let mut strict = Profile::parse("strict".parse().unwrap(), Origin::User, "").unwrap();
+    strict.persona = Some(PersonaRef {
+        origin: None,
+        path: "g.md".into(),
+    });
+    h.guides.add_profile(strict);
+    h.set(Scope::Global, "profile.review", serde_json::json!("strict"))
+        .await;
+    let (_, spec) = h.spec_of(3, ProfileOverride::default()).await;
+    assert_eq!(spec.persona, None);
+}
+
+impl H {
+    /// A second service over the same store, as after a daemon restart: nothing frozen.
+    fn restarted(&self) -> Arc<ReviewService> {
+        let events = Arc::new(EventLog::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.publisher.clone(),
+        ));
+        Arc::new(ReviewService::new(
+            self.flaky.clone(),
+            self.store.clone(),
+            self.guides.clone(),
+            self.forge.clone(),
+            self.vcs.clone(),
+            self.agent.clone(),
+            self.clock.clone(),
+            Arc::new(SeqIds::default()),
+            events,
+            ReviewPaths {
+                work_dir: PathBuf::from("/data/reviews"),
+                log_dir: PathBuf::from("/logs/reviews"),
+            },
+            1,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_review_queued_before_a_restart_reads_its_context_again() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
+    h.set(
+        Scope::Project(h.widget.id),
+        "context.review",
+        serde_json::json!(["docs/style.md"]),
+    )
+    .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    let after = h.restarted();
+    let Pumped { started, error } = after.pump().await;
+    assert_eq!(error, None);
+    let tasks: Vec<_> = started.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running().contains(&url(1))).await;
+    let spec = h.agent.started().remove(0);
+    assert_eq!(spec.context.len(), 1);
+    assert_eq!(spec.context[0].path, "docs/style.md");
+    assert_eq!(spec.context[0].content, "Use tabs.\n");
+    h.agent.finish(&url(1), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+}
+
+#[tokio::test]
+async fn a_review_that_cannot_reread_its_context_after_a_restart_fails_visibly() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
+    h.set(
+        Scope::Project(h.widget.id),
+        "context.review",
+        serde_json::json!(["docs/style.md"]),
+    )
+    .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    h.guides.remove(ROOT, "docs/style.md");
+    let after = h.restarted();
+    let Pumped { started, error } = after.pump().await;
+    assert_eq!(error, None);
+    for f in started {
+        f.await.unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Failed);
+    let reason = run.reason.unwrap();
+    assert!(reason.contains("context"), "{reason}");
+    assert!(reason.contains("docs/style.md"), "{reason}");
+    assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
 }

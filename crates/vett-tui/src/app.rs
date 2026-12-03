@@ -479,6 +479,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             reviews::on_bulk_msg(app, msg)
         }
         msg @ (Msg::Files { .. }
+        | Msg::LaunchPlan { .. }
         | Msg::Settings { .. }
         | Msg::SettingSaved { .. }
         | Msg::Projects(_)) => handle_settings(app, msg),
@@ -507,6 +508,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
 /// File listings and the settings effects' answers.
 fn handle_settings(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
+        Msg::LaunchPlan { task_id, result } => {
+            launch::on_plan(app, &task_id, result);
+            Vec::new()
+        }
         Msg::Files { worktree, entries } => {
             settings::on_files(app, &worktree, entries.clone());
             launch::on_files(app, &worktree, entries);

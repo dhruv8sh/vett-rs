@@ -24,6 +24,7 @@ use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::projects::ProjectService;
 use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
+use vett_core::services::selection::SelectionService;
 use vett_core::services::settings::SettingsService;
 use vett_core::services::tasks::TaskService;
 use vett_core::services::worktrees::WorktreeService;
@@ -75,6 +76,7 @@ pub struct Inner {
     pub authoring: AuthoringService,
     pub builds: Arc<BuildService>,
     pub reviews: Arc<ReviewService>,
+    pub selection: Arc<SelectionService>,
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
     pub notify: Arc<NotifyService>,
@@ -115,7 +117,7 @@ fn review_paths(paths: &Paths) -> ReviewPaths {
 /// The settings, with `config.toml`'s global layer.
 fn settings_service(
     ports: &Ports,
-    guides: Arc<crate::guides::FsGuides>,
+    guides: Arc<crate::selection_fs::FsSelection>,
     config: &Config,
 ) -> anyhow::Result<Arc<SettingsService>> {
     Ok(Arc::new(
@@ -125,9 +127,21 @@ fn settings_service(
     ))
 }
 
+fn selection_service(
+    ports: &Ports,
+    guides: &Arc<crate::selection_fs::FsSelection>,
+    settings: &Arc<SettingsService>,
+) -> Arc<SelectionService> {
+    Arc::new(SelectionService::new(
+        guides.clone(),
+        settings.clone(),
+        ports.store.clone(),
+    ))
+}
+
 fn authoring_service(
     ports: &Ports,
-    guides: Arc<crate::guides::FsGuides>,
+    guides: Arc<crate::selection_fs::FsSelection>,
     settings: &Arc<SettingsService>,
     events: &Arc<EventLog>,
     boards: &BoardPrefs,
@@ -287,10 +301,14 @@ impl AppState {
             .with_remotes(remotes),
         );
 
-        let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
+        let guides = Arc::new(crate::selection_fs::FsSelection::new(
+            [paths.data_dir.clone()],
+            vett_paths::user_selection_dirs(&paths)?,
+        ));
         let settings = settings_service(&ports, guides.clone(), &config)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
+        let selection = selection_service(&ports, &guides, &settings);
         let reviews = Arc::new(
             ReviewService::new(
                 ports.reviews.clone(),
@@ -324,6 +342,7 @@ impl AppState {
             authoring,
             builds,
             reviews,
+            selection,
             settings,
             keep_awake,
             notify,

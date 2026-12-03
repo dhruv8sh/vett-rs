@@ -171,7 +171,7 @@ fn guide_selection_is_a_word_or_a_path() {
     );
 
     // Absent means "default"; the default is not serialized, so old daemons accept it.
-    let req: StartReviewsRequest =
+    let req: vett_api::StartReviewsRequest =
         serde_json::from_value(serde_json::json!({ "prs": [] })).unwrap();
     assert_eq!(req.guide, GuideSelectionDto::Default);
     assert!(req.guides.is_empty());
@@ -236,4 +236,61 @@ fn builds_from_older_daemons_read_as_local() {
     let again = vett_api::SubmitBuildReq::again(&dto, None);
     assert_eq!((again.remote, again.local), (None, true));
     assert_eq!(again.priority, Some(dto.priority.clone()));
+}
+
+#[test]
+fn a_selection_request_is_all_optional_and_flattens_into_the_review_start() {
+    use vett_api::StartReviewsRequest;
+    let none: vett_api::SelectionRequestDto =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(none, vett_api::SelectionRequestDto::default());
+    assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({}));
+
+    let req: StartReviewsRequest = serde_json::from_value(serde_json::json!({
+        "prs": [], "profile": "strict", "persona": "p.md", "context": ["a.md"],
+        "no_context_defaults": true
+    }))
+    .unwrap();
+    assert_eq!(req.selection.profile.as_deref(), Some("strict"));
+    assert_eq!(req.selection.persona.as_deref(), Some("p.md"));
+    assert_eq!(req.selection.context, vec!["a.md".to_string()]);
+    assert!(req.selection.no_context_defaults);
+    let back: StartReviewsRequest =
+        serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+}
+
+#[test]
+fn a_resolve_request_flattens_the_selection_and_keeps_its_kind() {
+    use vett_api::ResolveRequestDto;
+    let req: ResolveRequestDto = serde_json::from_value(serde_json::json!({
+        "kind": "review", "profile": "strict", "context": ["a.md"], "on_fail": "fix"
+    }))
+    .unwrap();
+    assert_eq!(req.kind, "review");
+    assert_eq!(req.selection.profile.as_deref(), Some("strict"));
+    assert_eq!(req.selection.on_fail.as_deref(), Some("fix"));
+    let back: ResolveRequestDto =
+        serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+    let bare: ResolveRequestDto =
+        serde_json::from_value(serde_json::json!({"kind": "task"})).unwrap();
+    assert_eq!(bare.selection, vett_api::SelectionRequestDto::default());
+}
+
+#[test]
+fn selection_paths_are_encoded() {
+    assert_eq!(
+        routes::project_selection("a/b"),
+        "/v1/projects/a%2Fb/selection"
+    );
+    assert_eq!(
+        routes::project_profile("p", "fast"),
+        "/v1/projects/p/profiles/fast"
+    );
+    assert_eq!(
+        routes::project_default("p", "task"),
+        "/v1/projects/p/defaults/task"
+    );
+    assert_eq!(routes::user_default("review"), "/v1/defaults/review");
 }

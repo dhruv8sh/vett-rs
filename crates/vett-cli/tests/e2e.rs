@@ -1737,6 +1737,84 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
     );
 }
 
+#[test]
+fn task_launch_runs_as_the_task_profile_with_its_persona_and_context() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "Fix login"]);
+    assert_eq!(code, 0, "{task}");
+    std::fs::create_dir_all(env.repo.join(".vett/profiles")).unwrap();
+    std::fs::create_dir_all(env.repo.join(".claude/agents")).unwrap();
+    std::fs::write(
+        env.repo.join(".vett/profiles/fast.toml"),
+        "model = \"haiku\"\neffort = \"low\"\npermission_mode = \"plan\"\n\
+         persona = \".claude/agents/terse.md\"\ncontext = [\"README.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(env.repo.join(".claude/agents/terse.md"), "Be terse.").unwrap();
+    let (code, set) = env.json(&[
+        "config",
+        "set",
+        "profile.task",
+        "fast",
+        "--project",
+        "widget",
+    ]);
+    assert_eq!(code, 0, "{set}");
+
+    let (code, launched) = env.json(&["task", "launch", "fix-login", "-p", "go", "--yes"]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["mode"], "plan");
+    let argv = recorded_argv(&record);
+    let claude = argv.iter().position(|a| a == "claude").unwrap();
+    assert_eq!(
+        argv[claude..],
+        [
+            "claude",
+            "--permission-mode",
+            "plan",
+            "--effort",
+            "low",
+            "--model",
+            "haiku",
+            "--",
+            "## Persona\n\nBe terse.\n\ngo\n\n@README.md",
+        ]
+    );
+
+    // A flag wins; bypass still needs its confirmation.
+    let (code, err) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "-p",
+        "go",
+        "--mode",
+        "bypassPermissions",
+        "--yes",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    let (code, launched) = env.json(&[
+        "task",
+        "launch",
+        "fix-login",
+        "-p",
+        "go @README.md",
+        "--model",
+        "opus",
+        "--no-context",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    let argv = recorded_argv(&record);
+    let claude = argv.iter().position(|a| a == "claude").unwrap();
+    assert_eq!(argv[claude + 6], "opus");
+    assert_eq!(
+        argv.last().unwrap(),
+        "## Persona\n\nBe terse.\n\ngo @README.md"
+    );
+}
+
 impl Env {
     /// A fake `claude` on PATH that drafts `{title, body}` and records its stdin.
     fn fake_writer(&self) {

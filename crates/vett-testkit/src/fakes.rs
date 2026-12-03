@@ -19,15 +19,16 @@ use vett_core::forge::{
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
-    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen,
-    InhibitGuard, Publisher, ReviewAgent, ReviewStore, SleepInhibitor, Store, SystemLoad,
-    TaskStore, Vcs,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, IdGen, InhibitGuard,
+    PersonaEntry, ProfileEntry, Publisher, ReviewAgent, ReviewStore, SelectionFiles,
+    SleepInhibitor, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
 use vett_core::review::{
     FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun,
     ReviewSpec, ReviewState, StartedReview,
 };
+use vett_core::selection::{PersonaRef, Profile, ProfileName};
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
 use vett_core::vcs::{RepoInfo, WorktreeEntry};
@@ -1837,12 +1838,45 @@ impl ReviewAgent for FakeReviewAgent {
 /// missing file. Candidates are every guide added under the root whose path matches the real
 /// discovery rule.
 #[derive(Default)]
-pub struct FakeGuides {
+pub struct FakeSelectionFiles {
     files: Mutex<Vec<(PathBuf, String, String)>>,
     fail_next: Mutex<Option<PortError>>,
+    profiles: Mutex<BTreeMap<String, Profile>>,
+    personas: Mutex<BTreeMap<String, String>>,
+    broken_profiles: Mutex<BTreeMap<String, String>>,
+    persona_entries: Mutex<Vec<PersonaEntry>>,
 }
 
-impl FakeGuides {
+impl FakeSelectionFiles {
+    /// Adds a persona that `personas` lists (reading goes through `add_persona`).
+    pub fn add_persona_entry(&self, entry: PersonaEntry) {
+        self.persona_entries.lock().unwrap().push(entry);
+    }
+
+    /// Adds (or replaces) a profile, found by its name.
+    pub fn add_profile(&self, profile: Profile) {
+        self.profiles
+            .lock()
+            .unwrap()
+            .insert(profile.name.to_string(), profile);
+    }
+
+    /// Makes reading the profile `name` fail as an unparseable file (`message`).
+    pub fn break_profile(&self, name: &str, message: &str) {
+        self.broken_profiles
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), message.to_string());
+    }
+
+    /// Adds (or replaces) the persona text found under `key` (a name or a path).
+    pub fn add_persona(&self, key: &str, text: &str) {
+        self.personas
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), text.to_string());
+    }
+
     /// Adds (or replaces) the guide at `path` (relative) in the project at `root`.
     pub fn add(&self, root: &str, path: &str, content: &str) {
         let mut files = self.files.lock().unwrap();
@@ -1877,7 +1911,7 @@ fn is_candidate(path: &str) -> bool {
 }
 
 #[async_trait]
-impl GuideFiles for FakeGuides {
+impl SelectionFiles for FakeSelectionFiles {
     async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
         let mut out: Vec<GuideCandidate> = self
             .files
@@ -1915,6 +1949,48 @@ impl GuideFiles for FakeGuides {
                 PortError::new(
                     PortErrorKind::NotFound,
                     format!("no review guide at `{path}`"),
+                )
+            })
+    }
+
+    async fn profiles(&self, _: Option<&Path>) -> Result<Vec<ProfileEntry>, PortError> {
+        Ok(Vec::new())
+    }
+
+    async fn personas(&self, _: Option<&Path>) -> Result<Vec<PersonaEntry>, PortError> {
+        Ok(self.persona_entries.lock().unwrap().clone())
+    }
+
+    async fn read_profile(
+        &self,
+        _: Option<&Path>,
+        name: &ProfileName,
+    ) -> Result<Profile, PortError> {
+        if let Some(message) = self.broken_profiles.lock().unwrap().get(name.as_str()) {
+            return Err(PortError::new(PortErrorKind::Invalid, message.clone()));
+        }
+        self.profiles
+            .lock()
+            .unwrap()
+            .get(name.as_str())
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("no profile `{name}`")))
+    }
+
+    async fn read_persona(
+        &self,
+        _: Option<&Path>,
+        persona: &PersonaRef,
+    ) -> Result<String, PortError> {
+        self.personas
+            .lock()
+            .unwrap()
+            .get(&persona.path)
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no persona `{}`", persona.path),
                 )
             })
     }

@@ -5,6 +5,7 @@ mod events;
 mod forge;
 mod projects;
 mod reviews;
+mod selection;
 mod settings;
 mod setup;
 mod system;
@@ -42,6 +43,17 @@ pub fn app(state: AppState) -> Router {
         .route(routes::COSTS_SUMMARY, get(costs::summary))
         .route(routes::SETTINGS, get(settings::list))
         .route(routes::SETTING, put(settings::set).delete(settings::unset))
+        .route(routes::PROJECT_SELECTION, get(selection::catalog))
+        .route(routes::PROJECT_SELECTION_RESOLVE, post(selection::resolve))
+        .route(routes::PROJECT_PROFILE, get(selection::profile))
+        .route(
+            routes::PROJECT_DEFAULT,
+            put(selection::set_project_default).delete(selection::forget_project_default),
+        )
+        .route(
+            routes::USER_DEFAULT,
+            put(selection::set_user_default).delete(selection::forget_user_default),
+        )
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
@@ -59,6 +71,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASK_ABANDON, post(tasks::abandon))
         .route(routes::TASK_PRIORITY, put(tasks::set_priority))
         .route(routes::TASK_LAUNCHED, post(tasks::launched))
+        .route(routes::TASK_LAUNCH_PLAN, post(tasks::launch_plan))
         .route(routes::TASK_PR_DRAFT, post(authoring::pr_draft))
         .route(routes::TASK_PR, post(authoring::create_pr))
         .route(routes::ISSUES_DRAFT, post(authoring::issue_draft))

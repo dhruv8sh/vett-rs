@@ -68,6 +68,7 @@ pub async fn start(
     // A missing agent fails the request rather than every review it would queue.
     s.agent.locate()?;
     let mut guides = GuidePlan::all(convert::guide_selection(req.guide));
+    guides.request = convert::selection_request(req.selection)?;
     for (selector, selection) in req.guides {
         let project = find_project(&s, &selector).await?;
         guides

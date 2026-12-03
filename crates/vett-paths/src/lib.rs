@@ -138,6 +138,31 @@ impl Paths {
     }
 }
 
+/// The user's own profile, persona and agent directories (read, never written, by vett).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDirs {
+    pub profiles: PathBuf,
+    pub personas: PathBuf,
+    pub agents: PathBuf,
+}
+
+/// `<config>/profiles`, `<config>/personas` and `~/.claude/agents`. With `VETT_HOME` set the
+/// agents directory is `$VETT_HOME/.claude/agents`, so an isolated vett never reads the real home.
+pub fn user_selection_dirs(paths: &Paths) -> Result<UserDirs, PathsError> {
+    let home = match std::env::var_os("VETT_HOME").filter(|v| !v.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => directories::BaseDirs::new()
+            .ok_or(PathsError::NoHome)?
+            .home_dir()
+            .to_path_buf(),
+    };
+    Ok(UserDirs {
+        profiles: paths.config_dir.join("profiles"),
+        personas: paths.config_dir.join("personas"),
+        agents: home.join(".claude/agents"),
+    })
+}
+
 /// Creates `dir` with mode 0700 if it does not exist; otherwise requires it to be private
 /// (see [`check_private_dir`]). A directory vett did not create is never chmod-ed.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PathsError> {

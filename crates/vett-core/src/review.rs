@@ -563,6 +563,13 @@ pub struct ReviewSpec {
     /// The project's review guide, trusted (it comes from the user's own clone, never from
     /// the pull request), with its YAML frontmatter stripped.
     pub guide: Option<ReviewGuide>,
+    /// The frozen persona text (frontmatter removed), trusted like `guide`; `guide` keeps
+    /// its path for the one-release guide shim.
+    #[serde(default)]
+    pub persona: Option<String>,
+    /// The frozen context files, trusted like `guide`.
+    #[serde(default)]
+    pub context: Vec<ReviewGuide>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

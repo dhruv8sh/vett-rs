@@ -13,6 +13,7 @@ pub mod ports;
 pub mod power;
 pub mod project;
 pub mod review;
+pub mod selection;
 pub mod services;
 pub mod settings;
 pub mod task;

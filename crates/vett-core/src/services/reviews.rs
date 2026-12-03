@@ -23,17 +23,19 @@ use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::{ProjectId, ReviewId};
-use crate::ports::{Clock, Forge, GuideFiles, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
+use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, SelectionFiles, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
-    Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, MAX_GUIDE_BYTES, PostComment,
-    PostReview, ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec,
-    ReviewState, StartedReview, strip_frontmatter,
+    Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, PostComment, PostReview,
+    ReviewDraft, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun, ReviewSpec, ReviewState,
+    StartedReview, strip_frontmatter,
 };
+use crate::selection::{Origin, SelectionRequest, WorkKind};
 use crate::services::boards::{BoardPrefs, Boards};
 use crate::services::costs::CostService;
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning};
+use crate::services::selection::{Prepared, SelectionService};
 use crate::services::settings::SettingsService;
 use crate::settings::{AgentClass, ProfileOverride, Scope, Source};
 use crate::task::TaskPriority;
@@ -83,27 +85,32 @@ pub struct StartReview {
     pub force_over_cap: bool,
 }
 
-/// The review context files the default selection uses when nothing is stored.
-const REVIEW_CONTEXT: &str = "review";
+/// The persona setting the review-guides shim reads and writes.
+const REVIEW_PERSONA: &str = "persona.review";
 /// Default most inline comments a draft keeps.
 const MAX_COMMENTS: i64 = 30;
+/// Said by every answer of the review-guides shim.
+const GUIDES_DEPRECATED: &str =
+    "deprecated: use `vett profile default review` or `vett config set persona.review`";
 
-/// Which review guide each project of a start uses: `projects` overrides `default`. The
-/// default selection uses the project's `context.review` files. A
-/// `Path` selection is resolved against every project it applies to; one whose guide cannot
-/// be read fails the whole start before anything is queued.
+/// What each project of a start runs with: `request` (the profile, persona, context and
+/// flags of the start) is resolved per project, then `projects` overrides `default` for the
+/// persona. `Default` leaves the persona to the selection (a profile or the remembered
+/// `persona.review`), `Path` makes that file the persona, `None` runs without one. Anything
+/// that cannot be read fails the whole start before anything is queued.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GuidePlan {
     pub default: GuideSelection,
     pub projects: HashMap<ProjectId, GuideSelection>,
+    pub request: SelectionRequest,
 }
 
 impl GuidePlan {
-    /// The same selection for every project.
+    /// The same persona selection for every project.
     pub fn all(selection: GuideSelection) -> Self {
         Self {
             default: selection,
-            projects: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -112,12 +119,14 @@ impl GuidePlan {
     }
 }
 
-/// A project's review guides: those found in its clone and the remembered choice.
+/// A project's review personas: those found in its clone and the remembered choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuideInfo {
     pub project: Project,
     pub candidates: Vec<GuideCandidate>,
     pub remembered: Option<GuideChoice>,
+    /// Always starts with the deprecation of the review-guides routes.
+    pub warnings: Vec<String>,
 }
 
 /// What one `pump` round did.
@@ -153,7 +162,7 @@ struct Slot {
 pub struct ReviewService {
     store: Arc<dyn ReviewStore>,
     projects: Arc<dyn Store>,
-    guides: Arc<dyn GuideFiles>,
+    guides: Arc<dyn SelectionFiles>,
     forge: Arc<dyn Forge>,
     vcs: Arc<dyn Vcs>,
     agent: Arc<dyn ReviewAgent>,
@@ -164,6 +173,10 @@ pub struct ReviewService {
     max_running: usize,
     boards: Boards,
     settings: Arc<SettingsService>,
+    selection: SelectionService,
+    /// The context files each queued review froze at its start. Not stored, so a review
+    /// that runs after a daemon restart runs without them.
+    frozen: std::sync::Mutex<HashMap<ReviewId, Vec<ReviewGuide>>>,
     /// Records each run's cost and holds the queue at the daily cap (none: no tracking).
     costs: Option<Arc<CostService>>,
     /// Reviews being driven. Held while admitting, cancelling and finishing, so those never
@@ -186,7 +199,7 @@ impl ReviewService {
     pub fn new(
         store: Arc<dyn ReviewStore>,
         projects: Arc<dyn Store>,
-        guides: Arc<dyn GuideFiles>,
+        guides: Arc<dyn SelectionFiles>,
         forge: Arc<dyn Forge>,
         vcs: Arc<dyn Vcs>,
         agent: Arc<dyn ReviewAgent>,
@@ -199,6 +212,8 @@ impl ReviewService {
         let boards = Boards::new(forge.clone(), BoardPrefs::new());
         let settings = Arc::new(SettingsService::new(projects.clone(), guides.clone()));
         Self {
+            selection: SelectionService::new(guides.clone(), settings.clone(), projects.clone()),
+            frozen: std::sync::Mutex::new(HashMap::new()),
             settings,
             costs: None,
             store,
@@ -232,6 +247,8 @@ impl ReviewService {
     /// project store without `config.toml` values).
     #[must_use]
     pub fn with_settings(mut self, settings: Arc<SettingsService>) -> Self {
+        self.selection =
+            SelectionService::new(self.guides.clone(), settings.clone(), self.projects.clone());
         self.settings = settings;
         self
     }
@@ -406,109 +423,6 @@ impl ReviewService {
         .await
     }
 
-    /// The guide of every project among `targets`, read now.
-    async fn resolve_guides(
-        &self,
-        targets: &[&(Project, ReviewRequest)],
-        plan: &GuidePlan,
-    ) -> CoreResult<HashMap<ProjectId, Option<ReviewGuide>>> {
-        let mut guides = HashMap::new();
-        for (project, _) in targets.iter().copied() {
-            if let Entry::Vacant(slot) = guides.entry(project.id) {
-                let guide = self
-                    .guide_for(project, plan.for_project(project.id))
-                    .await?;
-                slot.insert(guide);
-            }
-        }
-        Ok(guides)
-    }
-
-    /// The guide `selection` names for `project`, read from its clone.
-    async fn guide_for(
-        &self,
-        project: &Project,
-        selection: &GuideSelection,
-    ) -> CoreResult<Option<ReviewGuide>> {
-        match selection {
-            GuideSelection::None => Ok(None),
-            GuideSelection::Path(path) => self.read_guide(project, path).await.map(Some),
-            GuideSelection::Default => {
-                let (files, source) = self
-                    .settings
-                    .context_files(project.id, REVIEW_CONTEXT)
-                    .await?;
-                match self.read_context(project, &files).await {
-                    Err(CoreError::Port(mut e)) => {
-                        let scope = if source == Source::Project {
-                            project.name.as_str()
-                        } else {
-                            "every project (set globally)"
-                        };
-                        let remembered = format!(
-                            "it is the remembered guide of {scope} (context.review): fix the \
-                             file, or change it \
-                             with `vett config set context.review` or `vett review guide set \
-                             <path>`, or `vett review guide forget`"
-                        );
-                        e.hint = Some(match e.hint.take() {
-                            Some(hint) => format!("{hint}; {remembered}"),
-                            None => remembered,
-                        });
-                        Err(e.into())
-                    }
-                    other => other,
-                }
-            }
-        }
-    }
-
-    /// The review context files `paths` of `project`, read now: one file as it is, several
-    /// joined (each without its frontmatter, under a heading naming it), at most
-    /// [`MAX_GUIDE_BYTES`] together. `None` without files.
-    async fn read_context(
-        &self,
-        project: &Project,
-        paths: &[String],
-    ) -> CoreResult<Option<ReviewGuide>> {
-        match paths {
-            [] => Ok(None),
-            [one] => self.read_guide(project, one).await.map(Some),
-            many => {
-                let mut names = Vec::with_capacity(many.len());
-                let mut parts = Vec::with_capacity(many.len());
-                for path in many {
-                    let guide = self.read_guide(project, path).await?;
-                    parts.push(format!(
-                        "### {}\n\n{}",
-                        guide.path,
-                        strip_frontmatter(&guide.content).trim_end()
-                    ));
-                    names.push(guide.path);
-                }
-                let content = parts.join("\n\n");
-                if content.len() as u64 > MAX_GUIDE_BYTES {
-                    return Err(PortError::new(
-                        PortErrorKind::Invalid,
-                        format!(
-                            "review guide of {}: the review context files are {} bytes \
-                             together; at most {} KiB are given to the agent",
-                            project.name,
-                            content.len(),
-                            MAX_GUIDE_BYTES / 1024
-                        ),
-                    )
-                    .with_hint("list fewer or smaller files in context.review")
-                    .into());
-                }
-                Ok(Some(ReviewGuide {
-                    path: names.join(", "),
-                    content,
-                }))
-            }
-        }
-    }
-
     /// Reads a guide from `project`'s clone; errors name the project.
     async fn read_guide(&self, project: &Project, path: &str) -> CoreResult<ReviewGuide> {
         self.guides
@@ -520,86 +434,209 @@ impl ReviewService {
             })
     }
 
-    /// The review guides found in `project`'s clone, and its remembered choice.
+    /// The personas found in `project`'s clone, and its remembered choice (`persona.review`).
     pub async fn guides(&self, project: ProjectId) -> CoreResult<GuideInfo> {
+        self.guide_info(project, Vec::new()).await
+    }
+
+    async fn guide_info(
+        &self,
+        project: ProjectId,
+        mut warnings: Vec<String>,
+    ) -> CoreResult<GuideInfo> {
         let project = self.project(project).await?;
-        let candidates = self.guides.candidates(&project.root).await?;
-        let (files, source) = self
+        let mut candidates: Vec<GuideCandidate> = self
+            .guides
+            .personas(Some(&project.root))
+            .await?
+            .into_iter()
+            .filter(|p| p.origin == Origin::Project && !p.shadowed)
+            .filter_map(|p| {
+                let path = p.path.strip_prefix(&project.root).ok()?;
+                Some(GuideCandidate {
+                    path: path.to_string_lossy().into_owned(),
+                    size: p.size,
+                })
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.path.cmp(&b.path));
+        let persona = self
             .settings
-            .context_files(project.id, REVIEW_CONTEXT)
+            .value(Some(project.id), REVIEW_PERSONA)
             .await?;
-        let remembered = match (source, files.into_iter().next()) {
-            (Source::System, _) => None,
-            (_, Some(first)) => Some(GuideChoice::Always(first)),
-            (_, None) => Some(GuideChoice::Never),
+        let remembered = match (persona.source, persona.value.as_str()) {
+            (Source::System, _) | (_, None) => None,
+            (_, Some("")) => Some(GuideChoice::Never),
+            (_, Some(path)) => Some(GuideChoice::Always(path.to_string())),
         };
+        warnings.insert(0, GUIDES_DEPRECATED.to_string());
         Ok(GuideInfo {
             project,
             candidates,
             remembered,
+            warnings,
         })
     }
 
-    /// Remembers `choice` for `project`. An `Always` path must name a readable guide in the
-    /// project's clone; it is stored relative to the project root.
+    /// Remembers `choice` for `project` as its `persona.review`. An `Always` path must name a
+    /// readable file in the project's clone; it is stored relative to the project root.
+    /// `Never` stores an empty persona. Setting a persona drops the project's
+    /// `profile.review` (the two exclude each other); the answer's warnings say so.
     pub async fn remember_guide(
         &self,
         project: ProjectId,
         choice: GuideChoice,
     ) -> CoreResult<GuideInfo> {
         let found = self.project(project).await?;
-        let files = match choice {
-            GuideChoice::Always(path) => vec![self.read_guide(&found, &path).await?.path],
-            GuideChoice::Never => Vec::new(),
+        let path = match choice {
+            GuideChoice::Always(path) => self.read_guide(&found, &path).await?.path,
+            GuideChoice::Never => String::new(),
         };
-        self.settings
+        let set = self
+            .settings
             .set(
                 Scope::Project(project),
-                &format!("context.{REVIEW_CONTEXT}"),
-                serde_json::Value::from(files),
+                REVIEW_PERSONA,
+                serde_json::Value::from(path),
             )
             .await?;
-        self.guides(project).await
+        let warnings = set
+            .cleared
+            .map(|key| format!("{key} was cleared: a persona and a profile exclude each other"))
+            .into_iter()
+            .collect();
+        self.guide_info(project, warnings).await
     }
 
-    /// Forgets `project`'s remembered choice: the next start asks again.
+    /// Forgets `project`'s remembered persona.
     pub async fn forget_guide(&self, project: ProjectId) -> CoreResult<GuideInfo> {
         self.project(project).await?;
         self.settings
-            .unset(
-                Scope::Project(project),
-                &format!("context.{REVIEW_CONTEXT}"),
-            )
+            .unset(Scope::Project(project), REVIEW_PERSONA)
             .await?;
         self.guides(project).await
     }
 
-    /// Queues `targets`, deduplicated against active runs. Guides are read only for the
-    /// projects of runs that will be queued; one that cannot be read fails the start before
-    /// anything is queued.
-    /// The effort and model of `project`'s review profile with `over` applied.
-    async fn review_profile(
+    /// The selection every start of `project` runs with: the start's request, its persona
+    /// choice (see [`GuidePlan`]) and its profile overrides, resolved and read now. Errors of
+    /// reading a file name the project.
+    async fn prepare(
         &self,
-        project: ProjectId,
+        project: &Project,
         over: &ProfileOverride,
-    ) -> CoreResult<(Effort, Option<String>)> {
-        let invalid = |message: String| CoreError::Invalid {
-            message,
-            hint: None,
-        };
-        let profile = self
-            .settings
+        plan: &GuidePlan,
+    ) -> CoreResult<Prepared> {
+        let mut request = plan.request.clone();
+        if over.model.is_some() {
+            request.model.clone_from(&over.model);
+        }
+        if over.effort.is_some() {
+            request.effort.clone_from(&over.effort);
+        }
+        let persona = plan.for_project(project.id);
+        if let GuideSelection::Path(path) = persona {
+            request.persona = Some(path.clone());
+        }
+        let mut selection = self
+            .selection
+            .resolve(project.id, WorkKind::Review, &request)
+            .await?;
+        if *persona == GuideSelection::None {
+            selection.persona = None;
+        }
+        self.selection
+            .load(project.id, selection)
+            .await
+            .map_err(|e| match e {
+                CoreError::Port(mut e) => {
+                    e.message = format!("review guide of {}: {}", project.name, e.message);
+                    let origin = format!(
+                        "it is part of the review selection of {} (a profile, `persona.review` or \
+                         `context.review`): fix the file, or change it with `vett profile default \
+                         review` or `vett config set persona.review`",
+                        project.name
+                    );
+                    e.hint = Some(match e.hint.take() {
+                        Some(hint) => format!("{hint}; {origin}"),
+                        None => origin,
+                    });
+                    e.into()
+                }
+                other => other,
+            })
+    }
+
+    /// Checks the start's overrides like the settings they override.
+    async fn check_override(&self, project: ProjectId, over: &ProfileOverride) -> CoreResult<()> {
+        self.settings
             .profile(Some(project), AgentClass::Review)
             .await?
             .with(AgentClass::Review, over)
-            .map_err(invalid)?;
-        let effort = match profile.effort.as_deref() {
-            Some(e) => e.parse::<Effort>().map_err(|e| invalid(e.to_string()))?,
-            None => Effort::default(),
-        };
-        Ok((effort, profile.model))
+            .map_err(|message| CoreError::Invalid {
+                message,
+                hint: None,
+            })?;
+        Ok(())
     }
 
+    /// The review effort a selection names (`medium` when it names none).
+    fn effort_of(selection: &crate::selection::ResolvedSelection) -> CoreResult<Effort> {
+        match selection.effort.as_deref().filter(|e| !e.is_empty()) {
+            Some(e) => e.parse::<Effort>().map_err(|e| CoreError::Invalid {
+                message: e.to_string(),
+                hint: None,
+            }),
+            None => Ok(Effort::default()),
+        }
+    }
+
+    /// A queued run of `request` that keeps the persona of `chosen` (and its model).
+    fn new_run(
+        &self,
+        project: &Project,
+        request: ReviewRequest,
+        chosen: &Prepared,
+        effort: Effort,
+        priority: TaskPriority,
+        force_over_cap: bool,
+    ) -> ReviewRun {
+        ReviewRun {
+            id: ReviewId(self.ids.new_uuid()),
+            project: project.id,
+            repo: request.repo,
+            number: request.number,
+            title: request.title,
+            author: request.author,
+            url: request.url,
+            base_ref: request.base_ref,
+            head_sha: request.head_sha,
+            effort,
+            state: ReviewState::Queued,
+            draft: None,
+            reason: None,
+            queued_at: self.clock.now(),
+            started_at: None,
+            finished_at: None,
+            posted_at: None,
+            guide: chosen.persona_text.as_ref().map(|text| ReviewGuide {
+                path: chosen
+                    .selection
+                    .persona
+                    .as_ref()
+                    .map(|p| p.path.clone())
+                    .unwrap_or_default(),
+                content: text.clone(),
+            }),
+            model: chosen.selection.model.clone().filter(|m| !m.is_empty()),
+            priority,
+            cost_micros: None,
+            force_over_cap,
+        }
+    }
+
+    /// Queues `targets`, deduplicated against active runs. Each fresh run's selection (see
+    /// [`GuidePlan`]) is read only for the projects of runs that will be queued; one that
+    /// cannot be read fails the start before anything is queued.
     async fn enqueue(
         &self,
         targets: Vec<(Project, ReviewRequest)>,
@@ -608,12 +645,11 @@ impl ReviewService {
         priority: TaskPriority,
         force_over_cap: bool,
     ) -> CoreResult<Vec<ReviewRun>> {
-        // Each project's profile, with the start's overrides; checked before anything is
-        // queued.
-        let mut profiles: HashMap<ProjectId, (Effort, Option<String>)> = HashMap::new();
+        // The start's overrides are checked against every project before anything is queued.
+        let mut checked = HashSet::new();
         for (project, _) in &targets {
-            if let Entry::Vacant(slot) = profiles.entry(project.id) {
-                slot.insert(self.review_profile(project.id, over).await?);
+            if checked.insert(project.id) {
+                self.check_override(project.id, over).await?;
             }
         }
         // Holding the lock orders this against `shutdown` and against concurrent starts.
@@ -643,7 +679,14 @@ impl ReviewService {
             .iter()
             .filter(|(_, request)| is_active(&active, request).is_none())
             .collect();
-        let guides = self.resolve_guides(&fresh, plan).await?;
+        let mut prepared: HashMap<ProjectId, (Prepared, Effort)> = HashMap::new();
+        for (project, _) in fresh {
+            if let Entry::Vacant(slot) = prepared.entry(project.id) {
+                let chosen = self.prepare(project, over, plan).await?;
+                let effort = Self::effort_of(&chosen.selection)?;
+                slot.insert((chosen, effort));
+            }
+        }
         let mut out = Vec::with_capacity(targets.len());
         let total = targets.len();
         for (project, request) in targets {
@@ -651,37 +694,22 @@ impl ReviewService {
                 out.push(existing.clone());
                 continue;
             }
-            let (effort, model) = profiles[&project.id].clone();
-            let run = ReviewRun {
-                id: ReviewId(self.ids.new_uuid()),
-                project: project.id,
-                repo: request.repo,
-                number: request.number,
-                title: request.title,
-                author: request.author,
-                url: request.url,
-                base_ref: request.base_ref,
-                head_sha: request.head_sha,
-                effort,
-                state: ReviewState::Queued,
-                draft: None,
-                reason: None,
-                queued_at: self.clock.now(),
-                started_at: None,
-                finished_at: None,
-                posted_at: None,
-                guide: guides.get(&project.id).cloned().flatten(),
-                model,
-                priority,
-                cost_micros: None,
-                force_over_cap,
-            };
+            let (chosen, effort) = &prepared[&project.id];
+            let run = self.new_run(&project, request, chosen, *effort, priority, force_over_cap);
+            self.frozen
+                .lock()
+                .expect("frozen context poisoned")
+                .insert(run.id, chosen.context_files.clone());
             let queued = async {
                 self.store.insert_review(&run).await?;
                 self.emit(EventKind::ReviewQueued, &run, None).await
             }
             .await;
             if let Err(e) = queued {
+                self.frozen
+                    .lock()
+                    .expect("frozen context poisoned")
+                    .remove(&run.id);
                 if out.is_empty() {
                     return Err(e);
                 }
@@ -807,6 +835,27 @@ impl ReviewService {
         Arc::clone(locks.entry(root.to_path_buf()).or_default())
     }
 
+    /// The context files of the review selection of `run`'s project, read again: what a run
+    /// queued before a restart needs, as only the files are lost (the persona is stored with
+    /// the run). The run's stored model and effort go into the selection.
+    async fn reread_context(&self, run: &ReviewRun) -> CoreResult<Vec<ReviewGuide>> {
+        let request = SelectionRequest {
+            model: run.model.clone(),
+            effort: Some(run.effort.to_string()),
+            ..SelectionRequest::default()
+        };
+        let mut selection = self
+            .selection
+            .resolve(run.project, WorkKind::Review, &request)
+            .await?;
+        selection.persona = None;
+        Ok(self
+            .selection
+            .load(run.project, selection)
+            .await?
+            .context_files)
+    }
+
     async fn review_fetched(
         &self,
         run: &ReviewRun,
@@ -838,6 +887,28 @@ impl ReviewService {
             .int(Some(run.project), "review.max_comments")
             .await
             .unwrap_or(MAX_COMMENTS);
+        let guide = run.guide.as_ref().map(|g| ReviewGuide {
+            path: g.path.clone(),
+            content: strip_frontmatter(&g.content).to_string(),
+        });
+        let frozen = self
+            .frozen
+            .lock()
+            .expect("frozen context poisoned")
+            .remove(&run.id);
+        let context = match frozen {
+            Some(context) => context,
+            // Queued before a daemon restart: the files were only frozen in memory.
+            None => match self.reread_context(run).await {
+                Ok(context) => context,
+                Err(e) => {
+                    let _ = self.vcs.remove_worktree(root, &worktree, true).await;
+                    return ReviewOutcome::Failed(format!(
+                        "could not read the review context again after a restart: {e}"
+                    ));
+                }
+            },
+        };
         let spec = ReviewSpec {
             model: run.model.clone(),
             max_comments: usize::try_from(max_comments).unwrap_or(1).max(1),
@@ -849,10 +920,9 @@ impl ReviewService {
             pr_url: run.url.clone(),
             effort: run.effort,
             log: self.paths.log(run.id),
-            guide: run.guide.as_ref().map(|g| ReviewGuide {
-                path: g.path.clone(),
-                content: strip_frontmatter(&g.content).to_string(),
-            }),
+            guide: guide.clone(),
+            persona: guide.map(|g| g.content),
+            context,
         };
         let outcome = self.run_agent(run.id, &spec).await;
         // Best effort: a leftover worktree is only disk space, and the outcome matters more.
@@ -988,6 +1058,10 @@ impl ReviewService {
         } else {
             run.cancel(self.clock.now(), Some(reason))?;
             self.record(EventKind::ReviewCancelled, &run).await?;
+            self.frozen
+                .lock()
+                .expect("frozen context poisoned")
+                .remove(&id);
         }
         Ok(run)
     }

@@ -70,6 +70,53 @@ pub fn review_guide(selector: &str) -> String {
     format!("{}/review-guide", project(selector))
 }
 
+/// axum route pattern; build concrete paths with [`project_selection`].
+pub const PROJECT_SELECTION: &str = "/v1/projects/{selector}/selection";
+/// axum route pattern; build concrete paths with [`project_selection_resolve`].
+pub const PROJECT_SELECTION_RESOLVE: &str = "/v1/projects/{selector}/selection/resolve";
+/// axum route pattern; build concrete paths with [`project_profile`].
+pub const PROJECT_PROFILE: &str = "/v1/projects/{selector}/profiles/{name}";
+/// axum route pattern; build concrete paths with [`project_default`].
+pub const PROJECT_DEFAULT: &str = "/v1/projects/{selector}/defaults/{kind}";
+/// axum route pattern; build concrete paths with [`user_default`].
+pub const USER_DEFAULT: &str = "/v1/defaults/{kind}";
+
+/// The profiles, personas and defaults of a project (`GET`).
+pub fn project_selection(selector: &str) -> String {
+    format!("{}/selection", project(selector))
+}
+
+/// Resolves a selection for a kind of work (`POST`; stores nothing).
+pub fn project_selection_resolve(selector: &str) -> String {
+    format!("{}/selection/resolve", project(selector))
+}
+
+/// One profile (`GET`).
+pub fn project_profile(selector: &str, name: &str) -> String {
+    format!(
+        "{}/profiles/{}",
+        project(selector),
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    )
+}
+
+/// A project's default profile for `kind` (`PUT` sets, `DELETE` forgets).
+pub fn project_default(selector: &str, kind: &str) -> String {
+    format!(
+        "{}/defaults/{}",
+        project(selector),
+        utf8_percent_encode(kind, NON_ALPHANUMERIC)
+    )
+}
+
+/// The user's default profile for `kind` (`PUT` sets, `DELETE` forgets).
+pub fn user_default(kind: &str) -> String {
+    format!(
+        "/v1/defaults/{}",
+        utf8_percent_encode(kind, NON_ALPHANUMERIC)
+    )
+}
+
 /// Sends one test desktop notification (`POST`), whatever the settings say.
 pub const NOTIFY_TEST: &str = "/v1/notify/test";
 
@@ -120,6 +167,15 @@ pub const TASK_LAUNCHED: &str = "/v1/tasks/{key}/launched";
 /// Records that a Claude Code session was launched for the task (`task.launched`).
 pub fn task_launched(key: &str) -> String {
     format!("{}/launched", task(key))
+}
+
+/// axum route pattern; build concrete paths with [`task_launch_plan`].
+pub const TASK_LAUNCH_PLAN: &str = "/v1/tasks/{key}/launch-plan";
+
+/// Resolves the profile, persona and context a task's session runs with (`POST`; changes
+/// nothing).
+pub fn task_launch_plan(key: &str) -> String {
+    format!("{}/launch-plan", task(key))
 }
 
 /// axum route pattern; build concrete paths with [`task_pr_draft`].

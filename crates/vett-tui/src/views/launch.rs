@@ -68,6 +68,8 @@ pub struct LaunchForm {
     pub prompt: String,
     /// `agent.launch.model` of the project; `None`: claude's default.
     pub model: Option<String>,
+    /// The persona's text of the task's profile (from `launch-plan`).
+    pub persona: Option<String>,
     /// The project's launch profile and `context.launch` files were filled in (once, when
     /// its settings are known).
     pub prefilled: bool,
@@ -98,6 +100,7 @@ impl LaunchForm {
             worktree: task.worktree.clone(),
             prompt: String::new(),
             model: None,
+            persona: None,
             prefilled: false,
             files: Vec::new(),
             file_cursor: 0,
@@ -192,7 +195,31 @@ impl LaunchForm {
             mode: self.mode,
             effort: self.effort.map(str::to_string),
             model: self.model.clone(),
+            persona: self.persona.clone(),
         }
+    }
+
+    /// Fills in what the daemon resolved for the task (flags none): the task profile, the
+    /// project's settings and the persona. The user can still change the mode, effort and
+    /// files; a `bypassPermissions` mode from a profile still goes through the confirmations.
+    fn apply(&mut self, plan: vett_api::TaskLaunchPlanDto) {
+        if let Some(mode) = Mode::parse(&plan.mode) {
+            self.mode = mode;
+        }
+        self.effort = EFFORTS
+            .iter()
+            .copied()
+            .find(|e| Some(*e) == plan.effort.as_deref());
+        self.model = plan.model;
+        self.persona = plan.persona;
+        let mut files = plan.context;
+        for f in std::mem::take(&mut self.files) {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+        self.files = files;
+        self.prefilled = true;
     }
 
     /// Fills in the project's launch profile (mode, effort, model) and its `context.launch`
@@ -237,6 +264,28 @@ pub fn on_settings(app: &mut App, scope: &str) {
     app.modal = Some(Modal::Launch(form));
 }
 
+/// The daemon's answer for the task's launch (profile, persona, context): applied to the
+/// form still open on that task.
+pub fn on_plan(
+    app: &mut App,
+    task_id: &str,
+    result: Result<vett_api::TaskLaunchPlanDto, vett_api::ErrorBody>,
+) {
+    let Some(Modal::Launch(form)) = app.modal.as_mut() else {
+        return;
+    };
+    if form.task_id != task_id {
+        return;
+    }
+    match result {
+        Ok(plan) => form.apply(plan),
+        Err(e) => app.error(format!(
+            "cannot resolve the launch profile: {}",
+            crate::msg::describe(&e)
+        )),
+    }
+}
+
 /// `l`: the launch form for `task`, and the listing of its worktree's files.
 pub fn open(app: &mut App, task: &TaskDto) -> Vec<Effect> {
     open_with_prompt(app, task, String::new())
@@ -251,7 +300,14 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     let mut form = LaunchForm::new(task);
     form.prompt = prompt;
     let worktree = form.worktree.clone();
-    let mut effects = vec![Effect::ListFiles { worktree }];
+    let mut effects = vec![
+        Effect::ListFiles { worktree },
+        Effect::LaunchPlan {
+            task_id: form.task_id.clone(),
+            project: form.project.clone(),
+            mentions: refs::extract(&form.prompt),
+        },
+    ];
     if app.settings.cache.contains_key(&task.project_id) {
         form.prefill(app);
     } else {
@@ -891,6 +947,58 @@ mod tests {
     }
 
     #[test]
+    fn the_task_profile_reaches_the_launch_and_bypass_still_asks() {
+        let mut app = app();
+        update(&mut app, key('5'));
+        let fx = update(&mut app, key('l'));
+        assert!(
+            fx.contains(&Effect::LaunchPlan {
+                task_id: "task-fix-login".into(),
+                project: "vett".into(),
+                mentions: Vec::new(),
+            }),
+            "{fx:?}"
+        );
+        update(
+            &mut app,
+            Msg::LaunchPlan {
+                task_id: "task-fix-login".into(),
+                result: Ok(vett_api::TaskLaunchPlanDto {
+                    profile: Some("fast".into()),
+                    mode: "bypassPermissions".into(),
+                    effort: Some("low".into()),
+                    model: Some("haiku".into()),
+                    persona: Some("Be terse.".into()),
+                    context: vec!["docs/arch.md".into()],
+                }),
+            },
+        );
+        assert_eq!(form(&app).mode, Mode::BypassPermissions);
+        type_text(&mut app, "go");
+        update(&mut app, code(KeyCode::Enter));
+        // Bypass from a profile: a second confirmation, typed.
+        let fx = update(&mut app, key('y'));
+        assert!(matches!(form(&app).stage, Stage::Bypass { .. }), "{fx:?}");
+        type_text(&mut app, "yes");
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert!(
+            fx.contains(&Effect::Launch(LaunchSpec {
+                task_id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                project: "vett".into(),
+                worktree: "/wt/fix-login".into(),
+                prompt: "go".into(),
+                files: vec!["docs/arch.md".into()],
+                mode: Mode::BypassPermissions,
+                effort: Some("low".into()),
+                model: Some("haiku".into()),
+                persona: Some("Be terse.".into()),
+            })),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
     fn confirm_then_launch_with_mode_effort_and_files() {
         let mut app = form_app();
         type_text(&mut app, "fix @README.md ");
@@ -933,6 +1041,7 @@ mod tests {
                 mode: Mode::AcceptEdits,
                 effort: Some("medium".into()),
                 model: None,
+                persona: None,
             })),
             "{fx:?}"
         );
