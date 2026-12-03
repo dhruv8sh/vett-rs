@@ -18,7 +18,7 @@ use crate::forge::{
     BoardInfo, Created, ForgeItem, ItemKind, LabelEdit, MilestoneState, NewIssue, NewPr,
 };
 use crate::ids::{ProjectId, TaskId};
-use crate::ports::{Clock, DraftWriter, Forge, GuideFiles, Store, TaskStore, Vcs};
+use crate::ports::{Clock, DraftWriter, Forge, SelectionFiles, Store, TaskStore, Vcs};
 use crate::project::{Project, RepoSlug};
 use crate::review::ReviewGuide;
 use crate::services::boards::BoardPrefs;
@@ -144,7 +144,7 @@ pub struct AuthoringService {
     tasks: Arc<dyn TaskStore>,
     forge: Arc<dyn Forge>,
     vcs: Arc<dyn Vcs>,
-    files: Arc<dyn GuideFiles>,
+    files: Arc<dyn SelectionFiles>,
     settings: Arc<SettingsService>,
     clock: Arc<dyn Clock>,
     events: Arc<EventLog>,
@@ -167,7 +167,7 @@ impl AuthoringService {
         tasks: Arc<dyn TaskStore>,
         forge: Arc<dyn Forge>,
         vcs: Arc<dyn Vcs>,
-        files: Arc<dyn GuideFiles>,
+        files: Arc<dyn SelectionFiles>,
         settings: Arc<SettingsService>,
         clock: Arc<dyn Clock>,
         events: Arc<EventLog>,

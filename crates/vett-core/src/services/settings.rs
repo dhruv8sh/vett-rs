@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult, PortErrorKind};
 use crate::ids::ProjectId;
-use crate::ports::{GuideFiles, Store};
+use crate::ports::{SelectionFiles, Store};
 use crate::project::Project;
 use crate::settings::{
     self, AgentClass, AgentProfile, Kind, Resolved, SETTINGS, Scope, SettingDef, Source,
@@ -18,7 +18,7 @@ use crate::settings::{
 
 pub struct SettingsService {
     store: Arc<dyn Store>,
-    files: Arc<dyn GuideFiles>,
+    files: Arc<dyn SelectionFiles>,
     /// Global values from `config.toml`, used when no global value is stored.
     config: BTreeMap<String, Value>,
 }
@@ -39,7 +39,7 @@ fn invalid(message: String) -> CoreError {
 }
 
 impl SettingsService {
-    pub fn new(store: Arc<dyn Store>, files: Arc<dyn GuideFiles>) -> Self {
+    pub fn new(store: Arc<dyn Store>, files: Arc<dyn SelectionFiles>) -> Self {
         Self {
             store,
             files,

@@ -115,7 +115,7 @@ fn review_paths(paths: &Paths) -> ReviewPaths {
 /// The settings, with `config.toml`'s global layer.
 fn settings_service(
     ports: &Ports,
-    guides: Arc<crate::guides::FsGuides>,
+    guides: Arc<crate::selection_fs::FsSelection>,
     config: &Config,
 ) -> anyhow::Result<Arc<SettingsService>> {
     Ok(Arc::new(
@@ -127,7 +127,7 @@ fn settings_service(
 
 fn authoring_service(
     ports: &Ports,
-    guides: Arc<crate::guides::FsGuides>,
+    guides: Arc<crate::selection_fs::FsSelection>,
     settings: &Arc<SettingsService>,
     events: &Arc<EventLog>,
     boards: &BoardPrefs,
@@ -287,7 +287,10 @@ impl AppState {
             .with_remotes(remotes),
         );
 
-        let guides = Arc::new(crate::guides::FsGuides::new([paths.data_dir.clone()]));
+        let guides = Arc::new(crate::selection_fs::FsSelection::new(
+            [paths.data_dir.clone()],
+            vett_paths::user_selection_dirs(&paths)?,
+        ));
         let settings = settings_service(&ports, guides.clone(), &config)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);

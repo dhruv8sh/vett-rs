@@ -8,7 +8,7 @@
 //!
 //! Every resolved value says which layer it came from ([`Source`]). This module is pure: the
 //! definitions, validation and the layering. Storage is the `Store` port; file checks are the
-//! `GuideFiles` port; [`crate::services::settings`] puts them together.
+//! `SelectionFiles` port; [`crate::services::settings`] puts them together.
 
 use std::collections::BTreeMap;
 use std::fmt;

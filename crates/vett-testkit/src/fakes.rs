@@ -19,15 +19,16 @@ use vett_core::forge::{
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
-    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, GuideFiles, IdGen,
-    InhibitGuard, Publisher, ReviewAgent, ReviewStore, SleepInhibitor, Store, SystemLoad,
-    TaskStore, Vcs,
+    BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, IdGen, InhibitGuard,
+    PersonaEntry, ProfileEntry, Publisher, ReviewAgent, ReviewStore, SelectionFiles,
+    SleepInhibitor, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
 use vett_core::review::{
     FetchedPr, GuideCandidate, PostReview, ReviewGuide, ReviewOutcome, ReviewRequest, ReviewRun,
     ReviewSpec, ReviewState, StartedReview,
 };
+use vett_core::selection::{PersonaRef, Profile, ProfileName};
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
 use vett_core::vcs::{RepoInfo, WorktreeEntry};
@@ -1877,7 +1878,7 @@ fn is_candidate(path: &str) -> bool {
 }
 
 #[async_trait]
-impl GuideFiles for FakeGuides {
+impl SelectionFiles for FakeGuides {
     async fn candidates(&self, root: &Path) -> Result<Vec<GuideCandidate>, PortError> {
         let mut out: Vec<GuideCandidate> = self
             .files
@@ -1917,6 +1918,36 @@ impl GuideFiles for FakeGuides {
                     format!("no review guide at `{path}`"),
                 )
             })
+    }
+
+    async fn profiles(&self, _: Option<&Path>) -> Result<Vec<ProfileEntry>, PortError> {
+        Ok(Vec::new())
+    }
+
+    async fn personas(&self, _: Option<&Path>) -> Result<Vec<PersonaEntry>, PortError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_profile(
+        &self,
+        _: Option<&Path>,
+        name: &ProfileName,
+    ) -> Result<Profile, PortError> {
+        Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("no profile `{name}`"),
+        ))
+    }
+
+    async fn read_persona(
+        &self,
+        _: Option<&Path>,
+        persona: &PersonaRef,
+    ) -> Result<String, PortError> {
+        Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("no persona `{}`", persona.path),
+        ))
     }
 }
 

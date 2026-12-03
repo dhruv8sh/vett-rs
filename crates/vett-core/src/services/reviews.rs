@@ -23,7 +23,7 @@ use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::ids::{ProjectId, ReviewId};
-use crate::ports::{Clock, Forge, GuideFiles, IdGen, ReviewAgent, ReviewStore, Store, Vcs};
+use crate::ports::{Clock, Forge, IdGen, ReviewAgent, ReviewStore, SelectionFiles, Store, Vcs};
 use crate::project::Project;
 use crate::review::{
     Effort, FetchedPr, GuideCandidate, GuideChoice, GuideSelection, MAX_GUIDE_BYTES, PostComment,
@@ -153,7 +153,7 @@ struct Slot {
 pub struct ReviewService {
     store: Arc<dyn ReviewStore>,
     projects: Arc<dyn Store>,
-    guides: Arc<dyn GuideFiles>,
+    guides: Arc<dyn SelectionFiles>,
     forge: Arc<dyn Forge>,
     vcs: Arc<dyn Vcs>,
     agent: Arc<dyn ReviewAgent>,
@@ -186,7 +186,7 @@ impl ReviewService {
     pub fn new(
         store: Arc<dyn ReviewStore>,
         projects: Arc<dyn Store>,
-        guides: Arc<dyn GuideFiles>,
+        guides: Arc<dyn SelectionFiles>,
         forge: Arc<dyn Forge>,
         vcs: Arc<dyn Vcs>,
         agent: Arc<dyn ReviewAgent>,
