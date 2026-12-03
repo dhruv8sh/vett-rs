@@ -618,3 +618,49 @@ pub fn with_setting(mut dto: SettingsDto, key: &str, value: serde_json::Value) -
     s.source = own.into();
     dto
 }
+
+/// A profile or persona entry of a selection catalog.
+pub fn selection_entry(name: &str, origin: &str) -> vett_api::SelectionEntryDto {
+    vett_api::SelectionEntryDto {
+        name: name.into(),
+        origin: origin.into(),
+        path: format!("/{origin}/{name}.toml"),
+        shadowed: false,
+        error: None,
+    }
+}
+
+/// Profiles `fast` (project), a shadowed `fast` (user, hidden), `broken` (user, with an
+/// error); persona `terse` (user).
+pub fn selection_catalog() -> vett_api::SelectionCatalogDto {
+    let mut shadowed = selection_entry("fast", "user");
+    shadowed.shadowed = true;
+    let mut broken = selection_entry("broken", "user");
+    broken.error = Some("bad toml".into());
+    vett_api::SelectionCatalogDto {
+        profiles: vec![selection_entry("fast", "project"), shadowed, broken],
+        personas: vec![selection_entry("terse", "user")],
+        defaults: std::collections::BTreeMap::new(),
+    }
+}
+
+/// A resolved selection with these `(path, origin)` context items.
+pub fn resolved(context: &[(&str, &str)]) -> vett_api::ResolvedSelectionDto {
+    vett_api::ResolvedSelectionDto {
+        profile: None,
+        profile_origin: None,
+        persona: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        context: context
+            .iter()
+            .map(|(path, origin)| vett_api::ContextItemDto {
+                path: (*path).into(),
+                origin: (*origin).into(),
+            })
+            .collect(),
+        on_fail: "off".into(),
+        rebuild_after_fix: false,
+    }
+}

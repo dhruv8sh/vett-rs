@@ -15,9 +15,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
 use vett_api::posting::{self, PostOutcome};
 use vett_api::{
-    DraftCommentDto, ErrorBody, ErrorCode, GuideChoiceDto, GuideSelectionDto, REVIEW_EFFORTS,
-    REVIEW_VERDICTS, ReviewDraftDto, ReviewDto, ReviewGuideDto, ReviewGuidesDto, ReviewLogDto,
-    ReviewPrRef, ReviewRequestDto,
+    DraftCommentDto, ErrorBody, ErrorCode, GuideChoiceDto, GuideSelectionDto, REVIEW_VERDICTS,
+    ReviewDraftDto, ReviewDto, ReviewGuideDto, ReviewGuidesDto, ReviewLogDto, ReviewPrRef,
+    ReviewRequestDto,
 };
 
 use crate::app::{Action, App, Data, Modal};
@@ -142,6 +142,8 @@ pub struct StartPlan {
     pub effort: String,
     pub model: Option<String>,
     pub priority: Option<String>,
+    /// The profile, persona and context chosen in the start dialog.
+    pub selection: vett_api::SelectionRequestDto,
     /// Projects (with no remembered choice and some candidates) still to ask about.
     pub ask: VecDeque<ReviewGuidesDto>,
     /// Project names by id, for the questions.
@@ -369,10 +371,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Vec::new()
         }
         KeyCode::Char('P') => confirm_bulk_post(app),
-        KeyCode::Char('s') => {
-            start(app);
-            Vec::new()
-        }
+        KeyCode::Char('s') => start(app),
         KeyCode::Enter => {
             open_editor(app);
             Vec::new()
@@ -423,11 +422,11 @@ fn select_all(app: &mut App) {
 }
 
 /// `s`: the checked requests the filter shows, else the highlighted one (requests pane), then
-/// the effort picker.
-fn start(app: &mut App) {
+/// the start dialog (effort, who, context).
+fn start(app: &mut App) -> Vec<Effect> {
     if app.reviews.starting {
         app.info("wait: the reviews are being started…");
-        return;
+        return Vec::new();
     }
     let mut chosen: Vec<&ReviewRequestDto> = visible_requests(app)
         .into_iter()
@@ -438,7 +437,7 @@ fn start(app: &mut App) {
     }
     if chosen.is_empty() {
         app.info("no review request selected (space selects, K focuses the requests)");
-        return;
+        return Vec::new();
     }
     let prs: Vec<ReviewPrRef> = chosen
         .iter()
@@ -448,20 +447,10 @@ fn start(app: &mut App) {
         })
         .collect();
     let title = if let [one] = chosen.as_slice() {
-        format!("Review {}#{} at effort", one.repo, one.number)
+        format!("Review {}#{}", one.repo, one.number)
     } else {
-        format!("Review {} PRs at effort", prs.len())
+        format!("Review {} PRs", prs.len())
     };
-    let options: Vec<String> = REVIEW_EFFORTS.iter().map(|e| (*e).to_string()).collect();
-    let actions = REVIEW_EFFORTS
-        .iter()
-        .map(|e| Action::StartReviews {
-            prs: prs.clone(),
-            effort: (*e).to_string(),
-            model: None,
-            priority: None,
-        })
-        .collect();
     // The review profile's effort (of the one project, when all are in one), else medium.
     let one_project = prs
         .first()
@@ -469,21 +458,17 @@ fn start(app: &mut App) {
         .filter(|first| prs.iter().all(|p| p.project == *first));
     let effort = super::settings::text(app, one_project.as_deref(), "agent.review.effort")
         .unwrap_or_else(|| "medium".to_string());
-    let cursor = REVIEW_EFFORTS
-        .iter()
-        .position(|e| *e == effort)
-        .or_else(|| REVIEW_EFFORTS.iter().position(|e| *e == "medium"))
-        .unwrap_or(0);
-    app.pick(Picker::new(title, options).with_cursor(cursor), actions);
+    super::review_start::open(app, title, prs, &effort, one_project)
 }
 
-/// After the effort picker: looks up each project's review guides first.
+/// After the start dialog: looks up each project's review guides first.
 pub fn plan_start(
     app: &mut App,
     prs: Vec<ReviewPrRef>,
     effort: String,
     model: Option<String>,
     priority: Option<String>,
+    selection: vett_api::SelectionRequestDto,
 ) -> Vec<Effect> {
     let mut projects: Vec<String> = Vec::new();
     for pr in &prs {
@@ -496,6 +481,7 @@ pub fn plan_start(
         effort,
         model,
         priority,
+        selection,
         ask: VecDeque::new(),
         names: BTreeMap::new(),
         guides: BTreeMap::new(),
@@ -582,6 +568,7 @@ pub fn continue_start(app: &mut App) -> Vec<Effect> {
         priority: plan.priority,
         guides: plan.guides,
         force_over_cap: false,
+        selection: plan.selection,
     };
     app.reviews.last_start = Some(start.clone());
     vec![start]
@@ -595,6 +582,7 @@ pub fn force_start(app: &mut App) -> Vec<Effect> {
         model,
         priority,
         guides,
+        selection,
         ..
     }) = app.reviews.last_start.take()
     else {
@@ -612,6 +600,7 @@ pub fn force_start(app: &mut App) -> Vec<Effect> {
         priority,
         guides,
         force_over_cap: true,
+        selection,
     }]
 }
 
@@ -776,6 +765,7 @@ fn retry(app: &mut App) {
         effort: run.effort.clone(),
         model: run.model.clone(),
         priority: Some(run.priority.clone()),
+        selection: vett_api::SelectionRequestDto::default(),
     };
     app.confirm(dialog, action);
 }
@@ -2453,15 +2443,21 @@ mod tests {
     }
 
     #[test]
-    fn s_opens_the_effort_picker_at_medium_and_starts_in_one_bulk_call() {
+    fn s_opens_the_start_dialog_at_medium_and_starts_in_one_bulk_call() {
         let mut app = on_reviews();
         update(&mut app, key('a'));
-        assert_eq!(update(&mut app, key('s')), vec![]);
-        let Some(Modal::Picker { picker, .. }) = &app.modal else {
-            panic!("no picker: {:?}", app.modal);
+        let fx = update(&mut app, key('s'));
+        assert!(
+            fx.contains(&Effect::FetchSelection {
+                project: "p1".into()
+            }),
+            "{fx:?}"
+        );
+        let Some(Modal::ReviewStart(form)) = &app.modal else {
+            panic!("no start dialog: {:?}", app.modal);
         };
-        assert_eq!(picker.options, ["low", "medium", "high", "xhigh", "max"]);
-        assert_eq!(picker.chosen(), Some(1));
+        assert_eq!(vett_api::REVIEW_EFFORTS[form.effort], "medium");
+        assert_eq!(form.title, "Review 2 PRs");
         update(&mut app, key('j'));
         let fx = update(&mut app, code(KeyCode::Enter));
         assert!(
@@ -2494,6 +2490,7 @@ mod tests {
                 priority: None,
                 guides: BTreeMap::new(),
                 force_over_cap: false,
+                selection: vett_api::SelectionRequestDto::default(),
             }]
         );
     }
@@ -2515,6 +2512,7 @@ mod tests {
             priority: None,
             guides: BTreeMap::new(),
             force_over_cap: false,
+            selection: vett_api::SelectionRequestDto::default(),
         }));
     }
 
@@ -2762,7 +2760,7 @@ mod tests {
         );
         assert!(app.status.as_ref().unwrap().text.contains("claude"));
         update(&mut app, key('s'));
-        assert!(matches!(app.modal, Some(Modal::Picker { .. })));
+        assert!(matches!(app.modal, Some(Modal::ReviewStart(_))));
     }
 
     #[test]
@@ -2775,6 +2773,7 @@ mod tests {
             priority: None,
             guides: BTreeMap::new(),
             force_over_cap: false,
+            selection: vett_api::SelectionRequestDto::default(),
         });
         app.modal = None;
         update(

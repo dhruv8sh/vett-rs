@@ -1,6 +1,12 @@
-//! The launch form (`l` on a task): a prompt with `@` file autocompletion, attached files,
-//! permission mode and effort; then a confirmation (a second, red one for bypass) and a
-//! Claude Code session in a new terminal window.
+//! The launch form (`l` on a task): a prompt with `@` file autocompletion, who runs it (a
+//! profile or persona), its context files, permission mode and effort; then a confirmation (a
+//! second, red one for bypass) and a Claude Code session in a new terminal window.
+//!
+//! The daemon resolves the session (`launch-plan`) when the form opens and again whenever the
+//! Who or Context row changes; only the answer to the latest request applies. Launching waits
+//! for it. If it failed, the form launches with its own values (no persona, the explicit
+//! context), after the confirmation shows the error. A mode, effort or model the user changed
+//! is never overwritten by a plan that arrives later.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -8,13 +14,14 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
-use vett_api::TaskDto;
+use vett_api::{ContextItemDto, TaskDto};
 use vett_launch::{EFFORTS, Mode, files, refs};
 
 use crate::app::{App, Modal};
 use crate::effect::{Effect, LaunchSpec};
 use crate::widgets::ModalHit;
 use crate::widgets::modal::{Button, button_rects, buttons_line, centered, option_rects};
+use crate::widgets::who::{self, PickerKey, Who};
 
 /// Suggestions shown at once by the `@` popup.
 const SUGGESTIONS: usize = 8;
@@ -24,13 +31,22 @@ const PICKER_ROWS: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Prompt,
+    /// The profile or persona (`enter` picks; `m` model, `e` effort).
+    Who,
+    /// The context files (`a` adds, `d` removes).
     Files,
     Mode,
     Effort,
 }
 
 impl Field {
-    const ALL: [Field; 4] = [Self::Prompt, Self::Files, Self::Mode, Self::Effort];
+    const ALL: [Field; 5] = [
+        Self::Prompt,
+        Self::Who,
+        Self::Files,
+        Self::Mode,
+        Self::Effort,
+    ];
 
     fn step(self, by: isize) -> Self {
         let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
@@ -50,12 +66,78 @@ pub enum Stage {
     },
 }
 
+/// The daemon's resolution of the session (`launch-plan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Request `LaunchForm::plan_seq` is in flight: launching waits.
+    Pending,
+    Ready {
+        profile: Option<String>,
+    },
+    /// The last request failed: the form's own values are launched, and the error is shown.
+    Failed(String),
+}
+
+/// Fields the user changed: a plan arriving later leaves them alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Touched {
+    pub mode: bool,
+    pub effort: bool,
+    pub model: bool,
+}
+
 /// `ctrl-f`: check several of the worktree's files at once.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FilePicker {
     pub query: String,
     pub cursor: usize,
     pub checked: Vec<String>,
+}
+
+impl FilePicker {
+    /// The matches of the query among `entries`.
+    pub fn rows<'a>(&self, entries: Option<&'a Vec<String>>) -> Vec<&'a str> {
+        match entries {
+            Some(entries) => files::filter(entries, &self.query, PICKER_ROWS),
+            None => Vec::new(),
+        }
+    }
+
+    /// A key in the picker: `(done, chosen)`. `done` on `enter` (with the paths chosen: the
+    /// checked ones, else the highlighted one) and on `esc` (none); the caller closes it.
+    pub fn key(&mut self, rows: &[String], key: KeyEvent) -> (bool, Vec<String>) {
+        match key.code {
+            KeyCode::Esc => return (true, Vec::new()),
+            KeyCode::Enter => {
+                let mut chosen = self.checked.clone();
+                if chosen.is_empty()
+                    && let Some(row) = rows.get(self.cursor)
+                {
+                    chosen.push(row.clone());
+                }
+                return (true, chosen);
+            }
+            KeyCode::Down if !rows.is_empty() => {
+                self.cursor = (self.cursor + 1).min(rows.len() - 1);
+            }
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Char(' ') => {
+                if let Some(row) = rows.get(self.cursor) {
+                    toggle(&mut self.checked, row);
+                }
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.cursor = 0;
+            }
+            KeyCode::Char(c) if plain(key) => {
+                self.query.push(c);
+                self.cursor = 0;
+            }
+            _ => {}
+        }
+        (false, Vec::new())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,19 +148,31 @@ pub struct LaunchForm {
     pub project_id: String,
     pub worktree: String,
     pub prompt: String,
-    /// `agent.launch.model` of the project; `None`: claude's default.
+    /// `None`: claude's default.
     pub model: Option<String>,
-    /// The persona's text of the task's profile (from `launch-plan`).
+    /// `m` on the Who row: the model being typed.
+    pub model_edit: Option<String>,
+    /// The persona's text (from `launch-plan`).
     pub persona: Option<String>,
     /// The project's launch profile and `context.launch` files were filled in (once, when
-    /// its settings are known).
+    /// its settings are known, or by a plan).
     pub prefilled: bool,
-    /// Attached files and directories, relative to the worktree.
+    /// The Who row (and the explicit context of the Context row).
+    pub who: Who,
+    /// The session's context files as resolved (profile, settings and explicit ones).
+    pub context: Vec<String>,
+    /// Files attached in the form (the picker), relative to the worktree; not sent to the
+    /// daemon, which reads context from the project's clone.
     pub files: Vec<String>,
+    /// Over the Context row: `context`, then the attached `files` not among them.
     pub file_cursor: usize,
     pub mode: Mode,
     /// `None`: Claude Code's default.
     pub effort: Option<&'static str>,
+    pub touched: Touched,
+    pub plan: Plan,
+    /// The number of the latest `launch-plan` request.
+    pub plan_seq: u64,
     pub focus: Field,
     /// The worktree's files; `None` until listed.
     pub entries: Option<Vec<String>>,
@@ -100,12 +194,18 @@ impl LaunchForm {
             worktree: task.worktree.clone(),
             prompt: String::new(),
             model: None,
+            model_edit: None,
             persona: None,
             prefilled: false,
+            who: Who::new(&task.project_id),
+            context: Vec::new(),
             files: Vec::new(),
             file_cursor: 0,
             mode: Mode::Default,
             effort: None,
+            touched: Touched::default(),
+            plan: Plan::Pending,
+            plan_seq: 0,
             focus: Field::Prompt,
             entries: None,
             ac_cursor: 0,
@@ -113,6 +213,49 @@ impl LaunchForm {
             picker: None,
             stage: Stage::Edit,
         }
+    }
+
+    /// Asks the daemon to resolve the session again; earlier answers are then ignored.
+    fn request_plan(&mut self) -> Effect {
+        self.plan_seq += 1;
+        self.plan = Plan::Pending;
+        Effect::LaunchPlan {
+            task_id: self.task_id.clone(),
+            project: self.project.clone(),
+            mentions: refs::extract(&self.prompt),
+            seq: self.plan_seq,
+            selection: self.who.selection.clone(),
+        }
+    }
+
+    /// The resolved context, each with where it comes from (`flag`: named in this form;
+    /// `default`: a profile's or the settings').
+    pub fn context_items(&self) -> Vec<ContextItemDto> {
+        self.context
+            .iter()
+            .map(|path| ContextItemDto {
+                path: path.clone(),
+                origin: if self.who.selection.context.contains(path) {
+                    "flag".to_string()
+                } else {
+                    "default".to_string()
+                },
+            })
+            .collect()
+    }
+
+    /// The Context row: the resolved items, then the attached files.
+    pub fn rows(&self) -> Vec<ContextItemDto> {
+        let mut rows = self.context_items();
+        for f in &self.files {
+            if !self.context.contains(f) {
+                rows.push(ContextItemDto {
+                    path: f.clone(),
+                    origin: "attached".to_string(),
+                });
+            }
+        }
+        rows
     }
 
     /// The `@` suggestions for the mention being typed at the end of the prompt, if the
@@ -151,9 +294,9 @@ impl LaunchForm {
 
     /// The matches of the file picker's query.
     pub fn picker_rows(&self) -> Vec<&str> {
-        match (&self.picker, &self.entries) {
-            (Some(p), Some(entries)) => files::filter(entries, &p.query, PICKER_ROWS),
-            _ => Vec::new(),
+        match &self.picker {
+            Some(p) => p.rows(self.entries.as_ref()),
+            None => Vec::new(),
         }
     }
 
@@ -174,6 +317,7 @@ impl LaunchForm {
         let i = all.iter().position(|m| *m == self.mode).unwrap_or(0);
         let n = all.len().cast_signed();
         self.mode = all[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()];
+        self.touched.mode = true;
     }
 
     fn cycle_effort(&mut self, by: isize) {
@@ -182,16 +326,23 @@ impl LaunchForm {
         let i = all.iter().position(|e| *e == self.effort).unwrap_or(0);
         let n = all.len().cast_signed();
         self.effort = all[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()];
+        self.touched.effort = true;
     }
 
     fn spec(&self) -> LaunchSpec {
+        let mut files = self.context.clone();
+        for f in &self.files {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
         LaunchSpec {
             task_id: self.task_id.clone(),
             slug: self.slug.clone(),
             project: self.project.clone(),
             worktree: self.worktree.clone(),
             prompt: self.prompt.trim_end().to_string(),
-            files: self.files.clone(),
+            files,
             mode: self.mode,
             effort: self.effort.map(str::to_string),
             model: self.model.clone(),
@@ -199,56 +350,82 @@ impl LaunchForm {
         }
     }
 
-    /// Fills in what the daemon resolved for the task (flags none): the task profile, the
-    /// project's settings and the persona. The user can still change the mode, effort and
-    /// files; a `bypassPermissions` mode from a profile still goes through the confirmations.
+    /// Fills in what the daemon resolved for the task: the profile, the project's settings,
+    /// the persona and the context. Fields the user changed stay as they are; a
+    /// `bypassPermissions` mode from a profile still goes through the confirmations.
     fn apply(&mut self, plan: vett_api::TaskLaunchPlanDto) {
-        if let Some(mode) = Mode::parse(&plan.mode) {
-            self.mode = mode;
-        }
-        self.effort = EFFORTS
-            .iter()
-            .copied()
-            .find(|e| Some(*e) == plan.effort.as_deref());
-        self.model = plan.model;
-        self.persona = plan.persona;
-        let mut files = plan.context;
-        for f in std::mem::take(&mut self.files) {
-            if !files.contains(&f) {
-                files.push(f);
-            }
-        }
-        self.files = files;
-        self.prefilled = true;
-    }
-
-    /// Fills in the project's launch profile (mode, effort, model) and its `context.launch`
-    /// files, which the user can still change or remove.
-    fn prefill(&mut self, app: &App) {
-        use super::settings::{setting, text};
-        let project = Some(self.project_id.as_str());
-        if let Some(mode) =
-            text(app, project, "agent.launch.permission_mode").and_then(|m| Mode::parse(&m))
+        if !self.touched.mode
+            && let Some(mode) = Mode::parse(&plan.mode)
         {
             self.mode = mode;
         }
-        let effort = text(app, project, "agent.launch.effort");
-        self.effort = EFFORTS
-            .iter()
-            .copied()
-            .find(|e| Some(*e) == effort.as_deref());
-        self.model = text(app, project, "agent.launch.model");
-        let context = setting(app, project, "context.launch")
+        if !self.touched.effort {
+            self.effort = EFFORTS
+                .iter()
+                .copied()
+                .find(|e| Some(*e) == plan.effort.as_deref());
+        }
+        if !self.touched.model {
+            self.model = plan.model;
+        }
+        self.persona = plan.persona;
+        self.context = plan.context;
+        self.file_cursor = self.file_cursor.min(self.rows().len().saturating_sub(1));
+        self.prefilled = true;
+        self.plan = Plan::Ready {
+            profile: plan.profile,
+        };
+    }
+
+    /// Fills in the project's launch profile (mode, effort, model) and its `context.launch`
+    /// files until the plan arrives (which then replaces them); fields the user changed stay.
+    fn prefill(&mut self, app: &App) {
+        use super::settings::{setting, text};
+        let project = Some(self.project_id.as_str());
+        if !self.touched.mode
+            && let Some(mode) =
+                text(app, project, "agent.launch.permission_mode").and_then(|m| Mode::parse(&m))
+        {
+            self.mode = mode;
+        }
+        if !self.touched.effort {
+            let effort = text(app, project, "agent.launch.effort");
+            self.effort = EFFORTS
+                .iter()
+                .copied()
+                .find(|e| Some(*e) == effort.as_deref());
+        }
+        if !self.touched.model {
+            self.model = text(app, project, "agent.launch.model");
+        }
+        self.context = setting(app, project, "context.launch")
             .map(vett_api::SettingDto::files)
             .unwrap_or_default();
-        let mut files = context;
-        for f in std::mem::take(&mut self.files) {
-            if !files.contains(&f) {
-                files.push(f);
-            }
-        }
-        self.files = files;
         self.prefilled = true;
+    }
+
+    /// `d` on the Context row: an attached file is dropped; a resolved item is removed from
+    /// the selection (see [`who::remove_context`]) and the session resolved again.
+    fn remove_row(&mut self, app: &mut App) -> Vec<Effect> {
+        let items = self.context_items();
+        let index = self.file_cursor;
+        let effects = if index < items.len() {
+            if let Err(e) = who::remove_context(&mut self.who.selection, &items, index) {
+                app.info(e);
+                return Vec::new();
+            }
+            // Shown at once; the plan confirms it.
+            self.context.remove(index);
+            vec![self.request_plan()]
+        } else {
+            let path = self.rows().get(index).map(|r| r.path.clone());
+            if let Some(path) = path {
+                self.files.retain(|f| *f != path);
+            }
+            Vec::new()
+        };
+        self.file_cursor = self.file_cursor.min(self.rows().len().saturating_sub(1));
+        effects
     }
 }
 
@@ -264,25 +441,41 @@ pub fn on_settings(app: &mut App, scope: &str) {
     app.modal = Some(Modal::Launch(form));
 }
 
-/// The daemon's answer for the task's launch (profile, persona, context): applied to the
-/// form still open on that task.
+/// The daemon's answer to plan request `seq` for the task's launch (profile, persona,
+/// context): applied to the form still open on that task, if it is the latest request.
 pub fn on_plan(
     app: &mut App,
     task_id: &str,
+    seq: u64,
     result: Result<vett_api::TaskLaunchPlanDto, vett_api::ErrorBody>,
 ) {
     let Some(Modal::Launch(form)) = app.modal.as_mut() else {
         return;
     };
-    if form.task_id != task_id {
+    if form.task_id != task_id || form.plan_seq != seq {
         return;
     }
     match result {
         Ok(plan) => form.apply(plan),
-        Err(e) => app.error(format!(
-            "cannot resolve the launch profile: {}",
-            crate::msg::describe(&e)
-        )),
+        Err(e) => {
+            let error = crate::msg::describe(&e);
+            // Launching then uses the form's own values: no persona, the explicit context.
+            form.persona = None;
+            form.context.clone_from(&form.who.selection.context);
+            form.plan = Plan::Failed(error.clone());
+            app.error(format!("cannot resolve the launch profile: {error}"));
+        }
+    }
+}
+
+/// The project's profiles and personas arrived.
+pub fn on_catalog(
+    app: &mut App,
+    project: &str,
+    result: &Result<vett_api::SelectionCatalogDto, vett_api::ErrorBody>,
+) {
+    if let Some(Modal::Launch(form)) = app.modal.as_mut() {
+        form.who.on_catalog(project, result.clone());
     }
 }
 
@@ -302,10 +495,9 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     let worktree = form.worktree.clone();
     let mut effects = vec![
         Effect::ListFiles { worktree },
-        Effect::LaunchPlan {
-            task_id: form.task_id.clone(),
-            project: form.project.clone(),
-            mentions: refs::extract(&form.prompt),
+        form.request_plan(),
+        Effect::FetchSelection {
+            project: form.project_id.clone(),
         },
     ];
     if app.settings.cache.contains_key(&task.project_id) {
@@ -334,13 +526,14 @@ fn newline(key: KeyEvent) -> bool {
         || (key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
-fn plain(key: KeyEvent) -> bool {
+pub(crate) fn plain(key: KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// A key while the form is open.
 pub fn key(app: &mut App, mut form: Box<LaunchForm>, key: KeyEvent) -> Vec<Effect> {
+    let mut effects = Vec::new();
     match form.stage.clone() {
         Stage::Confirm => match key.code {
             KeyCode::Char('y' | 'Y') if form.mode.is_bypass() => {
@@ -348,13 +541,13 @@ pub fn key(app: &mut App, mut form: Box<LaunchForm>, key: KeyEvent) -> Vec<Effec
                     typed: String::new(),
                 };
             }
-            KeyCode::Char('y' | 'Y') | KeyCode::Enter => return launch(app, &form),
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => return launch(app, form),
             KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => form.stage = Stage::Edit,
             _ => {}
         },
         Stage::Bypass { mut typed } => match key.code {
             KeyCode::Esc => form.stage = Stage::Edit,
-            KeyCode::Enter if typed.trim() == "yes" => return launch(app, &form),
+            KeyCode::Enter if typed.trim() == "yes" => return launch(app, form),
             KeyCode::Enter => {
                 app.error("type yes to launch with bypassPermissions, or esc to go back");
                 form.stage = Stage::Bypass { typed };
@@ -370,65 +563,106 @@ pub fn key(app: &mut App, mut form: Box<LaunchForm>, key: KeyEvent) -> Vec<Effec
             _ => form.stage = Stage::Bypass { typed },
         },
         Stage::Edit if form.picker.is_some() => picker_key(&mut form, key),
-        Stage::Edit => {
-            if !edit_key(app, &mut form, key) {
-                return Vec::new();
-            }
-        }
+        Stage::Edit if form.who.picker.is_some() => match form.who.picker_key(key) {
+            PickerKey::Changed => effects.push(form.request_plan()),
+            PickerKey::Refused(e) => app.error(e),
+            PickerKey::Stay | PickerKey::Closed => {}
+        },
+        Stage::Edit if form.model_edit.is_some() => model_key(&mut form, key),
+        Stage::Edit => match edit_key(app, &mut form, key) {
+            Some(fx) => effects = fx,
+            None => return Vec::new(),
+        },
     }
     app.modal = Some(Modal::Launch(form));
-    Vec::new()
+    effects
 }
 
-/// A key in the form itself; `false` when it closed the form.
-fn edit_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> bool {
+/// `m` on the Who row: typing the model; `enter` sets it (empty: claude's default).
+fn model_key(form: &mut LaunchForm, key: KeyEvent) {
+    let Some(typed) = form.model_edit.as_mut() else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => form.model_edit = None,
+        KeyCode::Enter => {
+            let model = typed.trim().to_string();
+            form.model = (!model.is_empty()).then_some(model);
+            form.touched.model = true;
+            form.model_edit = None;
+        }
+        KeyCode::Backspace => {
+            typed.pop();
+        }
+        KeyCode::Char(c) if plain(key) => typed.push(c),
+        _ => {}
+    }
+}
+
+/// A key in the form itself; `None` when it closed the form.
+fn edit_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> Option<Vec<Effect>> {
     let popup = form.suggestions().len();
     if newline(key) {
         if form.focus == Field::Prompt {
             form.type_char('\n');
         }
-        return true;
+        return Some(Vec::new());
     }
     if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        if form.entries.is_some() {
-            form.picker = Some(FilePicker::default());
-        } else {
-            app.info("still listing the worktree's files…");
-        }
-        return true;
+        open_picker(app, form);
+        return Some(Vec::new());
     }
     match key.code {
         KeyCode::Esc if popup > 0 => form.ac_dismissed = true,
-        KeyCode::Esc => return false,
+        KeyCode::Esc => return None,
         KeyCode::Tab | KeyCode::Enter if popup > 0 => form.complete(form.ac_cursor),
         KeyCode::Down if popup > 0 => form.ac_cursor = (form.ac_cursor + 1) % popup,
         KeyCode::Up if popup > 0 => form.ac_cursor = (form.ac_cursor + popup - 1) % popup,
-        KeyCode::Enter => form.stage = Stage::Confirm,
+        KeyCode::Enter if form.focus == Field::Who => {
+            if let Err(e) = form.who.open() {
+                app.info(e);
+            }
+        }
+        KeyCode::Enter => match &form.plan {
+            Plan::Pending => app.info("wait: the launch profile is being resolved…"),
+            Plan::Ready { .. } | Plan::Failed(_) => form.stage = Stage::Confirm,
+        },
         KeyCode::Tab => form.focus = form.focus.step(1),
         KeyCode::BackTab => form.focus = form.focus.step(-1),
-        _ => field_key(form, key),
+        _ => return Some(field_key(app, form, key)),
     }
-    true
+    Some(Vec::new())
 }
 
-fn field_key(form: &mut LaunchForm, key: KeyEvent) {
+fn open_picker(app: &mut App, form: &mut LaunchForm) {
+    if form.entries.is_some() {
+        form.picker = Some(FilePicker::default());
+    } else {
+        app.info("still listing the worktree's files…");
+    }
+}
+
+fn field_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> Vec<Effect> {
+    let rows = form.rows().len();
     match (form.focus, key.code) {
         (Field::Prompt, KeyCode::Backspace) => {
             form.prompt.pop();
             form.ac_dismissed = false;
         }
         (Field::Prompt, KeyCode::Char(c)) if plain(key) => form.type_char(c),
-        (Field::Files, KeyCode::Down | KeyCode::Char('j')) if !form.files.is_empty() => {
-            form.file_cursor = (form.file_cursor + 1).min(form.files.len() - 1);
+        (Field::Who, KeyCode::Char('m')) => {
+            form.model_edit = Some(form.model.clone().unwrap_or_default());
+        }
+        (Field::Who, KeyCode::Char('e')) => form.cycle_effort(1),
+        (Field::Files, KeyCode::Char('a')) => open_picker(app, form),
+        (Field::Files, KeyCode::Down | KeyCode::Char('j')) if rows > 0 => {
+            form.file_cursor = (form.file_cursor + 1).min(rows - 1);
         }
         (Field::Files, KeyCode::Up | KeyCode::Char('k')) => {
             form.file_cursor = form.file_cursor.saturating_sub(1);
         }
         (Field::Files, KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('d' | 'x')) => {
-            if form.file_cursor < form.files.len() {
-                form.files.remove(form.file_cursor);
-                form.file_cursor = form.file_cursor.min(form.files.len().saturating_sub(1));
-            }
+            return form.remove_row(app);
         }
         (Field::Mode, KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j' | ' ')) => {
             form.cycle_mode(1);
@@ -444,6 +678,7 @@ fn field_key(form: &mut LaunchForm, key: KeyEvent) {
         }
         _ => {}
     }
+    Vec::new()
 }
 
 fn picker_key(form: &mut LaunchForm, key: KeyEvent) {
@@ -451,43 +686,21 @@ fn picker_key(form: &mut LaunchForm, key: KeyEvent) {
     let Some(picker) = form.picker.as_mut() else {
         return;
     };
-    match key.code {
-        KeyCode::Esc => form.picker = None,
-        KeyCode::Enter => {
-            let mut chosen = picker.checked.clone();
-            if chosen.is_empty()
-                && let Some(row) = rows.get(picker.cursor)
-            {
-                chosen.push(row.clone());
-            }
-            form.picker = None;
-            for path in chosen {
-                form.attach(path);
-            }
-            form.focus = Field::Files;
-        }
-        KeyCode::Down if !rows.is_empty() => {
-            picker.cursor = (picker.cursor + 1).min(rows.len() - 1);
-        }
-        KeyCode::Up => picker.cursor = picker.cursor.saturating_sub(1),
-        KeyCode::Char(' ') => {
-            if let Some(row) = rows.get(picker.cursor) {
-                toggle(&mut picker.checked, row);
-            }
-        }
-        KeyCode::Backspace => {
-            picker.query.pop();
-            picker.cursor = 0;
-        }
-        KeyCode::Char(c) if plain(key) => {
-            picker.query.push(c);
-            picker.cursor = 0;
-        }
-        _ => {}
+    let (done, chosen) = picker.key(&rows, key);
+    if !done {
+        return;
+    }
+    let enter = key.code == KeyCode::Enter;
+    form.picker = None;
+    for path in chosen {
+        form.attach(path);
+    }
+    if enter {
+        form.focus = Field::Files;
     }
 }
 
-fn toggle(checked: &mut Vec<String>, row: &str) {
+pub(crate) fn toggle(checked: &mut Vec<String>, row: &str) {
     if let Some(i) = checked.iter().position(|c| c == row) {
         checked.remove(i);
     } else {
@@ -496,7 +709,7 @@ fn toggle(checked: &mut Vec<String>, row: &str) {
 }
 
 /// A click on option `index` of the open form: an `@` suggestion is inserted; a picker row
-/// is checked or unchecked.
+/// is checked or unchecked; a Who entry is highlighted.
 pub fn click_option(form: &mut LaunchForm, index: usize) {
     if form.picker.is_some() {
         let row = form.picker_rows().get(index).map(|s| (*s).to_string());
@@ -504,6 +717,8 @@ pub fn click_option(form: &mut LaunchForm, index: usize) {
             picker.cursor = index;
             toggle(&mut picker.checked, &row);
         }
+    } else if form.who.picker.is_some() {
+        form.who.picker = Some(index);
     } else {
         form.complete(index);
     }
@@ -511,6 +726,10 @@ pub fn click_option(form: &mut LaunchForm, index: usize) {
 
 /// The wheel over the open form moves the popup's or picker's highlight.
 pub fn wheel(form: &mut LaunchForm, down: bool) {
+    if form.who.picker.is_some() {
+        form.who.wheel(down);
+        return;
+    }
     let len = if form.picker.is_some() {
         form.picker_rows().len()
     } else {
@@ -530,7 +749,15 @@ pub fn wheel(form: &mut LaunchForm, down: bool) {
     };
 }
 
-fn launch(app: &mut App, form: &LaunchForm) -> Vec<Effect> {
+fn launch(app: &mut App, form: Box<LaunchForm>) -> Vec<Effect> {
+    // Never with a plan still being resolved (it could change the mode or the persona).
+    if form.plan == Plan::Pending {
+        app.info("wait: the launch profile is being resolved…");
+        let mut form = form;
+        form.stage = Stage::Edit;
+        app.modal = Some(Modal::Launch(form));
+        return Vec::new();
+    }
     app.modal = None;
     app.info(format!(
         "opening claude ({}) for {}…",
@@ -554,13 +781,18 @@ fn mode_style(mode: Mode) -> Style {
 pub fn render(form: &LaunchForm, frame: &mut Frame) -> ModalHit {
     let screen = frame.area();
     let width = screen.width.saturating_sub(4).clamp(30, 96);
-    let height = screen.height.saturating_sub(2).clamp(10, 26);
+    let height = screen.height.saturating_sub(2).clamp(12, 28);
     let area = centered(screen, width, height);
     frame.render_widget(Clear, area);
     let buttons = if form.picker.is_some() {
         vec![
             Button::new("space", "toggle", KeyCode::Char(' '), Style::new().cyan()),
             Button::new("enter", "attach", KeyCode::Enter, Style::new().green()),
+            Button::new("esc", "back", KeyCode::Esc, Style::new().red()),
+        ]
+    } else if form.who.picker.is_some() {
+        vec![
+            Button::new("enter", "pick", KeyCode::Enter, Style::new().green()),
             Button::new("esc", "back", KeyCode::Esc, Style::new().red()),
         ]
     } else {
@@ -589,6 +821,8 @@ pub fn render(form: &LaunchForm, frame: &mut Frame) -> ModalHit {
     };
     if form.picker.is_some() {
         hit.options = render_picker(form, frame, inner);
+    } else if form.who.picker.is_some() {
+        hit.options = who::render_picker(&form.who, frame, inner);
     } else {
         hit.options = render_fields(form, frame, inner);
     }
@@ -625,9 +859,19 @@ fn prompt_lines(prompt: &str, width: usize, focused: bool) -> Vec<String> {
 }
 
 fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect, usize)> {
-    let [help, prompt_area, files_area, mode_area, effort_area] = Layout::vertical([
+    let [
+        help,
+        prompt_area,
+        who_area,
+        files_area,
+        mode_area,
+        effort_area,
+        preview_area,
+    ] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -653,19 +897,27 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
     let last_y = pinner.y + u16::try_from(shown.len()).unwrap_or(0);
     frame.render_widget(Paragraph::new(shown).block(pblock), prompt_area);
 
-    let mut spans = vec![label("files", form.focus == Field::Files)];
-    if form.files.is_empty() {
-        spans.push(Span::from("none (ctrl-f to pick, or type @ in the prompt)").dim());
+    let who_focused = form.focus == Field::Who;
+    let mut spans = vec![label("who", who_focused)];
+    if let Some(typed) = &form.model_edit {
+        spans.push(Span::from("model: ").dim());
+        spans.push(Span::from(format!("{typed}▏")).yellow());
+        spans.push(Span::from("  (enter sets, empty: default · esc)").dim());
+    } else {
+        spans.push(Span::from(format!("‹ {} ›", form.who.label())).cyan());
+        if who_focused {
+            spans.push(Span::from("  enter: pick · m: model · e: effort").dim());
+        }
     }
-    for (i, f) in form.files.iter().enumerate() {
-        let s = Span::from(refs::mention(f));
-        spans.push(if form.focus == Field::Files && i == form.file_cursor {
-            s.reversed()
-        } else {
-            s
-        });
-        spans.push(Span::from(" "));
-    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), who_area);
+
+    let files_focused = form.focus == Field::Files;
+    let mut spans = vec![label("context", files_focused)];
+    spans.extend(who::context_spans(
+        &form.rows(),
+        form.file_cursor,
+        files_focused,
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)), files_area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -687,7 +939,29 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         ])),
         effort_area,
     );
+    frame.render_widget(Paragraph::new(preview(form)), preview_area);
     render_popup(form, frame, pinner, last_y)
+}
+
+/// The preview line: what the daemon resolved, or that it is resolving, or why it failed.
+fn preview(form: &LaunchForm) -> Line<'static> {
+    match &form.plan {
+        Plan::Pending => Line::from("→ resolving the launch profile…".dim()),
+        Plan::Failed(e) => Line::from(format!("→ persona: unavailable ({e})").red()),
+        Plan::Ready { profile } => Line::from(
+            format!(
+                "→ profile {} · persona {} · {} context file(s)",
+                profile.as_deref().unwrap_or("none"),
+                if form.persona.is_some() {
+                    "yes"
+                } else {
+                    "none"
+                },
+                form.context.len()
+            )
+            .dim(),
+        ),
+    }
 }
 
 /// The `@` suggestions under the prompt's last line.
@@ -781,10 +1055,11 @@ fn small_box(
 }
 
 fn render_confirm(form: &LaunchForm, frame: &mut Frame, outer: Rect) -> ModalHit {
-    let files = if form.files.is_empty() {
+    let spec = form.spec();
+    let files = if spec.files.is_empty() {
         "none".to_string()
     } else {
-        form.files
+        spec.files
             .iter()
             .map(|f| refs::mention(f))
             .collect::<Vec<_>>()
@@ -808,6 +1083,25 @@ fn render_confirm(form: &LaunchForm, frame: &mut Frame, outer: Rect) -> ModalHit
         )),
         Line::from(format!("  files {files}")),
     ];
+    let mut lines = lines;
+    match &form.plan {
+        Plan::Failed(e) => {
+            lines.push(Line::from(
+                format!("  persona: unavailable ({e})").red().bold(),
+            ));
+            lines.push(Line::from(
+                "  launching with the form's own values, without the profile's persona".red(),
+            ));
+        }
+        _ => lines.push(Line::from(format!(
+            "  persona {}",
+            if form.persona.is_some() {
+                "yes"
+            } else {
+                "none"
+            }
+        ))),
+    }
     let border = if form.mode.is_bypass() {
         Style::new().red()
     } else {
@@ -851,7 +1145,7 @@ fn render_bypass(typed: &str, frame: &mut Frame, outer: Rect) -> ModalHit {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, LaunchForm, Stage};
+    use super::{Field, LaunchForm, Plan, Stage};
     use crate::app::Modal;
     use crate::app::update;
     use crate::effect::{Effect, LaunchSpec};
@@ -882,7 +1176,31 @@ mod tests {
                 entries: entries(),
             },
         );
+        update(
+            &mut app,
+            plan(vett_api::TaskLaunchPlanDto {
+                profile: None,
+                mode: "default".into(),
+                effort: None,
+                model: None,
+                persona: None,
+                context: Vec::new(),
+            }),
+        );
         app
+    }
+
+    /// The answer to the form's latest plan request.
+    fn plan(dto: vett_api::TaskLaunchPlanDto) -> Msg {
+        plan_result(Ok(dto))
+    }
+
+    fn plan_result(result: Result<vett_api::TaskLaunchPlanDto, vett_api::ErrorBody>) -> Msg {
+        Msg::LaunchPlan {
+            task_id: "task-fix-login".into(),
+            seq: 1,
+            result,
+        }
     }
 
     fn form(app: &crate::app::App) -> &LaunchForm {
@@ -956,6 +1274,8 @@ mod tests {
                 task_id: "task-fix-login".into(),
                 project: "vett".into(),
                 mentions: Vec::new(),
+                seq: 1,
+                selection: vett_api::SelectionRequestDto::default(),
             }),
             "{fx:?}"
         );
@@ -963,6 +1283,7 @@ mod tests {
             &mut app,
             Msg::LaunchPlan {
                 task_id: "task-fix-login".into(),
+                seq: 1,
                 result: Ok(vett_api::TaskLaunchPlanDto {
                     profile: Some("fast".into()),
                     mode: "bypassPermissions".into(),
@@ -1160,6 +1481,84 @@ mod tests {
         update(&mut app, key('5'));
         update(&mut app, key('l'));
         app
+    }
+
+    #[test]
+    fn launching_waits_for_the_plan_and_a_failed_plan_is_shown_and_confirmed() {
+        let mut app = app_with_form_unlisted();
+        type_text(&mut app, "go");
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(form(&app).stage, Stage::Edit, "no confirm while resolving");
+        assert!(app.status.as_ref().unwrap().text.contains("wait"));
+        // An answer to an older request is ignored.
+        update(
+            &mut app,
+            Msg::LaunchPlan {
+                task_id: "task-fix-login".into(),
+                seq: 0,
+                result: Ok(vett_api::TaskLaunchPlanDto {
+                    profile: None,
+                    mode: "bypassPermissions".into(),
+                    effort: None,
+                    model: None,
+                    persona: Some("old".into()),
+                    context: Vec::new(),
+                }),
+            },
+        );
+        assert_eq!(form(&app).plan, Plan::Pending);
+        assert_eq!(form(&app).mode, Mode::Default);
+
+        update(
+            &mut app,
+            plan_result(Err(vett_api::ErrorBody::new(
+                vett_api::ErrorCode::NotFound,
+                "persona terse not found",
+            ))),
+        );
+        assert!(render(&app, 120, 30).contains("persona: unavailable"));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(form(&app).stage, Stage::Confirm);
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("persona: unavailable (persona terse not found)"),
+            "{screen}"
+        );
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::Launch(s) if s.persona.is_none() && s.mode == Mode::Default
+            )),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_arriving_late_keeps_the_fields_the_user_changed() {
+        let mut app = app_with_form_unlisted();
+        update(&mut app, code(KeyCode::BackTab));
+        update(&mut app, code(KeyCode::BackTab));
+        assert_eq!(form(&app).focus, Field::Mode);
+        update(&mut app, code(KeyCode::Right));
+        assert_eq!(form(&app).mode, Mode::AcceptEdits);
+        update(
+            &mut app,
+            plan(vett_api::TaskLaunchPlanDto {
+                profile: Some("fast".into()),
+                mode: "bypassPermissions".into(),
+                effort: Some("low".into()),
+                model: Some("haiku".into()),
+                persona: Some("Be terse.".into()),
+                context: vec!["docs/arch.md".into()],
+            }),
+        );
+        let f = form(&app);
+        assert_eq!(f.mode, Mode::AcceptEdits, "the user's mode stays");
+        assert_eq!(f.effort, Some("low"), "untouched: from the plan");
+        assert_eq!(f.model.as_deref(), Some("haiku"));
+        assert_eq!(f.persona.as_deref(), Some("Be terse."));
+        assert_eq!(f.context, ["docs/arch.md"]);
     }
 
     #[test]

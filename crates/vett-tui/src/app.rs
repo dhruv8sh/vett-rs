@@ -16,7 +16,8 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
-    self, author, builds, item_edit, launch, milestones, new_task, prs, reviews, settings, tasks,
+    self, author, builds, item_edit, launch, milestones, new_task, prs, review_start, reviews,
+    settings, tasks,
 };
 use crate::widgets::{
     ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
@@ -135,6 +136,8 @@ pub enum Action {
         effort: String,
         model: Option<String>,
         priority: Option<String>,
+        /// The profile, persona and context (`model` and `effort` unset).
+        selection: vett_api::SelectionRequestDto,
     },
     CancelReview {
         id: String,
@@ -229,6 +232,8 @@ pub enum Modal {
     },
     /// The launch form of a task (`l` in Tasks).
     Launch(Box<launch::LaunchForm>),
+    /// The review start dialog (`s` in Reviews).
+    ReviewStart(Box<crate::views::review_start::ReviewStartForm>),
     /// The new task form (`n` in Tasks).
     NewTask(new_task::NewTaskForm),
     /// A pull request or issue being written (`p` in Tasks, `I`, `i` in a review draft).
@@ -402,6 +407,19 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
     effects
 }
 
+/// The event stream connected or dropped.
+fn on_connection(app: &mut App, connection: Connection) {
+    let was_down = matches!(app.connection, Connection::Disconnected { .. });
+    if connection == Connection::Connected && was_down {
+        // Events were missed while disconnected.
+        for r in Resource::ALL {
+            app.refresh.mark_dirty(r);
+        }
+        app.info("daemon reconnected");
+    }
+    app.connection = connection;
+}
+
 fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Key(key) => on_key(app, key),
@@ -417,15 +435,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Connection(connection) => {
-            let was_down = matches!(app.connection, Connection::Disconnected { .. });
-            if connection == Connection::Connected && was_down {
-                // Events were missed while disconnected.
-                for r in Resource::ALL {
-                    app.refresh.mark_dirty(r);
-                }
-                app.info("daemon reconnected");
-            }
-            app.connection = connection;
+            on_connection(app, connection);
             Vec::new()
         }
         Msg::Loaded(loaded) => {
@@ -480,6 +490,8 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         }
         msg @ (Msg::Files { .. }
         | Msg::LaunchPlan { .. }
+        | Msg::Selection { .. }
+        | Msg::SelectionResolved { .. }
         | Msg::Settings { .. }
         | Msg::SettingSaved { .. }
         | Msg::Projects(_)) => handle_settings(app, msg),
@@ -508,12 +520,26 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
 /// File listings and the settings effects' answers.
 fn handle_settings(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
-        Msg::LaunchPlan { task_id, result } => {
-            launch::on_plan(app, &task_id, result);
+        Msg::LaunchPlan {
+            task_id,
+            seq,
+            result,
+        } => {
+            launch::on_plan(app, &task_id, seq, result);
+            Vec::new()
+        }
+        Msg::Selection { project, result } => {
+            launch::on_catalog(app, &project, &result);
+            review_start::on_catalog(app, &project, result);
+            Vec::new()
+        }
+        Msg::SelectionResolved { seq, result } => {
+            review_start::on_resolved(app, seq, result);
             Vec::new()
         }
         Msg::Files { worktree, entries } => {
             settings::on_files(app, &worktree, entries.clone());
+            review_start::on_files(app, &worktree, entries.clone());
             launch::on_files(app, &worktree, entries);
             Vec::new()
         }
@@ -768,6 +794,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         },
         Modal::LabelPicker { item, picker } => item_edit::label_picker_key(app, item, picker, key),
         Modal::Launch(form) => launch::key(app, form, key),
+        Modal::ReviewStart(form) => review_start::key(app, form, key),
         Modal::NewTask(form) => new_task::key(app, form, key),
         Modal::Author(form) => author::key(app, form, key),
         Modal::Notice(mut notice) => {
@@ -836,6 +863,7 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
                 Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
                 Some(Modal::LabelPicker { picker, .. }) => picker.click(i),
                 Some(Modal::Launch(form)) => launch::click_option(form, i),
+                Some(Modal::ReviewStart(form)) => review_start::click_option(form, i),
                 _ => {}
             }
             Vec::new()
@@ -893,6 +921,7 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
             Some(Modal::LabelPicker { picker, .. }) => picker.nav(nav),
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
+            Some(Modal::ReviewStart(form)) => review_start::wheel(form, !up),
             Some(Modal::NewTask(_) | Modal::Author(_)) | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
@@ -915,7 +944,8 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             effort,
             model,
             priority,
-        } => reviews::plan_start(app, prs, effort, model, priority),
+            selection,
+        } => reviews::plan_start(app, prs, effort, model, priority, selection),
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
         Action::RememberGuide { project, choice } => {
             let mut effects = vec![Effect::RememberGuide { project, choice }];

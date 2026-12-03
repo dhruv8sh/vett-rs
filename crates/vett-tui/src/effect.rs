@@ -30,6 +30,9 @@ pub enum Effect {
         guides: BTreeMap<String, GuideSelectionDto>,
         /// Past `cost.daily_cap_usd` (the user confirmed after a refusal).
         force_over_cap: bool,
+        /// The profile, persona and context chosen in the start dialog (its `model` and
+        /// `effort` are left unset: the fields above carry them).
+        selection: vett_api::SelectionRequestDto,
     },
     /// The review guides of each project (by id); answered with one `Msg::ReviewGuides`.
     FetchReviewGuides { projects: Vec<String> },
@@ -151,6 +154,21 @@ pub enum Effect {
         project: String,
         /// The `@` references of the prompt so far.
         mentions: Vec<String>,
+        /// The form's request number: only the answer to the latest one is applied.
+        seq: u64,
+        /// The Who row's profile or persona, and the Context row's explicit context.
+        selection: vett_api::SelectionRequestDto,
+    },
+    /// The profiles and personas of `project` (id), for a start dialog's Who row; answered
+    /// with `Msg::Selection`.
+    FetchSelection { project: String },
+    /// What `selection` resolves to for work of `kind` in `project` (the preview line of a
+    /// start dialog); answered with `Msg::SelectionResolved` carrying `seq`.
+    ResolveSelection {
+        seq: u64,
+        project: String,
+        kind: String,
+        selection: vett_api::SelectionRequestDto,
     },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.
     Author {
