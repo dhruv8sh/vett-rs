@@ -332,10 +332,14 @@ mod tests {
         };
         let p = plan(&r, &t, &dir.path().join("launchers"));
         // Another test thread forking while the fake was open for writing leaves its child
-        // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly.
+        // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly. The failed
+        // attempt already wrote the launcher script, which spawn creates exclusively, so remove it.
         for attempt in 0.. {
             match spawn(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
+                    if let Some(s) = &p.script {
+                        let _ = std::fs::remove_file(&s.path);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 other => {
