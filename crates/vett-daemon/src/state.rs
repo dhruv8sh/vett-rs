@@ -175,7 +175,6 @@ fn keep_awake_service(
     ))
 }
 
-/// The event bus, the newest published sequence number, and the log that publishes on it.
 /// The services over the forge's issues, pull requests, milestones, labels and projects.
 fn forge_services(
     ports: &Ports,
@@ -221,6 +220,7 @@ fn remote_hosts(
     Ok(remotes)
 }
 
+/// The event bus, the newest published sequence number, and the log that publishes on it.
 fn event_log(ports: &Ports) -> (broadcast::Sender<Event>, Arc<AtomicU64>, Arc<EventLog>) {
     let (bus, _) = broadcast::channel(1024);
     let last_seq = Arc::new(AtomicU64::new(0));

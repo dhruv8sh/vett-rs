@@ -316,6 +316,7 @@ struct ForgeData {
     snapshots: HashMap<(RepoSlug, u64), ProjectSnapshot>,
     snapshot_calls: usize,
     fail_views: HashMap<RepoSlug, PortError>,
+    fail_board_views: HashMap<(RepoSlug, u64), PortError>,
     prs: Vec<PullRequest>,
     issues: Vec<Issue>,
     failures: HashMap<RepoSlug, PortError>,
@@ -564,6 +565,14 @@ impl FakeForge {
     /// `project_views` and `project_snapshot` of `repo` fail with `e`.
     pub fn fail_views(&self, repo: &str, e: PortError) {
         self.0.lock().unwrap().fail_views.insert(slug(repo), e);
+    }
+    /// `project_views` of project `board` of `repo` fails with `e`.
+    pub fn fail_board_views(&self, repo: &str, board: u64, e: PortError) {
+        self.0
+            .lock()
+            .unwrap()
+            .fail_board_views
+            .insert((slug(repo), board), e);
     }
 }
 
@@ -1024,6 +1033,9 @@ impl Forge for FakeForge {
             return Err(err.clone());
         }
         let number = resolve_project(&data, repo, board)?;
+        if let Some(err) = data.fail_board_views.get(&(repo.clone(), number)) {
+            return Err(err.clone());
+        }
         Ok(data
             .views
             .get(&(repo.clone(), number))

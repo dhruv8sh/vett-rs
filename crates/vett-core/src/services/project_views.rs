@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::join_all;
 
 use crate::Timestamp;
-use crate::error::{CoreError, CoreResult, PortError};
+use crate::error::{CoreError, CoreResult};
 use crate::forge::{BoardRef, BoardStatus};
 use crate::ports::{Clock, Forge, Store};
 use crate::project::RepoSlug;
@@ -97,44 +97,54 @@ impl ProjectViewsService {
             items: Vec::new(),
             warnings: Vec::new(),
         };
-        for (repo, result) in repos.iter().zip(results) {
-            match result {
-                Ok(found) => listing.items.extend(found),
-                Err(error) => listing.warnings.push(RepoWarning {
-                    repo: repo.clone(),
-                    error,
-                    board: true,
-                }),
-            }
+        for (items, warnings) in results {
+            listing.items.extend(items);
+            listing.warnings.extend(warnings);
         }
         Ok(listing)
     }
 
-    async fn repo_views(&self, repo: &RepoSlug) -> Result<Vec<BoardViews>, PortError> {
+    /// The boards of `repo` with their table views; one board warning per board (or for
+    /// the repo, when its boards cannot be listed) that fails.
+    async fn repo_views(&self, repo: &RepoSlug) -> (Vec<BoardViews>, Vec<RepoWarning>) {
+        let warning = |error| RepoWarning {
+            repo: repo.clone(),
+            error,
+            board: true,
+        };
         let boards = match self.prefs.get(repo) {
-            Some(pref) => {
-                let info = self.forge.board(repo, pref).await?;
-                vec![(info.number, info.title)]
-            }
-            None => self.forge.linked_boards(repo).await?,
+            Some(pref) => self
+                .forge
+                .board(repo, pref)
+                .await
+                .map(|info| vec![(info.number, info.title)]),
+            None => self.forge.linked_boards(repo).await,
+        };
+        let boards = match boards {
+            Ok(b) => b,
+            Err(e) => return (Vec::new(), vec![warning(e)]),
         };
         let mut out = Vec::new();
+        let mut warnings = Vec::new();
         for (number, title) in boards {
-            let views = self
+            match self
                 .forge
                 .project_views(repo, &BoardRef::Number(number))
-                .await?
-                .into_iter()
-                .filter(|v| v.layout == ViewLayout::Table)
-                .collect();
-            out.push(BoardViews {
-                repo: repo.clone(),
-                board: number,
-                title,
-                views,
-            });
+                .await
+            {
+                Ok(views) => out.push(BoardViews {
+                    repo: repo.clone(),
+                    board: number,
+                    title,
+                    views: views
+                        .into_iter()
+                        .filter(|v| v.layout == ViewLayout::Table)
+                        .collect(),
+                }),
+                Err(e) => warnings.push(warning(e)),
+            }
         }
-        Ok(out)
+        (out, warnings)
     }
 
     /// The issues of view `view` of project `board`, filtered and sorted as the view says.

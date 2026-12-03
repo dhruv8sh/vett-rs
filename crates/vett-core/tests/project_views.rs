@@ -150,6 +150,28 @@ async fn view_failure_is_a_board_warning() {
 }
 
 #[tokio::test]
+async fn one_failing_board_leaves_the_others() {
+    let w = world().await;
+    w.forge.link_board("acme/widget", 3, "A");
+    w.forge.link_board("acme/widget", 4, "B");
+    w.forge.add_views(
+        "acme/widget",
+        4,
+        vec![view(1, "b", ViewLayout::Table, None)],
+    );
+    w.forge.fail_board_views(
+        "acme/widget",
+        3,
+        PortError::new(PortErrorKind::Unavailable, "down"),
+    );
+    let listing = w.service.views(Scope::All).await.unwrap();
+    assert_eq!(listing.items.len(), 1);
+    assert_eq!(listing.items[0].board, 4);
+    assert_eq!(listing.warnings.len(), 1);
+    assert!(listing.warnings[0].board);
+}
+
+#[tokio::test]
 async fn view_items_filters_sorts_and_maps() {
     let w = world().await;
     let mut one = issue(1, &["bug"]);
