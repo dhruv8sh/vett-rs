@@ -67,6 +67,9 @@ async fn every_setting_resolves_system_then_global_then_project_and_says_where_f
         h.guides.add(ROOT, &format!("docs/{n}.md"), "text");
     }
     for def in SETTINGS {
+        if def.key == "explain.max_concurrent" {
+            continue; // global only; see explain_max_concurrent_is_global_only
+        }
         // System default, in both scopes.
         for scope in [Scope::Global, h.project()] {
             let r = h.settings.get(scope, def.key).await.unwrap();
@@ -433,4 +436,115 @@ async fn keep_awake_is_a_toggle_that_defaults_to_while_busy() {
             .await,
         Err(CoreError::Invalid { .. })
     ));
+}
+
+#[tokio::test]
+async fn setting_profile_review_clears_persona_review_at_the_same_scope() {
+    let h = harness(&[]).await;
+    let svc = &h.settings;
+    let scope = h.project();
+    svc.set(scope, "persona.review", json!(".vett/personas/strict.md"))
+        .await
+        .unwrap();
+    let r = svc
+        .set(scope, "profile.review", json!("strict"))
+        .await
+        .unwrap();
+    assert_eq!(r.cleared, Some("persona.review"));
+    assert_eq!(
+        svc.get(scope, "persona.review").await.unwrap().value,
+        json!("")
+    );
+    // Other scope untouched, and the reverse direction clears too.
+    svc.set(
+        Scope::Global,
+        "persona.review",
+        json!(".vett/prompts/review.md"),
+    )
+    .await
+    .unwrap();
+    let r = svc
+        .set(scope, "persona.review", json!(".vett/personas/strict.md"))
+        .await
+        .unwrap();
+    assert_eq!(r.cleared, Some("profile.review"));
+    assert_eq!(
+        svc.get(scope, "profile.review").await.unwrap().value,
+        json!("")
+    );
+    assert_eq!(
+        svc.get(Scope::Global, "persona.review")
+            .await
+            .unwrap()
+            .value,
+        json!(".vett/prompts/review.md")
+    );
+    // Nothing to clear: no report; an empty value clears nothing.
+    let r = svc
+        .set(Scope::Global, "profile.review", json!(""))
+        .await
+        .unwrap();
+    assert_eq!(r.cleared, None);
+    assert_eq!(
+        svc.get(Scope::Global, "persona.review")
+            .await
+            .unwrap()
+            .value,
+        json!(".vett/prompts/review.md")
+    );
+}
+
+#[test]
+fn new_keys_exist_with_defaults() {
+    for k in [
+        "profile.task",
+        "profile.review",
+        "profile.build",
+        "persona.review",
+        "agent.build.agent",
+        "agent.build.model",
+        "agent.build.effort",
+        "context.build",
+        "explain.max_concurrent",
+    ] {
+        assert!(settings::def(k).is_some(), "{k}");
+    }
+}
+
+#[tokio::test]
+async fn profile_names_are_validated() {
+    let h = harness(&[]).await;
+    assert!(
+        h.settings
+            .set(h.project(), "profile.task", json!("a/b"))
+            .await
+            .is_err()
+    );
+    h.settings
+        .set(h.project(), "profile.task", json!("fast-1"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn explain_max_concurrent_is_global_only() {
+    let h = harness(&[]).await;
+    assert!(matches!(
+        h.settings
+            .set(h.project(), "explain.max_concurrent", json!(2))
+            .await,
+        Err(CoreError::Invalid { .. })
+    ));
+    let r = h
+        .settings
+        .set(Scope::Global, "explain.max_concurrent", json!(4))
+        .await
+        .unwrap();
+    assert_eq!(r.value, json!(4));
+    assert!(
+        h.settings
+            .set(Scope::Global, "explain.max_concurrent", json!(17))
+            .await
+            .is_err()
+    );
 }

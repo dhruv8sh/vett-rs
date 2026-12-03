@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::ids::ProjectId;
 use crate::review::{ParseNameError, is_hidden_char};
+use crate::selection::ProfileName;
 
 /// Where a setting is stored: globally, or for one project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -192,13 +193,14 @@ pub struct SettingDef {
 }
 
 /// The actions that take context files.
-pub const CONTEXT_ACTIONS: [&str; 6] = [
+pub const CONTEXT_ACTIONS: [&str; 7] = [
     "review",
     "planning",
     "pr_create",
     "issue_create",
     "launch",
     "address_review",
+    "build",
 ];
 
 /// The agents vett can run. Only Claude Code today.
@@ -232,15 +234,18 @@ pub enum AgentClass {
     Launch,
     /// The base advisor and other small calls.
     Helper,
+    /// Building (implementing) work from a task.
+    Build,
 }
 
 impl AgentClass {
-    pub const ALL: [AgentClass; 5] = [
+    pub const ALL: [AgentClass; 6] = [
         Self::Review,
         Self::Planning,
         Self::PrIssue,
         Self::Launch,
         Self::Helper,
+        Self::Build,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -250,6 +255,7 @@ impl AgentClass {
             Self::PrIssue => "pr_issue",
             Self::Launch => "launch",
             Self::Helper => "helper",
+            Self::Build => "build",
         }
     }
 }
@@ -329,6 +335,7 @@ const PLANNING_PROFILE: [SettingDef; 3] = profile!("planning", EFFORTS_OR_DEFAUL
 const PR_ISSUE_PROFILE: [SettingDef; 3] = profile!("pr_issue", EFFORTS_OR_DEFAULT, "");
 const LAUNCH_PROFILE: [SettingDef; 3] = profile!("launch", EFFORTS_OR_DEFAULT, "");
 const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
+const BUILD_PROFILE: [SettingDef; 3] = profile!("build", EFFORTS, "medium");
 
 /// Every setting, in display order.
 pub const SETTINGS: &[SettingDef] = &[
@@ -356,6 +363,38 @@ pub const SETTINGS: &[SettingDef] = &[
         "context.address_review",
         "Files for addressing review comments (stored for a later version)",
     ),
+    files(
+        "context.build",
+        "Files given to the agent that builds a task (from your clone)",
+    ),
+    def!(
+        "profile.task",
+        Agents,
+        Kind::Text,
+        DefaultValue::Str(""),
+        "The profile used for task work when none is chosen; empty: none"
+    ),
+    def!(
+        "profile.review",
+        Agents,
+        Kind::Text,
+        DefaultValue::Str(""),
+        "The profile used for reviews when none is chosen; clears persona.review in the same scope"
+    ),
+    def!(
+        "profile.build",
+        Agents,
+        Kind::Text,
+        DefaultValue::Str(""),
+        "The profile used for building when none is chosen; empty: none"
+    ),
+    def!(
+        "persona.review",
+        Agents,
+        Kind::Text,
+        DefaultValue::Str(""),
+        "A persona file for reviews (relative path); clears profile.review in the same scope"
+    ),
     REVIEW_PROFILE[0],
     REVIEW_PROFILE[1],
     REVIEW_PROFILE[2],
@@ -378,6 +417,16 @@ pub const SETTINGS: &[SettingDef] = &[
     HELPER_PROFILE[0],
     HELPER_PROFILE[1],
     HELPER_PROFILE[2],
+    BUILD_PROFILE[0],
+    BUILD_PROFILE[1],
+    BUILD_PROFILE[2],
+    def!(
+        "explain.max_concurrent",
+        Agents,
+        Kind::Int { min: 1, max: 16 },
+        DefaultValue::Int(1),
+        "Most explanations that run at once (global only)"
+    ),
     def!(
         "apps.editor",
         Apps,
@@ -604,6 +653,13 @@ fn hidden(text: &str) -> bool {
 pub fn validate(def: &SettingDef, value: Value) -> Result<Value, String> {
     let value = coerce(def.kind, value)?;
     let key = def.key;
+    if key.starts_with("profile.")
+        && let Some(name) = value.as_str().filter(|s| !s.is_empty())
+    {
+        name.trim()
+            .parse::<ProfileName>()
+            .map_err(|e| format!("{key}: {e}"))?;
+    }
     match def.kind {
         Kind::Bool => match value {
             Value::Bool(_) => Ok(value),
@@ -734,6 +790,9 @@ pub struct Resolved {
     /// What unsetting it in the scope asked about would leave.
     pub inherited: Value,
     pub inherited_source: Source,
+    /// Set only by `SettingsService::set`: the setting that was cleared in the same scope
+    /// because it excludes the one just set.
+    pub cleared: Option<&'static str>,
 }
 
 /// The value of `def` in `scope`: project (only for a project scope), else global (stored,
@@ -764,6 +823,7 @@ pub fn resolve(def: &'static SettingDef, layers: &Layers, project_scope: bool) -
         from_config,
         inherited,
         inherited_source,
+        cleared: None,
     }
 }
 
