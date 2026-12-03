@@ -1,0 +1,409 @@
+[
+ {
+  "data": {
+   "organization": {
+    "projectV2": {
+     "number": 7,
+     "title": "Roadmap",
+     "fields": {
+      "nodes": [
+       {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Status",
+        "dataType": "SINGLE_SELECT",
+        "options": [
+         {
+          "name": "Todo"
+         },
+         {
+          "name": "In progress"
+         },
+         {
+          "name": "Done"
+         }
+        ]
+       },
+       {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Priority",
+        "dataType": "SINGLE_SELECT",
+        "options": [
+         {
+          "name": "P0"
+         },
+         {
+          "name": "P1"
+         }
+        ]
+       },
+       {
+        "__typename": "ProjectV2Field",
+        "name": "Estimate",
+        "dataType": "NUMBER"
+       },
+       {
+        "__typename": "ProjectV2IterationField",
+        "name": "Sprint",
+        "dataType": "ITERATION",
+        "configuration": {
+         "iterations": [
+          {
+           "id": "it2",
+           "title": "Sprint 2",
+           "startDate": "2026-12-01",
+           "duration": 14
+          }
+         ],
+         "completedIterations": [
+          {
+           "id": "it1",
+           "title": "Sprint 1",
+           "startDate": "2026-11-17",
+           "duration": 14
+          }
+         ]
+        }
+       },
+       {
+        "__typename": "ProjectV2Field",
+        "name": "Title",
+        "dataType": "TITLE"
+       }
+      ]
+     },
+     "items": {
+      "pageInfo": {
+       "hasNextPage": true,
+       "endCursor": "c1"
+      },
+      "nodes": [
+       {
+        "isArchived": false,
+        "fieldValues": {
+         "nodes": [
+          {
+           "__typename": "ProjectV2ItemFieldTextValue",
+           "text": "Fix login crash",
+           "field": {
+            "name": "Title"
+           }
+          },
+          {
+           "__typename": "ProjectV2ItemFieldSingleSelectValue",
+           "name": "In progress",
+           "color": "YELLOW",
+           "field": {
+            "name": "Status"
+           }
+          },
+          {
+           "__typename": "ProjectV2ItemFieldSingleSelectValue",
+           "name": "P1",
+           "color": "RED",
+           "field": {
+            "name": "Priority"
+           }
+          },
+          {
+           "__typename": "ProjectV2ItemFieldNumberValue",
+           "number": 3.0,
+           "field": {
+            "name": "Estimate"
+           }
+          },
+          {
+           "__typename": "ProjectV2ItemFieldIterationValue",
+           "title": "Sprint 2",
+           "iterationId": "it2",
+           "field": {
+            "name": "Sprint"
+           }
+          }
+         ]
+        },
+        "content": {
+         "__typename": "Issue",
+         "number": 12,
+         "title": "Fix login crash",
+         "url": "https://github.com/acme/widget/issues/12",
+         "state": "OPEN",
+         "stateReason": null,
+         "createdAt": "2026-11-01T10:00:00Z",
+         "updatedAt": "2026-11-20T10:00:00Z",
+         "closedAt": null,
+         "repository": {
+          "nameWithOwner": "acme/widget"
+         },
+         "author": {
+          "login": "bob"
+         },
+         "assignees": {
+          "nodes": [
+           {
+            "login": "ann"
+           }
+          ]
+         },
+         "labels": {
+          "nodes": [
+           {
+            "name": "bug"
+           }
+          ]
+         },
+         "milestone": {
+          "title": "v1.0"
+         },
+         "issueType": {
+          "name": "Bug"
+         },
+         "parent": {
+          "number": 5,
+          "repository": {
+           "nameWithOwner": "acme/widget"
+          }
+         },
+         "closedByPullRequestsReferences": {
+          "nodes": [
+           {
+            "number": 30,
+            "title": "Fix login crash",
+            "state": "OPEN",
+            "url": "https://github.com/acme/widget/pull/30",
+            "baseRefName": "main",
+            "author": {
+             "login": "ann"
+            }
+           }
+          ]
+         }
+        }
+       },
+       {
+        "isArchived": false,
+        "fieldValues": {
+         "nodes": [
+          {
+           "__typename": "ProjectV2ItemFieldSingleSelectValue",
+           "name": "In progress",
+           "color": "YELLOW",
+           "field": {
+            "name": "Status"
+           }
+          }
+         ]
+        },
+        "content": {
+         "__typename": "PullRequest",
+         "number": 30,
+         "title": "Fix login crash",
+         "url": "https://github.com/acme/widget/pull/30",
+         "state": "OPEN",
+         "isDraft": true,
+         "createdAt": "2026-11-21T10:00:00Z",
+         "updatedAt": "2026-11-22T10:00:00Z",
+         "closedAt": null,
+         "repository": {
+          "nameWithOwner": "acme/widget"
+         },
+         "author": {
+          "login": "ann"
+         },
+         "assignees": {
+          "nodes": [
+           {
+            "login": "ann"
+           }
+          ]
+         },
+         "labels": {
+          "nodes": []
+         },
+         "milestone": null
+        }
+       },
+       {
+        "isArchived": false,
+        "fieldValues": {
+         "nodes": [
+          {
+           "__typename": "ProjectV2ItemFieldSingleSelectValue",
+           "name": "Todo",
+           "color": "GRAY",
+           "field": {
+            "name": "Status"
+           }
+          }
+         ]
+        },
+        "content": {
+         "__typename": "DraftIssue",
+         "title": "Write release notes",
+         "createdAt": "2026-11-23T10:00:00Z",
+         "updatedAt": "2026-11-23T10:00:00Z",
+         "author": {
+          "login": "carol"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ {
+  "data": {
+   "organization": {
+    "projectV2": {
+     "number": 7,
+     "title": "Roadmap",
+     "fields": {
+      "nodes": [
+       {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Status",
+        "dataType": "SINGLE_SELECT",
+        "options": [
+         {
+          "name": "Todo"
+         },
+         {
+          "name": "In progress"
+         },
+         {
+          "name": "Done"
+         }
+        ]
+       },
+       {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Priority",
+        "dataType": "SINGLE_SELECT",
+        "options": [
+         {
+          "name": "P0"
+         },
+         {
+          "name": "P1"
+         }
+        ]
+       },
+       {
+        "__typename": "ProjectV2Field",
+        "name": "Estimate",
+        "dataType": "NUMBER"
+       },
+       {
+        "__typename": "ProjectV2IterationField",
+        "name": "Sprint",
+        "dataType": "ITERATION",
+        "configuration": {
+         "iterations": [
+          {
+           "id": "it2",
+           "title": "Sprint 2",
+           "startDate": "2026-12-01",
+           "duration": 14
+          }
+         ],
+         "completedIterations": [
+          {
+           "id": "it1",
+           "title": "Sprint 1",
+           "startDate": "2026-11-17",
+           "duration": 14
+          }
+         ]
+        }
+       },
+       {
+        "__typename": "ProjectV2Field",
+        "name": "Title",
+        "dataType": "TITLE"
+       }
+      ]
+     },
+     "items": {
+      "pageInfo": {
+       "hasNextPage": false,
+       "endCursor": "c2"
+      },
+      "nodes": [
+       {
+        "isArchived": false,
+        "fieldValues": {
+         "nodes": []
+        },
+        "content": {
+         "__typename": "Issue",
+         "number": 13,
+         "title": "Add dark mode",
+         "url": "https://github.com/acme/widget/issues/13",
+         "state": "OPEN",
+         "stateReason": null,
+         "createdAt": "2026-11-01T10:00:00Z",
+         "updatedAt": "2026-11-20T10:00:00Z",
+         "closedAt": null,
+         "repository": {
+          "nameWithOwner": "acme/widget"
+         },
+         "author": {
+          "login": "bob"
+         },
+         "assignees": {
+          "nodes": []
+         },
+         "labels": {
+          "nodes": []
+         },
+         "milestone": null,
+         "issueType": null,
+         "parent": null,
+         "closedByPullRequestsReferences": {
+          "nodes": []
+         }
+        }
+       },
+       {
+        "isArchived": true,
+        "fieldValues": {
+         "nodes": []
+        },
+        "content": {
+         "__typename": "Issue",
+         "number": 14,
+         "title": "Old idea",
+         "url": "https://github.com/acme/widget/issues/14",
+         "state": "CLOSED",
+         "stateReason": "NOT_PLANNED",
+         "createdAt": "2026-11-01T10:00:00Z",
+         "updatedAt": "2026-11-20T10:00:00Z",
+         "closedAt": "2026-11-02T10:00:00Z",
+         "repository": {
+          "nameWithOwner": "acme/widget"
+         },
+         "author": {
+          "login": "bob"
+         },
+         "assignees": {
+          "nodes": []
+         },
+         "labels": {
+          "nodes": []
+         },
+         "milestone": null,
+         "issueType": null,
+         "parent": null,
+         "closedByPullRequestsReferences": {
+          "nodes": []
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  }
+ }
+]

@@ -336,24 +336,34 @@ impl Forge for GhForge {
         Ok(())
     }
 
-    async fn linked_boards(&self, _repo: &RepoSlug) -> Result<Vec<(u64, String)>, PortError> {
-        Err(PortError::internal("not yet implemented"))
+    async fn linked_boards(&self, repo: &RepoSlug) -> Result<Vec<(u64, String)>, PortError> {
+        let json = self.gh(args::boards_args(repo)).await?;
+        parse::parse_linked_boards(&json)
     }
 
     async fn project_views(
         &self,
-        _repo: &RepoSlug,
-        _board: &BoardRef,
+        repo: &RepoSlug,
+        board: &BoardRef,
     ) -> Result<Vec<vett_core::project_view::ProjectView>, PortError> {
-        Err(PortError::internal("not yet implemented"))
+        let json = self.gh(args::project_views_args(repo)).await?;
+        parse::parse_project_views(&json, repo, board)
     }
 
     async fn project_snapshot(
         &self,
-        _repo: &RepoSlug,
-        _board: &BoardRef,
+        repo: &RepoSlug,
+        board: &BoardRef,
     ) -> Result<vett_core::project_view::ProjectSnapshot, PortError> {
-        Err(PortError::internal("not yet implemented"))
+        let detail = parse::parse_board(&self.gh(args::boards_args(repo)).await?, repo, board)?;
+        let json = self
+            .gh(args::project_snapshot_args(
+                &detail.info.owner,
+                detail.owner_is_org,
+                detail.info.number,
+            ))
+            .await?;
+        parse::parse_project_snapshot(&json)
     }
 }
 

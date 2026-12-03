@@ -11,6 +11,10 @@ use vett_core::forge::{
     Milestone, MilestoneState, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
+use vett_core::project_view::{
+    ContentKind, FieldDef, FieldKind, FieldValue, Iteration, ProjectEntry, ProjectSnapshot,
+    ProjectView, SortDirection, SortField, ViewLayout,
+};
 use vett_core::review::ReviewRequest;
 
 #[derive(Deserialize)]
@@ -719,6 +723,8 @@ pub struct BoardDetail {
     pub info: BoardInfo,
     /// The Status field's id and options (id, name), if the board has one.
     pub status_field: Option<(String, Vec<(String, String)>)>,
+    /// Whether the board's owner is an organization (else a user).
+    pub owner_is_org: bool,
 }
 
 #[derive(Deserialize)]
@@ -759,6 +765,8 @@ struct GqlBoard {
 
 #[derive(Deserialize)]
 struct GqlLogin {
+    #[serde(default, rename = "__typename")]
+    typename: Option<String>,
     #[serde(default)]
     login: Option<String>,
 }
@@ -794,14 +802,9 @@ pub fn parse_board(
         .filter_map(|p| p.projects_v2)
         .flat_map(|n| n.nodes)
         .flatten();
-    for b in nodes {
-        let hit = match board {
-            BoardRef::Number(n) => b.number == *n,
-            BoardRef::Title(t) => b.title.eq_ignore_ascii_case(t),
-        };
-        if !hit {
-            continue;
-        }
+    if let Some(b) = find_project(nodes, board, |b| b.number, |b| &b.title) {
+        let owner_is_org =
+            b.owner.as_ref().and_then(|o| o.typename.as_deref()) == Some("Organization");
         let status_field = b.field.and_then(|f| {
             let id = f.id?;
             Some((
@@ -827,17 +830,36 @@ pub fn parse_board(
                     .unwrap_or_default(),
             },
             status_field,
+            owner_is_org,
         });
     }
+    Err(board_not_found(repo, board))
+}
+
+/// The `NotFound` error for a board no query result matches.
+fn board_not_found(repo: &RepoSlug, board: &BoardRef) -> PortError {
     let name = match board {
         BoardRef::Number(n) => format!("#{n}"),
         BoardRef::Title(t) => format!("`{t}`"),
     };
-    Err(PortError::new(
+    PortError::new(
         PortErrorKind::NotFound,
         format!("no GitHub Projects board {name} for {repo}"),
     )
-    .with_hint("check `board` under [projects] in the vett config (gh needs the `read:project` scope: `gh auth refresh -s project`)"))
+    .with_hint("check `board` under [projects] in the vett config (gh needs the `read:project` scope: `gh auth refresh -s project`)")
+}
+
+/// The first of `nodes` that `board` names: by number, or by title ignoring case.
+fn find_project<T>(
+    nodes: impl IntoIterator<Item = T>,
+    board: &BoardRef,
+    number: impl Fn(&T) -> u64,
+    title: impl Fn(&T) -> &str,
+) -> Option<T> {
+    nodes.into_iter().find(|b| match board {
+        BoardRef::Number(n) => number(b) == *n,
+        BoardRef::Title(t) => title(b).eq_ignore_ascii_case(t),
+    })
 }
 
 #[derive(Deserialize)]
@@ -848,4 +870,462 @@ struct GhProjectItem {
 /// Output of `gh project item-add --format json`: the new item's id.
 pub fn parse_item_add(json: &str) -> Result<String, PortError> {
     Ok(decode::<GhProjectItem>(json)?.id)
+}
+
+/// Output of [`crate::args::boards_args`]: the boards linked to the repository itself
+/// (number, title), not those of its owner.
+pub fn parse_linked_boards(json: &str) -> Result<Vec<(u64, String)>, PortError> {
+    let raw: GqlBoards = decode(json)?;
+    let data = raw
+        .data
+        .ok_or_else(|| PortError::internal("GitHub returned no board data"))?;
+    Ok(data
+        .repository
+        .and_then(|p| p.projects_v2)
+        .map(|n| n.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|b| (b.number, b.title))
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GqlViewsResponse {
+    data: Option<GqlViewsData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlViewsData {
+    repository: Option<GqlViewProjects>,
+    repository_owner: Option<GqlViewProjects>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlViewProjects {
+    #[serde(default)]
+    projects_v2: Option<GqlNodes<GqlViewBoard>>,
+}
+
+#[derive(Deserialize)]
+struct GqlViewBoard {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    views: Option<GqlNodes<GqlView>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlView {
+    number: u64,
+    name: String,
+    layout: String,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    sort_by_fields: Option<GqlNodes<GqlSortBy>>,
+}
+
+#[derive(Deserialize)]
+struct GqlSortBy {
+    direction: String,
+    #[serde(default)]
+    field: Option<GqlNamed>,
+}
+
+#[derive(Deserialize)]
+struct GqlNamed {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn view_layout(raw: &str) -> ViewLayout {
+    match raw {
+        "TABLE_LAYOUT" => ViewLayout::Table,
+        "ROADMAP_LAYOUT" => ViewLayout::Roadmap,
+        _ => ViewLayout::Board,
+    }
+}
+
+/// Output of [`crate::args::project_views_args`]: the views of the board `board` names,
+/// matched as [`parse_board`] does. `NotFound` when none matches.
+pub fn parse_project_views(
+    json: &str,
+    repo: &RepoSlug,
+    board: &BoardRef,
+) -> Result<Vec<ProjectView>, PortError> {
+    let raw: GqlViewsResponse = decode(json)?;
+    let data = raw
+        .data
+        .ok_or_else(|| PortError::internal("GitHub returned no board data"))?;
+    let nodes = [data.repository, data.repository_owner]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.projects_v2)
+        .flat_map(|n| n.nodes)
+        .flatten();
+    let b = find_project(nodes, board, |b| b.number, |b| &b.title)
+        .ok_or_else(|| board_not_found(repo, board))?;
+    Ok(b.views
+        .map(|v| v.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|v| ProjectView {
+            number: v.number,
+            name: v.name,
+            layout: view_layout(&v.layout),
+            filter: v.filter.filter(|f| !f.trim().is_empty()),
+            sort: v
+                .sort_by_fields
+                .map(|s| s.nodes)
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    Some(SortField {
+                        field: s.field?.name?,
+                        direction: if s.direction == "DESC" {
+                            SortDirection::Desc
+                        } else {
+                            SortDirection::Asc
+                        },
+                    })
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GqlSnapshotPage {
+    data: Option<GqlSnapshotData>,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapshotData {
+    #[serde(default)]
+    organization: Option<GqlSnapshotOwner>,
+    #[serde(default)]
+    user: Option<GqlSnapshotOwner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlSnapshotOwner {
+    project_v2: Option<GqlSnapshotProject>,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapshotProject {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    fields: Option<GqlNodes<GqlFieldDef>>,
+    items: GqlNodes<GqlItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlFieldDef {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    data_type: Option<String>,
+    #[serde(default)]
+    options: Vec<GqlNamed>,
+    #[serde(default)]
+    configuration: Option<GqlIterationConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlIterationConfig {
+    #[serde(default)]
+    iterations: Vec<GqlIteration>,
+    #[serde(default)]
+    completed_iterations: Vec<GqlIteration>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlIteration {
+    id: String,
+    title: String,
+    start_date: jiff::civil::Date,
+    duration: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlItem {
+    #[serde(default)]
+    is_archived: bool,
+    #[serde(default)]
+    field_values: Option<GqlNodes<GqlFieldValue>>,
+    #[serde(default)]
+    content: Option<GqlContent>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum GqlFieldValue {
+    #[serde(rename = "ProjectV2ItemFieldTextValue")]
+    Text {
+        text: Option<String>,
+        field: Option<GqlNamed>,
+    },
+    #[serde(rename = "ProjectV2ItemFieldNumberValue")]
+    Number {
+        number: Option<f64>,
+        field: Option<GqlNamed>,
+    },
+    #[serde(rename = "ProjectV2ItemFieldDateValue")]
+    Date {
+        date: Option<jiff::civil::Date>,
+        field: Option<GqlNamed>,
+    },
+    #[serde(rename = "ProjectV2ItemFieldSingleSelectValue")]
+    SingleSelect {
+        name: Option<String>,
+        color: Option<String>,
+        field: Option<GqlNamed>,
+    },
+    #[serde(rename = "ProjectV2ItemFieldIterationValue")]
+    Iteration {
+        title: Option<String>,
+        #[serde(rename = "iterationId")]
+        iteration_id: Option<String>,
+        field: Option<GqlNamed>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+impl GqlFieldValue {
+    /// The field's name and value; `None` for value kinds vett does not read.
+    fn into_pair(self) -> Option<(String, FieldValue)> {
+        let name = |f: Option<GqlNamed>| f.and_then(|f| f.name);
+        Some(match self {
+            Self::Text { text, field } => (name(field)?, FieldValue::Text(text?)),
+            Self::Number { number, field } => (name(field)?, FieldValue::Number(number?)),
+            Self::Date { date, field } => (name(field)?, FieldValue::Date(date?)),
+            Self::SingleSelect {
+                name: n,
+                color,
+                field,
+            } => (
+                name(field)?,
+                FieldValue::SingleSelect {
+                    name: n?,
+                    color: color.unwrap_or_default(),
+                },
+            ),
+            Self::Iteration {
+                title,
+                iteration_id,
+                field,
+            } => (
+                name(field)?,
+                FieldValue::Iteration {
+                    title: title?,
+                    id: iteration_id.unwrap_or_default(),
+                },
+            ),
+            Self::Other => return None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct GqlNameWithOwner {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+struct GqlParent {
+    number: u64,
+    repository: GqlNameWithOwner,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlContentCommon {
+    #[serde(default)]
+    number: u64,
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    state_reason: Option<String>,
+    #[serde(default)]
+    is_draft: bool,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    closed_at: Option<Timestamp>,
+    #[serde(default)]
+    repository: Option<GqlNameWithOwner>,
+    #[serde(default)]
+    author: Option<GhUser>,
+    #[serde(default)]
+    assignees: Option<GqlNodes<GhUser>>,
+    #[serde(default)]
+    labels: Option<GqlNodes<GhLabel>>,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    #[serde(default)]
+    issue_type: Option<GqlNamed>,
+    #[serde(default)]
+    parent: Option<GqlParent>,
+    #[serde(default)]
+    closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum GqlContent {
+    Issue(GqlContentCommon),
+    PullRequest(GqlContentCommon),
+    DraftIssue(GqlContentCommon),
+    #[serde(other)]
+    Other,
+}
+
+fn field_kind(f: GqlFieldDef) -> FieldKind {
+    match f.data_type.as_deref() {
+        Some("TEXT") => FieldKind::Text,
+        Some("NUMBER") => FieldKind::Number,
+        Some("DATE") => FieldKind::Date,
+        Some("SINGLE_SELECT") => FieldKind::SingleSelect {
+            options: f.options.into_iter().filter_map(|o| o.name).collect(),
+        },
+        Some("ITERATION") => FieldKind::Iteration {
+            iterations: f
+                .configuration
+                .map(|c| {
+                    c.iterations
+                        .into_iter()
+                        .chain(c.completed_iterations)
+                        .map(|i| Iteration {
+                            id: i.id,
+                            title: i.title,
+                            start: i.start_date,
+                            days: i.duration,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        _ => FieldKind::Builtin,
+    }
+}
+
+fn nodes<T>(n: Option<GqlNodes<T>>) -> impl Iterator<Item = T> {
+    n.map(|n| n.nodes).unwrap_or_default().into_iter().flatten()
+}
+
+fn linked_pr(p: GqlPr) -> LinkedPr {
+    LinkedPr {
+        number: p.number,
+        title: p.title,
+        author: login(p.author),
+        state: state(&p.state),
+        url: p.url,
+        base_ref: p.base_ref_name,
+        board_status: None,
+    }
+}
+
+fn entry(item: GqlItem) -> Option<ProjectEntry> {
+    let (kind, c) = match item.content? {
+        GqlContent::Issue(c) => (ContentKind::Issue, c),
+        GqlContent::PullRequest(c) => (ContentKind::Pr, c),
+        GqlContent::DraftIssue(c) => (ContentKind::Draft, c),
+        GqlContent::Other => return None,
+    };
+    Some(ProjectEntry {
+        kind,
+        repo: c
+            .repository
+            .and_then(|r| r.name_with_owner.parse::<RepoSlug>().ok()),
+        number: c.number,
+        title: c.title,
+        url: c.url,
+        state: c.state.as_deref().map_or(ItemState::Open, state),
+        state_reason: c
+            .state_reason
+            .map(|r| r.to_ascii_lowercase())
+            .unwrap_or_default(),
+        issue_type: c.issue_type.and_then(|t| t.name),
+        parent: c
+            .parent
+            .map(|p| format!("{}#{}", p.repository.name_with_owner, p.number)),
+        labels: nodes(c.labels).map(|l| l.name).collect(),
+        assignees: nodes(c.assignees).map(|u| u.login).collect(),
+        author: login(c.author),
+        milestone: milestone_title(c.milestone),
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+        closed_at: c.closed_at,
+        is_draft_pr: kind == ContentKind::Pr && c.is_draft,
+        linked_prs: nodes(c.closed_by_pull_requests_references)
+            .map(linked_pr)
+            .collect(),
+        fields: nodes(item.field_values)
+            .filter_map(GqlFieldValue::into_pair)
+            .collect(),
+    })
+}
+
+/// Output of [`crate::args::project_snapshot_args`]: the slurped pages of one board.
+/// Fields come from the first page; archived items are left out.
+pub fn parse_project_snapshot(json: &str) -> Result<ProjectSnapshot, PortError> {
+    let pages: Vec<GqlSnapshotPage> = decode(json)?;
+    let mut snapshot: Option<ProjectSnapshot> = None;
+    for page in pages {
+        let Some(project) = page
+            .data
+            .and_then(|d| d.organization.or(d.user))
+            .and_then(|o| o.project_v2)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "GitHub Projects board not found",
+            ));
+        };
+        let first = snapshot.is_none();
+        let s = snapshot.get_or_insert_with(|| ProjectSnapshot {
+            number: project.number,
+            title: project.title.clone(),
+            fields: Vec::new(),
+            entries: Vec::new(),
+        });
+        if first {
+            s.fields = nodes(project.fields)
+                .filter_map(|f| {
+                    Some(FieldDef {
+                        name: f.name.clone()?,
+                        kind: field_kind(f),
+                    })
+                })
+                .collect();
+        }
+        s.entries.extend(
+            project
+                .items
+                .nodes
+                .into_iter()
+                .flatten()
+                .filter(|i| !i.is_archived)
+                .filter_map(entry),
+        );
+    }
+    snapshot.ok_or_else(|| PortError::internal("gh returned no pages"))
 }
