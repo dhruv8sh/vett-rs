@@ -1,9 +1,9 @@
 //! Typed calls for GitHub data (`/v1/forge/...`).
 
 use vett_api::{
-    EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto, ItemUpdateDto, LabelDto,
-    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
-    SetMilestoneReq, routes,
+    BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto,
+    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
+    PullRequestDto, SetDraftReq, SetMilestoneReq, ViewItemsDto, ViewItemsParams, routes,
 };
 
 use crate::{Client, ClientError};
@@ -38,6 +38,23 @@ impl Client {
             number,
         };
         self.get_query(routes::FORGE_MILESTONE_ITEMS, &params).await
+    }
+
+    /// `GET /v1/forge/project-views`: the boards of the repos in scope with their table views.
+    pub async fn project_views(
+        &self,
+        params: &ForgeMetaParams,
+    ) -> Result<ListDto<BoardViewsDto>, ClientError> {
+        self.get_query(routes::FORGE_PROJECT_VIEWS, params).await
+    }
+
+    /// `GET /v1/forge/project-views/items`: the issues of a project view.
+    pub async fn project_view_items(
+        &self,
+        params: &ViewItemsParams,
+    ) -> Result<ViewItemsDto, ClientError> {
+        self.get_query(routes::FORGE_PROJECT_VIEW_ITEMS, params)
+            .await
     }
 
     /// `GET /v1/forge/labels`: every label of the repos in scope.

@@ -12,6 +12,8 @@ pub const FORGE_PRS: &str = "/v1/forge/prs";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
 pub const FORGE_MILESTONES: &str = "/v1/forge/milestones";
 pub const FORGE_MILESTONE_ITEMS: &str = "/v1/forge/milestones/items";
+pub const FORGE_PROJECT_VIEWS: &str = "/v1/forge/project-views";
+pub const FORGE_PROJECT_VIEW_ITEMS: &str = "/v1/forge/project-views/items";
 pub const FORGE_LABELS: &str = "/v1/forge/labels";
 /// axum route pattern; build concrete paths with [`forge_item_milestone`].
 pub const FORGE_ITEM_MILESTONE: &str = "/v1/forge/items/{owner}/{name}/{number}/milestone";

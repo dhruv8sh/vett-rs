@@ -9,7 +9,9 @@ use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
-use vett_api::{ForgeMetaParams, ItemChangeDto, ItemKindDto, ItemStateDto, ListParams};
+use vett_api::{
+    ForgeMetaParams, ItemChangeDto, ItemKindDto, ItemStateDto, ListParams, ViewItemsParams,
+};
 use vett_client::Client;
 
 type Seen = Arc<Mutex<Vec<(Method, String, String)>>>;
@@ -61,6 +63,17 @@ async fn handler(
                             "board_status": {"project": "Roadmap", "name": "Done", "color": "GREEN"}}],
             "board_status": {"project": "Roadmap", "name": "Backlog", "color": "GRAY"}
         }])),
+        ("GET", "/v1/forge/project-views") => list(json!([{
+            "repo": "acme/widget", "board": 7, "title": "Roadmap",
+            "views": [{"number": 1, "name": "Bugs", "filter": "label:bug"},
+                      {"number": 2, "name": "All"}]
+        }])),
+        ("GET", "/v1/forge/project-views/items") => json!({
+            "items": [{"repo": "acme/widget", "number": 2, "title": "Crash", "url": "u",
+                       "state": "open", "who": "ann +1",
+                       "status": {"project": "Roadmap", "name": "Todo", "color": "GRAY"}}],
+            "skipped_terms": ["no:parent"]
+        }),
         ("GET", "/v1/forge/labels") => list(json!([{
             "repo": "acme/widget", "name": "bug", "color": "d73a4a", "description": "broken"
         }])),
@@ -230,5 +243,49 @@ async fn board_status_and_board_warnings_come_through() {
             .unwrap()
             .color,
         "GREEN"
+    );
+}
+
+#[tokio::test]
+async fn project_views_and_their_items() {
+    let dir = private_tempdir();
+    let seen = Seen::default();
+    let client = Client::new(serve(dir.path(), seen.clone()));
+    let views = client
+        .project_views(&ForgeMetaParams {
+            repo: Some("acme/widget".into()),
+            ..ForgeMetaParams::default()
+        })
+        .await
+        .unwrap();
+    let board = &views.items[0];
+    assert_eq!((board.board, board.title.as_str()), (7, "Roadmap"));
+    assert_eq!(board.views[0].filter.as_deref(), Some("label:bug"));
+    assert_eq!(board.views[1].filter, None, "absent filter defaults");
+
+    let got = client
+        .project_view_items(&ViewItemsParams {
+            repo: "acme/widget".into(),
+            board: 7,
+            view: 1,
+            refresh: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(got.skipped_terms, ["no:parent"]);
+    let item = &got.items[0];
+    assert_eq!((item.number, item.who.as_str()), (2, "ann +1"));
+    assert_eq!(item.state, ItemStateDto::Open);
+    assert_eq!(item.status.as_ref().unwrap().name, "Todo");
+    assert!(item.priority.is_none() && item.labels.is_empty() && item.linked_prs.is_empty());
+
+    let seen = seen.lock().unwrap().clone();
+    let uris: Vec<&str> = seen.iter().map(|(_, u, _)| u.as_str()).collect();
+    assert_eq!(
+        uris,
+        [
+            "/v1/forge/project-views?scope=all&repo=acme%2Fwidget",
+            "/v1/forge/project-views/items?repo=acme%2Fwidget&board=7&view=1&refresh=true",
+        ]
     );
 }

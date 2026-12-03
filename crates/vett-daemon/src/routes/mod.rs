@@ -58,6 +58,11 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
+        .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))
+        .route(
+            routes::FORGE_PROJECT_VIEW_ITEMS,
+            get(forge::project_view_items),
+        )
         .route(routes::FORGE_LABELS, get(forge::labels))
         .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
         .route(routes::FORGE_PR_DRAFT, post(forge::set_pr_draft))

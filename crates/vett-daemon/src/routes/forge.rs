@@ -1,9 +1,9 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use vett_api::{
-    EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto, ListDto,
-    ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq, SetMilestoneReq,
-    StateParam,
+    BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto,
+    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
+    SetMilestoneReq, StateParam, ViewItemsDto, ViewItemsParams,
 };
 use vett_core::forge::{LabelEdit, ListQuery, StateFilter};
 use vett_core::project::{Project, RepoSlug};
@@ -98,6 +98,32 @@ pub async fn milestone_items(
     let repo = parse_repo(&p.repo)?;
     let listing = s.forge_meta.milestone_items(&repo, p.number).await?;
     Ok(Json(convert::listing(listing, convert::forge_item)))
+}
+
+/// `GET /v1/forge/project-views`: each repository's boards with their table views.
+pub async fn project_views(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<ForgeMetaParams>,
+) -> Result<Json<ListDto<BoardViewsDto>>, ApiError> {
+    let scope = meta_scope(&s, &p).await?;
+    let listing = s.project_views.views(scope).await?;
+    Ok(Json(convert::listing(listing, convert::board_views)))
+}
+
+/// `GET /v1/forge/project-views/items?repo=&board=&view=&refresh=`: the view's issues.
+pub async fn project_view_items(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<ViewItemsParams>,
+) -> Result<Json<ViewItemsDto>, ApiError> {
+    let repo = parse_repo(&p.repo)?;
+    let v = s
+        .project_views
+        .view_items(&repo, p.board, p.view, p.refresh)
+        .await?;
+    Ok(Json(ViewItemsDto {
+        items: v.items.into_iter().map(convert::view_item).collect(),
+        skipped_terms: v.skipped_terms,
+    }))
 }
 
 /// `POST /v1/forge/items/{owner}/{name}/{number}/milestone`.
