@@ -139,7 +139,8 @@ pub struct BulkResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartPlan {
     pub prs: Vec<ReviewPrRef>,
-    pub effort: String,
+    /// `None`: the daemon resolves it (the profile's, else the agent's default).
+    pub effort: Option<String>,
     pub model: Option<String>,
     pub priority: Option<String>,
     /// The profile, persona and context chosen in the start dialog.
@@ -465,7 +466,7 @@ fn start(app: &mut App) -> Vec<Effect> {
 pub fn plan_start(
     app: &mut App,
     prs: Vec<ReviewPrRef>,
-    effort: String,
+    effort: Option<String>,
     model: Option<String>,
     priority: Option<String>,
     selection: vett_api::SelectionRequestDto,
@@ -556,11 +557,10 @@ pub fn continue_start(app: &mut App) -> Vec<Effect> {
         return Vec::new();
     };
     app.reviews.starting = true;
-    app.info(format!(
-        "starting {} review(s) at {} effort…",
-        plan.prs.len(),
-        plan.effort
-    ));
+    app.info(match &plan.effort {
+        Some(effort) => format!("starting {} review(s) at {effort} effort…", plan.prs.len()),
+        None => format!("starting {} review(s)…", plan.prs.len()),
+    });
     let start = Effect::StartReviews {
         prs: plan.prs,
         effort: plan.effort,
@@ -762,7 +762,7 @@ fn retry(app: &mut App) {
             project: run.project_id.clone(),
             number: run.number,
         }],
-        effort: run.effort.clone(),
+        effort: Some(run.effort.clone()),
         model: run.model.clone(),
         priority: Some(run.priority.clone()),
         selection: vett_api::SelectionRequestDto::default(),
@@ -2485,7 +2485,7 @@ mod tests {
                         number: 8
                     },
                 ],
-                effort: "high".into(),
+                effort: Some("high".into()),
                 model: None,
                 priority: None,
                 guides: BTreeMap::new(),
@@ -2507,7 +2507,7 @@ mod tests {
                 project: "p1".into(),
                 number: 8
             }],
-            effort: "medium".into(),
+            effort: None,
             model: None,
             priority: None,
             guides: BTreeMap::new(),
@@ -2768,7 +2768,7 @@ mod tests {
         let mut app = on_reviews();
         app.reviews.last_start = Some(Effect::StartReviews {
             prs: Vec::new(),
-            effort: "medium".into(),
+            effort: Some("medium".into()),
             model: None,
             priority: None,
             guides: BTreeMap::new(),
@@ -3095,7 +3095,10 @@ mod tests {
             projects: vec!["p1".into()]
         }));
         let plan = app.reviews.plan.as_ref().unwrap();
-        assert_eq!((plan.prs[0].number, plan.effort.as_str()), (9, "high"));
+        assert_eq!(
+            (plan.prs[0].number, plan.effort.as_deref()),
+            (9, Some("high"))
+        );
         assert_eq!(plan.model.as_deref(), Some("opus"));
         assert_eq!(plan.priority.as_deref(), Some("high"));
 

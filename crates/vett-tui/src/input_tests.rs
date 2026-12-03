@@ -676,3 +676,49 @@ fn removing_a_profile_context_item_switches_to_explicit_context() {
         "{fx:?}"
     );
 }
+
+/// Opens the review dialog on the second request, picks the profile `fast`, and answers the
+/// resolve with `effort`.
+fn review_dialog_with_resolved_effort(effort: &str) -> App {
+    let mut app = on_reviews();
+    update(&mut app, key('j'));
+    update(&mut app, key('s'));
+    update(
+        &mut app,
+        Msg::Selection {
+            project: "p1".into(),
+            result: Ok(selection_catalog()),
+        },
+    );
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Enter));
+    update(&mut app, code(KeyCode::Down));
+    update(&mut app, code(KeyCode::Enter));
+    let seq = review_form(&app).seq;
+    let mut r = resolved(&[]);
+    r.profile = Some("fast".into());
+    r.effort = Some(effort.into());
+    update(&mut app, Msg::SelectionResolved { seq, result: Ok(r) });
+    app
+}
+
+#[test]
+fn review_dialog_keeps_the_profiles_effort_unless_touched() {
+    let mut app = review_dialog_with_resolved_effort("high");
+    let screen = render(&app, W, H);
+    assert!(screen.contains("‹ high ›"), "{screen}");
+    assert!(screen.contains("from profile fast"), "{screen}");
+    assert!(screen.contains("effort high"), "preview: {screen}");
+    update(&mut app, code(KeyCode::Tab));
+    update(&mut app, code(KeyCode::Enter));
+    let plan = app.reviews.plan.as_ref().expect("the start was planned");
+    assert_eq!(plan.effort, None);
+
+    // Touching the Effort row sends the chosen value (stepping from the shown one).
+    let mut app = review_dialog_with_resolved_effort("high");
+    update(&mut app, code(KeyCode::BackTab));
+    update(&mut app, code(KeyCode::Left));
+    update(&mut app, code(KeyCode::Enter));
+    let plan = app.reviews.plan.as_ref().expect("the start was planned");
+    assert_eq!(plan.effort.as_deref(), Some("medium"));
+}

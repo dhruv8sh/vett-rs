@@ -26,7 +26,7 @@ use crate::widgets::who::{self, PickerKey, Who};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     Effort,
-    /// `enter` picks; `m` model, `e` effort.
+    /// `enter` picks; `m` model.
     Who,
     /// `a` adds files, `d` removes the selected one.
     Context,
@@ -56,8 +56,12 @@ pub enum Preview {
 pub struct ReviewStartForm {
     pub title: String,
     pub prs: Vec<ReviewPrRef>,
-    /// Index into [`REVIEW_EFFORTS`].
+    /// Index into [`REVIEW_EFFORTS`]: the chosen one once touched, else the seed (shown only
+    /// until the resolved effort arrives).
     pub effort: usize,
+    /// The user changed the effort: it is sent as chosen. Until then the daemon resolves it
+    /// (the profile's), and the resolved one is shown.
+    pub effort_touched: bool,
     /// `None`: the agent's default.
     pub model: Option<String>,
     /// `m` on the Who row: the model being typed.
@@ -98,11 +102,43 @@ impl ReviewStartForm {
         }
     }
 
+    /// The resolved effort (an index), while the user has not chosen one.
+    fn resolved_effort(&self) -> Option<usize> {
+        match (&self.preview, self.effort_touched) {
+            (Preview::Ready(r), false) => r
+                .effort
+                .as_deref()
+                .and_then(|e| REVIEW_EFFORTS.iter().position(|x| *x == e)),
+            _ => None,
+        }
+    }
+
+    /// The effort the row shows.
+    fn shown_effort(&self) -> usize {
+        self.resolved_effort().unwrap_or(self.effort)
+    }
+
+    /// The effort to send: `None` while untouched (the daemon resolves it).
+    fn sent_effort(&self) -> Option<String> {
+        self.effort_touched
+            .then(|| REVIEW_EFFORTS[self.effort].to_string())
+    }
+
     fn cycle_effort(&mut self, by: isize) {
         let n = REVIEW_EFFORTS.len().cast_signed();
+        self.effort = self.shown_effort();
+        self.effort_touched = true;
         self.effort = (self.effort.cast_signed() + by)
             .rem_euclid(n)
             .cast_unsigned();
+    }
+
+    /// The resolved profile's name.
+    fn who_profile(&self) -> Option<&str> {
+        match &self.preview {
+            Preview::Ready(r) => r.profile.as_deref(),
+            _ => None,
+        }
     }
 
     fn picker_rows(&self) -> Vec<&str> {
@@ -130,6 +166,7 @@ pub fn open(
         title,
         prs,
         effort,
+        effort_touched: false,
         model: None,
         model_edit: None,
         focus: Row::Effort,
@@ -261,7 +298,7 @@ fn edit_key(app: &mut App, form: &mut ReviewStartForm, key: KeyEvent) -> Step {
         },
         (_, KeyCode::Enter) => {
             app.modal = None;
-            let effort = REVIEW_EFFORTS[form.effort].to_string();
+            let effort = form.sent_effort();
             let selection = form
                 .who
                 .as_ref()
@@ -277,8 +314,9 @@ fn edit_key(app: &mut App, form: &mut ReviewStartForm, key: KeyEvent) -> Step {
                 selection,
             ));
         }
-        (Row::Effort, KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j' | ' '))
-        | (Row::Who, KeyCode::Char('e')) => form.cycle_effort(1),
+        (Row::Effort, KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j' | ' ')) => {
+            form.cycle_effort(1);
+        }
         (Row::Effort, KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k')) => {
             form.cycle_effort(-1);
         }
@@ -383,9 +421,10 @@ fn preview(form: &ReviewStartForm) -> Line<'static> {
         Preview::Failed(e) => Line::from(format!("→ cannot resolve: {e}").red()),
         Preview::Ready(r) => Line::from(
             format!(
-                "→ profile {} · persona {} · {} context item(s)",
+                "→ profile {} · persona {} · effort {} · {} context item(s)",
                 r.profile.as_deref().unwrap_or("none"),
                 r.persona.as_deref().unwrap_or("none"),
+                REVIEW_EFFORTS[form.shown_effort()],
                 r.context.len()
             )
             .dim(),
@@ -443,7 +482,13 @@ pub fn render(form: &ReviewStartForm, frame: &mut Frame) -> ModalHit {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             label("effort", form.focus == Row::Effort),
-            Span::from(format!("‹ {} ›", REVIEW_EFFORTS[form.effort])).cyan(),
+            Span::from(format!("‹ {} ›", REVIEW_EFFORTS[form.shown_effort()])).cyan(),
+            Span::from(match (form.resolved_effort(), form.who_profile()) {
+                (Some(_), Some(profile)) => format!(" (from profile {profile})"),
+                (Some(_), None) => " (resolved)".to_string(),
+                _ => String::new(),
+            })
+            .dim(),
             Span::from(format!(
                 "   model {}",
                 form.model.as_deref().unwrap_or("default")
@@ -462,7 +507,7 @@ pub fn render(form: &ReviewStartForm, frame: &mut Frame) -> ModalHit {
         (None, Some(who)) => {
             spans.push(Span::from(format!("‹ {} ›", who.label())).cyan());
             if who_focused {
-                spans.push(Span::from("  enter: pick · m: model · e: effort").dim());
+                spans.push(Span::from("  enter: pick · m: model").dim());
             }
         }
         (None, None) => spans.push(Span::from("each project's defaults").dim()),

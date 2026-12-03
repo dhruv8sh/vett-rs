@@ -133,7 +133,7 @@ pub enum Action {
     /// the defaults) are kept by a retry.
     StartReviews {
         prs: Vec<ReviewPrRef>,
-        effort: String,
+        effort: Option<String>,
         model: Option<String>,
         priority: Option<String>,
         /// The profile, persona and context (`model` and `effort` unset).

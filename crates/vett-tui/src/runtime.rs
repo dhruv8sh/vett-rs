@@ -670,7 +670,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             let requested_at = jiff::Timestamp::now();
             let request = StartReviewsRequest {
                 prs,
-                effort: Some(effort),
+                effort,
                 model,
                 priority,
                 guides,

@@ -22,7 +22,8 @@ pub enum Effect {
     /// `Msg::Done(Done::ReviewsStarted)` or `Msg::ReviewsStartFailed`.
     StartReviews {
         prs: Vec<ReviewPrRef>,
-        effort: String,
+        /// `None`: the profile's, else the agent's default (the daemon resolves it).
+        effort: Option<String>,
         /// `None`: the agent's default.
         model: Option<String>,
         /// `None`: normal.
