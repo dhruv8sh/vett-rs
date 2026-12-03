@@ -45,7 +45,7 @@ Project: vett roadmap
   **title**, **linked PRs**.
   - status: the board Status in the board's colour (`-` when none), as in milestone items.
   - prio: the value of the project's single-select field named `Priority` (configurable:
-    `priority_field` under `[projects]`), in its colour; `-` when none.
+    `priority_field` under `[projects."owner/name"]`), in its colour; `-` when none.
   - assignee/author: the first assignee (`+N` when more), else the issue's author.
   - linked PRs: the numbers of the pull requests closing the issue, `#12 #15`.
 - Only issues are listed. Pull requests on the board are left out, as are draft items.
