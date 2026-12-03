@@ -131,7 +131,9 @@ service (project, then global):
   Project scope is level 3; global scope is level 4.
 - `persona.review`: a persona path. It acts as an implicit default review profile with only
   `persona` set, at the scope it is stored in, and is used when `profile.review` is empty at that
-  scope. It exists for the migration but may also be set directly.
+  scope. It exists for the migration but may also be set directly. `persona.review` and
+  `profile.review` are mutually exclusive per scope: the settings service clears the other key
+  at the same scope when one is set (and says so in the response).
 
 New settings:
 
@@ -282,11 +284,11 @@ the remote host. Fix always runs locally in a worktree; the rebuild uses the ori
 ### PR/issue authoring failures
 
 When an agent run that writes a pull request or issue title/body fails (the agent exits non-zero
-or returns an unusable draft), vett always queues an explain, at `low` effort, in the explain
-queue. Context: the authoring request, the agent's output/stderr tail, and the `context.pr_create`
-or `context.issue_create` files. The explanation is attached to the failed authoring result and
-shown wherever that failure is shown today (CLI error output with a `vett ... explain` hint when
-it is not ready yet, TUI notification). There is no profile, flag or `on_fail` for this; it is not
+or returns an unusable draft), vett queues an explain, at `low` effort, in the explain queue.
+Failures vett already classifies (auth/login, network, forge API errors) are reported as today
+and get no explain; only agent failures are explained. Context: the authoring request, the agent's output/stderr tail, and the `context.pr_create`
+or `context.issue_create` files. The explanation is written to the event log and sent as a
+notification (TUI notification, desktop notifier when enabled); no table or record stores it. There is no profile, flag or `on_fail` for this; it is not
 retried and never triggers a fix. Planning and helper work get nothing new.
 
 ## 6. Errors and edge cases
@@ -373,10 +375,4 @@ One plan is feasible but long; if split, use these phases, each shippable:
 
 ## Open questions
 
-1. PR/issue failure explains run even when the failure is a missing `gh` login or network error,
-   where an explanation adds little. Should vett skip the explain for failures it can already
-   classify (auth, network, forge API errors) and only explain agent failures?
-2. Where should a PR/issue failure explanation live after the notification: on a persisted
-   authoring record (none exists today for failed runs), or only in the event log?
-3. `persona.review` and `profile.review` can both be set at one scope; this design lets the
-   profile win. Should setting one clear the other instead, to avoid a hidden persona?
+None.
