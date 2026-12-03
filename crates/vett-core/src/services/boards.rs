@@ -87,6 +87,10 @@ impl Boards {
     }
 }
 
+/// The hint for a board fetch that failed without one (usually a token missing the scope).
+pub const SCOPE_HINT: &str =
+    "the GitHub token needs the project scope: run `gh auth refresh -s project`";
+
 /// A warning that the board Status of `repo`'s items is missing because of `error`.
 pub fn board_warning(repo: RepoSlug, error: PortError) -> RepoWarning {
     let mut error = PortError {
@@ -94,10 +98,7 @@ pub fn board_warning(repo: RepoSlug, error: PortError) -> RepoWarning {
         ..error
     };
     if error.hint.is_none() {
-        error.hint = Some(
-            "the GitHub token needs the project scope: run `gh auth refresh -s read:project`"
-                .to_string(),
-        );
+        error.hint = Some(SCOPE_HINT.to_string());
     }
     RepoWarning {
         repo,

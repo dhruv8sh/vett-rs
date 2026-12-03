@@ -561,7 +561,16 @@ pub fn classify_failure(stderr: &str) -> PortError {
     let text = stderr.trim();
     let lower = text.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-    if has(&["gh auth login", "authentication", "not logged in"]) {
+    if has(&[
+        "insufficient_scopes",
+        "has not been granted the required scopes",
+    ]) {
+        PortError::new(
+            PortErrorKind::Auth,
+            "GitHub token is missing a required scope",
+        )
+        .with_hint("run `gh auth refresh -s project`")
+    } else if has(&["gh auth login", "authentication", "not logged in"]) {
         PortError::new(PortErrorKind::Auth, "GitHub CLI is not authenticated")
             .with_hint("run `gh auth login`")
     } else if has(&[

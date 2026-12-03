@@ -156,6 +156,15 @@ fn classifies_failures() {
     for (stderr, kind) in cases {
         assert_eq!(classify_failure(stderr).kind, kind, "{stderr}");
     }
+    let scope = classify_failure(
+        "gh: Your token has not been granted the required scopes to execute this query. \
+         The 'login' field requires one of the following scopes: ['read:project'] (INSUFFICIENT_SCOPES)",
+    );
+    assert_eq!(scope.kind, PortErrorKind::Auth);
+    assert_eq!(
+        scope.hint.as_deref(),
+        Some("run `gh auth refresh -s project`")
+    );
     assert_eq!(
         classify_failure("gh auth login").hint.as_deref(),
         Some("run `gh auth login`")

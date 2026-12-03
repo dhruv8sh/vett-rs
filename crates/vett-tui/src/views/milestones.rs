@@ -111,12 +111,12 @@ pub struct MilestonesState {
 
 /// A row of the milestones list: a milestone, then per GitHub Projects board a heading
 /// and its table views.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ListRow<'a> {
     Milestone(&'a MilestoneDto),
     Heading {
         title: &'a str,
-        warning: Option<&'a str>,
+        warning: Option<String>,
     },
     View {
         board: &'a BoardViewsDto,
@@ -136,6 +136,14 @@ impl ListRow<'_> {
     }
 }
 
+/// A project warning's row text: the message, then the hint when there is one.
+fn warning_text(w: &vett_api::WarningDto) -> String {
+    match &w.hint {
+        Some(h) => format!("{} \u{2014} {h}", w.message),
+        None => w.message.clone(),
+    }
+}
+
 /// The milestones the filter shows, then each board's heading (with its warning, if any)
 /// and its views (matched on their name and the board title).
 pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
@@ -147,7 +155,7 @@ pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
         data.warnings
             .iter()
             .find(|w| w.repo == repo)
-            .map(|w| w.message.as_str())
+            .map(warning_text)
     };
     for board in &data.items {
         let views: Vec<&ProjectViewDto> = board
@@ -177,7 +185,7 @@ pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
                 } else {
                     &w.repo
                 },
-                warning: Some(&w.message),
+                warning: Some(warning_text(w)),
             });
         }
     }
@@ -343,7 +351,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match key.code {
         KeyCode::Enter => {
             let list = list_rows(app);
-            let m = match app.milestones.sel.selected(list.len()).map(|i| list[i]) {
+            let m = match app
+                .milestones
+                .sel
+                .selected(list.len())
+                .map(|i| list[i].clone())
+            {
                 Some(ListRow::Milestone(m)) => m,
                 Some(ListRow::View { board, view }) => {
                     app.milestones.view = Some(project_views::OpenView::new(board, view));
@@ -391,7 +404,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
 
 fn selected_milestone(app: &App) -> Option<&MilestoneDto> {
     let list = list_rows(app);
-    match app.milestones.sel.selected(list.len()).map(|i| list[i]) {
+    match app
+        .milestones
+        .sel
+        .selected(list.len())
+        .map(|i| list[i].clone())
+    {
         Some(ListRow::Milestone(m)) => Some(m),
         _ => None,
     }
@@ -731,11 +749,17 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
 
 /// The row of a project heading or view in the milestones list.
 fn project_row(app: &App, row: &ListRow) -> TableRow<'static> {
-    let (first, second) = match *row {
+    let (first, second) = match row {
         ListRow::Milestone(_) => (Cell::from(""), Cell::from("")),
         ListRow::Heading { title, warning } => (
             Cell::from(format!("Project: {title}")).bold(),
-            Cell::from(warning.map(|w| format!("⚠ {w}")).unwrap_or_default()).yellow(),
+            Cell::from(
+                warning
+                    .as_ref()
+                    .map(|w| format!("⚠ {w}"))
+                    .unwrap_or_default(),
+            )
+            .yellow(),
         ),
         ListRow::View { board, view } => (
             Cell::from(format!("  ▤ {}", view.name)),
@@ -1524,8 +1548,7 @@ mod tests {
         );
         let status = app.status.clone().unwrap();
         assert!(
-            status.text.contains("board status unavailable")
-                && status.text.contains("read:project"),
+            status.text.contains("board status unavailable") && status.text.contains("-s project"),
             "{status:?}"
         );
         let screen = render(&app, 120, 20);

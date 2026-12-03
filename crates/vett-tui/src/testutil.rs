@@ -365,7 +365,7 @@ pub fn board_warning(repo: &str) -> WarningDto {
         repo: repo.into(),
         code: ErrorCode::Internal,
         message: "board status unavailable: gh failed: INSUFFICIENT_SCOPES".into(),
-        hint: Some("run `gh auth refresh -s read:project`".into()),
+        hint: Some("run `gh auth refresh -s project`".into()),
         board: true,
     }
 }

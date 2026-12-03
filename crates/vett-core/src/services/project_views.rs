@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::join_all;
 
 use crate::Timestamp;
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, PortError};
 use crate::forge::{BoardRef, BoardStatus};
 use crate::ports::{Clock, Forge, Store};
 use crate::project::RepoSlug;
@@ -15,7 +15,7 @@ use crate::project_filter::{EvalCtx, Filter, sort_entries};
 use crate::project_view::{
     ContentKind, FieldValue, ProjectEntry, ProjectSnapshot, ProjectView, ViewItem, ViewLayout,
 };
-use crate::services::boards::BoardPrefs;
+use crate::services::boards::{BoardPrefs, SCOPE_HINT};
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 
 /// How long a fetched project snapshot is reused, in seconds.
@@ -107,10 +107,15 @@ impl ProjectViewsService {
     /// The boards of `repo` with their table views; one board warning per board (or for
     /// the repo, when its boards cannot be listed) that fails.
     async fn repo_views(&self, repo: &RepoSlug) -> (Vec<BoardViews>, Vec<RepoWarning>) {
-        let warning = |error| RepoWarning {
-            repo: repo.clone(),
-            error,
-            board: true,
+        let warning = |mut error: PortError| {
+            if error.hint.is_none() {
+                error.hint = Some(SCOPE_HINT.to_string());
+            }
+            RepoWarning {
+                repo: repo.clone(),
+                error,
+                board: true,
+            }
         };
         let boards = match self.prefs.get(repo) {
             Some(pref) => self

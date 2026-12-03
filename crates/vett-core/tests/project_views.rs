@@ -147,6 +147,8 @@ async fn view_failure_is_a_board_warning() {
     assert_eq!(listing.items.len(), 0);
     assert_eq!(listing.warnings[0].repo, slug("acme/widget"));
     assert!(listing.warnings[0].board);
+    let hint = listing.warnings[0].error.hint.as_deref().unwrap();
+    assert!(hint.contains("gh auth refresh -s project"), "{hint}");
 }
 
 #[tokio::test]

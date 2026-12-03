@@ -474,8 +474,13 @@ mod tests {
         let mut app = on_milestones();
         let mut bv = board_views();
         bv.items.clear();
-        bv.warnings = vec![board_warning("o/a")];
+        let mut warning = board_warning("o/a");
+        warning.message = "no scope".into();
+        warning.hint = Some("gh auth refresh -s project".into());
+        bv.warnings = vec![warning];
         update(&mut app, Msg::Loaded(Loaded::ProjectViews(bv)));
-        assert!(render(&app, 120, 20).contains("⚠"));
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("⚠"), "{screen}");
+        assert!(screen.contains("gh auth refresh -s project"), "{screen}");
     }
 }
