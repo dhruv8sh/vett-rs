@@ -30,6 +30,7 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         labels: Vec::new(),
         updated_at: ts(updated),
         board_status: None,
+        reviews: Default::default(),
     }
 }
 
@@ -144,6 +145,7 @@ pub fn review_request(repo: &str, number: u64, updated: &str) -> vett_core::revi
         milestone: None,
         labels: Vec::new(),
         board_status: None,
+        reviews: Default::default(),
     }
 }
 

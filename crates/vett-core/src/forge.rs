@@ -56,6 +56,9 @@ pub struct PullRequest {
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<BoardStatus>,
+    /// Review requests and reviews; empty when not fetched.
+    #[serde(default)]
+    pub reviews: PrReviews,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,5 +355,252 @@ mod tests {
         assert_eq!(n, BoardRef::Number(3));
         let t: BoardRef = serde_json::from_str("\"Roadmap\"").unwrap();
         assert_eq!(t, BoardRef::Title("Roadmap".into()));
+    }
+}
+
+/// The state of one submitted pull request review, as GitHub reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+    /// A review its author has not submitted yet.
+    Pending,
+}
+
+/// One review of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmittedReview {
+    pub author: String,
+    pub state: PrReviewState,
+}
+
+/// Who a pull request still waits on and the reviews it got, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviews {
+    /// Outstanding review requests: user logins and team slugs. GitHub drops a request once
+    /// that reviewer submits a review, and adds it back when the review is re-requested.
+    #[serde(default)]
+    pub requested: Vec<String>,
+    #[serde(default)]
+    pub reviews: Vec<SubmittedReview>,
+}
+
+/// The overall review status of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    /// Nobody was asked and nobody approved or requested changes.
+    None,
+    /// Requested reviewers have not all reviewed yet.
+    Pending,
+    /// No outstanding requests and at least one approval.
+    Approved,
+    /// Someone's latest verdict asks for changes (and they were not asked again since).
+    ChangesRequested,
+}
+
+impl ReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSummary {
+    pub status: ReviewStatus,
+    /// Submitted reviews whose state is `COMMENTED`.
+    pub comments: u32,
+}
+
+impl PrReviews {
+    /// The overall status. Each author's latest approve / request-changes / dismissed review
+    /// is their verdict (a later plain comment keeps it, as on GitHub; unsubmitted drafts
+    /// count for nothing). In order of precedence:
+    /// - changes requested by anyone not re-requested since → `ChangesRequested`;
+    /// - any outstanding request (including a re-request after an approval) → `Pending`;
+    /// - at least one approval → `Approved`. GitHub removes a request once its reviewer
+    ///   reviews, so approvals from people who were never asked count too;
+    /// - otherwise `None`.
+    pub fn summary(&self) -> ReviewSummary {
+        let mut verdicts: Vec<(&str, PrReviewState)> = Vec::new();
+        let mut comments = 0u32;
+        for r in &self.reviews {
+            match r.state {
+                PrReviewState::Commented => comments = comments.saturating_add(1),
+                PrReviewState::Pending => {}
+                state => {
+                    verdicts.retain(|(a, _)| *a != r.author);
+                    verdicts.push((&r.author, state));
+                }
+            }
+        }
+        let requested = |who: &str| self.requested.iter().any(|r| r == who);
+        let status = if verdicts
+            .iter()
+            .any(|(a, s)| *s == PrReviewState::ChangesRequested && !requested(a))
+        {
+            ReviewStatus::ChangesRequested
+        } else if !self.requested.is_empty() {
+            ReviewStatus::Pending
+        } else if verdicts.iter().any(|(_, s)| *s == PrReviewState::Approved) {
+            ReviewStatus::Approved
+        } else {
+            ReviewStatus::None
+        };
+        ReviewSummary { status, comments }
+    }
+}
+
+#[cfg(test)]
+mod review_status_tests {
+    use super::PrReviewState::{Approved, ChangesRequested, Commented, Dismissed, Pending};
+    use super::*;
+
+    type Case<'a> = (
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, PrReviewState)],
+        ReviewStatus,
+        u32,
+    );
+
+    fn prs(requested: &[&str], reviews: &[(&str, PrReviewState)]) -> PrReviews {
+        PrReviews {
+            requested: requested.iter().map(|s| (*s).to_string()).collect(),
+            reviews: reviews
+                .iter()
+                .map(|(a, s)| SubmittedReview {
+                    author: (*a).to_string(),
+                    state: *s,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn summary_table() {
+        use ReviewStatus as S;
+        let cases: &[Case] = &[
+            ("nothing", &[], &[], S::None, 0),
+            (
+                "only comments",
+                &[],
+                &[("a", Commented), ("b", Commented)],
+                S::None,
+                2,
+            ),
+            ("requested, none yet", &["a"], &[], S::Pending, 0),
+            (
+                "one of two approved",
+                &["b"],
+                &[("a", Approved)],
+                S::Pending,
+                0,
+            ),
+            (
+                "all approved",
+                &[],
+                &[("a", Approved), ("b", Approved)],
+                S::Approved,
+                0,
+            ),
+            (
+                "approved by someone unasked",
+                &[],
+                &[("x", Approved)],
+                S::Approved,
+                0,
+            ),
+            (
+                "changes beat approval",
+                &[],
+                &[("a", Approved), ("b", ChangesRequested)],
+                S::ChangesRequested,
+                0,
+            ),
+            (
+                "changes beat pending",
+                &["c"],
+                &[("b", ChangesRequested)],
+                S::ChangesRequested,
+                0,
+            ),
+            (
+                "latest verdict: approved after changes",
+                &[],
+                &[("a", ChangesRequested), ("a", Approved)],
+                S::Approved,
+                0,
+            ),
+            (
+                "latest verdict: changes after approval",
+                &[],
+                &[("a", Approved), ("a", ChangesRequested)],
+                S::ChangesRequested,
+                0,
+            ),
+            (
+                "comment after approval keeps it",
+                &[],
+                &[("a", Approved), ("a", Commented)],
+                S::Approved,
+                1,
+            ),
+            (
+                "re-requested after approval",
+                &["a"],
+                &[("a", Approved)],
+                S::Pending,
+                0,
+            ),
+            (
+                "re-requested after changes",
+                &["a"],
+                &[("a", ChangesRequested)],
+                S::Pending,
+                0,
+            ),
+            (
+                "dismissed changes",
+                &[],
+                &[("a", ChangesRequested), ("a", Dismissed)],
+                S::None,
+                0,
+            ),
+            (
+                "unsubmitted draft ignored",
+                &["a"],
+                &[("a", Pending)],
+                S::Pending,
+                0,
+            ),
+            (
+                "team request pending",
+                &["core-team"],
+                &[("a", Approved)],
+                S::Pending,
+                0,
+            ),
+            (
+                "approved with comments",
+                &[],
+                &[("a", Commented), ("a", Approved), ("b", Commented)],
+                S::Approved,
+                2,
+            ),
+        ];
+        for (name, requested, reviews, status, comments) in cases {
+            let got = prs(requested, reviews).summary();
+            assert_eq!(got.status, *status, "{name}");
+            assert_eq!(got.comments, *comments, "{name}");
+        }
     }
 }
