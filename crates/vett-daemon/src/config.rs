@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use vett_core::forge::BoardRef;
 use vett_core::project::RepoSlug;
 use vett_core::services::boards::BoardPrefs;
+use vett_core::services::project_views::PriorityFields;
 
 /// The config file exists but cannot be used; the message names the file and the problem.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +92,9 @@ pub struct RepoConfig {
     /// issue or PR is on several projects. Default: the first project that has a Status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
+    /// The single-select field shown as `prio` in project views. Default `Priority`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_field: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub builds: RepoBuildsConfig,
 }
@@ -178,6 +182,23 @@ impl Config {
             }
         }
         Ok(prefs)
+    }
+
+    /// The configured priority field of each repository. Fails on a key that is not
+    /// `owner/name`.
+    pub fn priority_fields(&self) -> Result<PriorityFields, ConfigError> {
+        let mut fields = PriorityFields::new();
+        for (key, repo) in &self.projects {
+            let slug: RepoSlug = key.parse().map_err(|_| {
+                ConfigError(format!(
+                    "projects.\"{key}\" is not a repository like \"owner/name\""
+                ))
+            })?;
+            if let Some(field) = &repo.priority_field {
+                fields.insert(slug, field.clone());
+            }
+        }
+        Ok(fields)
     }
 }
 
@@ -480,6 +501,14 @@ mod tests {
         let cfg: Config = toml::from_str("[terminal]\ncommand = \"kitty\"\n").unwrap();
         assert_eq!(cfg.terminal.command.as_deref(), Some("kitty"));
         assert!(toml::from_str::<Config>("[terminal]\nprogram = \"kitty\"\n").is_err());
+    }
+
+    #[test]
+    fn priority_field_is_read_per_repo() {
+        let cfg: Config =
+            toml::from_str("[projects.\"o/a\"]\npriority_field = \"Urgency\"\n").unwrap();
+        let fields = cfg.priority_fields().unwrap();
+        assert_eq!(fields[&"o/a".parse::<RepoSlug>().unwrap()], "Urgency");
     }
 
     #[test]
