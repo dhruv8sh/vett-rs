@@ -1760,3 +1760,86 @@ async fn never_stops_a_global_persona_and_a_global_review_profile() {
     let (_, spec) = h.spec_of(3, ProfileOverride::default()).await;
     assert_eq!(spec.persona, None);
 }
+
+impl H {
+    /// A second service over the same store, as after a daemon restart: nothing frozen.
+    fn restarted(&self) -> Arc<ReviewService> {
+        let events = Arc::new(EventLog::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.publisher.clone(),
+        ));
+        Arc::new(ReviewService::new(
+            self.flaky.clone(),
+            self.store.clone(),
+            self.guides.clone(),
+            self.forge.clone(),
+            self.vcs.clone(),
+            self.agent.clone(),
+            self.clock.clone(),
+            Arc::new(SeqIds::default()),
+            events,
+            ReviewPaths {
+                work_dir: PathBuf::from("/data/reviews"),
+                log_dir: PathBuf::from("/logs/reviews"),
+            },
+            1,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_review_queued_before_a_restart_reads_its_context_again() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
+    h.set(
+        Scope::Project(h.widget.id),
+        "context.review",
+        serde_json::json!(["docs/style.md"]),
+    )
+    .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    let after = h.restarted();
+    let Pumped { started, error } = after.pump().await;
+    assert_eq!(error, None);
+    let tasks: Vec<_> = started.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running().contains(&url(1))).await;
+    let spec = h.agent.started().remove(0);
+    assert_eq!(spec.context.len(), 1);
+    assert_eq!(spec.context[0].path, "docs/style.md");
+    assert_eq!(spec.context[0].content, "Use tabs.\n");
+    h.agent.finish(&url(1), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+}
+
+#[tokio::test]
+async fn a_review_that_cannot_reread_its_context_after_a_restart_fails_visibly() {
+    let h = harness(1).await;
+    h.guides.add(ROOT, "docs/style.md", "Use tabs.\n");
+    h.set(
+        Scope::Project(h.widget.id),
+        "context.review",
+        serde_json::json!(["docs/style.md"]),
+    )
+    .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    h.guides.remove(ROOT, "docs/style.md");
+    let after = h.restarted();
+    let Pumped { started, error } = after.pump().await;
+    assert_eq!(error, None);
+    for f in started {
+        f.await.unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Failed);
+    let reason = run.reason.unwrap();
+    assert!(reason.contains("context"), "{reason}");
+    assert!(reason.contains("docs/style.md"), "{reason}");
+    assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
+    assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
+}

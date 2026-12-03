@@ -835,6 +835,27 @@ impl ReviewService {
         Arc::clone(locks.entry(root.to_path_buf()).or_default())
     }
 
+    /// The context files of the review selection of `run`'s project, read again: what a run
+    /// queued before a restart needs, as only the files are lost (the persona is stored with
+    /// the run). The run's stored model and effort go into the selection.
+    async fn reread_context(&self, run: &ReviewRun) -> CoreResult<Vec<ReviewGuide>> {
+        let request = SelectionRequest {
+            model: run.model.clone(),
+            effort: Some(run.effort.to_string()),
+            ..SelectionRequest::default()
+        };
+        let mut selection = self
+            .selection
+            .resolve(run.project, WorkKind::Review, &request)
+            .await?;
+        selection.persona = None;
+        Ok(self
+            .selection
+            .load(run.project, selection)
+            .await?
+            .context_files)
+    }
+
     async fn review_fetched(
         &self,
         run: &ReviewRun,
@@ -870,19 +891,24 @@ impl ReviewService {
             path: g.path.clone(),
             content: strip_frontmatter(&g.content).to_string(),
         });
-        let context = self
+        let frozen = self
             .frozen
             .lock()
             .expect("frozen context poisoned")
-            .remove(&run.id)
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    review = %run.id,
-                    "no frozen context for this review (the daemon restarted since it was queued); \
-                     running it without context files"
-                );
-                Vec::new()
-            });
+            .remove(&run.id);
+        let context = match frozen {
+            Some(context) => context,
+            // Queued before a daemon restart: the files were only frozen in memory.
+            None => match self.reread_context(run).await {
+                Ok(context) => context,
+                Err(e) => {
+                    let _ = self.vcs.remove_worktree(root, &worktree, true).await;
+                    return ReviewOutcome::Failed(format!(
+                        "could not read the review context again after a restart: {e}"
+                    ));
+                }
+            },
+        };
         let spec = ReviewSpec {
             model: run.model.clone(),
             max_comments: usize::try_from(max_comments).unwrap_or(1).max(1),
