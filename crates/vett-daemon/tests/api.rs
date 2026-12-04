@@ -12,7 +12,7 @@ use vett_daemon::agent::{AgentLocator, FixedAgents};
 use vett_daemon::config::Config;
 use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
-use vett_testkit::builders::{pr, repo_info};
+use vett_testkit::builders::{pr, repo_info, worktree};
 use vett_testkit::fakes::{
     FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeRemoteRunner,
     FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
@@ -3870,4 +3870,113 @@ mod project_views {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
+}
+
+/// A project with a main checkout, a task worktree and a stray one, on real directories
+/// (a worktree's existence is checked on disk).
+async fn worktree_fixture(h: &Harness) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let root = base.join("widget");
+    let stray = base.join("stray");
+    for d in [&root, &stray] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let root_s = root.display().to_string();
+    h.register(&root_s, "acme/widget").await;
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "project": "widget", "name": "fix login" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let task_path = std::path::PathBuf::from(task["worktree"].as_str().unwrap());
+    std::fs::create_dir_all(&task_path).unwrap();
+    h.vcs.set_worktrees(
+        &root_s,
+        vec![
+            worktree(&root_s, Some("main")),
+            worktree(&task_path.display().to_string(), Some("vett/fix-login")),
+            worktree(&stray.display().to_string(), Some("stray")),
+            worktree(&base.join("gone").display().to_string(), Some("gone")),
+        ],
+    );
+    (dir, task_path)
+}
+
+#[tokio::test]
+async fn the_worktree_map_lists_rows_with_kinds_and_agents() {
+    let h = harness();
+    let (dir, task_path) = worktree_fixture(&h).await;
+    h.processes.set_agents(vec![vett_core::agent::AgentProcess {
+        pid: 42,
+        parent: None,
+        started: "2026-12-04T10:00:00Z".parse().unwrap(),
+        cwd: task_path.join("src"),
+        vett_task: Some("fix-login".into()),
+    }]);
+    h.vcs
+        .set_dirty(&dir.path().join("stray").display().to_string());
+
+    let (status, body) = call(&h.app, "GET", "/v1/worktrees/map", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["items"].as_array().unwrap();
+    let kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["main", "task", "other", "other"]);
+    assert_eq!(rows[1]["task"], "fix-login");
+    assert_eq!(rows[1]["agents"][0]["pid"], 42);
+    assert_eq!(rows[1]["agents"][0]["vett_task"], "fix-login");
+    assert_eq!(rows[0]["agents"], json!([]));
+    assert_eq!(rows[2]["dirty"], true);
+    assert_eq!(rows[3]["missing"], true);
+    assert!(body.get("agents_error").is_none());
+
+    h.processes.fail(PortError::internal("no /proc"));
+    let (_, body) = call(&h.app, "GET", "/v1/worktrees/map", None).await;
+    assert_eq!(body["agents_error"]["message"], "no /proc");
+    assert_eq!(body["items"][0]["agents"], Value::Null);
+}
+
+#[tokio::test]
+async fn pruning_removes_idle_worktrees_and_reports_the_rest() {
+    let h = harness();
+    let (dir, task_path) = worktree_fixture(&h).await;
+    let stray = dir.path().join("stray").display().to_string();
+    h.vcs.set_dirty(&stray);
+    h.processes.set_agents(vec![vett_core::agent::AgentProcess {
+        pid: 1,
+        parent: None,
+        started: "2026-12-04T10:00:00Z".parse().unwrap(),
+        cwd: task_path.clone(),
+        vett_task: None,
+    }]);
+
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "dry_run": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["skipped"][0]["path"], stray);
+    assert_eq!(body["skipped"][0]["reason"], "local changes");
+
+    let (_, body) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "force": true })),
+    )
+    .await;
+    assert_eq!(body["removed"].as_array().unwrap().len(), 2, "{body}");
+    let (_, map) = call(&h.app, "GET", "/v1/worktrees/map", None).await;
+    assert_eq!(
+        map["items"].as_array().unwrap().len(),
+        2,
+        "main and the busy task"
+    );
 }
