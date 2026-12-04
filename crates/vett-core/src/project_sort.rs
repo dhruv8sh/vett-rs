@@ -1,3 +1,5 @@
+//! Sorting a project view's entries by the view's sort fields (GitHub applies the filter).
+
 use crate::project_view::{
     FieldDef, FieldKind, FieldValue, ProjectEntry, SortDirection, SortField,
 };
