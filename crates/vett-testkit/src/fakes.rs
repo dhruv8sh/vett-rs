@@ -8,6 +8,7 @@ use jiff::SignedDuration;
 use serde_json::Value;
 use uuid::Uuid;
 use vett_core::Timestamp;
+use vett_core::agent::AgentProcess;
 use vett_core::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use vett_core::base::{BaseContext, BaseSuggestion};
 use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
@@ -20,7 +21,7 @@ use vett_core::forge::{
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
     BaseAdvisor, BuildRunner, BuildStore, Clock, DraftWriter, Forge, IdGen, InhibitGuard,
-    PersonaEntry, ProfileEntry, Publisher, ReviewAgent, ReviewStore, SelectionFiles,
+    PersonaEntry, Processes, ProfileEntry, Publisher, ReviewAgent, ReviewStore, SelectionFiles,
     SleepInhibitor, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::project::{Project, RepoSlug};
@@ -1165,7 +1166,7 @@ impl FakeVcs {
     pub fn fail_next_create(&self, error: PortError) {
         *self.fail_next_create.lock().unwrap() = Some(error);
     }
-    /// `remove_worktree(path, force = false)` fails with `Conflict`.
+    /// `remove_worktree(path, force = false)` fails with `Conflict`; `is_dirty(path)` is true.
     pub fn set_dirty(&self, path: &str) {
         self.dirty.lock().unwrap().push(PathBuf::from(path));
     }
@@ -1242,6 +1243,10 @@ impl Vcs for FakeVcs {
             .get(root)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
+        Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
     }
 
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
@@ -1754,6 +1759,33 @@ impl FakeLoad {
 impl SystemLoad for FakeLoad {
     fn snapshot(&self) -> LoadSnapshot {
         self.0.lock().unwrap().clone()
+    }
+}
+
+/// Scripted `Processes`: reports whatever was set, nothing by default.
+#[derive(Default)]
+pub struct FakeProcesses {
+    agents: Mutex<Option<Result<Vec<AgentProcess>, PortError>>>,
+}
+
+impl FakeProcesses {
+    pub fn set_agents(&self, agents: Vec<AgentProcess>) {
+        *self.agents.lock().unwrap() = Some(Ok(agents));
+    }
+    /// `agents` fails with `error`.
+    pub fn fail(&self, error: PortError) {
+        *self.agents.lock().unwrap() = Some(Err(error));
+    }
+}
+
+#[async_trait]
+impl Processes for FakeProcesses {
+    async fn agents(&self) -> Result<Vec<AgentProcess>, PortError> {
+        self.agents
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Ok(Vec::new()))
     }
 }
 
