@@ -314,7 +314,7 @@ struct ForgeData {
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
     snapshots: HashMap<(RepoSlug, u64), ProjectSnapshot>,
-    snapshot_calls: usize,
+    snapshot_filters: Vec<Option<String>>,
     fail_views: HashMap<RepoSlug, PortError>,
     fail_board_views: HashMap<(RepoSlug, u64), PortError>,
     prs: Vec<PullRequest>,
@@ -560,7 +560,11 @@ impl FakeForge {
     }
     /// How many times `project_snapshot` was called.
     pub fn snapshot_calls(&self) -> usize {
-        self.0.lock().unwrap().snapshot_calls
+        self.0.lock().unwrap().snapshot_filters.len()
+    }
+    /// The filter of each `project_snapshot` call, in order.
+    pub fn snapshot_filters(&self) -> Vec<Option<String>> {
+        self.0.lock().unwrap().snapshot_filters.clone()
     }
     /// `project_views` and `project_snapshot` of `repo` fail with `e`.
     pub fn fail_views(&self, repo: &str, e: PortError) {
@@ -1047,9 +1051,10 @@ impl Forge for FakeForge {
         &self,
         repo: &RepoSlug,
         board: &BoardRef,
+        filter: Option<&str>,
     ) -> Result<ProjectSnapshot, PortError> {
         let mut data = self.0.lock().unwrap();
-        data.snapshot_calls += 1;
+        data.snapshot_filters.push(filter.map(str::to_string));
         if let Some(err) = data.fail_views.get(repo) {
             return Err(err.clone());
         }

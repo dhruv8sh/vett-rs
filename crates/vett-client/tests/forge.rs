@@ -71,8 +71,7 @@ async fn handler(
         ("GET", "/v1/forge/project-views/items") => json!({
             "items": [{"repo": "acme/widget", "number": 2, "title": "Crash", "url": "u",
                        "state": "open", "who": "ann +1",
-                       "status": {"project": "Roadmap", "name": "Todo", "color": "GRAY"}}],
-            "skipped_terms": ["no:parent"]
+                       "status": {"project": "Roadmap", "name": "Todo", "color": "GRAY"}}]
         }),
         ("GET", "/v1/forge/labels") => list(json!([{
             "repo": "acme/widget", "name": "bug", "color": "d73a4a", "description": "broken"
@@ -272,7 +271,6 @@ async fn project_views_and_their_items() {
         })
         .await
         .unwrap();
-    assert_eq!(got.skipped_terms, ["no:parent"]);
     let item = &got.items[0];
     assert_eq!((item.number, item.who.as_str()), (2, "ann +1"));
     assert_eq!(item.state, ItemStateDto::Open);

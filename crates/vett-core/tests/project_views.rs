@@ -1,4 +1,5 @@
-//! Project views: choosing boards, listing table views, and a view's filtered items.
+//! Project views: choosing boards, listing table views, and a view's items (filtered by
+//! GitHub, sorted here).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -174,7 +175,7 @@ async fn one_failing_board_leaves_the_others() {
 }
 
 #[tokio::test]
-async fn view_items_filters_sorts_and_maps() {
+async fn view_items_passes_filter_sorts_and_maps() {
     let w = world().await;
     let mut one = issue(1, &["bug"]);
     one.fields.insert("Priority".into(), select("P1", "RED"));
@@ -192,22 +193,22 @@ async fn view_items_filters_sorts_and_maps() {
         base_ref: String::new(),
         board_status: None,
     }];
-    let three = issue(3, &["docs"]);
     let mut pr = project_entry("acme/widget", ContentKind::Pr, 4);
     pr.labels = vec!["bug".into()];
     let mut draft = project_entry("acme/widget", ContentKind::Draft, 0);
     draft.repo = None;
     draft.labels = vec!["bug".into()];
     w.forge
-        .set_snapshot("acme/widget", snapshot(vec![one, two, three, pr, draft]));
+        .set_snapshot("acme/widget", snapshot(vec![one, two, pr, draft]));
     bug_view(&w, "label:bug");
     let got = w
         .service
         .view_items(&slug("acme/widget"), 7, 1, false)
         .await
         .unwrap();
+    assert_eq!(w.forge.snapshot_filters(), [Some("label:bug".to_string())]);
     let numbers: Vec<u64> = got.items.iter().map(|i| i.number).collect();
-    assert_eq!(numbers, [2, 1]);
+    assert_eq!(numbers, [2, 1], "issues only, sorted by Priority");
     let row1 = &got.items[1];
     assert_eq!(row1.who, "ann +1");
     assert_eq!(
@@ -229,22 +230,53 @@ async fn view_items_filters_sorts_and_maps() {
     let row2 = &got.items[0];
     assert_eq!(row2.who, "rep");
     assert_eq!(row2.linked_prs, [30]);
-    assert_eq!(got.skipped_terms.len(), 0);
 }
 
 #[tokio::test]
-async fn skipped_terms_are_reported() {
+async fn github_syntax_is_passed_through_and_blank_filter_is_none() {
     let w = world().await;
     w.forge
-        .set_snapshot("acme/widget", snapshot(vec![issue(1, &["bug"])]));
-    bug_view(&w, "label:bug colour:red");
-    let got = w
-        .service
-        .view_items(&slug("acme/widget"), 7, 1, false)
-        .await
-        .unwrap();
-    assert_eq!(got.skipped_terms, ["colour:red"]);
-    assert_eq!(got.items.len(), 1);
+        .set_snapshot("acme/widget", snapshot(vec![issue(1, &[])]));
+    let or = "parent-issue:a/b#1 Or parent-issue:a/c#2";
+    w.forge.add_views(
+        "acme/widget",
+        7,
+        vec![
+            view(1, "Or", ViewLayout::Table, Some(or)),
+            view(2, "Blank", ViewLayout::Table, Some("  ")),
+            view(3, "None", ViewLayout::Table, None),
+        ],
+    );
+    let repo = slug("acme/widget");
+    for v in [1, 2, 3] {
+        let got = w.service.view_items(&repo, 7, v, false).await.unwrap();
+        assert_eq!(got.items.len(), 1);
+    }
+    assert_eq!(w.forge.snapshot_filters(), [Some(or.to_string()), None]);
+}
+
+#[tokio::test]
+async fn cache_is_per_view_filter() {
+    let w = world().await;
+    w.forge
+        .set_snapshot("acme/widget", snapshot(vec![issue(1, &[])]));
+    w.forge.add_views(
+        "acme/widget",
+        7,
+        vec![
+            view(1, "Bugs", ViewLayout::Table, Some("label:bug")),
+            view(2, "Mine", ViewLayout::Table, Some("assignee:@me")),
+        ],
+    );
+    let repo = slug("acme/widget");
+    w.service.view_items(&repo, 7, 1, false).await.unwrap();
+    w.service.view_items(&repo, 7, 2, false).await.unwrap();
+    w.service.view_items(&repo, 7, 1, false).await.unwrap();
+    w.service.view_items(&repo, 7, 2, false).await.unwrap();
+    assert_eq!(
+        w.forge.snapshot_filters(),
+        [Some("label:bug".into()), Some("assignee:@me".into())]
+    );
 }
 
 #[tokio::test]

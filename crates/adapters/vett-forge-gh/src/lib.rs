@@ -37,7 +37,7 @@ impl GhForge {
         }
     }
 
-    /// Overrides the 120 s limit on posting a review.
+    /// Overrides the 120 s limit on posting a review and fetching a project view's items.
     #[must_use]
     pub fn with_post_timeout(mut self, timeout: Duration) -> Self {
         self.post_timeout = timeout;
@@ -45,15 +45,18 @@ impl GhForge {
     }
 
     async fn gh(&self, args: Vec<String>) -> Result<String, PortError> {
-        self.run(Cmd::new(&self.bin).args(args)).await
+        self.run(Cmd::new(&self.bin).args(args).timeout(self.timeout))
+            .await
+    }
+
+    /// Like [`Self::gh`], with the long (`post_timeout`) limit for slow paginated reads.
+    async fn gh_slow(&self, args: Vec<String>) -> Result<String, PortError> {
+        self.run(Cmd::new(&self.bin).args(args).timeout(self.post_timeout))
+            .await
     }
 
     async fn run(&self, cmd: Cmd) -> Result<String, PortError> {
-        let out = cmd
-            .timeout(self.timeout)
-            .missing_hint(MISSING_HINT)
-            .output()
-            .await?;
+        let out = cmd.missing_hint(MISSING_HINT).output().await?;
         if out.success() {
             Ok(out.stdout)
         } else {
@@ -354,13 +357,15 @@ impl Forge for GhForge {
         &self,
         repo: &RepoSlug,
         board: &BoardRef,
+        filter: Option<&str>,
     ) -> Result<vett_core::project_view::ProjectSnapshot, PortError> {
         let detail = parse::parse_board(&self.gh(args::boards_args(repo)).await?, repo, board)?;
         let json = self
-            .gh(args::project_snapshot_args(
+            .gh_slow(args::project_snapshot_args(
                 &detail.info.owner,
                 detail.owner_is_org,
                 detail.info.number,
+                filter,
             ))
             .await?;
         parse::parse_project_snapshot(&json)

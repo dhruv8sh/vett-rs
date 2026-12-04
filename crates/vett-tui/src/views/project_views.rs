@@ -314,19 +314,10 @@ pub fn draw(app: &App, open: &OpenView, frame: &mut Frame, area: Rect) {
     .record(&app.hits, PaneId::ViewItems, 0)
     .empty(&empty)
     .render(frame, table);
-    let skipped = match &open.items {
-        Some(Ok(d)) => d.skipped_terms.as_slice(),
-        _ => &[],
-    };
-    let footer = if skipped.is_empty() {
-        Line::from(
-            " esc back · enter/o open · l launch issue · m milestone · L labels · / filter · r refresh",
-        )
-        .dim()
-    } else {
-        let terms: Vec<String> = skipped.iter().map(|t| format!("\"{t}\"")).collect();
-        Line::from(format!(" filter: skipped {}", terms.join(", "))).yellow()
-    };
+    let footer = Line::from(
+        " esc back · enter/o open · l launch issue · m milestone · L labels · / filter · r refresh",
+    )
+    .dim();
     frame.render_widget(Paragraph::new(footer), foot);
 }
 
@@ -449,24 +440,24 @@ mod tests {
     }
 
     #[test]
-    fn skipped_filter_terms_show_in_footer() {
+    fn footer_shows_key_hints() {
         let mut app = on_milestones();
         for _ in 0..3 {
             update(&mut app, key('j'));
         }
         update(&mut app, code(KeyCode::Enter));
-        let mut items = view_items();
-        items.skipped_terms = vec!["colour:red".into()];
         update(
             &mut app,
             Msg::ViewItems {
                 repo: "o/a".into(),
                 board: 7,
                 view: 1,
-                result: Ok(items),
+                result: Ok(view_items()),
             },
         );
-        assert!(render(&app, 120, 20).contains(r#"filter: skipped "colour:red""#));
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("esc back"), "{screen}");
+        assert!(!screen.contains("skipped"), "{screen}");
     }
 
     #[test]

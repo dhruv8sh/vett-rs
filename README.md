@@ -184,8 +184,8 @@ vett build fetch <id> --destination out target/release/app
 
 In the TUI's Milestones screen, each repository's GitHub Projects board is listed below the
 milestones, with its table views (`▤`). Press `enter` on a view to list its issues: status, #,
-priority, assignee, title and linked PRs, with the view's filter and sort applied. Filter terms
-vett cannot apply are skipped and named in the footer.
+priority, assignee, title and linked PRs. GitHub applies the view's filter, so any filter that
+works on github.com works here; vett applies the view's sort.
 
 Reading a project needs the `read:project` scope: run `gh auth refresh -s project`.
 

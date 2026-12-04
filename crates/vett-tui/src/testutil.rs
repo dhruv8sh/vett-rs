@@ -701,7 +701,6 @@ pub fn board_views() -> ListDto<vett_api::BoardViewsDto> {
 pub fn view_items() -> vett_api::ViewItemsDto {
     use vett_api::{BoardStatusDto, ItemStateDto, ViewItemDto, ViewItemsDto};
     ViewItemsDto {
-        skipped_terms: vec![],
         items: vec![
             ViewItemDto {
                 repo: "o/a".into(),

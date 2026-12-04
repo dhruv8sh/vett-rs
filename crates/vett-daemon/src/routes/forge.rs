@@ -122,7 +122,6 @@ pub async fn project_view_items(
         .await?;
     Ok(Json(ViewItemsDto {
         items: v.items.into_iter().map(convert::view_item).collect(),
-        skipped_terms: v.skipped_terms,
     }))
 }
 

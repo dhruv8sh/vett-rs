@@ -1,5 +1,5 @@
 //! GitHub Projects views of the registered repositories: which table views a repository's
-//! boards have, and the items of one view, filtered and sorted as the view says.
+//! boards have, and the items of one view: GitHub applies the view's filter, vett sorts.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use crate::error::{CoreError, CoreResult, PortError};
 use crate::forge::{BoardRef, BoardStatus};
 use crate::ports::{Clock, Forge, Store};
 use crate::project::RepoSlug;
-use crate::project_filter::{EvalCtx, Filter, sort_entries};
+use crate::project_sort::sort_entries;
 use crate::project_view::{
     ContentKind, FieldValue, ProjectEntry, ProjectSnapshot, ProjectView, ViewItem, ViewLayout,
 };
@@ -35,14 +35,13 @@ pub struct BoardViews {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewItems {
     pub items: Vec<ViewItem>,
-    /// Filter terms that were ignored (unknown or unreadable).
-    pub skipped_terms: Vec<String>,
 }
 
 /// Repository → the single-select field shown as priority.
 pub type PriorityFields = HashMap<RepoSlug, String>;
 
-type Cache = HashMap<(RepoSlug, u64), (Timestamp, Arc<ProjectSnapshot>)>;
+/// (repo, board, view filter) → when fetched, the filtered snapshot.
+type Cache = HashMap<(RepoSlug, u64, Option<String>), (Timestamp, Arc<ProjectSnapshot>)>;
 
 #[derive(Clone)]
 pub struct ProjectViewsService {
@@ -52,7 +51,6 @@ pub struct ProjectViewsService {
     prefs: Arc<BoardPrefs>,
     priority: Arc<PriorityFields>,
     cache: Arc<Mutex<Cache>>,
-    me: Arc<Mutex<Option<String>>>,
 }
 
 impl ProjectViewsService {
@@ -64,7 +62,6 @@ impl ProjectViewsService {
             prefs: Arc::new(BoardPrefs::new()),
             priority: Arc::new(PriorityFields::new()),
             cache: Arc::new(Mutex::new(HashMap::new())),
-            me: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -152,8 +149,9 @@ impl ProjectViewsService {
         (out, warnings)
     }
 
-    /// The issues of view `view` of project `board`, filtered and sorted as the view says.
-    /// `refresh` bypasses the cache. Cache TTL: 30 s (`CACHE_SECS`).
+    /// The issues of view `view` of project `board`: filtered by GitHub with the view's
+    /// filter, sorted here as the view says. `refresh` bypasses the cache (per repo, board
+    /// and filter). Cache TTL: 30 s (`CACHE_SECS`).
     pub async fn view_items(
         &self,
         repo: &RepoSlug,
@@ -172,23 +170,16 @@ impl ProjectViewsService {
             .ok_or_else(|| CoreError::NotFound {
                 what: format!("view {view} of project {board} of {repo}"),
             })?;
-        let snapshot = self.snapshot(repo, board, refresh).await?;
-        let me = self.me().await;
-        let ctx = EvalCtx {
-            today: self
-                .clock
-                .now()
-                .to_zoned(jiff::tz::TimeZone::system())
-                .date(),
-            me: &me,
-            fields: &snapshot.fields,
-        };
-        let mut filter = Filter::parse(view.filter.as_deref().unwrap_or_default());
-        filter.prepare(&ctx);
+        let filter = view
+            .filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty());
+        let snapshot = self.snapshot(repo, board, filter, refresh).await?;
         let mut entries: Vec<&ProjectEntry> = snapshot
             .entries
             .iter()
-            .filter(|e| e.kind == ContentKind::Issue && filter.matches(e, &ctx))
+            .filter(|e| e.kind == ContentKind::Issue)
             .collect();
         sort_entries(&mut entries, &view.sort, &snapshot.fields);
         let priority_field = self
@@ -199,19 +190,17 @@ impl ProjectViewsService {
             .into_iter()
             .filter_map(|e| to_row(e, &snapshot.title, priority_field))
             .collect();
-        Ok(ViewItems {
-            items,
-            skipped_terms: filter.skipped,
-        })
+        Ok(ViewItems { items })
     }
 
     async fn snapshot(
         &self,
         repo: &RepoSlug,
         board: u64,
+        filter: Option<&str>,
         refresh: bool,
     ) -> CoreResult<Arc<ProjectSnapshot>> {
-        let key = (repo.clone(), board);
+        let key = (repo.clone(), board, filter.map(str::to_string));
         let now = self.clock.now();
         if !refresh
             && let Some((at, snap)) = self.cache.lock().unwrap().get(&key)
@@ -221,25 +210,11 @@ impl ProjectViewsService {
         }
         let snap = Arc::new(
             self.forge
-                .project_snapshot(repo, &BoardRef::Number(board))
+                .project_snapshot(repo, &BoardRef::Number(board), filter)
                 .await?,
         );
         self.cache.lock().unwrap().insert(key, (now, snap.clone()));
         Ok(snap)
-    }
-
-    /// The signed-in user's login, for `@me`; empty (matching nobody) when unknown.
-    async fn me(&self) -> String {
-        if let Some(me) = self.me.lock().unwrap().clone() {
-            return me;
-        }
-        match self.forge.current_user().await {
-            Ok(me) => {
-                *self.me.lock().unwrap() = Some(me.clone());
-                me
-            }
-            Err(_) => String::new(),
-        }
     }
 
     /// vett only touches repositories it was given.
