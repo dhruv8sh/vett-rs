@@ -206,11 +206,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn finds_a_live_claude_process() {
+        use std::os::unix::process::CommandExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
         let exe = dir.join("claude");
         std::os::unix::fs::symlink("/bin/sleep", &exe).unwrap();
+        // argv[0] stays `sleep`: multicall coreutils dispatch on it; the process name
+        // comes from the executable's file name, `claude`.
         let mut child = std::process::Command::new(&exe)
+            .arg0("sleep")
             .arg("30")
             .current_dir(&dir)
             .env(TASK_VAR, "live-task")
