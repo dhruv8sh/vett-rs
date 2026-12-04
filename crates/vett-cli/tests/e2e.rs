@@ -1484,6 +1484,8 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
             "--directory",
             &worktree,
             "--",
+            "env",
+            "VETT_TASK=fix-login",
             "claude",
             "--permission-mode",
             "plan",
@@ -1530,7 +1532,15 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
     ]);
     assert_eq!(code, 0, "{ok}");
     let argv = recorded_argv(&record);
-    assert_eq!(argv[6..], ["claude", "--dangerously-skip-permissions"]);
+    assert_eq!(
+        argv[6..],
+        [
+            "env",
+            "VETT_TASK=fix-login",
+            "claude",
+            "--dangerously-skip-permissions"
+        ]
+    );
 }
 
 #[test]

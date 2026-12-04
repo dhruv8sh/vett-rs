@@ -50,6 +50,9 @@ impl std::fmt::Display for PromptTooLong {
 
 impl std::error::Error for PromptTooLong {}
 
+/// The environment variable that names the task a launched session belongs to.
+pub const TASK_VAR: &str = "VETT_TASK";
+
 /// What to launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -149,6 +152,48 @@ pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Result<Pla
         return Err(PromptTooLong { size });
     }
     let claude = claude_argv(req);
+    // `env` sets VETT_TASK so the daemon can tell which task a running session belongs to.
+    let mut tagged: Vec<OsString> = vec!["env".into(), format!("{TASK_VAR}={}", req.task).into()];
+    tagged.extend(claude.iter().cloned());
+    Ok(build_plan(
+        &req.worktree,
+        &req.title(),
+        tagged,
+        claude,
+        terminal,
+        script_dir,
+    ))
+}
+
+/// The terminal invocation opening `shell` (the user's `$SHELL`, else `/bin/sh`) in `dir`,
+/// titled `vett: <title>`. Built like [`plan`]; `Plan::claude` is empty.
+pub fn shell_plan(
+    dir: &Path,
+    title: &str,
+    shell: &Path,
+    terminal: &Terminal,
+    script_dir: &Path,
+) -> Plan {
+    build_plan(
+        dir,
+        &format!("vett: {title}"),
+        vec![shell.as_os_str().to_owned()],
+        Vec::new(),
+        terminal,
+        script_dir,
+    )
+}
+
+/// `command` in a window titled `title` in `dir`: directly, or through a launcher script for
+/// terminals that take no directory.
+fn build_plan(
+    dir: &Path,
+    title: &str,
+    command: Vec<OsString>,
+    claude: Vec<OsString>,
+    terminal: &Terminal,
+    script_dir: &Path,
+) -> Plan {
     let (cmd, script) = if terminal.kind.needs_script() {
         let path = script_dir.join(format!(
             "launch-{}-{}.sh",
@@ -157,21 +202,21 @@ pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Result<Pla
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let text = script_text(&req.worktree, &claude);
+        let text = script_text(dir, &command);
         (
             vec![OsString::from("/bin/sh"), path.clone().into_os_string()],
             Some(Script { path, text }),
         )
     } else {
-        (claude.clone(), None)
+        (command, None)
     };
-    Ok(Plan {
-        args: terminal.kind.args(&req.worktree, &req.title(), &cmd),
+    Plan {
+        args: terminal.kind.args(dir, title, &cmd),
         terminal: terminal.clone(),
-        cwd: req.worktree.clone(),
+        cwd: dir.to_path_buf(),
         claude,
         script,
-    })
+    }
 }
 
 /// A POSIX shell script that removes itself, changes into `dir` and execs `argv`, every
@@ -344,7 +389,9 @@ mod tests {
                 "--"
             ]
         );
-        assert_eq!(args[5..], strs(&p.claude)[..]);
+        let mut tagged = vec!["env".to_string(), "VETT_TASK=fix-login".to_string()];
+        tagged.extend(strs(&p.claude));
+        assert_eq!(args[5..], tagged[..]);
         assert_eq!(p.cwd, PathBuf::from("/wt/fix login"));
     }
 
@@ -365,8 +412,61 @@ mod tests {
         assert!(
             script
                 .text
+                .contains("exec 'env' 'VETT_TASK=fix-login' 'claude' "),
+            "{}",
+            script.text
+        );
+        assert!(
+            script
+                .text
                 .contains(r"'-rf; fix @src/a.rs $(whoami) '\''q'\''")
         );
+    }
+
+    #[test]
+    fn shell_plan_opens_the_shell_in_the_directory() {
+        let kitty = Terminal {
+            kind: Kind::Kitty,
+            program: "kitty".into(),
+        };
+        let p = shell_plan(
+            Path::new("/wt/a"),
+            "a",
+            Path::new("/bin/zsh"),
+            &kitty,
+            Path::new("/data/launchers"),
+        );
+        assert!(p.script.is_none() && p.claude.is_empty());
+        assert_eq!(p.cwd, PathBuf::from("/wt/a"));
+        assert_eq!(
+            strs(&p.args),
+            [
+                "--title",
+                "vett: a",
+                "--directory",
+                "/wt/a",
+                "--",
+                "/bin/zsh"
+            ]
+        );
+        let xterm = Terminal {
+            kind: Kind::Xterm,
+            program: "xterm".into(),
+        };
+        let p = shell_plan(
+            Path::new("/wt/a"),
+            "a",
+            Path::new("/bin/zsh"),
+            &xterm,
+            Path::new("/data/launchers"),
+        );
+        let script = p.script.unwrap();
+        assert!(
+            script
+                .text
+                .contains("cd -- '/wt/a' || exit 1\nexec '/bin/zsh'\n")
+        );
+        assert_eq!(strs(&p.args)[..2], ["-T", "vett: a"]);
     }
 
     #[test]
