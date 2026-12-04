@@ -220,11 +220,28 @@ mod tests {
             .env(TASK_VAR, "live-task")
             .spawn()
             .unwrap();
+        // Wait for the exec: until then the child still has the test binary's name.
+        let comm = format!("/proc/{}/comm", child.id());
+        for _ in 0..200 {
+            if std::fs::read_to_string(&comm).is_ok_and(|c| c.trim() == "claude") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let comm_now = std::fs::read_to_string(&comm).unwrap_or_default();
         let found = SysProcesses.agents().await;
         let _ = child.kill();
         let _ = child.wait();
         let found = found.unwrap();
-        let mine = found.iter().find(|a| a.pid == child.id()).expect("session");
+        let mine = found
+            .iter()
+            .find(|a| a.pid == child.id())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no session for pid {} (comm {comm_now:?}); found {found:?}",
+                    child.id()
+                )
+            });
         assert_eq!(mine.cwd, dir);
         assert_eq!(mine.vett_task.as_deref(), Some("live-task"));
     }
