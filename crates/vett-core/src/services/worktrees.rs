@@ -145,8 +145,16 @@ impl WorktreeService {
     /// Removes the idle worktrees of the projects in scope that are not main checkouts.
     /// Dirty ones are skipped unless `force`; ones whose directory is gone are cleaned from
     /// git's list. Branches are kept. With `dry_run` nothing is removed and `removed` lists
-    /// what would be.
-    pub async fn prune(&self, scope: Scope, force: bool, dry_run: bool) -> CoreResult<PruneReport> {
+    /// what would be. With `only`, worktrees outside that list (the ones a dry run showed and
+    /// the user confirmed) are left alone, so nothing unconfirmed is removed.
+    pub async fn prune(
+        &self,
+        scope: Scope,
+        force: bool,
+        dry_run: bool,
+        only: Option<&[PathBuf]>,
+    ) -> CoreResult<PruneReport> {
+        let only: Option<Vec<PathBuf>> = only.map(|o| o.iter().map(|p| canonical(p)).collect());
         let scan = self.scan(scope).await?;
         let paths: Vec<PathBuf> = scan
             .rows
@@ -158,6 +166,11 @@ impl WorktreeService {
         for (i, row) in scan.rows.items.iter().enumerate() {
             let path = row.entry.path.clone();
             if row.kind == WorktreeKind::Main {
+                continue;
+            }
+            if let Some(only) = &only
+                && !only.contains(&paths[i])
+            {
                 continue;
             }
             match &row.agents {

@@ -218,7 +218,8 @@ pub enum Action {
         project: String,
     },
     /// Remove the idle worktrees the dry run listed.
-    PruneWorktrees,
+    /// The worktrees the user confirmed removing.
+    PruneWorktrees(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1030,9 +1031,12 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("opening claude…");
             vec![Effect::LaunchPlain { path, project }]
         }
-        Action::PruneWorktrees => {
+        Action::PruneWorktrees(paths) => {
             app.info("removing the idle worktrees…");
-            vec![Effect::PruneWorktrees { dry_run: false }]
+            vec![Effect::PruneWorktrees {
+                dry_run: false,
+                only: Some(paths),
+            }]
         }
     }
 }

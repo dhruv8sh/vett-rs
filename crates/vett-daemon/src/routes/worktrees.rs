@@ -32,6 +32,12 @@ pub async fn prune(
     ApiJson(req): ApiJson<PruneReq>,
 ) -> Result<Json<PruneReportDto>, ApiError> {
     let scope = resolve_scope(&s, req.scope, req.cwd.as_deref()).await?;
-    let report = s.worktrees.prune(scope, req.force, req.dry_run).await?;
+    let only: Option<Vec<std::path::PathBuf>> = req
+        .only
+        .map(|o| o.into_iter().map(std::path::PathBuf::from).collect());
+    let report = s
+        .worktrees
+        .prune(scope, req.force, req.dry_run, only.as_deref())
+        .await?;
     Ok(Json(convert::prune_report(report)))
 }

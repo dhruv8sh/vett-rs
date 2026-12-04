@@ -220,6 +220,9 @@ pub struct PruneReq {
     /// Report what would be removed, remove nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// Remove at most these worktrees (the confirmed dry run's `removed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

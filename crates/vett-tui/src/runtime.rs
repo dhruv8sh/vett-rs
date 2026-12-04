@@ -352,9 +352,10 @@ async fn execute_worktree(client: &Client, options: &Options, effect: Effect) ->
         Effect::Launch(spec) => launch(client, options, spec).await,
         Effect::OpenShell { path, project } => open_shell(client, options, path, project).await,
         Effect::LaunchPlain { path, project } => launch_plain(client, options, path, project).await,
-        Effect::PruneWorktrees { dry_run } => {
+        Effect::PruneWorktrees { dry_run, only } => {
             let req = vett_api::PruneReq {
                 dry_run,
+                only,
                 ..vett_api::PruneReq::default()
             };
             Msg::WorktreesPruned {

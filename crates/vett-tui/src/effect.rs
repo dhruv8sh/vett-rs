@@ -187,7 +187,11 @@ pub enum Effect {
     LaunchPlain { path: String, project: String },
     /// Prune the idle worktrees (never forced: dirty ones are kept); with `dry_run` only list
     /// them. Answered with `Msg::WorktreesPruned`.
-    PruneWorktrees { dry_run: bool },
+    /// `only`: remove at most these (the confirmed dry run's list).
+    PruneWorktrees {
+        dry_run: bool,
+        only: Option<Vec<String>>,
+    },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.
     Author {
         session: u64,

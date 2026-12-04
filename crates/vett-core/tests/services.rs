@@ -831,7 +831,11 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
     m.w.processes
         .set_agents(vec![agent(1, &m.p("src/widget/nested"))]);
     m.dirty("data/reviews/abc/wt");
-    let report = m.worktrees().prune(Scope::All, false, false).await.unwrap();
+    let report = m
+        .worktrees()
+        .prune(Scope::All, false, false, None)
+        .await
+        .unwrap();
     // main never; nested has an agent (kept silently); the review checkout is dirty; the
     // task worktree and the missing one go (git is asked to prune the missing one).
     assert_eq!(
@@ -857,15 +861,37 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
 }
 
 #[tokio::test]
+async fn prune_removes_only_the_confirmed_worktrees() {
+    let m = MapWorld::new().await;
+    let only = [m.p("gone/stray")];
+    let report = m
+        .worktrees()
+        .prune(Scope::All, false, false, Some(&only))
+        .await
+        .unwrap();
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    assert_eq!(map.rows.items.len(), 4);
+}
+
+#[tokio::test]
 async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
     let m = MapWorld::new().await;
     m.dirty("data/reviews/abc/wt");
-    let dry = m.worktrees().prune(Scope::All, false, true).await.unwrap();
+    let dry = m
+        .worktrees()
+        .prune(Scope::All, false, true, None)
+        .await
+        .unwrap();
     assert_eq!(dry.removed.len(), 3, "{dry:?}");
     assert_eq!(dry.skipped.len(), 1);
     let map = m.worktrees().map(Scope::All).await.unwrap();
     assert_eq!(map.rows.items.len(), 5);
-    let forced = m.worktrees().prune(Scope::All, true, false).await.unwrap();
+    let forced = m
+        .worktrees()
+        .prune(Scope::All, true, false, None)
+        .await
+        .unwrap();
     assert_eq!(forced.removed.len(), 4, "{forced:?}");
     assert_eq!(forced.skipped, vec![]);
 }
@@ -874,7 +900,11 @@ async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
 async fn prune_skips_everything_when_the_scan_fails() {
     let m = MapWorld::new().await;
     m.w.processes.fail(PortError::internal("no /proc"));
-    let report = m.worktrees().prune(Scope::All, true, false).await.unwrap();
+    let report = m
+        .worktrees()
+        .prune(Scope::All, true, false, None)
+        .await
+        .unwrap();
     assert_eq!(report.removed, Vec::<PathBuf>::new());
     assert_eq!(report.skipped.len(), 4);
     assert!(
@@ -911,7 +941,7 @@ async fn prune_skips_a_worktree_that_gets_an_agent_at_the_recheck() {
         calls: std::sync::atomic::AtomicUsize::new(0),
         then: agent(9, &busy),
     }));
-    let report = service.prune(Scope::All, false, false).await.unwrap();
+    let report = service.prune(Scope::All, false, false, None).await.unwrap();
     assert!(
         report
             .skipped
@@ -925,7 +955,11 @@ async fn prune_skips_a_worktree_that_gets_an_agent_at_the_recheck() {
 async fn prune_reports_failures_and_continues() {
     let m = MapWorld::new().await;
     m.w.vcs.fail_next_remove(PortError::internal("busy"));
-    let report = m.worktrees().prune(Scope::All, false, false).await.unwrap();
+    let report = m
+        .worktrees()
+        .prune(Scope::All, false, false, None)
+        .await
+        .unwrap();
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert_eq!(report.removed.len(), 3, "{report:?}");
 }

@@ -248,6 +248,7 @@ async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) 
         cwd,
         force,
         dry_run: true,
+        only: None,
     };
     let preview = ctx.client.worktree_prune(&req).await?;
     if dry_run {
@@ -275,6 +276,7 @@ async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) 
         }
     }
     req.dry_run = false;
+    req.only = Some(preview.removed.clone());
     let done = ctx.client.worktree_prune(&req).await?;
     report(ctx.json, &done, false);
     if !done.failed.is_empty() {

@@ -104,7 +104,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('l') => Some(with_row(app, launch)),
         KeyCode::Char('P') => {
             app.info("looking for idle worktrees…");
-            Some(vec![Effect::PruneWorktrees { dry_run: true }])
+            Some(vec![Effect::PruneWorktrees {
+                dry_run: true,
+                only: None,
+            }])
         }
         _ => None,
     }
@@ -217,7 +220,7 @@ pub fn on_pruned(
                 lines,
             )
             .with_key('y', "remove"),
-            Action::PruneWorktrees,
+            Action::PruneWorktrees(report.removed.clone()),
         );
         return Vec::new();
     }
@@ -533,7 +536,13 @@ mod tests {
     fn p_lists_the_idle_worktrees_in_a_confirm_then_prunes() {
         let mut app = open();
         let fx = update(&mut app, key('P'));
-        assert_eq!(fx, [Effect::PruneWorktrees { dry_run: true }]);
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: true,
+                only: None
+            }]
+        );
         let report = vett_api::PruneReportDto {
             removed: vec!["/wt/docs".into(), "/wt/scratch".into()],
             skipped: vec![vett_api::SkippedDto {
@@ -557,7 +566,13 @@ mod tests {
             "{screen}"
         );
         let fx = update(&mut app, key('y'));
-        assert_eq!(fx, [Effect::PruneWorktrees { dry_run: false }]);
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: false,
+                only: Some(vec!["/wt/docs".into(), "/wt/scratch".into()])
+            }]
+        );
         let fx = update(
             &mut app,
             Msg::WorktreesPruned {
