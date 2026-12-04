@@ -182,7 +182,7 @@ fn check_agent(opts: &LaunchArgs) -> Result<(), ErrorBody> {
 
 /// `apps.terminal`, else `$TERMINAL`, else the first terminal found. A value the daemon took
 /// from the config file is read fresh from the file here.
-fn choose_terminal(
+pub(super) fn choose_terminal(
     settings: Option<&SettingsDto>,
     config: &Config,
 ) -> Result<terminal::Terminal, ErrorBody> {
@@ -388,7 +388,7 @@ fn strip_comments(text: &str) -> String {
         .to_string()
 }
 
-fn confirm(question: &str) -> bool {
+pub(super) fn confirm(question: &str) -> bool {
     dialoguer::Confirm::new()
         .with_prompt(question)
         .default(true)

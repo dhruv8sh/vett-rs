@@ -245,6 +245,80 @@ pub fn worktrees(json: bool, list: &ListDto<WorktreeDto>) {
     out!("{t}");
 }
 
+/// `claude 12345 (2h, task fix-login)`, `idle` without sessions, `?` when the scan failed.
+pub fn agents_cell(agents: Option<&[vett_api::AgentDto]>, now: jiff::Timestamp) -> String {
+    let Some(agents) = agents else {
+        return "?".to_string();
+    };
+    if agents.is_empty() {
+        return "idle".to_string();
+    }
+    agents
+        .iter()
+        .map(|a| {
+            let age = fmt_age(age_between(&a.started, now));
+            match &a.vett_task {
+                Some(t) => format!("claude {} ({age}, task {t})", a.pid),
+                None => format!("claude {} ({age})", a.pid),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn age_between(rfc3339: &str, now: jiff::Timestamp) -> u64 {
+    rfc3339.parse::<jiff::Timestamp>().map_or(0, |t| {
+        u64::try_from(now.as_second() - t.as_second()).unwrap_or(0)
+    })
+}
+
+/// `42s`, `5m`, `3h`, `2d`.
+fn fmt_age(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+pub fn worktree_map(json: bool, map: &vett_api::WorktreeMapDto) {
+    if json {
+        return print_json(map);
+    }
+    warnings(&map.warnings);
+    if let Some(e) = &map.agents_error {
+        eprintln!("warning: cannot tell which agents run where: {}", e.message);
+    }
+    if map.items.is_empty() {
+        return out!("No worktrees.");
+    }
+    let now = jiff::Timestamp::now();
+    let mut t = table(&["PROJECT", "PATH", "BRANCH", "KIND", "DIRTY", "AGENTS"]);
+    for w in &map.items {
+        t.add_row(vec![
+            w.project.clone(),
+            w.path.clone(),
+            w.branch.clone().unwrap_or_else(|| {
+                format!("detached {}", w.head.chars().take(8).collect::<String>())
+            }),
+            if w.missing {
+                format!("{} (missing)", w.kind)
+            } else {
+                w.kind.clone()
+            },
+            match w.dirty {
+                Some(true) => "*",
+                Some(false) => "",
+                None => "?",
+            }
+            .to_string(),
+            agents_cell(w.agents.as_deref(), now),
+        ]);
+    }
+    out!("{t}");
+}
+
 pub fn projects(json: bool, projects: &[ProjectDto]) {
     if json {
         return print_json(projects);
@@ -523,7 +597,30 @@ pub fn cost_table(r: &vett_api::CostReportDto) -> Table {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_uptime, guide_cell, truncate, write_outcome};
+    use super::{agents_cell, fmt_uptime, guide_cell, truncate, write_outcome};
+
+    #[test]
+    fn agents_cell_shows_idle_unknown_and_sessions() {
+        let now: jiff::Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        assert_eq!(agents_cell(None, now), "?");
+        assert_eq!(agents_cell(Some(&[]), now), "idle");
+        let agents = [
+            vett_api::AgentDto {
+                pid: 12345,
+                started: "2026-12-04T10:00:00Z".into(),
+                vett_task: Some("fix-login".into()),
+            },
+            vett_api::AgentDto {
+                pid: 7,
+                started: "2026-12-04T11:55:00Z".into(),
+                vett_task: None,
+            },
+        ];
+        assert_eq!(
+            agents_cell(Some(&agents), now),
+            "claude 12345 (2h, task fix-login), claude 7 (5m)"
+        );
+    }
 
     fn run(short: &str, state: &str, verdict: Option<&str>) -> vett_api::ReviewDto {
         serde_json::from_value(serde_json::json!({

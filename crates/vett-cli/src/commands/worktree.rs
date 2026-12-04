@@ -1,0 +1,305 @@
+//! `vett worktree`: which agents run in which worktrees, and acting on them. Open and launch
+//! run here (this process has the desktop session's environment); the daemon only maps and
+//! prunes.
+
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+use vett_api::{
+    ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto, TaskQuery,
+    WorktreeMapDto, WorktreeRowDto, routes,
+};
+use vett_daemon::config::Config;
+use vett_launch::{Mode, Request};
+
+use super::{CmdResult, apps, cwd};
+use crate::cli::{LaunchArgs, WorktreeCommand};
+use crate::ctx::Ctx;
+use crate::output;
+
+pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
+    match command {
+        WorktreeCommand::List { idle, current } => list(ctx, idle, current).await,
+        WorktreeCommand::Open { target } => open(ctx, &target).await,
+        WorktreeCommand::Launch { target, yes } => launch(ctx, &target, yes).await,
+        WorktreeCommand::Prune {
+            force,
+            yes,
+            dry_run,
+            current,
+        } => prune(ctx, force, yes, dry_run, current).await,
+    }
+}
+
+fn scope(current: bool) -> Result<ScopeParams, ErrorBody> {
+    Ok(ScopeParams {
+        scope: if current {
+            ScopeParam::Current
+        } else {
+            ScopeParam::All
+        },
+        cwd: Some(cwd()?.display().to_string()),
+    })
+}
+
+fn is_idle(row: &WorktreeRowDto) -> bool {
+    row.agents.as_ref().is_some_and(Vec::is_empty)
+}
+
+async fn list(ctx: &Ctx, idle: bool, current: bool) -> CmdResult {
+    let mut map = ctx.client.worktree_map(&scope(current)?).await?;
+    if idle {
+        map.items.retain(is_idle);
+    }
+    output::worktree_map(ctx.json, &map);
+    Ok(())
+}
+
+/// The row `target` names: an existing path that is a worktree, else a task slug.
+fn resolve<'a>(map: &'a WorktreeMapDto, target: &str) -> Result<&'a WorktreeRowDto, ErrorBody> {
+    if let Ok(path) = std::fs::canonicalize(target) {
+        let found = map.items.iter().find(|r| {
+            std::fs::canonicalize(&r.path).unwrap_or_else(|_| PathBuf::from(&r.path)) == path
+        });
+        if let Some(row) = found {
+            return Ok(row);
+        }
+    }
+    let mut by_slug = map
+        .items
+        .iter()
+        .filter(|r| r.task.as_deref() == Some(target));
+    match (by_slug.next(), by_slug.next()) {
+        (Some(row), None) => Ok(row),
+        (Some(_), Some(_)) => Err(ErrorBody::new(
+            ErrorCode::Usage,
+            format!("task `{target}` is in more than one project; use the worktree path"),
+        )),
+        _ => Err(ErrorBody::new(
+            ErrorCode::NotFound,
+            format!("`{target}` is neither a worktree path nor a task of a registered project"),
+        )
+        .with_hint("see `vett worktree list`")),
+    }
+}
+
+async fn target_row(ctx: &Ctx, target: &str) -> Result<WorktreeRowDto, ErrorBody> {
+    // Everywhere, so a path outside the current project works too.
+    let map = ctx.client.worktree_map(&scope(false)?).await?;
+    let row = resolve(&map, target)?.clone();
+    if row.missing || !Path::new(&row.path).is_dir() {
+        return Err(ErrorBody::new(
+            ErrorCode::NotFound,
+            format!("the worktree is missing: {}", row.path),
+        )
+        .with_hint("`vett worktree prune` cleans up missing worktrees"));
+    }
+    Ok(row)
+}
+
+async fn open(ctx: &Ctx, target: &str) -> CmdResult {
+    let row = target_row(ctx, target).await?;
+    let config = Config::load(&ctx.paths.config_file())
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
+    let settings = apps::settings(ctx, Some(&row.project)).await;
+    let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    let name = dir_name(&row.path);
+    let plan = vett_launch::shell_plan(
+        Path::new(&row.path),
+        &name,
+        &shell,
+        &term,
+        &ctx.paths.launchers(),
+    );
+    spawn(&plan)?;
+    if ctx.json {
+        output::print_json(&serde_json::json!({ "path": row.path, "terminal": term.kind.name() }));
+    } else {
+        out!("Opened a {} window in {}", term.kind.name(), row.path);
+    }
+    Ok(())
+}
+
+fn dir_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn spawn(plan: &vett_launch::Plan) -> Result<u32, ErrorBody> {
+    vett_launch::spawn(plan).map_err(|e| {
+        ErrorBody::new(
+            ErrorCode::DependencyMissing,
+            format!("cannot start {}: {e}", plan.terminal.program.display()),
+        )
+        .with_hint(vett_launch::terminal::TerminalError::NoneFound.hint())
+    })
+}
+
+fn confirm(question: &str, default: bool) -> bool {
+    dialoguer::Confirm::new()
+        .with_prompt(question)
+        .default(default)
+        .interact_opt()
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+fn has_tty() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+async fn launch(ctx: &Ctx, target: &str, yes: bool) -> CmdResult {
+    let row = target_row(ctx, target).await?;
+    let busy = row.agents.as_ref().is_some_and(|a| !a.is_empty());
+    if busy {
+        if yes || !has_tty() {
+            return Err(ErrorBody::new(
+                ErrorCode::Refused,
+                format!("an agent is already running in {}", row.path),
+            )
+            .with_hint("open a shell there with `vett worktree open`"));
+        }
+        if !confirm(
+            &format!(
+                "An agent is already running in {}. Launch another?",
+                row.path
+            ),
+            false,
+        ) {
+            return Err(ErrorBody::new(ErrorCode::Interrupted, "not launched"));
+        }
+    }
+    if let Some(slug) = &row.task {
+        let task: TaskDto = ctx
+            .client
+            .get_query(
+                &routes::task(slug),
+                &TaskQuery {
+                    project: Some(row.project.clone()),
+                },
+            )
+            .await?;
+        let opts = LaunchArgs {
+            yes: yes || busy,
+            ..LaunchArgs::default()
+        };
+        return super::launch::run(ctx, &task, Some(row.project.clone()), opts).await;
+    }
+    launch_plain(ctx, &row, yes || busy).await
+}
+
+/// `claude` without a prompt in a terminal in a worktree that belongs to no task.
+async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
+    let config = Config::load(&ctx.paths.config_file())
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
+    let settings = apps::settings(ctx, Some(&row.project)).await;
+    let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
+    let name = dir_name(&row.path);
+    let mode = Mode::default();
+    vett_launch::confirmations(mode, has_tty(), yes, false)
+        .map_err(|m| ErrorBody::new(ErrorCode::Usage, m))
+        .and_then(|asks| {
+            if asks.launch && !confirm(&format!("Open claude in {}?", row.path), true) {
+                Err(ErrorBody::new(ErrorCode::Interrupted, "not launched"))
+            } else {
+                Ok(())
+            }
+        })?;
+    let req = Request {
+        task: name,
+        worktree: PathBuf::from(&row.path),
+        prompt: String::new(),
+        attached: Vec::new(),
+        mode,
+        effort: None,
+        model: None,
+        persona: None,
+        claude: config
+            .agents
+            .claude
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("claude")),
+    };
+    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
+    spawn(&plan)?;
+    if ctx.json {
+        output::print_json(&serde_json::json!({ "path": row.path, "terminal": term.kind.name() }));
+    } else {
+        out!(
+            "Launched claude in a new {} window: {}",
+            term.kind.name(),
+            row.path
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) -> CmdResult {
+    let ScopeParams { scope, cwd } = scope(current)?;
+    let mut req = PruneReq {
+        scope,
+        cwd,
+        force,
+        dry_run: true,
+    };
+    let preview = ctx.client.worktree_prune(&req).await?;
+    if dry_run {
+        report(ctx.json, &preview, true);
+        return Ok(());
+    }
+    if preview.removed.is_empty() {
+        report(ctx.json, &preview, false);
+        return Ok(());
+    }
+    if !yes {
+        if ctx.json || !has_tty() {
+            return Err(ErrorBody::new(
+                ErrorCode::Refused,
+                "nothing removed: the removal was not confirmed",
+            )
+            .with_hint("pass --yes, or --dry-run to only list"));
+        }
+        report(false, &preview, true);
+        if !confirm(
+            &format!("Remove {} worktree(s)?", preview.removed.len()),
+            false,
+        ) {
+            return Err(ErrorBody::new(ErrorCode::Interrupted, "nothing removed"));
+        }
+    }
+    req.dry_run = false;
+    let done = ctx.client.worktree_prune(&req).await?;
+    report(ctx.json, &done, false);
+    if !done.failed.is_empty() {
+        output::set_exit_code(ErrorCode::Internal.exit_code());
+    }
+    Ok(())
+}
+
+fn report(json: bool, r: &PruneReportDto, would: bool) {
+    if json {
+        return output::print_json(r);
+    }
+    let verb = if would { "would remove" } else { "removed" };
+    for p in &r.removed {
+        out!("{verb}  {p}");
+    }
+    for s in &r.skipped {
+        out!("skipped  {} ({})", s.path, s.reason);
+    }
+    for f in &r.failed {
+        out!("failed   {}: {}", f.path, f.error.message);
+    }
+    if r.removed.is_empty() && r.skipped.is_empty() && r.failed.is_empty() {
+        out!("No idle worktrees to remove.");
+    } else if !r.skipped.is_empty() {
+        out!("Worktrees with local changes are kept; --force removes them too.");
+    }
+}
