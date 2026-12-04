@@ -3786,7 +3786,6 @@ mod project_views {
                 color: "RED".into(),
             },
         );
-        let three = project_entry("acme/widget", ContentKind::Issue, 3);
         h.forge.set_snapshot(
             "acme/widget",
             ProjectSnapshot {
@@ -3798,7 +3797,7 @@ mod project_views {
                         options: vec!["P0".into(), "P1".into()],
                     },
                 }],
-                entries: vec![one, two, three],
+                entries: vec![one, two],
             },
         );
         h
@@ -3838,7 +3837,8 @@ mod project_views {
             .collect();
         assert_eq!(numbers, [2, 1]);
         assert_eq!(body["items"][0]["state"], "open");
-        assert_eq!(body["skipped_terms"], json!([]));
+        assert!(body.get("skipped_terms").is_none(), "{body}");
+        assert_eq!(h.forge.snapshot_filters(), [Some("label:bug".to_string())]);
     }
 
     #[tokio::test]

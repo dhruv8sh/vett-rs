@@ -228,11 +228,13 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         board: &BoardRef,
     ) -> Result<Vec<ProjectView>, PortError>;
-    /// Every item of project `board` with its field values, and the project's fields.
+    /// The items of project `board` matching `filter` (GitHub's view filter syntax; every
+    /// item when `None`) with their field values, and the project's fields.
     async fn project_snapshot(
         &self,
         repo: &RepoSlug,
         board: &BoardRef,
+        filter: Option<&str>,
     ) -> Result<ProjectSnapshot, PortError>;
 }
 
