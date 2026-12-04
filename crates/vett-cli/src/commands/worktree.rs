@@ -200,7 +200,7 @@ async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
     let settings = apps::settings(ctx, Some(&row.project)).await;
     let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
     let name = dir_name(&row.path);
-    let mode = Mode::default();
+    let mode = Mode::Default;
     vett_launch::confirmations(mode, has_tty(), yes, false)
         .map_err(|m| ErrorBody::new(ErrorCode::Usage, m))
         .and_then(|asks| {

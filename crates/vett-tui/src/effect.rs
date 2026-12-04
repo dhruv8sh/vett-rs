@@ -179,6 +179,15 @@ pub enum Effect {
         kind: String,
         selection: vett_api::SelectionRequestDto,
     },
+    /// Open a terminal with the user's shell in worktree `path` of `project`; answered with
+    /// `Msg::Done(Done::ShellOpened)` or `Msg::Failed`.
+    OpenShell { path: String, project: String },
+    /// Open claude without a prompt in a terminal in worktree `path` (one that belongs to no
+    /// task); answered with `Msg::Done(Done::Launched)` or `Msg::Failed`.
+    LaunchPlain { path: String, project: String },
+    /// Prune the idle worktrees (never forced: dirty ones are kept); with `dry_run` only list
+    /// them. Answered with `Msg::WorktreesPruned`.
+    PruneWorktrees { dry_run: bool },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.
     Author {
         session: u64,

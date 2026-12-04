@@ -21,6 +21,7 @@ pub enum PaneId {
     /// Queue and recent builds (one cursor).
     Builds,
     Tasks,
+    Worktrees,
     Milestones,
     MilestoneItems,
     /// A project view's items.
