@@ -63,12 +63,12 @@ Project: vett roadmap
   `SortField { field: String, direction: Asc | Desc }`.
 - `project_snapshot(repo, board, filter) -> ProjectSnapshot`: the project's items matching
   the view filter (`items(query: $q)`; all items when there is none), paged
-  (`--paginate --slurp`, as the milestone queries) under the long 120 s timeout. Per item: content kind (issue / PR /
-  draft), repository, number, title, state and state reason, issue type, parent issue,
+  (`--paginate --slurp`, as the milestone queries) under the long 120 s timeout.
+  Per item: content kind (issue / PR / draft), repository, number, title, state and state reason, issue type, parent issue,
   labels, assignees, author, milestone, created / updated / closed dates, closing PRs, and
   every field value (text, number, date, single-select with colour, iteration with start
   and duration). Also the project's field definitions, including each iteration field's
-  iterations, so `@current` can be resolved.
+  iterations, so iteration fields sort by start date.
 - These need the `read:project` scope; a missing scope reuses the existing hint
   (`gh auth refresh -s project`).
 
@@ -103,7 +103,7 @@ GitHub applies the view's filter: its string is passed as `ProjectV2.items(query
 every qualifier GitHub supports (`OR`, `@me`, `@current`, `parent-issue:` …) behaves as on
 github.com. Fetching only the matching items keeps large boards fast (a 1300-item board
 took ~39 s to fetch whole, past gh's 30 s read limit); the snapshot call still runs under
-the 120 s limit, as filters matching most of a board can take ~20 s.
+the 120 s limit, since a filter matching most of a large board can still take a while.
 
 ### Sort
 
