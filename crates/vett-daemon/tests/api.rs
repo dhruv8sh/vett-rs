@@ -31,6 +31,7 @@ pub struct Harness {
     pub writer: Arc<FakeDraftWriter>,
     pub inhibitor: Arc<FakeInhibitor>,
     pub notifier: Arc<vett_testkit::fakes::FakeNotifier>,
+    pub processes: Arc<vett_testkit::fakes::FakeProcesses>,
     pub clock: Arc<FixedClock>,
     /// The fake runner of each configured remote, by name.
     pub remotes: Remotes,
@@ -75,6 +76,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let notifier = Arc::new(vett_testkit::fakes::FakeNotifier::default());
     let clock = Arc::new(FixedClock::default());
     let remotes = Remotes::default();
+    let processes = Arc::new(vett_testkit::fakes::FakeProcesses::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -88,6 +90,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         clock: clock.clone(),
         ids: Arc::new(SeqIds::default()),
         inhibitor: inhibitor.clone(),
+        processes: processes.clone(),
         notifier: notifier.clone(),
         state: store.clone(),
         costs: store.clone(),
@@ -118,6 +121,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         writer,
         inhibitor,
         notifier,
+        processes,
         clock,
         remotes,
     }

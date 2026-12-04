@@ -6,24 +6,28 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use vett_core::Timestamp;
+use vett_core::agent::AgentProcess;
 use vett_core::error::{CoreError, PortError, PortErrorKind};
 use vett_core::event::Event;
 use vett_core::event::{EventKind, NewEvent};
 use vett_core::forge::{ItemState, ListQuery, StateFilter};
 use vett_core::ids::ProjectId;
-use vett_core::ports::Store;
+use vett_core::ports::{Store, TaskStore};
 use vett_core::project::Project;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_query::{ForgeQueryService, Scope};
 use vett_core::services::projects::ProjectService;
-use vett_core::services::worktrees::WorktreeService;
+use vett_core::services::worktrees::{WorktreeKind, WorktreeMap, WorktreeRow, WorktreeService};
 use vett_testkit::builders::{issue, pr, repo_info, worktree};
-use vett_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_testkit::fakes::{
+    FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
+};
 
 struct World {
     store: Arc<MemStore>,
     forge: Arc<FakeForge>,
     vcs: Arc<FakeVcs>,
+    processes: Arc<FakeProcesses>,
     publisher: Arc<RecordingPublisher>,
     events: Arc<EventLog>,
     projects: ProjectService,
@@ -52,6 +56,7 @@ impl World {
             store,
             forge,
             vcs,
+            processes: Arc::new(FakeProcesses::default()),
             publisher,
             events,
             projects,
@@ -65,8 +70,11 @@ impl World {
     fn worktrees(&self) -> WorktreeService {
         WorktreeService::new(
             self.store.clone(),
+            self.store.clone(),
             self.vcs.clone(),
+            self.processes.clone(),
             PathBuf::from("/data/worktrees"),
+            PathBuf::from("/data/reviews"),
         )
     }
 
@@ -658,4 +666,266 @@ async fn a_failed_board_fetch_keeps_the_listing_and_adds_one_board_warning() {
         "{:?}",
         prs.warnings
     );
+}
+
+fn agent(pid: u32, cwd: &Path) -> AgentProcess {
+    AgentProcess {
+        pid,
+        parent: None,
+        started: "2026-12-04T10:00:00Z".parse().unwrap(),
+        cwd: cwd.to_path_buf(),
+        vett_task: None,
+    }
+}
+
+/// A project with a main checkout, a nested worktree inside it, a task worktree (`fix`), a
+/// review checkout and a worktree whose directory is gone, all under a temp directory
+/// (existence is checked on disk).
+struct MapWorld {
+    w: World,
+    base: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl MapWorld {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let w = World::new();
+        let root = base.join("src/widget");
+        let project = w
+            .with_repo(&root.display().to_string(), "acme/widget")
+            .await;
+        let mut task = vett_testkit::builders::task(1, &project, "fix");
+        task.worktree = base.join("data/worktrees/widget/fix");
+        w.store.insert_task(&task).await.unwrap();
+        let entries = [
+            ("src/widget", Some("main")),
+            ("src/widget/nested", Some("nested")),
+            ("data/worktrees/widget/fix", Some("vett/fix")),
+            ("data/reviews/abc/wt", None),
+            ("gone/stray", Some("stray")),
+        ];
+        for (rel, _) in &entries[..4] {
+            std::fs::create_dir_all(base.join(rel)).unwrap();
+        }
+        w.vcs.set_worktrees(
+            &root.display().to_string(),
+            entries
+                .iter()
+                .map(|(rel, b)| worktree(&base.join(rel).display().to_string(), *b))
+                .collect(),
+        );
+        Self { w, base, _dir: dir }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.base.join(rel)
+    }
+
+    fn service(&self, processes: Arc<dyn vett_core::ports::Processes>) -> WorktreeService {
+        WorktreeService::new(
+            self.w.store.clone(),
+            self.w.store.clone(),
+            self.w.vcs.clone(),
+            processes,
+            self.p("data/worktrees"),
+            self.p("data/reviews"),
+        )
+    }
+
+    fn worktrees(&self) -> WorktreeService {
+        self.service(self.w.processes.clone())
+    }
+
+    fn dirty(&self, rel: &str) {
+        self.w.vcs.set_dirty(&self.p(rel).display().to_string());
+    }
+}
+
+fn row<'a>(map: &'a WorktreeMap, path: &Path) -> &'a WorktreeRow {
+    map.rows
+        .items
+        .iter()
+        .find(|r| r.entry.path == path)
+        .unwrap()
+}
+
+fn pids(map: &WorktreeMap, path: &Path) -> Vec<u32> {
+    row(map, path)
+        .agents
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|a| a.pid)
+        .collect()
+}
+
+#[tokio::test]
+async fn map_classifies_kinds_and_assigns_agents_by_longest_prefix() {
+    let m = MapWorld::new().await;
+    let mut tagged = agent(3, &m.p("data/worktrees/widget/fix/src"));
+    tagged.vett_task = Some("fix".into());
+    m.w.processes.set_agents(vec![
+        agent(1, &m.p("src/widget/docs")),
+        agent(2, &m.p("src/widget/nested/deep")),
+        tagged,
+        agent(4, Path::new("/somewhere/else")),
+    ]);
+    m.dirty("src/widget/nested");
+
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    assert!(map.agents_error.is_none());
+    let kinds: Vec<_> = map.rows.items.iter().map(|r| r.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            WorktreeKind::Main,
+            WorktreeKind::Other,
+            WorktreeKind::Task("fix".into()),
+            WorktreeKind::Review,
+            WorktreeKind::Other,
+        ]
+    );
+    assert_eq!(pids(&map, &m.p("src/widget")), vec![1]);
+    assert_eq!(pids(&map, &m.p("src/widget/nested")), vec![2]);
+    assert_eq!(pids(&map, &m.p("data/worktrees/widget/fix")), vec![3]);
+    assert_eq!(pids(&map, &m.p("data/reviews/abc/wt")), Vec::<u32>::new());
+    assert_eq!(row(&map, &m.p("src/widget/nested")).dirty, Some(true));
+    assert_eq!(row(&map, &m.p("src/widget")).dirty, Some(false));
+    let stray = row(&map, &m.p("gone/stray"));
+    assert!(stray.missing);
+    assert_eq!(stray.dirty, None, "missing: no dirty check");
+}
+
+#[tokio::test]
+async fn map_with_failed_scan_has_unknown_agents() {
+    let m = MapWorld::new().await;
+    m.w.processes.fail(PortError::internal("no /proc"));
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    assert_eq!(map.rows.items.len(), 5);
+    assert!(map.rows.items.iter().all(|r| r.agents.is_none()));
+    assert!(map.agents_error.is_some());
+}
+
+#[tokio::test]
+async fn map_warns_for_a_failing_project_and_lists_the_rest() {
+    let m = MapWorld::new().await;
+    m.w.with_repo("/src/gadget", "acme/gadget").await;
+    m.w.vcs
+        .fail_worktrees("/src/gadget", PortError::internal("git exploded"));
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    assert_eq!(map.rows.warnings.len(), 1);
+    assert_eq!(map.rows.items.len(), 5);
+}
+
+fn names(base: &Path, v: &[PathBuf]) -> Vec<String> {
+    v.iter()
+        .map(|p| p.strip_prefix(base).unwrap().display().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn prune_removes_only_idle_non_main_clean_worktrees() {
+    let m = MapWorld::new().await;
+    m.w.processes
+        .set_agents(vec![agent(1, &m.p("src/widget/nested"))]);
+    m.dirty("data/reviews/abc/wt");
+    let report = m.worktrees().prune(Scope::All, false, false).await.unwrap();
+    // main never; nested has an agent (kept silently); the review checkout is dirty; the
+    // task worktree and the missing one go (git is asked to prune the missing one).
+    assert_eq!(
+        names(&m.base, &report.removed),
+        vec!["data/worktrees/widget/fix", "gone/stray"]
+    );
+    assert_eq!(
+        report.skipped,
+        vec![(m.p("data/reviews/abc/wt"), "local changes".to_string())]
+    );
+    assert_eq!(report.failed, vec![]);
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    let left: Vec<_> = map
+        .rows
+        .items
+        .iter()
+        .map(|r| r.entry.path.clone())
+        .collect();
+    assert_eq!(
+        names(&m.base, &left),
+        vec!["src/widget", "src/widget/nested", "data/reviews/abc/wt"]
+    );
+}
+
+#[tokio::test]
+async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
+    let m = MapWorld::new().await;
+    m.dirty("data/reviews/abc/wt");
+    let dry = m.worktrees().prune(Scope::All, false, true).await.unwrap();
+    assert_eq!(dry.removed.len(), 3, "{dry:?}");
+    assert_eq!(dry.skipped.len(), 1);
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    assert_eq!(map.rows.items.len(), 5);
+    let forced = m.worktrees().prune(Scope::All, true, false).await.unwrap();
+    assert_eq!(forced.removed.len(), 4, "{forced:?}");
+    assert_eq!(forced.skipped, vec![]);
+}
+
+#[tokio::test]
+async fn prune_skips_everything_when_the_scan_fails() {
+    let m = MapWorld::new().await;
+    m.w.processes.fail(PortError::internal("no /proc"));
+    let report = m.worktrees().prune(Scope::All, true, false).await.unwrap();
+    assert_eq!(report.removed, Vec::<PathBuf>::new());
+    assert_eq!(report.skipped.len(), 4);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|(_, why)| why == "agent scan failed")
+    );
+}
+
+/// Reports no agent on the first scan and one on every later scan.
+struct AppearingAgent {
+    calls: std::sync::atomic::AtomicUsize,
+    then: AgentProcess,
+}
+
+#[async_trait]
+impl vett_core::ports::Processes for AppearingAgent {
+    async fn agents(&self) -> Result<Vec<AgentProcess>, PortError> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(if n == 0 {
+            vec![]
+        } else {
+            vec![self.then.clone()]
+        })
+    }
+}
+
+#[tokio::test]
+async fn prune_skips_a_worktree_that_gets_an_agent_at_the_recheck() {
+    let m = MapWorld::new().await;
+    let busy = m.p("data/worktrees/widget/fix");
+    let service = m.service(Arc::new(AppearingAgent {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        then: agent(9, &busy),
+    }));
+    let report = service.prune(Scope::All, false, false).await.unwrap();
+    assert!(
+        report
+            .skipped
+            .contains(&(busy.clone(), "agent running".to_string())),
+        "{report:?}"
+    );
+    assert!(!report.removed.contains(&busy));
+}
+
+#[tokio::test]
+async fn prune_reports_failures_and_continues() {
+    let m = MapWorld::new().await;
+    m.w.vcs.fail_next_remove(PortError::internal("busy"));
+    let report = m.worktrees().prune(Scope::All, false, false).await.unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.removed.len(), 3, "{report:?}");
 }

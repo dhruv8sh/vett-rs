@@ -124,6 +124,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         clock: Arc::new(SystemClock),
         ids: Arc::new(UuidV7Ids),
         inhibitor: Arc::from(vett_system::inhibit::system_inhibitor()),
+        processes: Arc::new(vett_system::SysProcesses),
         notifier: Arc::from(vett_system::notify::system_notifier()),
         remotes: ssh_remotes(paths.runtime_dir.join("ssh")),
     };

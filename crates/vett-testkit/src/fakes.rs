@@ -1074,6 +1074,7 @@ pub struct FakeVcs {
     branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
+    fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
@@ -1165,6 +1166,10 @@ impl FakeVcs {
     /// The next `create_worktree` fails with `error` and changes nothing.
     pub fn fail_next_create(&self, error: PortError) {
         *self.fail_next_create.lock().unwrap() = Some(error);
+    }
+    /// The next `remove_worktree` fails with `error`.
+    pub fn fail_next_remove(&self, error: PortError) {
+        *self.fail_next_remove.lock().unwrap() = Some(error);
     }
     /// `remove_worktree(path, force = false)` fails with `Conflict`; `is_dirty(path)` is true.
     pub fn set_dirty(&self, path: &str) {
@@ -1323,6 +1328,9 @@ impl Vcs for FakeVcs {
         path: &Path,
         force: bool,
     ) -> Result<(), PortError> {
+        if let Some(e) = self.fail_next_remove.lock().unwrap().take() {
+            return Err(e);
+        }
         if !force && self.dirty.lock().unwrap().iter().any(|d| d == path) {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
