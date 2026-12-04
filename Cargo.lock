@@ -2830,10 +2830,12 @@ dependencies = [
 name = "vett-system"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "jiff",
  "rustix",
  "sysinfo",
  "tempfile",
+ "tokio",
  "tracing",
  "uuid",
  "vett-core",
