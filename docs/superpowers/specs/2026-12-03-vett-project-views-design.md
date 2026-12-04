@@ -14,8 +14,8 @@ filter and sort applied. Board and roadmap views are not shown.
 In:
 - Listing table views per board, under the milestones.
 - A view items table: issues only, fixed columns.
-- vett evaluates the view's filter in full (GitHub's API returns the filter string, not the
-  matching items) and applies the view's sort.
+- GitHub applies the view's filter (`ProjectV2.items(query:)`); vett applies the view's
+  sort.
 
 Out:
 - Board and roadmap layouts, the view's group-by, and its visible-field selection.
@@ -50,7 +50,7 @@ Project: vett roadmap
   - linked PRs: the numbers of the pull requests closing the issue, `#12 #15`.
 - Only issues are listed. Pull requests on the board are left out, as are draft items.
 - Keys `o`, `l`, `m`, `L` and `I` work as in milestone items. `r` refetches the view.
-- Footer: `filter: skipped "<term>"…` when any filter term was skipped (see below).
+- Footer: the key hints.
 - A board that cannot be fetched shows one warning row under its heading; the milestones
   still load.
 
@@ -61,33 +61,33 @@ Project: vett roadmap
 - `project_views(repo, board) -> Vec<ProjectView>`: one GraphQL query.
   `ProjectView { number, name, layout, filter: Option<String>, sort: Vec<SortField> }`,
   `SortField { field: String, direction: Asc | Desc }`.
-- `project_view_items(repo, board) -> ProjectItems`: every item of the project, paged
-  (`--paginate --slurp`, as the milestone queries). Per item: content kind (issue / PR /
+- `project_snapshot(repo, board, filter) -> ProjectSnapshot`: the project's items matching
+  the view filter (`items(query: $q)`; all items when there is none), paged
+  (`--paginate --slurp`, as the milestone queries) under the long 120 s timeout. Per item: content kind (issue / PR /
   draft), repository, number, title, state and state reason, issue type, parent issue,
   labels, assignees, author, milestone, created / updated / closed dates, closing PRs, and
   every field value (text, number, date, single-select with colour, iteration with start
   and duration). Also the project's field definitions, including each iteration field's
   iterations, so `@current` can be resolved.
-- `viewer_login()`: the gh user, for `@me` (fetched once, cached).
 - These need the `read:project` scope; a missing scope reuses the existing hint
   (`gh auth refresh -s project`).
 
 ### Core
 
-- `vett-core/src/project_filter/`: pure parser and evaluator (no I/O), see below.
+- `vett-core/src/project_sort.rs`: the view's sort (pure, no I/O), see below.
 - `vett-core/src/services/project_views.rs`: `ProjectViews` service.
   - `views(repo)`: the boards per the rules above and their table views
     (`layout == TABLE_LAYOUT`).
-  - `view_items(repo, board, view)`: fetch items, evaluate the filter, keep issues, sort,
-    map to `ViewItem` rows; returns the rows and the skipped filter terms.
-  - Items are cached per board for the forge refresh interval.
+  - `view_items(repo, board, view)`: fetch the items matching the view's filter, keep
+    issues, sort, map to `ViewItem` rows.
+  - Items are cached per (repo, board, filter) for 30 s.
 - Config: `priority_field` (default `"Priority"`) under `[projects."owner/name"]`.
 
 ### API and daemon
 
 - `GET` project views: per repository, boards with their table views or a warning. Fetched
   with the milestones refresh.
-- `GET` view items for (repo, board, view): rows plus `skipped_terms`.
+- `GET` view items for (repo, board, view): rows.
 - DTOs: `ProjectViewsDto`, `ProjectViewDto`, `ViewItemDto`, `FieldValueDto`.
 
 ### TUI
@@ -97,61 +97,18 @@ Project: vett roadmap
 - `views/project_views.rs`: the view items table, its keys and footer. Shares the item
   actions with milestone items through `item_edit` and `new_task`.
 
-## Filter engine
+## Filtering
 
-Evaluated per item; an item is shown when every term matches.
-
-### Syntax
-
-- Terms are separated by whitespace, outside quotes. Terms are ANDed.
-- A term is `[-]qualifier:value[,value…]` or free text. Comma values are ORed. A leading
-  `-` negates the whole term.
-- Values may be quoted: `status:"In progress"`. Qualifier names and text comparisons are
-  case-insensitive.
-- Free text (no qualifier) matches the item title as a substring.
-
-### Qualifiers
-
-| Qualifier | Matches |
-|---|---|
-| `is:` | `open`, `closed`, `merged`, `draft`, `issue`, `pr` |
-| `status:` | the Status field option |
-| `label:` | any of the item's labels |
-| `assignee:` | any assignee; `@me` |
-| `author:` | the author; `@me` |
-| `milestone:` | milestone title |
-| `repo:` | `owner/name` |
-| `reason:` | state reason (`completed`, `not planned`, `reopened`) |
-| `type:` | issue type |
-| `parent-issue:` | `owner/repo#N` |
-| `updated:`, `created:`, `closed:` | item dates |
-| `no:<field>` / `has:<field>` | field is empty / set (built-ins and custom fields) |
-| `<custom field>:` | by field type, below |
-
-### Values by field type
-
-- Text: equality; `*` wildcards.
-- Single-select: option name.
-- Number: equality, `>`, `>=`, `<`, `<=`, ranges `a..b` (either end may be `*`).
-- Date: as number, with `YYYY-MM-DD`, `@today`, and offsets `@today-7d`
-  (`d`, `w`, `m`, `y`).
-- Iteration: iteration title, `@current`, `@next`, `@previous`, offsets `@current+1`;
-  resolved from the field's iteration start dates and durations against the clock.
-
-### Unknown terms
-
-A term the parser cannot read, or naming a field the project lacks, is **skipped**
-(treated as matching) and reported in `skipped_terms`; the TUI footer shows it. A view is
-never empty or wrong without saying so.
+GitHub applies the view's filter: its string is passed as `ProjectV2.items(query:)`, so
+every qualifier GitHub supports (`OR`, `@me`, `@current`, `parent-issue:` …) behaves as on
+github.com. Fetching only the matching items keeps large boards fast (a 1300-item board
+took ~39 s to fetch whole, past gh's 30 s read limit); the snapshot call still runs under
+the 120 s limit, as filters matching most of a board can take ~20 s.
 
 ### Sort
 
 `sortByFields` in order, each with its direction, comparing by field type; empty values
 last. With no sort, the project's item order is kept.
-
-### Clock and user
-
-The evaluator takes `today` and the viewer login as inputs, so tests are deterministic.
 
 ## Errors
 
@@ -161,12 +118,12 @@ The evaluator takes `today` and the viewer login as inputs, so tests are determi
 
 ## Testing
 
-- `project_filter`: table tests for each qualifier, negation, OR, quoting, comparisons,
-  ranges, `@today` offsets, iteration tokens (fixed clock), `@me`, wildcards, `no:`/`has:`,
-  skipped terms; sort per field type and empties last.
-- gh adapter: parsing recorded GraphQL JSON for views and items (pages, missing fields).
+- `project_sort`: sort per field type and empties last.
+- gh adapter: parsing recorded GraphQL JSON for views and items (pages, missing fields);
+  `q=` passed only with a filter.
 - `vett-testkit`: fake forge methods and builders for views and items; service tests for
-  board selection, layout filtering, issues-only, priority field config, caching.
+  board selection, layout filtering, the view's filter reaching the forge, issues-only,
+  priority field config, caching per view filter.
 - Daemon API tests for both routes.
 - TUI tests: grouped rows, `enter`/`esc`, columns (including author fallback and `-`),
-  footer warning, board warning row.
+  footer key hints, board warning row.
