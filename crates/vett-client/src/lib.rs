@@ -8,6 +8,7 @@ mod selection;
 mod settings;
 mod sse;
 mod tasks;
+mod worktrees;
 
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;

@@ -76,6 +76,7 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
         clock: Arc::new(FixedClock::at(&later)),
         ids: Arc::new(SeqIds::default()),
         inhibitor: Arc::new(vett_testkit::fakes::FakeInhibitor::default()),
+        processes: Arc::new(vett_testkit::fakes::FakeProcesses::default()),
         notifier: Arc::new(vett_testkit::fakes::FakeNotifier::default()),
         state: store.clone(),
         costs: store.clone(),

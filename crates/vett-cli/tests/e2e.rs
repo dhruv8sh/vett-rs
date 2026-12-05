@@ -1484,6 +1484,8 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
             "--directory",
             &worktree,
             "--",
+            "env",
+            "VETT_TASK=fix-login",
             "claude",
             "--permission-mode",
             "plan",
@@ -1530,7 +1532,15 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
     ]);
     assert_eq!(code, 0, "{ok}");
     let argv = recorded_argv(&record);
-    assert_eq!(argv[6..], ["claude", "--dangerously-skip-permissions"]);
+    assert_eq!(
+        argv[6..],
+        [
+            "env",
+            "VETT_TASK=fix-login",
+            "claude",
+            "--dangerously-skip-permissions"
+        ]
+    );
 }
 
 #[test]
@@ -2240,4 +2250,60 @@ fn an_unreachable_remote_falls_back_and_says_so() {
         .map(|r| r["name"].clone())
         .collect();
     assert_eq!(names, vec![json!("buildbox"), json!("flaky")], "{status}");
+}
+
+#[test]
+fn worktree_list_and_prune_dry_run() {
+    let env = Env::new();
+    // Registers the project.
+    env.vett()
+        .args(["list", "prs", "--current"])
+        .assert()
+        .success();
+    let extra = env.repo.parent().unwrap().join("widget-extra");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "extra",
+            extra.to_str().unwrap(),
+        ],
+    );
+
+    let (code, body) = env.json(&["worktree", "list", "--current"]);
+    assert_eq!(code, 0, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["kind"], "main", "{body}");
+    assert_eq!(items[1]["kind"], "other", "{body}");
+    assert_eq!(items[1]["branch"], "extra", "{body}");
+    assert_eq!(items[1]["missing"], false, "{body}");
+    assert!(items[1]["agents"].as_array().unwrap().is_empty(), "{body}");
+
+    let out = env
+        .vett()
+        .args(["worktree", "list", "--idle"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("AGENTS") && text.contains("idle") && text.contains("widget-extra"),
+        "{text}"
+    );
+
+    let (code, report) = env.json(&["worktree", "prune", "--dry-run", "--current"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["removed"],
+        serde_json::json!([extra.display().to_string()]),
+        "{report}"
+    );
+    assert!(extra.exists(), "a dry run removes nothing");
+
+    let (code, report) = env.json(&["worktree", "prune", "--yes", "--current"]);
+    assert_eq!(code, 0, "{report}");
+    assert!(!extra.exists());
 }

@@ -9,8 +9,8 @@ use vett_core::Timestamp;
 use vett_core::error::PortError;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, RemoteBuildRunner,
-    ReviewStore, SleepInhibitor, StateStore, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, Processes,
+    RemoteBuildRunner, ReviewStore, SleepInhibitor, StateStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
@@ -50,6 +50,8 @@ pub struct Ports {
     pub ids: Arc<dyn IdGen>,
     /// Keeps the machine awake per `power.keep_awake`.
     pub inhibitor: Arc<dyn SleepInhibitor>,
+    /// The Claude Code sessions running on the machine.
+    pub processes: Arc<dyn Processes>,
     /// Desktop notifications per `notifications.*`.
     pub notifier: Arc<dyn Notifier>,
     /// What the daemon remembers across restarts (seen review requests, ...).
@@ -244,6 +246,21 @@ fn worktree_root(paths: &Paths) -> std::path::PathBuf {
     std::fs::canonicalize(&root).unwrap_or(root)
 }
 
+fn worktree_service(
+    ports: &Ports,
+    paths: &Paths,
+    managed_root: std::path::PathBuf,
+) -> WorktreeService {
+    WorktreeService::new(
+        ports.store.clone(),
+        ports.tasks.clone(),
+        ports.vcs.clone(),
+        ports.processes.clone(),
+        managed_root,
+        review_paths(paths).work_dir,
+    )
+}
+
 /// Costs are counted per local day, in the daemon's time zone.
 fn cost_service(
     ports: &Ports,
@@ -290,11 +307,7 @@ impl AppState {
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
         let worktree_root = worktree_root(&paths);
-        let worktrees = WorktreeService::new(
-            ports.store.clone(),
-            ports.vcs.clone(),
-            worktree_root.clone(),
-        );
+        let worktrees = worktree_service(&ports, &paths, worktree_root.clone());
         let tasks = TaskService::new(
             ports.store.clone(),
             ports.tasks.clone(),

@@ -209,7 +209,9 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::FetchSettings { .. } | Effect::FetchProjects => "a settings fetch",
         Effect::SetSetting { .. } | Effect::UnsetSetting { .. } => "a settings change",
         Effect::ListFiles { .. } => "a file listing",
-        Effect::Launch(_) => "a claude launch",
+        Effect::Launch(_) | Effect::LaunchPlain { .. } => "a claude launch",
+        Effect::OpenShell { .. } => "a terminal open",
+        Effect::PruneWorktrees { .. } => "a worktree prune",
         Effect::LaunchPlan { .. } => "a launch profile lookup",
         Effect::FetchSelection { .. } => "a profile list",
         Effect::ResolveSelection { .. } => "a selection preview",
@@ -236,6 +238,7 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Runs one non-terminal effect and returns the message answering it, if any.
+#[allow(clippy::too_many_lines)]
 async fn execute(
     client: &Client,
     options: &Options,
@@ -290,7 +293,10 @@ async fn execute(
                 .unwrap_or_default();
             Msg::Files { worktree, entries }
         }
-        Effect::Launch(spec) => launch(client, options, spec).await,
+        worktree @ (Effect::Launch(_)
+        | Effect::OpenShell { .. }
+        | Effect::LaunchPlain { .. }
+        | Effect::PruneWorktrees { .. }) => execute_worktree(client, options, worktree).await,
         Effect::LaunchPlan {
             task_id,
             project,
@@ -338,6 +344,30 @@ async fn execute(
             error: ErrorBody::internal("terminal effects run on the main loop"),
         },
     })
+}
+
+/// The terminal-opening effects of [`execute`]: launches, shells, and the worktree prune.
+async fn execute_worktree(client: &Client, options: &Options, effect: Effect) -> Msg {
+    match effect {
+        Effect::Launch(spec) => launch(client, options, spec).await,
+        Effect::OpenShell { path, project } => open_shell(client, options, path, project).await,
+        Effect::LaunchPlain { path, project } => launch_plain(client, options, path, project).await,
+        Effect::PruneWorktrees { dry_run, only } => {
+            let req = vett_api::PruneReq {
+                dry_run,
+                only,
+                ..vett_api::PruneReq::default()
+            };
+            Msg::WorktreesPruned {
+                dry_run,
+                result: client.worktree_prune(&req).await.map_err(|e| e.body()),
+            }
+        }
+        other => Msg::Failed {
+            what: format!("internal: {other:?}"),
+            error: ErrorBody::internal("not a worktree effect"),
+        },
+    }
 }
 
 /// The settings effects of [`execute`].
@@ -503,25 +533,112 @@ async fn launch_plan(
     }
 }
 
+/// `apps.terminal` of the project (the config file's `[terminal] command` is its global
+/// layer), else what the TUI was started with.
+async fn choose_terminal(
+    client: &Client,
+    options: &Options,
+    project: &str,
+) -> Result<vett_launch::terminal::Terminal, ErrorBody> {
+    let setting = app_setting(client, Some(project), "apps.terminal")
+        .await
+        .and_then(|c| vett_launch::apps::terminal_program(Some(&c)))
+        .or_else(|| options.terminal.clone());
+    vett_launch::terminal::choose_here(setting.as_deref()).map_err(|e| {
+        ErrorBody::new(ErrorCode::DependencyMissing, e.to_string()).with_hint(e.hint())
+    })
+}
+
+fn spawn_failed(terminal: &vett_launch::terminal::Terminal, e: &std::io::Error) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::DependencyMissing,
+        format!("cannot start {}: {e}", terminal.program.display()),
+    )
+}
+
+fn dir_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Opens a terminal with `$SHELL` in the worktree.
+async fn open_shell(client: &Client, options: &Options, path: String, project: String) -> Msg {
+    let failed = |error: ErrorBody| Msg::Failed {
+        what: format!("cannot open a terminal in {path}"),
+        error,
+    };
+    let terminal = match choose_terminal(client, options, &project).await {
+        Ok(t) => t,
+        Err(e) => return failed(e),
+    };
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    let plan = vett_launch::shell_plan(
+        Path::new(&path),
+        &dir_name(&path),
+        &shell,
+        &terminal,
+        &options.launchers,
+    );
+    if let Err(e) = vett_launch::spawn(&plan) {
+        return failed(spawn_failed(&terminal, &e));
+    }
+    Msg::Done(Done::ShellOpened {
+        terminal: terminal.kind.name().to_string(),
+        path,
+    })
+}
+
+/// Opens claude without a prompt in a terminal in the worktree.
+async fn launch_plain(client: &Client, options: &Options, path: String, project: String) -> Msg {
+    let name = dir_name(&path);
+    let failed = |error: ErrorBody| Msg::Failed {
+        what: format!("cannot launch claude in {path}"),
+        error,
+    };
+    let terminal = match choose_terminal(client, options, &project).await {
+        Ok(t) => t,
+        Err(e) => return failed(e),
+    };
+    let req = vett_launch::Request {
+        task: name.clone(),
+        worktree: PathBuf::from(&path),
+        prompt: String::new(),
+        attached: Vec::new(),
+        mode: vett_launch::Mode::Default,
+        effort: None,
+        model: None,
+        persona: None,
+        claude: options
+            .claude
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("claude")),
+    };
+    let plan = match vett_launch::plan(&req, &terminal, &options.launchers) {
+        Ok(plan) => plan,
+        Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
+    };
+    if let Err(e) = vett_launch::spawn(&plan) {
+        return failed(spawn_failed(&terminal, &e));
+    }
+    Msg::Done(Done::Launched {
+        slug: name,
+        terminal: terminal.kind.name().to_string(),
+        warning: None,
+    })
+}
+
 /// Opens the claude window for `spec` and records the launch with the daemon.
 async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchSpec) -> Msg {
     let failed = |error: ErrorBody| Msg::Failed {
         what: format!("cannot launch claude for {}", spec.slug),
         error,
     };
-    // apps.terminal of the project (the config file's `[terminal] command` is its global
-    // layer), else what the TUI was started with.
-    let setting = app_setting(client, Some(&spec.project), "apps.terminal")
-        .await
-        .and_then(|c| vett_launch::apps::terminal_program(Some(&c)))
-        .or_else(|| options.terminal.clone());
-    let terminal = match vett_launch::terminal::choose_here(setting.as_deref()) {
+    let terminal = match choose_terminal(client, options, &spec.project).await {
         Ok(t) => t,
-        Err(e) => {
-            return failed(
-                ErrorBody::new(ErrorCode::DependencyMissing, e.to_string()).with_hint(e.hint()),
-            );
-        }
+        Err(e) => return failed(e),
     };
     let req = vett_launch::Request {
         task: spec.slug.clone(),
@@ -549,10 +666,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
     };
     if let Err(e) = vett_launch::spawn(&plan) {
-        return failed(ErrorBody::new(
-            ErrorCode::DependencyMissing,
-            format!("cannot start {}: {e}", terminal.program.display()),
-        ));
+        return failed(spawn_failed(&terminal, &e));
     }
     let recorded = client
         .post_query::<_, _, TaskDto>(
@@ -849,6 +963,11 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
             Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
         }
         Resource::Costs => Loaded::Costs(client.cost_summary(None).await?),
+        Resource::Worktrees => Loaded::Worktrees(
+            client
+                .worktree_map(&vett_api::ScopeParams::default())
+                .await?,
+        ),
     })
 }
 

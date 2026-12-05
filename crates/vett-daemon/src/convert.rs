@@ -1,7 +1,8 @@
 use vett_api::{
-    BoardViewsDto, EventDto, ForgeItemDto, IssueDto, ItemChangeDto, ItemKindDto, ItemStateDto,
-    ItemUpdateDto, LabelDto, LinkedPrDto, ListDto, MilestoneDto, MilestoneStateDto, ProjectDto,
-    ProjectViewDto, PullRequestDto, ViewItemDto, WarningDto, WorktreeDto,
+    AgentDto, BoardViewsDto, EventDto, FailedDto, ForgeItemDto, IssueDto, ItemChangeDto,
+    ItemKindDto, ItemStateDto, ItemUpdateDto, LabelDto, LinkedPrDto, ListDto, MilestoneDto,
+    MilestoneStateDto, ProjectDto, ProjectViewDto, PruneReportDto, PullRequestDto, SkippedDto,
+    ViewItemDto, WarningDto, WorktreeDto, WorktreeMapDto, WorktreeRowDto,
 };
 use vett_core::event::Event;
 use vett_core::forge::{
@@ -10,7 +11,9 @@ use vett_core::forge::{
 use vett_core::project::Project;
 use vett_core::services::forge_meta::{ItemChange, ItemUpdate};
 use vett_core::services::forge_query::{Listing, RepoWarning};
-use vett_core::services::worktrees::WorktreeView;
+use vett_core::services::worktrees::{
+    PruneReport, WorktreeKind, WorktreeMap, WorktreeRow, WorktreeView,
+};
 
 use crate::error::port_code;
 
@@ -169,6 +172,67 @@ pub fn worktree(v: WorktreeView) -> WorktreeDto {
         head: v.entry.head,
         detached: v.entry.detached,
         managed: v.managed,
+    }
+}
+
+pub fn worktree_map(m: WorktreeMap) -> WorktreeMapDto {
+    let l = listing(m.rows, worktree_row);
+    WorktreeMapDto {
+        items: l.items,
+        warnings: l.warnings,
+        agents_error: m.agents_error.map(crate::error::port_body),
+    }
+}
+
+fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
+    let (kind, task) = match r.kind {
+        WorktreeKind::Main => ("main", None),
+        WorktreeKind::Task(slug) => ("task", Some(slug)),
+        WorktreeKind::Review => ("review", None),
+        WorktreeKind::Other => ("other", None),
+    };
+    WorktreeRowDto {
+        project: r.project,
+        path: r.entry.path.display().to_string(),
+        branch: r.entry.branch,
+        head: r.entry.head,
+        detached: r.entry.detached,
+        kind: kind.to_string(),
+        task,
+        dirty: r.dirty,
+        missing: r.missing,
+        agents: r.agents.map(|a| {
+            a.into_iter()
+                .map(|a| AgentDto {
+                    pid: a.pid,
+                    started: a.started.to_string(),
+                    vett_task: a.vett_task,
+                })
+                .collect()
+        }),
+    }
+}
+
+pub fn prune_report(r: PruneReport) -> PruneReportDto {
+    let path = |p: std::path::PathBuf| p.display().to_string();
+    PruneReportDto {
+        removed: r.removed.into_iter().map(path).collect(),
+        skipped: r
+            .skipped
+            .into_iter()
+            .map(|(p, reason)| SkippedDto {
+                path: path(p),
+                reason,
+            })
+            .collect(),
+        failed: r
+            .failed
+            .into_iter()
+            .map(|(p, e)| FailedDto {
+                path: path(p),
+                error: crate::error::port_body(e),
+            })
+            .collect(),
     }
 }
 
