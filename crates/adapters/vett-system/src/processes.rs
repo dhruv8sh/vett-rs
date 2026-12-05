@@ -237,9 +237,17 @@ mod tests {
             .iter()
             .find(|a| a.pid == child.id())
             .unwrap_or_else(|| {
+                let all = scan();
+                let me = all.iter().find(|p| p.pid == child.id()).cloned();
+                let parent = me
+                    .as_ref()
+                    .and_then(|m| m.parent)
+                    .and_then(|pp| all.iter().find(|p| p.pid == pp).cloned());
                 panic!(
-                    "no session for pid {} (comm {comm_now:?}); found {found:?}",
-                    child.id()
+                    "no session for pid {} (comm {comm_now:?}); found {found:?}; \
+                     scanned {} procs; me {me:?}; parent {parent:?}",
+                    child.id(),
+                    all.len()
                 )
             });
         assert_eq!(mine.cwd, dir);
