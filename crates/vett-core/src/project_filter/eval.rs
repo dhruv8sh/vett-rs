@@ -144,7 +144,7 @@ fn qualified(q: &str, v: &str, e: &ProjectEntry, ctx: &EvalCtx) -> bool {
             v.to_string()
         }
     };
-    let day = |t: &crate::Timestamp| t.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let day = |t: &crate::Timestamp| t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     match q {
         "is" => match v.to_ascii_lowercase().as_str() {
             "open" => e.state == ItemState::Open,

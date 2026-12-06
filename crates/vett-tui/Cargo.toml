@@ -3,8 +3,11 @@ name = "vett-tui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 description = "Terminal UI for the vett daemon"
 
 [dependencies]

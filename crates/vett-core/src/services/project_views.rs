@@ -178,7 +178,7 @@ impl ProjectViewsService {
             today: self
                 .clock
                 .now()
-                .to_zoned(jiff::tz::TimeZone::system())
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
                 .date(),
             me: &me,
             fields: &snapshot.fields,

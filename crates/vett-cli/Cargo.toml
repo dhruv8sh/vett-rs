@@ -3,9 +3,11 @@ name = "vett-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 repository.workspace = true
 license.workspace = true
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
 description = "Orchestrate agentic development and review"
 
 [[bin]]

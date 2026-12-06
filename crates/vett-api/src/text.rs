@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 // The table is shared with vett-core (`review::is_hidden_char`).
-include!("../../vett-core/src/hidden_chars.rs");
+include!("hidden_chars.rs");
 
 /// `text` with every hidden character (see [`is_hidden_char`]) replaced by a visible stand-in:
 /// C0 controls by their Control Pictures symbol (`\r` → `␍`, ESC → `␛`), DEL by `␡`, and

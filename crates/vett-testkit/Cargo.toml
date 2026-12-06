@@ -3,8 +3,13 @@ name = "vett-testkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Test fakes and fixtures for vett crates"
+publish = false
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 
 [dependencies]
 vett-core.workspace = true
