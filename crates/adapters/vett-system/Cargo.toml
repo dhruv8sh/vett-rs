@@ -12,6 +12,8 @@ rust-version.workspace = true
 
 [dependencies]
 vett-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
 jiff.workspace = true
 rustix.workspace = true
 sysinfo.workspace = true

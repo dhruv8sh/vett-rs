@@ -21,6 +21,7 @@ pub mod review_start;
 pub mod reviews;
 pub mod settings;
 pub mod tasks;
+pub mod worktrees;
 
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
@@ -40,6 +41,7 @@ pub fn shown(view: ViewId) -> &'static [Resource] {
         ViewId::Builds => builds::SHOWN,
         ViewId::Tasks => tasks::SHOWN,
         ViewId::Milestones => milestones::SHOWN,
+        ViewId::Worktrees => worktrees::SHOWN,
         ViewId::Settings => &[],
     }
 }
@@ -65,6 +67,7 @@ fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
         ViewId::Builds => builds::KEYS,
         ViewId::Tasks => tasks::KEYS,
         ViewId::Milestones => milestones::KEYS,
+        ViewId::Worktrees => worktrees::KEYS,
         ViewId::Settings => settings::KEYS,
     }
 }
@@ -76,6 +79,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Prs => prs::on_key(app, key),
         ViewId::Builds => builds::on_key(app, key),
         ViewId::Milestones => milestones::on_key(app, key),
+        ViewId::Worktrees => worktrees::on_key(app, key),
         ViewId::Tasks => tasks::on_key(app, key),
         ViewId::Settings => settings::on_key(app, key),
         ViewId::Dashboard => None,
@@ -90,6 +94,7 @@ pub fn nav(app: &mut App, nav: Nav) {
         ViewId::Builds => builds::nav(app, nav),
         ViewId::Tasks => tasks::nav(app, nav),
         ViewId::Milestones => milestones::nav(app, nav),
+        ViewId::Worktrees => worktrees::nav(app, nav),
         ViewId::Settings => settings::nav(app, nav),
     }
 }
@@ -101,6 +106,7 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         Resource::Tasks => tasks::on_loaded(app),
         Resource::MyPrs | Resource::ReviewRequests => prs::on_loaded(app),
         Resource::Milestones => milestones::on_loaded(app),
+        Resource::Worktrees => worktrees::on_loaded(app),
         Resource::Status | Resource::Reviews | Resource::Costs => {}
     }
     reviews::on_loaded(app, resource);
@@ -118,6 +124,7 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
         ViewId::Prs => Some(&mut app.prs.filter),
         ViewId::Builds => Some(&mut app.builds.filter),
         ViewId::Tasks => Some(&mut app.tasks.filter),
+        ViewId::Worktrees => Some(&mut app.worktrees.filter),
         ViewId::Milestones if app.milestones.view.is_some() => {
             app.milestones.view.as_mut().map(|v| &mut v.filter)
         }
@@ -136,6 +143,7 @@ pub fn refollow(app: &mut App) {
     tasks::on_loaded(app);
     prs::on_loaded(app);
     milestones::on_loaded(app);
+    worktrees::on_loaded(app);
     project_views::follow(app);
     reviews::follow(app);
     let len = settings::rows(app).len();
@@ -148,6 +156,7 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
         PaneId::Prs => prs::entries(app).len(),
         PaneId::Builds => builds::ordered(app).len(),
         PaneId::Tasks => tasks::visible(app).len(),
+        PaneId::Worktrees => worktrees::visible(app).len(),
         PaneId::Milestones => milestones::list_rows(app).len(),
         PaneId::ViewItems => app.milestones.view.as_ref().map_or(0, |v| v.items().len()),
         PaneId::MilestoneItems => app.milestones.open.as_ref().map_or(0, |o| o.rows().len()),
@@ -167,6 +176,7 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
         PaneId::Prs => &mut app.prs.sel,
         PaneId::Builds => &mut app.builds.sel,
         PaneId::Tasks => &mut app.tasks.sel,
+        PaneId::Worktrees => &mut app.worktrees.sel,
         PaneId::Milestones => &mut app.milestones.sel,
         PaneId::MilestoneItems => &mut app.milestones.open.as_mut()?.sel,
         PaneId::ViewItems => &mut app.milestones.view.as_mut()?.sel,
@@ -221,6 +231,7 @@ pub fn remember(app: &mut App) {
     builds::remember(app);
     prs::remember(app);
     tasks::remember(app);
+    worktrees::remember(app);
     reviews::remember(app);
     milestones::remember(app);
 }
@@ -263,6 +274,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         ViewId::Builds => builds::draw(app, frame, area),
         ViewId::Tasks => tasks::draw(app, frame, area),
         ViewId::Milestones => milestones::draw(app, frame, area),
+        ViewId::Worktrees => worktrees::draw(app, frame, area),
         ViewId::Settings => settings::draw(app, frame, area),
     }
 }

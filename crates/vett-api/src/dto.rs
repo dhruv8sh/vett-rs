@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::ErrorCode;
+use crate::{ErrorBody, ErrorCode};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthDto {
@@ -161,6 +161,88 @@ pub struct WorktreeDto {
     pub head: String,
     pub detached: bool,
     pub managed: bool,
+}
+
+/// A Claude Code session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDto {
+    pub pid: u32,
+    /// When the process started (RFC 3339).
+    pub started: String,
+    /// The task slug when vett launched the session.
+    #[serde(default)]
+    pub vett_task: Option<String>,
+}
+
+/// A worktree of a registered project and the sessions running in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRowDto {
+    pub project: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub detached: bool,
+    /// `main`, `task`, `review` or `other`.
+    pub kind: String,
+    /// The task's slug when `kind` is `task`.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Uncommitted changes; `null` when unknown or the directory is missing.
+    #[serde(default)]
+    pub dirty: Option<bool>,
+    /// The directory no longer exists.
+    pub missing: bool,
+    /// `null` when the process scan failed (see `agents_error`).
+    #[serde(default)]
+    pub agents: Option<Vec<AgentDto>>,
+}
+
+/// `GET /v1/worktrees/map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMapDto {
+    pub items: Vec<WorktreeRowDto>,
+    pub warnings: Vec<WarningDto>,
+    /// Why the process scan failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_error: Option<ErrorBody>,
+}
+
+/// `POST /v1/worktrees/prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PruneReq {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Also remove worktrees with uncommitted changes.
+    #[serde(default)]
+    pub force: bool,
+    /// Report what would be removed, remove nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Remove at most these worktrees (the confirmed dry run's `removed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDto {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedDto {
+    pub path: String,
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PruneReportDto {
+    /// With `dry_run`: what would be removed.
+    pub removed: Vec<String>,
+    pub skipped: Vec<SkippedDto>,
+    pub failed: Vec<FailedDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1218,13 +1300,11 @@ pub struct ViewItemDto {
     pub linked_prs: Vec<u64>,
 }
 
-/// Body of `GET /v1/forge/project-views/items`: the view's issues and the filter terms
-/// that could not be applied.
+/// Body of `GET /v1/forge/project-views/items`: the view's issues, filtered by GitHub and
+/// sorted as the view says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewItemsDto {
     pub items: Vec<ViewItemDto>,
-    #[serde(default)]
-    pub skipped_terms: Vec<String>,
 }
 
 /// Query of `GET /v1/forge/project-views/items`: view `view` of board `board` of `repo`

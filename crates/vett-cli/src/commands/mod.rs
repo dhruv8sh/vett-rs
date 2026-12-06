@@ -18,6 +18,7 @@ pub mod setup;
 mod status;
 mod task;
 mod tui;
+mod worktree;
 
 pub use selection_args::SelectionArgs;
 use vett_api::ErrorBody;
@@ -40,6 +41,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::List(args) => list::run(&ctx, args).await,
         Command::Setup(args) => setup::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
+        Command::Worktree { command } => worktree::run(&ctx, command).await,
         Command::Build { command } => build::run(&ctx, command).await,
         Command::Config { command } => config::run(&ctx, command).await,
         Command::Review { command } => review::run(&ctx, command).await,

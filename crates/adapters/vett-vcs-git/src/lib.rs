@@ -258,6 +258,18 @@ impl Vcs for GitVcs {
         Ok(parse::parse_worktree_porcelain(&out.stdout))
     }
 
+    async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
+        let out = self.git(path, &["status", "--porcelain"]).await?;
+        if !out.success() {
+            return Err(PortError::internal(format!(
+                "git status failed in {}: {}",
+                path.display(),
+                out.stderr.trim()
+            )));
+        }
+        Ok(!out.stdout.trim().is_empty())
+    }
+
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
         let refname = format!("refs/heads/{branch}");
         let out = self

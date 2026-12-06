@@ -17,7 +17,7 @@ use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
     self, author, builds, item_edit, launch, milestones, new_task, prs, review_start, reviews,
-    settings, tasks,
+    settings, tasks, worktrees,
 };
 use crate::widgets::{
     ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
@@ -39,18 +39,20 @@ pub enum ViewId {
     Builds,
     Tasks,
     Milestones,
+    Worktrees,
     Settings,
 }
 
 impl ViewId {
     /// In tab order; tab `n` (key `n`) is `ALL[n - 1]`.
-    pub const ALL: [ViewId; 7] = [
+    pub const ALL: [ViewId; 8] = [
         Self::Dashboard,
         Self::Reviews,
         Self::Prs,
         Self::Builds,
         Self::Tasks,
         Self::Milestones,
+        Self::Worktrees,
         Self::Settings,
     ];
 
@@ -62,6 +64,7 @@ impl ViewId {
             Self::Builds => "Builds",
             Self::Tasks => "Tasks",
             Self::Milestones => "Milestones",
+            Self::Worktrees => "Worktrees",
             Self::Settings => "Settings",
         }
     }
@@ -70,7 +73,7 @@ impl ViewId {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
 
-    /// The view of number key `c` (`'1'..='7'`).
+    /// The view of number key `c` (`'1'..='8'`).
     pub fn from_digit(c: char) -> Option<Self> {
         let n = c.to_digit(10)? as usize;
         Self::ALL.get(n.checked_sub(1)?).copied()
@@ -103,6 +106,8 @@ pub struct Data {
     pub project_views: Option<ListDto<vett_api::BoardViewsDto>>,
     /// Agent cost today and over the last 7 days.
     pub costs: Option<vett_api::CostSummaryDto>,
+    /// Every worktree and its agents.
+    pub worktrees: Option<vett_api::WorktreeMapDto>,
 }
 
 impl Data {
@@ -117,6 +122,7 @@ impl Data {
             Loaded::ReviewRequests(v) => self.review_requests = Some(v),
             Loaded::Milestones(v) => self.milestones = Some(v),
             Loaded::ProjectViews(v) => self.project_views = Some(v),
+            Loaded::Worktrees(v) => self.worktrees = Some(v),
         }
     }
 }
@@ -206,6 +212,14 @@ pub enum Action {
     },
     /// Open these pull requests in the browser.
     OpenUrls(Vec<String>),
+    /// Open claude (no prompt) in the worktree `path` of `project`.
+    LaunchPlain {
+        path: String,
+        project: String,
+    },
+    /// Remove the idle worktrees the dry run listed.
+    /// The worktrees the user confirmed removing.
+    PruneWorktrees(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +271,7 @@ pub struct App {
     pub prs: prs::PrsState,
     pub builds: builds::BuildsState,
     pub tasks: tasks::TasksState,
+    pub worktrees: worktrees::WorktreesState,
     pub reviews: reviews::ReviewsState,
     pub milestones: milestones::MilestonesState,
     pub settings: settings::SettingsState,
@@ -290,6 +305,7 @@ impl App {
             prs: prs::PrsState::default(),
             builds: builds::BuildsState::default(),
             tasks: tasks::TasksState::default(),
+            worktrees: worktrees::WorktreesState::default(),
             reviews: reviews::ReviewsState::default(),
             milestones: milestones::MilestonesState::default(),
             settings: settings::SettingsState::default(),
@@ -510,6 +526,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+        Msg::WorktreesPruned { dry_run, result } => worktrees::on_pruned(app, dry_run, result),
         Msg::Author { session, reply } => author::on_reply(app, session, reply),
         Msg::Edited { target, result } => match result {
             Ok(text) => views::on_edited(app, &target, &text),
@@ -596,6 +613,10 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             launch,
             prompt,
         } => new_task::on_created(app, &task, launch, prompt),
+        Done::ShellOpened { path, terminal } => {
+            app.info(format!("opened a {terminal} window in {path}"));
+            Vec::new()
+        }
         Done::TaskUpdated(task) => {
             app.info(format!("{} is now {}", task.slug, task.priority));
             app.request(&[Resource::Tasks])
@@ -1006,6 +1027,17 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             value,
         }],
         Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
+        Action::LaunchPlain { path, project } => {
+            app.info("opening claude…");
+            vec![Effect::LaunchPlain { path, project }]
+        }
+        Action::PruneWorktrees(paths) => {
+            app.info("removing the idle worktrees…");
+            vec![Effect::PruneWorktrees {
+                dry_run: false,
+                only: Some(paths),
+            }]
+        }
     }
 }
 
@@ -1024,6 +1056,8 @@ mod tests {
         update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Milestones);
         update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Worktrees);
+        update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Settings);
         update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Dashboard);
@@ -1032,6 +1066,8 @@ mod tests {
         update(&mut app, key('9'));
         assert_eq!(app.view, ViewId::Settings);
         update(&mut app, key('7'));
+        assert_eq!(app.view, ViewId::Worktrees);
+        update(&mut app, key('8'));
         assert_eq!(app.view, ViewId::Settings);
         update(&mut app, key('6'));
         assert_eq!(app.view, ViewId::Milestones);

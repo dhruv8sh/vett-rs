@@ -1352,7 +1352,11 @@ mod project_views {
         );
         let forge = GhForge::new(gh);
         let s = forge
-            .project_snapshot(&slug(BOARDS_REPO), &BoardRef::Number(BOARDS_NUMBER))
+            .project_snapshot(
+                &slug(BOARDS_REPO),
+                &BoardRef::Number(BOARDS_NUMBER),
+                Some("label:bug"),
+            )
             .await
             .unwrap();
         assert_eq!(s.entries.len(), 4);
@@ -1363,6 +1367,26 @@ mod project_views {
             last.contains("organization(login: $login)")
                 && last.contains("login=acme")
                 && last.contains("number=3")
+                && last.contains("q=label:bug")
         );
+    }
+
+    #[test]
+    fn snapshot_query_takes_view_filter() {
+        let q = vett_forge_gh::args::project_snapshot_query(true);
+        assert!(q.contains("$q: String"));
+        assert!(q.contains("items(first: 100, after: $endCursor, query: $q)"));
+    }
+
+    #[test]
+    fn snapshot_args_pass_filter_only_when_given() {
+        use vett_forge_gh::args::project_snapshot_args;
+        let with = project_snapshot_args("acme", true, 3, Some("assignee:@me -status:Done"));
+        let i = with.iter().position(|a| a == "q=assignee:@me -status:Done");
+        assert_eq!(with[i.unwrap() - 1], "-f");
+        for none in [None, Some(""), Some("  ")] {
+            let args = project_snapshot_args("acme", true, 3, none);
+            assert!(!args.iter().any(|a| a.starts_with("q=")), "{args:?}");
+        }
     }
 }

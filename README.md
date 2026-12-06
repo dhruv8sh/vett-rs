@@ -20,6 +20,8 @@ It is built for two kinds of user:
   Code session for a task in a new terminal window, then open its pull request, with an
   agent drafting the title and body.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
+- **Worktree map.** Which Claude Code sessions run in which worktree, with idle ones marked;
+  open a terminal, launch claude or prune from the CLI or the TUI.
 - **Builds.** A machine-wide build queue, so parallel agents don't all compile at once. Builds
   can also run on remote machines over SSH (`vett build run --remote NAME`), and their outputs
   can be copied back with `vett build fetch`.
@@ -184,8 +186,8 @@ vett build fetch <id> --destination out target/release/app
 
 In the TUI's Milestones screen, each repository's GitHub Projects board is listed below the
 milestones, with its table views (`▤`). Press `enter` on a view to list its issues: status, #,
-priority, assignee, title and linked PRs, with the view's filter and sort applied. Filter terms
-vett cannot apply are skipped and named in the footer.
+priority, assignee, title and linked PRs. GitHub applies the view's filter, so any filter that
+works on github.com works here; vett applies the view's sort.
 
 Reading a project needs the `read:project` scope: run `gh auth refresh -s project`.
 
@@ -196,6 +198,41 @@ field per repository in `config.toml` (see [Files](#files)):
 [projects."owner/name"]
 priority_field = "Priority"          # the project field shown in the prio column
 ```
+
+## Worktree map
+
+See which Claude Code sessions run in which worktree. Every git worktree of every registered
+project is listed (the main checkout, task worktrees, review worktrees and any other), with
+its branch, whether it has uncommitted changes, and the sessions running in it, whether vett
+launched them or not. A worktree without a session is `idle`; `?` means the process scan
+failed (the worktrees are still listed, with a warning).
+
+```
+vett worktree list [--idle] [--current]     # table: project path branch kind dirty agents
+vett worktree open <path|task>              # a terminal with $SHELL in the worktree
+vett worktree launch <path|task> [--yes]    # claude in the worktree
+vett worktree prune [--force] [--yes] [--dry-run]
+```
+
+- `launch` on a task's worktree goes through `vett task launch`; on any other worktree it opens
+  claude with no prompt. When a session already runs there it asks first; with `--yes` it
+  refuses instead, so two sessions are never started unasked.
+- In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
+  open. Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
+  `i` idle only, `/` filter, `r` refresh.
+- Sessions launched by vett run as `env VETT_TASK=<slug> claude ...`, so the table shows the
+  task a session belongs to (`claude 12345 (2h, task fix-login)`).
+
+Prune removes idle worktrees and is careful:
+
+- The main checkout is never removed, and neither is a worktree with a running session
+  (checked again right before removing; if the process scan fails, nothing is removed).
+- A worktree with uncommitted changes is skipped unless you pass `--force` (the TUI never
+  forces).
+- A worktree whose directory is already gone is cleaned from git's list.
+- Branches are kept, and a task keeps its record.
+- It lists what it would remove and asks first (`--yes` skips the question, `--dry-run` only
+  lists).
 
 ## Settings
 

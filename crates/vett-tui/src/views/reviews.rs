@@ -1394,6 +1394,7 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
         | Done::BuildQueued(_)
         | Done::ItemUpdated(_)
         | Done::Launched { .. }
+        | Done::ShellOpened { .. }
         | Done::TaskCreated { .. }
         | Done::TaskUpdated(_) => Vec::new(),
         Done::ReviewsStarted { runs, requested_at } => {

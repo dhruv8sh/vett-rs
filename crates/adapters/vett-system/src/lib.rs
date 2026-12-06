@@ -2,6 +2,9 @@
 
 pub mod inhibit;
 pub mod notify;
+pub mod processes;
+
+pub use processes::SysProcesses;
 
 use std::sync::Mutex;
 

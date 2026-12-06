@@ -43,6 +43,11 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Show which agents run in which worktrees; open, launch into and prune them
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCommand,
+    },
     /// Run builds through the machine-wide build queue
     Build {
         #[command(subcommand)]
@@ -290,6 +295,47 @@ pub struct SetupArgs {
     /// Accept all defaults without prompting
     #[arg(long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCommand {
+    /// List every worktree of the registered projects and the Claude Code sessions in it
+    List {
+        /// Only worktrees without an agent
+        #[arg(long)]
+        idle: bool,
+        /// Only the project containing the current directory
+        #[arg(long)]
+        current: bool,
+    },
+    /// Open a terminal with your shell in a worktree
+    Open {
+        /// A worktree path, or a task slug
+        target: String,
+    },
+    /// Open claude in a worktree (a task's worktree goes through `task launch`)
+    Launch {
+        /// A worktree path, or a task slug
+        target: String,
+        /// Do not ask to launch; refuse when an agent already runs there
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the worktrees without an agent (branches are kept)
+    Prune {
+        /// Also remove worktrees with uncommitted changes
+        #[arg(long)]
+        force: bool,
+        /// Do not ask before removing
+        #[arg(long)]
+        yes: bool,
+        /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+        /// Only the project containing the current directory
+        #[arg(long)]
+        current: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

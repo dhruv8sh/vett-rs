@@ -29,10 +29,13 @@ pub enum Resource {
     Milestones,
     /// Agent cost today and over the last 7 days (the dashboard).
     Costs,
+    /// Every worktree and the Claude Code sessions in it (scans processes: only fetched while
+    /// the Worktrees tab is open).
+    Worktrees,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 8] = [
+    pub const ALL: [Resource; 9] = [
         Self::Status,
         Self::Builds,
         Self::Reviews,
@@ -41,11 +44,17 @@ impl Resource {
         Self::ReviewRequests,
         Self::Milestones,
         Self::Costs,
+        Self::Worktrees,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
     pub fn is_forge(self) -> bool {
         matches!(self, Self::MyPrs | Self::ReviewRequests | Self::Milestones)
+    }
+
+    /// Only fetched while a view shows it (it asks GitHub, or scans processes).
+    pub fn only_when_shown(self) -> bool {
+        self.is_forge() || self == Self::Worktrees
     }
 
     pub fn label(self) -> &'static str {
@@ -58,6 +67,7 @@ impl Resource {
             Self::ReviewRequests => "review requests",
             Self::Milestones => "milestones",
             Self::Costs => "costs",
+            Self::Worktrees => "worktrees",
         }
     }
 
@@ -79,7 +89,7 @@ impl Resource {
                 Self::Costs,
             ],
             "cost" => &[Self::Costs],
-            "task" | "worktree" => &[Self::Tasks],
+            "task" | "worktree" => &[Self::Tasks, Self::Worktrees],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
             "issue" => &[Self::Milestones],
@@ -106,6 +116,7 @@ pub enum Loaded {
     /// The GitHub Projects boards and their table views (fetched with the milestones).
     ProjectViews(ListDto<vett_api::BoardViewsDto>),
     Costs(vett_api::CostSummaryDto),
+    Worktrees(vett_api::WorktreeMapDto),
 }
 
 impl Loaded {
@@ -119,6 +130,7 @@ impl Loaded {
             Self::ReviewRequests(_) => Resource::ReviewRequests,
             Self::Milestones(_) | Self::ProjectViews(_) => Resource::Milestones,
             Self::Costs(_) => Resource::Costs,
+            Self::Worktrees(_) => Resource::Worktrees,
         }
     }
 }
@@ -176,6 +188,11 @@ pub enum Done {
     },
     /// A task's priority was changed.
     TaskUpdated(Box<TaskDto>),
+    /// A terminal with a shell was opened in the worktree `path`.
+    ShellOpened {
+        path: String,
+        terminal: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -323,6 +340,11 @@ pub enum Msg {
     Edited {
         target: EditTarget,
         result: Result<String, String>,
+    },
+    /// The answer to `Effect::PruneWorktrees`.
+    WorktreesPruned {
+        dry_run: bool,
+        result: Result<vett_api::PruneReportDto, ErrorBody>,
     },
     /// The answer to an `Effect::Author` of form `session`.
     Author {

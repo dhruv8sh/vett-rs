@@ -326,6 +326,57 @@ pub fn tasks() -> Vec<TaskDto> {
     vec![fix, task("docs", "planned")]
 }
 
+pub fn agent(pid: u32, started: &str, vett_task: Option<&str>) -> vett_api::AgentDto {
+    vett_api::AgentDto {
+        pid,
+        started: started.into(),
+        vett_task: vett_task.map(Into::into),
+    }
+}
+
+/// The main checkout (one session, 3 h old), the worktree of `fix-login` (dirty, one session
+/// vett launched, 12 min old), the worktree of `docs` (idle) and one of no task (idle).
+pub fn worktree_map() -> vett_api::WorktreeMapDto {
+    let row = |path: &str, branch: &str, kind: &str, task: Option<&str>, agents| {
+        vett_api::WorktreeRowDto {
+            project: "vett".into(),
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "abcdef0123456789".into(),
+            detached: false,
+            kind: kind.into(),
+            task: task.map(Into::into),
+            dirty: Some(false),
+            missing: false,
+            agents: Some(agents),
+        }
+    };
+    let mut fix = row(
+        "/wt/fix-login",
+        "vett/fix-login",
+        "task",
+        Some("fix-login"),
+        vec![agent(11, "2026-11-26T11:48:00Z", Some("fix-login"))],
+    );
+    fix.dirty = Some(true);
+    vett_api::WorktreeMapDto {
+        items: vec![
+            row(
+                "/repo",
+                "main",
+                "main",
+                None,
+                vec![agent(10, "2026-11-26T09:00:00Z", None)],
+            ),
+            fix,
+            row("/wt/docs", "vett/docs", "task", Some("docs"), vec![]),
+            row("/wt/scratch", "scratch", "other", None, vec![]),
+        ],
+        warnings: vec![],
+        agents_error: None,
+    }
+}
+
 pub fn my_prs() -> ListDto<PullRequestDto> {
     ListDto {
         items: vec![PullRequestDto {
@@ -701,7 +752,6 @@ pub fn board_views() -> ListDto<vett_api::BoardViewsDto> {
 pub fn view_items() -> vett_api::ViewItemsDto {
     use vett_api::{BoardStatusDto, ItemStateDto, ViewItemDto, ViewItemsDto};
     ViewItemsDto {
-        skipped_terms: vec![],
         items: vec![
             ViewItemDto {
                 repo: "o/a".into(),

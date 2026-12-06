@@ -22,6 +22,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio.workspace = true
 vett-testkit.workspace = true
 

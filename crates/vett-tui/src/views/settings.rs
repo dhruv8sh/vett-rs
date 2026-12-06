@@ -880,7 +880,7 @@ mod tests {
     /// On the Settings tab with the global settings loaded.
     fn on_settings() -> App {
         let mut app = app();
-        let fx = update(&mut app, key('7'));
+        let fx = update(&mut app, key('8'));
         assert_eq!(app.view, ViewId::Settings);
         assert!(
             fx.contains(&Effect::FetchSettings { project: None })
@@ -926,7 +926,7 @@ mod tests {
         let dto = with_setting(settings_dto(None), "agent.review.model", json!("opus"));
         update(&mut app, loaded(None, dto));
         let screen = render(&app, 160, 30);
-        assert!(screen.contains("7 Settings"), "{screen}");
+        assert!(screen.contains("8 Settings"), "{screen}");
         assert!(
             screen.contains("Context files") && screen.contains("Reviews"),
             "{screen}"

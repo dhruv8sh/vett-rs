@@ -1,0 +1,629 @@
+//! Worktrees: every worktree of every registered project, the Claude Code sessions running
+//! in it (vett's or not), and idle ones marked. Open a terminal, launch claude, prune.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Rect};
+use ratatui::style::Stylize;
+use ratatui::widgets::Cell;
+use vett_api::{AgentDto, PruneReportDto, WorktreeRowDto};
+
+use crate::app::{Action, App};
+use crate::effect::Effect;
+use crate::fmt;
+use crate::msg::Resource;
+use crate::widgets::{
+    ConfirmDialog, Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow,
+};
+
+pub const SHOWN: &[Resource] = &[Resource::Worktrees];
+pub const KEYS: &[(&str, &str)] = &[
+    ("t", "open a terminal with your shell in the worktree"),
+    (
+        "l",
+        "launch claude there (a task's worktree opens the launch form); asks when an agent already runs",
+    ),
+    (
+        "P",
+        "prune: remove the worktrees without an agent (asks first; dirty ones and branches are kept)",
+    ),
+    ("i", "show only the worktrees without an agent"),
+];
+
+#[derive(Debug, Default)]
+pub struct WorktreesState {
+    /// Over [`visible`].
+    pub sel: ListSelection,
+    pub filter: Filter,
+    /// `i`: only the worktrees without an agent.
+    pub idle_only: bool,
+    /// The status line already said the process scan failed.
+    pub scan_warned: bool,
+}
+
+fn is_idle(row: &WorktreeRowDto) -> bool {
+    row.agents.as_ref().is_some_and(Vec::is_empty)
+}
+
+fn is_busy(row: &WorktreeRowDto) -> bool {
+    row.agents.as_ref().is_some_and(|a| !a.is_empty())
+}
+
+/// The texts `/` matches.
+fn fields(r: &WorktreeRowDto) -> [&str; 5] {
+    [
+        &r.project,
+        &r.path,
+        r.branch.as_deref().unwrap_or(""),
+        &r.kind,
+        r.task.as_deref().unwrap_or(""),
+    ]
+}
+
+/// The rows the filter and the idle toggle let through, in the daemon's order.
+pub fn visible(app: &App) -> Vec<&WorktreeRowDto> {
+    let rows = app
+        .data
+        .worktrees
+        .as_ref()
+        .map_or(&[][..], |m| m.items.as_slice());
+    rows.iter()
+        .filter(|r| !app.worktrees.idle_only || is_idle(r))
+        .filter(|r| app.worktrees.filter.matches(fields(r)))
+        .collect()
+}
+
+fn selected(app: &App) -> Option<WorktreeRowDto> {
+    let rows = visible(app);
+    app.worktrees
+        .sel
+        .selected(rows.len())
+        .map(|i| rows[i].clone())
+}
+
+pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('i') => {
+            remember(app);
+            app.worktrees.idle_only = !app.worktrees.idle_only;
+            on_loaded(app);
+            Some(Vec::new())
+        }
+        KeyCode::Char('t') => Some(with_row(app, |_, row| {
+            vec![Effect::OpenShell {
+                path: row.path.clone(),
+                project: row.project.clone(),
+            }]
+        })),
+        KeyCode::Char('l') => Some(with_row(app, launch)),
+        KeyCode::Char('P') => {
+            app.info("looking for idle worktrees…");
+            Some(vec![Effect::PruneWorktrees {
+                dry_run: true,
+                only: None,
+            }])
+        }
+        _ => None,
+    }
+}
+
+/// Runs `f` on the selected row that still has a directory; says why when there is none.
+fn with_row(
+    app: &mut App,
+    f: impl FnOnce(&mut App, &WorktreeRowDto) -> Vec<Effect>,
+) -> Vec<Effect> {
+    let Some(row) = selected(app) else {
+        app.error("no worktree selected");
+        return Vec::new();
+    };
+    if row.missing {
+        app.error(format!("the worktree is missing: {}", row.path));
+        return Vec::new();
+    }
+    f(app, &row)
+}
+
+/// `l`: a task's worktree opens the launch form, any other one plain claude; both ask first
+/// when an agent already runs there.
+fn launch(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect> {
+    let busy = is_busy(row);
+    let plain = || Action::LaunchPlain {
+        path: row.path.clone(),
+        project: row.project.clone(),
+    };
+    let action = match &row.task {
+        Some(slug) => {
+            let task = app
+                .data
+                .tasks
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|t| &t.slug == slug && t.project == row.project)
+                .cloned();
+            let Some(task) = task else {
+                app.error(format!("task {slug} is not loaded; try again in a moment"));
+                return Vec::new();
+            };
+            Action::LaunchTask {
+                task: Box::new(task),
+                prompt: String::new(),
+            }
+        }
+        None => plain(),
+    };
+    if busy {
+        app.confirm(
+            ConfirmDialog::new(
+                "An agent already runs here",
+                vec![
+                    row.path.clone(),
+                    String::new(),
+                    "Launch another one anyway?".to_string(),
+                ],
+            )
+            .with_key('y', "launch"),
+            action,
+        );
+        return Vec::new();
+    }
+    crate::app::perform(app, action)
+}
+
+/// The dry run's answer opens the confirm modal; the real run's answer is counted in the
+/// status line.
+pub fn on_pruned(
+    app: &mut App,
+    dry_run: bool,
+    result: Result<PruneReportDto, vett_api::ErrorBody>,
+) -> Vec<Effect> {
+    let report = match result {
+        Ok(r) => r,
+        Err(e) => {
+            app.error(format!(
+                "cannot prune worktrees: {}",
+                crate::msg::describe(&e)
+            ));
+            return Vec::new();
+        }
+    };
+    if dry_run {
+        if report.removed.is_empty() {
+            app.info(format!(
+                "no idle worktree to remove ({} kept)",
+                report.skipped.len()
+            ));
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = report
+            .removed
+            .iter()
+            .map(|p| format!("remove  {p}"))
+            .collect();
+        lines.extend(
+            report
+                .skipped
+                .iter()
+                .map(|s| format!("keep    {} ({})", s.path, s.reason)),
+        );
+        lines.push(String::new());
+        lines.push("Branches are kept.".to_string());
+        app.confirm(
+            ConfirmDialog::new(
+                format!("Remove {} idle worktree(s)?", report.removed.len()),
+                lines,
+            )
+            .with_key('y', "remove"),
+            Action::PruneWorktrees(report.removed.clone()),
+        );
+        return Vec::new();
+    }
+    let text = format!(
+        "removed {}, kept {}, failed {}",
+        report.removed.len(),
+        report.skipped.len(),
+        report.failed.len()
+    );
+    if let Some(f) = report.failed.first() {
+        app.error(format!("{text}: {}: {}", f.path, f.error.message));
+    } else {
+        app.info(text);
+    }
+    app.request(&[Resource::Worktrees, Resource::Tasks])
+}
+
+pub fn nav(app: &mut App, nav: Nav) {
+    let len = visible(app).len();
+    app.worktrees.sel.nav(nav, len);
+}
+
+/// Keeps the cursor on its row, and says once that the process scan failed.
+pub fn on_loaded(app: &mut App) {
+    let keys: Vec<String> = visible(app).iter().map(|r| r.path.clone()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    app.worktrees.sel.follow(&keys);
+    let failure = app
+        .data
+        .worktrees
+        .as_ref()
+        .and_then(|m| m.agents_error.as_ref())
+        .map(crate::msg::describe);
+    match failure {
+        Some(why) if !app.worktrees.scan_warned => {
+            app.worktrees.scan_warned = true;
+            app.info(format!("⚠ cannot tell which agents run where: {why}"));
+        }
+        None if app.data.worktrees.is_some() => app.worktrees.scan_warned = false,
+        _ => {}
+    }
+}
+
+pub fn remember(app: &mut App) {
+    let rows = visible(app);
+    let key = app
+        .worktrees
+        .sel
+        .selected(rows.len())
+        .map(|i| rows[i].path.clone());
+    app.worktrees.sel.remember(key.as_deref());
+}
+
+/// `● 1 (3h)` for one session, `● 1 vett (12m)` when vett launched it (the oldest of
+/// several gives the age), `idle`, or `?` when the process scan failed.
+fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'static> {
+    let Some(agents) = agents else {
+        return Cell::from("?").yellow();
+    };
+    let Some(oldest) = agents
+        .iter()
+        .min_by_key(|a| a.started.parse::<jiff::Timestamp>().ok())
+    else {
+        return Cell::from("idle").dim();
+    };
+    let vett = if agents.iter().any(|a| a.vett_task.is_some()) {
+        " vett"
+    } else {
+        ""
+    };
+    Cell::from(format!(
+        "● {}{vett} ({})",
+        agents.len(),
+        fmt::age(&oldest.started, now)
+    ))
+    .green()
+}
+
+pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
+    let rows = visible(app);
+    let all = app.data.worktrees.as_ref();
+    let total = all.map_or(0, |m| m.items.len());
+    let filter = &app.worktrees.filter;
+    let table_rows = rows
+        .iter()
+        .map(|r| {
+            let branch = r.branch.clone().unwrap_or_else(|| {
+                format!("detached {}", r.head.chars().take(8).collect::<String>())
+            });
+            let kind = match &r.task {
+                Some(_) if r.missing => "task (gone)".to_string(),
+                _ if r.missing => format!("{} (gone)", r.kind),
+                _ => r.kind.clone(),
+            };
+            TableRow::new(
+                r.path.clone(),
+                [
+                    Cell::from(r.project.clone()),
+                    Cell::from(r.path.clone()),
+                    Cell::from(branch),
+                    Cell::from(kind),
+                    match r.dirty {
+                        Some(true) => Cell::from("*").yellow(),
+                        Some(false) => Cell::from(""),
+                        None => Cell::from("?").dim(),
+                    },
+                    agents_cell(r.agents.as_deref(), app.wall),
+                ],
+            )
+            .checkable(false)
+        })
+        .collect();
+    let mut title = format!(
+        " Worktrees ({}){}",
+        filter.count(rows.len(), total),
+        filter.suffix()
+    );
+    if app.worktrees.idle_only {
+        title.push_str(" idle only");
+    }
+    if all.is_some_and(|m| !m.warnings.is_empty()) {
+        title.push_str(" ⚠ some projects failed");
+    }
+    title.push(' ');
+    SelectableTable::new(
+        title,
+        &["project", "path", "branch", "kind", "dirty", "agents"],
+        vec![
+            Constraint::Fill(1),
+            Constraint::Fill(4),
+            Constraint::Fill(2),
+            Constraint::Length(11),
+            Constraint::Length(5),
+            Constraint::Length(16),
+        ],
+        table_rows,
+    )
+    .cursor(app.worktrees.sel.selected(rows.len()))
+    .record(&app.hits, PaneId::Worktrees, 0)
+    .empty(if all.is_none() {
+        "loading…"
+    } else if filter.is_active() || app.worktrees.idle_only {
+        crate::widgets::filter::NO_MATCH
+    } else {
+        "no worktrees; register a project with `vett project add`"
+    })
+    .render(frame, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Action, Modal, update};
+    use crate::effect::Effect;
+    use crate::msg::{Loaded, Msg, Resource};
+    use crate::testutil::*;
+
+    fn open() -> crate::app::App {
+        let mut app = app();
+        update(&mut app, key('7'));
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(worktree_map())));
+        app
+    }
+
+    fn paths(app: &crate::app::App) -> Vec<String> {
+        super::visible(app).iter().map(|r| r.path.clone()).collect()
+    }
+
+    #[test]
+    fn renders_rows_with_agents_dirty_and_idle() {
+        let app = open();
+        let screen = render(&app, 150, 12);
+        assert!(screen.contains("Worktrees (4)"), "{screen}");
+        let row = |p: &str| screen.lines().find(|l| l.contains(p)).unwrap().to_string();
+        assert!(row("/repo").contains("● 1 (3h)"), "{screen}");
+        let fix = row("/wt/fix-login");
+        assert!(
+            fix.contains("● 1 vett (12m)") && fix.contains('*'),
+            "{screen}"
+        );
+        assert!(row("/wt/docs").contains("idle"), "{screen}");
+        assert!(row("/wt/scratch").contains("other"), "{screen}");
+    }
+
+    #[test]
+    fn unknown_agents_show_a_question_mark_and_a_failed_scan_is_said_once() {
+        let mut app = open();
+        let mut map = worktree_map();
+        for r in &mut map.items {
+            r.agents = None;
+        }
+        map.agents_error = Some(vett_api::ErrorBody::new(
+            vett_api::ErrorCode::Unavailable,
+            "no /proc",
+        ));
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map.clone())));
+        assert!(app.status.as_ref().unwrap().text.contains("no /proc"));
+        app.status = None;
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+        assert!(app.status.is_none(), "said once");
+        let screen = render(&app, 150, 12);
+        assert!(
+            screen
+                .lines()
+                .find(|l| l.contains("/repo"))
+                .unwrap()
+                .contains('?'),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn i_toggles_idle_only() {
+        let mut app = open();
+        assert_eq!(paths(&app).len(), 4);
+        update(&mut app, key('i'));
+        assert_eq!(paths(&app), ["/wt/docs", "/wt/scratch"]);
+        assert!(render(&app, 150, 12).contains("idle only"));
+        update(&mut app, key('i'));
+        assert_eq!(paths(&app).len(), 4);
+    }
+
+    #[test]
+    fn the_filter_matches_branch_and_task() {
+        let mut app = open();
+        update(&mut app, key('/'));
+        type_text(&mut app, "scratch");
+        assert_eq!(paths(&app), ["/wt/scratch"]);
+    }
+
+    #[test]
+    fn t_opens_a_shell_in_the_selected_worktree() {
+        let mut app = open();
+        update(&mut app, key('j'));
+        let fx = update(&mut app, key('t'));
+        assert_eq!(
+            fx,
+            [Effect::OpenShell {
+                path: "/wt/fix-login".into(),
+                project: "vett".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn l_on_an_idle_task_opens_the_launch_form() {
+        let mut app = open();
+        update(&mut app, key('j'));
+        update(&mut app, key('j'));
+        update(&mut app, key('l'));
+        assert!(
+            matches!(app.modal, Some(Modal::Launch(_))),
+            "{:?}",
+            app.modal
+        );
+    }
+
+    #[test]
+    fn l_on_an_idle_other_worktree_launches_plain_claude() {
+        let mut app = open();
+        update(&mut app, key('G'));
+        let fx = update(&mut app, key('l'));
+        assert_eq!(
+            fx,
+            [Effect::LaunchPlain {
+                path: "/wt/scratch".into(),
+                project: "vett".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn l_on_a_busy_row_asks_first() {
+        let mut app = open();
+        // The main checkout has a session.
+        let fx = update(&mut app, key('l'));
+        assert!(fx.is_empty(), "{fx:?}");
+        let Some(Modal::Confirm { dialog, on_yes, .. }) = &app.modal else {
+            panic!("{:?}", app.modal);
+        };
+        assert!(dialog.title.contains("already runs"));
+        assert_eq!(
+            *on_yes,
+            Action::LaunchPlain {
+                path: "/repo".into(),
+                project: "vett".into(),
+            }
+        );
+        let fx = update(&mut app, key('y'));
+        assert_eq!(
+            fx,
+            [Effect::LaunchPlain {
+                path: "/repo".into(),
+                project: "vett".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn l_on_a_busy_task_asks_before_the_launch_form() {
+        let mut app = open();
+        update(&mut app, key('j'));
+        update(&mut app, key('l'));
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        update(&mut app, key('y'));
+        assert!(
+            matches!(app.modal, Some(Modal::Launch(_))),
+            "{:?}",
+            app.modal
+        );
+    }
+
+    #[test]
+    fn p_lists_the_idle_worktrees_in_a_confirm_then_prunes() {
+        let mut app = open();
+        let fx = update(&mut app, key('P'));
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: true,
+                only: None
+            }]
+        );
+        let report = vett_api::PruneReportDto {
+            removed: vec!["/wt/docs".into(), "/wt/scratch".into()],
+            skipped: vec![vett_api::SkippedDto {
+                path: "/wt/dirty".into(),
+                reason: "local changes".into(),
+            }],
+            failed: vec![],
+        };
+        update(
+            &mut app,
+            Msg::WorktreesPruned {
+                dry_run: true,
+                result: Ok(report.clone()),
+            },
+        );
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("Remove 2 idle worktree(s)?")
+                && screen.contains("/wt/scratch")
+                && screen.contains("local changes"),
+            "{screen}"
+        );
+        let fx = update(&mut app, key('y'));
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: false,
+                only: Some(vec!["/wt/docs".into(), "/wt/scratch".into()])
+            }]
+        );
+        let fx = update(
+            &mut app,
+            Msg::WorktreesPruned {
+                dry_run: false,
+                result: Ok(report),
+            },
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Worktrees)), "{fx:?}");
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "removed 2, kept 1, failed 0"
+        );
+    }
+
+    #[test]
+    fn p_with_nothing_idle_does_not_ask() {
+        let mut app = open();
+        update(
+            &mut app,
+            Msg::WorktreesPruned {
+                dry_run: true,
+                result: Ok(vett_api::PruneReportDto::default()),
+            },
+        );
+        assert!(app.modal.is_none());
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("no idle worktree")
+        );
+    }
+
+    #[test]
+    fn worktrees_are_fetched_only_while_the_tab_is_open() {
+        let mut app = app_fresh();
+        let fx = app.init();
+        assert!(!fx.contains(&Effect::Fetch(Resource::Worktrees)), "{fx:?}");
+        let fx = update(&mut app, key('7'));
+        assert!(fx.contains(&Effect::Fetch(Resource::Worktrees)), "{fx:?}");
+    }
+
+    #[test]
+    fn help_lists_the_keys() {
+        let mut app = open();
+        update(&mut app, key('?'));
+        let screen = render(&app, 120, 50);
+        assert!(
+            screen.contains("remove the worktrees without an agent"),
+            "{screen}"
+        );
+    }
+}

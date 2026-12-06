@@ -404,14 +404,15 @@ pub fn project_views_args(repo: &RepoSlug) -> Vec<String> {
     ]
 }
 
-/// A board's fields and every item with its field values, paginated over items.
+/// A board's fields and its items (those matching `$q`, a view filter, when given) with
+/// their field values, paginated over items.
 pub fn project_snapshot_query(org: bool) -> String {
     let owner = if org { "organization" } else { "user" };
     format!(
-        "query($login: String!, $number: Int!, $endCursor: String) {{ {owner}(login: $login) {{ projectV2(number: $number) {{ number title \
+        "query($login: String!, $number: Int!, $endCursor: String, $q: String) {{ {owner}(login: $login) {{ projectV2(number: $number) {{ number title \
 fields(first: 50) {{ nodes {{ __typename ... on ProjectV2FieldCommon {{ name dataType }} ... on ProjectV2SingleSelectField {{ options {{ name }} }} \
 ... on ProjectV2IterationField {{ configuration {{ iterations {{ id title startDate duration }} completedIterations {{ id title startDate duration }} }} }} }} }} \
-items(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived \
+items(first: 100, after: $endCursor, query: $q) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived \
 fieldValues(first: 50) {{ nodes {{ __typename \
 ... on ProjectV2ItemFieldTextValue {{ text field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
 ... on ProjectV2ItemFieldNumberValue {{ number field {{ ... on ProjectV2FieldCommon {{ name }} }} }} \
@@ -429,9 +430,15 @@ content {{ __typename \
     )
 }
 
-/// `--paginate --slurp` over [`project_snapshot_query`] for board `number` of `login`.
-pub fn project_snapshot_args(login: &str, org: bool, number: u64) -> Vec<String> {
-    vec![
+/// `--paginate --slurp` over [`project_snapshot_query`] for board `number` of `login`;
+/// GitHub applies `filter` (view filter syntax) when given.
+pub fn project_snapshot_args(
+    login: &str,
+    org: bool,
+    number: u64,
+    filter: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "api".into(),
         "graphql".into(),
         "--paginate".into(),
@@ -442,5 +449,9 @@ pub fn project_snapshot_args(login: &str, org: bool, number: u64) -> Vec<String>
         format!("login={login}"),
         "-F".into(),
         format!("number={number}"),
-    ]
+    ];
+    if let Some(q) = filter.filter(|q| !q.trim().is_empty()) {
+        args.extend(["-f".into(), format!("q={q}")]);
+    }
+    args
 }

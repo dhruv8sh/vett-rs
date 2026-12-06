@@ -194,6 +194,7 @@ mod tests {
             "4 Builds",
             "5 Tasks",
             "6 Milestones",
+            "7 Worktrees",
         ] {
             assert!(screen.contains(t), "{t}: {screen}");
         }

@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::Timestamp;
+use crate::agent::AgentProcess;
 use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
@@ -228,11 +229,13 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         board: &BoardRef,
     ) -> Result<Vec<ProjectView>, PortError>;
-    /// Every item of project `board` with its field values, and the project's fields.
+    /// The items of project `board` matching `filter` (GitHub's view filter syntax; every
+    /// item when `None`) with their field values, and the project's fields.
     async fn project_snapshot(
         &self,
         repo: &RepoSlug,
         board: &BoardRef,
+        filter: Option<&str>,
     ) -> Result<ProjectSnapshot, PortError>;
 }
 
@@ -242,6 +245,8 @@ pub trait Vcs: Send + Sync {
     /// root it reports is canonical (symlinks resolved).
     async fn discover(&self, path: &Path) -> Result<RepoInfo, PortError>;
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
+    /// Whether the worktree at `path` has uncommitted changes (tracked or untracked).
+    async fn is_dirty(&self, path: &Path) -> Result<bool, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
@@ -337,6 +342,14 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+}
+
+/// The Claude Code sessions running on this machine.
+#[async_trait]
+pub trait Processes: Send + Sync {
+    /// Live sessions that have a known working directory. A session started by another
+    /// session is not reported separately.
+    async fn agents(&self) -> Result<Vec<AgentProcess>, PortError>;
 }
 
 /// CPU count, load average and available memory of the machine.

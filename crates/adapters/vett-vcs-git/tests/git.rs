@@ -848,3 +848,17 @@ async fn files_at_reads_the_base_commit_not_the_checkout() {
         .unwrap();
     assert_eq!(none.len(), 0, "{none:?}");
 }
+
+#[tokio::test]
+async fn is_dirty_sees_untracked_and_modified_files() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    assert!(!vcs.is_dirty(&root).await.unwrap());
+    std::fs::write(root.join("new.txt"), "x\n").unwrap();
+    assert!(vcs.is_dirty(&root).await.unwrap());
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "more"]);
+    assert!(!vcs.is_dirty(&root).await.unwrap());
+    std::fs::write(root.join("README.md"), "changed\n").unwrap();
+    assert!(vcs.is_dirty(&root).await.unwrap());
+}

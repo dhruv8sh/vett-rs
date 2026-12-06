@@ -58,7 +58,7 @@ impl Refresh {
     pub fn due(&mut self, now: Instant, shown: &[Resource]) -> Vec<Resource> {
         let due: Vec<Resource> = Resource::ALL
             .into_iter()
-            .filter(|r| !r.is_forge() || shown.contains(r))
+            .filter(|r| !r.only_when_shown() || shown.contains(r))
             .filter(|r| !self.inflight.contains(r))
             .filter(|r| match self.requested_at.get(r) {
                 None => true,
