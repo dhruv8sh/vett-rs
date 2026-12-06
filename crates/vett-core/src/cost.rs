@@ -149,24 +149,24 @@ impl CostRow {
 
 /// The local date (`2026-11-28`) of `ts` in `tz`.
 pub fn local_day(ts: Timestamp, tz: &TimeZone) -> String {
-    ts.to_zoned(tz.clone()).date().to_string()
+    ts.to_zoned_datetime(tz.clone()).date().to_string()
 }
 
 /// The start of the local day (midnight in `tz`) that `now` is in.
 pub fn day_start(now: Timestamp, tz: &TimeZone) -> Timestamp {
-    now.to_zoned(tz.clone())
+    now.to_zoned_datetime(tz.clone())
         .start_of_day()
         .map_or(now, |z| z.timestamp())
 }
 
 /// The start of the local day `days` days before the one `now` is in.
 pub fn days_back(now: Timestamp, tz: &TimeZone, days: i64) -> Timestamp {
-    let today = now.to_zoned(tz.clone());
+    let today = now.to_zoned_datetime(tz.clone());
     today
         .date()
         .checked_sub(jiff::Span::new().days(days))
         .ok()
-        .and_then(|d| d.to_zoned(tz.clone()).ok())
+        .and_then(|d| d.to_zoned_datetime(tz.clone()).ok())
         .map_or_else(|| day_start(now, tz), |z| z.timestamp())
 }
 
@@ -179,7 +179,7 @@ pub fn parse_since(text: &str, now: Timestamp, tz: &TimeZone) -> Result<Timestam
     }
     if let Ok(date) = t.parse::<jiff::civil::Date>() {
         return date
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .map(|z| z.timestamp())
             .map_err(|e| format!("`{t}`: {e}"));
     }

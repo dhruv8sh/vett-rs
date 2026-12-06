@@ -1,6 +1,7 @@
-// The one table of hidden characters. vett-core uses it as `review::is_hidden_char`, and
-// vett-api `include!`s this file as `text::is_hidden_char` (vett-api cannot depend on
-// vett-core); a vett-daemon test checks that both agree on every code point.
+// The one table of hidden characters, kept as identical copies in vett-core (as
+// `review::is_hidden_char`) and vett-api (as `text::is_hidden_char`; vett-api cannot depend on
+// vett-core, and each crate must package on its own). A vett-daemon test checks that both
+// agree on every code point: edit both copies together.
 // Plain Rust only: no `use`, no dependencies.
 
 /// Whether `c` changes how text is displayed, or hides text, without being visible itself:

@@ -3,8 +3,12 @@ name = "vett-agent-claude"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Claude Code agent adapter for vett"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 
 [dependencies]
 vett-core.workspace = true
