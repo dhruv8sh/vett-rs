@@ -8,10 +8,15 @@
 //! The process runs in its own process group; cancel sends SIGTERM, then SIGKILL after
 //! [`KILL_GRACE`]. stdout (a single JSON document) is captured and parsed; stderr and a short
 //! header go to the review log.
+//!
+//! A diff larger than one agent reviews ([`MAX_DIFF_BYTES`]) ends the review as too large,
+//! unless the review may use as many agents as the diff takes: then it is split by file and
+//! the agents review the parts side by side (see `split`).
 
 mod advise;
 mod author;
 mod diff;
+mod split;
 
 pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
 pub use author::{AUTHOR_TIMEOUT, draft_text_schema};
@@ -33,10 +38,11 @@ use tokio::sync::Notify;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::ports::ReviewAgent;
 use vett_core::review::{
-    ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, Verdict, is_hidden_at,
+    MAX_AGENTS, ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, TooLarge,
+    Verdict, is_hidden_at,
 };
 
-use crate::diff::{DiffError, DiffInfo, number_diff, run_git_diff};
+use crate::diff::{DiffError, DiffInfo, MAX_DIFF_BYTES, number_diff, run_git_diff};
 
 /// How long a cancelled review gets after SIGTERM before its group is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
@@ -72,6 +78,8 @@ const STDERR_TAIL_LINES: usize = 20;
 pub struct ClaudeReviewAgent {
     binary: PathBuf,
     diff_timeout: Duration,
+    /// Most diff one agent reviews ([`MAX_DIFF_BYTES`]).
+    diff_limit: usize,
     advise_timeout: Duration,
     author_timeout: Duration,
     user_settings: bool,
@@ -82,6 +90,7 @@ impl ClaudeReviewAgent {
         Self {
             binary,
             diff_timeout: DIFF_TIMEOUT,
+            diff_limit: MAX_DIFF_BYTES,
             advise_timeout: ADVISE_TIMEOUT,
             author_timeout: AUTHOR_TIMEOUT,
             user_settings: false,
@@ -102,6 +111,14 @@ impl ClaudeReviewAgent {
     #[must_use]
     pub fn with_diff_timeout(mut self, timeout: Duration) -> Self {
         self.diff_timeout = timeout;
+        self
+    }
+
+    /// Replaces [`MAX_DIFF_BYTES`], the most diff one agent reviews.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_diff_limit(mut self, bytes: usize) -> Self {
+        self.diff_limit = bytes;
         self
     }
 
@@ -687,6 +704,20 @@ impl Handoff {
         info: &DiffInfo,
         guide: Option<&str>,
     ) -> std::io::Result<Self> {
+        let handoff = Self::empty(dir)?;
+        let mut files = info.files.join("\n");
+        files.push('\n');
+        write_new(&dir.join(DIFF_FILE), diff)?;
+        write_new(&dir.join(FILES_FILE), &files)?;
+        if let Some(guide) = guide {
+            write_new(&dir.join(GUIDE_FILE), guide)?;
+        }
+        Ok(handoff)
+    }
+
+    /// Replaces whatever is at `dir` (never following a symlink) with a new, empty
+    /// owner-only directory.
+    fn empty(dir: &Path) -> std::io::Result<Self> {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(dir)?,
             Ok(_) => std::fs::remove_file(dir)?,
@@ -697,17 +728,9 @@ impl Handoff {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::DirBuilder::new().mode(0o700).create(dir)?;
-        let handoff = Self {
+        Ok(Self {
             dir: dir.to_path_buf(),
-        };
-        let mut files = info.files.join("\n");
-        files.push('\n');
-        write_new(&dir.join(DIFF_FILE), diff)?;
-        write_new(&dir.join(FILES_FILE), &files)?;
-        if let Some(guide) = guide {
-            write_new(&dir.join(GUIDE_FILE), guide)?;
-        }
-        Ok(handoff)
+        })
     }
 }
 
@@ -740,71 +763,204 @@ async fn terminate(child: &mut tokio::process::Child, pgid: Option<Pid>) {
     signal_group(pgid, Signal::KILL);
 }
 
+/// What [`ClaudeReviewAgent::hand_over_diff`] prepared.
+enum Prepared {
+    /// The whole diff, handed over to one agent.
+    Ready(Handed),
+    /// A diff too large for one agent, split into parts handed over to one agent each,
+    /// under `dir`.
+    Split {
+        dir: Handoff,
+        parts: Vec<(split::Part, Handed)>,
+        skipped: Vec<(String, usize)>,
+    },
+    /// The review ends without running claude, with this outcome.
+    Done(ReviewOutcome),
+}
+
+/// A diff handed over: what it covers, and the directory holding it.
+struct Handed {
+    info: DiffInfo,
+    handoff: Handoff,
+    input: PathBuf,
+}
+
 impl ClaudeReviewAgent {
-    /// Computes the diff (with a timeout) and writes the handoff. The inner `Err` is a reason
-    /// the review fails without running claude.
-    async fn hand_over_diff(
-        &self,
-        spec: &ReviewSpec,
-    ) -> Result<Result<(DiffInfo, Handoff, PathBuf), String>, PortError> {
+    /// Computes the diff (with a timeout) and writes the handoff. A diff too large for one
+    /// agent is split into parts when the review may use that many agents, and otherwise
+    /// ends the review as too large; a diff too large even to split, or one that timed out,
+    /// fails it. None of those runs claude.
+    async fn hand_over_diff(&self, spec: &ReviewSpec) -> Result<Prepared, PortError> {
+        let limit = self.diff_limit;
+        let cap = limit * MAX_AGENTS as usize;
         let diff = tokio::time::timeout(
             self.diff_timeout,
-            run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev),
+            run_git_diff(&spec.cwd, &spec.base_rev, &spec.head_rev, cap),
         )
         .await;
         // On a timeout the dropped future kills git.
         let diff_text = match diff {
             Ok(Ok(t)) => t,
             Ok(Err(DiffError::TooLarge(n))) => {
-                return Ok(Err(format!(
-                    "diff too large to review ({} MiB)",
-                    n.div_ceil(1024 * 1024)
-                )));
+                return Ok(Prepared::Done(ReviewOutcome::Failed(format!(
+                    "the diff is {} MiB, too large to review even split among {MAX_AGENTS} \
+                     agents ({} MiB at most)",
+                    n.div_ceil(1024 * 1024),
+                    cap / (1024 * 1024)
+                ))));
             }
             Ok(Err(DiffError::Failed(m))) => return Err(PortError::internal(m)),
             Err(_) => {
-                return Ok(Err(format!(
+                return Ok(Prepared::Done(ReviewOutcome::Failed(format!(
                     "git diff timed out after {} s",
                     self.diff_timeout.as_secs()
-                )));
+                ))));
             }
         };
-        let (numbered, diff_info) = number_diff(&diff_text);
         let input = std::path::absolute(&spec.input).map_err(|e| {
             PortError::internal(format!("cannot resolve {}: {e}", spec.input.display()))
         })?;
-        let guide = guide_file(spec);
-        let handoff = Handoff::create(&input, &numbered, &diff_info, guide.as_deref())
-            .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
-        Ok(Ok((diff_info, handoff, input)))
-    }
-}
-
-#[async_trait]
-impl ReviewAgent for ClaudeReviewAgent {
-    #[allow(clippy::too_many_lines)]
-    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
-        if !spec.cwd.is_dir() {
-            return Err(PortError::new(
-                PortErrorKind::Invalid,
-                format!("review directory {} does not exist", spec.cwd.display()),
-            ));
+        if diff_text.len() <= limit {
+            return Ok(Prepared::Ready(Self::hand_over(spec, &input, &diff_text)?));
         }
-        if let Some(dir) = spec.log.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                PortError::internal(format!("cannot create {}: {e}", dir.display()))
-            })?;
-        }
-        let (diff_info, handoff, input) = match self.hand_over_diff(spec).await? {
-            Ok(prepared) => prepared,
-            Err(reason) => {
-                return Ok(StartedReview {
-                    cancel: Box::new(|| {}),
-                    done: async move { ReviewOutcome::Failed(reason) }.boxed(),
-                    usage: vett_core::cost::usage_slot(),
-                });
-            }
+        let plan = split::plan(&diff_text, limit);
+        let needed = plan.parts.len();
+        let note = |text: String| {
+            open_log(&spec.log)
+                .and_then(|mut log| log.write_all(text.as_bytes()))
+                .map_err(|e| {
+                    PortError::internal(format!("cannot open {}: {e}", spec.log.display()))
+                })
         };
+        let mib = |b: usize| b.div_ceil(1024 * 1024);
+        if needed == 0 {
+            return Ok(Prepared::Done(ReviewOutcome::Failed(format!(
+                "every file's diff alone is more than one agent reviews ({} MiB)",
+                mib(limit)
+            ))));
+        }
+        if needed > spec.agents as usize {
+            note(format!(
+                "# the diff is {} MiB, more than one agent reviews ({} MiB): it takes {needed} \
+                 agents, and this review may use {}; claude did not run\n",
+                mib(diff_text.len()),
+                mib(limit),
+                spec.agents
+            ))?;
+            if needed > MAX_AGENTS as usize {
+                return Ok(Prepared::Done(ReviewOutcome::Failed(format!(
+                    "the diff is {} MiB: split by file it takes {needed} agents, more than the \
+                     {MAX_AGENTS} a review may use",
+                    mib(diff_text.len())
+                ))));
+            }
+            return Ok(Prepared::Done(ReviewOutcome::TooLarge(TooLarge {
+                diff_bytes: diff_text.len() as u64,
+                limit_bytes: limit as u64,
+                agents: u32::try_from(needed).unwrap_or(u32::MAX),
+            })));
+        }
+        note(format!(
+            "# the diff is {} MiB: {needed} agents review it side by side, each a part of the \
+             files\n",
+            mib(diff_text.len())
+        ))?;
+        let dir = Handoff::empty(&input)
+            .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
+        let mut parts = Vec::with_capacity(needed);
+        for (i, part) in plan.parts.into_iter().enumerate() {
+            let handed = Self::hand_over(spec, &input.join(format!("part-{}", i + 1)), &part.diff)?;
+            parts.push((part, handed));
+        }
+        Ok(Prepared::Split {
+            dir,
+            parts,
+            skipped: plan.skipped,
+        })
+    }
+
+    /// Writes `diff` (numbered), its file list and the guide into a new directory `input`.
+    fn hand_over(spec: &ReviewSpec, input: &Path, diff: &str) -> Result<Handed, PortError> {
+        let (numbered, info) = number_diff(diff);
+        let guide = guide_file(spec);
+        let handoff = Handoff::create(input, &numbered, &info, guide.as_deref())
+            .map_err(|e| PortError::internal(format!("cannot write the review diff: {e}")))?;
+        Ok(Handed {
+            info,
+            handoff,
+            input: input.to_path_buf(),
+        })
+    }
+
+    /// Starts one agent per part, all at once, and joins their outcomes (see
+    /// [`split::merge`]). Cancelling cancels every part; the cost is the parts' sum.
+    async fn launch_parts(
+        &self,
+        spec: &ReviewSpec,
+        dir: Handoff,
+        parts: Vec<(split::Part, Handed)>,
+        skipped: Vec<(String, usize)>,
+    ) -> Result<StartedReview, PortError> {
+        let count = parts.len();
+        let mut started = Vec::with_capacity(count);
+        let mut kept = Vec::with_capacity(count);
+        for (i, (part, handed)) in parts.into_iter().enumerate() {
+            let note = split::PartNote {
+                index: i + 1,
+                count,
+                files: part.paths.len(),
+            };
+            // A part that cannot start drops the ones started, which kills them.
+            started.push(self.launch(spec, handed, Some(note)).await?);
+            kept.push(part);
+        }
+        let (cancels, runs): (Vec<_>, Vec<_>) = started
+            .into_iter()
+            .map(|s| (s.cancel, (s.done, s.usage)))
+            .unzip();
+        let usage = vett_core::cost::usage_slot();
+        let used = usage.clone();
+        let limit = self.diff_limit;
+        let max_comments = spec.max_comments;
+        let done = async move {
+            // The parts' directories live in this one until every part ended.
+            let _dir = dir;
+            let ended =
+                futures::future::join_all(runs.into_iter().map(|(done, usage)| async move {
+                    let outcome = done.await;
+                    let used = usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    (outcome, used)
+                }))
+                .await;
+            let (outcomes, usages): (Vec<_>, Vec<_>) = ended.into_iter().unzip();
+            *used
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = sum_usage(usages);
+            split::merge(&kept, outcomes, &skipped, limit, max_comments)
+        }
+        .boxed();
+        Ok(StartedReview {
+            cancel: Box::new(move || cancels.iter().for_each(|cancel| cancel())),
+            done,
+            usage,
+        })
+    }
+
+    /// Runs claude on a handed-over diff (`part`: one part of a split review).
+    async fn launch(
+        &self,
+        spec: &ReviewSpec,
+        handed: Handed,
+        part: Option<split::PartNote>,
+    ) -> Result<StartedReview, PortError> {
+        let Handed {
+            info: diff_info,
+            handoff,
+            input,
+        } = handed;
         let log_err = |e: std::io::Error| {
             PortError::internal(format!("cannot open {}: {e}", spec.log.display()))
         };
@@ -815,8 +971,11 @@ impl ReviewAgent for ClaudeReviewAgent {
             &input,
             self.user_settings,
         );
+        let label = part.map_or_else(String::new, |p| {
+            format!(" (part {} of {})", p.index, p.count)
+        });
         let header = format!(
-            "# {} {}\n# cwd {}\n# started {}\n",
+            "# {} {}\n# cwd {}\n# started{label} {}\n",
             self.binary.display(),
             describe_args(&args),
             spec.cwd.display(),
@@ -843,7 +1002,10 @@ impl ReviewAgent for ClaudeReviewAgent {
         // The prompt goes on stdin, closed once written; a claude that exits without
         // reading it fails on its own, so a write error is not reported here.
         if let Some(mut stdin) = child.stdin.take() {
-            let prompt = build_prompt(spec, &input);
+            let mut prompt = build_prompt(spec, &input);
+            if let Some(note) = part {
+                prompt.push_str(&split::part_prompt(note));
+            }
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt as _;
                 let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -881,7 +1043,12 @@ impl ReviewAgent for ClaudeReviewAgent {
                     let capture = tokio::time::timeout(READ_GRACE, &mut reader).await;
                     (status, capture)
                 } => {
-                    finish(out, &log_path, header_end, &diff_info, max_comments, &used)
+                    let ended = Ended {
+                        log_path: &log_path,
+                        header_end,
+                        label: &label,
+                    };
+                    finish(out, &ended, &diff_info, max_comments, &used)
                 }
             };
             guard.disarm();
@@ -897,6 +1064,64 @@ impl ReviewAgent for ClaudeReviewAgent {
     }
 }
 
+/// What several agent calls cost together; `None` when none reported.
+fn sum_usage(
+    usages: Vec<Option<vett_core::cost::AgentUsage>>,
+) -> Option<vett_core::cost::AgentUsage> {
+    let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+    };
+    usages
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| vett_core::cost::AgentUsage {
+            model: a.model.or(b.model),
+            input_tokens: add(a.input_tokens, b.input_tokens),
+            output_tokens: add(a.output_tokens, b.output_tokens),
+            cache_read_tokens: add(a.cache_read_tokens, b.cache_read_tokens),
+            cache_write_tokens: add(a.cache_write_tokens, b.cache_write_tokens),
+            cost_micros: a.cost_micros + b.cost_micros,
+        })
+}
+
+#[async_trait]
+impl ReviewAgent for ClaudeReviewAgent {
+    async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
+        if !spec.cwd.is_dir() {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("review directory {} does not exist", spec.cwd.display()),
+            ));
+        }
+        if let Some(dir) = spec.log.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", dir.display()))
+            })?;
+        }
+        match self.hand_over_diff(spec).await? {
+            Prepared::Ready(handed) => self.launch(spec, handed, None).await,
+            Prepared::Split {
+                dir,
+                parts,
+                skipped,
+            } => self.launch_parts(spec, dir, parts, skipped).await,
+            Prepared::Done(outcome) => Ok(StartedReview {
+                cancel: Box::new(|| {}),
+                done: async move { outcome }.boxed(),
+                usage: vett_core::cost::usage_slot(),
+            }),
+        }
+    }
+}
+
+/// Where an agent's run is logged: the log, where its header ends, and which part it was.
+struct Ended<'a> {
+    log_path: &'a Path,
+    header_end: u64,
+    label: &'a str,
+}
+
 type Waited = (
     std::io::Result<std::process::ExitStatus>,
     Result<Result<Capture, tokio::task::JoinError>, tokio::time::error::Elapsed>,
@@ -904,12 +1129,16 @@ type Waited = (
 
 fn finish(
     out: Waited,
-    log_path: &Path,
-    header_end: u64,
+    ended: &Ended<'_>,
     diff: &DiffInfo,
     max_comments: usize,
     usage: &vett_core::cost::UsageSlot,
 ) -> ReviewOutcome {
+    let Ended {
+        log_path,
+        header_end,
+        label,
+    } = *ended;
     let (status, capture) = out;
     let status = match status {
         Ok(s) => s,
@@ -948,7 +1177,7 @@ fn finish(
     );
     // Always kept, so a review that posted can still be explained from its log.
     if let Ok(mut f) = open_log(log_path) {
-        let _ = writeln!(f, "# stdout\n{}", capture.text);
+        let _ = writeln!(f, "# stdout{label}\n{}", capture.text);
     }
     outcome
 }

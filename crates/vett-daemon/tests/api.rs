@@ -1901,6 +1901,40 @@ async fn reviews_are_cancelled_and_discarded() {
 }
 
 #[tokio::test]
+async fn ended_reviews_are_deleted_with_their_log() {
+    let h = harness();
+    h.with_review_request().await;
+    let (_, runs) = call(
+        &h.app,
+        "POST",
+        "/v1/reviews/start",
+        Some(json!({ "prs": [{ "project": "widget", "number": 7 }] })),
+    )
+    .await;
+    let queued = runs[0]["id"].as_str().unwrap().to_string();
+    // Not ended: refused, with what to do.
+    let (status, err) = call(&h.app, "DELETE", &format!("/v1/reviews/{queued}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["hint"], "cancel it first, then delete it");
+
+    let c = h.drafted_review().await;
+    let id: vett_core::ids::ReviewId = c.parse().unwrap();
+    let log = h.state.reviews.paths().log(id);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "agent output").unwrap();
+    let short = &c[c.len() - 8..];
+    let (status, gone) = call(&h.app, "DELETE", &format!("/v1/reviews/{short}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["id"], c.as_str());
+    assert_eq!(gone["state"], "drafted");
+    assert!(!log.exists(), "the log is removed");
+    let (status, _) = call(&h.app, "GET", &format!("/v1/reviews/{c}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&h.app, "DELETE", &format!("/v1/reviews/{c}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn reviews_left_running_fail_on_startup_and_queued_ones_start() {
     use vett_core::ports::ReviewStore;
     use vett_core::review::ReviewState;

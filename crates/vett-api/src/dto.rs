@@ -731,6 +731,20 @@ pub struct ReviewDraftDto {
     pub comments: Vec<DraftCommentDto>,
 }
 
+/// A diff over what one agent reviews (sizes in bytes): the review did not run, and runs
+/// only with `agents` agents, each reviewing part of the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooLargeDto {
+    pub diff_bytes: u64,
+    pub limit_bytes: u64,
+    /// How many agents the diff takes.
+    pub agents: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewDto {
     pub id: String,
@@ -774,6 +788,14 @@ pub struct ReviewDto {
     /// What the agent call cost in US dollars, once it ended (`null`: not reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// How many agents may review the pull request, each a part of its files (1: one agent
+    /// reviews the whole diff).
+    #[serde(default = "one")]
+    pub agents: u32,
+    /// Set when it failed because its diff takes more agents than `agents`: start it again
+    /// with that many to review it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_large: Option<TooLargeDto>,
 }
 
 /// A review guide given to a review run (its content stays in the daemon).
@@ -1104,6 +1126,11 @@ pub struct StartReviewsRequest {
     /// Start (and run) them even past `cost.daily_cap_usd` (else refused, exit 4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_over_cap: bool,
+    /// How many agents each review may split a diff too large for one among, each
+    /// reviewing part of the files (1 to 8; default 1). A diff that takes more fails the
+    /// review with `too_large`, saying how many it takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
     /// The profile, persona and context of the reviews. Its `model` and `effort` are
     /// shadowed by the fields above, which take those names in the body.
     // `model` and `effort` here are shadowed: only the outer fields above are used.

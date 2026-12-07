@@ -58,6 +58,11 @@ pub async fn start(
                 "name pull requests or ask for the pending ones, not both",
             ));
         }
+        if req.agents.is_some() {
+            return Err(ApiError::invalid(
+                "`agents` only applies to named pull requests, not the pending ones",
+            ));
+        }
     } else if req.older_than_secs.is_some() || req.project.is_some() {
         return Err(ApiError::invalid(
             "`older_than_secs` and `project` only apply with `pending`",
@@ -103,6 +108,7 @@ pub async fn start(
                 guides,
                 priority,
                 force_over_cap: req.force_over_cap,
+                agents: req.agents,
             })
             .await?
     };
@@ -214,6 +220,20 @@ pub async fn cancel(
     let reason = req.reason.unwrap_or_else(|| "cancelled".to_string());
     let run = s.reviews.cancel(run.id, reason).await?;
     one(&s, &run).await.map(Json)
+}
+
+/// Removes an ended review run (drafted, posted, failed or cancelled) and its agent log;
+/// answers with the run as it was.
+pub async fn delete(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+) -> Result<Json<ReviewDto>, ApiError> {
+    let run = s.reviews.resolve(&key).await?;
+    let gone = s.reviews.delete(run.id).await?;
+    let dto = one(&s, &gone).await?;
+    // Best effort: a missing log is fine.
+    let _ = tokio::fs::remove_file(s.reviews.paths().log(gone.id)).await;
+    Ok(Json(dto))
 }
 
 pub async fn log(

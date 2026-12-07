@@ -46,6 +46,9 @@ pub enum EventKind {
     ReviewPosted,
     #[serde(rename = "review.edited")]
     ReviewEdited,
+    /// An ended review run was removed from the list.
+    #[serde(rename = "review.deleted")]
+    ReviewDeleted,
     /// An issue's or pull request's milestone or labels were changed.
     #[serde(rename = "forge.item_updated")]
     ForgeItemUpdated,
@@ -67,7 +70,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 26] = [
+    pub const ALL: [EventKind; 27] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -88,6 +91,7 @@ impl EventKind {
         Self::ReviewCancelled,
         Self::ReviewPosted,
         Self::ReviewEdited,
+        Self::ReviewDeleted,
         Self::ForgeItemUpdated,
         Self::PrCreated,
         Self::IssueCreated,
@@ -118,6 +122,7 @@ impl EventKind {
             Self::ReviewCancelled => "review.cancelled",
             Self::ReviewPosted => "review.posted",
             Self::ReviewEdited => "review.edited",
+            Self::ReviewDeleted => "review.deleted",
             Self::ForgeItemUpdated => "forge.item_updated",
             Self::PrCreated => "pr.created",
             Self::IssueCreated => "issue.created",

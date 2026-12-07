@@ -74,6 +74,7 @@ async fn handler(
             review(id, "posted")
         }
         ("POST", "/v1/reviews/0000abcd/cancel") => review(id, "cancelled"),
+        ("DELETE", "/v1/reviews/0000abcd") => review(id, "failed"),
         _ => review(id, "drafted"),
     };
     (StatusCode::OK, axum::Json(body))
@@ -124,11 +125,9 @@ async fn review_methods_call_their_routes() {
     let shown = client.review("0000abcd").await.unwrap();
     assert_eq!(shown.draft.unwrap().verdict, "comment");
 
-    let draft = ReviewDraftDto {
-        verdict: "approve".into(),
-        summary: "lgtm".into(),
-        comments: vec![],
-    };
+    let draft: ReviewDraftDto =
+        serde_json::from_value(serde_json::json!({"verdict": "approve", "summary": "lgtm"}))
+            .unwrap();
     client.edit_review_draft("0000abcd", &draft).await.unwrap();
 
     match client.post_review("0000abcd", false).await.unwrap_err() {
@@ -207,4 +206,17 @@ async fn review_keys_are_percent_encoded() {
     let client = Client::new(serve(dir.path(), seen.clone()));
     let _ = client.review("a/b c").await.unwrap();
     assert_eq!(seen.lock().unwrap()[0].1, "/v1/reviews/a%2Fb%20c");
+}
+
+#[tokio::test]
+async fn delete_review_sends_delete_to_the_review() {
+    let dir = private_tempdir();
+    let seen = Seen::default();
+    let client = Client::new(serve(dir.path(), seen.clone()));
+    let gone = client.delete_review("0000abcd").await.unwrap();
+    assert_eq!(gone.state, "failed");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, Method::DELETE);
+    assert_eq!(seen[0].1, "/v1/reviews/0000abcd");
 }

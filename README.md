@@ -97,6 +97,7 @@ vett review show <id>                 # the draft
 vett review edit <id>                 # edit it as TOML in $EDITOR
 vett review post <id>                 # post it (asks first)
 vett review retry <id>                # start a failed or cancelled review again
+vett review retry <id> --agents 3     # a PR too large for one agent: split it among 3
 vett review open <id>                 # its pull request in the browser
 
 # Tasks

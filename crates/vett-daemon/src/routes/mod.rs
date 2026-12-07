@@ -92,7 +92,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::REVIEWS, get(reviews::list))
         .route(routes::REVIEW_REQUESTS, get(reviews::requests))
         .route(routes::REVIEWS_START, post(reviews::start))
-        .route(routes::REVIEW, get(reviews::show))
+        .route(routes::REVIEW, get(reviews::show).delete(reviews::delete))
         .route(routes::REVIEW_DRAFT, put(reviews::edit_draft))
         .route(routes::REVIEW_POST, post(reviews::post))
         .route(routes::REVIEW_CANCEL, post(reviews::cancel))

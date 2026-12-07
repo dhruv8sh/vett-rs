@@ -452,6 +452,12 @@ pub fn review(
         }),
         priority: r.priority.as_str().to_string(),
         cost_usd: r.cost_micros.map(vett_core::cost::usd),
+        agents: r.agents,
+        too_large: r.too_large.map(|t| vett_api::TooLargeDto {
+            diff_bytes: t.diff_bytes,
+            limit_bytes: t.limit_bytes,
+            agents: t.agents,
+        }),
     }
 }
 

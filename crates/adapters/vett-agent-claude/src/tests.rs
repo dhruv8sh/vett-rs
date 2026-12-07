@@ -76,6 +76,7 @@ fn fixture(script: &str) -> Fixture {
         guide: None,
         persona: None,
         context: Vec::new(),
+        agents: 1,
     };
     Fixture {
         agent: ClaudeReviewAgent::new(bin),
@@ -671,26 +672,152 @@ fn diff_args_pin_the_format() {
 async fn diff_ignores_noprefix_config() {
     let f = fixture("true");
     git(&f.spec.cwd, &["config", "diff.noprefix", "true"]);
-    let d = crate::diff::run_git_diff(&f.spec.cwd, &f.spec.base_rev, &f.spec.head_rev)
-        .await
-        .unwrap();
+    let d = crate::diff::run_git_diff(
+        &f.spec.cwd,
+        &f.spec.base_rev,
+        &f.spec.head_rev,
+        MAX_DIFF_BYTES,
+    )
+    .await
+    .unwrap();
     assert!(d.contains("+++ b/a.rs"), "{d}");
 }
 
-#[tokio::test]
-async fn oversized_diff_fails_without_running_claude() {
-    let f = fixture("touch ran");
-    let big = "x\n".repeat(5 * 1024 * 1024);
-    std::fs::write(f.spec.cwd.join("big.txt"), big).unwrap();
-    git(&f.spec.cwd, &["add", "big.txt"]);
+/// Adds three files with diffs of about 3 KiB each to the fixture's head: with `a.rs`, three parts at
+/// a limit of 4 KiB.
+fn three_parts(f: &Fixture) -> ReviewSpec {
+    let big = "x\n".repeat(1000);
+    std::fs::create_dir_all(f.spec.cwd.join("data")).unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(f.spec.cwd.join(format!("data/{name}.txt")), &big).unwrap();
+    }
+    git(&f.spec.cwd, &["add", "data"]);
     git(&f.spec.cwd, &["commit", "-qm", "big"]);
     let mut spec = f.spec.clone();
     spec.head_rev = git(&f.spec.cwd, &["rev-parse", "HEAD"]);
-    let ReviewOutcome::Failed(r) = f.agent.start(&spec).await.unwrap().done.await else {
-        panic!("expected failure");
+    spec
+}
+
+#[tokio::test]
+async fn a_diff_too_large_for_one_agent_says_how_many_it_takes() {
+    let mut f = fixture("touch ran");
+    f.agent = f.agent.clone().with_diff_limit(4096);
+    let spec = three_parts(&f);
+    let out = f.agent.start(&spec).await.unwrap().done.await;
+    let ReviewOutcome::TooLarge(t) = out else {
+        panic!("{out:?}")
     };
-    assert!(r.starts_with("diff too large to review ("), "{r}");
+    assert_eq!((t.agents, t.limit_bytes), (3, 4096));
+    assert!(t.diff_bytes > 9000, "{t:?}");
     assert!(!f.spec.cwd.join("ran").exists());
+    let log = std::fs::read_to_string(&spec.log).unwrap();
+    assert!(
+        log.contains("it takes 3 agents, and this review may use 1"),
+        "{log}"
+    );
+
+    // Two agents are still too few.
+    let two = ReviewSpec {
+        agents: 2,
+        ..spec.clone()
+    };
+    let out = f.agent.start(&two).await.unwrap().done.await;
+    assert!(
+        matches!(out, ReviewOutcome::TooLarge(TooLarge { agents: 3, .. })),
+        "{out:?}"
+    );
+
+    // Past what eight agents review, it fails.
+    let tiny = f.agent.clone().with_diff_limit(1024);
+    let out = tiny.start(&spec).await.unwrap().done.await;
+    let ReviewOutcome::Failed(reason) = out else {
+        panic!("{out:?}")
+    };
+    assert!(
+        reason.contains("too large to review even split among 8 agents"),
+        "{reason}"
+    );
+    assert!(!f.spec.cwd.join("ran").exists());
+}
+
+/// A fake claude for one part: records its prompt, then drafts one comment on the first
+/// file of its part, at a cost of $0.50.
+const PART_AGENT: &str = r#"for a; do last=$a; done
+dir=${last#'Read(/'}
+dir=${dir%'/**)'}
+first=$(head -n 1 "$dir/files.txt")
+cat > "prompt-$(basename "$dir").txt"
+printf '{"is_error":false,"total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":2},"structured_output":{"verdict":"approve","summary":"saw %s","comments":[{"path":"%s","line":1,"side":"right","severity":"major","body":"look"}]}}' "$first" "$first""#;
+
+#[tokio::test]
+async fn agents_review_the_parts_side_by_side_into_one_draft() {
+    let mut f = fixture(PART_AGENT);
+    f.agent = f.agent.clone().with_diff_limit(4096);
+    let spec = ReviewSpec {
+        agents: 3,
+        ..three_parts(&f)
+    };
+    let started = f.agent.start(&spec).await.unwrap();
+    let out = started.done.await;
+    let ReviewOutcome::Drafted(d) = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(d.verdict, Verdict::Approve);
+    assert!(
+        d.summary
+            .starts_with("This pull request was reviewed by 3 agents side by side"),
+        "{}",
+        d.summary
+    );
+    assert!(
+        d.summary
+            .contains("### Part 1 of 3: 2 files, `a.rs` \u{2026} `data/a.txt`\n\nsaw a.rs"),
+        "{}",
+        d.summary
+    );
+    assert!(
+        d.summary
+            .contains("### Part 3 of 3: 1 file, `data/c.txt`\n\nsaw data/c.txt"),
+        "{}",
+        d.summary
+    );
+    let paths: Vec<&str> = d.comments.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["a.rs", "data/b.txt", "data/c.txt"]);
+    assert!(d.validate().is_ok());
+    let usage = started.usage.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (usage.cost_micros, usage.input_tokens),
+        (1_500_000, Some(30))
+    );
+    for part in 1..=3 {
+        let prompt =
+            std::fs::read_to_string(spec.cwd.join(format!("prompt-part-{part}.txt"))).unwrap();
+        assert!(
+            prompt.contains(&format!("You review part {part} of 3")),
+            "{prompt}"
+        );
+    }
+    assert!(!spec.input.exists(), "input removed after the review");
+    let log = std::fs::read_to_string(&spec.log).unwrap();
+    assert!(log.contains("3 agents review it side by side"), "{log}");
+    assert!(log.contains("# started (part 2 of 3)"), "{log}");
+    assert!(log.contains("# stdout (part 3 of 3)"), "{log}");
+}
+
+#[tokio::test]
+async fn cancelling_a_split_review_stops_every_agent() {
+    let mut f = fixture("exec sleep 30");
+    f.agent = f.agent.clone().with_diff_limit(4096);
+    let spec = ReviewSpec {
+        agents: 3,
+        ..three_parts(&f)
+    };
+    let started = f.agent.start(&spec).await.unwrap();
+    let at = Instant::now();
+    (started.cancel)();
+    assert_eq!(started.done.await, ReviewOutcome::Cancelled);
+    assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+    assert!(!spec.input.exists(), "input removed after the review");
 }
 
 #[tokio::test]
@@ -793,7 +920,7 @@ async fn gitattributes_in_the_pr_cannot_hide_the_diff() {
     git(&f.spec.cwd, &["add", "."]);
     git(&f.spec.cwd, &["commit", "-qm", "hide"]);
     let head = git(&f.spec.cwd, &["rev-parse", "HEAD"]);
-    let d = crate::diff::run_git_diff(&f.spec.cwd, &f.spec.base_rev, &head)
+    let d = crate::diff::run_git_diff(&f.spec.cwd, &f.spec.base_rev, &head, MAX_DIFF_BYTES)
         .await
         .unwrap();
     assert!(!d.contains("Binary files"), "{d}");

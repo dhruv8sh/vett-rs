@@ -102,6 +102,13 @@ impl Client {
         self.post(&routes::review_cancel(key), &body).await
     }
 
+    /// `DELETE /v1/reviews/{key}`: removes an ended review run (a drafted one's draft is
+    /// discarded unposted) and its log; answers with the run as it was. A queued or running
+    /// review is a conflict: cancel it first.
+    pub async fn delete_review(&self, key: &str) -> Result<ReviewDto, ClientError> {
+        self.delete(&routes::review(key)).await
+    }
+
     /// `GET /v1/reviews/{key}/log`: a chunk of the agent's log from `params.offset`.
     pub async fn review_log(
         &self,

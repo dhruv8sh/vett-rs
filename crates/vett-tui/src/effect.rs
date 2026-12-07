@@ -34,6 +34,9 @@ pub enum Effect {
         /// The profile, persona and context chosen in the start dialog (its `model` and
         /// `effort` are left unset: the fields above carry them).
         selection: vett_api::SelectionRequestDto,
+        /// How many agents each review may split a diff too large for one among (`None`:
+        /// one).
+        agents: Option<u32>,
     },
     /// The review guides of each project (by id); answered with one `Msg::ReviewGuides`.
     FetchReviewGuides { projects: Vec<String> },
@@ -45,6 +48,9 @@ pub enum Effect {
     },
     /// Answered with `Msg::Done(Done::ReviewCancelled)` or `Msg::Failed`.
     CancelReview { id: String },
+    /// Delete these ended review runs, one after another; answered with
+    /// `Msg::Done(Done::ReviewsDeleted)`.
+    DeleteReviews { ids: Vec<String> },
     /// Read a review's agent log from `offset`; answered with `Msg::ReviewLog` or
     /// `Msg::ReviewLogFailed`.
     FetchReviewLog { id: String, offset: u64 },

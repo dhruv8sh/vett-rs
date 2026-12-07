@@ -22,12 +22,12 @@ impl DiffInfo {
     }
 }
 
-/// Largest diff the agent is given.
+/// Largest diff one agent is given.
 pub const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum DiffError {
-    /// The diff is larger than [`MAX_DIFF_BYTES`]; carries its size in bytes.
+    /// The diff is larger than the cap it was read with; carries its size in bytes.
     TooLarge(usize),
     Failed(String),
 }
@@ -70,7 +70,7 @@ pub fn parse_git_version(text: &str) -> Option<(u32, u32)> {
 
 /// Whether `git` takes `--attr-source` (2.40+). Asked once per process; an unknown version
 /// counts as no.
-async fn supports_attr_source() -> bool {
+pub(crate) async fn supports_attr_source() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(known) = SUPPORTED.get() {
         return *known;
@@ -86,9 +86,14 @@ async fn supports_attr_source() -> bool {
     *SUPPORTED.get_or_init(|| version.is_some_and(|v| v >= (2, 40)))
 }
 
-/// `git diff base...head` in `cwd`, the way GitHub computes a PR diff. Reads at most
-/// [`MAX_DIFF_BYTES`]; a larger diff is counted, not kept.
-pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, DiffError> {
+/// `git diff base...head` in `cwd`, the way GitHub computes a PR diff. Reads at most `cap`
+/// bytes; a larger diff is counted, not kept.
+pub async fn run_git_diff(
+    cwd: &Path,
+    base: &str,
+    head: &str,
+    cap: usize,
+) -> Result<String, DiffError> {
     use tokio::io::AsyncReadExt as _;
     let fail = |m: String| DiffError::Failed(m);
     let mut child = tokio::process::Command::new("git")
@@ -121,8 +126,8 @@ pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, 
             break;
         }
         total += n;
-        if kept.len() < MAX_DIFF_BYTES {
-            kept.extend_from_slice(&chunk[..n.min(MAX_DIFF_BYTES - kept.len())]);
+        if kept.len() < cap {
+            kept.extend_from_slice(&chunk[..n.min(cap - kept.len())]);
         }
     }
     let status = child
@@ -136,13 +141,13 @@ pub async fn run_git_diff(cwd: &Path, base: &str, head: &str) -> Result<String, 
             String::from_utf8_lossy(&stderr).trim()
         )));
     }
-    if total > MAX_DIFF_BYTES {
+    if total > cap {
         return Err(DiffError::TooLarge(total));
     }
     Ok(String::from_utf8_lossy(&kept).into_owned())
 }
 
-fn clean_path(raw: &str) -> Option<String> {
+pub(crate) fn clean_path(raw: &str) -> Option<String> {
     let p = raw.split('\t').next().unwrap_or(raw).trim_end();
     let p = p
         .strip_prefix('"')

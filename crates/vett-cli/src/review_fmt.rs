@@ -268,7 +268,18 @@ pub fn render_review_styled(r: &ReviewDto, color: bool) -> String {
     if let Some(reason) = &r.reason {
         let _ = writeln!(out, "  reason: {}", visible(reason));
     }
+    if let Some(t) = r.too_large.filter(|_| r.state == "failed") {
+        let _ = writeln!(
+            out,
+            "  next:   review it with {n} agents: vett review retry {} --agents {n}",
+            r.short_id,
+            n = t.agents
+        );
+    }
     let _ = writeln!(out, "  effort: {}", r.effort);
+    if r.agents > 1 {
+        let _ = writeln!(out, "  agents: up to {}", r.agents);
+    }
     if let Some(cost) = r.cost_usd {
         let _ = writeln!(out, "  cost:   ${cost:.2}");
     }
