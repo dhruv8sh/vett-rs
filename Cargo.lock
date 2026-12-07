@@ -2619,35 +2619,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-cli"
-version = "0.3.0"
-dependencies = [
- "assert_cmd",
- "axum",
- "clap",
- "clap_complete",
- "comfy-table",
- "dialoguer",
- "futures",
- "jiff",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing-subscriber",
- "vett-api",
- "vett-client",
- "vett-core",
- "vett-daemon",
- "vett-launch",
- "vett-paths",
- "vett-testkit",
- "vett-tui",
- "which",
-]
-
-[[package]]
 name = "vett-client"
 version = "0.3.0"
 dependencies = [
@@ -2764,6 +2735,35 @@ dependencies = [
  "tempfile",
  "tokio",
  "vett-core",
+]
+
+[[package]]
+name = "vett-rs"
+version = "0.3.0"
+dependencies = [
+ "assert_cmd",
+ "axum",
+ "clap",
+ "clap_complete",
+ "comfy-table",
+ "dialoguer",
+ "futures",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing-subscriber",
+ "vett-api",
+ "vett-client",
+ "vett-core",
+ "vett-daemon",
+ "vett-launch",
+ "vett-paths",
+ "vett-testkit",
+ "vett-tui",
+ "which",
 ]
 
 [[package]]

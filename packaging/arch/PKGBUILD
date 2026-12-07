@@ -38,7 +38,7 @@ build() {
   cd "$_name"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --profile dist -p vett-cli
+  cargo build --frozen --profile dist -p vett-rs
   local shell
   for shell in bash zsh fish; do
     target/dist/vett completions "$shell" > "completions.$shell"
