@@ -240,7 +240,10 @@ One PR. Tested against `RecordingHost`; nothing is wired into the daemon yet.
 
 Ships `vett workflow list|show|trust|eject`. One PR.
 
-### Task 3.1: Trust and prefs storage (migration 13)
+### Task 3.1: Trust and prefs storage (migration 14)
+
+Migration 13 is the review runs' `agents`/`too_large` columns (PR #11). Take the next free
+numbers when this lands, whatever merged first.
 
 **Files:** `crates/adapters/vett-store-sqlite/src/lib.rs`, `crates/vett-testkit/src/contract.rs`, `crates/adapters/vett-store-sqlite/tests/store.rs`.
 
@@ -311,7 +314,7 @@ CLI: `vett workflow list [--project P] [--all]` (columns NAME, LAYER, TRIGGERS, 
 
 Ships `vett workflow run|runs|log|cancel|answer` with the host functions that need no subsystem (`log`, `step`, `wait_for_human`, `setting`). One PR.
 
-### Task 4.1: Run storage (migration 14)
+### Task 4.1: Run storage (migration 15)
 
 **Files:** `crates/adapters/vett-store-sqlite/src/lib.rs`, `crates/vett-testkit/src/{contract.rs,fakes.rs}`, store tests.
 
@@ -394,7 +397,7 @@ CLI: `vett workflow run NAME [--project P] [--input k=v]... [--wait] [--force-ov
 
 One PR. After it, user and project workflows can create tasks, build, run commands, review, read GitHub, open PRs after confirming, start other workflows and notify.
 
-### Task 5.1: Event causes (migration 15)
+### Task 5.1: Event causes (migration 16)
 
 **Files:** `crates/vett-core/src/event.rs` (`NewEvent.cause`, `Event.cause: Option<Cause>`, `#[serde(default)]`), `services/{tasks,builds,reviews}.rs` (each `emit` helper derives the cause from the entity), `task.rs` (`Task.origin: Option<String>`), `review.rs` (`ReviewRun.requested_by: Option<String>`), `services/tasks.rs` (`NewTask.origin`), `services/reviews.rs` (`StartReview.requested_by`), store adapter and fakes, every `NewEvent { … }` literal (add `cause: None`).
 
