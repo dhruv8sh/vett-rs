@@ -55,15 +55,24 @@ when needed and talk to it over a Unix socket.
 
 ## Install
 
-There are no prebuilt releases yet. Build from source with Rust 1.89 or newer:
+From [crates.io](https://crates.io/crates/vett-rs), with Rust 1.89 or newer:
+
+```sh
+cargo install --locked vett-rs
+```
+
+This installs the `vett` binary into `~/.cargo/bin`.
+
+**Prebuilt binaries:** each [release](https://github.com/dhruv8sh/vett-rs/releases) has `vett`
+for Linux (static, so any distribution) and macOS, on x86_64 and arm64, with a shell installer.
+
+**From source:**
 
 ```sh
 git clone https://github.com/dhruv8sh/vett-rs
 cd vett-rs
 cargo install --locked --path crates/vett-cli
 ```
-
-This installs the `vett` binary into `~/.cargo/bin`.
 
 **Arch Linux:** `packaging/arch/PKGBUILD` builds `vett-git` from the latest commit on main,
 with completions for bash, zsh and fish:
@@ -266,8 +275,8 @@ socket.
 
 The workspace is hexagonal: `vett-core` holds the domain, services and port traits; adapter
 crates under `crates/adapters/` implement the ports (Claude Code, GitHub via `gh`, git, SQLite,
-builds, system integration); `vett-daemon` wires them together and serves the API; `vett-cli`
-and `vett-tui` are clients. The full design is in
+builds, system integration); `vett-daemon` wires them together and serves the API; `vett-rs`
+(`crates/vett-cli`, the `vett` binary) and `vett-tui` are clients. The full design is in
 [`docs/superpowers/specs/2026-11-26-trd-architecture-design.md`](docs/superpowers/specs/2026-11-26-trd-architecture-design.md).
 
 ```sh
