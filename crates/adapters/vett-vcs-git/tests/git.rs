@@ -6,7 +6,9 @@ use vett_core::ids::ReviewId;
 use vett_core::ports::Vcs;
 use vett_core::project::RepoSlug;
 use vett_vcs_git::GitVcs;
-use vett_vcs_git::parse::{parse_github_remote, parse_worktree_porcelain};
+use vett_vcs_git::parse::{
+    parse_github_remote, parse_worktree_porcelain, split_remote, ssh_hostname,
+};
 
 #[test]
 fn parses_github_remotes() {
@@ -17,14 +19,58 @@ fn parses_github_remotes() {
         "https://github.com/acme/widget/",
         "git@github.com:acme/widget.git",
         "ssh://git@github.com/acme/widget.git",
+        // Credentials or a user name in the URL, as credential helpers and tokens leave them.
+        "https://someone@github.com/acme/widget.git",
+        "https://someone:ghp_token@github.com/acme/widget",
+        "https://www.github.com/acme/widget.git",
+        "https://GitHub.com/acme/widget.git",
+        // Any SSH user, a port, and the other SSH schemes.
+        "org-123@github.com:acme/widget.git",
+        "github.com:acme/widget.git",
+        "ssh://git@github.com:22/acme/widget.git",
+        "git+ssh://git@github.com/acme/widget.git",
+        "git://github.com/acme/widget.git",
+        "git@github.com:/acme/widget.git",
     ] {
         assert_eq!(parse_github_remote(url), widget, "{url}");
     }
+    for url in [
+        "https://gitlab.com/acme/widget.git",
+        "git@github.com:acme",
+        "https://github.com.evil.example/acme/widget.git",
+        "https://evil.example/github.com/acme/widget.git",
+        "/src/widget",
+        "./github.com:acme/widget",
+        "file:///github.com/acme/widget",
+    ] {
+        assert_eq!(parse_github_remote(url), None, "{url}");
+    }
+}
+
+#[test]
+fn splits_remote_addresses_and_marks_ssh() {
+    let ssh = split_remote("git@github-work:acme/widget.git").unwrap();
     assert_eq!(
-        parse_github_remote("https://gitlab.com/acme/widget.git"),
-        None
+        (ssh.host.as_str(), ssh.path.as_str()),
+        ("github-work", "acme/widget.git")
     );
-    assert_eq!(parse_github_remote("git@github.com:acme"), None);
+    assert!(ssh.ssh);
+    let ssh = split_remote("ssh://git@github-work:2222/acme/widget").unwrap();
+    assert_eq!(
+        (ssh.host.as_str(), ssh.path.as_str()),
+        ("github-work", "acme/widget")
+    );
+    assert!(ssh.ssh);
+    let https = split_remote("https://u@example.com/acme/widget").unwrap();
+    assert_eq!(https.host, "example.com");
+    assert!(!https.ssh);
+}
+
+#[test]
+fn reads_the_hostname_ssh_resolves() {
+    let out = "user git\nhostname github.com\nport 22\n";
+    assert_eq!(ssh_hostname(out), Some("github.com"));
+    assert_eq!(ssh_hostname("user git\n"), None);
 }
 
 #[test]
@@ -118,10 +164,72 @@ async fn discover_from_linked_worktree_returns_main_root() {
 }
 
 #[tokio::test]
-async fn repo_without_origin_has_no_slug() {
+async fn repo_without_any_github_remote_has_no_slug() {
     let (_tmp, root) = repo();
     git(&root, &["remote", "remove", "origin"]);
     assert_eq!(GitVcs::new("git").discover(&root).await.unwrap().repo, None);
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/acme/widget.git",
+        ],
+    );
+    assert_eq!(GitVcs::new("git").discover(&root).await.unwrap().repo, None);
+}
+
+#[tokio::test]
+async fn discover_uses_another_github_remote_when_origin_names_none() {
+    let (_tmp, root) = repo();
+    git(&root, &["remote", "rename", "origin", "upstream"]);
+    let vcs = GitVcs::new("git");
+    assert_eq!(vcs.discover(&root).await.unwrap().repo, Some(widget()));
+
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/acme/other.git",
+        ],
+    );
+    assert_eq!(vcs.discover(&root).await.unwrap().repo, Some(widget()));
+
+    // Two remotes naming different repositories and no GitHub origin: ambiguous.
+    git(
+        &root,
+        &["remote", "add", "fork", "git@github.com:someone/widget.git"],
+    );
+    assert_eq!(vcs.discover(&root).await.unwrap().repo, None);
+}
+
+#[tokio::test]
+async fn discover_reads_the_configured_url_before_insteadof_rewrites() {
+    let (_tmp, root) = repo();
+    git(
+        &root,
+        &[
+            "config",
+            "url.corp-mirror:.insteadOf",
+            "https://github.com/",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ],
+    );
+    assert_eq!(
+        GitVcs::new("git").discover(&root).await.unwrap().repo,
+        Some(widget())
+    );
 }
 
 #[tokio::test]

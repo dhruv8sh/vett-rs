@@ -218,7 +218,7 @@ async fn register_without_github_remote_is_invalid_with_hint() {
         .unwrap_err()
     {
         CoreError::Invalid { message, hint } => {
-            assert!(message.contains("no GitHub remote"), "{message}");
+            assert!(message.contains("GitHub repository"), "{message}");
             assert!(hint.unwrap().contains("git remote add origin"));
         }
         other => panic!("unexpected {other:?}"),

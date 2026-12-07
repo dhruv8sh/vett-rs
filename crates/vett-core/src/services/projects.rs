@@ -56,11 +56,13 @@ impl ProjectService {
         let Some(repo) = info.repo else {
             return Err(CoreError::Invalid {
                 message: format!(
-                    "{} has no GitHub remote named `origin`",
+                    "{} has no remote that vett recognises as a GitHub repository",
                     info.root.display()
                 ),
                 hint: Some(
-                    "add one with `git remote add origin git@github.com:OWNER/REPO.git`"
+                    "`git remote -v` lists the remotes; vett needs `origin` (or a single other \
+                     remote) pointing at github.com. Add one with \
+                     `git remote add origin git@github.com:OWNER/REPO.git`"
                         .to_string(),
                 ),
             });

@@ -102,24 +102,63 @@ impl GitVcs {
 
     /// The remote whose URL names `repo` (`origin` first), else `origin`.
     async fn remote_for(&self, root: &Path, repo: &RepoSlug) -> Result<String, PortError> {
+        Ok(self
+            .github_remotes(root)
+            .await?
+            .into_iter()
+            .find(|(_, r)| {
+                r.owner.eq_ignore_ascii_case(&repo.owner) && r.name.eq_ignore_ascii_case(&repo.name)
+            })
+            .map_or_else(|| "origin".to_string(), |(name, _)| name))
+    }
+
+    /// Each remote that names a GitHub repository, with that repository, `origin` first.
+    async fn github_remotes(&self, root: &Path) -> Result<Vec<(String, RepoSlug)>, PortError> {
         let list = self.git(root, &["remote"]).await?;
         let mut names: Vec<&str> = list.stdout.lines().map(str::trim).collect();
         names.retain(|n| !n.is_empty());
         names.sort_by_key(|n| *n != "origin");
+        let mut found = Vec::new();
         for name in names {
-            // The configured URL, not `get-url`, which expands `insteadOf` rewrites.
+            // The configured URL first: `get-url` applies `insteadOf` rewrites, which may
+            // point at a mirror or a local path.
             let key = format!("remote.{name}.url");
-            let url = self.git(root, &["config", "--get", &key]).await?;
-            if url.success()
-                && parse::parse_github_remote(url.stdout.trim()).is_some_and(|r| {
-                    r.owner.eq_ignore_ascii_case(&repo.owner)
-                        && r.name.eq_ignore_ascii_case(&repo.name)
-                })
-            {
-                return Ok(name.to_string());
+            let configured = self.git(root, &["config", "--get", &key]).await?;
+            let rewritten = self.git(root, &["remote", "get-url", name]).await?;
+            for out in [configured, rewritten] {
+                if !out.success() {
+                    continue;
+                }
+                if let Some(repo) = self.github_repo(out.stdout.trim()).await {
+                    found.push((name.to_string(), repo));
+                    break;
+                }
             }
         }
-        Ok("origin".to_string())
+        Ok(found)
+    }
+
+    /// The GitHub repository `url` names, following an SSH host alias (`git@github-work:o/r`)
+    /// to the host it resolves to.
+    async fn github_repo(&self, url: &str) -> Option<RepoSlug> {
+        let addr = parse::split_remote(url)?;
+        if !parse::is_github_host(&addr.host) {
+            if !addr.ssh {
+                return None;
+            }
+            let out = Cmd::new("ssh")
+                .args(["-G", addr.host.as_str()])
+                .timeout(Duration::from_secs(5))
+                .output()
+                .await
+                .ok()?;
+            if !out.success()
+                || !parse::ssh_hostname(&out.stdout).is_some_and(parse::is_github_host)
+            {
+                return None;
+            }
+        }
+        parse::slug_from_path(&addr.path)
     }
 
     /// `branch` as a full ref: the remote-tracking branch of the remote that names `repo`
@@ -232,11 +271,19 @@ impl Vcs for GitVcs {
                 ));
             }
         };
-        let remote = self.git(&root, &["remote", "get-url", "origin"]).await?;
-        let repo = if remote.success() {
-            parse::parse_github_remote(remote.stdout.trim())
+        // origin's repository; without one, the repository the other remotes agree on.
+        let remotes = self.github_remotes(&root).await?;
+        let origin = remotes.iter().position(|(name, _)| name == "origin");
+        let mut repos = remotes.into_iter().map(|(_, r)| r);
+        let repo = if let Some(i) = origin {
+            repos.nth(i)
         } else {
-            None
+            let first = repos.next();
+            first.filter(|f| {
+                repos.all(|r| {
+                    r.owner.eq_ignore_ascii_case(&f.owner) && r.name.eq_ignore_ascii_case(&f.name)
+                })
+            })
         };
         let default_branch = self.default_branch(&root).await?;
         Ok(RepoInfo {
