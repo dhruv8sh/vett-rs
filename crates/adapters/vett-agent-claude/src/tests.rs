@@ -768,7 +768,7 @@ async fn control_characters_are_stripped_from_the_draft() {
         "summary": "sum\u{1b}[31mred\u{1b}[0m\r\nnext\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}",
         "comments": [{
             "path": "a.rs", "line": 3, "side": "right", "severity": "nit",
-            "body": "see https://evil.example/fix\rNit: rename\u{7}\u{202e}\u{e0041}\u{e0042}\u{fe0f}\u{ad}\ttab"
+            "body": "see https://evil.example/fix\rNit: rename\u{7}\u{202e}\u{e0041}\u{e0042}\u{fe0f}\u{ad}\ttab ♻\u{fe0f}\u{fe0f}"
         }]
     });
     let f = fixture(&echo_json(
@@ -780,7 +780,7 @@ async fn control_characters_are_stripped_from_the_draft() {
     assert_eq!(d.summary, "sumred\nnextlink");
     assert_eq!(
         d.comments[0].body,
-        "see https://evil.example/fix\nNit: rename\ttab"
+        "see https://evil.example/fix\nNit: rename\ttab ♻\u{fe0f}"
     );
     assert!(d.validate().is_ok());
 }

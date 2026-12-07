@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::ProjectId;
-use crate::review::{ParseNameError, is_hidden_char};
+use crate::review::{ParseNameError, hidden_marks};
 use crate::selection::ProfileName;
 
 /// Where a setting is stored: globally, or for one project.
@@ -644,8 +644,7 @@ pub fn coerce(kind: Kind, value: Value) -> Result<Value, String> {
 }
 
 fn hidden(text: &str) -> bool {
-    text.chars()
-        .any(|c| is_hidden_char(c) || c == '\n' || c == '\r')
+    hidden_marks(text).any(|(c, hidden)| hidden || c == '\n' || c == '\r')
 }
 
 /// Checks `value` for `def` and returns it normalized. File lists are only checked for

@@ -105,6 +105,10 @@ fn drafts_with_hidden_characters_are_refused() {
     let mut ok = draft();
     ok.summary = "two\nlines\twith a tab, é, ß, 日本語, 😀 and ∑".into();
     assert!(ok.validate().is_ok());
+    // One presentation selector belongs to the emoji or keycap before it.
+    ok.summary =
+        "♻\u{fe0f} refactor, ⚠\u{fe0f}, ❤\u{fe0e}, 1\u{fe0f}\u{20e3} and #\u{fe0f}\u{20e3}".into();
+    assert!(ok.validate().is_ok());
     for bad_text in [
         "see https://evil.example\rNit: rename",
         "\u{1b}[1A\u{1b}[2Kcover",
@@ -118,6 +122,13 @@ fn drafts_with_hidden_characters_are_refused() {
         "a\u{180e}b",
         "a\u{fff9}b",
         "a\u{fe0f}b",
+        "\u{fe0f}b",
+        "a \u{fe0f}b",
+        "♻\u{fe0f}\u{fe0f}",
+        "♻\u{fe0f}\u{fe0e}",
+        "♻\u{fe01}",
+        "1\u{fe0f}",
+        "♻\u{200b}\u{fe0f}",
         "a\u{e0100}b",
         "a\u{2066}b",
         "a\u{600}b",
