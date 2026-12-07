@@ -126,15 +126,32 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+/// Spawns `cmd`, retrying briefly while the executable is busy (ETXTBSY): a program that was
+/// just written (or is being replaced) stays "busy" while another thread's fork still holds
+/// the write handle it inherited, until that child execs.
+fn spawn_retrying(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Runs the opener for `url`, detached; reaps it on a thread.
 fn open_url(open_with: &[String], url: &str) {
     let argv = opener_argv(open_with, url);
-    let spawned = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let spawned = spawn_retrying(
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     match spawned {
         Ok(mut child) => {
             std::thread::spawn(move || {
@@ -147,18 +164,19 @@ fn open_url(open_with: &[String], url: &str) {
 
 impl Notifier for NotifySend {
     fn notify(&self, n: &Notification) -> Result<(), PortError> {
-        let mut child = Command::new(&self.program)
-            .args(notify_send_args(n))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Missing,
-                    format!("cannot run {}: {e}", self.program.display()),
-                )
-            })?;
+        let mut child = spawn_retrying(
+            Command::new(&self.program)
+                .args(notify_send_args(n))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::Missing,
+                format!("cannot run {}: {e}", self.program.display()),
+            )
+        })?;
         let timeout = self.timeout;
         let url = n.action_url.clone();
         let open_with = n.open_with.clone();
