@@ -5,13 +5,16 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier};
 
-use crate::app::{Action, App, DOUBLE_CLICK, Modal, ViewId, update};
+use crate::app::{Action, App, DOUBLE_CLICK, Modal, ViewId, step, update};
 use crate::effect::Effect;
 use crate::msg::{Loaded, Msg};
 use crate::testutil::*;
+use crate::theme;
 use crate::views::{reviews, tasks};
-use crate::widgets::hits::{Layout, TableHit};
+use crate::widgets::hits::{Hover, Layout, TableHit};
 use crate::widgets::{ConfirmDialog, PaneId, Picker};
 
 const W: u16 = 120;
@@ -341,6 +344,199 @@ fn a_stale_layout_never_clicks_a_row_under_a_new_modal() {
     update(&mut app, click(5, y));
     assert_eq!(app.builds.sel.cursor(), 0);
     assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+}
+
+// ---- hover ----
+
+fn hover_bg() -> Color {
+    theme::HOVER.bg.expect("the hover style sets a background")
+}
+
+/// The screen lines that show the hover style somewhere.
+fn hover_lines(buffer: &Buffer) -> Vec<u16> {
+    (0..buffer.area.height)
+        .filter(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].bg == hover_bg()))
+        .collect()
+}
+
+fn row_hover(pane: PaneId, index: usize) -> Hover {
+    Hover::Row { pane, index }
+}
+
+#[test]
+fn moving_over_a_row_highlights_it_without_moving_the_selection() {
+    let mut app = many_tasks();
+    let (_, layout) = drawn(&app, 100, 12);
+    let y = row_y(&layout, PaneId::Tasks, 3);
+    update(&mut app, pointer(30, y));
+    assert_eq!(app.hovered(), Some(row_hover(PaneId::Tasks, 3)));
+    let (buffer, layout) = drawn(&app, 100, 12);
+    assert_eq!(hover_lines(&buffer), [y]);
+    assert!(line_text(&buffer, y).contains("t03"));
+    let row = table(&layout, PaneId::Tasks).rows[3].area;
+    assert!((row.x..row.right()).all(|x| buffer[(x, y)].bg == hover_bg()));
+    // The selection stays where it was and keeps its look.
+    assert_eq!(app.tasks.sel.cursor(), 0);
+    let cursor = row_y(&layout, PaneId::Tasks, 0);
+    assert!(buffer[(30, cursor)].modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn the_hover_follows_the_pointer_and_leaves_with_it() {
+    let mut app = many_tasks();
+    let (_, layout) = drawn(&app, 100, 12);
+    let (y3, y5) = (
+        row_y(&layout, PaneId::Tasks, 3),
+        row_y(&layout, PaneId::Tasks, 5),
+    );
+    update(&mut app, pointer(30, y3));
+    assert_eq!(hover_lines(&render_buffer(&app, 100, 12)), [y3]);
+    update(&mut app, pointer(30, y5));
+    assert_eq!(app.hovered(), Some(row_hover(PaneId::Tasks, 5)));
+    assert_eq!(hover_lines(&render_buffer(&app, 100, 12)), [y5]);
+    let t = table(&layout, PaneId::Tasks);
+    // The header, the border, the tab bar and the status line hover nothing.
+    for (x, y) in [(30, t.area.y + 1), (t.area.x, y5), (5, 0), (5, 11)] {
+        update(&mut app, pointer(x, y));
+        assert_eq!(app.hovered(), None, "{x},{y}");
+        assert_eq!(hover_lines(&render_buffer(&app, 100, 12)), [] as [u16; 0]);
+    }
+    // Leaving the terminal (it loses focus) ends the hover too.
+    update(&mut app, pointer(30, y5));
+    update(&mut app, Msg::FocusLost);
+    assert_eq!(app.hovered(), None);
+    assert_eq!(hover_lines(&render_buffer(&app, 100, 12)), [] as [u16; 0]);
+    assert_eq!(app.tasks.sel.cursor(), 0);
+}
+
+#[test]
+fn hovering_the_selected_row_still_shows_the_selection() {
+    let mut app = many_tasks();
+    update(&mut app, key('j'));
+    update(&mut app, key('j'));
+    let (_, layout) = drawn(&app, 100, 12);
+    let y = row_y(&layout, PaneId::Tasks, 2);
+    update(&mut app, pointer(30, y));
+    let buffer = render_buffer(&app, 100, 12);
+    assert_eq!(hover_lines(&buffer), [] as [u16; 0]);
+    assert!(buffer[(30, y)].modifier.contains(Modifier::REVERSED));
+    assert_eq!(app.tasks.sel.cursor(), 2);
+
+    // An unfocused pane's cursor row (underlined) keeps its look as well.
+    let mut app = on_reviews();
+    let (_, layout) = drawn(&app, W, H);
+    let y0 = row_y(&layout, PaneId::Runs, 0);
+    update(&mut app, pointer(40, y0));
+    let buffer = render_buffer(&app, W, H);
+    assert_eq!(hover_lines(&buffer), [] as [u16; 0]);
+    assert!(buffer[(40, y0)].modifier.contains(Modifier::UNDERLINED));
+    let y1 = row_y(&layout, PaneId::Runs, 1);
+    update(&mut app, pointer(40, y1));
+    assert_eq!(hover_lines(&render_buffer(&app, W, H)), [y1]);
+    assert_eq!(app.reviews.focus, reviews::Pane::Requests);
+}
+
+#[test]
+fn a_hovered_checked_row_keeps_its_check_mark() {
+    let mut app = on_reviews();
+    update(&mut app, key(' ')); // checks request 0
+    update(&mut app, key('j'));
+    let (_, layout) = drawn(&app, W, H);
+    let (from, to) = table(&layout, PaneId::Requests).checkbox.unwrap();
+    let y = row_y(&layout, PaneId::Requests, 0);
+    update(&mut app, pointer(from + 1, y));
+    let buffer = render_buffer(&app, W, H);
+    assert_eq!(hover_lines(&buffer), [y]);
+    let mark: String = (from..to).map(|x| buffer[(x, y)].symbol()).collect();
+    assert_eq!(mark, "[x]");
+    assert_eq!(app.reviews.requests.cursor(), 1);
+    assert_eq!(app.reviews.requests.checked_count(), 1);
+}
+
+#[test]
+fn a_reload_or_scroll_moves_the_hover_to_the_row_now_under_the_pointer() {
+    let mut app = many_tasks();
+    let (_, layout) = drawn(&app, 100, 12);
+    let y = row_y(&layout, PaneId::Tasks, 5);
+    update(&mut app, pointer(30, y));
+    let buffer = render_buffer(&app, 100, 12);
+    assert!(line_text(&buffer, y).contains("t05"));
+    // Fewer rows: nothing is under the pointer any more.
+    let few = (0..3)
+        .map(|i| task(&format!("t{i:02}"), "planned"))
+        .collect();
+    update(&mut app, Msg::Loaded(Loaded::Tasks(few)));
+    assert_eq!(hover_lines(&render_buffer(&app, 100, 12)), [] as [u16; 0]);
+    assert_eq!(app.hovered(), None);
+    // Other rows: the one now drawn under the pointer is hovered.
+    let other = (0..30)
+        .map(|i| task(&format!("u{i:02}"), "planned"))
+        .collect();
+    update(&mut app, Msg::Loaded(Loaded::Tasks(other)));
+    let buffer = render_buffer(&app, 100, 12);
+    assert_eq!(hover_lines(&buffer), [y]);
+    assert!(line_text(&buffer, y).contains("u05"));
+    // Scrolling: the hover stays on the pointer's line, on the row drawn there now.
+    update(&mut app, key('G'));
+    let (buffer, layout) = drawn(&app, 100, 12);
+    assert_eq!(hover_lines(&buffer), [y]);
+    let row = table(&layout, PaneId::Tasks)
+        .rows
+        .iter()
+        .find(|r| r.area.y == y)
+        .unwrap();
+    assert_ne!(row.index, 5);
+    assert!(line_text(&buffer, y).contains(&format!("u{:02}", row.index)));
+    assert_eq!(app.hovered(), Some(row_hover(PaneId::Tasks, row.index)));
+}
+
+#[test]
+fn hovering_a_picker_option_highlights_it_but_not_the_list_behind() {
+    let mut app = many_tasks();
+    let (_, layout) = drawn(&app, W, H);
+    let behind = row_y(&layout, PaneId::Tasks, 1);
+    app.pick(
+        Picker::new("pick", vec!["alpha".into(), "beta".into()]),
+        vec![
+            Action::CancelBuild { id: "a".into() },
+            Action::CancelBuild { id: "b".into() },
+        ],
+    );
+    let (buffer, _) = drawn(&app, W, H);
+    let (x, y) = find_text(&buffer, "beta").unwrap();
+    update(&mut app, pointer(x, y));
+    assert_eq!(app.hovered(), Some(Hover::Option(1)));
+    assert_eq!(hover_lines(&render_buffer(&app, W, H)), [y]);
+    let Some(Modal::Picker { picker, .. }) = &app.modal else {
+        panic!("{:?}", app.modal);
+    };
+    assert_eq!(picker.chosen(), Some(0));
+    // The highlighted option shows only its selection.
+    let (x, y) = find_text(&buffer, "alpha").unwrap();
+    update(&mut app, pointer(x, y));
+    assert_eq!(hover_lines(&render_buffer(&app, W, H)), [] as [u16; 0]);
+    // A table row behind the dialog is not hovered.
+    update(&mut app, pointer(30, behind));
+    assert_eq!(app.hovered(), None);
+    assert_eq!(hover_lines(&render_buffer(&app, W, H)), [] as [u16; 0]);
+}
+
+#[test]
+fn only_a_move_onto_another_row_redraws() {
+    let mut app = on_reviews();
+    let (_, layout) = drawn(&app, W, H);
+    let (from, _) = table(&layout, PaneId::Requests).checkbox.unwrap();
+    let y0 = row_y(&layout, PaneId::Requests, 0);
+    let y1 = row_y(&layout, PaneId::Requests, 1);
+    assert!(step(&mut app, pointer(40, y0)).1, "onto a row");
+    assert!(!step(&mut app, pointer(60, y0)).1, "along the row");
+    assert!(!step(&mut app, pointer(from, y0)).1, "onto its checkbox");
+    assert!(step(&mut app, pointer(40, y1)).1, "onto the next row");
+    assert!(step(&mut app, pointer(40, 0)).1, "off the rows");
+    assert!(!step(&mut app, pointer(41, 0)).1, "still off the rows");
+    // Anything else redraws as before.
+    assert!(step(&mut app, key('j')).1);
+    assert!(step(&mut app, click(40, 0)).1);
 }
 
 // ---- filter ----

@@ -73,6 +73,11 @@ pub fn click(x: u16, y: u16) -> Msg {
     )
 }
 
+/// The pointer moving to `(x, y)` with no button down.
+pub fn pointer(x: u16, y: u16) -> Msg {
+    mouse_at(MouseEventKind::Moved, x, y, Instant::now())
+}
+
 pub fn wheel_down(x: u16, y: u16) -> Msg {
     mouse_at(MouseEventKind::ScrollDown, x, y, Instant::now())
 }

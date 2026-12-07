@@ -12,6 +12,7 @@ pub mod msg;
 pub mod refresh;
 pub mod runtime;
 pub mod terminal;
+pub mod theme;
 pub mod ui;
 pub mod views;
 pub mod widgets;
