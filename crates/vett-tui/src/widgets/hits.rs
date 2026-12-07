@@ -7,8 +7,12 @@
 //! after the table's own scroll offset, log panes, modal options and buttons).
 //! [`update`](crate::app::update) maps a click with [`HitMap::at`]. A click therefore always
 //! refers to the frame the user saw.
+//!
+//! The map also carries the mouse pointer into the frame ([`HitMap::pointer`]): the widget that
+//! draws the row under it paints it with [`theme::HOVER`](crate::theme::HOVER), so the hover
+//! always marks the row a click there would hit, whatever scrolled or reloaded meanwhile.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crossterm::event::KeyCode;
 use ratatui::layout::{Position, Rect};
@@ -102,40 +106,68 @@ pub enum Hit {
     Modal,
 }
 
-/// The [`Layout`] of the last frame, written while drawing.
+/// What the mouse pointer is over, as far as the hover highlight goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    /// A table row (its checkbox included).
+    Row { pane: PaneId, index: usize },
+    /// An option of the open modal.
+    Option(usize),
+}
+
+/// The [`Layout`] of the last frame, written while drawing, and the pointer drawn with it.
 #[derive(Debug, Default)]
-pub struct HitMap(RefCell<Layout>);
+pub struct HitMap {
+    layout: RefCell<Layout>,
+    pointer: Cell<Option<Position>>,
+}
 
 impl HitMap {
-    /// Forgets the previous frame.
-    pub fn reset(&self) {
-        *self.0.borrow_mut() = Layout::default();
+    /// Forgets the previous frame. `pointer` is where this frame draws the hover (`None`:
+    /// nowhere).
+    pub fn reset(&self, pointer: Option<Position>) {
+        *self.layout.borrow_mut() = Layout::default();
+        self.pointer.set(pointer);
+    }
+
+    /// Where the frame being drawn shows the hover.
+    pub fn pointer(&self) -> Option<Position> {
+        self.pointer.get()
     }
 
     pub fn tab(&self, area: Rect, index: usize) {
-        self.0.borrow_mut().tabs.push((area, index));
+        self.layout.borrow_mut().tabs.push((area, index));
     }
 
     pub fn table(&self, hit: TableHit) {
-        self.0.borrow_mut().tables.push(hit);
+        self.layout.borrow_mut().tables.push(hit);
     }
 
     pub fn log(&self, area: Rect, pane: LogPane) {
-        self.0.borrow_mut().logs.push((area, pane));
+        self.layout.borrow_mut().logs.push((area, pane));
     }
 
     pub fn modal(&self, hit: ModalHit) {
-        self.0.borrow_mut().modal = Some(hit);
+        self.layout.borrow_mut().modal = Some(hit);
     }
 
     /// A copy of the last frame's layout.
     pub fn layout(&self) -> Layout {
-        self.0.borrow().clone()
+        self.layout.borrow().clone()
+    }
+
+    /// The row or modal option at `(x, y)`, if any.
+    pub fn hover(&self, x: u16, y: u16) -> Option<Hover> {
+        match self.at(x, y)? {
+            Hit::Row { pane, index, .. } => Some(Hover::Row { pane, index }),
+            Hit::Option(i) => Some(Hover::Option(i)),
+            _ => None,
+        }
     }
 
     /// What is at `(x, y)`. While a modal is drawn only the modal counts.
     pub fn at(&self, x: u16, y: u16) -> Option<Hit> {
-        let layout = self.0.borrow();
+        let layout = self.layout.borrow();
         let p = Position::new(x, y);
         if let Some(modal) = &layout.modal {
             if let Some((_, key)) = modal.buttons.iter().find(|(r, _)| r.contains(p)) {

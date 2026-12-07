@@ -1,5 +1,6 @@
 //! The async loop around the pure app: merges terminal input, a tick and the daemon event
-//! stream into [`Msg`]s, runs [`Effect`]s on spawned tasks, and draws after each message.
+//! stream into [`Msg`]s, runs [`Effect`]s on spawned tasks, and draws after each message that
+//! may change the screen (see [`step`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,7 +19,7 @@ use vett_api::{
 };
 use vett_client::{Client, ClientError, Since};
 
-use crate::app::{App, update};
+use crate::app::{App, step};
 use crate::effect::Effect;
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::terminal::TerminalGuard;
@@ -108,6 +109,7 @@ async fn event_loop(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending = app.init();
+    let mut redraw = true;
     loop {
         for effect in std::mem::take(&mut pending) {
             match effect {
@@ -137,12 +139,19 @@ async fn event_loop(
                 other => spawn_effect(client.clone(), options.clone(), tx.clone(), other),
             }
         }
-        guard.terminal.draw(|frame| ui::draw(&app, frame))?;
+        if redraw {
+            guard.terminal.draw(|frame| ui::draw(&app, frame))?;
+        }
         let msg = tokio::select! {
             input = keys.next() => match input {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Msg::Key(key),
                 Some(Ok(Event::Mouse(event))) => Msg::Mouse { event, at: Instant::now() },
-                Some(Ok(_)) => continue, // resize and the like: just redraw
+                Some(Ok(Event::FocusLost)) => Msg::FocusLost,
+                Some(Ok(_)) => {
+                    // Resize and the like: just redraw.
+                    redraw = true;
+                    continue;
+                }
                 Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),
                 None => return Ok(()),
             },
@@ -150,7 +159,7 @@ async fn event_loop(
             Some(msg) = rx.recv() => msg,
             () = signals.any() => return Ok(()),
         };
-        pending = update(&mut app, msg);
+        (pending, redraw) = step(&mut app, msg);
         if app.quit {
             return Ok(());
         }

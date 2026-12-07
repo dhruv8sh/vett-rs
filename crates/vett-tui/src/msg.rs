@@ -203,6 +203,8 @@ pub enum Msg {
         event: MouseEvent,
         at: Instant,
     },
+    /// The terminal lost focus: the pointer is taken to have left it.
+    FocusLost,
     /// Sent a few times a second; drives periodic refreshes and log polling.
     Tick {
         now: Instant,

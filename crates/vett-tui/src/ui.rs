@@ -9,6 +9,7 @@ use ratatui::widgets::{Paragraph, Tabs};
 
 use crate::app::{App, Modal, ViewId};
 use crate::msg::Connection;
+use crate::theme;
 use crate::views;
 use crate::widgets::modal::{Button, render_scrolling_lines};
 use crate::widgets::{ModalHit, Scroll};
@@ -49,7 +50,8 @@ pub const MOUSE_KEYS: &[(&str, &str)] = &[
 
 /// Draws the app and records what it drew where in [`App::hits`] for the mouse.
 pub fn draw(app: &App, frame: &mut Frame) {
-    app.hits.reset();
+    // Under a modal nothing but the modal is hovered.
+    app.hits.reset(app.pointer.filter(|_| app.modal.is_none()));
     let [tabs, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -92,6 +94,11 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Author(form)) => Some(crate::views::author::render(form, frame, app.now)),
     };
     if let Some(hit) = modal {
+        if let Some(p) = app.pointer
+            && let Some((row, _)) = hit.options.iter().find(|(r, _)| r.contains(p))
+        {
+            theme::paint_hover(frame.buffer_mut(), *row);
+        }
         app.hits.modal(hit);
     }
 }

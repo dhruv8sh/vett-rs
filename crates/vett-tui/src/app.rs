@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Position;
 use vett_api::{
     BuildDto, EventDto, ListDto, MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto,
     ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto, WarningDto,
@@ -20,8 +21,8 @@ use crate::views::{
     settings, tasks, worktrees,
 };
 use crate::widgets::{
-    ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, LogPane, Nav, Notice, PaneId, Picker,
-    Scroll,
+    ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, Hover, LogPane, Nav, Notice, PaneId,
+    Picker, Scroll,
 };
 
 /// Events kept for the dashboard (newest first).
@@ -288,6 +289,9 @@ pub struct App {
     pub quit: bool,
     /// What the last frame drew where (written by [`ui::draw`](crate::ui::draw)).
     pub hits: HitMap,
+    /// Where the mouse pointer last was (`None`: unknown, or it left the terminal). The row
+    /// drawn there is hovered.
+    pub pointer: Option<Position>,
     /// The last row clicked and when, to tell a double click.
     pub last_click: Option<(PaneId, usize, Instant)>,
     /// The status line said the board Status is unavailable; not repeated until a list
@@ -318,6 +322,7 @@ impl App {
             wall,
             quit: false,
             hits: HitMap::default(),
+            pointer: None,
             last_click: None,
             board_warned: false,
             author_seq: 0,
@@ -406,6 +411,12 @@ impl App {
         self.modal = Some(Modal::Picker { picker, actions });
     }
 
+    /// The row or modal option under the pointer in the last frame.
+    pub fn hovered(&self) -> Option<Hover> {
+        let p = self.pointer?;
+        self.hits.hover(p.x, p.y)
+    }
+
     /// Fetch `resources` now (those not already in flight).
     pub fn request(&mut self, resources: &[Resource]) -> Vec<Effect> {
         resources
@@ -426,6 +437,21 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
     effects
 }
 
+/// [`update`], and whether the screen may have changed. The terminal reports every pointer
+/// move; one that stays on the same row (or off the rows) and starts nothing changes nothing
+/// drawn, so the runtime skips the redraw.
+pub fn step(app: &mut App, msg: Msg) -> (Vec<Effect>, bool) {
+    let moved = matches!(
+        &msg,
+        Msg::Mouse { event, .. }
+            if matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+    );
+    let before = app.hovered();
+    let effects = update(app, msg);
+    let redraw = !moved || !effects.is_empty() || app.hovered() != before;
+    (effects, redraw)
+}
+
 /// The event stream connected or dropped.
 fn on_connection(app: &mut App, connection: Connection) {
     let was_down = matches!(app.connection, Connection::Disconnected { .. });
@@ -443,6 +469,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Key(key) => on_key(app, key),
         Msg::Mouse { event, at } => on_mouse(app, event, at),
+        Msg::FocusLost => {
+            app.pointer = None;
+            Vec::new()
+        }
         Msg::Tick { now, wall } => {
             app.now = now;
             app.wall = wall;
@@ -849,8 +879,10 @@ fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
 
 /// A click maps to the row, tab or button drawn in the last frame ([`App::hits`]). It only
 /// selects, focuses or presses the key a button shows; anything that changes GitHub or the
-/// daemon still asks first, exactly as with the keyboard.
+/// daemon still asks first, exactly as with the keyboard. Every event also tells where the
+/// pointer is, for the hover; a move does nothing else.
 fn on_mouse(app: &mut App, event: MouseEvent, at: Instant) -> Vec<Effect> {
+    app.pointer = Some(Position::new(event.column, event.row));
     let hit = app.hits.at(event.column, event.row);
     let modal_hit = matches!(hit, Some(Hit::Button(_) | Hit::Option(_) | Hit::Modal));
     // While a modal is up only the modal counts (a click outside it does nothing); a

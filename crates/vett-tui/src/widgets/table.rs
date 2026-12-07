@@ -1,4 +1,5 @@
-//! A bordered table with a highlighted cursor row and optional checkboxes.
+//! A bordered table with a highlighted cursor row, optional checkboxes and the row under the
+//! mouse pointer hovered.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -8,6 +9,7 @@ use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, Tab
 
 use super::hits::{HitMap, PaneId, RowHit, TableHit};
 use super::selection::ListSelection;
+use crate::theme;
 
 /// Width of the cursor column (`HIGHLIGHT` with `HighlightSpacing::Always`).
 const CURSOR_W: u16 = 2;
@@ -173,7 +175,8 @@ impl<'a> SelectableTable<'a> {
             .row_highlight_style(highlight)
             .highlight_symbol(HIGHLIGHT)
             .highlight_spacing(HighlightSpacing::Always);
-        let mut state = TableState::default().with_selected(self.cursor);
+        let cursor = self.cursor;
+        let mut state = TableState::default().with_selected(cursor);
         frame.render_stateful_widget(table, area, &mut state);
         if let Some((hits, pane, base)) = record {
             // Body rows start under the one-line header, from the offset ratatui scrolled to.
@@ -190,7 +193,8 @@ impl<'a> SelectableTable<'a> {
                     ),
                     index: base + i,
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            paint_hover(frame, hits, &rows, cursor.map(|c| base + c));
             let from = inner.x + CURSOR_W;
             hits.table(TableHit {
                 pane,
@@ -199,5 +203,18 @@ impl<'a> SelectableTable<'a> {
                 checkbox: checkable.then_some((from, from + CHECK_W)),
             });
         }
+    }
+}
+
+/// Paints the row under the pointer, unless it is the cursor row (`cursor`, as a pane index):
+/// the selection shows instead.
+fn paint_hover(frame: &mut Frame, hits: &HitMap, rows: &[RowHit], cursor: Option<usize>) {
+    let Some(pointer) = hits.pointer() else {
+        return;
+    };
+    if let Some(row) = rows.iter().find(|r| r.area.contains(pointer))
+        && Some(row.index) != cursor
+    {
+        theme::paint_hover(frame.buffer_mut(), row.area);
     }
 }
