@@ -18,7 +18,8 @@ It is built for two kinds of user:
   `.claude/agents/pr-reviewer.md`) decides how the agent reviews and how the review reads.
 - **Tasks.** One task is one branch (`vett/<slug>`) and one worktree. Launch an interactive Claude
   Code session for a task in a new terminal window, then open its pull request, with an
-  agent drafting the title and body.
+  agent drafting the title and body. A task follows its pull request: `in_review` once it is
+  open, `done` once it merged.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
 - **Worktree map.** Which Claude Code sessions run in which worktree, with idle ones marked;
   open a terminal, launch claude or prune from the CLI or the TUI.
@@ -103,7 +104,9 @@ vett review open <id>                 # its pull request in the browser
 vett task new "Fix login"             # branch vett/fix-login + worktree
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
-vett pr create fix-login              # push and open the PR (asks first)
+vett pr create fix-login              # push and open the PR (asks first); the task is in_review
+vett task status fix-login blocked    # set a status by hand
+vett task sync                        # open PR → in_review, merged → done (the daemon does it every 5 min)
 vett task prune                       # remove worktrees abandoned tasks left behind
 
 # Pull requests and issues

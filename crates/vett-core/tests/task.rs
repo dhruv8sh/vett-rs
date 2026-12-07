@@ -51,17 +51,23 @@ fn status_transitions_follow_the_state_machine() {
         (Blocked, InProgress),
         (Blocked, InReview),
         (Blocked, Abandoned),
+        // Work got ahead of the task: a pull request opened or merged.
+        (Planned, InProgress),
+        (Planned, InReview),
+        (Claimed, Done),
+        (InProgress, Done),
+        (Blocked, Done),
     ];
     for (from, to) in allowed {
         assert!(from.can_move_to(to), "{from} -> {to} should be allowed");
     }
     let refused = [
-        (Planned, InProgress),
-        (Claimed, Done),
         (Done, Blocked),
         (Abandoned, Planned),
         (InReview, Planned),
-        (Blocked, Done),
+        (InReview, InProgress),
+        (Done, InReview),
+        (Blocked, Planned),
         (Claimed, Claimed),
     ];
     for (from, to) in refused {
@@ -99,11 +105,11 @@ fn move_to_updates_status_and_time_or_explains_the_refusal() {
     assert_eq!(t.updated_at, ts("2026-11-26T13:00:00Z"));
 
     let err = t
-        .move_to(TaskStatus::Done, ts("2026-11-26T14:00:00Z"))
+        .move_to(TaskStatus::Planned, ts("2026-11-26T14:00:00Z"))
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "cannot move task `fix-login` from claimed to done"
+        "cannot move task `fix-login` from claimed to planned"
     );
     assert!(matches!(err, CoreError::InvalidTransition { .. }));
     assert_eq!(

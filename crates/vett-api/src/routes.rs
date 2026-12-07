@@ -165,6 +165,17 @@ pub fn task_priority(key: &str) -> String {
     format!("{}/priority", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_status`].
+pub const TASK_STATUS: &str = "/v1/tasks/{key}/status";
+
+/// Sets a task's status (`PUT`).
+pub fn task_status(key: &str) -> String {
+    format!("{}/status", task(key))
+}
+
+/// Moves tasks along from their pull requests (`POST`): open → `in_review`, merged → `done`.
+pub const TASKS_SYNC_PRS: &str = "/v1/tasks/sync-prs";
+
 /// axum route pattern; build concrete paths with [`task_launched`].
 pub const TASK_LAUNCHED: &str = "/v1/tasks/{key}/launched";
 

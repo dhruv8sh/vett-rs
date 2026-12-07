@@ -77,6 +77,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASK, get(tasks::show))
         .route(routes::TASK_ABANDON, post(tasks::abandon))
         .route(routes::TASK_PRIORITY, put(tasks::set_priority))
+        .route(routes::TASK_STATUS, put(tasks::set_status))
+        .route(routes::TASKS_SYNC_PRS, post(tasks::sync_prs))
         .route(routes::TASK_LAUNCHED, post(tasks::launched))
         .route(routes::TASK_LAUNCH_PLAN, post(tasks::launch_plan))
         .route(routes::TASK_PR_DRAFT, post(authoring::pr_draft))

@@ -4,8 +4,9 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, SetPriorityReq, SuggestBaseDto, SuggestBaseReq, TaskDto,
-    TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery,
+    AbandonTaskReq, CreateTaskReq, SetPriorityReq, SetTaskStatusReq, SuggestBaseDto,
+    SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskMovedDto,
+    TaskQuery, TaskSyncDto,
 };
 use vett_core::ids::ProjectId;
 use vett_core::project::{ParseSlugError, Project, RepoSlug};
@@ -170,6 +171,45 @@ pub async fn set_priority(
     let task = s.tasks.resolve(project, &key).await?;
     let task = s.tasks.set_priority(task.id, priority).await?;
     one(&s, &task).await.map(Json)
+}
+
+/// `PUT /v1/tasks/{key}/status`.
+pub async fn set_status(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+    ApiJson(req): ApiJson<SetTaskStatusReq>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let status = convert::task_status(&req.status)?;
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let task = s.tasks.set_status(task.id, status).await?;
+    one(&s, &task).await.map(Json)
+}
+
+/// `POST /v1/tasks/sync-prs`: every project's tasks, or `project`'s.
+pub async fn sync_prs(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<TaskQuery>,
+) -> Result<Json<TaskSyncDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let report = s.tasks.sync_prs(project).await?;
+    let tasks: Vec<Task> = report.moved.iter().map(|m| m.task.clone()).collect();
+    let dtos = dtos(&s, &tasks).await?;
+    let moved = report
+        .moved
+        .iter()
+        .zip(dtos)
+        .map(|(m, task)| TaskMovedDto {
+            task,
+            from: m.from.as_str().to_string(),
+            pr: m.pr,
+        })
+        .collect();
+    Ok(Json(TaskSyncDto {
+        moved,
+        warnings: report.warnings,
+    }))
 }
 
 /// Records a launched Claude Code session (`task.launched`); the client opened the window.

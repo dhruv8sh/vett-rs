@@ -395,6 +395,43 @@ pub struct SetPriorityReq {
     pub priority: String,
 }
 
+/// A task's statuses, in the order work moves through them.
+pub const TASK_STATUSES: [&str; 7] = [
+    "planned",
+    "claimed",
+    "in_progress",
+    "in_review",
+    "done",
+    "blocked",
+    "abandoned",
+];
+
+/// `PUT /v1/tasks/{key}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTaskStatusReq {
+    /// One of [`TASK_STATUSES`] but `abandoned` (that is `POST /v1/tasks/{key}/abandon`).
+    pub status: String,
+}
+
+/// A task `POST /v1/tasks/sync-prs` moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMovedDto {
+    pub task: TaskDto,
+    /// Its status before; [`TaskDto::status`] is the new one.
+    pub from: String,
+    /// The pull request that moved it.
+    pub pr: u64,
+}
+
+/// `POST /v1/tasks/sync-prs` (the project is in the query, as for listing tasks).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TaskSyncDto {
+    pub moved: Vec<TaskMovedDto>,
+    /// Projects whose pull requests could not be read, with why.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// The project is `project` (name, id, root or `owner/name`), or else the one containing
 /// `cwd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

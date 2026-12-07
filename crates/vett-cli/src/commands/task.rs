@@ -1,14 +1,64 @@
 use std::io::IsTerminal;
 
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SetPriorityReq, SuggestBaseDto,
-    SuggestBaseReq, TaskDto, TaskQuery, routes,
+    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SetPriorityReq,
+    SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery, TaskSyncDto, routes,
 };
 
 use super::{CmdResult, cwd};
-use crate::cli::{TaskCommand, TaskNewArgs, TaskSortArg};
+use crate::cli::{TaskCommand, TaskNewArgs, TaskSortArg, TaskStatusArg};
 use crate::ctx::Ctx;
 use crate::output;
+
+async fn set_status(
+    ctx: &Ctx,
+    task: &str,
+    status: TaskStatusArg,
+    project: Option<String>,
+) -> CmdResult {
+    let task: TaskDto = ctx
+        .client
+        .put_query(
+            &routes::task_status(task),
+            &TaskQuery { project },
+            &SetTaskStatusReq {
+                status: status.as_str().to_string(),
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&task);
+    } else {
+        out!("{} is now {}", task.slug, task.status);
+    }
+    Ok(())
+}
+
+async fn sync(ctx: &Ctx, project: Option<String>) -> CmdResult {
+    let sync: TaskSyncDto = ctx
+        .client
+        .post_query(routes::TASKS_SYNC_PRS, &TaskQuery { project }, &())
+        .await?;
+    for w in &sync.warnings {
+        eprintln!("warning: {w}");
+    }
+    if ctx.json {
+        output::print_json(&sync);
+    } else if sync.moved.is_empty() {
+        out!("No task moved.");
+    } else {
+        for m in &sync.moved {
+            out!(
+                "{}: {} → {} (#{})",
+                m.task.slug,
+                m.from,
+                m.task.status,
+                m.pr
+            );
+        }
+    }
+    Ok(())
+}
 
 pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
     match command {
@@ -47,6 +97,12 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
                 out!("{} is now {}", task.slug, task.priority);
             }
         }
+        TaskCommand::Status {
+            task,
+            status,
+            project,
+        } => set_status(ctx, &task, status, project).await?,
+        TaskCommand::Sync { project } => sync(ctx, project).await?,
         TaskCommand::Show { task, project } => {
             let task: TaskDto = ctx
                 .client

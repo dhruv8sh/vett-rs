@@ -605,6 +605,16 @@ pub fn settings(s: &vett_core::services::settings::ScopeSettings) -> vett_api::S
     }
 }
 
+/// A task status from the API (one of `vett_api::TASK_STATUSES`).
+pub fn task_status(s: &str) -> Result<vett_core::task::TaskStatus, crate::error::ApiError> {
+    vett_core::task::TaskStatus::parse(s).ok_or_else(|| {
+        crate::error::ApiError::invalid(format!(
+            "`{s}` is not a task status (expected one of: {})",
+            vett_api::TASK_STATUSES.join(", ")
+        ))
+    })
+}
+
 /// A priority from the API (`urgent`, `high`, `normal` or `low`).
 pub fn priority(p: &str) -> Result<vett_core::task::TaskPriority, crate::error::ApiError> {
     p.parse().map_err(crate::error::ApiError::invalid)

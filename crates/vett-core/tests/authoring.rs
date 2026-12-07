@@ -13,7 +13,7 @@ use vett_core::services::authoring::{
 use vett_core::services::events::EventLog;
 use vett_core::services::settings::SettingsService;
 use vett_core::settings::{AgentProfile, Scope};
-use vett_core::task::Task;
+use vett_core::task::{Task, TaskStatus};
 use vett_testkit::builders::{forge_item, label, milestone, project, task};
 use vett_testkit::fakes::{
     FakeDraftWriter, FakeForge, FakeSelectionFiles, FakeVcs, FixedClock, ForgeEdit, MemStore,
@@ -373,8 +373,15 @@ async fn create_pushes_opens_records_and_emits() {
     assert!(matches!(&edits[1], ForgeEdit::Labels { number: 101, .. }));
     let stored = w.store.get_task(w.task.id).await.unwrap().unwrap();
     assert_eq!(stored.pr_number, Some(101));
-    assert_eq!(w.kinds(), [EventKind::PrCreated]);
-    let payload = &w.events.events()[0].payload;
+    assert_eq!(stored.status, TaskStatus::InReview);
+    assert_eq!(created.task.status, TaskStatus::InReview);
+    assert_eq!(w.kinds(), [EventKind::TaskUpdated, EventKind::PrCreated]);
+    let moved = &w.events.events()[0].payload;
+    assert_eq!(
+        (moved["from"].as_str(), moved["to"].as_str()),
+        (Some("planned"), Some("in_review"))
+    );
+    let payload = &w.events.events()[1].payload;
     assert_eq!(payload["number"], 101);
     assert_eq!(payload["head"], "vett/42-fix-login");
 }
@@ -471,7 +478,8 @@ async fn a_failed_create_emits_nothing_more() {
         .await
         .unwrap_err();
     assert!(matches!(&e, CoreError::Port(p) if p.kind == PortErrorKind::Unavailable));
-    assert_eq!(w.kinds(), [EventKind::PrCreated]);
+    // Only the first creation's: its task moved to in_review and its PR opened.
+    assert_eq!(w.kinds(), [EventKind::TaskUpdated, EventKind::PrCreated]);
 }
 
 #[tokio::test]
