@@ -3,17 +3,19 @@ use std::sync::Arc;
 
 use vett_core::error::{CoreError, PortError, PortErrorKind};
 use vett_core::event::EventKind;
+use vett_core::forge::ItemState;
 use vett_core::ids::ProjectId;
 use vett_core::ports::{Store, TaskStore};
 use vett_core::services::events::EventLog;
 use vett_core::services::tasks::{NewTask, TaskService};
 use vett_core::task::{TaskKind, TaskStatus};
-use vett_testkit::builders::{project, repo_info};
-use vett_testkit::fakes::{FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_testkit::builders::{pr, project, repo_info};
+use vett_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
 
 struct Harness {
     store: Arc<MemStore>,
     vcs: Arc<FakeVcs>,
+    forge: Arc<FakeForge>,
     publisher: Arc<RecordingPublisher>,
     tasks: TaskService,
     widget: ProjectId,
@@ -32,10 +34,12 @@ async fn harness() -> Harness {
         clock.clone(),
         publisher.clone(),
     ));
+    let forge = Arc::new(FakeForge::default());
     let tasks = TaskService::new(
         store.clone(),
         store.clone(),
         vcs.clone(),
+        forge.clone(),
         clock,
         Arc::new(SeqIds::default()),
         events,
@@ -44,6 +48,7 @@ async fn harness() -> Harness {
     Harness {
         store,
         vcs,
+        forge,
         publisher,
         tasks,
         widget: widget.id,
@@ -168,6 +173,7 @@ async fn failed_insert_rolls_back_worktree_and_branch() {
         h.store.clone(),
         Arc::new(FailingTasks(h.store.clone())),
         h.vcs.clone(),
+        h.forge.clone(),
         clock.clone(),
         Arc::new(SeqIds::default()),
         Arc::new(EventLog::new(h.store.clone(), clock, publisher.clone())),
@@ -312,6 +318,7 @@ async fn abandon_of_a_vanished_row_is_not_found() {
         h.store.clone(),
         Arc::new(VanishingTasks(h.store.clone())),
         h.vcs.clone(),
+        h.forge.clone(),
         clock.clone(),
         Arc::new(SeqIds::default()),
         Arc::new(EventLog::new(h.store.clone(), clock, publisher.clone())),
@@ -398,4 +405,159 @@ async fn set_priority_stores_it_and_emits_task_updated() {
         .await
         .unwrap();
     assert_eq!(h.publisher.events().len(), before + 1);
+}
+
+#[tokio::test]
+async fn set_status_moves_forward_and_refuses_going_back() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    let before = h.publisher.events().len();
+    let task = h
+        .tasks
+        .set_status(task.id, TaskStatus::InReview)
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::InReview);
+    assert_eq!(
+        h.store.get_task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::InReview
+    );
+    let events = h.publisher.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events[before].kind, EventKind::TaskUpdated);
+    assert_eq!(events[before].payload["from"], "planned");
+    assert_eq!(events[before].payload["to"], "in_review");
+    // The same status again changes nothing.
+    h.tasks
+        .set_status(task.id, TaskStatus::InReview)
+        .await
+        .unwrap();
+    assert_eq!(h.publisher.events().len(), before + 1);
+    let err = h
+        .tasks
+        .set_status(task.id, TaskStatus::Claimed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::InvalidTransition { .. }),
+        "{err:?}"
+    );
+}
+
+fn task_pr(number: u64, state: ItemState, branch: &str) -> vett_core::forge::PullRequest {
+    let mut p = pr("acme/widget", number, "me", state, "2026-12-01T00:00:00Z");
+    p.head_ref = branch.to_string();
+    p
+}
+
+#[tokio::test]
+async fn sync_prs_follows_pull_requests_to_review_and_done() {
+    let h = harness().await;
+    let merged = h.tasks.create(new(h.widget, "Merged one")).await.unwrap();
+    let open = h.tasks.create(new(h.widget, "Open one")).await.unwrap();
+    let closed = h.tasks.create(new(h.widget, "Closed one")).await.unwrap();
+    let none = h.tasks.create(new(h.widget, "No PR")).await.unwrap();
+    let recorded = h.tasks.create(new(h.widget, "Recorded")).await.unwrap();
+    // Opened by `vett pr create`: number recorded, already in review.
+    let mut t = h.store.get_task(recorded.id).await.unwrap().unwrap();
+    t.pr_number = Some(40);
+    t.status = TaskStatus::InReview;
+    h.store.update_task(&t).await.unwrap();
+
+    h.forge
+        .add_pr(task_pr(10, ItemState::Merged, "vett/merged-one"));
+    h.forge
+        .add_pr(task_pr(11, ItemState::Open, "vett/open-one"));
+    h.forge
+        .add_pr(task_pr(12, ItemState::Closed, "vett/closed-one"));
+    // Matched by number although its branch is another.
+    h.forge.add_pr(task_pr(40, ItemState::Merged, "renamed"));
+
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let mut moved: Vec<(String, TaskStatus, TaskStatus, u64)> = report
+        .moved
+        .iter()
+        .map(|m| (m.task.slug.clone(), m.from, m.task.status, m.pr))
+        .collect();
+    moved.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        moved,
+        vec![
+            (
+                "merged-one".into(),
+                TaskStatus::Planned,
+                TaskStatus::Done,
+                10
+            ),
+            (
+                "open-one".into(),
+                TaskStatus::Planned,
+                TaskStatus::InReview,
+                11
+            ),
+            (
+                "recorded".into(),
+                TaskStatus::InReview,
+                TaskStatus::Done,
+                40
+            ),
+        ]
+    );
+    let get = |id| {
+        let store = h.store.clone();
+        async move { store.get_task(id).await.unwrap().unwrap() }
+    };
+    assert_eq!(get(merged.id).await.pr_number, Some(10));
+    assert_eq!(get(open.id).await.pr_number, Some(11));
+    assert_eq!(get(closed.id).await.status, TaskStatus::Planned);
+    assert_eq!(get(closed.id).await.pr_number, None);
+    assert_eq!(get(none.id).await.status, TaskStatus::Planned);
+
+    // Nothing left to move: a second sync is quiet.
+    let before = h.publisher.events().len();
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert_eq!(report.moved, Vec::new());
+    assert_eq!(h.publisher.events().len(), before);
+}
+
+#[tokio::test]
+async fn sync_prs_records_the_pr_of_a_task_already_in_review() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    h.tasks
+        .set_status(task.id, TaskStatus::InReview)
+        .await
+        .unwrap();
+    h.forge
+        .add_pr(task_pr(7, ItemState::Open, "vett/fix-login"));
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert_eq!(report.moved, Vec::new());
+    let task = h.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(task.pr_number, Some(7));
+    assert_eq!(task.status, TaskStatus::InReview);
+}
+
+#[tokio::test]
+async fn sync_prs_skips_a_project_whose_prs_cannot_be_read() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    h.forge
+        .add_pr(task_pr(7, ItemState::Merged, "vett/fix-login"));
+    h.forge.fail_repo(
+        "acme/widget",
+        PortError::new(PortErrorKind::Unavailable, "gh is down"),
+    );
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert_eq!(report.moved, Vec::new());
+    assert_eq!(report.warnings.len(), 1);
+    assert!(
+        report.warnings[0].contains("gh is down"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(
+        h.store.get_task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Planned
+    );
 }

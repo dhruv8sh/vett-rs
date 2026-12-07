@@ -1,4 +1,5 @@
-//! Creating tasks (branch + worktree + row), finding them and abandoning them.
+//! Creating tasks (branch + worktree + row), finding them, moving them along (by hand, or
+//! from their pull requests) and abandoning them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,8 +8,9 @@ use serde_json::json;
 
 use crate::error::{CoreError, CoreResult, PortError};
 use crate::event::{EventKind, NewEvent};
+use crate::forge::{ItemState, ListQuery, PullRequest, StateFilter};
 use crate::ids::{ProjectId, TaskId};
-use crate::ports::{Clock, IdGen, Store, TaskStore, Vcs};
+use crate::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
 use crate::project::Project;
 use crate::services::events::EventLog;
 use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, slugify};
@@ -34,10 +36,32 @@ pub struct Launch {
     pub terminal: String,
 }
 
+/// How many open and how many closed pull requests [`TaskService::sync_prs`] reads per
+/// project. A task whose pull request is older than that keeps its status.
+pub const SYNC_PR_LIMIT: u32 = 200;
+
+/// A task [`TaskService::sync_prs`] moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Synced {
+    pub task: Task,
+    pub from: TaskStatus,
+    /// The pull request that moved it.
+    pub pr: u64,
+}
+
+/// What [`TaskService::sync_prs`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub moved: Vec<Synced>,
+    /// Projects whose pull requests could not be read, with why.
+    pub warnings: Vec<String>,
+}
+
 pub struct TaskService {
     store: Arc<dyn Store>,
     tasks: Arc<dyn TaskStore>,
     vcs: Arc<dyn Vcs>,
+    forge: Arc<dyn Forge>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     events: Arc<EventLog>,
@@ -47,10 +71,12 @@ pub struct TaskService {
 }
 
 impl TaskService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<dyn Store>,
         tasks: Arc<dyn TaskStore>,
         vcs: Arc<dyn Vcs>,
+        forge: Arc<dyn Forge>,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGen>,
         events: Arc<EventLog>,
@@ -60,6 +86,7 @@ impl TaskService {
             store,
             tasks,
             vcs,
+            forge,
             clock,
             ids,
             events,
@@ -239,6 +266,140 @@ impl TaskService {
         Ok(task)
     }
 
+    /// Moves the task to `to` and emits `task.updated`. Unchanged when it already is `to`;
+    /// `InvalidTransition` when the move isn't allowed (see [`TaskStatus::can_move_to`]).
+    /// Abandoning goes through [`Self::abandon`], which can also remove the worktree.
+    pub async fn set_status(&self, id: TaskId, to: TaskStatus) -> CoreResult<Task> {
+        if to == TaskStatus::Abandoned {
+            return Err(CoreError::Invalid {
+                message: "a task is abandoned with `vett task abandon`".to_string(),
+                hint: Some("it can also remove the task's worktree".to_string()),
+            });
+        }
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(id).await?;
+        if task.status == to {
+            return Ok(task);
+        }
+        self.move_task(task, to, None).await
+    }
+
+    /// Moves tasks along from their pull requests: to `in_review` while one is open and to
+    /// `done` once it merged. A task's pull request is the one it recorded (`vett pr
+    /// create`), or else one whose head is the task's branch, which is then recorded. A
+    /// closed, unmerged pull request moves nothing. Only projects with unfinished tasks are
+    /// read, `project` alone when given; one that fails is skipped with a warning.
+    pub async fn sync_prs(&self, project: Option<ProjectId>) -> CoreResult<SyncReport> {
+        let mut report = SyncReport::default();
+        let open: Vec<Task> = self
+            .tasks
+            .list_tasks(project)
+            .await?
+            .into_iter()
+            .filter(|t| !t.status.is_terminal())
+            .collect();
+        let mut projects: Vec<ProjectId> = open.iter().map(|t| t.project).collect();
+        projects.sort_unstable_by_key(|p| p.0);
+        projects.dedup();
+        for id in projects {
+            let project = self.project(id).await?;
+            let prs = match self.project_prs(&project).await {
+                Ok(prs) => prs,
+                Err(e) => {
+                    report.warnings.push(format!(
+                        "{}: could not list pull requests: {e}",
+                        project.name
+                    ));
+                    continue;
+                }
+            };
+            for task in open.iter().filter(|t| t.project == id) {
+                let Some(pr) = task_pr(task, &prs) else {
+                    continue;
+                };
+                let to = match pr.state {
+                    ItemState::Merged => TaskStatus::Done,
+                    ItemState::Open => TaskStatus::InReview,
+                    ItemState::Closed => continue,
+                };
+                let _guard = self.write_lock.lock().await;
+                // Read again: it may have moved since the list.
+                let task = self.get(task.id).await?;
+                let from = task.status;
+                let task = if from.can_move_to(to) {
+                    self.move_task(task, to, Some(pr.number)).await?
+                } else if !from.is_terminal() && task.pr_number != Some(pr.number) {
+                    self.record_pr(task, pr.number).await?
+                } else {
+                    continue;
+                };
+                if task.status != from {
+                    report.moved.push(Synced {
+                        task,
+                        from,
+                        pr: pr.number,
+                    });
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Open pull requests first, then closed ones, each newest first.
+    async fn project_prs(&self, project: &Project) -> Result<Vec<PullRequest>, PortError> {
+        let mut prs = Vec::new();
+        for state in [StateFilter::Open, StateFilter::Closed] {
+            let query = ListQuery {
+                state,
+                mine: false,
+                limit: SYNC_PR_LIMIT,
+            };
+            prs.extend(self.forge.list_prs(&project.repo, &query).await?);
+        }
+        Ok(prs)
+    }
+
+    /// Moves `task` (already checked) to `to`, recording `pr` on it, and emits
+    /// `task.updated`. The caller holds the write lock.
+    async fn move_task(&self, mut task: Task, to: TaskStatus, pr: Option<u64>) -> CoreResult<Task> {
+        let from = task.status;
+        task.move_to(to, self.clock.now())?;
+        if pr.is_some() {
+            task.pr_number = pr;
+        }
+        self.save(&task).await?;
+        let mut payload = json!({ "task": task.id, "from": from, "to": to });
+        if let Some(pr) = pr {
+            payload["pr"] = json!(pr);
+        }
+        self.emit(EventKind::TaskUpdated, &task, payload).await?;
+        Ok(task)
+    }
+
+    /// Records `pr` as the task's pull request without moving it.
+    async fn record_pr(&self, mut task: Task, pr: u64) -> CoreResult<Task> {
+        task.pr_number = Some(pr);
+        task.updated_at = self.clock.now();
+        self.save(&task).await?;
+        self.emit(
+            EventKind::TaskUpdated,
+            &task,
+            json!({ "task": task.id, "pr": pr }),
+        )
+        .await?;
+        Ok(task)
+    }
+
+    async fn save(&self, task: &Task) -> CoreResult<()> {
+        if self.tasks.update_task(task).await? {
+            Ok(())
+        } else {
+            Err(CoreError::NotFound {
+                what: format!("task {}", task.id),
+            })
+        }
+    }
+
     /// Records that a Claude Code session was launched for the task: emits `task.launched`.
     /// An abandoned task is refused with `Invalid`.
     pub async fn record_launch(&self, id: TaskId, launch: Launch) -> CoreResult<Task> {
@@ -288,4 +449,15 @@ impl TaskService {
             .await?;
         Ok(())
     }
+}
+
+/// The task's pull request among `prs` (open ones first): the one it recorded, or else the
+/// first whose head is its branch.
+fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
+    if let Some(number) = task.pr_number
+        && let Some(pr) = prs.iter().find(|p| p.number == number)
+    {
+        return Some(pr);
+    }
+    prs.iter().find(|p| p.head_ref == task.branch)
 }

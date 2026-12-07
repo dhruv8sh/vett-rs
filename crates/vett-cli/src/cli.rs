@@ -360,6 +360,24 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Set a task's status. `vett pr create` moves it to `in_review`, and the daemon moves it
+    /// to `done` once its pull request merged; this is for the rest (abandoning is `vett task
+    /// abandon`)
+    Status {
+        /// Task slug or id
+        task: String,
+        #[arg(value_enum)]
+        status: TaskStatusArg,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Move tasks along from their pull requests now: open → `in_review`, merged → `done` (the
+    /// daemon also does this every 5 minutes)
+    Sync {
+        /// Only this project (name or id)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Show one task
     Show {
         /// Task slug or id
@@ -544,6 +562,31 @@ impl PriorityArg {
             Self::High => "high",
             Self::Normal => "normal",
             Self::Low => "low",
+        }
+    }
+}
+
+/// The statuses `vett task status` sets: forward along `claimed` → `in_progress` →
+/// `in_review` → `done`, or `blocked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TaskStatusArg {
+    Claimed,
+    #[value(name = "in_progress", alias = "in-progress")]
+    InProgress,
+    #[value(name = "in_review", alias = "in-review")]
+    InReview,
+    Done,
+    Blocked,
+}
+
+impl TaskStatusArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
         }
     }
 }

@@ -2051,6 +2051,41 @@ fn task_priority_is_set_shown_and_sorts_the_list() {
 }
 
 #[test]
+fn task_status_is_set_by_hand_and_synced_from_pull_requests() {
+    let env = Env::new();
+    let (code, t) = env.json(&["task", "new", "Docs"]);
+    assert_eq!(code, 0, "{t}");
+    assert_eq!(t["status"], "planned");
+    let (code, t) = env.json(&["task", "status", "docs", "in-progress"]);
+    assert_eq!(code, 0, "{t}");
+    assert_eq!(t["status"], "in_progress");
+    let out = env
+        .vett()
+        .args(["task", "status", "docs", "in_review"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("docs is now in_review"), "{text}");
+    // Back is refused; abandoning has its own command.
+    let (code, err) = env.json(&["task", "status", "docs", "claimed"]);
+    assert_ne!(code, 0, "{err}");
+    let out = env
+        .vett()
+        .args(["task", "status", "docs", "abandoned"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+
+    // The fixtures' only pull request (#5, head `fly`) is no task's.
+    let (code, sync) = env.json(&["task", "sync"]);
+    assert_eq!(code, 0, "{sync}");
+    assert_eq!(sync, json!({"moved": [], "warnings": []}));
+    let out = env.vett().args(["task", "sync"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("No task moved."), "{text}");
+}
+
+#[test]
 fn notify_test_goes_through_the_daemon_to_notify_send() {
     let env = Env::new();
     let (code, doc) = env.json(&["notify", "test"]);

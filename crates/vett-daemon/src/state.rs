@@ -35,6 +35,9 @@ use crate::agent::{AgentLocator, LocatedAgent};
 use crate::bus::BroadcastPublisher;
 use crate::config::Config;
 
+/// How often the daemon moves tasks along from their pull requests.
+pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 pub struct Ports {
     pub store: Arc<dyn Store>,
     pub tasks: Arc<dyn TaskStore>,
@@ -312,6 +315,7 @@ impl AppState {
             ports.store.clone(),
             ports.tasks.clone(),
             ports.vcs.clone(),
+            ports.forge.clone(),
             ports.clock.clone(),
             ports.ids.clone(),
             events.clone(),
@@ -552,6 +556,39 @@ impl AppState {
                 tokio::select! {
                     () = &mut stopping => break,
                     _ = tick.tick() => state.tick_keep_awake().await,
+                }
+            }
+        });
+    }
+
+    /// Moves tasks along from their pull requests (see `TaskService::sync_prs`) now and every
+    /// [`TASK_SYNC_INTERVAL`], until shutdown starts.
+    pub fn start_task_sync(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                match state.tasks.sync_prs(None).await {
+                    Ok(report) => {
+                        for moved in &report.moved {
+                            tracing::info!(
+                                task = %moved.task.slug,
+                                from = %moved.from,
+                                to = %moved.task.status,
+                                pr = moved.pr,
+                                "task moved by its pull request"
+                            );
+                        }
+                        for warning in &report.warnings {
+                            tracing::debug!(%warning, "task sync");
+                        }
+                    }
+                    Err(e) => tracing::debug!(%e, "syncing tasks with pull requests failed"),
+                }
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(TASK_SYNC_INTERVAL) => {}
                 }
             }
         });

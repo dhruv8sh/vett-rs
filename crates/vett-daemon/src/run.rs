@@ -163,6 +163,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     }
     state.start_keep_awake();
     state.start_notifications();
+    state.start_task_sync();
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

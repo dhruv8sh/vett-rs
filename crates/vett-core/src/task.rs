@@ -173,20 +173,31 @@ impl TaskStatus {
         matches!(self, Self::Done | Self::Abandoned)
     }
 
-    /// Forward along `Planned` → `Claimed` → `InProgress` → `InReview` → `Done`; `Blocked` and
-    /// `Abandoned` from any non-terminal state; from `Blocked` back to `Claimed`, `InProgress` or
-    /// `InReview`. Terminal states never move, and a state never "moves" to itself.
+    /// Where a state sits on the way to `Done`; `Blocked` and `Abandoned` are off it.
+    fn progress(self) -> Option<u8> {
+        match self {
+            Self::Planned => Some(0),
+            Self::Claimed => Some(1),
+            Self::InProgress => Some(2),
+            Self::InReview => Some(3),
+            Self::Done => Some(4),
+            Self::Blocked | Self::Abandoned => None,
+        }
+    }
+
+    /// Forward along `Planned` → `Claimed` → `InProgress` → `InReview` → `Done`, skipping
+    /// steps when the work got ahead (a pull request opened or merged); `Blocked` and
+    /// `Abandoned` from any non-terminal state; from `Blocked` to any state past `Planned`.
+    /// Terminal states never move, nothing moves back to `Planned`, and a state never "moves"
+    /// to itself.
     pub fn can_move_to(self, to: Self) -> bool {
         if self.is_terminal() || self == to {
             return false;
         }
-        match to {
-            Self::Blocked | Self::Abandoned => true,
-            Self::Claimed => matches!(self, Self::Planned | Self::Blocked),
-            Self::InProgress => matches!(self, Self::Claimed | Self::Blocked),
-            Self::InReview => matches!(self, Self::InProgress | Self::Blocked),
-            Self::Done => self == Self::InReview,
-            Self::Planned => false,
+        match (self.progress(), to.progress()) {
+            (_, Some(0)) => false,
+            (_, None) | (None, Some(_)) => true,
+            (Some(from), Some(to)) => to > from,
         }
     }
 }

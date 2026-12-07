@@ -365,8 +365,8 @@ impl AuthoringService {
     }
 
     /// Pushes the task's branch (never forced) and opens the pull request, then sets its
-    /// milestone and labels (best effort), records its number on the task and emits
-    /// `pr.created`. `Conflict` when one is already open for the branch: its URL is the
+    /// milestone and labels (best effort), records its number on the task, moves the task to
+    /// `in_review` (`task.updated`) when it can, and emits `pr.created`. `Conflict` when one is already open for the branch: its URL is the
     /// hint.
     pub async fn create_pr(&self, id: TaskId, pr: CreatePr) -> CoreResult<PrCreated> {
         let _guard = self.lock.lock().await;
@@ -397,12 +397,34 @@ impl AuthoringService {
                 _ => e.into(),
             })?;
         let mut warnings = self.copy_meta(&project, created.number, &pr).await;
+        let from = task.status;
         task.pr_number = Some(created.number);
         task.updated_at = self.clock.now();
-        if let Err(e) = self.tasks.update_task(&task).await {
-            warnings.push(format!(
-                "could not record the pull request on the task: {e}"
-            ));
+        if from.can_move_to(TaskStatus::InReview) {
+            task.status = TaskStatus::InReview;
+        }
+        match self.tasks.update_task(&task).await {
+            Ok(_) if task.status != from => {
+                self.events
+                    .emit(NewEvent {
+                        kind: EventKind::TaskUpdated,
+                        project: Some(project.id),
+                        payload: json!({
+                            "task": task.id,
+                            "from": from,
+                            "to": task.status,
+                            "pr": created.number,
+                        }),
+                    })
+                    .await?;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                task.status = from;
+                warnings.push(format!(
+                    "could not record the pull request on the task: {e}"
+                ));
+            }
         }
         self.events
             .emit(NewEvent {
