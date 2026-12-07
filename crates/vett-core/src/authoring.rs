@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{IssueContext, one_line};
 use crate::error::{CoreError, CoreResult};
 use crate::project::RepoSlug;
-use crate::review::{ReviewRun, is_hidden_char};
+use crate::review::{ReviewRun, hidden_marks};
 
 /// The diff handed to the agent is cut to this many bytes.
 pub const MAX_DIFF_BYTES: usize = 60_000;
@@ -189,7 +189,9 @@ pub fn cap_bytes(text: &str, max: usize) -> (String, bool) {
 /// go, trailing whitespace of the whole text goes.
 pub fn clean_text(text: &str) -> String {
     let text = text.replace("\r\n", "\n");
-    let cleaned: String = text.chars().filter(|c| !is_hidden_char(*c)).collect();
+    let cleaned: String = hidden_marks(&text)
+        .filter_map(|(c, hidden)| (!hidden).then_some(c))
+        .collect();
     cleaned.trim_end().to_string()
 }
 

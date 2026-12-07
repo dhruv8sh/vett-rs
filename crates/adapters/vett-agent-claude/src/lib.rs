@@ -33,7 +33,7 @@ use tokio::sync::Notify;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::ports::ReviewAgent;
 use vett_core::review::{
-    ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, Verdict, is_hidden_char,
+    ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, Verdict, is_hidden_at,
 };
 
 use crate::diff::{DiffError, DiffInfo, number_diff, run_git_diff};
@@ -273,7 +273,7 @@ fn build_prompt(spec: &ReviewSpec, input: &Path) -> String {
     prompt
 }
 
-/// Removes ANSI escape sequences and hidden characters (see `is_hidden_char`) from agent
+/// Removes ANSI escape sequences and hidden characters (see `is_hidden_at`) from agent
 /// output; a carriage return becomes a newline (`\r\n` one newline), so no text is hidden.
 fn clean_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -308,7 +308,7 @@ fn clean_text(raw: &str) -> String {
                     out.push('\n');
                 }
             }
-            c if is_hidden_char(c) => {}
+            c if is_hidden_at(out.chars().next_back(), c, chars.peek().copied()) => {}
             c => out.push(c),
         }
     }

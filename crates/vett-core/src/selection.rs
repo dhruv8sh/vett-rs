@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::review::is_hidden_char;
+use crate::review::{first_hidden, is_hidden_char};
 use crate::settings::{EFFORTS, PERMISSION_MODES};
 
 pub const MAX_SELECTION_FILE_BYTES: u64 = crate::review::MAX_GUIDE_BYTES;
@@ -136,8 +136,11 @@ struct WireBuild {
 
 impl Profile {
     pub fn parse(name: ProfileName, origin: Origin, text: &str) -> Result<Profile, String> {
-        if text.chars().any(is_hidden_char) {
-            return Err("the profile contains hidden characters".into());
+        if let Some((c, line)) = first_hidden(text) {
+            return Err(format!(
+                "the profile contains a hidden character (U+{:04X}) on line {line}",
+                u32::from(c)
+            ));
         }
         let w: Wire = toml::from_str(text).map_err(|e| e.to_string())?;
         if let Some(agent) = w.agent {

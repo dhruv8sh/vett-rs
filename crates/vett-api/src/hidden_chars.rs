@@ -49,3 +49,51 @@ pub fn is_hidden_char(c: char) -> bool {
             | 0xFFA0
     )
 }
+
+/// Whether `c`, between `prev` and `next`, is hidden where it stands: as [`is_hidden_char`],
+/// except that one presentation selector (U+FE0E text, U+FE0F emoji) directly after a
+/// visible non-ASCII character, or after a keycap base (`0`–`9`, `#`, `*`) that U+20E3
+/// follows, belongs to that character (`♻️`, `⚠️`, `1️⃣`). A selector at the start, after
+/// whitespace, after another hidden character (so a second one in a row), or after plain
+/// ASCII stays hidden, as do all other variation selectors: runs of them smuggle text.
+pub fn is_hidden_at(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    if matches!(c, '\u{FE0E}' | '\u{FE0F}')
+        && let Some(p) = prev
+    {
+        let base = if p.is_ascii() {
+            matches!(p, '0'..='9' | '#' | '*') && next == Some('\u{20E3}')
+        } else {
+            !p.is_whitespace() && !is_hidden_char(p)
+        };
+        if base {
+            return false;
+        }
+    }
+    is_hidden_char(c)
+}
+
+/// Each character of `text` with whether it is hidden where it stands (see [`is_hidden_at`]).
+pub fn hidden_marks(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut prev = None;
+    let mut rest = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = rest.next()?;
+        let hidden = is_hidden_at(prev, c, rest.peek().copied());
+        prev = Some(c);
+        Some((c, hidden))
+    })
+}
+
+/// The first character of `text` that is hidden where it stands, with its 1-based line.
+pub fn first_hidden(text: &str) -> Option<(char, usize)> {
+    let mut line = 1;
+    for (c, hidden) in hidden_marks(text) {
+        if hidden {
+            return Some((c, line));
+        }
+        if c == '\n' {
+            line += 1;
+        }
+    }
+    None
+}

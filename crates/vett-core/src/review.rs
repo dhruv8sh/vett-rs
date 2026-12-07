@@ -178,13 +178,13 @@ pub struct ReviewDraft {
 include!("hidden_chars.rs");
 
 fn hidden_char_in(text: &str) -> Option<char> {
-    text.chars().find(|c| is_hidden_char(*c))
+    first_hidden(text).map(|(c, _)| c)
 }
 
 impl ReviewDraft {
     /// `Invalid` when the verdict is `comment` (kept in the enum only so old rows and clients
     /// still deserialize), when a comment has an empty path or body, or line 0, or when any text holds
-    /// a hidden character (see [`is_hidden_char`]).
+    /// a hidden character (see [`is_hidden_at`]).
     pub fn validate(&self) -> CoreResult<()> {
         if self.verdict == Verdict::Comment {
             return Err(CoreError::Invalid {

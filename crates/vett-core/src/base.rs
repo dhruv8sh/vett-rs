@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::forge::{ForgeItem, LinkedPr, PullRequest};
 use crate::project::RepoSlug;
-use crate::review::is_hidden_char;
+use crate::review::hidden_marks;
 
 /// At most this many remote branches go to the agent.
 pub const MAX_BRANCHES: usize = 200;
@@ -106,7 +106,9 @@ pub fn build_context(
 /// One line without hidden characters: whitespace runs (newlines included) become one
 /// space, and the text is cut to `max` characters (the last one `…` when cut).
 pub fn one_line(text: &str, max: usize) -> String {
-    let cleaned: String = text.chars().filter(|c| !is_hidden_char(*c)).collect();
+    let cleaned: String = hidden_marks(text)
+        .filter_map(|(c, hidden)| (!hidden).then_some(c))
+        .collect();
     let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
         return line;
