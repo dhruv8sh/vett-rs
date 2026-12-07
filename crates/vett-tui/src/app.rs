@@ -138,8 +138,8 @@ pub enum Action {
     RerunBuild {
         id: String,
     },
-    /// Start reviews of `prs` (one bulk call) at `effort`; `model` and `priority` (`None`:
-    /// the defaults) are kept by a retry.
+    /// Start reviews of `prs` (one bulk call) at `effort`; `model`, `priority` and `agents`
+    /// (`None`: the defaults) are kept by a retry.
     StartReviews {
         prs: Vec<ReviewPrRef>,
         effort: Option<String>,
@@ -147,6 +147,8 @@ pub enum Action {
         priority: Option<String>,
         /// The profile, persona and context (`model` and `effort` unset).
         selection: vett_api::SelectionRequestDto,
+        /// How many agents each review may split a diff too large for one among.
+        agents: Option<u32>,
     },
     CancelReview {
         id: String,
@@ -179,6 +181,16 @@ pub enum Action {
     },
     /// Close the draft editor, dropping unsaved changes.
     DiscardDraft,
+    /// Close the draft editor and discard the review's draft (nothing is posted); with
+    /// `delete`, the run is removed from the list too, else it stays as cancelled.
+    DiscardReviewDraft {
+        id: String,
+        delete: bool,
+    },
+    /// Remove these ended review runs from the list.
+    DeleteReviews {
+        ids: Vec<String>,
+    },
     /// Ask before moving `item` into `milestone` (`None`: out of its milestone).
     ConfirmMilestone {
         item: ItemRef,
@@ -449,10 +461,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             expire_status(app);
             Vec::new()
         }
-        Msg::Event(event) => {
-            on_event(app, event);
-            Vec::new()
-        }
+        Msg::Event(event) => on_event(app, event),
         Msg::Connection(connection) => {
             on_connection(app, connection);
             Vec::new()
@@ -625,15 +634,23 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
     }
 }
 
-fn on_event(app: &mut App, event: EventDto) {
+fn on_event(app: &mut App, event: EventDto) -> Vec<Effect> {
     for r in Resource::affected_by(&event.kind) {
         app.refresh.mark_dirty(*r);
     }
     if event.kind.starts_with("forge.") {
         milestones::mark_items_stale(app);
     }
+    // A pull request too large for one agent asks at once, whatever the view, whether to
+    // review it with more.
+    let too_large = event.kind == "review.failed" && event.payload.get("too_large").is_some();
     app.events.push_front(event);
     app.events.truncate(EVENT_HISTORY);
+    if too_large {
+        app.request(&[Resource::Reviews])
+    } else {
+        Vec::new()
+    }
 }
 
 /// Answers to the milestone and label effects.
@@ -666,6 +683,7 @@ fn handle_forge(app: &mut App, msg: Msg) -> Vec<Effect> {
 
 /// Scheduled fetches and view polling (e.g. a log tail); runs after every message.
 fn poll(app: &mut App) -> Vec<Effect> {
+    reviews::prompt_too_large(app);
     let mut effects: Vec<Effect> = app
         .refresh
         .due(app.now, views::shown(app.view))
@@ -979,7 +997,14 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             model,
             priority,
             selection,
-        } => reviews::plan_start(app, prs, effort, model, priority, selection),
+            agents,
+        } => {
+            let effects = reviews::plan_start(app, prs, effort, model, priority, selection);
+            if let Some(plan) = app.reviews.plan.as_mut() {
+                plan.agents = agents;
+            }
+            effects
+        }
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
         Action::RememberGuide { project, choice } => {
             let mut effects = vec![Effect::RememberGuide { project, choice }];
@@ -1002,6 +1027,24 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.reviews.editor = None;
             app.info("discarded the unsaved changes");
             Vec::new()
+        }
+        Action::DiscardReviewDraft { id, delete } => {
+            app.reviews.editor = None;
+            if delete {
+                app.info("deleting the review…");
+                vec![Effect::DeleteReviews { ids: vec![id] }]
+            } else {
+                app.info("discarding the draft…");
+                vec![Effect::CancelReview { id }]
+            }
+        }
+        Action::DeleteReviews { ids } => {
+            app.info(if ids.len() == 1 {
+                "deleting the review…".to_string()
+            } else {
+                format!("deleting {} reviews…", ids.len())
+            });
+            vec![Effect::DeleteReviews { ids }]
         }
         Action::ConfirmMilestone { item, milestone } => {
             item_edit::confirm_milestone(app, item, milestone)

@@ -83,6 +83,9 @@ pub struct StartReview {
     pub priority: Option<TaskPriority>,
     /// Start (and run) them even past the daily cost cap.
     pub force_over_cap: bool,
+    /// How many agents each review may split a diff too large for one among (1 when
+    /// `None`), at most [`MAX_AGENTS`](crate::review::MAX_AGENTS).
+    pub agents: Option<u32>,
 }
 
 /// The persona setting the review-guides shim reads and writes.
@@ -373,12 +376,14 @@ impl ReviewService {
         )
         .await?;
         let priority = start.priority.unwrap_or(TaskPriority::High);
+        let agents = check_agents(start.agents)?;
         self.enqueue(
             targets,
             &start.profile,
             &start.guides,
             priority,
             start.force_over_cap,
+            agents,
         )
         .await
     }
@@ -419,6 +424,7 @@ impl ReviewService {
             guides,
             priority.unwrap_or_default(),
             force_over_cap,
+            1,
         )
         .await
     }
@@ -631,6 +637,8 @@ impl ReviewService {
             priority,
             cost_micros: None,
             force_over_cap,
+            agents: 1,
+            too_large: None,
         }
     }
 
@@ -644,6 +652,7 @@ impl ReviewService {
         plan: &GuidePlan,
         priority: TaskPriority,
         force_over_cap: bool,
+        agents: u32,
     ) -> CoreResult<Vec<ReviewRun>> {
         // The start's overrides are checked against every project before anything is queued.
         let mut checked = HashSet::new();
@@ -695,7 +704,9 @@ impl ReviewService {
                 continue;
             }
             let (chosen, effort) = &prepared[&project.id];
-            let run = self.new_run(&project, request, chosen, *effort, priority, force_over_cap);
+            let mut run =
+                self.new_run(&project, request, chosen, *effort, priority, force_over_cap);
+            run.agents = agents;
             self.frozen
                 .lock()
                 .expect("frozen context poisoned")
@@ -923,6 +934,7 @@ impl ReviewService {
             guide: guide.clone(),
             persona: guide.map(|g| g.content),
             context,
+            agents: run.agents,
         };
         let outcome = self.run_agent(run.id, &spec).await;
         // Best effort: a leftover worktree is only disk space, and the outcome matters more.
@@ -1030,6 +1042,11 @@ impl ReviewService {
                 ended.cancel(now, cancel)?;
                 EventKind::ReviewCancelled
             }
+            ReviewOutcome::TooLarge(too_large) => {
+                ended.fail(now, too_large.reason())?;
+                ended.too_large = Some(too_large);
+                EventKind::ReviewFailed
+            }
         };
         if let Err(e) = self.save(&ended).await {
             run.fail(now, format!("could not record outcome: {e}"))?;
@@ -1063,6 +1080,41 @@ impl ReviewService {
                 .expect("frozen context poisoned")
                 .remove(&id);
         }
+        Ok(run)
+    }
+
+    /// Removes an ended review run from the list: drafted (its draft is discarded, nothing
+    /// is posted), posted, failed or cancelled. A queued or running one is a `Conflict`:
+    /// cancel it first. Its agent log is the caller's to remove.
+    pub async fn delete(&self, id: ReviewId) -> CoreResult<ReviewRun> {
+        let _drafts = self.drafts.lock().await;
+        if let Some(settled) = self.settle_unrecorded(id).await {
+            settled?;
+        }
+        let running = self.running.lock().await;
+        let run = self.get(id).await?;
+        if matches!(run.state, ReviewState::Queued | ReviewState::Running)
+            || running.contains_key(&id)
+        {
+            return Err(CoreError::Conflict {
+                message: format!(
+                    "review {id} is {}; it cannot be deleted",
+                    run.state.as_str()
+                ),
+                hint: Some("cancel it first, then delete it".to_string()),
+            });
+        }
+        if !self.store.delete_review(id).await? {
+            return Err(CoreError::NotFound {
+                what: format!("review {id}"),
+            });
+        }
+        drop(running);
+        self.frozen
+            .lock()
+            .expect("frozen context poisoned")
+            .remove(&id);
+        self.emit(EventKind::ReviewDeleted, &run, None).await?;
         Ok(run)
     }
 
@@ -1399,6 +1451,13 @@ impl ReviewService {
             payload["verdict"] = json!(draft.verdict.as_str());
             payload["comments"] = json!(draft.comments.iter().filter(|c| c.included).count());
         }
+        if let Some(t) = run.too_large {
+            payload["too_large"] = json!({
+                "diff_bytes": t.diff_bytes,
+                "limit_bytes": t.limit_bytes,
+                "agents": t.agents,
+            });
+        }
         if let Some(reason) = &run.reason {
             payload["reason"] = json!(reason);
         }
@@ -1416,6 +1475,18 @@ impl ReviewService {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// The agents a start may use: 1 when `None`; `Invalid` outside 1..=[`MAX_AGENTS`].
+fn check_agents(agents: Option<u32>) -> CoreResult<u32> {
+    let max = crate::review::MAX_AGENTS;
+    match agents.unwrap_or(1) {
+        n @ 1.. if n <= max => Ok(n),
+        n => Err(CoreError::Invalid {
+            message: format!("{n} agents: a review takes 1 to {max}"),
+            hint: None,
+        }),
     }
 }
 

@@ -793,6 +793,14 @@ pub enum ReviewCommand {
         #[arg(help = REVIEW_KEY_HELP)]
         review: String,
     },
+    /// Remove ended reviews (drafted, posted, failed or cancelled) from the list, with their
+    /// logs; a drafted review's draft is discarded, nothing is posted
+    Delete {
+        /// Reviews to delete (ids, or their last 8 characters); queued or running ones must
+        /// be cancelled first
+        #[arg(required = true)]
+        reviews: Vec<String>,
+    },
     /// Open a review's pull request in the browser (`apps.browser`)
     Open {
         #[arg(help = REVIEW_KEY_HELP)]
@@ -808,6 +816,9 @@ pub enum ReviewCommand {
         /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
         #[arg(long)]
         force_over_cap: bool,
+        /// Split the diff among up to N agents (1-8) when it is too large for one (default: the run's; for a run too large for one agent, asks whether to use as many as it takes)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=8))]
+        agents: Option<u32>,
     },
     /// Print a review's agent output
     Log {
@@ -882,6 +893,9 @@ pub struct ReviewStartArgs {
     /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
     #[arg(long)]
     pub force_over_cap: bool,
+    /// Let each review split a diff too large for one agent among up to N agents (1-8), each reviewing part of the files side by side (default 1: such a review fails, saying how many it takes)
+    #[arg(long, value_name = "N", conflicts_with = "pending", value_parser = clap::value_parser!(u32).range(1..=8))]
+    pub agents: Option<u32>,
     /// Profile, persona and context (`--effort` and `--model` also apply)
     #[command(flatten)]
     pub selection: crate::commands::SelectionArgs,

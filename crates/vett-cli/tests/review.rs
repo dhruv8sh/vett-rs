@@ -642,6 +642,40 @@ fn cancel_and_log() {
 }
 
 #[test]
+fn delete_removes_ended_reviews_and_refuses_active_ones() {
+    let f = fixture();
+    let (_, runs) = f.json(&["review", "start", "acme/widget#7"]);
+    let id = runs[0]["id"].as_str().unwrap().to_string();
+    f.wait_state(&id, "running");
+    let (code, doc) = f.json(&["review", "delete", &id]);
+    assert_eq!(code, 4, "{doc}");
+    assert_eq!(doc["error"]["hint"], "cancel it first, then delete it");
+    f.json(&["review", "cancel", &id]);
+    f.wait_state(&id, "cancelled");
+    let out = f.vett().args(["review", "delete", &id]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with("Deleted review ") && text.contains("(cancelled)"),
+        "{text}"
+    );
+    let (_, list) = f.json(&["review", "list"]);
+    assert_eq!(list.as_array().map(Vec::len), Some(0), "{list}");
+    let out = f.vett().args(["review", "delete"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "a review is required");
+
+    // A drafted review: its draft goes, nothing is posted.
+    let f = fixture();
+    let id = f.drafted();
+    let (code, doc) = f.json(&["review", "delete", &id[id.len() - 8..]]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc[0]["state"], "drafted");
+    let (_, list) = f.json(&["review", "list"]);
+    assert_eq!(list.as_array().map(Vec::len), Some(0), "{list}");
+    assert_eq!(f.forge.posted().len(), 0);
+}
+
+#[test]
 fn post_sends_the_previewed_draft_and_refuses_when_it_changed() {
     let f = fixture();
     let id = f.drafted();
@@ -1551,6 +1585,69 @@ fn retry_restarts_a_cancelled_review_with_its_settings() {
     assert_eq!(again[0]["number"], 7);
     assert_eq!(again[0]["effort"], "high");
     assert_eq!(again[0]["priority"], "urgent");
+}
+
+#[test]
+fn a_review_too_large_for_one_agent_is_retried_with_as_many_as_it_takes() {
+    let f = fixture();
+    let (_, runs) = f.json(&["review", "start", "acme/widget#7"]);
+    let id = runs[0]["id"].as_str().unwrap().to_string();
+    f.wait_state(&id, "running");
+    let agent = f.agent.clone();
+    f.rt.block_on(async move {
+        for _ in 0..500 {
+            if !agent.running().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the agent never started");
+    });
+    f.agent.finish(
+        PR7,
+        ReviewOutcome::TooLarge(vett_core::review::TooLarge {
+            diff_bytes: 19 * 1024 * 1024,
+            limit_bytes: 8 * 1024 * 1024,
+            agents: 3,
+        }),
+    );
+    let failed = f.wait_state(&id, "failed");
+    assert_eq!(failed["too_large"]["agents"], 3, "{failed}");
+    let short = &id[id.len() - 8..];
+    let out = f.vett().args(["review", "show", short]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "next:   review it with 3 agents: vett review retry {short} --agents 3"
+        )),
+        "{text}"
+    );
+
+    // Without a terminal to ask in, it says how many agents to pass.
+    let (code, doc) = f.json(&["review", "retry", short]);
+    assert_eq!(
+        (code, &doc["error"]["code"]),
+        (4, &json!("refused")),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["error"]["hint"],
+        format!("to review it with 3 agents: `vett review retry {short} --agents 3`")
+    );
+    let (code, doc) = f.json(&["review", "retry", short, "--agents", "9"]);
+    assert_eq!(code, 2, "{doc}");
+
+    let (code, again) = f.json(&["review", "retry", short, "--agents", "3"]);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again[0]["agents"], 3);
+    assert_eq!(again[0].get("too_large"), None);
+    let out = f
+        .vett()
+        .args(["review", "show", again[0]["short_id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("  agents: up to 3"), "{text}");
 }
 
 #[test]

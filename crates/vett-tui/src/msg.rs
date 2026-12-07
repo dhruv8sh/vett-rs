@@ -166,6 +166,11 @@ pub enum Done {
         requested_at: jiff::Timestamp,
     },
     ReviewCancelled(Box<ReviewDto>),
+    /// The runs deleted, and the ids that could not be with why.
+    ReviewsDeleted {
+        deleted: Vec<ReviewDto>,
+        failed: Vec<(String, ErrorBody)>,
+    },
     DraftSaved(Box<ReviewDto>),
     ReviewPosted(Box<ReviewDto>),
     /// A project's remembered review guide choice was saved.

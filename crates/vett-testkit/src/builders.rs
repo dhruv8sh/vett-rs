@@ -176,6 +176,8 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> vett_core::review::Revi
         priority: vett_core::task::TaskPriority::Normal,
         cost_micros: None,
         force_over_cap: false,
+        agents: 1,
+        too_large: None,
     }
 }
 

@@ -4,7 +4,7 @@
 //! what will be posted), and a bulk post of the drafted runs checked in the runs pane (one
 //! confirm listing each review, then posted one after another with a results report).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -48,6 +48,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("c", "cancel the highlighted run (asks first)"),
     (
+        "D",
+        "delete the highlighted ended run from the list, or all of its PR's (asks first)",
+    ),
+    (
         "R",
         "retry the highlighted failed or cancelled run (asks first)",
     ),
@@ -67,6 +71,10 @@ pub const EDITOR_KEYS: &[(&str, &str)] = &[
     ("v", "next verdict"),
     ("w", "save the draft"),
     ("p", "post (saves first, then asks)"),
+    (
+        "d",
+        "discard the draft, or discard and delete the run (asks first)",
+    ),
     ("o", "open the PR in the browser"),
     ("esc, q", "back (asks if there are unsaved changes)"),
 ];
@@ -113,6 +121,9 @@ pub struct ReviewsState {
     pub last_start: Option<Effect>,
     /// A bulk post in flight; `P` waits for it.
     pub bulk: Option<BulkPost>,
+    /// Failed runs too large for one agent whose question was shown this session (see
+    /// [`prompt_too_large`]).
+    pub too_large_shown: HashSet<String>,
 }
 
 /// A bulk post in flight: what is posted, and the outcomes so far (in order).
@@ -151,6 +162,8 @@ pub struct StartPlan {
     pub names: BTreeMap<String, String>,
     /// Chosen so far, by project id. Projects not in it use their remembered choice.
     pub guides: BTreeMap<String, GuideSelectionDto>,
+    /// How many agents each review may split a diff too large for one among.
+    pub agents: Option<u32>,
 }
 
 /// A daemon call the editor waits for; editing keys are refused meanwhile.
@@ -381,6 +394,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             cancel(app);
             Vec::new()
         }
+        KeyCode::Char('D') => {
+            delete(app);
+            Vec::new()
+        }
         KeyCode::Char('R') => {
             retry(app);
             Vec::new()
@@ -486,6 +503,7 @@ pub fn plan_start(
         ask: VecDeque::new(),
         names: BTreeMap::new(),
         guides: BTreeMap::new(),
+        agents: None,
     });
     app.reviews.starting = true;
     app.info("checking review guides…");
@@ -569,6 +587,7 @@ pub fn continue_start(app: &mut App) -> Vec<Effect> {
         guides: plan.guides,
         force_over_cap: false,
         selection: plan.selection,
+        agents: plan.agents,
     };
     app.reviews.last_start = Some(start.clone());
     vec![start]
@@ -583,6 +602,7 @@ pub fn force_start(app: &mut App) -> Vec<Effect> {
         priority,
         guides,
         selection,
+        agents,
         ..
     }) = app.reviews.last_start.take()
     else {
@@ -601,6 +621,7 @@ pub fn force_start(app: &mut App) -> Vec<Effect> {
         guides,
         force_over_cap: true,
         selection,
+        agents,
     }]
 }
 
@@ -682,6 +703,77 @@ fn open_editor(app: &mut App) {
     app.reviews.editor = Some(editor);
 }
 
+/// A run that failed as too large for one agent, whose question was not shown this session,
+/// asks once no other dialog or the draft editor is open (and no later run of its pull
+/// request was started): `y` reviews it again with as many agents as its diff takes.
+pub fn prompt_too_large(app: &mut App) {
+    if app.modal.is_some() || app.reviews.editor.is_some() {
+        return;
+    }
+    let all = runs(&app.data);
+    let found = all.iter().find(|r| {
+        r.state == "failed"
+            && r.too_large.is_some()
+            && !app.reviews.too_large_shown.contains(&r.id)
+            && !all.iter().any(|later| {
+                later.repo == r.repo && later.number == r.number && later.queued_at > r.queued_at
+            })
+    });
+    let Some(run) = found.cloned() else {
+        return;
+    };
+    app.reviews.too_large_shown.insert(run.id.clone());
+    ask_agents(app, &run);
+}
+
+/// Asks whether to review `run`'s pull request again with as many agents as its diff takes.
+fn ask_agents(app: &mut App, run: &ReviewDto) {
+    let Some(too_large) = run.too_large else {
+        return;
+    };
+    let mib = |b: u64| b.div_ceil(1024 * 1024);
+    let agents = too_large.agents;
+    let lines = vec![
+        format!(
+            "PR       {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!(
+            "diff     {} MiB; one agent reviews at most {} MiB",
+            mib(too_large.diff_bytes),
+            mib(too_large.limit_bytes)
+        ),
+        String::new(),
+        format!("Review it with {agents} agents? Each reviews part of the files, all at"),
+        "once, and their findings come back as one draft to check before posting.".to_string(),
+        format!("It costs about as much as {agents} reviews."),
+    ];
+    let dialog = ConfirmDialog::new(
+        format!("{}#{} is too large for one agent", run.repo, run.number),
+        lines,
+    )
+    .with_key('y', format!("review with {agents} agents"))
+    .with_no("not now (R asks again)");
+    app.confirm(dialog, start_again(run, Some(agents)));
+}
+
+/// Starts `run`'s pull request again with its effort, model and priority.
+fn start_again(run: &ReviewDto, agents: Option<u32>) -> Action {
+    Action::StartReviews {
+        prs: vec![ReviewPrRef {
+            project: run.project_id.clone(),
+            number: run.number,
+        }],
+        effort: Some(run.effort.clone()),
+        model: run.model.clone(),
+        priority: Some(run.priority.clone()),
+        selection: vett_api::SelectionRequestDto::default(),
+        agents,
+    }
+}
+
 fn cancel(app: &mut App) {
     if app.reviews.focus != Pane::Runs {
         app.info("c cancels a review run (J focuses the runs)");
@@ -720,13 +812,133 @@ fn cancel(app: &mut App) {
     app.confirm(dialog, Action::CancelReview { id });
 }
 
+/// Whether a run in `state` has ended and may be deleted.
+fn is_ended(state: &str) -> bool {
+    matches!(state, "drafted" | "posted" | "failed" | "cancelled")
+}
+
+/// `D`: removes the highlighted ended run from the list, after asking; the dialog's `a`
+/// removes every ended run of the same pull request.
+fn delete(app: &mut App) {
+    if app.reviews.focus != Pane::Runs {
+        app.info("D deletes a review run (J focuses the runs)");
+        return;
+    }
+    let Some(run) = highlighted_run(app) else {
+        app.info("no review run selected");
+        return;
+    };
+    if !is_ended(&run.state) {
+        let text = format!(
+            "review {} is {}; cancel it (c) before deleting it",
+            run.short_id, run.state
+        );
+        app.info(text);
+        return;
+    }
+    let same: Vec<&ReviewDto> = runs(&app.data)
+        .iter()
+        .filter(|r| r.repo == run.repo && r.number == run.number && is_ended(&r.state))
+        .collect();
+    let mut lines = vec![
+        format!(
+            "PR      {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!("state   {}", run.state),
+    ];
+    if run.state == "drafted" {
+        lines.push("Its draft is discarded; nothing is posted.".to_string());
+    }
+    lines.push("It is removed from the list with its agent log.".to_string());
+    let one = Action::DeleteReviews {
+        ids: vec![run.id.clone()],
+    };
+    let title = format!("Delete review {}?", run.short_id);
+    if same.len() > 1 {
+        let counts: Vec<String> = ["drafted", "posted", "failed", "cancelled"]
+            .iter()
+            .filter_map(|s| {
+                let n = same.iter().filter(|r| r.state == *s).count();
+                (n > 0).then(|| format!("{n} {s}"))
+            })
+            .collect();
+        lines.push(format!(
+            "a deletes all {} ended runs of {}#{} ({}); drafts among them are discarded.",
+            same.len(),
+            run.repo,
+            run.number,
+            counts.join(", ")
+        ));
+        let all = Action::DeleteReviews {
+            ids: same.iter().map(|r| r.id.clone()).collect(),
+        };
+        let dialog = ConfirmDialog::new(title, lines)
+            .with_key('y', "delete")
+            .with_alt('a', format!("delete all {}", same.len()));
+        app.confirm_alt(dialog, one, all);
+    } else {
+        let dialog = ConfirmDialog::new(title, lines).with_key('y', "delete");
+        app.confirm(dialog, one);
+    }
+}
+
+/// `d` in the draft editor: discards the draft (the run stays as cancelled), or with `x`
+/// discards it and deletes the run, after asking. Nothing is posted.
+fn confirm_discard(app: &mut App) {
+    let Some(ed) = app.reviews.editor.as_ref() else {
+        return;
+    };
+    if ed.state != "drafted" {
+        let text = format!(
+            "review {} is {}; it has no draft to discard (esc goes back)",
+            ed.short_id, ed.state
+        );
+        app.info(text);
+        return;
+    }
+    if let Some(busy) = ed.busy {
+        app.info(match busy {
+            Busy::Saving => "wait: saving the draft…",
+            Busy::Posting => "wait: posting the review…",
+        });
+        return;
+    }
+    let mut lines = vec![
+        format!("PR      {}#{}  {}", ed.repo, ed.number, one_line(&ed.title)),
+        "Nothing is posted.".to_string(),
+        "y discards the draft; the run stays listed as cancelled.".to_string(),
+        "x discards it and deletes the run from the list, with its agent log.".to_string(),
+    ];
+    if ed.dirty() {
+        lines.push("The unsaved changes are lost too.".to_string());
+    }
+    let id = ed.id.clone();
+    let dialog = ConfirmDialog::new(
+        format!("Discard the draft of review {}?", ed.short_id),
+        lines,
+    )
+    .with_key('y', "discard")
+    .with_alt('x', "discard and delete");
+    app.confirm_alt(
+        dialog,
+        Action::DiscardReviewDraft {
+            id: id.clone(),
+            delete: false,
+        },
+        Action::DiscardReviewDraft { id, delete: true },
+    );
+}
+
 /// Starts the highlighted failed or cancelled run's PR again at its effort, after asking.
 fn retry(app: &mut App) {
     if app.reviews.focus != Pane::Runs {
         app.info("R retries a review run (J focuses the runs)");
         return;
     }
-    let Some(run) = highlighted_run(app) else {
+    let Some(run) = highlighted_run(app).cloned() else {
         app.info("no review run selected");
         return;
     };
@@ -756,18 +968,16 @@ fn retry(app: &mut App) {
     if let Some(reason) = &run.reason {
         lines.push(format!("was     {}: {}", run.state, one_line(reason)));
     }
+    if run.too_large.is_some() {
+        ask_agents(app, &run);
+        return;
+    }
+    if run.agents > 1 {
+        lines.push(format!("agents  up to {}", run.agents));
+    }
     let dialog = ConfirmDialog::new(format!("Retry review {}?", run.short_id), lines);
-    let action = Action::StartReviews {
-        prs: vec![ReviewPrRef {
-            project: run.project_id.clone(),
-            number: run.number,
-        }],
-        effort: Some(run.effort.clone()),
-        model: run.model.clone(),
-        priority: Some(run.priority.clone()),
-        selection: vett_api::SelectionRequestDto::default(),
-    };
-    app.confirm(dialog, action);
+    let agents = (run.agents > 1).then_some(run.agents);
+    app.confirm(dialog, start_again(&run, agents));
 }
 
 fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
@@ -800,6 +1010,10 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             };
             let repo = ed.repo.clone();
             return Some(super::author::open_issue(app, &repo, None, Some(source)));
+        }
+        KeyCode::Char('d') => {
+            confirm_discard(app);
+            return Some(Vec::new());
         }
         KeyCode::Char('P') => {
             // The bulk post sends stored drafts only: this one's unsaved edits would be lost.
@@ -1408,6 +1622,7 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             app.info(format!("started {started}, already running {existing}"));
             refetch_reviews(app)
         }
+        Done::ReviewsDeleted { deleted, failed } => on_deleted(app, &deleted, &failed),
         Done::ReviewCancelled(run) => {
             app.info(format!(
                 "review {} ({}#{}): {}",
@@ -1483,6 +1698,44 @@ fn already_existed(data: &Data, run: &ReviewDto, requested_at: jiff::Timestamp) 
     run.queued_at
         .parse::<jiff::Timestamp>()
         .is_ok_and(|q| q.as_second() < requested_at.as_second())
+}
+
+/// Deleted runs leave the list (and the editor, if it shows one) at once; a failure is
+/// said with the first one's reason.
+fn on_deleted(app: &mut App, deleted: &[ReviewDto], failed: &[(String, ErrorBody)]) -> Vec<Effect> {
+    if let Some(list) = app.data.reviews.as_mut() {
+        list.retain(|r| !deleted.iter().any(|d| d.id == r.id));
+    }
+    if app
+        .reviews
+        .editor
+        .as_ref()
+        .is_some_and(|ed| deleted.iter().any(|d| d.id == ed.id))
+    {
+        app.reviews.editor = None;
+    }
+    let done = match deleted {
+        [run] => format!(
+            "deleted review {} ({}#{})",
+            run.short_id, run.repo, run.number
+        ),
+        runs => format!("deleted {} reviews", runs.len()),
+    };
+    match failed.first() {
+        None => app.info(done),
+        Some((id, error)) => {
+            let short = &id[id.len().saturating_sub(8)..];
+            let more = match failed.len() {
+                1 => String::new(),
+                n => format!(" (and {} more)", n - 1),
+            };
+            app.error(format!(
+                "{done}; cannot delete review {short}: {}{more}",
+                describe(error)
+            ));
+        }
+    }
+    refetch_reviews(app)
 }
 
 fn refetch_reviews(app: &mut App) -> Vec<Effect> {
@@ -2492,6 +2745,7 @@ mod tests {
                 guides: BTreeMap::new(),
                 force_over_cap: false,
                 selection: vett_api::SelectionRequestDto::default(),
+                agents: None,
             }]
         );
     }
@@ -2514,6 +2768,7 @@ mod tests {
             guides: BTreeMap::new(),
             force_over_cap: false,
             selection: vett_api::SelectionRequestDto::default(),
+            agents: None,
         }));
     }
 
@@ -2775,6 +3030,7 @@ mod tests {
             guides: BTreeMap::new(),
             force_over_cap: false,
             selection: vett_api::SelectionRequestDto::default(),
+            agents: None,
         });
         app.modal = None;
         update(
@@ -3823,5 +4079,344 @@ mod tests {
             screen.contains("space       select highlighted request or drafted run"),
             "{screen}"
         );
+    }
+
+    fn too_large_run() -> ReviewDto {
+        let mut run = review("rev00009", "failed", "o/big", 275);
+        run.effort = "high".into();
+        run.reason = Some("the diff is 20 MiB, more than one agent reviews".into());
+        run.too_large = Some(vett_api::TooLargeDto {
+            diff_bytes: 19 * 1024 * 1024 + 5,
+            limit_bytes: 8 * 1024 * 1024,
+            agents: 3,
+        });
+        run
+    }
+
+    /// Loads the fixture runs plus one that failed as too large for one agent.
+    fn load_too_large(app: &mut App) {
+        let mut runs = reviews();
+        runs.push(too_large_run());
+        update(app, Msg::Loaded(Loaded::Reviews(runs)));
+    }
+
+    /// The start `y` sends: the PR again, with its effort and three agents.
+    fn three_agents(app: &mut App, fx: &[Effect]) {
+        assert!(
+            fx.contains(&Effect::FetchReviewGuides {
+                projects: vec!["p1".into()]
+            }),
+            "{fx:?}"
+        );
+        let plan = app.reviews.plan.as_ref().unwrap();
+        assert_eq!(
+            (plan.prs[0].number, plan.effort.as_deref(), plan.agents),
+            (275, Some("high"), Some(3))
+        );
+        let fx = answer_guides(app, guides_info(None, 0));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::StartReviews {
+                    agents: Some(3),
+                    ..
+                }
+            )),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn a_too_large_review_asks_once_whether_to_use_more_agents() {
+        let mut app = app();
+        assert!(app.modal.is_none());
+        load_too_large(&mut app);
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "o/big#275 is too large for one agent");
+        assert!(
+            dialog
+                .lines
+                .iter()
+                .any(|l| l == "diff     20 MiB; one agent reviews at most 8 MiB"),
+            "{:?}",
+            dialog.lines
+        );
+        assert!(
+            dialog
+                .lines
+                .iter()
+                .any(|l| l.starts_with("Review it with 3 agents?")),
+            "{:?}",
+            dialog.lines
+        );
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("review with 3 agents"), "{screen}");
+        assert!(screen.contains("not now (R asks again)"), "{screen}");
+        let fx = update(&mut app, key('y'));
+        three_agents(&mut app, &fx);
+        // Once a session: the same run listed again does not ask again.
+        load_too_large(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn no_leaves_it_failed_and_r_asks_again() {
+        let mut app = on_reviews();
+        load_too_large(&mut app);
+        let fx = update(&mut app, key('n'));
+        assert!(app.modal.is_none());
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::FetchReviewGuides { .. })),
+            "{fx:?}"
+        );
+        tick(&mut app, std::time::Duration::from_secs(1));
+        assert!(app.modal.is_none(), "asked again after n");
+        update(&mut app, shift('J'));
+        let at = visible_runs(&app)
+            .iter()
+            .position(|r| r.id == "review-rev00009")
+            .unwrap();
+        for _ in 0..at {
+            update(&mut app, key('j'));
+        }
+        update(&mut app, shift('R'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "o/big#275 is too large for one agent");
+        let fx = update(&mut app, key('y'));
+        three_agents(&mut app, &fx);
+    }
+
+    #[test]
+    fn a_later_run_of_the_pull_request_means_no_question() {
+        let mut app = app();
+        let mut later = review("rev00010", "queued", "o/big", 275);
+        later.queued_at = "2026-11-26T12:00:00Z".into();
+        let mut runs = reviews();
+        runs.push(too_large_run());
+        runs.push(later);
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    #[test]
+    fn retrying_a_run_keeps_its_agents() {
+        let mut app = on_reviews();
+        let mut failed = review("rev00009", "failed", "o/b", 9);
+        failed.agents = 4;
+        update(&mut app, Msg::Loaded(Loaded::Reviews(vec![failed])));
+        update(&mut app, shift('J'));
+        update(&mut app, shift('R'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(
+            dialog.lines.iter().any(|l| l == "agents  up to 4"),
+            "{:?}",
+            dialog.lines
+        );
+        update(&mut app, key('y'));
+        assert_eq!(app.reviews.plan.as_ref().unwrap().agents, Some(4));
+    }
+
+    #[test]
+    fn the_question_waits_for_the_editor_and_other_dialogs() {
+        let mut app = in_editor();
+        load_too_large(&mut app);
+        assert!(app.modal.is_none(), "it must not cover the editor");
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.reviews.editor.is_none());
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "o/big#275 is too large for one agent");
+
+        let mut app = on_reviews();
+        update(&mut app, shift('J'));
+        update(&mut app, key('c'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(
+            dialog.title.starts_with("Cancel review"),
+            "{}",
+            dialog.title
+        );
+        load_too_large(&mut app);
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(
+            dialog.title.starts_with("Cancel review"),
+            "{}",
+            dialog.title
+        );
+        update(&mut app, code(KeyCode::Esc));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "o/big#275 is too large for one agent");
+    }
+
+    #[test]
+    fn a_too_large_failure_event_fetches_the_reviews_in_any_view() {
+        let mut app = app();
+        update(&mut app, key('4'));
+        assert_ne!(app.view, ViewId::Reviews);
+        let mut e = event(5, "review.failed");
+        e.payload = serde_json::json!({
+            "review_id": "review-rev00009",
+            "too_large": {"diff_bytes": 1, "limit_bytes": 1, "agents": 2},
+        });
+        let fx = update(&mut app, Msg::Event(e));
+        assert!(fx.contains(&Effect::Fetch(Resource::Reviews)), "{fx:?}");
+    }
+
+    #[test]
+    fn d_in_the_editor_discards_or_deletes_the_draft() {
+        let mut app = in_editor();
+        update(&mut app, key('d'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Discard the draft of review rev00001?");
+        assert!(dialog.lines.iter().any(|l| l == "Nothing is posted."));
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("x discard and delete"), "{screen}");
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::CancelReview {
+                id: "review-rev00001".into()
+            }),
+            "{fx:?}"
+        );
+        assert!(app.reviews.editor.is_none());
+
+        let mut app = in_editor();
+        update(&mut app, key('d'));
+        let fx = update(&mut app, key('x'));
+        assert!(
+            fx.contains(&Effect::DeleteReviews {
+                ids: vec!["review-rev00001".into()]
+            }),
+            "{fx:?}"
+        );
+        assert!(app.reviews.editor.is_none());
+
+        // esc keeps the draft and the editor.
+        let mut app = in_editor();
+        update(&mut app, key('d'));
+        let fx = update(&mut app, code(KeyCode::Esc));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(app.reviews.editor.is_some());
+    }
+
+    /// The runs of `o/big#275`, newest first: failed, drafted, running, failed; then one of
+    /// another PR.
+    fn big_runs() -> Vec<ReviewDto> {
+        let mut runs: Vec<ReviewDto> = [
+            ("f0000001", "failed"),
+            ("d0000002", "drafted"),
+            ("r0000003", "running"),
+            ("f0000004", "failed"),
+        ]
+        .into_iter()
+        .map(|(short, state)| review(short, state, "o/big", 275))
+        .collect();
+        runs[1].draft = Some(draft());
+        runs.push(review("f0000005", "failed", "o/other", 1));
+        runs
+    }
+
+    fn on_runs(runs: Vec<ReviewDto>) -> App {
+        let mut app = on_reviews();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(runs)));
+        update(&mut app, shift('J'));
+        app
+    }
+
+    #[test]
+    fn capital_d_deletes_the_highlighted_ended_run_or_all_of_its_pr() {
+        let mut app = on_runs(big_runs());
+        update(&mut app, shift('D'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Delete review f0000001?");
+        assert!(
+            dialog.lines.iter().any(|l| l
+                == "a deletes all 3 ended runs of o/big#275 (1 drafted, 2 failed); drafts \
+                    among them are discarded."),
+            "{:?}",
+            dialog.lines
+        );
+        let fx = update(&mut app, key('a'));
+        assert!(
+            fx.contains(&Effect::DeleteReviews {
+                ids: vec![
+                    "review-f0000001".into(),
+                    "review-d0000002".into(),
+                    "review-f0000004".into(),
+                ]
+            }),
+            "{fx:?}"
+        );
+
+        let mut app = on_runs(big_runs());
+        update(&mut app, shift('D'));
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::DeleteReviews {
+                ids: vec!["review-f0000001".into()]
+            }),
+            "{fx:?}"
+        );
+
+        // A PR with one ended run: no `a`.
+        let mut app = on_runs(vec![review("f0000005", "failed", "o/other", 1)]);
+        update(&mut app, shift('D'));
+        let (dialog, _) = confirm_dialog(&app);
+        assert!(dialog.alt.is_none());
+        assert!(!dialog.lines.iter().any(|l| l.starts_with("a deletes")));
+    }
+
+    #[test]
+    fn capital_d_refuses_a_running_review() {
+        let mut runs = big_runs();
+        runs.rotate_left(2);
+        let mut app = on_runs(runs);
+        assert_eq!(highlighted_run(&app).unwrap().state, "running");
+        let fx = update(&mut app, shift('D'));
+        assert!(app.modal.is_none());
+        assert!(fx.is_empty(), "{fx:?}");
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(
+            status.text,
+            "review r0000003 is running; cancel it (c) before deleting it"
+        );
+    }
+
+    #[test]
+    fn deleted_runs_leave_the_list_and_failures_are_said() {
+        let mut app = in_editor();
+        let gone = review("rev00001", "drafted", "o/b", 7);
+        let refused = ErrorBody::new(ErrorCode::Conflict, "review x is running")
+            .with_hint("cancel it first, then delete it");
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::ReviewsDeleted {
+                deleted: vec![gone],
+                failed: vec![("review-rev00002".into(), refused)],
+            }),
+        );
+        assert!(app.reviews.editor.is_none(), "the editor showed it");
+        assert!(!runs(&app.data).iter().any(|r| r.id == "review-rev00001"));
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error);
+        assert_eq!(
+            status.text,
+            "deleted review rev00001 (o/b#7); cannot delete review rev00002: review x is \
+             running (cancel it first, then delete it)"
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Reviews)), "{fx:?}");
+
+        let mut app = on_reviews();
+        update(
+            &mut app,
+            Msg::Done(Done::ReviewsDeleted {
+                deleted: vec![
+                    review("rev00002", "running", "o/a", 3),
+                    review("rev00003", "posted", "o/a", 1),
+                ],
+                failed: vec![],
+            }),
+        );
+        assert_eq!(app.status.as_ref().unwrap().text, "deleted 2 reviews");
     }
 }

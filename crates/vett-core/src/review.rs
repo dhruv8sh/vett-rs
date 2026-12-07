@@ -173,6 +173,38 @@ pub struct ReviewDraft {
     pub comments: Vec<DraftComment>,
 }
 
+/// Most agents one review may split its pull request among.
+pub const MAX_AGENTS: u32 = 8;
+
+fn one() -> u32 {
+    1
+}
+
+/// A diff over what one agent reviews: the review did not run, and runs again only with
+/// `agents` agents, each reviewing part of the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooLarge {
+    pub diff_bytes: u64,
+    /// Most diff one agent reviews.
+    pub limit_bytes: u64,
+    /// How many agents the diff takes.
+    pub agents: u32,
+}
+
+impl TooLarge {
+    /// Why the review did not run, as its failure reason.
+    pub fn reason(&self) -> String {
+        let mib = |b: u64| b.div_ceil(1024 * 1024);
+        format!(
+            "the diff is {} MiB, more than one agent reviews ({} MiB at most): it takes {} \
+             agents, each reviewing part of the files",
+            mib(self.diff_bytes),
+            mib(self.limit_bytes),
+            self.agents
+        )
+    }
+}
+
 // A character that may not appear in a draft: a draft is posted under the user's name after
 // they confirmed what they saw.
 include!("hidden_chars.rs");
@@ -319,6 +351,13 @@ pub struct ReviewRun {
     /// Started past the daily cost cap on purpose: the queue starts it anyway.
     #[serde(default)]
     pub force_over_cap: bool,
+    /// How many agents may review the pull request, each a part of its files (1: one
+    /// agent, the whole diff). Set when it was started, at most [`MAX_AGENTS`].
+    #[serde(default = "one")]
+    pub agents: u32,
+    /// Set when it failed because the diff takes more agents than `agents`.
+    #[serde(default)]
+    pub too_large: Option<TooLarge>,
 }
 
 /// The queued review to start next: the most urgent, then the oldest (then by id), among
@@ -573,6 +612,9 @@ pub struct ReviewSpec {
     /// The frozen context files, trusted like `guide`.
     #[serde(default)]
     pub context: Vec<ReviewGuide>,
+    /// How many agents may review a diff too large for one, each a part of the files.
+    #[serde(default = "one")]
+    pub agents: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -581,6 +623,8 @@ pub enum ReviewOutcome {
     Failed(String),
     /// Ended because `cancel` was called.
     Cancelled,
+    /// The diff takes more agents than the review may use; nothing was reviewed.
+    TooLarge(TooLarge),
 }
 
 /// A running review: `done` resolves when it ends; `cancel` asks it to end early.

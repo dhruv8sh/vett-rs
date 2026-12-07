@@ -471,9 +471,62 @@ pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> 
     expected.reason = Some("changed".into());
     assert_eq!(store.get_review(b.id).await.unwrap(), Some(expected));
 
+    delete_review_rows(&*store, &a, &b, &c).await;
+
     guide_is_a_snapshot(&*store, &a).await;
 
     review_ordering_within_one_second(&*make()).await;
+}
+
+/// After the contract's updates (`b` posted, `a` and `c` queued): a run's agents and its
+/// too-large failure round trip, and deleting removes the row and only it.
+async fn delete_review_rows<S: ReviewStore>(
+    store: &S,
+    a: &vett_core::review::ReviewRun,
+    b: &vett_core::review::ReviewRun,
+    c: &vett_core::review::ReviewRun,
+) {
+    let ghost = review_run(99, 1, "2026-11-26T12:00:00Z");
+    // A run that may use several agents keeps that number.
+    let mut wide = review_run(98, 5, "2026-11-26T11:00:00Z");
+    wide.agents = 4;
+    store.insert_review(&wide).await.unwrap();
+    assert_eq!(store.get_review(wide.id).await.unwrap(), Some(wide.clone()));
+    assert!(store.delete_review(wide.id).await.unwrap());
+    // A run that failed as too large for its agents keeps saying how many it takes.
+    let mut split = failed_too_large(c);
+    assert!(store.update_review(&split).await.unwrap());
+    assert_eq!(store.get_review(c.id).await.unwrap(), Some(split.clone()));
+
+    // Deleting removes the row and only it.
+    assert!(store.delete_review(c.id).await.unwrap());
+    assert_eq!(store.get_review(c.id).await.unwrap(), None);
+    assert!(!store.delete_review(c.id).await.unwrap());
+    assert!(!store.delete_review(ghost.id).await.unwrap());
+    split.state = ReviewState::Cancelled;
+    assert!(!store.update_review(&split).await.unwrap(), "gone");
+    let left: Vec<_> = store
+        .list_reviews(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(left, vec![b.id, a.id]);
+}
+
+/// `run` failed because its diff takes three agents.
+fn failed_too_large(run: &vett_core::review::ReviewRun) -> vett_core::review::ReviewRun {
+    let too_large = vett_core::review::TooLarge {
+        diff_bytes: 19_275_002,
+        limit_bytes: 8 * 1024 * 1024,
+        agents: 3,
+    };
+    let mut failed = run.clone();
+    failed.state = ReviewState::Failed;
+    failed.reason = Some(too_large.reason());
+    failed.too_large = Some(too_large);
+    failed
 }
 
 /// The guide is a snapshot: never changed by `update_review`.

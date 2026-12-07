@@ -1824,6 +1824,7 @@ impl ReviewStore for MemStore {
                 stored.posted_at = run.posted_at;
                 stored.head_sha.clone_from(&run.head_sha);
                 stored.cost_micros = run.cost_micros;
+                stored.too_large = run.too_large;
                 Ok(true)
             }
             None => Ok(false),
@@ -1838,6 +1839,13 @@ impl ReviewStore for MemStore {
             .iter()
             .find(|r| r.id == id)
             .cloned())
+    }
+
+    async fn delete_review(&self, id: ReviewId) -> Result<bool, PortError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        let before = reviews.len();
+        reviews.retain(|r| r.id != id);
+        Ok(reviews.len() < before)
     }
 
     async fn list_reviews(

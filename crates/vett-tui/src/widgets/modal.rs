@@ -224,6 +224,8 @@ pub struct ConfirmDialog {
     pub key_label: String,
     /// What `n` does when it is not "cancel" (see `App::confirm_or`).
     pub no_label: Option<String>,
+    /// What `esc` does when it is not "cancel" (it only closes the dialog).
+    pub esc_label: Option<String>,
     /// A second confirming key and what it does (see `App::confirm_alt`).
     pub alt: Option<(char, String)>,
     /// Colours verdict markers (`✔`, `✘`, `●`) in the lines.
@@ -239,6 +241,7 @@ impl ConfirmDialog {
             key: 'y',
             key_label: "confirm".to_string(),
             no_label: None,
+            esc_label: None,
             alt: None,
             marks: false,
             scroll: Scroll::default(),
@@ -272,6 +275,13 @@ impl ConfirmDialog {
         self
     }
 
+    /// `esc` is labelled `label` (it still only closes the dialog).
+    #[must_use]
+    pub fn with_esc(mut self, label: impl Into<String>) -> Self {
+        self.esc_label = Some(label.into());
+        self
+    }
+
     /// `n` does `label` (esc still cancels).
     #[must_use]
     pub fn with_no(mut self, label: impl Into<String>) -> Self {
@@ -301,6 +311,10 @@ impl ConfirmDialog {
                 green,
             ));
         }
+        let esc = self
+            .esc_label
+            .clone()
+            .unwrap_or_else(|| "cancel".to_string());
         match &self.no_label {
             Some(label) => buttons.extend([
                 Button::new(
@@ -309,14 +323,9 @@ impl ConfirmDialog {
                     KeyCode::Char('n'),
                     Style::new().yellow(),
                 ),
-                Button::new("esc", "cancel", KeyCode::Esc, Style::new().red()),
+                Button::new("esc", esc, KeyCode::Esc, Style::new().red()),
             ]),
-            None => buttons.push(Button::new(
-                "n/esc",
-                "cancel",
-                KeyCode::Esc,
-                Style::new().red(),
-            )),
+            None => buttons.push(Button::new("n/esc", esc, KeyCode::Esc, Style::new().red())),
         }
         buttons
     }

@@ -105,6 +105,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
                 );
             }
         }
+        ReviewCommand::Delete { reviews } => delete(ctx, &reviews).await?,
         ReviewCommand::Log { review, follow } => log(ctx, &review, follow).await?,
         ReviewCommand::Open { review, print } => {
             let run: ReviewDto = ctx.client.get(&routes::review(&review)).await?;
@@ -113,17 +114,95 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
         ReviewCommand::Retry {
             review,
             force_over_cap,
-        } => retry(ctx, &review, force_over_cap).await?,
+            agents,
+        } => retry(ctx, &review, force_over_cap, agents).await?,
         ReviewCommand::Guide(args) => review_guide::run(ctx, args).await?,
+    }
+    Ok(())
+}
+
+// ---- delete ----
+
+/// Deletes ended reviews one after another, saying each; stops at the first that cannot be.
+async fn delete(ctx: &Ctx, reviews: &[String]) -> CmdResult {
+    let mut deleted = Vec::with_capacity(reviews.len());
+    for review in reviews {
+        let run = ctx.client.delete_review(review).await?;
+        if !ctx.json {
+            out!(
+                "Deleted review {} of {}#{} ({})",
+                run.short_id,
+                run.repo,
+                run.number,
+                run.state
+            );
+        }
+        deleted.push(run);
+    }
+    if ctx.json {
+        output::print_json(&deleted);
     }
     Ok(())
 }
 
 // ---- retry ----
 
+/// How many agents a retry of `old` uses: `agents` when given; for a run that failed as too
+/// large for one agent, as many as its diff takes once the user agreed (in a terminal;
+/// elsewhere `Refused`, naming the flag); else the run's own.
+fn retry_agents(ctx: &Ctx, old: &ReviewDto, agents: Option<u32>) -> Result<Option<u32>, ErrorBody> {
+    let Some(t) = old.too_large.filter(|_| agents.is_none()) else {
+        return Ok(agents.or((old.agents > 1).then_some(old.agents)));
+    };
+    let mib = |b: u64| b.div_ceil(1024 * 1024);
+    let hint = format!(
+        "to review it with {n} agents: `vett review retry {} --agents {n}`",
+        old.short_id,
+        n = t.agents
+    );
+    if ctx.json || !should_prompt() {
+        return Err(ErrorBody::new(
+            ErrorCode::Refused,
+            format!(
+                "{}#{} is too large for one agent: its diff is {} MiB, and one agent reviews at \
+                 most {} MiB, so it takes {} agents",
+                old.repo,
+                old.number,
+                mib(t.diff_bytes),
+                mib(t.limit_bytes),
+                t.agents
+            ),
+        )
+        .with_hint(hint));
+    }
+    eprintln!(
+        "{}#{} is too large for one agent: its diff is {} MiB, and one agent reviews at most {} \
+         MiB.\n{} agents can review it side by side, each a part of the files; their findings \
+         come back as one draft, at about the cost of {} reviews.",
+        old.repo,
+        old.number,
+        mib(t.diff_bytes),
+        mib(t.limit_bytes),
+        t.agents,
+        t.agents
+    );
+    let yes = dialoguer::Confirm::new()
+        .with_prompt(format!("Review it with {} agents?", t.agents))
+        .default(false)
+        .interact_opt()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !yes {
+        return Err(ErrorBody::new(ErrorCode::Refused, "nothing was started").with_hint(hint));
+    }
+    Ok(Some(t.agents))
+}
+
 /// `vett review retry`: `vett review start` for the same pull request with the old run's
-/// effort, model and priority. The guide is chosen as `start` chooses it (remembered or asked).
-async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
+/// effort, model, priority and agents. The guide is chosen as `start` chooses it
+/// (remembered or asked).
+async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool, agents: Option<u32>) -> CmdResult {
     use clap::ValueEnum;
     let old: ReviewDto = ctx.client.get(&routes::review(key)).await?;
     if !matches!(old.state.as_str(), "failed" | "cancelled") {
@@ -144,6 +223,7 @@ async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
         )
         .with_hint(hint));
     }
+    let agents = retry_agents(ctx, &old, agents)?;
     let args = ReviewStartArgs {
         // By the run's project id: the repository may be registered as several projects.
         prs: vec![old.number.to_string()],
@@ -157,6 +237,7 @@ async fn retry(ctx: &Ctx, key: &str, force_over_cap: bool) -> CmdResult {
         no_guide: false,
         priority: crate::cli::PriorityArg::from_str(&old.priority, true).ok(),
         force_over_cap,
+        agents,
         selection: super::SelectionArgs::default(),
     };
     start(ctx, args).await
@@ -201,6 +282,7 @@ async fn start(ctx: &Ctx, args: ReviewStartArgs) -> CmdResult {
         agent: args.agent.clone(),
         priority: args.priority.map(|p| p.as_str().to_string()),
         force_over_cap: args.force_over_cap,
+        agents: args.agents,
         // The outer `model` and `effort` are the authoritative ones: the selection's stay unset.
         selection: args.selection.to_dto(),
         ..Default::default()

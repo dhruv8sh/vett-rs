@@ -19,7 +19,7 @@ use vett_core::project::{Project, RepoSlug};
 use vett_core::settings::AgentClass;
 
 use serde_json::Value;
-use vett_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState};
+use vett_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState, TooLarge};
 use vett_core::settings::Scope;
 use vett_core::task::{Task, TaskKind, TaskOwner, TaskPriority, TaskStatus};
 
@@ -205,6 +205,12 @@ UPDATE settings SET value = (
 WHERE key = 'context.review'
   AND scope IN (SELECT scope FROM guide_move);
 DROP TABLE guide_move;
+",
+    // How many agents a review may split its diff among, and why one too large for them
+    // failed (JSON).
+    r"
+ALTER TABLE reviews ADD COLUMN agents INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE reviews ADD COLUMN too_large TEXT;
 ",
 ];
 
@@ -908,7 +914,7 @@ impl BuildStore for SqliteStore {
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
                               finished_at, posted_at, guide_path, guide_content, model, \
-                              priority, cost_micros, force_over_cap";
+                              priority, cost_micros, force_over_cap, agents, too_large";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -934,6 +940,8 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let priority: String = row.get(20)?;
     let cost_micros: Option<i64> = row.get(21)?;
     let force_over_cap: bool = row.get(22)?;
+    let agents: i64 = row.get(23)?;
+    let too_large: Option<String> = row.get(24)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -969,8 +977,21 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
                 .map(|c| u64::try_from(c).map_err(corrupt))
                 .transpose()?,
             force_over_cap,
+            agents: u32::try_from(agents).map_err(corrupt)?,
+            too_large: too_large
+                .map(|t| serde_json::from_str::<TooLarge>(&t).map_err(corrupt))
+                .transpose()?,
         })
     })())
+}
+
+fn too_large_json(too_large: Option<&TooLarge>) -> Result<Option<String>, PortError> {
+    too_large
+        .map(|t| {
+            serde_json::to_string(t)
+                .map_err(|e| PortError::internal(format!("cannot encode review size: {e}")))
+        })
+        .transpose()
 }
 
 fn draft_json(draft: Option<&ReviewDraft>) -> Result<Option<String>, PortError> {
@@ -987,12 +1008,13 @@ impl ReviewStore for SqliteStore {
     async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError> {
         let r = run.clone();
         let draft = draft_json(r.draft.as_ref())?;
+        let too_large = too_large_json(r.too_large.as_ref())?;
         self.call(move |c| {
             c.execute(
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21, ?22, ?23)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
                 ),
                 params![
                     r.id.to_string(),
@@ -1022,6 +1044,8 @@ impl ReviewStore for SqliteStore {
                         .transpose()
                         .map_err(corrupt)?,
                     r.force_over_cap,
+                    r.agents,
+                    too_large,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -1033,10 +1057,12 @@ impl ReviewStore for SqliteStore {
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError> {
         let r = run.clone();
         let draft = draft_json(r.draft.as_ref())?;
+        let too_large = too_large_json(r.too_large.as_ref())?;
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE reviews SET state = ?2, draft = ?3, reason = ?4, started_at = ?5, \
-                 finished_at = ?6, posted_at = ?7, head_sha = ?8, cost_micros = ?9 WHERE id = ?1",
+                 finished_at = ?6, posted_at = ?7, head_sha = ?8, cost_micros = ?9, \
+                 too_large = ?10 WHERE id = ?1",
                 params![
                     r.id.to_string(),
                     r.state.as_str(),
@@ -1050,6 +1076,7 @@ impl ReviewStore for SqliteStore {
                         .map(i64::try_from)
                         .transpose()
                         .map_err(corrupt)?,
+                    too_large,
                 ],
             )
             .map_err(|e| sql_err(&e))?
@@ -1068,6 +1095,17 @@ impl ReviewStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))?
             .transpose()
+        })
+        .await
+    }
+
+    async fn delete_review(&self, id: ReviewId) -> Result<bool, PortError> {
+        self.call(move |c| {
+            Ok(
+                c.execute("DELETE FROM reviews WHERE id = ?1", [id.to_string()])
+                    .map_err(|e| sql_err(&e))?
+                    > 0,
+            )
         })
         .await
     }

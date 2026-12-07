@@ -21,6 +21,7 @@ fn spec(url: &str) -> ReviewSpec {
         guide: None,
         persona: None,
         context: Vec::new(),
+        agents: 1,
     }
 }
 

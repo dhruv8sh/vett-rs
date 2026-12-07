@@ -67,6 +67,9 @@ impl ReviewStore for FlakyReviews {
     async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError> {
         self.inner.get_review(id).await
     }
+    async fn delete_review(&self, id: ReviewId) -> Result<bool, PortError> {
+        self.inner.delete_review(id).await
+    }
     async fn list_reviews(
         &self,
         states: &[ReviewState],
@@ -156,6 +159,7 @@ impl H {
         self.reviews
             .start(StartReview {
                 force_over_cap: false,
+                agents: None,
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides: GuidePlan::default(),
@@ -288,6 +292,7 @@ async fn start_refuses_unknown_prs_and_projects() {
         .reviews
         .start(StartReview {
             force_over_cap: false,
+            agents: None,
             items: vec![(ProjectId(uuid::Uuid::from_u128(99)), 1)],
             profile: over("low"),
             guides: GuidePlan::default(),
@@ -359,6 +364,7 @@ async fn single_starts_are_high_bulk_starts_normal_and_high_goes_first() {
         .reviews
         .start(StartReview {
             force_over_cap: false,
+            agents: None,
             items: vec![(h.widget.id, 3)],
             profile: over("low"),
             guides: GuidePlan::default(),
@@ -388,6 +394,7 @@ async fn a_higher_priority_review_overtakes_older_queued_ones() {
     }
     let low = |n: u64, p: TaskPriority| StartReview {
         force_over_cap: false,
+        agents: None,
         items: vec![(h.widget.id, n)],
         profile: over("low"),
         guides: GuidePlan::default(),
@@ -536,6 +543,86 @@ async fn agent_failures_fail_the_review() {
 }
 
 #[tokio::test]
+async fn a_diff_too_large_for_its_agents_fails_saying_how_many_it_takes() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    let a = h.start(&[7]).await.unwrap().remove(0);
+    assert_eq!(a.agents, 1);
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    assert_eq!(h.agent.started()[0].agents, 1);
+    let too_large = vett_core::review::TooLarge {
+        diff_bytes: 19 * 1024 * 1024,
+        limit_bytes: 8 * 1024 * 1024,
+        agents: 3,
+    };
+    h.agent.finish(&url(7), ReviewOutcome::TooLarge(too_large));
+    task.await.unwrap().unwrap();
+    let a = h.get(&a).await;
+    assert_eq!(a.state, ReviewState::Failed);
+    assert_eq!(a.too_large, Some(too_large));
+    assert_eq!(
+        a.reason.as_deref(),
+        Some(
+            "the diff is 19 MiB, more than one agent reviews (8 MiB at most): it takes 3 \
+             agents, each reviewing part of the files"
+        )
+    );
+    let events = h.publisher.events();
+    let failed = events.last().unwrap();
+    assert_eq!(failed.kind, EventKind::ReviewFailed);
+    assert_eq!(failed.payload["too_large"]["agents"], 3);
+
+    // Started again with three agents, the agent may split it that far.
+    let b = h
+        .reviews
+        .start(StartReview {
+            items: vec![(h.widget.id, 7)],
+            profile: over("high"),
+            guides: GuidePlan::default(),
+            priority: None,
+            force_over_cap: false,
+            agents: Some(3),
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    assert_ne!(b.id, a.id);
+    assert_eq!((b.agents, b.too_large), (3, None));
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    assert_eq!(h.agent.started()[1].agents, 3);
+    h.agent.finish(&url(7), ReviewOutcome::Drafted(draft()));
+    task.await.unwrap().unwrap();
+    assert_eq!(h.get(&b).await.state, ReviewState::Drafted);
+}
+
+#[tokio::test]
+async fn a_start_takes_one_to_eight_agents() {
+    let h = harness(2).await;
+    h.request(7, "2026-11-26T08:00:00Z");
+    for agents in [0, 9] {
+        let err = h
+            .reviews
+            .start(StartReview {
+                items: vec![(h.widget.id, 7)],
+                profile: over("high"),
+                guides: GuidePlan::default(),
+                priority: None,
+                force_over_cap: false,
+                agents: Some(agents),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Invalid { message, .. } if message == &format!("{agents} agents: a review takes 1 to 8")),
+            "{err:?}"
+        );
+    }
+    assert_eq!(h.reviews.list(&[], 10).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn fetch_and_checkout_failures_fail_the_review() {
     let h = harness(2).await;
     h.request(7, "2026-11-26T08:00:00Z");
@@ -599,6 +686,62 @@ async fn cancel_queued_running_and_drafted_reviews() {
     let d = drafted(&h, 3).await;
     let d = h.reviews.cancel(d.id, "discard".into()).await.unwrap();
     assert_eq!(d.state, ReviewState::Cancelled);
+}
+
+#[tokio::test]
+async fn delete_removes_ended_reviews_only() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    let a = h.start(&[1]).await.unwrap().remove(0);
+    h.clock.advance_secs(1);
+    let b = h.start(&[2]).await.unwrap().remove(0);
+
+    // Queued or running: cancel first.
+    for run in [&a, &b] {
+        let Err(CoreError::Conflict { message, hint }) = h.reviews.delete(run.id).await else {
+            panic!("a queued review was deleted");
+        };
+        assert!(message.contains("queued"), "{message}");
+        assert_eq!(hint.as_deref(), Some("cancel it first, then delete it"));
+    }
+    let task = tokio::spawn(pump(&h).await.remove(0));
+    until(|| !h.agent.running().is_empty()).await;
+    assert!(matches!(
+        h.reviews.delete(a.id).await,
+        Err(CoreError::Conflict { .. })
+    ));
+
+    // Cancelled: removed, with an event.
+    h.reviews.cancel(b.id, "not now".into()).await.unwrap();
+    let gone = h.reviews.delete(b.id).await.unwrap();
+    assert_eq!(gone.state, ReviewState::Cancelled);
+    assert_eq!(h.kinds().last(), Some(&EventKind::ReviewDeleted));
+    assert!(matches!(
+        h.reviews.get(b.id).await,
+        Err(CoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        h.reviews.delete(b.id).await,
+        Err(CoreError::NotFound { .. })
+    ));
+
+    // Drafted: its draft goes with it, nothing is posted.
+    h.reviews.cancel(a.id, "stop".into()).await.unwrap();
+    task.await.unwrap().unwrap();
+    let d = drafted(&h, 3).await;
+    let gone = h.reviews.delete(d.id).await.unwrap();
+    assert_eq!(gone.state, ReviewState::Drafted);
+    assert_eq!(h.forge.posted().len(), 0);
+    let left: Vec<_> = h
+        .reviews
+        .list(&[], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(left, vec![a.id]);
 }
 
 #[tokio::test]
@@ -1214,6 +1357,7 @@ impl H {
         self.reviews
             .start(StartReview {
                 force_over_cap: false,
+                agents: None,
                 items: numbers.iter().map(|n| (self.widget.id, *n)).collect(),
                 profile: over("high"),
                 guides,
@@ -1359,6 +1503,7 @@ async fn a_file_missing_in_one_project_fails_the_whole_start() {
         .reviews
         .start(StartReview {
             force_over_cap: false,
+            agents: None,
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: plan,
@@ -1376,6 +1521,7 @@ async fn a_file_missing_in_one_project_fails_the_whole_start() {
         .reviews
         .start(StartReview {
             force_over_cap: false,
+            agents: None,
             items: vec![(h.widget.id, 1), (h.gadget.id, 5)],
             profile: over("low"),
             guides: plan,
@@ -1483,6 +1629,7 @@ impl H {
             .reviews
             .start(StartReview {
                 force_over_cap: false,
+                agents: None,
                 items: vec![(self.widget.id, number)],
                 profile,
                 guides: GuidePlan::default(),
@@ -1569,6 +1716,7 @@ async fn the_review_profile_sets_effort_and_model_unless_the_start_overrides_the
             .reviews
             .start(StartReview {
                 force_over_cap: false,
+                agents: None,
                 items: vec![(h.widget.id, 4)],
                 profile: bad,
                 guides: GuidePlan::default(),

@@ -439,6 +439,8 @@ pub trait ReviewStore: Send + Sync {
     /// immutable and ignored. Returns whether the row existed.
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
     async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
+    /// Removes the row with `id`. Returns whether it existed.
+    async fn delete_review(&self, id: ReviewId) -> Result<bool, PortError>;
     /// Newest `queued_at` first (then id), at most `limit`; every state when `states` is
     /// empty.
     async fn list_reviews(

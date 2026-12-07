@@ -202,6 +202,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::FetchReviewGuides { .. } => "a review guide lookup",
         Effect::RememberGuide { .. } => "a review guide change",
         Effect::CancelReview { .. } => "a review cancel",
+        Effect::DeleteReviews { .. } => "a review delete",
         Effect::SaveDraft { .. } => "a draft save",
         Effect::PostReview { .. } => "a review post",
         Effect::PostReviews { .. } => "a bulk review post",
@@ -280,6 +281,7 @@ async fn execute(
         Effect::PostReviews { items, allow_stale } => {
             post_reviews(client, tx, items, allow_stale).await
         }
+        Effect::DeleteReviews { ids } => delete_reviews(client, ids).await,
         forge @ (Effect::FetchMilestoneItems { .. }
         | Effect::FetchViewItems { .. }
         | Effect::LoadMilestoneChoices { .. }
@@ -824,6 +826,19 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
 }
 
 /// The review effects of [`execute`].
+/// Deletes review runs one after another; a failure skips only that one.
+async fn delete_reviews(client: &Client, ids: Vec<String>) -> Msg {
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for id in ids {
+        match client.delete_review(&id).await {
+            Ok(run) => deleted.push(run),
+            Err(e) => failed.push((id, e.body())),
+        }
+    }
+    Msg::Done(Done::ReviewsDeleted { deleted, failed })
+}
+
 async fn execute_review(client: &Client, effect: Effect) -> Msg {
     match effect {
         Effect::StartReviews {
@@ -834,6 +849,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
             guides,
             force_over_cap,
             selection,
+            agents,
         } => {
             let requested_at = jiff::Timestamp::now();
             let request = StartReviewsRequest {
@@ -844,6 +860,7 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
                 guides,
                 force_over_cap,
                 selection,
+                agents,
                 ..StartReviewsRequest::default()
             };
             match client.start_reviews(&request).await {
