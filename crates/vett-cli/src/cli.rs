@@ -361,7 +361,7 @@ pub enum TaskCommand {
         project: Option<String>,
     },
     /// Set a task's status. `vett pr create` moves it to `in_review`, and the daemon moves it
-    /// to done once its pull request merged; this is for the rest (abandoning is `vett task
+    /// to `done` once its pull request merged; this is for the rest (abandoning is `vett task
     /// abandon`)
     Status {
         /// Task slug or id
