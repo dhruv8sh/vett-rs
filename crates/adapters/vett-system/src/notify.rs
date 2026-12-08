@@ -381,15 +381,20 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let proc_dir = PathBuf::from(format!("/proc/{}", pid.trim()));
+        let pid = pid.trim().to_owned();
         for _ in 0..100 {
-            // Killed and reaped: gone from /proc.
-            if !proc_dir.exists() {
+            // Killed and reaped: `ps` (Linux and macOS) no longer lists it.
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&out.stdout);
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("notify-send {} still runs after the timeout", pid.trim());
+        panic!("notify-send {pid} still runs after the timeout");
     }
 
     #[test]
