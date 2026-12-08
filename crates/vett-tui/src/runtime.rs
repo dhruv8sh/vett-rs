@@ -489,6 +489,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         launch,
         prompt,
         issue,
+        pr,
     } = effect
     else {
         return Msg::Failed {
@@ -511,6 +512,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         owned_paths: Vec::new(),
         priority: Some(priority),
         issue,
+        pr,
     };
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
         Ok(task) => Msg::Done(Done::TaskCreated {

@@ -368,6 +368,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         owned_paths: args.owns,
         priority: Some(args.priority.as_str().to_string()),
         issue: from_issue.map(|i| i.number),
+        pr: None,
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
     let launched = if args.launch {

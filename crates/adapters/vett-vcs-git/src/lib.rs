@@ -248,6 +248,37 @@ impl GitVcs {
             Ok("main".to_string())
         }
     }
+
+    async fn fetch_pr_specs(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        number: u64,
+        specs: &[&str],
+    ) -> Result<(), PortError> {
+        let remote = self.remote_for(root, repo).await?;
+        let mut args = vec!["fetch", "--quiet", "--no-tags", remote.as_str()];
+        args.extend_from_slice(specs);
+        let out = self.git_timeout(root, &args, FETCH_TIMEOUT).await?;
+        if out.success() {
+            return Ok(());
+        }
+        let stderr = out.stderr.trim();
+        let kind = if stderr.contains("couldn't find remote ref") {
+            PortErrorKind::NotFound
+        } else if stderr.contains("Could not resolve host")
+            || stderr.contains("unable to access")
+            || stderr.contains("Connection")
+        {
+            PortErrorKind::Unavailable
+        } else {
+            PortErrorKind::Internal
+        };
+        Err(PortError::new(
+            kind,
+            format!("git fetch of pull request #{number} failed: {stderr}"),
+        ))
+    }
 }
 
 #[async_trait]
@@ -516,41 +547,23 @@ impl Vcs for GitVcs {
         let base_ref_name = format!("refs/vett/review/{id}/base");
         let pr_spec = format!("+refs/pull/{number}/head:{head_ref}");
         let base_spec = format!("+{full_base}:{base_ref_name}");
-        let remote = self.remote_for(root, repo).await?;
-        let out = self
-            .git_timeout(
-                root,
-                &[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    &remote,
-                    &pr_spec,
-                    &base_spec,
-                ],
-                FETCH_TIMEOUT,
-            )
+        self.fetch_pr_specs(root, repo, number, &[&pr_spec, &base_spec])
             .await?;
-        if !out.success() {
-            let stderr = out.stderr.trim();
-            let kind = if stderr.contains("couldn't find remote ref") {
-                PortErrorKind::NotFound
-            } else if stderr.contains("Could not resolve host")
-                || stderr.contains("unable to access")
-                || stderr.contains("Connection")
-            {
-                PortErrorKind::Unavailable
-            } else {
-                PortErrorKind::Internal
-            };
-            return Err(PortError::new(
-                kind,
-                format!("git fetch of pull request #{number} failed: {stderr}"),
-            ));
-        }
         let head = self.resolve_commit(root, &head_ref).await?;
         let base = self.resolve_commit(root, &base_ref_name).await?;
         Ok(FetchedPr { head, base })
+    }
+
+    async fn fetch_pr_head(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<String, PortError> {
+        let head_ref = format!("refs/vett/pr/{number}/head");
+        let pr_spec = format!("+refs/pull/{number}/head:{head_ref}");
+        self.fetch_pr_specs(root, repo, number, &[&pr_spec]).await?;
+        self.resolve_commit(root, &head_ref).await
     }
 
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {

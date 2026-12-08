@@ -528,6 +528,13 @@ async fn fetch_pr_and_review_in_a_detached_worktree() {
 }
 
 #[tokio::test]
+async fn fetch_pr_head_resolves_pull_head_commit() {
+    let (_tmp, root, head) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    assert_eq!(vcs.fetch_pr_head(&root, &widget(), 1).await.unwrap(), head);
+}
+
+#[tokio::test]
 async fn fetch_pr_rejects_bad_bases_and_missing_pulls() {
     let (_tmp, root, _head) = repo_with_pull();
     let vcs = GitVcs::new("git");

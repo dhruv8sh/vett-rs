@@ -31,6 +31,8 @@ pub enum BaseMode {
     Auto,
     /// The branch typed in `base`.
     Typed,
+    /// Fetched PR head commit (`refs/pull/<pr>/head`).
+    PullRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct NewTaskForm {
     pub from: Option<String>,
     /// The issue the task is for (`owner/name`, number): context for the agent.
     pub issue: Option<(String, u64)>,
+    /// Pull request number when started from the PRs tab; fetches `refs/pull/<pr>/head`.
+    pub pr: Option<u64>,
 }
 
 impl NewTaskForm {
@@ -73,6 +77,7 @@ impl NewTaskForm {
             prompt: None,
             from: None,
             issue: None,
+            pr: None,
         }
     }
 
@@ -92,7 +97,7 @@ impl NewTaskForm {
         }
     }
 
-    /// `space` on the base: default → auto → typed → default.
+    /// `space` on the base: default → auto → typed → (PR head if from PR) → default.
     fn cycle_base(&mut self, now: Instant) -> Option<Effect> {
         match self.base_mode {
             BaseMode::Default => return Some(self.start_suggesting(now)),
@@ -102,7 +107,11 @@ impl NewTaskForm {
                 self.suggesting = None;
                 self.reason = None;
             }
-            BaseMode::Typed => {
+            BaseMode::Typed if self.pr.is_some() => {
+                self.base_mode = BaseMode::PullRequest;
+                self.base.clear();
+            }
+            BaseMode::Typed | BaseMode::PullRequest => {
                 self.base_mode = BaseMode::Default;
                 self.base.clear();
             }
@@ -162,9 +171,10 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
                     form.base_mode == BaseMode::Auto,
                 );
             }
-            let base = match form.base_mode {
-                BaseMode::Default => None,
-                BaseMode::Auto | BaseMode::Typed => some(&form.base),
+            let (base, pr) = match form.base_mode {
+                BaseMode::Default => (None, None),
+                BaseMode::PullRequest => (None, form.pr),
+                BaseMode::Auto | BaseMode::Typed => (some(&form.base), None),
             };
             return vec![Effect::CreateTask {
                 name: form.name.trim().to_string(),
@@ -174,6 +184,7 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
                 launch: form.launch,
                 prompt: form.prompt.clone(),
                 issue: form.issue.as_ref().map(|(_, number)| *number),
+                pr,
             }];
         }
         KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % FIELDS,
@@ -192,7 +203,9 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
             }
         }
         KeyCode::Char(c) if plain => {
-            if form.focus == 2 && form.base_mode == BaseMode::Default {
+            if form.focus == 2
+                && matches!(form.base_mode, BaseMode::Default | BaseMode::PullRequest)
+            {
                 form.base_mode = BaseMode::Typed;
             }
             if let Some(text) = text_mut(&mut form) {
@@ -307,6 +320,10 @@ fn base_line(form: &NewTaskForm, now: Instant) -> Line<'static> {
             if focused {
                 spans.push(Span::from("▏"));
             }
+        }
+        (BaseMode::PullRequest, _) => {
+            let n = form.pr.unwrap_or_default();
+            spans.push(Span::from(format!("PR #{n} head (fetches refs/pull/{n}/head)")).cyan());
         }
         (mode, _) => {
             if form.base.is_empty() && !focused {
@@ -468,6 +485,7 @@ mod tests {
                 launch: true,
                 prompt: None,
                 issue: None,
+                pr: None,
             }),
             "{fx:?}"
         );

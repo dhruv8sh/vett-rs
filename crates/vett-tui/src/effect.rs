@@ -120,6 +120,8 @@ pub enum Effect {
         prompt: Option<String>,
         /// The issue (of the project's repository) the task is for.
         issue: Option<u64>,
+        /// The pull request (of the project's repository) to fetch as base when `base` is unset.
+        pr: Option<u64>,
     },
     /// Set task `id`'s priority; answered with `Msg::Done(Done::TaskUpdated)` or
     /// `Msg::Failed`.

@@ -14,7 +14,7 @@ vett launcher list
 |---|---|---|---|
 | `claude` | Terminal window (`apps.terminal`) running `claude` | CLI argument (`-- <prompt>`) | Supported |
 | `codex` | Terminal window (`apps.terminal`) running `codex` | CLI argument (`-- <prompt>`) | Supported (`max` maps to `xhigh`) |
-| `vscode-claude` | VS Code (`apps.vscode`) + `anthropic.claude-code` (`vscode://anthropic.claude-code/open`) | Clipboard (with file fallback if headless) | Ignored with warning (managed by extension UI) |
+| `vscode-claude` | VS Code (`apps.vscode`) + `anthropic.claude-code` (`vscode://anthropic.claude-code/open`) | Deep link (`?prompt=…` passed on `code --open-url`; falls back to clipboard + file if > 8192 bytes) | Ignored with warning (managed by extension UI) |
 | `vscode-codex` | VS Code (`apps.vscode`) + `openai.chatgpt` (`vscode://openai.chatgpt/open`) | Clipboard (with file fallback if headless) | Ignored with warning (managed by extension UI) |
 
 If `apps.vscode` points to a VS Code fork (e.g. `cursor`, `code-insiders`, `codium`), the URI scheme adapts automatically (`cursor://`, `vscode-insiders://`, `vscodium://`).

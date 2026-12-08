@@ -318,7 +318,11 @@ impl PreparedLaunch {
                     cwd,
                     env,
                 } => {
-                    run_command(program, args, cwd, env)?;
+                    if let Some(warning) =
+                        run_command_with_timeout(program, args, cwd, env, RUN_COMMAND_TIMEOUT)?
+                    {
+                        warnings.push(warning);
+                    }
                 }
                 LaunchStep::DelayMs(ms) => {
                     if *ms > 0 {
@@ -402,39 +406,56 @@ fn spawn_detached(
     Ok(pid)
 }
 
-fn run_command(
+const RUN_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn run_command_with_timeout(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     env: &[(String, String)],
-) -> Result<(), LaunchError> {
+    timeout: std::time::Duration,
+) -> Result<Option<String>, LaunchError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| LaunchError::DependencyMissing {
+    let mut child = cmd.spawn().map_err(|e| LaunchError::DependencyMissing {
         message: format!("cannot start `{}`: {e}", program.display()),
         hint: None,
     })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(LaunchError::Io {
-            message: if stderr.is_empty() {
-                format!("`{}` exited with {}", program.display(), out.status)
-            } else {
-                format!("`{}` failed: {stderr}", program.display())
-            },
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|e| LaunchError::Io {
+            message: format!("cannot wait on `{}`: {e}", program.display()),
             hint: None,
-        });
+        })? {
+            Some(status) if status.success() => return Ok(None),
+            Some(status) => {
+                return Err(LaunchError::Io {
+                    message: format!("`{}` exited with {status}", program.display()),
+                    hint: None,
+                });
+            }
+            None if std::time::Instant::now() >= deadline => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(Some(format!(
+                    "`{}` did not exit within {}s; continuing launch",
+                    program.display(),
+                    timeout.as_secs()
+                )));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -485,5 +506,49 @@ mod tests {
         let err = reg.get("gamma").err().unwrap();
         let hint = err.hint().unwrap();
         assert!(hint.contains("alpha") && hint.contains("beta"), "{hint}");
+    }
+
+    #[test]
+    fn run_command_times_out_with_warning_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("slow.pid");
+        let slow = dir.path().join("slow-code");
+        std::fs::write(
+            &slow,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep 30\n",
+                pidfile.display().to_string().replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let warning = run_command_with_timeout(
+            &slow,
+            &[],
+            dir.path(),
+            &[],
+            std::time::Duration::from_millis(150),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        if let Ok(pid) = std::fs::read_to_string(&pidfile)
+            && !pid.trim().is_empty()
+        {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "hung for {elapsed:?}"
+        );
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("did not exit")),
+            "{warning:?}"
+        );
     }
 }

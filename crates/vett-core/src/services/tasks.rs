@@ -27,6 +27,9 @@ pub struct NewTask {
     /// The issue (of the project's repository) the task is for. It must exist; an empty
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
+    /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
+    /// seeds `base` when `base` is `None`.
+    pub pr: Option<u64>,
 }
 
 /// What a launched Claude Code session was started with. The prompt is deliberately not
@@ -123,19 +126,28 @@ impl TaskService {
             });
         }
         let now = self.clock.now();
+        let base = match (new.base, new.pr) {
+            (Some(b), _) => b,
+            (None, Some(number)) => {
+                self.vcs
+                    .fetch_pr_head(&project.root, project.require_repo()?, number)
+                    .await?
+            }
+            (None, None) => project.default_branch.clone(),
+        };
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
             project: project.id,
             name: new.name,
             branch: branch_for(&slug),
-            base: new.base.unwrap_or_else(|| project.default_branch.clone()),
+            base,
             worktree: self.worktree_root.join(&project.name).join(&slug),
             slug,
             kind: new.kind,
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: None,
+            pr_number: new.pr,
             issue: new.issue,
             priority: new.priority,
             created_at: now,

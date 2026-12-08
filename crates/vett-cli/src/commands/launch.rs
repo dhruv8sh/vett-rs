@@ -41,7 +41,7 @@ struct Launched<'a> {
     claude: Vec<String>,
     /// `@` references attached with `--file`.
     files: Vec<String>,
-    pid: u32,
+    pid: Option<u32>,
     /// Whether the daemon recorded the launch (`task.launched`).
     recorded: bool,
     warnings: Vec<String>,
@@ -127,7 +127,13 @@ pub async fn start(
         env,
     };
     let prepared = launcher.prepare(&input).map_err(|e| launch_error(&e))?;
-    ask(asks, mode, &task.slug, launcher.id(), &prepared.target)?;
+    ask(
+        asks,
+        effective_mode,
+        &task.slug,
+        launcher.id(),
+        &prepared.target,
+    )?;
 
     let outcome = execute_prepared(ctx, prepared).await?;
     for w in &outcome.warnings {
@@ -168,7 +174,7 @@ pub async fn start(
             commands: &outcome.commands,
             claude: outcome.agent_argv,
             files: attached.iter().map(|a| a.mention.clone()).collect(),
-            pid: outcome.pid.unwrap_or(0),
+            pid: outcome.pid,
             recorded: recorded.is_ok(),
             warnings,
         })

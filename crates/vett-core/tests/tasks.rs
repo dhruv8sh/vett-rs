@@ -64,6 +64,7 @@ fn new(project: ProjectId, name: &str) -> NewTask {
         owned_paths: vec!["src/login/**".into()],
         priority: vett_core::task::TaskPriority::Normal,
         issue: None,
+        pr: None,
     }
 }
 
@@ -654,4 +655,20 @@ async fn the_issue_context_has_its_title_labels_body_and_comments() {
 
     let plain = h.tasks.create(new(h.widget, "no issue")).await.unwrap();
     assert_eq!(h.tasks.issue_context(&plain).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_task_from_pr_fetches_pr_head_and_records_pr_number() {
+    let h = harness().await;
+    h.vcs.set_pr_head("/src/widget", 7, "fork-pr-head-sha");
+    let task = h
+        .tasks
+        .create(NewTask {
+            pr: Some(7),
+            ..new(h.widget, "Fix fork PR")
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.base, "fork-pr-head-sha");
+    assert_eq!(task.pr_number, Some(7));
 }

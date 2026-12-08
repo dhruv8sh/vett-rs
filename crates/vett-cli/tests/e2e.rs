@@ -2684,6 +2684,7 @@ fn task_launch_via_codex_and_vscode_codex() {
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["launcher"], "vscode-codex");
     assert_eq!(launched["mode"], "default");
+    assert_eq!(launched["pid"], serde_json::Value::Null);
     assert_eq!(launched["target"], "vscode (openai.chatgpt)");
     assert_eq!(recorded_argv(&code_record), ["add-codex", &worktree]);
     assert_eq!(recorded_argv(&url_record), ["vscode://openai.chatgpt/open"]);

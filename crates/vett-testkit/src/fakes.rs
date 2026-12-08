@@ -1624,6 +1624,28 @@ impl Vcs for FakeVcs {
         result
     }
 
+    async fn fetch_pr_head(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        number: u64,
+    ) -> Result<String, PortError> {
+        self.git_begin();
+        let result = self
+            .fetch_pr_inner(root, number, "HEAD")
+            .await
+            .map(|f| f.head);
+        if let Ok(head) = &result {
+            let mut branches = self.branches.lock().unwrap();
+            let list = branches.entry(root.to_path_buf()).or_default();
+            if !list.iter().any(|b| b == head) {
+                list.push(head.clone());
+            }
+        }
+        self.git_end();
+        result
+    }
+
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {
         if !prefix.starts_with("refs/vett/") {
             return Err(PortError::new(

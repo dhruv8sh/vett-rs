@@ -1298,6 +1298,7 @@ mod tests {
                 launch: true,
                 prompt: Some(prompt.into()),
                 issue: Some(1613),
+                pr: None,
             }),
             "{fx:?}"
         );
