@@ -46,19 +46,39 @@ pub fn copy(text: &str) -> Result<(), ClipboardError> {
     copy_with(text, &program, args)
 }
 
+/// Runs `spawn`, retrying briefly on ETXTBSY ("Text file busy").
+///
+/// A freshly written executable can be briefly unexecutable while another
+/// thread's fork still holds an inherited write fd to it (before its exec
+/// closes it). The window is tiny, so a few short retries resolve it.
+fn spawn_retrying_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Copies `text` using an explicit clipboard `program` and `args`.
 pub fn copy_with(text: &str, program: &Path, args: &[&str]) -> Result<(), ClipboardError> {
     let name = program.display().to_string();
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| ClipboardError::Spawn {
-            program: name.clone(),
-            message: e.to_string(),
-        })?;
+    let mut child = spawn_retrying_busy(|| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    })
+    .map_err(|e| ClipboardError::Spawn {
+        program: name.clone(),
+        message: e.to_string(),
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(text.as_bytes())
@@ -144,6 +164,23 @@ mod tests {
             ))
         );
         assert_eq!(clipboard_command(false, false, |_| None), None);
+    }
+
+    #[test]
+    fn spawn_retries_text_file_busy_then_succeeds() {
+        let mut calls = 0;
+        let got = spawn_retrying_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(got.unwrap(), 3);
+
+        let err = spawn_retrying_busy::<()>(|| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
