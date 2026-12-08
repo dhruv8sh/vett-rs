@@ -906,11 +906,12 @@ impl Forge for FakeForge {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<String>, PortError> {
         let mut data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
+        let mut labels = Vec::new();
         for item in data
             .items
             .iter_mut()
@@ -922,6 +923,7 @@ impl Forge for FakeForge {
                     item.labels.push(add.clone());
                 }
             }
+            labels.clone_from(&item.labels);
         }
         data.edits.push(ForgeEdit::Labels {
             repo: repo.clone(),
@@ -929,7 +931,7 @@ impl Forge for FakeForge {
             number,
             edit: edit.clone(),
         });
-        Ok(())
+        Ok(labels)
     }
 
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {

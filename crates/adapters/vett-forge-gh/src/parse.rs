@@ -674,6 +674,17 @@ pub fn parse_labels(repo: &RepoSlug, json: &str) -> Result<Vec<Label>, PortError
         .collect())
 }
 
+#[derive(Deserialize)]
+struct GhItemLabels {
+    labels: Vec<GhLabel>,
+}
+
+/// Output of `gh issue|pr view N --json labels`: the item's label names.
+pub fn parse_item_labels(json: &str) -> Result<Vec<String>, PortError> {
+    let raw: GhItemLabels = decode(json)?;
+    Ok(label_names(raw.labels))
+}
+
 /// Maps a failed `gh` run's stderr to a `PortError`. Matching is case-insensitive.
 pub fn classify_failure(stderr: &str) -> PortError {
     let text = stderr.trim();

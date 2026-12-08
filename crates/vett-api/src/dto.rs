@@ -1527,6 +1527,9 @@ pub enum ItemChangeDto {
     Labels {
         add: Vec<String>,
         remove: Vec<String>,
+        /// The item's labels after the change.
+        #[serde(default)]
+        labels: Vec<String>,
     },
     Draft {
         draft: bool,

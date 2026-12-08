@@ -2545,6 +2545,7 @@ mod milestones_and_labels {
         assert_eq!(body["change"], "labels");
         assert_eq!(body["add"], json!(["bug"]));
         assert_eq!(body["remove"], json!(["wip"]));
+        assert_eq!(body["labels"], json!(["bug"]));
         assert_eq!(h.forge.items()[0].labels, ["bug"]);
         let (status, body) = call(
             &h.app,
