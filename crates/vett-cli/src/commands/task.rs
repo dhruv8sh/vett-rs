@@ -60,22 +60,34 @@ async fn sync(ctx: &Ctx, project: Option<String>) -> CmdResult {
     Ok(())
 }
 
+/// `vett task list`: of the projects named (every project when none).
+async fn list(ctx: &Ctx, project: &[String], sort: TaskSortArg) -> CmdResult {
+    let projects = super::find_projects(ctx, project).await?;
+    let project = match projects.as_slice() {
+        [one] => Some(one.id.clone()),
+        _ => None,
+    };
+    let mut tasks: Vec<TaskDto> = ctx
+        .client
+        .get_query(routes::TASKS, &TaskQuery { project })
+        .await?;
+    if !projects.is_empty() {
+        tasks.retain(|t| projects.iter().any(|p| p.id == t.project_id));
+    }
+    if sort == TaskSortArg::Priority {
+        output::sort_tasks_by_priority(&mut tasks);
+    }
+    output::tasks(ctx.json, &tasks);
+    Ok(())
+}
+
 pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
     match command {
         TaskCommand::New(args) if args.launch_opts.selection.dry_run_selection => {
             new_dry_run(ctx, &args).await?;
         }
         TaskCommand::New(args) => new(ctx, args).await?,
-        TaskCommand::List { project, sort } => {
-            let mut tasks: Vec<TaskDto> = ctx
-                .client
-                .get_query(routes::TASKS, &TaskQuery { project })
-                .await?;
-            if sort == TaskSortArg::Priority {
-                output::sort_tasks_by_priority(&mut tasks);
-            }
-            output::tasks(ctx.json, &tasks);
-        }
+        TaskCommand::List { project, sort } => list(ctx, &project, sort).await?,
         TaskCommand::Priority {
             task,
             priority,
@@ -321,6 +333,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
             "--issue needs --base auto",
         ));
     }
+    let from_issue = args.from_issue.as_deref().map(own_issue).transpose()?;
     let here = match args.project {
         Some(_) => None,
         None => Some(cwd()?.display().to_string()),
@@ -328,6 +341,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     let mut suggestion = None;
     if auto {
         let issue = args.issue.as_deref().map(parse_issue).transpose()?;
+        let issue = issue.or_else(|| from_issue.clone());
         let suggested = ctx
             .client
             .suggest_base(&SuggestBaseReq {
@@ -346,16 +360,17 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     }
     let launch_project = args.project.clone();
     let req = CreateTaskReq {
-        name: args.name,
+        name: args.name.unwrap_or_default(),
         cwd: here,
         project: args.project,
         kind: Some(args.kind.as_str().to_string()),
         base: args.base,
         owned_paths: args.owns,
         priority: Some(args.priority.as_str().to_string()),
+        issue: from_issue.map(|i| i.number),
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
-    if args.launch {
+    let launched = if args.launch {
         if !ctx.json {
             out!(
                 "Created task {} in {} on branch {} (from {})",
@@ -365,26 +380,26 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
                 task.base
             );
         }
-        return super::launch::run_with(
-            ctx,
-            &task,
-            launch_project,
-            args.launch_opts,
-            suggestion.as_ref(),
-        )
-        .await;
-    }
+        super::launch::start(ctx, &task, launch_project, args.launch_opts).await?
+    } else {
+        None
+    };
     if ctx.json {
         let mut doc = serde_json::to_value(&task)
             .map_err(|e| ErrorBody::internal(format!("serializing the task: {e}")))?;
-        if let (Some(s), Some(obj)) = (&suggestion, doc.as_object_mut()) {
-            obj.insert(
-                "suggested_base".to_string(),
-                serde_json::to_value(s).unwrap_or_default(),
-            );
+        if let Some(obj) = doc.as_object_mut() {
+            if let Some(s) = &suggestion {
+                obj.insert(
+                    "suggested_base".to_string(),
+                    serde_json::to_value(s).unwrap_or_default(),
+                );
+            }
+            if let Some(l) = launched {
+                obj.insert("launch".to_string(), l);
+            }
         }
         output::print_json(&doc);
-    } else {
+    } else if !args.launch {
         out!(
             "Created task {} in {} on branch {} (from {})",
             task.slug,
@@ -395,6 +410,17 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
+}
+
+/// `--from-issue`: `N` or `#N`, an issue of the project's own repository.
+fn own_issue(raw: &str) -> Result<IssueRef, ErrorBody> {
+    match parse_issue(raw) {
+        Ok(i) if i.repo.is_empty() => Ok(i),
+        _ => Err(ErrorBody::new(
+            ErrorCode::Usage,
+            format!("--from-issue `{raw}`: use N or #N (an issue of the project's repository)"),
+        )),
+    }
 }
 
 /// `owner/repo#N`, or `N` (`#N`) for the project's own repository.

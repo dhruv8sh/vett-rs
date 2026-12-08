@@ -156,9 +156,9 @@ pub struct CostArgs {
     /// From when: today (local midnight), 24h, 7d, 30d, or a date like 2026-11-01
     #[arg(long, default_value = "today", value_name = "WHEN")]
     pub since: String,
-    /// Only this project (name, id, root or owner/repo)
-    #[arg(long)]
-    pub project: Option<String>,
+    /// Only this project (name, id, root or owner/repo); repeatable
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Vec<String>,
     /// Group the totals by
     #[arg(long, value_enum, default_value_t = CostByArg::Action)]
     pub by: CostByArg,
@@ -289,9 +289,9 @@ pub struct ListArgs {
     /// Only the project containing the current directory
     #[arg(long, conflicts_with = "project")]
     pub current: bool,
-    /// Only this project (name, id, root or owner/name); milestones and labels only
+    /// Only this project (name, id, root or owner/name); repeatable
     #[arg(long, value_name = "PROJECT")]
-    pub project: Option<String>,
+    pub project: Vec<String>,
     /// Maximum number of items
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=500))]
     pub limit: u32,
@@ -312,8 +312,11 @@ pub enum WorktreeCommand {
         #[arg(long)]
         idle: bool,
         /// Only the project containing the current directory
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         current: bool,
+        /// Only this project (name, id, root or owner/name); repeatable
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
     },
     /// Open a terminal with your shell in a worktree
     Open {
@@ -351,9 +354,9 @@ pub enum TaskCommand {
     New(TaskNewArgs),
     /// List tasks, most urgent first, then most recently updated
     List {
-        /// Only this project (name or id)
-        #[arg(long)]
-        project: Option<String>,
+        /// Only this project (name, id, root or owner/name); repeatable
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
         /// Order: by priority (then most recently updated), or oldest first
         #[arg(long, value_enum, default_value_t = TaskSortArg::Priority)]
         sort: TaskSortArg,
@@ -431,8 +434,13 @@ pub enum TaskCommand {
 
 #[derive(Debug, Args)]
 pub struct TaskNewArgs {
-    /// What the task is, e.g. "Fix login"
-    pub name: String,
+    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title)
+    #[arg(required_unless_present = "from_issue")]
+    pub name: Option<String>,
+    /// The issue of the project's repository the task is for, `N` or `#N`: the pull request
+    /// closes it, and its sessions start with its title, labels, body and comments
+    #[arg(long, value_name = "N")]
+    pub from_issue: Option<String>,
     /// Project name or id (default: the project containing the current directory)
     #[arg(long)]
     pub project: Option<String>,
@@ -674,7 +682,7 @@ mod tests {
         else {
             panic!("expected task new")
         };
-        assert_eq!(args.name, "Fix login");
+        assert_eq!(args.name.as_deref(), Some("Fix login"));
         assert_eq!(args.owns, vec!["src/**", "Cargo.toml"]);
         assert!(matches!(args.kind, super::TaskKindArg::Review));
     }
@@ -787,9 +795,9 @@ refused, ambiguous, error.";
 pub enum ReviewCommand {
     /// List pull requests that ask for your review
     Requests {
-        /// Only this project (name, id, root path or owner/repo)
-        #[arg(long)]
-        project: Option<String>,
+        /// Only this project (name, id, root path or owner/repo); repeatable
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
     },
     /// Start agent reviews of pull requests (each one produces a draft you can edit and post)
     Start(ReviewStartArgs),
@@ -801,9 +809,9 @@ pub enum ReviewCommand {
         /// Maximum number of reviews
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
         limit: u32,
-        /// Only this project (name, id, root path or owner/repo)
-        #[arg(long)]
-        project: Option<String>,
+        /// Only this project (name, id, root path or owner/repo); repeatable
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
     },
     /// Show a review and its draft
     Show {
@@ -1186,9 +1194,9 @@ pub struct LabelListArgs {
     /// Only the project containing the current directory
     #[arg(long, conflicts_with = "project")]
     pub current: bool,
-    /// Only this project (name, id, root or owner/name)
+    /// Only this project (name, id, root or owner/name); repeatable
     #[arg(long, value_name = "PROJECT")]
-    pub project: Option<String>,
+    pub project: Vec<String>,
 }
 
 #[cfg(test)]

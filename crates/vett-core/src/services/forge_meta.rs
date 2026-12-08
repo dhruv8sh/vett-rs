@@ -25,21 +25,19 @@ use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 pub enum ItemChange {
     /// The item is now in `milestone` (`None`: in none).
     Milestone(Option<String>),
-    Labels(LabelEdit),
+    /// The labels added and removed, and the item's `labels` after the change.
+    Labels {
+        edit: LabelEdit,
+        labels: Vec<String>,
+    },
     /// The pull request is now a draft (`true`) or ready for review (`false`).
     Draft(bool),
     /// The issue is now a sub-issue of issue `N` (`None`: of none).
     Parent(Option<u64>),
     /// The issue is now blocked by issue `by` (`blocked`), or no longer.
-    BlockedBy {
-        by: u64,
-        blocked: bool,
-    },
+    BlockedBy { by: u64, blocked: bool },
     /// The item now has Status `status` on board `board` (its title).
-    Status {
-        board: String,
-        status: String,
-    },
+    Status { board: String, status: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,12 +245,12 @@ impl ForgeMetaService {
                 hint: Some("vett never creates labels; pick an existing one".to_string()),
             });
         }
-        self.forge.edit_labels(repo, kind, number, &edit).await?;
+        let labels = self.forge.edit_labels(repo, kind, number, &edit).await?;
         let update = ItemUpdate {
             repo: repo.clone(),
             kind,
             number,
-            change: ItemChange::Labels(edit),
+            change: ItemChange::Labels { edit, labels },
         };
         self.emit(&project, &update).await?;
         Ok(update)
@@ -405,7 +403,7 @@ impl ForgeMetaService {
         });
         match &update.change {
             ItemChange::Milestone(m) => payload["milestone"] = json!(m),
-            ItemChange::Labels(edit) => {
+            ItemChange::Labels { edit, .. } => {
                 payload["add"] = json!(edit.add);
                 payload["remove"] = json!(edit.remove);
             }

@@ -16,8 +16,8 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -163,6 +163,12 @@ pub trait Forge: Send + Sync {
     /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
     /// when it does not exist, `Invalid` when it is a pull request.
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError>;
+    /// The comments of issue `number` of `repo`, oldest first.
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError>;
     /// Every milestone of `repo`, open and closed.
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
     /// The issues (not pull requests; any state) in milestone `number` of `repo`.
@@ -186,6 +192,14 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// How many review threads of pull requests `numbers` of `repo` are neither resolved
+    /// nor outdated, fetched in batches (never one request per pull request). Numbers that
+    /// are not pull requests may be absent.
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
@@ -204,14 +218,15 @@ pub trait Forge: Send + Sync {
         number: u64,
         draft: bool,
     ) -> Result<(), PortError>;
-    /// Adds and removes existing labels of item `number`. Never creates a label.
+    /// Adds and removes existing labels of item `number`, and answers its labels after the
+    /// change. Never creates a label.
     async fn edit_labels(
         &self,
         repo: &RepoSlug,
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError>;
+    ) -> Result<Vec<String>, PortError>;
     /// Creates label `label` in `repo` and returns it as GitHub stored it.
     async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError>;
     /// Makes issue `child` a sub-issue of issue `parent` (replacing any parent it had), or

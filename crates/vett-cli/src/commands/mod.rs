@@ -22,7 +22,7 @@ mod tui;
 mod worktree;
 
 pub use selection_args::SelectionArgs;
-use vett_api::ErrorBody;
+use vett_api::{ErrorBody, ErrorCode, ProjectDto, routes};
 
 use crate::cli::Command;
 use crate::ctx::Ctx;
@@ -74,6 +74,49 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
 /// A review guide's size for people.
 pub fn guide_size(bytes: u64) -> String {
     review_guide::size(bytes)
+}
+
+/// The registered projects `selectors` name, each once and in the order named: by name, id,
+/// root path (a relative one like `.` too) or `owner/name` (any case). One unknown selector is
+/// an error (exit 3).
+pub async fn find_projects(ctx: &Ctx, selectors: &[String]) -> Result<Vec<ProjectDto>, ErrorBody> {
+    if selectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registered: Vec<ProjectDto> = ctx.client.get(routes::PROJECTS).await?;
+    let mut found: Vec<ProjectDto> = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let path = std::fs::canonicalize(selector)
+            .ok()
+            .map(|p| p.display().to_string());
+        let project = registered
+            .iter()
+            .find(|p| {
+                [&p.name, &p.id, &p.root].contains(&selector)
+                    || (!p.repo.is_empty() && p.repo.eq_ignore_ascii_case(selector))
+                    || path.as_ref() == Some(&p.root)
+            })
+            .ok_or_else(|| {
+                ErrorBody::new(ErrorCode::NotFound, format!("no project `{selector}`"))
+                    .with_hint("see the registered projects with `vett project list`")
+            })?;
+        if !found.iter().any(|p| p.id == project.id) {
+            found.push(project.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// The ids of `projects`, comma-separated as the daemon's `projects` filters take them; `None`
+/// for none (no filter).
+pub fn project_ids(projects: &[ProjectDto]) -> Option<String> {
+    (!projects.is_empty()).then(|| {
+        projects
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 pub fn cwd() -> Result<std::path::PathBuf, ErrorBody> {

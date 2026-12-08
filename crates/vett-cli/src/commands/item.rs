@@ -54,7 +54,7 @@ fn report(ctx: &Ctx, update: &ItemUpdateDto) {
         ItemChangeDto::Draft { draft: false } => "is ready for review".to_string(),
         ItemChangeDto::Milestone { milestone: Some(m) } => format!("is in milestone {m}"),
         ItemChangeDto::Milestone { milestone: None } => "is in no milestone".to_string(),
-        ItemChangeDto::Labels { add, remove } => {
+        ItemChangeDto::Labels { add, remove, .. } => {
             let parts: Vec<String> = add
                 .iter()
                 .map(|l| format!("+{l}"))

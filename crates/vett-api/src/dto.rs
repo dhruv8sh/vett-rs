@@ -156,6 +156,10 @@ pub struct PullRequestDto {
     /// Rollup of CI checks on the PR head; `null` when none or unknown.
     #[serde(default)]
     pub ci_status: Option<CiStatusDto>,
+    /// Review threads neither resolved nor outdated; `null` when not fetched (only your own
+    /// pull requests, `vett list my-prs`, are asked).
+    #[serde(default)]
+    pub unresolved_threads: Option<u32>,
 }
 
 /// A pull request's overall review status.
@@ -413,6 +417,9 @@ pub struct ScopeParams {
     pub scope: ScopeParam,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Comma-separated project selectors, instead of `scope` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// Query for `GET /v1/events` (server-sent events). Where the stream starts, first match wins:
@@ -453,6 +460,9 @@ pub struct TaskDto {
     /// The pull request vett opened for the branch (absent from older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// The issue of the project's repository the task is for (`task new --from-issue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     /// `urgent`, `high`, `normal` or `low` (`normal` from older daemons).
     #[serde(default = "normal")]
     pub priority: String,
@@ -531,6 +541,11 @@ pub struct CreateTaskReq {
     /// One of [`PRIORITIES`]; default `normal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// The issue (of the project's repository) the task is for; it must exist. An empty
+    /// `name` then means the issue's title. Its pull request closes the issue, and its
+    /// sessions start with the issue's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
 }
 
 /// An issue a task is started from.
@@ -636,6 +651,13 @@ pub struct TaskLaunchPlanDto {
     /// the daemon; the `@` mentions of the prompt are not among them.
     #[serde(default)]
     pub context: Vec<String>,
+    /// The task's issue (title, labels, body, comments) to put at the start of the prompt;
+    /// `None` when the task has no issue or it could not be read (then see `warnings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// What the plan had to leave out, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1424,6 +1446,9 @@ pub struct ForgeMetaParams {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Comma-separated project selectors, after `repo` and `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// A table view of a GitHub Projects board.
@@ -1527,6 +1552,9 @@ pub enum ItemChangeDto {
     Labels {
         add: Vec<String>,
         remove: Vec<String>,
+        /// The item's labels after the change.
+        #[serde(default)]
+        labels: Vec<String>,
     },
     Draft {
         draft: bool,
@@ -1601,6 +1629,7 @@ pub const SETTING_SECTIONS: &[&str] = &[
     "reviews",
     "notifications",
     "cost",
+    "ui",
 ];
 /// Where a setting's value came from, as [`SettingDto::source`] spells it.
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
@@ -1935,9 +1964,23 @@ pub struct CostParams {
     /// Only this project (name, id, root or `owner/name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Comma-separated project selectors, instead of `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
     /// One of [`COST_GROUPS`] (default `action`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+}
+
+/// Query of `GET /v1/costs/summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CostSummaryParams {
+    /// Only this project (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Comma-separated project selectors, instead of `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// A cost total: of one group, or of everything (`key` = `total`).

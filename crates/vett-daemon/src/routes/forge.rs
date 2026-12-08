@@ -16,7 +16,7 @@ use vett_core::project::{Project, RepoSlug};
 use vett_core::services::forge_query::Scope;
 
 use super::reviews::find_project;
-use super::{not_a_project, resolve_scope};
+use super::{not_a_project, resolve_scope, resolve_scope_in, selected_projects};
 use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
@@ -34,19 +34,8 @@ fn query(p: &ListParams) -> ListQuery {
 }
 
 async fn prs_scope(s: &AppState, p: &ListParams) -> Result<Scope, ApiError> {
-    if let Some(list) = p.projects.as_deref() {
-        let selectors: Vec<&str> = list
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect();
-        if !selectors.is_empty() {
-            let mut projects = Vec::with_capacity(selectors.len());
-            for sel in selectors {
-                projects.push(find_project(s, sel).await?);
-            }
-            return Ok(Scope::Projects(projects));
-        }
+    if let Some(projects) = selected_projects(s, p.projects.as_deref()).await? {
+        return Ok(Scope::Projects(projects));
     }
     match resolve_scope(s, p.scope, p.cwd.as_deref()).await? {
         Scope::Project(project) => {
@@ -115,18 +104,19 @@ pub async fn issues(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<ListParams>,
 ) -> Result<Json<ListDto<IssueDto>>, ApiError> {
-    let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
+    let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     let listing = s.forge_query.list_issues(scope, query(&p)).await?;
     Ok(Json(convert::listing(listing, convert::issue)))
 }
 
-/// The scope of a milestones or labels query: `repo`, else `project`, else `scope`/`cwd`.
+/// The scope of a milestones or labels query: `repo`, else `project`, else `projects`, else
+/// `scope`/`cwd`.
 async fn meta_scope(s: &AppState, p: &ForgeMetaParams) -> Result<Scope, ApiError> {
     match (&p.repo, &p.project) {
         (Some(_), Some(_)) => Err(ApiError::usage("give `repo` or `project`, not both")),
         (Some(repo), None) => Ok(Scope::Project(registered(s, &parse_repo(repo)?).await?)),
         (None, Some(selector)) => Ok(Scope::Project(find_project(s, selector).await?)),
-        (None, None) => resolve_scope(s, p.scope, p.cwd.as_deref()).await,
+        (None, None) => resolve_scope_in(s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await,
     }
 }
 

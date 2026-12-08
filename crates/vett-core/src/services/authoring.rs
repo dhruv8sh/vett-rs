@@ -290,8 +290,10 @@ impl AuthoringService {
         let repo = project.require_repo()?.clone();
         let base = options.base.clone().unwrap_or_else(|| task.base.clone());
         let cmp = self.ahead(&task, &project, &base).await?;
-        let number =
-            authoring::linked_issue(&task.name).or_else(|| authoring::linked_issue(&task.slug));
+        let number = task
+            .issue
+            .or_else(|| authoring::linked_issue(&task.name))
+            .or_else(|| authoring::linked_issue(&task.slug));
         let issue = match number {
             Some(n) => self
                 .forge

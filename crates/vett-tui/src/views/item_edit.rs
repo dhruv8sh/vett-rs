@@ -231,7 +231,7 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
         ItemChangeDto::Draft { draft } => {
             if *draft { "draft" } else { "ready for review" }.to_string()
         }
-        ItemChangeDto::Labels { add, remove } => {
+        ItemChangeDto::Labels { add, remove, .. } => {
             let parts: Vec<String> = add
                 .iter()
                 .map(|l| format!("+{l}"))
@@ -267,7 +267,6 @@ mod tests {
         let mut app = app();
         update(&mut app, key('3'));
         update(&mut app, Msg::Loaded(Loaded::MyPrs(my_prs())));
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
         app
     }
 
@@ -459,6 +458,7 @@ mod tests {
                 change: ItemChangeDto::Labels {
                     add: vec!["wip".into()],
                     remove: vec![],
+                    labels: vec!["wip".into()],
                 },
             }))),
         );

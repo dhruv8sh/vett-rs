@@ -222,6 +222,44 @@ pub fn review_status_spans(status: Option<&ReviewStatusDto>) -> Vec<Span<'static
     spans
 }
 
+/// What a pull request of yours waits on you for: red `✘ alice` (`✘ alice +1` for more)
+/// for reviewers whose latest verdict requests changes, then cyan `✎ N` for review threads
+/// neither resolved nor outdated. Empty when there is nothing to act on: approvals, pending
+/// requests, superseded or dismissed reviews and resolved threads are left out.
+pub fn needs_action_spans(
+    status: Option<&ReviewStatusDto>,
+    unresolved_threads: Option<u32>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let changes = status.map_or(&[][..], |s| s.changes_requested_by.as_slice());
+    if let Some((first, rest)) = changes.split_first() {
+        let more = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" +{}", rest.len())
+        };
+        spans.push(Span::raw(format!("✘ {first}{more}")).red());
+    }
+    if let Some(n) = unresolved_threads.filter(|n| *n > 0) {
+        if !spans.is_empty() {
+            spans.push(Span::raw(", "));
+        }
+        spans.push(Span::raw(format!("✎ {n}")).cyan());
+    }
+    spans
+}
+
+/// [`needs_action_spans`] as plain text, for the filter.
+pub fn needs_action_text(
+    status: Option<&ReviewStatusDto>,
+    unresolved_threads: Option<u32>,
+) -> String {
+    needs_action_spans(status, unresolved_threads)
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
+}
+
 /// [`review_status_spans`] as plain text, for the filter.
 pub fn review_status_text(status: Option<&ReviewStatusDto>) -> String {
     review_status_spans(status)

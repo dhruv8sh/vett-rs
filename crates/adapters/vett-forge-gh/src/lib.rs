@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
+    LabelEdit, LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
     StateFilter,
 };
 use vett_core::ports::Forge;
@@ -196,6 +196,15 @@ impl Forge for GhForge {
         parse::parse_issue(repo, &json)
     }
 
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError> {
+        let json = self.gh(args::issue_comments_args(repo, number)).await?;
+        parse::parse_issue_comments(&json)
+    }
+
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
         let json = self.gh(args::milestones_args(repo)).await?;
         parse::parse_milestones(repo, &json)
@@ -234,6 +243,19 @@ impl Forge for GhForge {
         Ok(found)
     }
 
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self.gh_read(args::review_threads_args(repo, batch)).await?;
+            found.extend(parse::parse_unresolved_threads(&json)?);
+        }
+        Ok(found)
+    }
+
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
         let json = self.gh(args::labels_args(repo)).await?;
         parse::parse_labels(repo, &json)
@@ -268,7 +290,7 @@ impl Forge for GhForge {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<String>, PortError> {
         if let Some(name) = edit
             .add
             .iter()
@@ -283,7 +305,9 @@ impl Forge for GhForge {
         }
         self.gh(args::edit_labels_args(repo, kind, number, edit))
             .await?;
-        Ok(())
+        // `gh issue|pr edit` prints only the URL: read the labels the edit left.
+        let json = self.gh(args::item_labels_args(repo, kind, number)).await?;
+        parse::parse_item_labels(&json)
     }
 
     async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError> {

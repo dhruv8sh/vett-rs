@@ -2545,6 +2545,7 @@ mod milestones_and_labels {
         assert_eq!(body["change"], "labels");
         assert_eq!(body["add"], json!(["bug"]));
         assert_eq!(body["remove"], json!(["wip"]));
+        assert_eq!(body["labels"], json!(["bug"]));
         assert_eq!(h.forge.items()[0].labels, ["bug"]);
         let (status, body) = call(
             &h.app,
@@ -4439,4 +4440,222 @@ async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
     // 21 requests over a limit of 20: the repository is truncated.
     let cut = requests_stream_text(&h, "limit=20").await;
     assert!(cut.contains("\"has_more\":true"), "{cut}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
+    let h = harness();
+    let mut ids = Vec::new();
+    for name in ["widget", "gadget", "extra"] {
+        let root = format!("/src/{name}");
+        let project = h.register(&root, &format!("acme/{name}")).await;
+        ids.push(project["id"].as_str().unwrap().to_string());
+        h.vcs
+            .set_worktrees(&root, vec![worktree(&root, Some("main"))]);
+        h.forge.add_issue(vett_testkit::builders::issue(
+            &format!("acme/{name}"),
+            1,
+            &[],
+            ItemState::Open,
+            "2026-11-20T00:00:00Z",
+        ));
+        h.forge.add_milestone(vett_testkit::builders::milestone(
+            &format!("acme/{name}"),
+            1,
+            "v1",
+        ));
+        let usage = vett_core::cost::AgentUsage {
+            model: Some("opus".into()),
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_micros: 1_000_000,
+        };
+        h.state
+            .costs
+            .record(
+                Some(ids.last().unwrap().parse().unwrap()),
+                vett_core::settings::AgentClass::Review,
+                "r",
+                &usage,
+            )
+            .await
+            .unwrap();
+    }
+    let repos = |body: &Value| -> Vec<String> {
+        let mut repos: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["repo"].as_str().unwrap_or_default().to_string())
+            .collect();
+        repos.sort();
+        repos
+    };
+    let one = ids[0].clone();
+    let two = format!("{},{}", ids[0], ids[1]);
+    for (filter, want, usd) in [
+        (one.as_str(), vec!["acme/widget"], 1.0),
+        (two.as_str(), vec!["acme/gadget", "acme/widget"], 2.0),
+    ] {
+        for uri in ["/v1/forge/issues", "/v1/forge/milestones"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(repos(&body), want, "{uri}: {body}");
+        }
+        for uri in ["/v1/worktrees", "/v1/worktrees/map"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(
+                body["items"].as_array().unwrap().len(),
+                want.len(),
+                "{uri}: {body}"
+            );
+        }
+        let (status, body) =
+            call(&h.app, "GET", &format!("/v1/costs?projects={filter}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"]["cost_usd"], json!(usd), "{body}");
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("/v1/costs/summary?projects={filter}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["today_total"]["cost_usd"], json!(usd), "{body}");
+    }
+    // Names and `owner/name` work too, and no filter means every project.
+    let (_, body) = call(
+        &h.app,
+        "GET",
+        "/v1/forge/issues?projects=widget,acme%2Fgadget",
+        None,
+    )
+    .await;
+    assert_eq!(repos(&body), ["acme/gadget", "acme/widget"], "{body}");
+    let (_, body) = call(&h.app, "GET", "/v1/costs", None).await;
+    assert_eq!(body["total"]["cost_usd"], json!(3.0), "{body}");
+    // An unknown project is not found, wherever it is given.
+    for uri in [
+        "/v1/forge/issues",
+        "/v1/forge/milestones",
+        "/v1/worktrees",
+        "/v1/worktrees/map",
+        "/v1/costs",
+        "/v1/costs/summary",
+    ] {
+        let (status, body) =
+            call(&h.app, "GET", &format!("{uri}?projects=widget,nope"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_from_an_issue_carries_it_into_its_launch_plan() {
+    let h = harness();
+    launchable(&h).await;
+    let mut issue = vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    );
+    issue.title = "Login fails on Safari".into();
+    issue.body = "Steps: open the page.".into();
+    h.forge.add_item(issue);
+    h.forge.add_issue_comment(
+        "acme/widget",
+        42,
+        vett_core::forge::IssueComment {
+            author: "maria".into(),
+            body: "Also on iOS.".into(),
+        },
+    );
+
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["slug"], "login-fails-on-safari");
+    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["issue"], 42);
+
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/login-fails-on-safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let text = plan["issue"].as_str().unwrap();
+    assert!(text.contains("Login fails on Safari"), "{text}");
+    assert!(text.contains("Also on iOS."), "{text}");
+
+    // A task without an issue has none; an unknown issue creates nothing.
+    let (_, no_issue) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(no_issue["issue"], Value::Null, "{no_issue}");
+    assert!(no_issue.get("warnings").is_none() || no_issue["warnings"] == json!([]));
+    let (status, missing) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn an_unreadable_issue_warns_but_still_plans_the_launch() {
+    let h = harness();
+    launchable(&h).await;
+    h.forge.add_item(vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    ));
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "safari", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    h.forge.fail_repo(
+        "acme/widget",
+        vett_core::error::PortError::internal("gh is down"),
+    );
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["issue"], Value::Null);
+    let warning = plan["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("#42") && warning.contains("gh is down"),
+        "{warning}"
+    );
 }
