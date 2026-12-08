@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 repository = "https://github.com/dhruv8sh/vett-rs"
@@ -29,21 +29,21 @@ keywords = ["agent", "claude", "code-review", "github", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-vett-agent-claude = { version = "0.3.1", path = "crates/adapters/vett-agent-claude" }
-vett-api = { version = "0.3.1", path = "crates/vett-api" }
-vett-build = { version = "0.3.1", path = "crates/adapters/vett-build" }
-vett-client = { version = "0.3.1", path = "crates/vett-client" }
-vett-core = { version = "0.3.1", path = "crates/vett-core" }
-vett-daemon = { version = "0.3.1", path = "crates/vett-daemon" }
-vett-forge-gh = { version = "0.3.1", path = "crates/adapters/vett-forge-gh" }
-vett-launch = { version = "0.3.1", path = "crates/vett-launch" }
-vett-paths = { version = "0.3.1", path = "crates/vett-paths" }
-vett-proc = { version = "0.3.1", path = "crates/vett-proc" }
-vett-store-sqlite = { version = "0.3.1", path = "crates/adapters/vett-store-sqlite" }
-vett-system = { version = "0.3.1", path = "crates/adapters/vett-system" }
+vett-agent-claude = { version = "0.4.0", path = "crates/adapters/vett-agent-claude" }
+vett-api = { version = "0.4.0", path = "crates/vett-api" }
+vett-build = { version = "0.4.0", path = "crates/adapters/vett-build" }
+vett-client = { version = "0.4.0", path = "crates/vett-client" }
+vett-core = { version = "0.4.0", path = "crates/vett-core" }
+vett-daemon = { version = "0.4.0", path = "crates/vett-daemon" }
+vett-forge-gh = { version = "0.4.0", path = "crates/adapters/vett-forge-gh" }
+vett-launch = { version = "0.4.0", path = "crates/vett-launch" }
+vett-paths = { version = "0.4.0", path = "crates/vett-paths" }
+vett-proc = { version = "0.4.0", path = "crates/vett-proc" }
+vett-store-sqlite = { version = "0.4.0", path = "crates/adapters/vett-store-sqlite" }
+vett-system = { version = "0.4.0", path = "crates/adapters/vett-system" }
 vett-testkit = { path = "crates/vett-testkit" }
-vett-tui = { version = "0.3.1", path = "crates/vett-tui" }
-vett-vcs-git = { version = "0.3.1", path = "crates/adapters/vett-vcs-git" }
+vett-tui = { version = "0.4.0", path = "crates/vett-tui" }
+vett-vcs-git = { version = "0.4.0", path = "crates/adapters/vett-vcs-git" }
 
 anyhow = "1"
 async-trait = "0.1"
