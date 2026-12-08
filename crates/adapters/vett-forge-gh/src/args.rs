@@ -213,6 +213,39 @@ pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
     ]
 }
 
+/// The fragment of [`review_threads_query`]: a pull request's first 100 review threads,
+/// each resolved or not and outdated or not.
+pub const REVIEW_THREADS_FRAGMENT: &str =
+    "fragment T on PullRequest { reviewThreads(first: 100) { nodes { isResolved isOutdated } } }";
+
+/// One GraphQL query for the review threads of every one of `numbers`: an alias `p<N>` per
+/// pull request (numbers are integers, so inlining them is safe).
+pub fn review_threads_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("p{n}: pullRequest(number: {n}) {{ ...T }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} {REVIEW_THREADS_FRAGMENT}",
+        aliases.join(" ")
+    )
+}
+
+/// The review threads of pull requests `numbers` (at most [`PROJECT_ITEMS_BATCH`]) of
+/// `repo`: one query.
+pub fn review_threads_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", review_threads_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
 pub fn labels_args(repo: &RepoSlug) -> Vec<String> {
     vec![
         "label".into(),

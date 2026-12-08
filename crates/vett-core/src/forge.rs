@@ -130,6 +130,10 @@ pub struct PullRequest {
     /// Rollup of CI checks on the PR head; `None` when no checks or not fetched.
     #[serde(default)]
     pub ci_status: Option<CiStatus>,
+    /// Review threads neither resolved nor outdated; `None` when not fetched (only your
+    /// own pull requests are asked).
+    #[serde(default)]
+    pub unresolved_threads: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,5 +700,19 @@ mod review_status_tests {
             assert_eq!(got.status, *status, "{name}");
             assert_eq!(got.comments, *comments, "{name}");
         }
+    }
+
+    #[test]
+    fn changes_requested_by_keeps_only_latest_unsuperseded_verdicts() {
+        let superseded = prs(&[], &[("a", ChangesRequested), ("a", Approved)]).summary();
+        assert_eq!(superseded.changes_requested_by, Vec::<String>::new());
+        let dismissed = prs(&[], &[("a", ChangesRequested), ("a", Dismissed)]).summary();
+        assert_eq!(dismissed.changes_requested_by, Vec::<String>::new());
+        let open = prs(
+            &[],
+            &[("a", ChangesRequested), ("a", Commented), ("b", Approved)],
+        )
+        .summary();
+        assert_eq!(open.changes_requested_by, ["a"]);
     }
 }

@@ -233,6 +233,19 @@ impl Forge for GhForge {
         Ok(found)
     }
 
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self.gh_read(args::review_threads_args(repo, batch)).await?;
+            found.extend(parse::parse_unresolved_threads(&json)?);
+        }
+        Ok(found)
+    }
+
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
         let json = self.gh(args::labels_args(repo)).await?;
         parse::parse_labels(repo, &json)

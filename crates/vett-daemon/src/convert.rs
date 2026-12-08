@@ -57,6 +57,7 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         review_status: Some(review_status(&p.reviews)),
         mergeable: p.mergeable.as_str().to_string(),
         ci_status: p.ci_status.map(ci_status),
+        unresolved_threads: p.unresolved_threads,
     }
 }
 
