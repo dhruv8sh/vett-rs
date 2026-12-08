@@ -677,6 +677,8 @@ fn agent(pid: u32, cwd: &Path) -> AgentProcess {
         started: "2026-12-04T10:00:00Z".parse().unwrap(),
         cwd: cwd.to_path_buf(),
         vett_task: None,
+        launcher: "claude".to_string(),
+        status: None,
     }
 }
 

@@ -229,6 +229,7 @@ pub async fn launched(
                 mode: req.mode,
                 effort: req.effort,
                 terminal: req.terminal,
+                launcher: req.launcher,
             },
         )
         .await?;

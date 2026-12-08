@@ -345,6 +345,7 @@ async fn record_launch_emits_task_launched_without_the_prompt() {
                 mode: "plan".into(),
                 effort: Some("high".into()),
                 terminal: "kitty".into(),
+                launcher: Some("claude".into()),
             },
         )
         .await
@@ -369,6 +370,7 @@ async fn record_launch_emits_task_launched_without_the_prompt() {
                 mode: "plan".into(),
                 effort: None,
                 terminal: "kitty".into(),
+                launcher: None,
             },
         )
         .await

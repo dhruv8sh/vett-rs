@@ -10,7 +10,10 @@
 //! - [`plan`] and [`spawn`]: the command, and opening the window detached.
 
 pub mod apps;
+pub mod clipboard;
 pub mod files;
+pub mod launcher;
+pub mod launchers;
 pub mod mode;
 pub mod refs;
 pub mod terminal;
@@ -186,7 +189,7 @@ pub fn shell_plan(
 
 /// `command` in a window titled `title` in `dir`: directly, or through a launcher script for
 /// terminals that take no directory.
-fn build_plan(
+pub(crate) fn build_plan(
     dir: &Path,
     title: &str,
     command: Vec<OsString>,

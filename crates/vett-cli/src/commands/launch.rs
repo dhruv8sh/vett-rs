@@ -11,7 +11,8 @@ use vett_api::{
     TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
 };
 use vett_daemon::config::Config;
-use vett_launch::{Attached, Mode, Request, refs, terminal};
+use vett_launch::launcher::{LaunchEnv, LaunchError, LaunchInput};
+use vett_launch::{Attached, Mode, refs, terminal};
 
 use super::{CmdResult, apps, cwd};
 use crate::cli::LaunchArgs;
@@ -24,13 +25,19 @@ struct Launched<'a> {
     task: &'a str,
     project: &'a str,
     worktree: &'a str,
+    launcher: &'a str,
+    target: &'a str,
+    prompt_delivery: &'a str,
     mode: &'static str,
     effort: Option<&'a str>,
     model: Option<&'a str>,
-    terminal: &'static str,
-    /// The terminal program and its arguments.
+    /// Legacy alias of `target` (terminal name for CLI launchers).
+    terminal: &'a str,
+    /// The primary command and its arguments.
     argv: Vec<String>,
-    /// The command run in the window.
+    /// All commands executed by the launcher.
+    commands: &'a [Vec<String>],
+    /// The agent command run in the window (empty for GUI/IDE launchers).
     claude: Vec<String>,
     /// `@` references attached with `--file`.
     files: Vec<String>,
@@ -68,13 +75,15 @@ pub async fn run_with(
 ) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
-    check_agent(&opts)?;
+    let settings = apps::settings(ctx, Some(&task.project_id)).await;
+    let launcher_id = resolve_launcher_id(&opts, settings.as_ref())?;
+    let registry = vett_launch::launchers::default_registry();
+    let launcher = registry.get(&launcher_id).map_err(|e| launch_error(&e))?;
     if opts.selection.dry_run_selection {
         return dry_run(ctx, &task.project_id, &opts).await;
     }
-    // The project's apps (terminal, editor).
-    let settings = apps::settings(ctx, Some(&task.project_id)).await;
-    let term = choose_terminal(settings.as_ref(), &config)?;
+
+    let env = build_env(ctx, settings.as_ref(), &config);
     let tty = std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
@@ -92,35 +101,35 @@ pub async fn run_with(
     )
     .await?;
     let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
-    let asks =
-        vett_launch::confirmations(mode, tty, opts.yes, opts.i_understand_bypass).map_err(usage)?;
+    let effective_mode = if launcher.capabilities().supports_mode {
+        mode
+    } else {
+        Mode::Default
+    };
+    let asks = vett_launch::confirmations(effective_mode, tty, opts.yes, opts.i_understand_bypass)
+        .map_err(usage)?;
 
-    let req = Request {
+    let input = LaunchInput {
         task: task.slug.clone(),
         worktree: worktree.clone(),
         prompt,
-        attached,
+        attached: attached.clone(),
         mode,
         effort: launch.effort.clone(),
         model: launch.model.clone(),
         persona: launch.persona.clone(),
-        claude: config
-            .agents
-            .claude
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("claude")),
+        env,
     };
-    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
-        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
-    ask(asks, mode, &task.slug, term.kind.name())?;
+    let prepared = launcher.prepare(&input).map_err(|e| launch_error(&e))?;
+    ask(asks, mode, &task.slug, launcher.id(), &prepared.target)?;
 
-    let pid = vett_launch::spawn(&plan).map_err(|e| {
-        ErrorBody::new(
-            ErrorCode::DependencyMissing,
-            format!("cannot start {}: {e}", plan.terminal.program.display()),
-        )
-        .with_hint(terminal::TerminalError::NoneFound.hint())
-    })?;
+    let outcome = prepared
+        .execute(&ctx.paths.launchers())
+        .map_err(|e| launch_error(&e))?;
+    for w in &outcome.warnings {
+        eprintln!("warning: {w}");
+    }
+    warnings.extend(outcome.warnings.clone());
 
     let recorded = ctx
         .client
@@ -130,53 +139,135 @@ pub async fn run_with(
             &TaskLaunchedReq {
                 mode: mode.as_str().to_string(),
                 effort: launch.effort.clone(),
-                terminal: term.kind.name().to_string(),
+                terminal: outcome.target.clone(),
+                launcher: Some(outcome.launcher.clone()),
             },
         )
         .await;
     if let Err(e) = &recorded {
-        eprintln!("warning: the window is open, but the daemon did not record the launch: {e}");
+        eprintln!("warning: the session is open, but the daemon did not record the launch: {e}");
     }
-    let lossy = |v: &[std::ffi::OsString]| -> Vec<String> {
-        v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
-    };
     if ctx.json {
-        let mut argv = vec![plan.terminal.program.to_string_lossy().into_owned()];
-        argv.extend(lossy(&plan.args));
+        let argv = outcome.commands.first().cloned().unwrap_or_default();
         output::print_json(&Launched {
             task: &task.slug,
             project: &task.project,
             worktree: &task.worktree,
+            launcher: &outcome.launcher,
+            target: &outcome.target,
+            prompt_delivery: outcome.prompt_delivery.as_str(),
             mode: mode.as_str(),
             effort: launch.effort.as_deref(),
             model: launch.model.as_deref(),
-            terminal: term.kind.name(),
+            terminal: &outcome.target,
             argv,
-            claude: lossy(&plan.claude),
-            files: req.attached.iter().map(|a| a.mention.clone()).collect(),
-            pid,
+            commands: &outcome.commands,
+            claude: outcome.agent_argv,
+            files: attached.iter().map(|a| a.mention.clone()).collect(),
+            pid: outcome.pid.unwrap_or(0),
             recorded: recorded.is_ok(),
             warnings,
             suggested_base,
         });
     } else {
         out!(
-            "Launched claude ({}) for {} in a new {} window",
+            "Launched {} ({}) for {} in {}",
+            outcome.launcher,
             mode.as_str(),
             task.slug,
-            term.kind.name()
+            outcome.target
         );
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
 }
 
-fn check_agent(opts: &LaunchArgs) -> Result<(), ErrorBody> {
-    match &opts.agent {
-        Some(agent) if agent != "claude" => {
-            Err(usage(format!("--agent {agent}: the only agent is claude")))
+pub(super) fn resolve_launcher_id(
+    opts: &LaunchArgs,
+    settings: Option<&SettingsDto>,
+) -> Result<String, ErrorBody> {
+    if let (Some(agent), Some(via)) = (&opts.agent, &opts.via) {
+        let conflict = (agent == "claude" && (via == "codex" || via == "vscode-codex"))
+            || (agent == "codex" && (via == "claude" || via == "vscode-claude"));
+        if conflict {
+            return Err(usage(format!("--agent {agent} conflicts with --via {via}")));
         }
-        _ => Ok(()),
+    }
+    if let Some(via) = &opts.via {
+        return Ok(via.clone());
+    }
+    if let Some(agent) = &opts.agent {
+        return Ok(agent.clone());
+    }
+    if let Some(configured) = settings
+        .and_then(|s| s.get("agent.launch.launcher"))
+        .and_then(|s| s.as_text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(configured.to_string());
+    }
+    Ok("claude".to_string())
+}
+
+pub(super) fn build_env(ctx: &Ctx, settings: Option<&SettingsDto>, config: &Config) -> LaunchEnv {
+    let setting = match settings.and_then(|s| s.get("apps.terminal")) {
+        Some(t) if !(t.source == "global" && t.from_config) => t.as_text().map(str::to_string),
+        _ => config.terminal.command.clone().map(|c| vett_core_quote(&c)),
+    };
+    let program = vett_launch::apps::terminal_program(setting.as_deref());
+    let (terminal, terminal_error) = match terminal::choose_here(program.as_deref()) {
+        Ok(t) => (Some(t), None),
+        Err(err) => (None, Some(err)),
+    };
+    let vscode_cmd = settings
+        .and_then(|s| s.get("apps.vscode"))
+        .and_then(|s| s.as_text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "code".to_string(), str::to_string);
+    let browser_cmd = settings
+        .and_then(|s| s.get("apps.browser"))
+        .and_then(|s| s.as_text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    LaunchEnv {
+        terminal,
+        terminal_error,
+        script_dir: ctx.paths.launchers(),
+        claude_bin: config
+            .agents
+            .claude
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("claude")),
+        codex_bin: config
+            .agents
+            .codex
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("codex")),
+        vscode_cmd,
+        browser_cmd,
+        ..LaunchEnv::default()
+    }
+}
+
+pub(super) fn launch_error(err: &LaunchError) -> ErrorBody {
+    let hint = err.hint();
+    let code = match err {
+        LaunchError::Terminal(_) | LaunchError::DependencyMissing { .. } => {
+            ErrorCode::DependencyMissing
+        }
+        LaunchError::UnknownLauncher { .. } => ErrorCode::Usage,
+        LaunchError::PromptTooLong(_) | LaunchError::Invalid { .. } | LaunchError::Io { .. } => {
+            ErrorCode::Invalid
+        }
+    };
+    let body = ErrorBody::new(code, err.to_string());
+    match hint {
+        Some(h) => body.with_hint(h),
+        None => body,
     }
 }
 
@@ -275,14 +366,13 @@ fn ask(
     asks: vett_launch::Confirmations,
     mode: Mode,
     slug: &str,
-    terminal: &str,
+    launcher: &str,
+    target: &str,
 ) -> Result<(), ErrorBody> {
     if asks.launch
         && !confirm(&format!(
-            "Open claude ({}) for {} in {}?",
+            "Open {launcher} ({}) for {slug} in {target}?",
             mode.as_str(),
-            slug,
-            terminal
         ))
     {
         return Err(ErrorBody::new(ErrorCode::Interrupted, "not launched"));

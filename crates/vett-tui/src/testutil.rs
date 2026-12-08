@@ -338,6 +338,8 @@ pub fn agent(pid: u32, started: &str, vett_task: Option<&str>) -> vett_api::Agen
         pid,
         started: started.into(),
         vett_task: vett_task.map(Into::into),
+        launcher: "claude".into(),
+        status: None,
     }
 }
 

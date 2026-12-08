@@ -275,8 +275,8 @@ pub fn remember(app: &mut App) {
     app.worktrees.sel.remember(key.as_deref());
 }
 
-/// `● 1 (3h)` for one session, `● 1 vett (12m)` when vett launched it (the oldest of
-/// several gives the age), `idle`, or `?` when the process scan failed.
+/// `● 1 (3h)` for one claude session, `● 1 vett (12m)` when vett launched it, `● 1 codex (3h)`
+/// for other launchers (the oldest of several gives the age), `idle`, or `?` when the scan failed.
 fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'static> {
     let Some(agents) = agents else {
         return Cell::from("?").yellow();
@@ -287,13 +287,30 @@ fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'stati
     else {
         return Cell::from("idle").dim();
     };
+    let mut launchers: Vec<&str> = agents
+        .iter()
+        .map(|a| a.launcher.as_str())
+        .filter(|l| *l != "claude")
+        .collect();
+    launchers.sort_unstable();
+    launchers.dedup();
+    let launcher_tag = if launchers.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", launchers.join(","))
+    };
     let vett = if agents.iter().any(|a| a.vett_task.is_some()) {
         " vett"
     } else {
         ""
     };
+    let status = oldest
+        .status
+        .as_deref()
+        .map(|s| format!(", {s}"))
+        .unwrap_or_default();
     Cell::from(format!(
-        "● {}{vett} ({})",
+        "● {}{launcher_tag}{vett} ({}{status})",
         agents.len(),
         fmt::age(&oldest.started, now)
     ))

@@ -202,7 +202,11 @@ pub struct WorktreeDto {
     pub managed: bool,
 }
 
-/// A Claude Code session.
+fn default_launcher() -> String {
+    "claude".to_string()
+}
+
+/// A live agent/launcher session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDto {
     pub pid: u32,
@@ -211,6 +215,12 @@ pub struct AgentDto {
     /// The task slug when vett launched the session.
     #[serde(default)]
     pub vett_task: Option<String>,
+    /// Which launcher or agent owns this session (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...).
+    #[serde(default = "default_launcher")]
+    pub launcher: String,
+    /// Optional short status reported by the detector/launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// A worktree of a registered project and the sessions running in it.
@@ -589,15 +599,18 @@ pub struct AbandonTaskReq {
     pub force: bool,
 }
 
-/// A Claude Code session the client launched for a task. The prompt is never sent.
+/// An interactive session the client launched for a task. The prompt is never sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunchedReq {
     /// The permission mode, e.g. `plan` or `bypassPermissions`.
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The terminal program that opened the window, e.g. `kitty`.
+    /// The terminal program or target that opened the session, e.g. `kitty` or `vscode (openai.chatgpt)`.
     pub terminal: String,
+    /// Which launcher opened the session (defaults to `claude` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 /// Body of `POST /v1/tasks/{key}/launch-plan`: what the session of a task runs as. Nothing

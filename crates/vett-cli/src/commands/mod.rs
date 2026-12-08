@@ -7,6 +7,7 @@ pub mod daemon;
 mod events;
 mod item;
 mod launch;
+mod launcher;
 mod list;
 mod notify;
 mod profile;
@@ -49,6 +50,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Profile { command } => profile::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,
         Command::List(args) => list::run(&ctx, args).await,
+        Command::Launcher { command } => launcher::run(&ctx, command).await,
         Command::Setup(args) => setup::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Worktree { command } => worktree::run(&ctx, command).await,

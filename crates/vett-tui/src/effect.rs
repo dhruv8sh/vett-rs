@@ -205,19 +205,20 @@ pub enum Effect {
     },
 }
 
-/// A Claude Code session to open for a task.
+/// An interactive session to open for a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub task_id: String,
     pub slug: String,
     pub project: String,
     pub worktree: String,
+    pub launcher: String,
     pub prompt: String,
     /// Attached files, relative to the worktree.
     pub files: Vec<String>,
     pub mode: vett_launch::Mode,
     pub effort: Option<String>,
-    /// `None`: claude's default.
+    /// `None`: agent's default.
     pub model: Option<String>,
     /// The persona's text, from the task's profile.
     pub persona: Option<String>,

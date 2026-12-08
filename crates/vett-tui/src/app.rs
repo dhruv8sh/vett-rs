@@ -217,6 +217,8 @@ pub enum Action {
     },
     /// Open the new task form as given (prefilled).
     OpenNewTask(Box<new_task::NewTaskForm>),
+    /// Start a review for a specific PR (`project_id`, `repo`, `number`).
+    StartPrReview(Option<String>, String, u64),
     /// Show the settings of this scope.
     SettingsScope(settings::ScopeRef),
     /// Set a setting (a choice picked).
@@ -249,6 +251,7 @@ pub enum Modal {
         on_yes: Action,
         on_no: Option<Action>,
         on_alt: Option<Box<Action>>,
+        extras: Vec<(char, Action)>,
     },
     /// `enter` performs `actions[chosen]` (one action per option).
     Picker {
@@ -623,6 +626,23 @@ impl App {
             on_yes,
             on_no: None,
             on_alt: None,
+            extras: Vec::new(),
+        });
+    }
+
+    /// Like [`Self::confirm`], with extra keyed actions (`ConfirmDialog::with_extra`).
+    pub fn confirm_with(
+        &mut self,
+        dialog: ConfirmDialog,
+        on_yes: Action,
+        extras: Vec<(char, Action)>,
+    ) {
+        self.modal = Some(Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no: None,
+            on_alt: None,
+            extras,
         });
     }
 
@@ -633,6 +653,7 @@ impl App {
             on_yes,
             on_no: None,
             on_alt: Some(Box::new(on_alt)),
+            extras: Vec::new(),
         });
     }
 
@@ -643,6 +664,7 @@ impl App {
             on_yes,
             on_no: Some(on_no),
             on_alt: None,
+            extras: Vec::new(),
         });
     }
 
@@ -1350,10 +1372,15 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             on_yes,
             on_no,
             on_alt,
+            mut extras,
         } => match key.code {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
             KeyCode::Char(c) if dialog.alt_confirms(c) && on_alt.is_some() => {
                 on_alt.map(|a| perform(app, *a)).unwrap_or_default()
+            }
+            KeyCode::Char(c) if let Some(pos) = extras.iter().position(|(k, _)| *k == c) => {
+                let (_, action) = extras.swap_remove(pos);
+                perform(app, action)
             }
             KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -1373,6 +1400,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                     on_yes,
                     on_no,
                     on_alt,
+                    extras,
                 });
                 Vec::new()
             }
@@ -1570,6 +1598,22 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
     }
 }
 
+fn start_reviews_action(
+    app: &mut App,
+    prs: Vec<ReviewPrRef>,
+    effort: Option<String>,
+    model: Option<String>,
+    priority: Option<String>,
+    selection: vett_api::SelectionRequestDto,
+    agents: Option<u32>,
+) -> Vec<Effect> {
+    let effects = reviews::plan_start(app, prs, effort, model, priority, selection);
+    if let Some(plan) = app.reviews.plan.as_mut() {
+        plan.agents = agents;
+    }
+    effects
+}
+
 /// Carries out a confirmed or picked [`Action`].
 pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
     match action {
@@ -1588,13 +1632,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             priority,
             selection,
             agents,
-        } => {
-            let effects = reviews::plan_start(app, prs, effort, model, priority, selection);
-            if let Some(plan) = app.reviews.plan.as_mut() {
-                plan.agents = agents;
-            }
-            effects
-        }
+        } => start_reviews_action(app, prs, effort, model, priority, selection, agents),
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
         Action::RememberGuide { project, choice } => {
             let mut effects = vec![Effect::RememberGuide { project, choice }];
@@ -1649,6 +1687,9 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }
         Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
         Action::OpenNewTask(form) => new_task::show(app, *form),
+        Action::StartPrReview(project_id, repo, number) => {
+            prs::open_review_start(app, project_id.as_deref(), &repo, number)
+        }
         Action::SettingsScope(scope) => settings::choose_scope(app, scope),
         Action::SetSetting {
             project,

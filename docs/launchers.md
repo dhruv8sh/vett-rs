@@ -1,0 +1,47 @@
+# Interactive Launchers
+
+`vett` launches interactive task and worktree sessions through a plug-and-play `Launcher` registry rather than hardcoding a single CLI or terminal emulator.
+
+## Built-in launchers
+
+List all registered launchers and whether their dependencies are present on your machine:
+
+```sh
+vett launcher list
+```
+
+| Launcher | Target | Prompt delivery | Mode / Effort / Model |
+|---|---|---|---|
+| `claude` | Terminal window (`apps.terminal`) running `claude` | CLI argument (`-- <prompt>`) | Supported |
+| `codex` | Terminal window (`apps.terminal`) running `codex` | CLI argument (`-- <prompt>`) | Supported (`max` maps to `xhigh`) |
+| `vscode-claude` | VS Code (`apps.vscode`) + `anthropic.claude-code` (`vscode://anthropic.claude-code/open`) | Clipboard (with file fallback if headless) | Ignored with warning (managed by extension UI) |
+| `vscode-codex` | VS Code (`apps.vscode`) + `openai.chatgpt` (`vscode://openai.chatgpt/open`) | Clipboard (with file fallback if headless) | Ignored with warning (managed by extension UI) |
+
+If `apps.vscode` points to a VS Code fork (e.g. `cursor`, `code-insiders`, `codium`), the URI scheme adapts automatically (`cursor://`, `vscode-insiders://`, `vscodium://`).
+
+## Selecting a launcher
+
+Pass `--via <launcher>` to `vett task launch`, `vett task new --launch`, or `vett worktree launch`:
+
+```sh
+vett task launch fix-login --via codex
+vett task launch fix-login --via vscode-codex -p "Implement token refresh"
+vett worktree launch fix-login --via vscode-claude
+```
+
+Set a default launcher globally or per project with `agent.launch.launcher`:
+
+```sh
+vett config set agent.launch.launcher vscode-codex
+vett config set agent.launch.launcher codex --project my-repo
+```
+
+In the TUI launch form (`l` on a task), move to the `via` row (`Tab` / `Shift+Tab`) and use `Left`/`Right` to pick a launcher.
+
+## Worktree map detection
+
+`vett worktree list` and the TUI **Worktrees** tab report sessions from all detected launchers (`claude`, `codex`, `vscode-claude`, `vscode-codex`, and open VS Code `--folder-uri` windows), and `vett worktree prune` refuses to remove any worktree that has an active session.
+
+## Limits: headless actions
+
+Interactive launchers open a worktree for human-driven sessions. **Headless actions** — pull request reviews (`vett review`), PR/issue drafting (`vett pr create`, `vett issue draft`), and `--base auto` — still require a headless-capable agent adapter (`claude` today) because they rely on non-interactive execution, structured output, cost/token accounting, and read-only tool sandboxing.

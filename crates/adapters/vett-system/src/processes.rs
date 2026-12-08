@@ -1,10 +1,11 @@
-//! Finds running Claude Code sessions.
+//! Finds running agent and IDE launcher sessions on the machine.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use percent_encoding::percent_decode_str;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use vett_core::Timestamp;
 use vett_core::agent::AgentProcess;
@@ -27,8 +28,38 @@ pub struct ProcInfo {
     pub vett_task: Option<String>,
 }
 
+/// A session matched from a [`ProcInfo`] by a [`ProcessMatcher`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedSession {
+    pub launcher: &'static str,
+    pub cwd: PathBuf,
+    pub status: Option<String>,
+}
+
+/// Pluggable rule that recognizes one kind of running agent/launcher process.
+pub trait ProcessMatcher: Send + Sync {
+    fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession>;
+}
+
 fn file_name(arg: &str) -> Option<&OsStr> {
     Path::new(arg).file_name()
+}
+
+fn is_vscode_proc(p: &ProcInfo) -> bool {
+    matches!(
+        p.name.as_str(),
+        "code" | "Code" | "code-insiders" | "Code - Insiders" | "cursor" | "Cursor"
+    ) || (p.name == "Electron"
+        && p.cmd.first().is_some_and(|exe| {
+            exe.contains("Visual Studio Code")
+                || exe.contains("/code/")
+                || exe.contains("Cursor.app")
+        }))
+        || p.cmd.iter().any(|a| a == "--type=extensionHost")
+}
+
+fn has_vscode_ancestor(ancestors: &[&ProcInfo]) -> bool {
+    ancestors.iter().any(|a| is_vscode_proc(a))
 }
 
 fn is_claude(p: &ProcInfo) -> bool {
@@ -41,43 +72,174 @@ fn is_claude(p: &ProcInfo) -> bool {
         })
 }
 
-/// Claude sessions among `procs`: a process named `claude`, or `node` running a `claude`
-/// script. A match with a matching ancestor is not a separate session, and one without a
-/// working directory is skipped.
-pub fn sessions(procs: &[ProcInfo]) -> Vec<AgentProcess> {
-    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-    let matched: HashSet<u32> = procs
-        .iter()
-        .filter(|p| is_claude(p))
-        .map(|p| p.pid)
-        .collect();
-    let has_matching_ancestor = |p: &ProcInfo| {
-        let mut seen = HashSet::from([p.pid]);
-        let mut next = p.parent;
-        while let Some(pid) = next {
-            if !seen.insert(pid) {
-                break;
-            }
-            if matched.contains(&pid) {
-                return true;
-            }
-            next = by_pid.get(&pid).and_then(|a| a.parent);
+fn is_codex(p: &ProcInfo) -> bool {
+    if matches!(p.name.as_str(), "codex" | "codex-app-server") {
+        return true;
+    }
+    p.name == "node"
+        && p.cmd.iter().skip(1).any(|arg| {
+            file_name(arg) == Some(OsStr::new("codex"))
+                || arg.ends_with("codex/bin/codex.js")
+                || arg.ends_with("@openai/codex/bin/codex.js")
+        })
+}
+
+struct ClaudeMatcher;
+
+impl ProcessMatcher for ClaudeMatcher {
+    fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession> {
+        if !is_claude(proc) {
+            return None;
         }
-        false
+        let cwd = proc.cwd.clone()?;
+        let launcher = if has_vscode_ancestor(ancestors) {
+            "vscode-claude"
+        } else {
+            "claude"
+        };
+        Some(MatchedSession {
+            launcher,
+            cwd,
+            status: None,
+        })
+    }
+}
+
+struct CodexMatcher;
+
+impl ProcessMatcher for CodexMatcher {
+    fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession> {
+        if !is_codex(proc) {
+            return None;
+        }
+        let cwd = proc.cwd.clone()?;
+        let launcher = if has_vscode_ancestor(ancestors) {
+            "vscode-codex"
+        } else {
+            "codex"
+        };
+        Some(MatchedSession {
+            launcher,
+            cwd,
+            status: None,
+        })
+    }
+}
+
+/// Extracts `--folder-uri=file:///path/to/dir` from VS Code process args.
+fn vscode_folder_uri(proc: &ProcInfo) -> Option<PathBuf> {
+    if !is_vscode_proc(proc) {
+        return None;
+    }
+    proc.cmd.iter().find_map(|arg| {
+        let rest = arg.strip_prefix("--folder-uri=file://")?;
+        let decoded = percent_decode_str(rest).decode_utf8().ok()?;
+        let path = PathBuf::from(decoded.as_ref());
+        path.is_absolute().then_some(path)
+    })
+}
+
+static CLAUDE_MATCHER: ClaudeMatcher = ClaudeMatcher;
+static CODEX_MATCHER: CodexMatcher = CodexMatcher;
+
+/// Default process matchers tried in order for agent processes.
+pub fn default_matchers() -> Vec<&'static dyn ProcessMatcher> {
+    vec![&CLAUDE_MATCHER, &CODEX_MATCHER]
+}
+
+fn ancestor_chain<'a>(p: &ProcInfo, by_pid: &HashMap<u32, &'a ProcInfo>) -> Vec<&'a ProcInfo> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::from([p.pid]);
+    let mut next = p.parent;
+    while let Some(pid) = next {
+        if !seen.insert(pid) {
+            break;
+        }
+        if let Some(&anc) = by_pid.get(&pid) {
+            chain.push(anc);
+            next = anc.parent;
+        } else {
+            break;
+        }
+    }
+    chain
+}
+
+/// Running sessions among `procs` using [`default_matchers`] plus VS Code `--folder-uri`
+/// windows that do not already have an active child agent session.
+pub fn sessions(procs: &[ProcInfo]) -> Vec<AgentProcess> {
+    sessions_with(procs, &default_matchers())
+}
+
+/// Running sessions among `procs` using custom `matchers`.
+pub fn sessions_with(procs: &[ProcInfo], matchers: &[&dyn ProcessMatcher]) -> Vec<AgentProcess> {
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut matched_by_pid: HashMap<u32, MatchedSession> = HashMap::new();
+    for p in procs {
+        let ancestors = ancestor_chain(p, &by_pid);
+        if let Some(m) = matchers.iter().find_map(|m| m.match_proc(p, &ancestors)) {
+            matched_by_pid.insert(p.pid, m);
+        }
+    }
+
+    let has_matching_ancestor = |p: &ProcInfo| {
+        ancestor_chain(p, &by_pid)
+            .iter()
+            .any(|anc| matched_by_pid.contains_key(&anc.pid))
     };
-    procs
-        .iter()
-        .filter(|p| matched.contains(&p.pid) && !has_matching_ancestor(p))
-        .filter_map(|p| {
-            Some(AgentProcess {
+
+    let mut result = Vec::new();
+    let mut covered_cwds: HashSet<PathBuf> = HashSet::new();
+    for p in procs {
+        if let Some(m) = matched_by_pid.get(&p.pid)
+            && !has_matching_ancestor(p)
+            && let Ok(started) = Timestamp::from_second(p.started)
+        {
+            covered_cwds.insert(m.cwd.clone());
+            result.push(AgentProcess {
                 pid: p.pid,
                 parent: p.parent,
-                started: Timestamp::from_second(p.started).ok()?,
-                cwd: p.cwd.clone()?,
+                started,
+                cwd: m.cwd.clone(),
                 vett_task: p.vett_task.clone(),
-            })
+                launcher: m.launcher.to_string(),
+                status: m.status.clone(),
+            });
+        }
+    }
+
+    // Surface open VS Code workspace windows that do not already host a matched agent child.
+    let mut vscode_matched_pids: HashSet<u32> = HashSet::new();
+    let vscode_candidates: Vec<(&ProcInfo, PathBuf)> = procs
+        .iter()
+        .filter_map(|p| {
+            let folder = vscode_folder_uri(p)?;
+            vscode_matched_pids.insert(p.pid);
+            Some((p, folder))
         })
-        .collect()
+        .collect();
+    for (p, folder) in vscode_candidates {
+        let anc_has_vscode = ancestor_chain(p, &by_pid)
+            .iter()
+            .any(|a| vscode_matched_pids.contains(&a.pid));
+        if anc_has_vscode || covered_cwds.iter().any(|c| c.starts_with(&folder)) {
+            continue;
+        }
+        if let Ok(started) = Timestamp::from_second(p.started) {
+            covered_cwds.insert(folder.clone());
+            result.push(AgentProcess {
+                pid: p.pid,
+                parent: p.parent,
+                started,
+                cwd: folder,
+                vett_task: p.vett_task.clone(),
+                launcher: "vscode".to_string(),
+                status: Some("open".to_string()),
+            });
+        }
+    }
+
+    result
 }
 
 /// Scans the machine's processes with sysinfo.
@@ -158,6 +320,8 @@ mod tests {
         assert_eq!(found[0].parent, Some(1));
         assert_eq!(found[0].cwd, PathBuf::from("/work"));
         assert_eq!(found[0].started.as_second(), 1_700_000_000);
+        assert_eq!(found[0].launcher, "claude");
+        assert_eq!(found[0].status, None);
     }
 
     #[test]
@@ -167,6 +331,68 @@ mod tests {
             proc(11, None, "node", &["node", "/usr/bin/claude", "--resume"]),
         ];
         assert_eq!(pids(&procs), vec![10, 11]);
+    }
+
+    #[test]
+    fn matches_codex_cli_and_node_wrapper() {
+        let procs = [
+            proc(10, Some(1), "codex", &["codex", "--model", "o3"]),
+            proc(
+                11,
+                None,
+                "node",
+                &[
+                    "node",
+                    "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+                ],
+            ),
+        ];
+        let found = sessions(&procs);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].launcher, "codex");
+        assert_eq!(found[1].launcher, "codex");
+    }
+
+    #[test]
+    fn tags_vscode_ancestors_as_extension_sessions() {
+        let mut host = proc(2, Some(1), "Code", &["Code", "--type=extensionHost"]);
+        host.cwd = Some(PathBuf::from("/"));
+        let procs = [
+            host,
+            proc(10, Some(2), "claude", &["claude"]),
+            proc(11, Some(2), "codex", &["codex"]),
+        ];
+        let found = sessions(&procs);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].launcher, "vscode-claude");
+        assert_eq!(found[1].launcher, "vscode-codex");
+    }
+
+    #[test]
+    fn surfaces_vscode_workspace_window_when_no_agent_child_runs() {
+        let mut win = proc(
+            2,
+            Some(1),
+            "Code",
+            &["Code", "--folder-uri=file:///wt/fix%20login"],
+        );
+        win.cwd = None;
+        let found = sessions(&[win]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].launcher, "vscode");
+        assert_eq!(found[0].cwd, PathBuf::from("/wt/fix login"));
+        assert_eq!(found[0].status.as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn vscode_window_is_suppressed_when_agent_child_is_running_in_folder() {
+        let mut win = proc(2, Some(1), "Code", &["Code", "--folder-uri=file:///work"]);
+        win.cwd = None;
+        let procs = [win, proc(10, Some(2), "codex", &["codex"])];
+        let found = sessions(&procs);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, 10);
+        assert_eq!(found[0].launcher, "vscode-codex");
     }
 
     #[test]

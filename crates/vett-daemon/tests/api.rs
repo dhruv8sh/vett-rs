@@ -3952,6 +3952,8 @@ async fn the_worktree_map_lists_rows_with_kinds_and_agents() {
         started: "2026-12-04T10:00:00Z".parse().unwrap(),
         cwd: task_path.join("src"),
         vett_task: Some("fix-login".into()),
+        launcher: "claude".into(),
+        status: None,
     }]);
     h.vcs
         .set_dirty(&dir.path().join("stray").display().to_string());
@@ -3987,6 +3989,8 @@ async fn pruning_removes_idle_worktrees_and_reports_the_rest() {
         started: "2026-12-04T10:00:00Z".parse().unwrap(),
         cwd: task_path.clone(),
         vett_task: None,
+        launcher: "claude".into(),
+        status: None,
     }]);
 
     let (status, body) = call(
