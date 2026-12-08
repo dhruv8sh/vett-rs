@@ -2545,6 +2545,7 @@ mod milestones_and_labels {
         assert_eq!(body["change"], "labels");
         assert_eq!(body["add"], json!(["bug"]));
         assert_eq!(body["remove"], json!(["wip"]));
+        assert_eq!(body["labels"], json!(["bug"]));
         assert_eq!(h.forge.items()[0].labels, ["bug"]);
         let (status, body) = call(
             &h.app,
@@ -2589,6 +2590,230 @@ mod milestones_and_labels {
         let (_, body) = call(&h.app, "GET", "/v1/forge/prs", None).await;
         assert_eq!(body["items"][0]["milestone"], "v2.1");
         assert_eq!(body["items"][0]["labels"], json!(["bug"]));
+    }
+}
+
+mod item_links {
+    use vett_core::project::RepoSlug;
+    use vett_testkit::builders::label;
+    use vett_testkit::fakes::ForgeEdit;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let mut config = Config::default();
+        config.projects.insert(
+            "acme/widget".into(),
+            vett_daemon::config::RepoConfig {
+                board: Some(vett_core::forge::BoardRef::Number(3)),
+                ..Default::default()
+            },
+        );
+        let h = harness_with(config);
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.add_label(label("acme/widget", "bug"));
+        h.forge
+            .add_board("acme/widget", 3, "Roadmap", &["Todo", "Ready", "Done"]);
+        h
+    }
+
+    fn repo() -> RepoSlug {
+        RepoSlug::new("acme", "widget")
+    }
+
+    #[tokio::test]
+    async fn create_label_route() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(
+                json!({"repo": "acme/widget", "name": "epic", "color": "#A2EEEF",
+                        "description": "Big things"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "name": "epic", "color": "a2eeef",
+                   "description": "Big things"})
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "acme/widget", "name": "BUG"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "nobody/here", "name": "x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "bad", "name": "x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn parent_and_blocked_by_routes() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/parent",
+            Some(json!({"parent": 7})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "kind": "issue", "number": 12,
+                   "change": "parent", "parent": 7})
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/parent",
+            Some(json!({"parent": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["parent"].is_null());
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/blocked-by",
+            Some(json!({"by": 9, "blocked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["change"], "blocked_by");
+        assert_eq!(body["by"], 9);
+        assert_eq!(body["blocked"], true);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/blocked-by",
+            Some(json!({"by": 12, "blocked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            h.forge.edits(),
+            [
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: 12,
+                    parent: Some(7)
+                },
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: 12,
+                    parent: None
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: 12,
+                    by: 9,
+                    blocked: true
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_route_moves_an_existing_item() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/40/status",
+            Some(json!({"kind": "pr", "status": "Ready"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "kind": "pr", "number": 40,
+                   "change": "status", "board": "Roadmap", "status": "Ready"})
+        );
+        assert_eq!(
+            h.forge.board_adds(),
+            [(
+                repo(),
+                "https://github.com/acme/widget/pull/40".to_string(),
+                Some("Ready".to_string())
+            )]
+        );
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/40/status",
+            Some(json!({"kind": "pr", "status": "Nope"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn issues_are_created_as_sub_issues_and_blocked() {
+        let h = world().await;
+        let (status, c) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "Child", "parent": 7,
+                        "blocked_by": [9, 10]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        let n = c["number"].as_u64().unwrap();
+        assert_eq!(c["parent"], json!({"number": 7, "error": null}));
+        assert_eq!(c["blocked_by"][1], json!({"number": 10, "error": null}));
+        assert_eq!(
+            h.forge.edits(),
+            [
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: n,
+                    parent: Some(7)
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: n,
+                    by: 9,
+                    blocked: true
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: n,
+                    by: 10,
+                    blocked: true
+                },
+            ]
+        );
+        // Without them, nothing is linked and the fields stay out of the way.
+        let (_, c) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "Plain"})),
+        )
+        .await;
+        assert!(c.get("parent").is_none_or(Value::is_null), "{c}");
+        assert_eq!(h.forge.edits().len(), 3);
     }
 }
 
@@ -4215,4 +4440,424 @@ async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
     // 21 requests over a limit of 20: the repository is truncated.
     let cut = requests_stream_text(&h, "limit=20").await;
     assert!(cut.contains("\"has_more\":true"), "{cut}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
+    let h = harness();
+    let mut ids = Vec::new();
+    for name in ["widget", "gadget", "extra"] {
+        let root = format!("/src/{name}");
+        let project = h.register(&root, &format!("acme/{name}")).await;
+        ids.push(project["id"].as_str().unwrap().to_string());
+        h.vcs
+            .set_worktrees(&root, vec![worktree(&root, Some("main"))]);
+        h.forge.add_issue(vett_testkit::builders::issue(
+            &format!("acme/{name}"),
+            1,
+            &[],
+            ItemState::Open,
+            "2026-11-20T00:00:00Z",
+        ));
+        h.forge.add_milestone(vett_testkit::builders::milestone(
+            &format!("acme/{name}"),
+            1,
+            "v1",
+        ));
+        let usage = vett_core::cost::AgentUsage {
+            model: Some("opus".into()),
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_micros: 1_000_000,
+        };
+        h.state
+            .costs
+            .record(
+                Some(ids.last().unwrap().parse().unwrap()),
+                vett_core::settings::AgentClass::Review,
+                "r",
+                &usage,
+            )
+            .await
+            .unwrap();
+    }
+    let repos = |body: &Value| -> Vec<String> {
+        let mut repos: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["repo"].as_str().unwrap_or_default().to_string())
+            .collect();
+        repos.sort();
+        repos
+    };
+    let one = ids[0].clone();
+    let two = format!("{},{}", ids[0], ids[1]);
+    for (filter, want, usd) in [
+        (one.as_str(), vec!["acme/widget"], 1.0),
+        (two.as_str(), vec!["acme/gadget", "acme/widget"], 2.0),
+    ] {
+        for uri in ["/v1/forge/issues", "/v1/forge/milestones"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(repos(&body), want, "{uri}: {body}");
+        }
+        for uri in ["/v1/worktrees", "/v1/worktrees/map"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(
+                body["items"].as_array().unwrap().len(),
+                want.len(),
+                "{uri}: {body}"
+            );
+        }
+        let (status, body) =
+            call(&h.app, "GET", &format!("/v1/costs?projects={filter}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"]["cost_usd"], json!(usd), "{body}");
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("/v1/costs/summary?projects={filter}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["today_total"]["cost_usd"], json!(usd), "{body}");
+    }
+    // Names and `owner/name` work too, and no filter means every project.
+    let (_, body) = call(
+        &h.app,
+        "GET",
+        "/v1/forge/issues?projects=widget,acme%2Fgadget",
+        None,
+    )
+    .await;
+    assert_eq!(repos(&body), ["acme/gadget", "acme/widget"], "{body}");
+    let (_, body) = call(&h.app, "GET", "/v1/costs", None).await;
+    assert_eq!(body["total"]["cost_usd"], json!(3.0), "{body}");
+    // An unknown project is not found, wherever it is given.
+    for uri in [
+        "/v1/forge/issues",
+        "/v1/forge/milestones",
+        "/v1/worktrees",
+        "/v1/worktrees/map",
+        "/v1/costs",
+        "/v1/costs/summary",
+    ] {
+        let (status, body) =
+            call(&h.app, "GET", &format!("{uri}?projects=widget,nope"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_from_an_issue_carries_it_into_its_launch_plan() {
+    let h = harness();
+    launchable(&h).await;
+    let mut issue = vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    );
+    issue.title = "Login fails on Safari".into();
+    issue.body = "Steps: open the page.".into();
+    h.forge.add_item(issue);
+    h.forge.add_issue_comment(
+        "acme/widget",
+        42,
+        vett_core::forge::IssueComment {
+            author: "maria".into(),
+            body: "Also on iOS.".into(),
+        },
+    );
+
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["slug"], "login-fails-on-safari");
+    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["issue"], 42);
+
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/login-fails-on-safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let text = plan["issue"].as_str().unwrap();
+    assert!(text.contains("Login fails on Safari"), "{text}");
+    assert!(text.contains("Also on iOS."), "{text}");
+
+    // A task without an issue has none; an unknown issue creates nothing.
+    let (_, no_issue) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(no_issue["issue"], Value::Null, "{no_issue}");
+    assert!(no_issue.get("warnings").is_none() || no_issue["warnings"] == json!([]));
+    let (status, missing) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn an_unreadable_issue_warns_but_still_plans_the_launch() {
+    let h = harness();
+    launchable(&h).await;
+    h.forge.add_item(vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    ));
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "safari", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    h.forge.fail_repo(
+        "acme/widget",
+        vett_core::error::PortError::internal("gh is down"),
+    );
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["issue"], Value::Null);
+    let warning = plan["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("#42") && warning.contains("gh is down"),
+        "{warning}"
+    );
+}
+
+mod milestone_management {
+    use vett_core::forge::{ItemKind, MilestoneState};
+    use vett_testkit::builders::{forge_item, milestone};
+    use vett_testkit::fakes::ForgeEdit;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.add_milestone(milestone("acme/widget", 1, "v0.4.0"));
+        h.forge.add_milestone(milestone("acme/widget", 2, "v0.5.0"));
+        let mut open = forge_item("acme/widget", ItemKind::Issue, 10, "2026-12-01T00:00:00Z");
+        open.milestone = Some("v0.4.0".into());
+        open.labels = vec!["P1".into()];
+        h.forge.add_item(open);
+        let mut pr = forge_item("acme/widget", ItemKind::Pr, 11, "2026-12-01T00:00:00Z");
+        pr.milestone = Some("v0.4.0".into());
+        h.forge.add_item(pr);
+        let mut done = forge_item("acme/widget", ItemKind::Issue, 12, "2026-12-01T00:00:00Z");
+        done.milestone = Some("v0.4.0".into());
+        done.state = ItemState::Closed;
+        h.forge.add_item(done);
+        h
+    }
+
+    #[tokio::test]
+    async fn create_and_edit_a_milestone() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(
+                json!({"repo": "acme/widget", "title": "v0.6.0", "due_on": "2027-01-31T12:00:00Z"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "v0.6.0");
+        assert_eq!(body["number"], 3);
+        assert_eq!(body["due_on"], "2027-01-31T12:00:00Z");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/edit",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.6.0", "description": "polish", "clear_due": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["description"], "polish");
+        assert_eq!(body["due_on"], Value::Null);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(json!({"repo": "acme/widget", "title": "v0.6.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn semver_titles_are_checked_when_the_setting_is_on() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "PUT",
+            "/v1/settings/milestones.semver",
+            Some(json!({"value": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(json!({"repo": "acme/widget", "title": "someday"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    #[tokio::test]
+    async fn show_lists_open_items_and_high_priority_count() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/show?repo=acme%2Fwidget&milestone=v0.4.0",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["milestone"]["number"], 1);
+        assert_eq!(body["open_items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["open_high_priority"], 1);
+    }
+
+    #[tokio::test]
+    async fn next_proposes_a_version() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/next?repo=acme%2Fwidget&bump=patch",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"repo": "acme/widget", "version": "v0.5.1"}));
+    }
+
+    #[tokio::test]
+    async fn close_refuses_with_open_items_then_rolls_them() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/close",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/close",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0", "roll_to": "v0.5.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["milestone"]["state"], "closed");
+        assert_eq!(body["rolled"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(h.forge.edits().len(), 2);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/reopen",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "open");
+    }
+
+    #[tokio::test]
+    async fn roll_dry_run_then_only_the_confirmed_items() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/roll",
+            Some(json!({"repo": "acme/widget", "from": "v0.4.0", "to": "v0.5.0", "dry_run": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], false);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        assert_eq!(h.forge.edits(), []);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/roll",
+            Some(json!({"repo": "acme/widget", "from": "v0.4.0", "to": "v0.5.0", "only": [11]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], true);
+        assert_eq!(
+            h.forge.edits(),
+            vec![ForgeEdit::Milestone {
+                repo: "acme/widget".parse().unwrap(),
+                kind: ItemKind::Pr,
+                number: 11,
+                milestone: Some("v0.5.0".into()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_a_milestone() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/delete",
+            Some(json!({"repo": "acme/widget", "milestone": "#2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "v0.5.0");
+        assert!(h.forge.milestones().iter().all(|m| m.number != 2));
+        assert!(
+            h.forge
+                .milestones()
+                .iter()
+                .all(|m| m.state == MilestoneState::Open)
+        );
+    }
 }

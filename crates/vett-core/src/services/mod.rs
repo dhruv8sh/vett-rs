@@ -6,6 +6,7 @@ pub mod costs;
 pub mod events;
 pub mod forge_meta;
 pub mod forge_query;
+pub mod milestones;
 pub mod notify;
 pub mod power;
 pub mod project_views;

@@ -1,6 +1,9 @@
 //! Argument vectors for the `gh` subcommands the adapter runs.
 
-use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFilter};
+use vett_core::forge::{
+    ItemKind, LabelEdit, ListQuery, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
+    NewMilestone, NewPr, StateFilter,
+};
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
@@ -134,6 +137,55 @@ pub fn milestones_args(repo: &RepoSlug) -> Vec<String> {
     ]
 }
 
+/// `gh api` writing milestones: `POST .../milestones` (`number` `None`), else `PATCH` or
+/// `DELETE .../milestones/N`. A request body (`--input -`) goes with POST and PATCH.
+pub fn milestone_write_args(repo: &RepoSlug, method: &str, number: Option<u64>) -> Vec<String> {
+    let path = match number {
+        Some(n) => format!("repos/{}/{}/milestones/{n}", repo.owner, repo.name),
+        None => format!("repos/{}/{}/milestones", repo.owner, repo.name),
+    };
+    let mut args = vec!["api".into(), path, "--method".into(), method.into()];
+    if method != "DELETE" {
+        args.extend(["--input".into(), "-".into()]);
+    }
+    args
+}
+
+/// The JSON body creating a milestone (no due date: no `due_on`).
+pub fn new_milestone_body(m: &NewMilestone) -> String {
+    let mut body = serde_json::json!({ "title": m.title, "description": m.description });
+    if let Some(due) = m.due_on {
+        body["due_on"] = serde_json::json!(due.to_string());
+    }
+    body.to_string()
+}
+
+/// The JSON body of a milestone edit: only the fields it changes (`due_on: null` removes
+/// the due date).
+pub fn milestone_edit_body(edit: &MilestoneEdit) -> String {
+    let mut body = serde_json::Map::new();
+    if let Some(title) = &edit.title {
+        body.insert("title".into(), serde_json::json!(title));
+    }
+    if let Some(description) = &edit.description {
+        body.insert("description".into(), serde_json::json!(description));
+    }
+    if let Some(due) = edit.due_on {
+        body.insert(
+            "due_on".into(),
+            serde_json::json!(due.map(|d| d.to_string())),
+        );
+    }
+    if let Some(state) = edit.state {
+        let state = match state {
+            MilestoneState::Open => "open",
+            MilestoneState::Closed => "closed",
+        };
+        body.insert("state".into(), serde_json::json!(state));
+    }
+    serde_json::Value::Object(body).to_string()
+}
+
 /// Issues and pull requests of milestone `number`, every page (`--slurp`: one array of
 /// pages).
 pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
@@ -152,6 +204,19 @@ pub fn issue_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     vec![
         "api".into(),
         format!("repos/{}/{}/issues/{number}", repo.owner, repo.name),
+    ]
+}
+
+/// Every comment of issue `number`, oldest first (`--slurp`: one array of pages).
+pub fn issue_comments_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/issues/{number}/comments?per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--slurp".into(),
     ]
 }
 
@@ -206,6 +271,39 @@ pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
         "graphql".into(),
         "-f".into(),
         format!("query={}", project_items_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+/// The fragment of [`review_threads_query`]: a pull request's first 100 review threads,
+/// each resolved or not and outdated or not.
+pub const REVIEW_THREADS_FRAGMENT: &str =
+    "fragment T on PullRequest { reviewThreads(first: 100) { nodes { isResolved isOutdated } } }";
+
+/// One GraphQL query for the review threads of every one of `numbers`: an alias `p<N>` per
+/// pull request (numbers are integers, so inlining them is safe).
+pub fn review_threads_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("p{n}: pullRequest(number: {n}) {{ ...T }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} {REVIEW_THREADS_FRAGMENT}",
+        aliases.join(" ")
+    )
+}
+
+/// The review threads of pull requests `numbers` (at most [`PROJECT_ITEMS_BATCH`]) of
+/// `repo`: one query.
+pub fn review_threads_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", review_threads_query(numbers)),
         "-f".into(),
         format!("owner={}", repo.owner),
         "-f".into(),
@@ -282,6 +380,19 @@ pub fn edit_labels_args(
         args.extend(["--remove-label".into(), name.clone()]);
     }
     args
+}
+
+/// `gh issue|pr view N --json labels`: the labels an item has.
+pub fn item_labels_args(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
+    vec![
+        kind.as_str().into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "labels".into(),
+    ]
 }
 
 /// The open pull request whose head is `head`.
@@ -459,6 +570,70 @@ pub fn project_snapshot_args(
     ];
     if let Some(q) = filter.filter(|q| !q.trim().is_empty()) {
         args.extend(["-f".into(), format!("q={q}")]);
+    }
+    args
+}
+
+/// `gh api -X POST repos/{o}/{r}/labels`: answers with the label as GitHub stored it.
+pub fn create_label_args(repo: &RepoSlug, label: &NewLabel) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "-X".into(),
+        "POST".into(),
+        format!("repos/{repo}/labels"),
+        "-f".into(),
+        format!("name={}", label.name),
+    ];
+    if let Some(color) = &label.color {
+        args.extend(["-f".into(), format!("color={color}")]);
+    }
+    args.extend(["-f".into(), format!("description={}", label.description)]);
+    args
+}
+
+/// The node ids of issue `a` (with its parent's) and, when given, of issue `b`.
+pub fn issue_ids_query(with_b: bool) -> String {
+    if with_b {
+        "query($owner: String!, $name: String!, $a: Int!, $b: Int!) { repository(owner: $owner, name: $name) { a: issue(number: $a) { id parent { id } } b: issue(number: $b) { id } } }".to_string()
+    } else {
+        "query($owner: String!, $name: String!, $a: Int!) { repository(owner: $owner, name: $name) { a: issue(number: $a) { id parent { id } } } }".to_string()
+    }
+}
+
+pub fn issue_ids_args(repo: &RepoSlug, a: u64, b: Option<u64>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", issue_ids_query(b.is_some())),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("a={a}"),
+    ];
+    if let Some(b) = b {
+        args.extend(["-F".into(), format!("b={b}")]);
+    }
+    args
+}
+
+pub const ADD_SUB_ISSUE: &str = "mutation($issue: ID!, $sub: ID!) { addSubIssue(input: {issueId: $issue, subIssueId: $sub, replaceParent: true}) { clientMutationId } }";
+pub const REMOVE_SUB_ISSUE: &str = "mutation($issue: ID!, $sub: ID!) { removeSubIssue(input: {issueId: $issue, subIssueId: $sub}) { clientMutationId } }";
+pub const ADD_BLOCKED_BY: &str = "mutation($issue: ID!, $by: ID!) { addBlockedBy(input: {issueId: $issue, blockingIssueId: $by}) { clientMutationId } }";
+pub const REMOVE_BLOCKED_BY: &str = "mutation($issue: ID!, $by: ID!) { removeBlockedBy(input: {issueId: $issue, blockingIssueId: $by}) { clientMutationId } }";
+
+/// `gh api graphql` running `mutation` with string variables `vars`.
+pub fn mutation_args(mutation: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={mutation}"),
+    ];
+    for (k, v) in vars {
+        args.extend(["-f".into(), format!("{k}={v}")]);
     }
     args
 }

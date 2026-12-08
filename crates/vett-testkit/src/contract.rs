@@ -204,6 +204,7 @@ async fn tasks_round_trip<S: Store + TaskStore>(store: &S) {
     });
     let mut b = task(11, &widget, "b");
     b.created_at = ts("2026-11-26T13:00:00Z");
+    b.issue = Some(34);
     let c = task(12, &gadget, "c");
     for t in [&b, &a, &c] {
         store.insert_task(t).await.unwrap();

@@ -15,6 +15,9 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
         ScopeParam::All
     };
     let cwd = Some(cwd()?.display().to_string());
+    // Resolved here: a path like `.` works, and an unknown project fails before any listing.
+    let projects = super::find_projects(ctx, &args.project).await?;
+    let projects = super::project_ids(&projects);
     let params = |mine| ListParams {
         scope,
         cwd: cwd.clone(),
@@ -25,15 +28,10 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
         },
         mine,
         limit: args.limit,
+        projects: projects.clone(),
         ..Default::default()
     };
     let meta = matches!(args.what, ListWhat::Milestones | ListWhat::Labels);
-    if args.project.is_some() && !meta {
-        return Err(ErrorBody::new(
-            ErrorCode::Usage,
-            "--project only applies to milestones and labels",
-        ));
-    }
     if meta && args.closed {
         return Err(ErrorBody::new(
             ErrorCode::Usage,
@@ -43,8 +41,9 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
     let meta_params = ForgeMetaParams {
         scope,
         cwd: cwd.clone(),
-        project: args.project.clone(),
+        project: None,
         repo: None,
+        projects: projects.clone(),
     };
     match args.what {
         ListWhat::Milestones => {
@@ -69,20 +68,19 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
                     &ScopeParams {
                         scope,
                         cwd: cwd.clone(),
+                        projects: projects.clone(),
                     },
                 )
                 .await?;
             output::worktrees(ctx.json, &list);
         }
         ListWhat::Prs | ListWhat::MyPrs => {
+            let mine = matches!(args.what, ListWhat::MyPrs);
             let list: ListDto<PullRequestDto> = ctx
                 .client
-                .get_query(
-                    routes::FORGE_PRS,
-                    &params(matches!(args.what, ListWhat::MyPrs)),
-                )
+                .get_query(routes::FORGE_PRS, &params(mine))
                 .await?;
-            output::prs(ctx.json, &list);
+            output::prs(ctx.json, &list, mine);
         }
         ListWhat::Issues | ListWhat::MyIssues => {
             let list: ListDto<IssueDto> = ctx

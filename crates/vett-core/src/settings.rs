@@ -75,10 +75,12 @@ pub enum Section {
     Reviews,
     Notifications,
     Cost,
+    /// The terminal UI.
+    Ui,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Self::Context,
         Self::Agents,
         Self::Apps,
@@ -86,6 +88,7 @@ impl Section {
         Self::Reviews,
         Self::Notifications,
         Self::Cost,
+        Self::Ui,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -97,6 +100,7 @@ impl Section {
             Self::Reviews => "reviews",
             Self::Notifications => "notifications",
             Self::Cost => "cost",
+            Self::Ui => "ui",
         }
     }
 
@@ -109,6 +113,7 @@ impl Section {
             Self::Reviews => "Reviews",
             Self::Notifications => "Notifications",
             Self::Cost => "Cost",
+            Self::Ui => "Interface",
         }
     }
 }
@@ -133,6 +138,8 @@ pub enum Kind {
     Files,
     /// An amount of US dollars (`0` or more), or `""` for none.
     Money,
+    /// Names (one word or path each, e.g. projects), in order.
+    Names,
 }
 
 impl Kind {
@@ -145,6 +152,7 @@ impl Kind {
             Self::Command => "command",
             Self::Files => "files",
             Self::Money => "money",
+            Self::Names => "names",
         }
     }
 }
@@ -472,6 +480,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Open the pull request after posting its review (asks once for several)"
     ),
     def!(
+        "milestones.semver",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Milestone titles must be versions (vX.Y.Z) when vett creates or renames them"
+    ),
+    def!(
         "refresh.forge_secs",
         Toggles,
         Kind::Int { min: 5, max: 3600 },
@@ -586,7 +601,19 @@ pub const SETTINGS: &[SettingDef] = &[
         DefaultValue::Str(""),
         "Most US dollars agent calls may cost per local day (empty: no cap); past it new background calls are refused"
     ),
+    def!(
+        "ui.default_projects",
+        Ui,
+        Kind::Names,
+        DefaultValue::NoFiles,
+        "Projects the terminal UI starts focused on (names, ids, roots or owner/name; empty: all; global only)"
+    ),
 ];
+
+/// Settings only the global scope may set.
+pub fn global_only(key: &str) -> bool {
+    matches!(key, "explain.max_concurrent" | "ui.default_projects")
+}
 
 /// The setting named `key`.
 pub fn def(key: &str) -> Option<&'static SettingDef> {
@@ -615,9 +642,9 @@ pub fn coerce(kind: Kind, value: Value) -> Result<Value, String> {
             .parse::<i64>()
             .map(Value::from)
             .map_err(|_| format!("`{text}` is not a whole number")),
-        Kind::Files => {
+        Kind::Files | Kind::Names => {
             if text.starts_with('[') {
-                serde_json::from_str(text).map_err(|e| format!("not a JSON list of files: {e}"))
+                serde_json::from_str(text).map_err(|e| format!("not a JSON list: {e}"))
             } else {
                 Ok(Value::Array(
                     text.split(',')
@@ -733,7 +760,29 @@ pub fn validate(def: &SettingDef, value: Value) -> Result<Value, String> {
             }
             Ok(Value::Array(out))
         }
+        Kind::Names => names(key, value),
     }
+}
+
+/// A list of names for `key`: trimmed, each once, none empty or hiding characters.
+fn names(key: &str, value: Value) -> Result<Value, String> {
+    let Value::Array(items) = value else {
+        return Err(format!("{key} is a list of names"));
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str().map(str::trim) else {
+            return Err(format!("{key}: every name is a string"));
+        };
+        if name.is_empty() || name.len() > 4096 || hidden(name) || name.contains('\0') {
+            return Err(format!("{key}: `{name}` is not a usable name"));
+        }
+        let v = Value::from(name);
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Ok(Value::Array(out))
 }
 
 /// A file path that names a file in any project: relative, without `..`. Global file lists

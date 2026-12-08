@@ -57,6 +57,7 @@ fn other_value(kind: Kind, layer: u8) -> Value {
         Kind::Command => json!(format!("prog --layer {layer}")),
         Kind::Files => json!([format!("docs/{layer}.md")]),
         Kind::Money => json!(f64::from(layer) + 1.5),
+        Kind::Names => json!([format!("project-{layer}")]),
     }
 }
 
@@ -67,8 +68,8 @@ async fn every_setting_resolves_system_then_global_then_project_and_says_where_f
         h.guides.add(ROOT, &format!("docs/{n}.md"), "text");
     }
     for def in SETTINGS {
-        if def.key == "explain.max_concurrent" {
-            continue; // global only; see explain_max_concurrent_is_global_only
+        if settings::global_only(def.key) {
+            continue; // see explain_max_concurrent_is_global_only, default_projects_*
         }
         // System default, in both scopes.
         for scope in [Scope::Global, h.project()] {
@@ -547,4 +548,43 @@ async fn explain_max_concurrent_is_global_only() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn default_projects_is_a_global_list_of_project_names() {
+    let h = harness(&[]).await;
+    let def = settings::find("ui.default_projects").unwrap();
+    assert_eq!(def.section, settings::Section::Ui);
+    let got = h.settings.get(Scope::Global, def.key).await.unwrap();
+    assert_eq!((got.value, got.source), (json!([]), Source::System));
+    // As the command line sends it: comma-separated, trimmed, each once.
+    let set = h
+        .settings
+        .set(
+            Scope::Global,
+            def.key,
+            json!(" widget, acme/gadget ,widget"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set.value, json!(["widget", "acme/gadget"]));
+    let set = h
+        .settings
+        .set(Scope::Global, def.key, json!(["/src/x"]))
+        .await
+        .unwrap();
+    assert_eq!(set.value, json!(["/src/x"]));
+    for bad in [json!(3), json!([1]), json!(["a\u{202e}b"])] {
+        assert!(
+            matches!(
+                h.settings.set(Scope::Global, def.key, bad.clone()).await,
+                Err(CoreError::Invalid { .. })
+            ),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        h.settings.set(h.project(), def.key, json!("widget")).await,
+        Err(CoreError::Invalid { .. })
+    ));
 }

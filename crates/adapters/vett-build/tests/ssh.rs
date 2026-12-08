@@ -419,3 +419,21 @@ async fn odd_project_names_make_safe_directory_names() {
     );
     assert!(!started.source.contains(".."), "{}", started.source);
 }
+
+#[tokio::test]
+async fn hostile_commands_and_paths_reach_the_remote_shell_intact() {
+    let fx = Fx::new();
+    let root = fx.path("rem ote'$(x)\"`y`");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut host = fx.host();
+    host.root = root.to_str().unwrap().into();
+    let runner = SshRemoteRunner::new(host).unwrap();
+    // The command is the user's own shell text: it runs exactly as written, once.
+    let command = "printf '%s|' \"it's\" '$HOME' \"a\\\"b\" '`x`' 'semi;colon' \"$((1+2))\"";
+    let stage = fx.stage(9, command);
+    let started = runner.start(&stage).await.unwrap();
+    assert!(started.source.starts_with(root.to_str().unwrap()));
+    assert_eq!(started.build.done.await, BuildOutcome::Exited(0));
+    let log = std::fs::read_to_string(&stage.log).unwrap();
+    assert_eq!(log, "it's|$HOME|a\"b|`x`|semi;colon|3|");
+}

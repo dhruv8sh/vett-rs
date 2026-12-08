@@ -6,11 +6,13 @@ use crate::ctx::Ctx;
 use crate::output;
 
 pub async fn run(ctx: &Ctx, args: CostArgs) -> CmdResult {
+    let projects = super::find_projects(ctx, &args.project).await?;
     let report = ctx
         .client
         .costs(&CostParams {
             since: Some(args.since),
-            project: args.project,
+            project: None,
+            projects: super::project_ids(&projects),
             by: Some(args.by.as_str().to_string()),
         })
         .await?;

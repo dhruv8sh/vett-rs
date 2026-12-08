@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use vett_api::{
-    ErrorBody, ErrorCode, SelectionRequestDto, SettingsDto, SuggestBaseDto, TaskDto,
-    TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
+    ErrorBody, ErrorCode, SelectionRequestDto, SettingsDto, TaskDto, TaskLaunchPlanDto,
+    TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
 };
 use vett_daemon::config::Config;
 use vett_launch::{Attached, Mode, Request, refs, terminal};
@@ -38,9 +38,6 @@ struct Launched<'a> {
     /// Whether the daemon recorded the launch (`task.launched`).
     recorded: bool,
     warnings: Vec<String>,
-    /// The agent's suggestion, when the task was created with `--base auto`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suggested_base: Option<&'a SuggestBaseDto>,
 }
 
 fn usage(message: impl Into<String>) -> ErrorBody {
@@ -54,23 +51,27 @@ pub async fn run(
     project: Option<String>,
     opts: LaunchArgs,
 ) -> CmdResult {
-    run_with(ctx, task, project, opts, None).await
+    if let Some(doc) = start(ctx, task, project, opts).await? {
+        output::print_json(&doc);
+    }
+    Ok(())
 }
 
-/// [`run`], with the base suggestion the task was created from in the `--json` document.
+/// [`run`], but with `--json` the launch document is returned instead of printed, so
+/// `task new --launch` can put it in the task's document.
 #[allow(clippy::too_many_lines)]
-pub async fn run_with(
+pub async fn start(
     ctx: &Ctx,
     task: &TaskDto,
     project: Option<String>,
     opts: LaunchArgs,
-    suggested_base: Option<&SuggestBaseDto>,
-) -> CmdResult {
+) -> Result<Option<serde_json::Value>, ErrorBody> {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     check_agent(&opts)?;
     if opts.selection.dry_run_selection {
-        return dry_run(ctx, &task.project_id, &opts).await;
+        dry_run(ctx, &task.project_id, &opts).await?;
+        return Ok(None);
     }
     // The project's apps (terminal, editor).
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
@@ -91,6 +92,11 @@ pub async fn run_with(
         &mut warnings,
     )
     .await?;
+    for w in &launch.warnings {
+        eprintln!("warning: {w}");
+        warnings.push(w.clone());
+    }
+    let prompt = with_issue(launch.issue.as_deref(), prompt);
     let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let asks =
         vett_launch::confirmations(mode, tty, opts.yes, opts.i_understand_bypass).map_err(usage)?;
@@ -110,7 +116,7 @@ pub async fn run_with(
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
+    let plan = vett_launch::plan(&req, &term)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
     ask(asks, mode, &task.slug, term.kind.name())?;
 
@@ -143,7 +149,7 @@ pub async fn run_with(
     if ctx.json {
         let mut argv = vec![plan.terminal.program.to_string_lossy().into_owned()];
         argv.extend(lossy(&plan.args));
-        output::print_json(&Launched {
+        let doc = serde_json::to_value(Launched {
             task: &task.slug,
             project: &task.project,
             worktree: &task.worktree,
@@ -157,18 +163,18 @@ pub async fn run_with(
             pid,
             recorded: recorded.is_ok(),
             warnings,
-            suggested_base,
-        });
-    } else {
-        out!(
-            "Launched claude ({}) for {} in a new {} window",
-            mode.as_str(),
-            task.slug,
-            term.kind.name()
-        );
-        out!("  worktree: {}", task.worktree);
+        })
+        .map_err(|e| ErrorBody::internal(format!("serializing the launch: {e}")))?;
+        return Ok(Some(doc));
     }
-    Ok(())
+    out!(
+        "Launched claude ({}) for {} in a new {} window",
+        mode.as_str(),
+        task.slug,
+        term.kind.name()
+    );
+    out!("  worktree: {}", task.worktree);
+    Ok(None)
 }
 
 fn check_agent(opts: &LaunchArgs) -> Result<(), ErrorBody> {
@@ -377,6 +383,15 @@ async fn edit_prompt(
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the prompt file: {e}")))?;
     Ok(strip_comments(&edited))
+}
+
+/// The task's issue first, then what the user wrote.
+fn with_issue(issue: Option<&str>, prompt: String) -> String {
+    match issue.map(str::trim) {
+        Some(issue) if !issue.is_empty() && prompt.is_empty() => issue.to_string(),
+        Some(issue) if !issue.is_empty() => format!("{issue}\n\n{prompt}"),
+        _ => prompt,
+    }
 }
 
 fn strip_comments(text: &str) -> String {

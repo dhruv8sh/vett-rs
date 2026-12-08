@@ -3,6 +3,7 @@ mod builds;
 mod costs;
 mod events;
 mod forge;
+mod milestones;
 mod projects;
 mod reviews;
 mod selection;
@@ -18,6 +19,7 @@ use axum::Router;
 use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post, put};
 use vett_api::{ErrorBody, ErrorCode, ScopeParam, routes};
+use vett_core::project::Project;
 use vett_core::services::forge_query::Scope;
 
 use crate::error::ApiError;
@@ -59,15 +61,29 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
+        .route(routes::FORGE_MILESTONE_SHOW, get(milestones::show))
+        .route(routes::FORGE_MILESTONE_CREATE, post(milestones::create))
+        .route(routes::FORGE_MILESTONE_EDIT, post(milestones::edit))
+        .route(routes::FORGE_MILESTONE_CLOSE, post(milestones::close))
+        .route(routes::FORGE_MILESTONE_REOPEN, post(milestones::reopen))
+        .route(routes::FORGE_MILESTONE_DELETE, post(milestones::delete))
+        .route(routes::FORGE_MILESTONE_NEXT, get(milestones::next))
+        .route(routes::FORGE_MILESTONE_ROLL, post(milestones::roll_items))
         .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))
         .route(
             routes::FORGE_PROJECT_VIEW_ITEMS,
             get(forge::project_view_items),
         )
-        .route(routes::FORGE_LABELS, get(forge::labels))
+        .route(
+            routes::FORGE_LABELS,
+            get(forge::labels).post(forge::create_label),
+        )
         .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
         .route(routes::FORGE_PR_DRAFT, post(forge::set_pr_draft))
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
+        .route(routes::FORGE_ITEM_PARENT, post(forge::set_parent))
+        .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))
+        .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::WORKTREES_MAP, get(worktrees::map))
         .route(routes::WORKTREES_PRUNE, post(worktrees::prune))
@@ -156,6 +172,44 @@ pub(crate) async fn resolve_scope(
             }
             Ok(Scope::All)
         }
+    }
+}
+
+/// The projects a `projects` filter names (comma-separated names, ids, roots or `owner/name`
+/// slugs), or `None` when it names none. One unknown selector fails the request.
+pub(crate) async fn selected_projects(
+    s: &AppState,
+    projects: Option<&str>,
+) -> Result<Option<Vec<Project>>, ApiError> {
+    let selectors: Vec<&str> = projects
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if selectors.is_empty() {
+        return Ok(None);
+    }
+    let mut found: Vec<Project> = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let project = reviews::find_project(s, selector).await?;
+        if !found.iter().any(|p| p.id == project.id) {
+            found.push(project);
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The projects of `projects` when it names any, else [`resolve_scope`].
+pub(crate) async fn resolve_scope_in(
+    s: &AppState,
+    scope: ScopeParam,
+    cwd: Option<&str>,
+    projects: Option<&str>,
+) -> Result<Scope, ApiError> {
+    match selected_projects(s, projects).await? {
+        Some(projects) => Ok(Scope::Projects(projects)),
+        None => resolve_scope(s, scope, cwd).await,
     }
 }
 

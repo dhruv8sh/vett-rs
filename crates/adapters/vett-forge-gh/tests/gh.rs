@@ -738,6 +738,35 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn parses_issue_comments_across_pages() {
+        let json = r#"[[{"user": {"login": "maria"}, "body": "Also on iOS."}],
+                       [{"user": null, "body": null}]]"#;
+        let comments = vett_forge_gh::parse::parse_issue_comments(json).unwrap();
+        assert_eq!(
+            comments,
+            [
+                vett_core::forge::IssueComment {
+                    author: "maria".into(),
+                    body: "Also on iOS.".into(),
+                },
+                vett_core::forge::IssueComment {
+                    author: "ghost".into(),
+                    body: String::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            vett_forge_gh::args::issue_comments_args(&repo(), 40),
+            [
+                "api",
+                "repos/acme/widget/issues/40/comments?per_page=100",
+                "--paginate",
+                "--slurp"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_milestone_items_across_pages_without_the_prs() {
         let items = parse_milestone_items(&repo(), &read("milestone_items.json")).unwrap();
         // The fixture holds issues #40 and #43 and pull requests #41 and #42: the PRs
@@ -796,18 +825,30 @@ mod milestones_and_labels {
             recorded,
             "issue\nedit\n5\n--repo\nacme/widget\n--remove-milestone\n"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_labels_edits_then_reads_the_items_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = format!(
+            "printf '%s ' \"$@\" >> '{calls}'\necho >> '{calls}'\ncase \"$2\" in\n  view) echo '{{\"labels\":[{{\"id\":\"L1\",\"name\":\"cli\"}},{{\"id\":\"L2\",\"name\":\"bug\"}}]}}' ;;\n  *) : ;;\nesac",
+            calls = calls.display(),
+        );
+        let forge = GhForge::new(fake_gh(dir.path(), &script));
         let edit = LabelEdit {
             add: vec!["bug".into()],
             remove: vec![],
         };
-        forge
+        let labels = forge
             .edit_labels(&repo(), ItemKind::Pr, 6, &edit)
             .await
             .unwrap();
-        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(labels, ["cli", "bug"]);
         assert_eq!(
-            recorded,
-            "pr\nedit\n6\n--repo\nacme/widget\n--add-label\nbug\n"
+            std::fs::read_to_string(&calls).unwrap(),
+            "pr edit 6 --repo acme/widget --add-label bug \n\
+             pr view 6 --repo acme/widget --json labels \n"
         );
     }
 
@@ -1449,5 +1490,186 @@ mod project_views {
             .await
             .unwrap();
         assert_eq!(found[&41].len(), 3);
+    }
+}
+
+mod review_threads {
+    use vett_forge_gh::args::{review_threads_args, review_threads_query};
+    use vett_forge_gh::parse::parse_unresolved_threads;
+
+    use super::*;
+
+    #[test]
+    fn review_threads_args_are_one_aliased_graphql_query() {
+        let args = review_threads_args(&repo(), &[5, 6]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={}", review_threads_query(&[5, 6])),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        let query = review_threads_query(&[5, 6]);
+        for part in [
+            "repository(owner: $owner, name: $name)",
+            "p5: pullRequest(number: 5) { ...T }",
+            "p6: pullRequest(number: 6) { ...T }",
+            "reviewThreads(first: 100) { nodes { isResolved isOutdated } }",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn counts_unresolved_threads_that_are_not_outdated() {
+        let json = r#"{"data": {"repository": {
+            "p5": {"reviewThreads": {"nodes": [
+                {"isResolved": true, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": true}
+            ]}},
+            "p6": {"reviewThreads": {"nodes": []}},
+            "p7": null
+        }}}"#;
+        let found = parse_unresolved_threads(json).unwrap();
+        assert_eq!(found.get(&5), Some(&2));
+        assert_eq!(found.get(&6), Some(&0));
+        assert_eq!(found.get(&7), None, "a missing PR is left out");
+    }
+
+    #[test]
+    fn review_threads_of_a_missing_repository_are_not_found() {
+        let err = parse_unresolved_threads(r#"{"data": {"repository": null}}"#).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+    }
+}
+
+mod milestone_writes {
+    use vett_core::Timestamp;
+    use vett_core::forge::{MilestoneEdit, MilestoneState, NewMilestone};
+
+    use super::*;
+
+    const MILESTONE: &str = r#"{"url": "https://api.github.com/repos/acme/widget/milestones/4",
+        "html_url": "https://github.com/acme/widget/milestone/4", "number": 4, "title": "v0.5.0",
+        "description": "Next", "state": "open", "open_issues": 0, "closed_issues": 0,
+        "due_on": "2027-01-31T08:00:00Z"}"#;
+
+    /// A fake gh that records its argv and stdin, then prints `MILESTONE`.
+    fn gh(dir: &Path) -> PathBuf {
+        let response = dir.join("response.json");
+        std::fs::write(&response, MILESTONE).unwrap();
+        fake_gh(
+            dir,
+            &format!(
+                "printf '%s\\n' \"$@\" > '{d}/argv'\ncat > '{d}/stdin'\ncat '{r}'",
+                d = dir.display(),
+                r = response.display()
+            ),
+        )
+    }
+
+    fn argv(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn stdin(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("stdin")).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_milestone_posts_the_fields_and_reads_the_new_milestone() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = GhForge::new(gh(dir.path()))
+            .create_milestone(
+                &repo(),
+                &NewMilestone {
+                    title: "v0.5.0".into(),
+                    description: "Next".into(),
+                    due_on: Some("2027-01-31T12:00:00Z".parse::<Timestamp>().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(made.number, 4);
+        assert_eq!(made.repo, repo());
+        assert_eq!(made.state, MilestoneState::Open);
+        assert_eq!(
+            argv(dir.path()),
+            [
+                "api",
+                "repos/acme/widget/milestones",
+                "--method",
+                "POST",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(
+            stdin(dir.path()),
+            serde_json::json!({
+                "title": "v0.5.0",
+                "description": "Next",
+                "due_on": "2027-01-31T12:00:00Z",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_milestone_patches_only_the_given_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        GhForge::new(gh(dir.path()))
+            .update_milestone(
+                &repo(),
+                4,
+                &MilestoneEdit {
+                    due_on: Some(None),
+                    state: Some(MilestoneState::Closed),
+                    ..MilestoneEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            argv(dir.path())[..4],
+            ["api", "repos/acme/widget/milestones/4", "--method", "PATCH"]
+        );
+        assert_eq!(
+            stdin(dir.path()),
+            serde_json::json!({ "due_on": null, "state": "closed" })
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_milestone_sends_a_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "printf '%s\\n' \"$@\" > '{d}/argv'",
+            d = dir.path().display()
+        );
+        GhForge::new(fake_gh(dir.path(), &script))
+            .delete_milestone(&repo(), 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            argv(dir.path()),
+            [
+                "api",
+                "repos/acme/widget/milestones/4",
+                "--method",
+                "DELETE"
+            ]
+        );
     }
 }

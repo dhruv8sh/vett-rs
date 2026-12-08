@@ -15,8 +15,9 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
+    NewMilestone, NewPr, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -330,12 +331,17 @@ struct ForgeData {
     milestones: Vec<Milestone>,
     labels: Vec<Label>,
     items: Vec<ForgeItem>,
+    issue_comments: HashMap<(RepoSlug, u64), Vec<IssueComment>>,
     linked: HashMap<(RepoSlug, u64), Vec<LinkedPr>>,
     fail_linked: bool,
     project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
     fail_project_items: Option<PortError>,
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
+    unresolved_threads: HashMap<(RepoSlug, u64), u32>,
+    fail_unresolved_threads: Option<PortError>,
+    /// The `numbers` of each `unresolved_threads` call, in order.
+    thread_calls: Vec<(RepoSlug, Vec<u64>)>,
     edits: Vec<ForgeEdit>,
     /// Open pull requests by head branch.
     open_heads: HashMap<(RepoSlug, String), Created>,
@@ -344,6 +350,8 @@ struct ForgeData {
     fail_next_create: Option<PortError>,
     next_number: u64,
     boards: Vec<(RepoSlug, BoardInfo)>,
+    created_labels: Vec<NewLabel>,
+    fail_links: Option<PortError>,
     board_adds: Vec<(RepoSlug, String, Option<String>)>,
     fail_board_add: Option<PortError>,
 }
@@ -367,6 +375,17 @@ pub enum ForgeEdit {
         repo: RepoSlug,
         number: u64,
         draft: bool,
+    },
+    Parent {
+        repo: RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    },
+    BlockedBy {
+        repo: RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
     },
 }
 
@@ -426,11 +445,25 @@ impl FakeForge {
     pub fn add_milestone(&self, milestone: Milestone) {
         self.0.lock().unwrap().milestones.push(milestone);
     }
+    /// Milestones as they are now (after creates, updates and deletes).
+    pub fn milestones(&self) -> Vec<Milestone> {
+        self.0.lock().unwrap().milestones.clone()
+    }
     pub fn add_label(&self, label: Label) {
         self.0.lock().unwrap().labels.push(label);
     }
     /// An issue or PR that `milestone_items` lists when it is in a milestone, and that
     /// `set_milestone`/`edit_labels` change.
+    /// A comment on issue `number` of `repo`, after the ones added before.
+    pub fn add_issue_comment(&self, repo: &str, number: u64, comment: IssueComment) {
+        self.0
+            .lock()
+            .unwrap()
+            .issue_comments
+            .entry((slug(repo), number))
+            .or_default()
+            .push(comment);
+    }
     pub fn add_item(&self, item: ForgeItem) {
         self.0.lock().unwrap().items.push(item);
     }
@@ -476,8 +509,36 @@ impl FakeForge {
     pub fn project_item_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
         self.0.lock().unwrap().project_item_calls.clone()
     }
+    /// Pull request `number` of `repo` has `count` unresolved review threads (others: 0).
+    pub fn set_unresolved_threads(&self, repo: &str, number: u64, count: u32) {
+        self.0
+            .lock()
+            .unwrap()
+            .unresolved_threads
+            .insert((slug(repo), number), count);
+    }
+    /// Every later `unresolved_threads` fails with `error`.
+    pub fn fail_unresolved_threads(&self, error: PortError) {
+        self.0.lock().unwrap().fail_unresolved_threads = Some(error);
+    }
+    /// The repo and numbers of each `unresolved_threads` call so far.
+    pub fn thread_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
+        self.0.lock().unwrap().thread_calls.clone()
+    }
     pub fn items(&self) -> Vec<ForgeItem> {
         self.0.lock().unwrap().items.clone()
+    }
+    /// Every label, added or created.
+    pub fn labels(&self) -> Vec<Label> {
+        self.0.lock().unwrap().labels.clone()
+    }
+    /// Every later `set_parent` and `set_blocked_by` fails with `error`.
+    pub fn fail_links(&self, error: PortError) {
+        self.0.lock().unwrap().fail_links = Some(error);
+    }
+    /// Labels created with `create_label` so far, as asked for.
+    pub fn created_labels(&self) -> Vec<NewLabel> {
+        self.0.lock().unwrap().created_labels.clone()
     }
     /// Milestone and label changes applied so far, in order.
     pub fn edits(&self) -> Vec<ForgeEdit> {
@@ -766,6 +827,22 @@ impl Forge for FakeForge {
             .collect())
     }
 
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .issue_comments
+            .get(&(repo.clone(), number))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
@@ -831,6 +908,29 @@ impl Forge for FakeForge {
             .collect())
     }
 
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.thread_calls.push((repo.clone(), numbers.to_vec()));
+        if let Some(err) = &data.fail_unresolved_threads {
+            return Err(err.clone());
+        }
+        Ok(numbers
+            .iter()
+            .map(|n| {
+                let count = data
+                    .unresolved_threads
+                    .get(&(repo.clone(), *n))
+                    .copied()
+                    .unwrap_or(0);
+                (*n, count)
+            })
+            .collect())
+    }
+
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
@@ -842,6 +942,109 @@ impl Forge for FakeForge {
             .filter(|l| &l.repo == repo)
             .cloned()
             .collect())
+    }
+
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        new: &NewMilestone,
+    ) -> Result<Milestone, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let mine = data.milestones.iter().filter(|m| &m.repo == repo);
+        if mine.clone().any(|m| m.title == new.title) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{repo} already has milestone {}", new.title),
+            ));
+        }
+        let number = mine.map(|m| m.number).max().unwrap_or(0) + 1;
+        let milestone = Milestone {
+            repo: repo.clone(),
+            number,
+            title: new.title.clone(),
+            description: new.description.clone(),
+            state: MilestoneState::Open,
+            due_on: new.due_on,
+            open_issues: 0,
+            closed_issues: 0,
+            url: format!("https://github.com/{repo}/milestone/{number}"),
+        };
+        data.milestones.push(milestone.clone());
+        Ok(milestone)
+    }
+
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(m) = data
+            .milestones
+            .iter_mut()
+            .find(|m| &m.repo == repo && m.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        let old = m.title.clone();
+        if let Some(title) = &edit.title {
+            m.title.clone_from(title);
+        }
+        if let Some(description) = &edit.description {
+            m.description.clone_from(description);
+        }
+        if let Some(due_on) = edit.due_on {
+            m.due_on = due_on;
+        }
+        if let Some(state) = edit.state {
+            m.state = state;
+        }
+        let updated = m.clone();
+        // Items follow a renamed milestone, as on GitHub.
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(old.as_str()))
+        {
+            item.milestone = Some(updated.title.clone());
+        }
+        Ok(updated)
+    }
+
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(at) = data
+            .milestones
+            .iter()
+            .position(|m| &m.repo == repo && m.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        let title = data.milestones.remove(at).title;
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
+        {
+            item.milestone = None;
+        }
+        Ok(())
     }
 
     async fn set_milestone(
@@ -906,11 +1109,12 @@ impl Forge for FakeForge {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<String>, PortError> {
         let mut data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
+        let mut labels = Vec::new();
         for item in data
             .items
             .iter_mut()
@@ -922,12 +1126,67 @@ impl Forge for FakeForge {
                     item.labels.push(add.clone());
                 }
             }
+            labels.clone_from(&item.labels);
         }
         data.edits.push(ForgeEdit::Labels {
             repo: repo.clone(),
             kind,
             number,
             edit: edit.clone(),
+        });
+        Ok(labels)
+    }
+
+    async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let created = Label {
+            repo: repo.clone(),
+            name: label.name.clone(),
+            color: label.color.clone().unwrap_or_else(|| "ededed".to_string()),
+            description: label.description.clone(),
+        };
+        data.created_labels.push(label.clone());
+        data.labels.push(created.clone());
+        Ok(created)
+    }
+
+    async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo).or(data.fail_links.as_ref()) {
+            return Err(err.clone());
+        }
+        data.edits.push(ForgeEdit::Parent {
+            repo: repo.clone(),
+            child,
+            parent,
+        });
+        Ok(())
+    }
+
+    async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo).or(data.fail_links.as_ref()) {
+            return Err(err.clone());
+        }
+        data.edits.push(ForgeEdit::BlockedBy {
+            repo: repo.clone(),
+            number,
+            by,
+            blocked,
         });
         Ok(())
     }
