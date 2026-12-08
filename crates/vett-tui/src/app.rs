@@ -218,6 +218,8 @@ pub enum Action {
         repo: String,
         title: String,
     },
+    /// Open the milestone title / due date / description dialog.
+    MilestoneForm(milestones::MilestoneForm),
     /// Plan rolling `from` into `to` (dry run), then ask; `close`: close `from` after.
     PlanRoll {
         repo: String,
@@ -297,6 +299,11 @@ pub enum Modal {
     },
     /// Must be acknowledged with `enter`/`esc`.
     Notice(Notice),
+    /// A milestone's title, due date and description being typed (`n`, `e` in Milestones).
+    Input {
+        dialog: crate::widgets::InputDialog,
+        form: milestones::MilestoneForm,
+    },
     /// Check the labels `item` should have; `enter` asks to apply the difference.
     LabelPicker {
         item: ItemRef,
@@ -1540,6 +1547,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Modal::ReviewStart(form) => review_start::key(app, form, key),
         Modal::NewTask(form) => new_task::key(app, form, key),
         Modal::Author(form) => author::key(app, form, key),
+        Modal::Input { dialog, form } => milestones::input_key(app, dialog, form, key),
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -1696,7 +1704,7 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             }
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
             Some(Modal::ReviewStart(form)) => review_start::wheel(form, !up),
-            Some(Modal::NewTask(_) | Modal::Author(_)) | None => {}
+            Some(Modal::NewTask(_) | Modal::Author(_) | Modal::Input { .. }) | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
     }
@@ -1774,6 +1782,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             vec![Effect::EditLabels { item, add, remove }]
         }
         action @ (Action::ConfirmCreateMilestone { .. }
+        | Action::MilestoneForm(_)
         | Action::PlanRoll { .. }
         | Action::ConfirmCloseMilestone { .. }
         | Action::Milestone(_)) => milestones::perform(app, action),

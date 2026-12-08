@@ -6,8 +6,9 @@
 //! for it (or offers its existing one) and opens the launch form with the issue as the
 //! prompt. On a `↳` linked-PR row `l` only hints.
 //!
-//! On the list, `n` creates the next version of the selected milestone's project (a
-//! picker of the next patch, minor and major), `R` rolls the selected milestone's open items
+//! On the list, `n` creates a milestone in the selected milestone's project (a picker of
+//! the next patch, minor and major, or a typed title with an optional due date and
+//! description), `e` edits the selected milestone's title, due date and description, `R` rolls the selected milestone's open items
 //! into another open milestone and `x` closes it (rolling its open items first, or leaving
 //! them). Rolling lists the items that will move and asks before moving them.
 
@@ -34,6 +35,7 @@ use crate::views::new_task::{self, BaseMode, NewTaskForm};
 use crate::views::project_views;
 use crate::widgets::Picker;
 use crate::widgets::filter::NO_MATCH;
+use crate::widgets::input::{InputDialog, InputKey, TextField};
 use crate::widgets::modal::ConfirmDialog;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
@@ -58,7 +60,12 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "n",
-        "new milestone: the next version of the project (asks first)",
+        "new milestone: the next version of the project, or a typed title, due date and \
+         description (asks first)",
+    ),
+    (
+        "e",
+        "edit the milestone's title, due date and description (asks first)",
     ),
     (
         "R",
@@ -440,6 +447,14 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info(format!("finding the next versions of {repo}…"));
             Some(vec![Effect::LoadNextVersions { repo }])
         }
+        KeyCode::Char('e') => {
+            let Some(m) = selected_milestone(app).cloned() else {
+                app.info("no milestone selected");
+                return Some(Vec::new());
+            };
+            open_form(app, MilestoneForm::Edit(Box::new(m)), None);
+            Some(Vec::new())
+        }
         KeyCode::Char('R') => {
             let Some(m) = selected_milestone(app).cloned() else {
                 app.info("no milestone selected");
@@ -562,27 +577,32 @@ pub fn on_next_versions(
     let versions = match result {
         Ok(v) => v,
         Err(e) => {
-            app.error(format!(
-                "cannot find the next version of {repo}: {}",
-                describe(&e)
-            ));
+            // No version to bump (e.g. no semver milestone yet): type the title instead.
+            if app.modal.is_none() {
+                let why = format!("no next version: {}", describe(&e));
+                open_form(app, MilestoneForm::Create(repo.to_string()), Some(why));
+            }
             return Vec::new();
         }
     };
     if app.modal.is_some() {
         return Vec::new();
     }
-    let options = versions
+    let mut options: Vec<String> = versions
         .iter()
         .map(|(bump, v)| format!("{v}  ({bump})"))
         .collect();
-    let actions = versions
+    let mut actions: Vec<Action> = versions
         .into_iter()
         .map(|(_, title)| Action::ConfirmCreateMilestone {
             repo: repo.to_string(),
             title,
         })
         .collect();
+    options.push("other: type a title, due date, description…".into());
+    actions.push(Action::MilestoneForm(MilestoneForm::Create(
+        repo.to_string(),
+    )));
     // Minor first, as `vett milestone next` does.
     let picker = Picker::new(format!("New milestone in {repo}"), options).with_cursor(1);
     app.pick(picker, actions);
@@ -595,9 +615,167 @@ pub fn confirm_create(app: &mut App, repo: String, title: String) -> Vec<Effect>
         "Create the milestone on GitHub?",
         vec![format!("{repo}: new milestone {title}")],
     );
-    let effect = Effect::CreateMilestone { repo, title };
+    let effect = Effect::CreateMilestone {
+        repo,
+        title,
+        description: String::new(),
+        due_on: None,
+    };
     app.confirm(dialog, Action::Milestone(Box::new(effect)));
     Vec::new()
+}
+
+/// What a milestone input dialog is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MilestoneForm {
+    /// A new milestone in this repo.
+    Create(String),
+    /// Changing this milestone.
+    Edit(Box<MilestoneDto>),
+}
+
+const TITLE: usize = 0;
+const DUE: usize = 1;
+const DESCRIPTION: usize = 2;
+
+/// Opens the title / due date / description dialog (prefilled when editing), showing
+/// `error` (why it opened) if any.
+pub fn open_form(app: &mut App, form: MilestoneForm, error: Option<String>) {
+    let (title, fields, submit) = match &form {
+        MilestoneForm::Create(repo) => (
+            format!("New milestone in {repo}"),
+            [String::new(), String::new(), String::new()],
+            "create",
+        ),
+        MilestoneForm::Edit(m) => (
+            format!("Edit {} in {}", m.title, m.repo),
+            [
+                m.title.clone(),
+                m.due_on.as_deref().map(due_day).unwrap_or_default(),
+                m.description.clone(),
+            ],
+            "save",
+        ),
+    };
+    let [t, due, desc] = fields;
+    let mut dialog = InputDialog::new(
+        title,
+        vec![
+            TextField::new("title").with_value(t),
+            TextField::new("due")
+                .with_value(due)
+                .with_hint("YYYY-MM-DD (optional)"),
+            TextField::new("description").with_value(desc),
+        ],
+    )
+    .with_submit(submit);
+    dialog.error = error;
+    app.modal = Some(crate::app::Modal::Input { dialog, form });
+}
+
+/// The `YYYY-MM-DD` of an RFC 3339 due date.
+fn due_day(due_on: &str) -> String {
+    due_on.chars().take(10).collect()
+}
+
+/// `YYYY-MM-DD` (noon UTC, as `vett milestone create --due` does) or an RFC 3339 time.
+pub fn parse_due(text: &str) -> Result<String, String> {
+    if text.len() == 10
+        && let Ok(date) = text.parse::<jiff::civil::Date>()
+    {
+        return Ok(format!("{date}T12:00:00Z"));
+    }
+    text.parse::<jiff::Timestamp>()
+        .map(|t| t.to_string())
+        .map_err(|_| format!("`{text}` is not a date: use YYYY-MM-DD"))
+}
+
+/// A key in a milestone input dialog; `enter` checks the fields and asks before sending.
+pub fn input_key(
+    app: &mut App,
+    mut dialog: InputDialog,
+    form: MilestoneForm,
+    key: KeyEvent,
+) -> Vec<Effect> {
+    match dialog.key(key) {
+        InputKey::Cancel => return Vec::new(),
+        InputKey::Handled => {}
+        InputKey::Submit => match submit(&dialog, &form) {
+            Ok((dialog, effect)) => {
+                app.confirm(dialog, Action::Milestone(Box::new(effect)));
+                return Vec::new();
+            }
+            Err(e) => dialog.error = Some(e),
+        },
+    }
+    app.modal = Some(crate::app::Modal::Input { dialog, form });
+    Vec::new()
+}
+
+/// The confirm dialog and effect of a submitted milestone form, or what is wrong with it.
+fn submit(dialog: &InputDialog, form: &MilestoneForm) -> Result<(ConfirmDialog, Effect), String> {
+    let title = dialog.value(TITLE).to_string();
+    let due = dialog.value(DUE);
+    let description = dialog.value(DESCRIPTION).to_string();
+    if title.is_empty() {
+        return Err("the title is required".into());
+    }
+    let due_on = (!due.is_empty()).then(|| parse_due(due)).transpose()?;
+    let due_text = |d: &Option<String>| match d {
+        Some(d) => format!("due {}", due_day(d)),
+        None => "no due date".to_string(),
+    };
+    match form {
+        MilestoneForm::Create(repo) => {
+            let mut lines = vec![format!("{repo}: new milestone {title}"), due_text(&due_on)];
+            if !description.is_empty() {
+                lines.push(description.clone());
+            }
+            Ok((
+                ConfirmDialog::new("Create the milestone on GitHub?", lines),
+                Effect::CreateMilestone {
+                    repo: repo.clone(),
+                    title,
+                    description,
+                    due_on,
+                },
+            ))
+        }
+        MilestoneForm::Edit(m) => {
+            let old_due = m.due_on.as_deref().map(due_day);
+            let new_due = due_on.as_deref().map(due_day);
+            let mut req = vett_api::EditMilestoneReq {
+                repo: m.repo.clone(),
+                milestone: m.title.clone(),
+                ..Default::default()
+            };
+            let mut lines = vec![format!("{}: {}", m.repo, m.title)];
+            if title != m.title {
+                lines.push(format!("title: {title}"));
+                req.title = Some(title);
+            }
+            if new_due != old_due {
+                lines.push(due_text(&due_on));
+                req.clear_due = due_on.is_none();
+                req.due_on = due_on;
+            }
+            if description != m.description.trim() {
+                lines.push(if description.is_empty() {
+                    "no description".to_string()
+                } else {
+                    format!("description: {description}")
+                });
+                req.description = Some(description);
+            }
+            if lines.len() == 1 {
+                return Err("nothing changed".into());
+            }
+            Ok((
+                ConfirmDialog::new("Change the milestone on GitHub?", lines),
+                Effect::EditMilestone(Box::new(req)),
+            ))
+        }
+    }
 }
 
 /// The roll plan arrived: list what moves and ask, as `vett milestone roll` does. Only
@@ -676,6 +854,10 @@ pub fn on_roll_plan(
 pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
     match action {
         Action::ConfirmCreateMilestone { repo, title } => confirm_create(app, repo, title),
+        Action::MilestoneForm(form) => {
+            open_form(app, form, None);
+            Vec::new()
+        }
         Action::PlanRoll {
             repo,
             from,
@@ -1958,7 +2140,12 @@ mod tests {
         );
         assert_eq!(
             picker_options(&app),
-            ["v2.2.1  (patch)", "v2.3.0  (minor)", "v3.0.0  (major)"]
+            [
+                "v2.2.1  (patch)",
+                "v2.3.0  (minor)",
+                "v3.0.0  (major)",
+                "other: type a title, due date, description…"
+            ]
         );
         update(&mut app, code(KeyCode::Enter)); // minor, the default
         let (_, lines) = confirm_lines(&app);
@@ -1967,10 +2154,155 @@ mod tests {
         assert!(
             fx.contains(&Effect::CreateMilestone {
                 repo: "o/a".into(),
-                title: "v2.3.0".into()
+                title: "v2.3.0".into(),
+                description: String::new(),
+                due_on: None,
             }),
             "{fx:?}"
         );
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            update(app, key(c));
+        }
+    }
+
+    fn input(app: &App) -> &InputDialog {
+        match &app.modal {
+            Some(Modal::Input { dialog, .. }) => dialog,
+            other => panic!("no input dialog: {other:?}"),
+        }
+    }
+
+    fn versions(app: &mut App) {
+        update(app, key('n'));
+        update(
+            app,
+            Msg::NextVersions {
+                repo: "o/a".into(),
+                result: Ok(vec![
+                    ("patch", "v2.2.1".into()),
+                    ("minor", "v2.3.0".into()),
+                    ("major", "v3.0.0".into()),
+                ]),
+            },
+        );
+    }
+
+    #[test]
+    fn n_other_creates_a_typed_title_with_a_due_date_and_description() {
+        let mut app = on_milestones();
+        versions(&mut app);
+        assert_eq!(
+            picker_options(&app).last().map(String::as_str),
+            Some("other: type a title, due date, description…")
+        );
+        update(&mut app, code(KeyCode::End));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(input(&app).title, "New milestone in o/a");
+        // An empty title is refused in the dialog.
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(input(&app).error.as_deref(), Some("the title is required"));
+        type_text(&mut app, "Q1 polish");
+        update(&mut app, code(KeyCode::Tab));
+        type_text(&mut app, "2027-13-01");
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(
+            input(&app).error.as_deref(),
+            Some("`2027-13-01` is not a date: use YYYY-MM-DD")
+        );
+        for _ in 0..5 {
+            update(&mut app, code(KeyCode::Backspace));
+        }
+        type_text(&mut app, "03-31");
+        update(&mut app, code(KeyCode::Tab));
+        type_text(&mut app, "the polish pass");
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("due          2027-03-31"), "{screen}");
+        update(&mut app, code(KeyCode::Enter));
+        let (_, lines) = confirm_lines(&app);
+        assert_eq!(
+            lines,
+            [
+                "o/a: new milestone Q1 polish",
+                "due 2027-03-31",
+                "the polish pass"
+            ]
+        );
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::CreateMilestone {
+                repo: "o/a".into(),
+                title: "Q1 polish".into(),
+                description: "the polish pass".into(),
+                due_on: Some("2027-03-31T12:00:00Z".into()),
+            }),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn n_without_a_next_version_opens_the_input_and_esc_cancels() {
+        let mut app = on_milestones();
+        update(&mut app, key('n'));
+        update(
+            &mut app,
+            Msg::NextVersions {
+                repo: "o/a".into(),
+                result: Err(ErrorBody::new(vett_api::ErrorCode::NotFound, "no versions")),
+            },
+        );
+        assert!(
+            input(&app)
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("no next version"),
+            "{:?}",
+            input(&app).error
+        );
+        update(&mut app, key('q')); // typed, not a quit
+        assert_eq!(input(&app).value(0), "q");
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn e_edits_only_the_changed_fields() {
+        let mut app = on_milestones();
+        let m = selected_milestone(&app).cloned().unwrap();
+        update(&mut app, key('e'));
+        assert_eq!(input(&app).value(0), m.title);
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(input(&app).error.as_deref(), Some("nothing changed"));
+        type_text(&mut app, "-final");
+        update(&mut app, code(KeyCode::Tab));
+        update(&mut app, ctrl('u'));
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, key('y'));
+        let had_due = m.due_on.is_some();
+        let want = vett_api::EditMilestoneReq {
+            repo: m.repo.clone(),
+            milestone: m.title.clone(),
+            title: Some(format!("{}-final", m.title)),
+            clear_due: had_due,
+            ..Default::default()
+        };
+        assert!(
+            fx.contains(&Effect::EditMilestone(Box::new(want))),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn due_dates_parse_like_the_cli() {
+        assert_eq!(parse_due("2027-01-02").unwrap(), "2027-01-02T12:00:00Z");
+        assert_eq!(
+            parse_due("2027-01-02T03:04:05Z").unwrap(),
+            "2027-01-02T03:04:05Z"
+        );
+        assert!(parse_due("soon").is_err());
     }
 
     #[test]

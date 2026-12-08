@@ -114,7 +114,16 @@ pub enum Effect {
     },
     /// Create milestone `title` in `repo`; answered with
     /// `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
-    CreateMilestone { repo: String, title: String },
+    CreateMilestone {
+        repo: String,
+        title: String,
+        description: String,
+        /// RFC 3339.
+        due_on: Option<String>,
+    },
+    /// Change a milestone's title, due date or description; answered with
+    /// `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
+    EditMilestone(Box<vett_api::EditMilestoneReq>),
     /// Move the open items numbered `only` (those the confirm dialog listed) from `from`
     /// to `to`; answered with `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
     RollMilestone {

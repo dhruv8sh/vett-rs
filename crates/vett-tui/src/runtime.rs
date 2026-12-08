@@ -255,6 +255,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
         Effect::CreateMilestone { .. }
+        | Effect::EditMilestone(_)
         | Effect::RollMilestone { .. }
         | Effect::CloseMilestone { .. } => "a milestone change",
         Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
@@ -330,6 +331,7 @@ async fn execute(
         milestone @ (Effect::LoadNextVersions { .. }
         | Effect::PlanRoll { .. }
         | Effect::CreateMilestone { .. }
+        | Effect::EditMilestone(_)
         | Effect::RollMilestone { .. }
         | Effect::CloseMilestone { .. }) => execute_milestone(client, milestone).await,
         Effect::ListFiles { worktree } => {
@@ -1048,6 +1050,19 @@ fn items_text(n: usize) -> String {
     format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
+async fn edit_milestone(client: &Client, req: &vett_api::EditMilestoneReq) -> Msg {
+    match client.edit_milestone(req).await {
+        Ok(m) => Msg::Done(Done::MilestoneChanged(format!(
+            "updated {} in {}",
+            m.title, m.repo
+        ))),
+        Err(e) => Msg::Failed {
+            what: format!("cannot edit {} in {}", req.milestone, req.repo),
+            error: e.body(),
+        },
+    }
+}
+
 /// The milestone management effects of [`execute`].
 async fn execute_milestone(client: &Client, effect: Effect) -> Msg {
     use vett_api::{CreateMilestoneReq, RollMilestoneReq};
@@ -1079,12 +1094,18 @@ async fn execute_milestone(client: &Client, effect: Effect) -> Msg {
                 result,
             }
         }
-        Effect::CreateMilestone { repo, title } => {
+        Effect::EditMilestone(req) => edit_milestone(client, &req).await,
+        Effect::CreateMilestone {
+            repo,
+            title,
+            description,
+            due_on,
+        } => {
             let req = CreateMilestoneReq {
                 repo: repo.clone(),
                 title: title.clone(),
-                description: String::new(),
-                due_on: None,
+                description,
+                due_on,
             };
             match client.create_milestone(&req).await {
                 Ok(m) => Msg::Done(Done::MilestoneChanged(format!(
