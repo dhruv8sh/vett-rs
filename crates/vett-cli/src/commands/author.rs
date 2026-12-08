@@ -95,7 +95,9 @@ pub fn from_file(text: &str) -> Option<(String, String)> {
     Some((title, body))
 }
 
-async fn edit(
+/// Opens `title` and `body` in the user's editor and returns them as saved; `Invalid` when
+/// the title was emptied.
+pub async fn edit_draft(
     ctx: &Ctx,
     project: &str,
     title: &str,
@@ -161,7 +163,7 @@ async fn create_pr(ctx: &Ctx, args: PrCreateArgs) -> CmdResult {
         )
         .await?;
     let (title, body) = if ask {
-        edit(ctx, &draft.task.project_id, &draft.title, &draft.body).await?
+        edit_draft(ctx, &draft.task.project_id, &draft.title, &draft.body).await?
     } else {
         (draft.title.clone(), draft.body.clone())
     };
@@ -260,7 +262,7 @@ async fn create_issue(ctx: &Ctx, args: IssueCreateArgs) -> CmdResult {
         })
         .await?;
     let (title, body) = if ask {
-        edit(ctx, &draft.project_id, &draft.title, &draft.body).await?
+        edit_draft(ctx, &draft.project_id, &draft.title, &draft.body).await?
     } else {
         (draft.title.clone(), draft.body.clone())
     };

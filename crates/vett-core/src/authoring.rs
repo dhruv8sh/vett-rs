@@ -2,10 +2,13 @@
 //! (or the user's) is checked before anything is sent to the forge. Pure: the service
 //! ([`crate::services::authoring`]) gathers the inputs through the ports.
 
+use std::collections::{BTreeMap, HashMap};
+
 use serde::{Deserialize, Serialize};
 
 use crate::base::{IssueContext, one_line};
 use crate::error::{CoreError, CoreResult};
+use crate::forge::{ForgeItem, ItemKind, ItemState, LinkedPr, Milestone};
 use crate::project::RepoSlug;
 use crate::review::{ReviewRun, hidden_marks};
 
@@ -94,12 +97,44 @@ pub struct IssueBrief {
     pub templates: Vec<RepoFile>,
 }
 
+/// At most this many characters of each item's description go to the release notes agent.
+pub const MAX_NOTE_BODY: usize = 2_000;
+
+/// A closed issue or merged pull request of a milestone, as release notes see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteItem {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub url: String,
+    /// The description, cut to [`MAX_NOTE_BODY`] characters.
+    pub body: String,
+    /// Issues only: the merged pull requests that closed it.
+    pub closed_by: Vec<u64>,
+}
+
+/// Everything an agent sees when it writes a milestone's release notes. All of it is
+/// untrusted data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseBrief {
+    pub repo: RepoSlug,
+    /// The milestone's title (often the version).
+    pub milestone: String,
+    pub description: String,
+    /// Closed issues, by number.
+    pub issues: Vec<NoteItem>,
+    /// Merged pull requests, by number.
+    pub pull_requests: Vec<NoteItem>,
+}
+
 /// What a draft is asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one per draft, moved once
 pub enum DraftRequest {
     PullRequest(PrContext),
     Issue(IssueBrief),
+    ReleaseNotes(ReleaseBrief),
 }
 
 impl DraftRequest {
@@ -108,6 +143,7 @@ impl DraftRequest {
         match self {
             Self::PullRequest(_) => "pull request",
             Self::Issue(_) => "issue",
+            Self::ReleaseNotes(_) => "release notes",
         }
     }
 }
@@ -195,7 +231,7 @@ pub fn clean_text(text: &str) -> String {
     cleaned.trim_end().to_string()
 }
 
-fn cut_chars(text: &str, max: usize) -> String {
+pub(crate) fn cut_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -267,6 +303,70 @@ pub fn clean_draft(raw: &Draft, closes_issue: Option<u64>) -> CoreResult<Draft> 
         body.push_str(&n.to_string());
     }
     Ok(Draft { title, body })
+}
+
+/// A milestone's release brief: its closed issues (each with the merged pull requests that
+/// closed it) and those merged pull requests, each once, by number. Open issues and pull
+/// requests that were closed without merging are left out. `Invalid` when nothing is left.
+pub fn release_brief<S: std::hash::BuildHasher>(
+    milestone: &Milestone,
+    items: &[ForgeItem],
+    linked: &HashMap<u64, Vec<LinkedPr>, S>,
+) -> CoreResult<ReleaseBrief> {
+    let mut issues: Vec<NoteItem> = Vec::new();
+    let mut prs: BTreeMap<u64, NoteItem> = BTreeMap::new();
+    for item in items.iter().filter(|i| i.state != ItemState::Open) {
+        let merged: Vec<&LinkedPr> = linked
+            .get(&item.number)
+            .into_iter()
+            .flatten()
+            .filter(|p| p.state == ItemState::Merged)
+            .collect();
+        let note = NoteItem {
+            number: item.number,
+            title: one_line(&item.title, MAX_TITLE),
+            author: item.author.clone(),
+            labels: item.labels.clone(),
+            url: item.url.clone(),
+            body: cut_chars(&clean_text(&item.body), MAX_NOTE_BODY),
+            closed_by: merged.iter().map(|p| p.number).collect(),
+        };
+        match item.kind {
+            ItemKind::Pr if item.state == ItemState::Merged => {
+                prs.insert(item.number, note);
+            }
+            ItemKind::Pr => {}
+            ItemKind::Issue => issues.push(note),
+        }
+        for p in merged {
+            prs.entry(p.number).or_insert_with(|| NoteItem {
+                number: p.number,
+                title: one_line(&p.title, MAX_TITLE),
+                author: p.author.clone(),
+                labels: Vec::new(),
+                url: p.url.clone(),
+                body: String::new(),
+                closed_by: Vec::new(),
+            });
+        }
+    }
+    issues.sort_by_key(|i| i.number);
+    if issues.is_empty() && prs.is_empty() {
+        return Err(invalid(
+            format!(
+                "milestone {} has no closed issues or merged pull requests to write notes from",
+                milestone.title
+            ),
+            None,
+        ));
+    }
+    Ok(ReleaseBrief {
+        repo: milestone.repo.clone(),
+        milestone: milestone.title.clone(),
+        description: clean_text(&milestone.description),
+        issues,
+        pull_requests: prs.into_values().collect(),
+    })
 }
 
 /// A review comment turned into an issue's rough description and its source line.
@@ -428,6 +528,86 @@ mod tests {
         .unwrap();
         assert_eq!(d.title.chars().count(), MAX_TITLE);
         assert_eq!(d.body.chars().count(), MAX_BODY);
+    }
+
+    fn item(number: u64, kind: ItemKind, state: ItemState) -> ForgeItem {
+        ForgeItem {
+            repo: RepoSlug::new("acme", "widget"),
+            kind,
+            number,
+            title: format!("Item {number}"),
+            author: "ann".into(),
+            state,
+            url: format!("https://github.com/acme/widget/issues/{number}"),
+            milestone: Some("v1.0.0".into()),
+            labels: vec!["bug".into()],
+            updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            body: "x\u{200b}y".into(),
+            linked_prs: Vec::new(),
+            board_status: None,
+        }
+    }
+
+    fn linked(number: u64, state: ItemState) -> LinkedPr {
+        LinkedPr {
+            number,
+            title: format!("PR {number}"),
+            author: "bob".into(),
+            state,
+            url: format!("https://github.com/acme/widget/pull/{number}"),
+            base_ref: "main".into(),
+            board_status: None,
+        }
+    }
+
+    fn milestone() -> Milestone {
+        Milestone {
+            repo: RepoSlug::new("acme", "widget"),
+            number: 3,
+            title: "v1.0.0".into(),
+            description: "First".into(),
+            state: crate::forge::MilestoneState::Open,
+            due_on: None,
+            open_issues: 1,
+            closed_issues: 2,
+            url: "u".into(),
+        }
+    }
+
+    #[test]
+    fn the_release_brief_has_closed_issues_and_merged_prs_once() {
+        let items = vec![
+            item(5, ItemKind::Issue, ItemState::Closed),
+            item(2, ItemKind::Issue, ItemState::Closed),
+            item(9, ItemKind::Issue, ItemState::Open),
+            item(30, ItemKind::Pr, ItemState::Merged),
+            item(31, ItemKind::Pr, ItemState::Closed),
+        ];
+        let linked = HashMap::from([
+            (
+                5,
+                vec![linked(20, ItemState::Merged), linked(21, ItemState::Closed)],
+            ),
+            (2, vec![linked(20, ItemState::Merged)]),
+            (9, vec![linked(22, ItemState::Open)]),
+        ]);
+        let b = release_brief(&milestone(), &items, &linked).unwrap();
+        assert_eq!(b.milestone, "v1.0.0");
+        let issues: Vec<(u64, Vec<u64>)> = b
+            .issues
+            .iter()
+            .map(|i| (i.number, i.closed_by.clone()))
+            .collect();
+        assert_eq!(issues, [(2, vec![20]), (5, vec![20])]);
+        assert_eq!(b.issues[0].body, "xy");
+        let prs: Vec<u64> = b.pull_requests.iter().map(|p| p.number).collect();
+        assert_eq!(prs, [20, 30]);
+    }
+
+    #[test]
+    fn a_milestone_with_nothing_done_has_no_brief() {
+        let items = vec![item(9, ItemKind::Issue, ItemState::Open)];
+        assert!(release_brief(&milestone(), &items, &HashMap::new()).is_err());
     }
 
     #[test]

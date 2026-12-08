@@ -3,7 +3,7 @@
 use vett_api::{
     CloseMilestoneReq, ClosedMilestoneDto, CreateMilestoneReq, EditMilestoneReq,
     MilestoneDetailDto, MilestoneDto, MilestoneRefReq, MilestoneRollDto, NextMilestoneDto,
-    NextMilestoneParams, RollMilestoneReq, routes,
+    NextMilestoneParams, ReleaseNotesDto, ReleaseNotesReq, RollMilestoneReq, routes,
 };
 
 use crate::{Client, ClientError};
@@ -71,5 +71,13 @@ impl Client {
         req: &RollMilestoneReq,
     ) -> Result<MilestoneRollDto, ClientError> {
         self.post(routes::FORGE_MILESTONE_ROLL, req).await
+    }
+
+    /// `POST /v1/forge/milestones/notes`: an agent's draft of the release notes.
+    pub async fn release_notes(
+        &self,
+        req: &ReleaseNotesReq,
+    ) -> Result<ReleaseNotesDto, ClientError> {
+        self.post(routes::FORGE_MILESTONE_NOTES, req).await
     }
 }

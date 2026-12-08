@@ -147,6 +147,8 @@ vett milestone create v0.5.0 --due 2027-01-31
 vett milestone show v0.4.0            # progress, open P0/P1 count, open items
 vett milestone next minor             # create the version after the latest one (asks first)
 vett milestone roll v0.4.0 v0.5.0     # move the open items (lists them and asks first)
+vett milestone notes v0.4.0 -o NOTES.md  # agent drafts release notes from closed issues and
+                                      # merged PRs; edit them in $EDITOR; nothing is posted
 vett milestone close v0.4.0           # refused with open items: --roll-to v0.5.0 or --force
 # In the TUI's Milestones screen: `n` creates the next version, `R` rolls, `x` closes
 # (rolling or leaving open items); each lists what changes and asks first.

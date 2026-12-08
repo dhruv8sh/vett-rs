@@ -122,3 +122,35 @@ pub struct ClosedMilestoneDto {
     /// The items `roll_to` moved.
     pub rolled: Option<MilestoneRollDto>,
 }
+
+/// Body of `POST /v1/forge/milestones/notes`: an agent drafts release notes from the
+/// milestone's closed issues and merged pull requests. Changes nothing on the forge.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReleaseNotesReq {
+    pub repo: String,
+    pub milestone: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Runs the agent even past the daily cost cap.
+    #[serde(default)]
+    pub force_over_cap: bool,
+}
+
+/// Response of `POST /v1/forge/milestones/notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseNotesDto {
+    pub repo: String,
+    /// The milestone's title.
+    pub milestone: String,
+    /// The project the milestone's repository belongs to (its id).
+    pub project_id: String,
+    pub title: String,
+    pub body: String,
+    /// The closed issues and merged pull requests the notes were written from.
+    pub issues: Vec<u64>,
+    pub pull_requests: Vec<u64>,
+}
