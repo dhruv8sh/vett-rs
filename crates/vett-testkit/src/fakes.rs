@@ -16,7 +16,8 @@ use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
+    LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
+    NewMilestone, NewPr, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -443,6 +444,10 @@ impl FakeForge {
     }
     pub fn add_milestone(&self, milestone: Milestone) {
         self.0.lock().unwrap().milestones.push(milestone);
+    }
+    /// Milestones as they are now (after creates, updates and deletes).
+    pub fn milestones(&self) -> Vec<Milestone> {
+        self.0.lock().unwrap().milestones.clone()
     }
     pub fn add_label(&self, label: Label) {
         self.0.lock().unwrap().labels.push(label);
@@ -937,6 +942,109 @@ impl Forge for FakeForge {
             .filter(|l| &l.repo == repo)
             .cloned()
             .collect())
+    }
+
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        new: &NewMilestone,
+    ) -> Result<Milestone, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let mine = data.milestones.iter().filter(|m| &m.repo == repo);
+        if mine.clone().any(|m| m.title == new.title) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("{repo} already has milestone {}", new.title),
+            ));
+        }
+        let number = mine.map(|m| m.number).max().unwrap_or(0) + 1;
+        let milestone = Milestone {
+            repo: repo.clone(),
+            number,
+            title: new.title.clone(),
+            description: new.description.clone(),
+            state: MilestoneState::Open,
+            due_on: new.due_on,
+            open_issues: 0,
+            closed_issues: 0,
+            url: format!("https://github.com/{repo}/milestone/{number}"),
+        };
+        data.milestones.push(milestone.clone());
+        Ok(milestone)
+    }
+
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(m) = data
+            .milestones
+            .iter_mut()
+            .find(|m| &m.repo == repo && m.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        let old = m.title.clone();
+        if let Some(title) = &edit.title {
+            m.title.clone_from(title);
+        }
+        if let Some(description) = &edit.description {
+            m.description.clone_from(description);
+        }
+        if let Some(due_on) = edit.due_on {
+            m.due_on = due_on;
+        }
+        if let Some(state) = edit.state {
+            m.state = state;
+        }
+        let updated = m.clone();
+        // Items follow a renamed milestone, as on GitHub.
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(old.as_str()))
+        {
+            item.milestone = Some(updated.title.clone());
+        }
+        Ok(updated)
+    }
+
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(at) = data
+            .milestones
+            .iter()
+            .position(|m| &m.repo == repo && m.number == number)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        let title = data.milestones.remove(at).title;
+        for item in data
+            .items
+            .iter_mut()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
+        {
+            item.milestone = None;
+        }
+        Ok(())
     }
 
     async fn set_milestone(

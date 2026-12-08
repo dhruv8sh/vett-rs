@@ -480,6 +480,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Open the pull request after posting its review (asks once for several)"
     ),
     def!(
+        "milestones.semver",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Milestone titles must be versions (vX.Y.Z) when vett creates or renames them"
+    ),
+    def!(
         "refresh.forge_secs",
         Toggles,
         Kind::Int { min: 5, max: 3600 },

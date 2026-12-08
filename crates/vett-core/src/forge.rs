@@ -186,6 +186,30 @@ impl Milestone {
     }
 }
 
+/// A milestone to create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewMilestone {
+    pub title: String,
+    pub description: String,
+    pub due_on: Option<Timestamp>,
+}
+
+/// Changes to a milestone; `None` leaves a field as it is (`due_on: Some(None)` removes the
+/// due date).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MilestoneEdit {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub due_on: Option<Option<Timestamp>>,
+    pub state: Option<MilestoneState>,
+}
+
+impl MilestoneEdit {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// A repository label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {

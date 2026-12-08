@@ -9,6 +9,7 @@ mod item;
 mod label;
 mod launch;
 mod list;
+pub mod milestone;
 mod notify;
 mod profile;
 mod project;
@@ -59,6 +60,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Events { after, kinds } => events::run(&ctx, after, &kinds).await,
         Command::Pr { command } => author::pr(&ctx, command).await,
         Command::Issue { command } => author::issue(&ctx, command).await,
+        Command::Milestone { command } => milestone::run(&ctx, command).await,
         Command::Label { command } => label::run(&ctx, command).await,
         Command::Cost(args) => cost::run(&ctx, args).await,
         Command::Notify { command } => notify::run(&ctx, command).await,

@@ -398,9 +398,17 @@ struct GhMilestone {
 /// Output of `gh api repos/{o}/{r}/milestones`.
 pub fn parse_milestones(repo: &RepoSlug, json: &str) -> Result<Vec<Milestone>, PortError> {
     let raw: Vec<GhMilestone> = decode(json)?;
-    Ok(raw
-        .into_iter()
-        .map(|m| Milestone {
+    Ok(raw.into_iter().map(|m| milestone(repo, m)).collect())
+}
+
+/// One milestone, as creating or updating it answers.
+pub fn parse_milestone(repo: &RepoSlug, json: &str) -> Result<Milestone, PortError> {
+    Ok(milestone(repo, decode(json)?))
+}
+
+fn milestone(repo: &RepoSlug, m: GhMilestone) -> Milestone {
+    {
+        Milestone {
             repo: repo.clone(),
             number: m.number,
             title: m.title,
@@ -414,8 +422,8 @@ pub fn parse_milestones(repo: &RepoSlug, json: &str) -> Result<Vec<Milestone>, P
             open_issues: m.open_issues,
             closed_issues: m.closed_issues,
             url: m.html_url,
-        })
-        .collect())
+        }
+    }
 }
 
 #[derive(Deserialize)]

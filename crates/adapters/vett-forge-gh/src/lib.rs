@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
-    LabelEdit, LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
-    StateFilter,
+    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone,
+    NewPr, ProjectItem, PullRequest, StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -259,6 +259,45 @@ impl Forge for GhForge {
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
         let json = self.gh(args::labels_args(repo)).await?;
         parse::parse_labels(repo, &json)
+    }
+
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        milestone: &NewMilestone,
+    ) -> Result<Milestone, PortError> {
+        let out = self
+            .create(
+                args::milestone_write_args(repo, "POST", None),
+                &args::new_milestone_body(milestone),
+                repo,
+                "milestone",
+            )
+            .await?;
+        if !out.success() {
+            return Err(Self::create_failure(&out, repo, "milestone"));
+        }
+        parse::parse_milestone(repo, &out.stdout)
+    }
+
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError> {
+        let cmd = Cmd::new(&self.bin)
+            .args(args::milestone_write_args(repo, "PATCH", Some(number)))
+            .stdin(args::milestone_edit_body(edit).into_bytes())
+            .timeout(self.timeout);
+        let json = self.run(cmd).await?;
+        parse::parse_milestone(repo, &json)
+    }
+
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError> {
+        self.gh(args::milestone_write_args(repo, "DELETE", Some(number)))
+            .await?;
+        Ok(())
     }
 
     async fn set_milestone(

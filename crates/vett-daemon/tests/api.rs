@@ -4659,3 +4659,205 @@ async fn an_unreadable_issue_warns_but_still_plans_the_launch() {
         "{warning}"
     );
 }
+
+mod milestone_management {
+    use vett_core::forge::{ItemKind, MilestoneState};
+    use vett_testkit::builders::{forge_item, milestone};
+    use vett_testkit::fakes::ForgeEdit;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.add_milestone(milestone("acme/widget", 1, "v0.4.0"));
+        h.forge.add_milestone(milestone("acme/widget", 2, "v0.5.0"));
+        let mut open = forge_item("acme/widget", ItemKind::Issue, 10, "2026-12-01T00:00:00Z");
+        open.milestone = Some("v0.4.0".into());
+        open.labels = vec!["P1".into()];
+        h.forge.add_item(open);
+        let mut pr = forge_item("acme/widget", ItemKind::Pr, 11, "2026-12-01T00:00:00Z");
+        pr.milestone = Some("v0.4.0".into());
+        h.forge.add_item(pr);
+        let mut done = forge_item("acme/widget", ItemKind::Issue, 12, "2026-12-01T00:00:00Z");
+        done.milestone = Some("v0.4.0".into());
+        done.state = ItemState::Closed;
+        h.forge.add_item(done);
+        h
+    }
+
+    #[tokio::test]
+    async fn create_and_edit_a_milestone() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(
+                json!({"repo": "acme/widget", "title": "v0.6.0", "due_on": "2027-01-31T12:00:00Z"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "v0.6.0");
+        assert_eq!(body["number"], 3);
+        assert_eq!(body["due_on"], "2027-01-31T12:00:00Z");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/edit",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.6.0", "description": "polish", "clear_due": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["description"], "polish");
+        assert_eq!(body["due_on"], Value::Null);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(json!({"repo": "acme/widget", "title": "v0.6.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn semver_titles_are_checked_when_the_setting_is_on() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "PUT",
+            "/v1/settings/milestones.semver",
+            Some(json!({"value": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/create",
+            Some(json!({"repo": "acme/widget", "title": "someday"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    #[tokio::test]
+    async fn show_lists_open_items_and_high_priority_count() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/show?repo=acme%2Fwidget&milestone=v0.4.0",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["milestone"]["number"], 1);
+        assert_eq!(body["open_items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["open_high_priority"], 1);
+    }
+
+    #[tokio::test]
+    async fn next_proposes_a_version() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/milestones/next?repo=acme%2Fwidget&bump=patch",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"repo": "acme/widget", "version": "v0.5.1"}));
+    }
+
+    #[tokio::test]
+    async fn close_refuses_with_open_items_then_rolls_them() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/close",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/close",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0", "roll_to": "v0.5.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["milestone"]["state"], "closed");
+        assert_eq!(body["rolled"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(h.forge.edits().len(), 2);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/reopen",
+            Some(json!({"repo": "acme/widget", "milestone": "v0.4.0"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "open");
+    }
+
+    #[tokio::test]
+    async fn roll_dry_run_then_only_the_confirmed_items() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/roll",
+            Some(json!({"repo": "acme/widget", "from": "v0.4.0", "to": "v0.5.0", "dry_run": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], false);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        assert_eq!(h.forge.edits(), []);
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/roll",
+            Some(json!({"repo": "acme/widget", "from": "v0.4.0", "to": "v0.5.0", "only": [11]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], true);
+        assert_eq!(
+            h.forge.edits(),
+            vec![ForgeEdit::Milestone {
+                repo: "acme/widget".parse().unwrap(),
+                kind: ItemKind::Pr,
+                number: 11,
+                milestone: Some("v0.5.0".into()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_a_milestone() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/milestones/delete",
+            Some(json!({"repo": "acme/widget", "milestone": "#2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "v0.5.0");
+        assert!(h.forge.milestones().iter().all(|m| m.number != 2));
+        assert!(
+            h.forge
+                .milestones()
+                .iter()
+                .all(|m| m.state == MilestoneState::Open)
+        );
+    }
+}

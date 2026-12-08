@@ -1,6 +1,9 @@
 //! Argument vectors for the `gh` subcommands the adapter runs.
 
-use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewLabel, NewPr, StateFilter};
+use vett_core::forge::{
+    ItemKind, LabelEdit, ListQuery, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
+    NewMilestone, NewPr, StateFilter,
+};
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
@@ -132,6 +135,55 @@ pub fn milestones_args(repo: &RepoSlug) -> Vec<String> {
             repo.owner, repo.name
         ),
     ]
+}
+
+/// `gh api` writing milestones: `POST .../milestones` (`number` `None`), else `PATCH` or
+/// `DELETE .../milestones/N`. A request body (`--input -`) goes with POST and PATCH.
+pub fn milestone_write_args(repo: &RepoSlug, method: &str, number: Option<u64>) -> Vec<String> {
+    let path = match number {
+        Some(n) => format!("repos/{}/{}/milestones/{n}", repo.owner, repo.name),
+        None => format!("repos/{}/{}/milestones", repo.owner, repo.name),
+    };
+    let mut args = vec!["api".into(), path, "--method".into(), method.into()];
+    if method != "DELETE" {
+        args.extend(["--input".into(), "-".into()]);
+    }
+    args
+}
+
+/// The JSON body creating a milestone (no due date: no `due_on`).
+pub fn new_milestone_body(m: &NewMilestone) -> String {
+    let mut body = serde_json::json!({ "title": m.title, "description": m.description });
+    if let Some(due) = m.due_on {
+        body["due_on"] = serde_json::json!(due.to_string());
+    }
+    body.to_string()
+}
+
+/// The JSON body of a milestone edit: only the fields it changes (`due_on: null` removes
+/// the due date).
+pub fn milestone_edit_body(edit: &MilestoneEdit) -> String {
+    let mut body = serde_json::Map::new();
+    if let Some(title) = &edit.title {
+        body.insert("title".into(), serde_json::json!(title));
+    }
+    if let Some(description) = &edit.description {
+        body.insert("description".into(), serde_json::json!(description));
+    }
+    if let Some(due) = edit.due_on {
+        body.insert(
+            "due_on".into(),
+            serde_json::json!(due.map(|d| d.to_string())),
+        );
+    }
+    if let Some(state) = edit.state {
+        let state = match state {
+            MilestoneState::Open => "open",
+            MilestoneState::Closed => "closed",
+        };
+        body.insert("state".into(), serde_json::json!(state));
+    }
+    serde_json::Value::Object(body).to_string()
 }
 
 /// Issues and pull requests of milestone `number`, every page (`--slurp`: one array of

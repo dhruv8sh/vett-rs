@@ -17,7 +17,8 @@ use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
+    LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr,
+    ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -192,6 +193,21 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// Creates a milestone. `Conflict` when `repo` already has one with that title.
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        milestone: &NewMilestone,
+    ) -> Result<Milestone, PortError>;
+    /// Changes milestone `number` of `repo` (title, description, due date, open/closed).
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError>;
+    /// Deletes milestone `number` of `repo` (its items are left in no milestone).
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError>;
     /// How many review threads of pull requests `numbers` of `repo` are neither resolved
     /// nor outdated, fetched in batches (never one request per pull request). Numbers that
     /// are not pull requests may be absent.
@@ -203,7 +219,7 @@ pub trait Forge: Send + Sync {
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
-    /// its milestone (`None`). Never creates a milestone.
+    /// its milestone (`None`).
     async fn set_milestone(
         &self,
         repo: &RepoSlug,
