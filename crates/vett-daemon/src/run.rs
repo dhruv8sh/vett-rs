@@ -167,7 +167,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         );
     }
     let recovered = state.start_reviews().await?;
-    if recovered != Default::default() {
+    if recovered != vett_core::services::reviews::Recovered::default() {
         tracing::info!(
             requeued = recovered.requeued,
             failed = recovered.failed,

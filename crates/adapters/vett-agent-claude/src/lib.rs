@@ -1018,9 +1018,8 @@ impl ClaudeReviewAgent {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
-        let guard = GroupGuard(pgid);
-        // Lets the next daemon stop it if this one dies while it runs.
-        let record = pgid.and_then(|p| reap::Record::new(&spec.log, p));
+        // The record lets the next daemon stop the group if this one dies while it runs.
+        let guard = (GroupGuard(pgid), reap::Record::of(&spec.log, pgid));
         let mut reader = tokio::spawn(read_capped(child.stdout.take(), pgid));
         let log_path = spec.log.clone();
         let max_comments = spec.max_comments;
@@ -1031,7 +1030,6 @@ impl ClaudeReviewAgent {
         let done = async move {
             // Capture the whole guard (not just its field) so it drops with this future.
             let mut guard = guard;
-            let _record = record;
             // The handoff lives as long as claude may read it.
             let _handoff = handoff;
             let outcome = tokio::select! {
@@ -1055,7 +1053,7 @@ impl ClaudeReviewAgent {
                     finish(out, &ended, &diff_info, max_comments, &used)
                 }
             };
-            guard.disarm();
+            guard.0.disarm();
             outcome
         }
         .boxed();

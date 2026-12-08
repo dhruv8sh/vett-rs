@@ -50,6 +50,11 @@ impl Record {
         Some(Self(path))
     }
 
+    /// [`Record::new`] for a group that may not have started (no pid).
+    pub(crate) fn of(log: &Path, pgid: Option<Pid>) -> Option<Self> {
+        Self::new(log, pgid?)
+    }
+
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.0
