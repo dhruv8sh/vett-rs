@@ -16,8 +16,8 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -163,6 +163,12 @@ pub trait Forge: Send + Sync {
     /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
     /// when it does not exist, `Invalid` when it is a pull request.
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError>;
+    /// The comments of issue `number` of `repo`, oldest first.
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError>;
     /// Every milestone of `repo`, open and closed.
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
     /// The issues (not pull requests; any state) in milestone `number` of `repo`.

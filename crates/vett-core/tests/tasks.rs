@@ -63,6 +63,7 @@ fn new(project: ProjectId, name: &str) -> NewTask {
         base: None,
         owned_paths: vec!["src/login/**".into()],
         priority: vett_core::task::TaskPriority::Normal,
+        issue: None,
     }
 }
 
@@ -560,4 +561,95 @@ async fn sync_prs_skips_a_project_whose_prs_cannot_be_read() {
         h.store.get_task(task.id).await.unwrap().unwrap().status,
         TaskStatus::Planned
     );
+}
+
+fn from_issue(project: ProjectId, number: u64) -> NewTask {
+    NewTask {
+        issue: Some(number),
+        ..new(project, "")
+    }
+}
+
+fn issue_42() -> vett_core::forge::ForgeItem {
+    let mut item = vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-01-01T00:00:00Z",
+    );
+    item.title = "Login fails on Safari".to_string();
+    item.body = "Steps: open the page.".to_string();
+    item.labels = vec!["bug".to_string(), "web".to_string()];
+    item
+}
+
+#[tokio::test]
+async fn a_task_from_an_issue_takes_its_title_and_keeps_the_link() {
+    let h = harness().await;
+    h.forge.add_item(issue_42());
+    let task = h.tasks.create(from_issue(h.widget, 42)).await.unwrap();
+
+    assert_eq!(task.name, "Login fails on Safari");
+    assert_eq!(task.slug, "login-fails-on-safari");
+    assert_eq!(task.branch, "vett/login-fails-on-safari");
+    assert_eq!(task.issue, Some(42));
+    assert_eq!(h.store.get_task(task.id).await.unwrap(), Some(task));
+}
+
+#[tokio::test]
+async fn a_task_from_an_issue_keeps_a_given_name() {
+    let h = harness().await;
+    h.forge.add_item(issue_42());
+    let task = h
+        .tasks
+        .create(NewTask {
+            issue: Some(42),
+            ..new(h.widget, "safari login")
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.slug, "safari-login");
+    assert_eq!(task.issue, Some(42));
+}
+
+#[tokio::test]
+async fn a_missing_issue_creates_nothing() {
+    let h = harness().await;
+    let err = h.tasks.create(from_issue(h.widget, 9)).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::NotFound),
+        "{err:?}"
+    );
+    assert_eq!(h.store.list_tasks(None).await.unwrap(), Vec::new());
+    assert_eq!(h.vcs.worktree_paths("/src/widget"), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn the_issue_context_has_its_title_labels_body_and_comments() {
+    let h = harness().await;
+    h.forge.add_item(issue_42());
+    h.forge.add_issue_comment(
+        "acme/widget",
+        42,
+        vett_core::forge::IssueComment {
+            author: "maria".to_string(),
+            body: "Also on iOS.".to_string(),
+        },
+    );
+    let task = h.tasks.create(from_issue(h.widget, 42)).await.unwrap();
+    let text = h.tasks.issue_context(&task).await.unwrap().unwrap();
+    for part in [
+        "#42",
+        "Login fails on Safari",
+        "https://github.com/acme/widget/issues/42",
+        "bug, web",
+        "Steps: open the page.",
+        "maria",
+        "Also on iOS.",
+    ] {
+        assert!(text.contains(part), "{part} missing from:\n{text}");
+    }
+
+    let plain = h.tasks.create(new(h.widget, "no issue")).await.unwrap();
+    assert_eq!(h.tasks.issue_context(&plain).await.unwrap(), None);
 }

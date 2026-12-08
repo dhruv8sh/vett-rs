@@ -10,8 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest, StateFilter,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
+    LabelEdit, LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -193,6 +194,15 @@ impl Forge for GhForge {
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
         let json = self.gh(args::issue_args(repo, number)).await?;
         parse::parse_issue(repo, &json)
+    }
+
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError> {
+        let json = self.gh(args::issue_comments_args(repo, number)).await?;
+        parse::parse_issue_comments(&json)
     }
 
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {

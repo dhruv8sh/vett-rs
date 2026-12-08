@@ -58,6 +58,7 @@ pub async fn create(
             base: req.base,
             owned_paths: req.owned_paths,
             priority,
+            issue: None,
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))

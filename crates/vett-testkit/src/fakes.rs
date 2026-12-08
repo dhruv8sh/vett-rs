@@ -15,8 +15,8 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -330,6 +330,7 @@ struct ForgeData {
     milestones: Vec<Milestone>,
     labels: Vec<Label>,
     items: Vec<ForgeItem>,
+    issue_comments: HashMap<(RepoSlug, u64), Vec<IssueComment>>,
     linked: HashMap<(RepoSlug, u64), Vec<LinkedPr>>,
     fail_linked: bool,
     project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
@@ -431,6 +432,16 @@ impl FakeForge {
     }
     /// An issue or PR that `milestone_items` lists when it is in a milestone, and that
     /// `set_milestone`/`edit_labels` change.
+    /// A comment on issue `number` of `repo`, after the ones added before.
+    pub fn add_issue_comment(&self, repo: &str, number: u64, comment: IssueComment) {
+        self.0
+            .lock()
+            .unwrap()
+            .issue_comments
+            .entry((slug(repo), number))
+            .or_default()
+            .push(comment);
+    }
     pub fn add_item(&self, item: ForgeItem) {
         self.0.lock().unwrap().items.push(item);
     }
@@ -764,6 +775,22 @@ impl Forge for FakeForge {
             .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
             .cloned()
             .collect())
+    }
+
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .issue_comments
+            .get(&(repo.clone(), number))
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {

@@ -315,6 +315,7 @@ pub fn task(slug: &str, status: &str) -> TaskDto {
         kind: "dev".into(),
         owner: None,
         pr_number: None,
+        issue: None,
         branch: format!("vett/{slug}"),
         base: "main".into(),
         worktree: format!("/wt/{slug}"),
