@@ -260,29 +260,22 @@ async fn cancel_stops_the_remote_process_group() {
     }
 }
 
-/// The pids in process group `group_id` that are not zombies, from `/proc/*/stat`.
+/// The pids in process group `group_id` that are not zombies, from `ps` (Linux and macOS).
 fn live_group_members(group_id: i32) -> Vec<i32> {
-    let mut live = Vec::new();
-    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        // Gone between listing and reading: not live.
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parentheses.
-        let Some((_, rest)) = stat.rsplit_once(") ") else {
-            continue;
-        };
-        let mut fields = rest.split(' ');
-        let state = fields.next();
-        let group = fields.nth(1).and_then(|g| g.parse::<i32>().ok());
-        if group == Some(group_id) && state != Some("Z") {
-            live.push(pid);
-        }
-    }
-    live
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid=,stat="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let pid = f.next()?.parse::<i32>().ok()?;
+            let group = f.next()?.parse::<i32>().ok()?;
+            let state = f.next()?;
+            (group == group_id && !state.starts_with('Z')).then_some(pid)
+        })
+        .collect()
 }
 
 #[tokio::test]

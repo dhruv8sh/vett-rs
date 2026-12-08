@@ -448,7 +448,7 @@ fn edit_applies_what_the_editor_script_changes() {
     let editor = script(
         f.home.path(),
         "editor.sh",
-        r#"sed -i -e 's/^verdict = .*/verdict = "approve"/' -e 's/^included = false/included = true/' "$1""#,
+        r#"perl -pi -e 's/^verdict = .*/verdict = "approve"/; s/^included = false/included = true/' "$1""#,
     );
     let out = f
         .vett()
@@ -475,7 +475,7 @@ fn edit_prefers_visual_over_editor() {
     let visual = script(
         f.home.path(),
         "visual.sh",
-        r#"sed -i 's/^verdict = .*/verdict = "approve"/' "$1""#,
+        r#"perl -pi -e 's/^verdict = .*/verdict = "approve"/' "$1""#,
     );
     let editor = script(f.home.path(), "editor.sh", "exit 1");
     let out = f
@@ -503,7 +503,7 @@ fn edit_with_a_comment_verdict_exits_2_and_keeps_a_copy() {
     let editor = script(
         f.home.path(),
         "editor.sh",
-        r#"sed -i 's/^verdict = .*/verdict = "comment"/' "$1""#,
+        r#"perl -pi -e 's/^verdict = .*/verdict = "comment"/' "$1""#,
     );
     let out = f
         .vett()
@@ -1448,7 +1448,7 @@ fn edit_runs_the_editor_setting_without_a_shell() {
         f.home.path(),
         "editor.sh",
         &format!(
-            "printf '%s\\n' \"$1\" > '{}'\nsed -i 's/^verdict = .*/verdict = \"approve\"/' \"$2\"",
+            "printf '%s\\n' \"$1\" > '{}'\nperl -pi -e 's/^verdict = .*/verdict = \"approve\"/' \"$2\"",
             seen.display()
         ),
     );
