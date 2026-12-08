@@ -9,6 +9,8 @@ It is built for two kinds of user:
 - **People**: a CLI with sensible defaults, and a terminal UI.
 - **Agents**: every command takes `--json`, exit codes are stable, and nothing prompts when
   stdin is not a terminal, so an agent can drive `vett` to orchestrate other agents.
+  
+  <a href="https://ferris.love/dhruv8sh/vett-rs"><img src="https://ferris.love/badge/dhruv8sh/vett-rs?show=call_fn%2Cdef_fn%2Cdef_struct%2Cdef_method%2Cdef_trait" alt="Badge showing this repository's Rust code analysis"></a>
 
 ## What it does
 
