@@ -144,6 +144,7 @@ vett pr open 123                      # in the browser; --print just prints the 
 
 # Milestones
 vett milestone create v0.5.0 --due 2027-01-31
+vett milestone list                   # every milestone with its open P0/P1 count
 vett milestone show v0.4.0            # progress, open P0/P1 count, open items
 vett milestone next minor             # create the version after the latest one (asks first)
 vett milestone roll v0.4.0 v0.5.0     # move the open items (lists them and asks first)

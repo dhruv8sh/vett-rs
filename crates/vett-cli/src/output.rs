@@ -216,7 +216,7 @@ pub fn milestones(json: bool, list: &ListDto<vett_api::MilestoneDto>) {
         return out!("No milestones.");
     }
     let mut t = table(&[
-        "REPO", "#", "TITLE", "DUE", "OPEN", "CLOSED", "DONE", "STATE",
+        "REPO", "#", "TITLE", "DUE", "OPEN", "P0/P1", "CLOSED", "DONE", "STATE",
     ]);
     for m in &list.items {
         t.add_row(vec![
@@ -225,6 +225,8 @@ pub fn milestones(json: bool, list: &ListDto<vett_api::MilestoneDto>) {
             truncate(&m.title, 50),
             m.due_on.as_deref().map_or("-", day).to_string(),
             m.open_issues.to_string(),
+            m.open_high_priority
+                .map_or_else(|| "-".to_string(), |n| n.to_string()),
             m.closed_issues.to_string(),
             format!("{}%", m.percent_complete),
             match m.state {

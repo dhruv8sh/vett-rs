@@ -1515,6 +1515,10 @@ pub struct MilestoneDto {
     /// `closed_issues` as a whole percentage of all issues (0 when there are none).
     pub percent_complete: u8,
     pub url: String,
+    /// How many open items are labelled P0 or P1: set by `GET /v1/forge/milestones` for
+    /// open milestones whose items could be fetched, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_high_priority: Option<usize>,
 }
 
 /// Item of `GET /v1/forge/labels`.

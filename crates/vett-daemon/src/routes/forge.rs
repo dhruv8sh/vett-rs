@@ -142,7 +142,14 @@ pub async fn milestones(
 ) -> Result<Json<ListDto<MilestoneDto>>, ApiError> {
     let scope = meta_scope(&s, &p).await?;
     let listing = s.forge_meta.list_milestones(scope).await?;
-    Ok(Json(convert::listing(listing, convert::milestone)))
+    let counts = s.forge_meta.open_high_priority(&listing.items).await;
+    Ok(Json(convert::listing(listing, |m| {
+        let count = counts.get(&(m.repo.clone(), m.number)).copied();
+        MilestoneDto {
+            open_high_priority: count,
+            ..convert::milestone(m)
+        }
+    })))
 }
 
 /// `GET /v1/forge/labels`: every label of the repos in scope.

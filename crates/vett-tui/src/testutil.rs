@@ -523,6 +523,7 @@ pub fn milestone(
             .checked_div(total)
             .map_or(0, |p| u8::try_from(p).unwrap()),
         url: format!("https://github.com/{repo}/milestone/{number}"),
+        open_high_priority: None,
     }
 }
 

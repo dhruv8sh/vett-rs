@@ -121,6 +121,7 @@ pub fn milestone(m: Milestone) -> MilestoneDto {
         open_issues: m.open_issues,
         closed_issues: m.closed_issues,
         url: m.url,
+        open_high_priority: None,
     }
 }
 

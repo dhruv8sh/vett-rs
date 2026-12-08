@@ -3,8 +3,9 @@
 //! exist), sub-issue parent, dependencies and board Status.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use serde_json::json;
@@ -14,6 +15,7 @@ use crate::event::{EventKind, NewEvent};
 use crate::forge::{
     ForgeItem, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState, NewLabel,
 };
+use crate::milestone::is_high_priority;
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
 use crate::services::boards::{BoardPrefs, Boards, board_warning};
@@ -54,6 +56,18 @@ pub struct ForgeMetaService {
     events: Arc<EventLog>,
     boards: Boards,
     prefs: BoardPrefs,
+    high_priority: Mutex<HashMap<(RepoSlug, u64), CachedCount>>,
+}
+
+/// How long a milestone's open P0/P1 count is reused while its item counts are unchanged.
+const HIGH_PRIORITY_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct CachedCount {
+    at: Instant,
+    open_issues: u64,
+    closed_issues: u64,
+    count: usize,
 }
 
 impl ForgeMetaService {
@@ -65,6 +79,7 @@ impl ForgeMetaService {
             events,
             boards,
             prefs: BoardPrefs::new(),
+            high_priority: Mutex::new(HashMap::new()),
         }
     }
 
@@ -99,6 +114,66 @@ impl ForgeMetaService {
                 ))
         });
         Ok(listing)
+    }
+
+    /// The open P0/P1 count of each open milestone of `milestones`, by `(repo, number)`:
+    /// one items fetch per open milestone with open items, all in parallel, each reused for
+    /// a minute while the milestone's item counts are unchanged. A best effort: milestones
+    /// whose items cannot be fetched are absent, as are closed ones.
+    pub async fn open_high_priority(
+        &self,
+        milestones: &[Milestone],
+    ) -> HashMap<(RepoSlug, u64), usize> {
+        let mut counts = HashMap::new();
+        let mut fetch = Vec::new();
+        {
+            let cache = self.high_priority.lock().expect("cache lock");
+            for m in milestones
+                .iter()
+                .filter(|m| m.state == MilestoneState::Open)
+            {
+                let key = (m.repo.clone(), m.number);
+                if m.open_issues == 0 {
+                    counts.insert(key, 0);
+                    continue;
+                }
+                match cache.get(&key) {
+                    Some(c)
+                        if c.at.elapsed() < HIGH_PRIORITY_TTL
+                            && c.open_issues == m.open_issues
+                            && c.closed_issues == m.closed_issues =>
+                    {
+                        counts.insert(key, c.count);
+                    }
+                    _ => fetch.push(m),
+                }
+            }
+        }
+        let results = join_all(fetch.iter().map(|m| async move {
+            let items = self.forge.milestone_items(&m.repo, m.number).await;
+            (m, items)
+        }))
+        .await;
+        let mut cache = self.high_priority.lock().expect("cache lock");
+        for (m, items) in results {
+            let Ok(items) = items else { continue };
+            let count = items
+                .iter()
+                .filter(|i| i.state == ItemState::Open && is_high_priority(&i.labels))
+                .count();
+            let key = (m.repo.clone(), m.number);
+            cache.insert(
+                key.clone(),
+                CachedCount {
+                    at: Instant::now(),
+                    open_issues: m.open_issues,
+                    closed_issues: m.closed_issues,
+                    count,
+                },
+            );
+            counts.insert(key, count);
+        }
+        counts
     }
 
     /// Labels of every repository in scope, by repo then name (ignoring case).

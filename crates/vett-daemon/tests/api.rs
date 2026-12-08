@@ -2403,6 +2403,11 @@ mod milestones_and_labels {
         assert_eq!(items[1]["percent_complete"], 25);
         assert_eq!(items[1]["due_on"], Value::Null);
         assert_eq!(items[2]["state"], "closed");
+        assert!(items[1]["open_high_priority"].is_u64(), "{body}");
+        assert!(
+            items[2].get("open_high_priority").is_none(),
+            "closed: {body}"
+        );
         assert_eq!(body["warnings"], json!([]));
     }
 
