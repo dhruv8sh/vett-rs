@@ -2098,3 +2098,28 @@ async fn requests_without_a_limit_keep_every_request_newest_included() {
     let numbers: Vec<u64> = page.items.iter().map(|(_, r)| r.number).collect();
     assert_eq!(numbers, (11..=60).collect::<Vec<_>>());
 }
+
+#[tokio::test]
+async fn post_records_a_review_already_on_github_instead_of_posting_it_again() {
+    use vett_core::ports::Forge;
+    use vett_core::review::PostReview;
+    let h = harness(1).await;
+    let run = drafted(&h, 4).await;
+    let d = draft();
+    // The daemon died after GitHub took this review, before the run was marked posted.
+    let review = PostReview {
+        commit_id: run.head_sha.clone(),
+        event: d.verdict,
+        body: d.summary.clone(),
+        comments: d.included().map(PostComment::from).collect(),
+    };
+    h.forge
+        .post_review(&run.repo, run.number, &review)
+        .await
+        .unwrap();
+    assert_eq!(h.get(&run).await.state, ReviewState::Drafted);
+
+    let posted = h.reviews.post(run.id, false, None).await.unwrap();
+    assert_eq!(posted.state, ReviewState::Posted);
+    assert_eq!(h.forge.posted().len(), 1, "not posted a second time");
+}

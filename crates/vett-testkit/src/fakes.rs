@@ -802,6 +802,31 @@ impl Forge for FakeForge {
         ))
     }
 
+    async fn find_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        commit_id: &str,
+        body: &str,
+    ) -> Result<Option<String>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .posted
+            .iter()
+            .position(|(r, n, p)| {
+                r == repo && *n == number && p.commit_id == commit_id && p.body == body
+            })
+            .map(|i| {
+                format!(
+                    "https://github.com/{repo}/pull/{number}#pullrequestreview-{}",
+                    i + 1
+                )
+            }))
+    }
+
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {

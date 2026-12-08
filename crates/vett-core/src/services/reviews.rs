@@ -1463,10 +1463,21 @@ impl ReviewService {
             body: draft.summary.clone(),
             comments: draft.included().map(PostComment::from).collect(),
         };
-        let url = self
+        // A post whose outcome was lost (the daemon died after GitHub took it, before the
+        // run was marked posted) is already on GitHub: record that one instead of posting a
+        // duplicate under the user's name.
+        let found = self
             .forge
-            .post_review(&run.repo, run.number, &review)
+            .find_review(&run.repo, run.number, &review.commit_id, &review.body)
             .await?;
+        let url = match found {
+            Some(url) => url,
+            None => {
+                self.forge
+                    .post_review(&run.repo, run.number, &review)
+                    .await?
+            }
+        };
         run.posted(self.clock.now())?;
         // The review is on GitHub now: one retry, then remember it so that it is never posted
         // a second time (until the daemon restarts).
