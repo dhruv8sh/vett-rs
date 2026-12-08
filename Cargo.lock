@@ -2711,6 +2711,7 @@ dependencies = [
 name = "vett-launch"
 version = "0.3.1"
 dependencies = [
+ "percent-encoding",
  "serde",
  "shlex",
  "tempfile",
@@ -2787,6 +2788,7 @@ version = "0.3.1"
 dependencies = [
  "async-trait",
  "jiff",
+ "percent-encoding",
  "rustix",
  "sysinfo",
  "tempfile",

@@ -33,13 +33,17 @@ const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Open PRs / review runs fetched by default.
 const BUILD_LIMIT: u32 = 50;
 
-/// How the launch form opens Claude Code sessions (from the config file).
+/// How the launch form opens agent/IDE sessions (from the config file).
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// `[terminal] command`; `None`: `$TERMINAL`, else the first known terminal found.
     pub terminal: Option<String>,
     /// `[agents] claude`; `None`: `claude`.
     pub claude: Option<PathBuf>,
+    /// `[agents] codex`; `None`: `codex`.
+    pub codex: Option<PathBuf>,
+    /// Where launcher scripts go (for terminals that take no working directory).
+    pub launchers: PathBuf,
 }
 
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
@@ -385,9 +389,14 @@ async fn execute_worktree(client: &Client, options: &Options, effect: Effect) ->
         Effect::Launch(spec) => launch(client, options, spec).await,
         Effect::OpenShell { path, project } => open_shell(client, options, path, project).await,
         Effect::LaunchPlain { path, project } => launch_plain(client, options, path, project).await,
-        Effect::PruneWorktrees { dry_run, only } => {
+        Effect::PruneWorktrees {
+            dry_run,
+            force,
+            only,
+        } => {
             let req = vett_api::PruneReq {
                 dry_run,
+                force,
                 only,
                 ..vett_api::PruneReq::default()
             };
@@ -480,6 +489,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         launch,
         prompt,
         issue,
+        pr,
     } = effect
     else {
         return Msg::Failed {
@@ -502,12 +512,15 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         owned_paths: Vec::new(),
         priority: Some(priority),
         issue,
+        pr,
     };
+    let untrusted = req.pr.is_some();
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
         Ok(task) => Msg::Done(Done::TaskCreated {
             task: Box::new(task),
             launch,
             prompt,
+            untrusted,
         }),
         Err(e) => Msg::Failed {
             what: "cannot create the task".to_string(),
@@ -620,18 +633,100 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
     })
 }
 
-/// Opens claude without a prompt in a terminal in the worktree.
+async fn launch_env(
+    client: &Client,
+    options: &Options,
+    project: &str,
+) -> vett_launch::launcher::LaunchEnv {
+    let (terminal, terminal_error) = if let Ok(t) = choose_terminal(client, options, project).await
+    {
+        (Some(t), None)
+    } else {
+        let setting = app_setting(client, Some(project), "apps.terminal")
+            .await
+            .and_then(|c| vett_launch::apps::terminal_program(Some(&c)))
+            .or_else(|| options.terminal.clone());
+        (
+            None,
+            vett_launch::terminal::choose_here(setting.as_deref()).err(),
+        )
+    };
+    let vscode_cmd = app_setting(client, Some(project), "apps.vscode")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "code".to_string());
+    let browser_cmd = app_setting(client, Some(project), "apps.browser")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    vett_launch::launcher::LaunchEnv {
+        terminal,
+        terminal_error,
+        script_dir: options.launchers.clone(),
+        claude_bin: options
+            .claude
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("claude")),
+        codex_bin: options
+            .codex
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("codex")),
+        vscode_cmd,
+        browser_cmd,
+        ..vett_launch::launcher::LaunchEnv::default()
+    }
+}
+
+fn launch_error_body(err: &vett_launch::launcher::LaunchError) -> ErrorBody {
+    let hint = err.hint();
+    let code = match err {
+        vett_launch::launcher::LaunchError::Terminal(_)
+        | vett_launch::launcher::LaunchError::DependencyMissing { .. } => {
+            ErrorCode::DependencyMissing
+        }
+        vett_launch::launcher::LaunchError::UnknownLauncher { .. } => ErrorCode::Usage,
+        vett_launch::launcher::LaunchError::PromptTooLong(_)
+        | vett_launch::launcher::LaunchError::Invalid { .. }
+        | vett_launch::launcher::LaunchError::Io { .. } => ErrorCode::Invalid,
+    };
+    let body = ErrorBody::new(code, err.to_string());
+    match hint {
+        Some(h) => body.with_hint(h),
+        None => body,
+    }
+}
+
+/// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
+async fn execute_prepared(
+    prepared: vett_launch::launcher::PreparedLaunch,
+    dir: PathBuf,
+) -> Result<vett_launch::launcher::LaunchOutcome, ErrorBody> {
+    tokio::task::spawn_blocking(move || prepared.execute(&dir))
+        .await
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
+        .map_err(|e| launch_error_body(&e))
+}
+
+/// Opens the configured default launcher without a prompt in the worktree.
 async fn launch_plain(client: &Client, options: &Options, path: String, project: String) -> Msg {
     let name = dir_name(&path);
     let failed = |error: ErrorBody| Msg::Failed {
-        what: format!("cannot launch claude in {path}"),
+        what: format!("cannot launch session in {path}"),
         error,
     };
-    let terminal = match choose_terminal(client, options, &project).await {
-        Ok(t) => t,
-        Err(e) => return failed(e),
+    let launcher_id = app_setting(client, Some(&project), "agent.launch.launcher")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "claude".to_string());
+    let registry = vett_launch::launchers::default_registry();
+    let launcher = match registry.get(&launcher_id) {
+        Ok(l) => l,
+        Err(e) => return failed(launch_error_body(&e)),
     };
-    let req = vett_launch::Request {
+    let env = launch_env(client, options, &project).await;
+    let input = vett_launch::launcher::LaunchInput {
         task: name.clone(),
         worktree: PathBuf::from(&path),
         prompt: String::new(),
@@ -640,36 +735,41 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         effort: None,
         model: None,
         persona: None,
-        claude: options
-            .claude
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("claude")),
+        env,
     };
-    let plan = match vett_launch::plan(&req, &terminal) {
-        Ok(plan) => plan,
-        Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
+    let prepared = match launcher.prepare(&input) {
+        Ok(p) => p,
+        Err(e) => return failed(launch_error_body(&e)),
     };
-    if let Err(e) = vett_launch::spawn(&plan) {
-        return failed(spawn_failed(&terminal, &e));
-    }
+    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
+        Ok(o) => o,
+        Err(e) => return failed(e),
+    };
     Msg::Done(Done::Launched {
         slug: name,
-        terminal: terminal.kind.name().to_string(),
-        warning: None,
+        terminal: outcome.target,
+        warning: (!outcome.warnings.is_empty()).then(|| outcome.warnings.join("; ")),
     })
 }
 
-/// Opens the claude window for `spec` and records the launch with the daemon.
+/// Opens the selected launcher for `spec` and records the launch with the daemon.
 async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchSpec) -> Msg {
     let failed = |error: ErrorBody| Msg::Failed {
-        what: format!("cannot launch claude for {}", spec.slug),
+        what: format!("cannot launch {} for {}", spec.launcher, spec.slug),
         error,
     };
-    let terminal = match choose_terminal(client, options, &spec.project).await {
-        Ok(t) => t,
-        Err(e) => return failed(e),
+    let registry = vett_launch::launchers::default_registry();
+    let launcher = match registry.get(&spec.launcher) {
+        Ok(l) => l,
+        Err(e) => return failed(launch_error_body(&e)),
     };
-    let req = vett_launch::Request {
+    let effective_mode = if launcher.capabilities().supports_mode {
+        spec.mode
+    } else {
+        vett_launch::Mode::Default
+    };
+    let env = launch_env(client, options, &spec.project).await;
+    let input = vett_launch::launcher::LaunchInput {
         task: spec.slug.clone(),
         worktree: PathBuf::from(&spec.worktree),
         prompt: spec.prompt.clone(),
@@ -685,18 +785,16 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         effort: spec.effort.clone(),
         model: spec.model.clone(),
         persona: spec.persona.clone(),
-        claude: options
-            .claude
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("claude")),
+        env,
     };
-    let plan = match vett_launch::plan(&req, &terminal) {
-        Ok(plan) => plan,
-        Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
+    let prepared = match launcher.prepare(&input) {
+        Ok(p) => p,
+        Err(e) => return failed(launch_error_body(&e)),
     };
-    if let Err(e) = vett_launch::spawn(&plan) {
-        return failed(spawn_failed(&terminal, &e));
-    }
+    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
+        Ok(o) => o,
+        Err(e) => return failed(e),
+    };
     let recorded = client
         .post_query::<_, _, TaskDto>(
             &routes::task_launched(&spec.task_id),
@@ -704,16 +802,21 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
                 project: Some(spec.project.clone()),
             },
             &TaskLaunchedReq {
-                mode: spec.mode.as_str().to_string(),
+                mode: effective_mode.as_str().to_string(),
                 effort: spec.effort.clone(),
-                terminal: terminal.kind.name().to_string(),
+                terminal: outcome.target.clone(),
+                launcher: Some(outcome.launcher.clone()),
             },
         )
         .await;
+    let mut warnings = outcome.warnings;
+    if let Err(e) = &recorded {
+        warnings.push(format!("daemon did not record it: {}", error_text(e)));
+    }
     Msg::Done(Done::Launched {
         slug: spec.slug,
-        terminal: terminal.kind.name().to_string(),
-        warning: recorded.err().map(|e| error_text(&e)),
+        terminal: outcome.target,
+        warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
     })
 }
 

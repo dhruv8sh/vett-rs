@@ -314,6 +314,9 @@ pub struct AgentsConfig {
     /// on the daemon's `PATH`, looked up when a review starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<PathBuf>,
+    /// The Codex CLI binary (a path, or a name looked up on `PATH`). Default: `codex`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<PathBuf>,
     /// Whether review agents load your own Claude Code settings (`~/.claude/settings.json`).
     /// Default false: reviews then load no settings file at all, because your allow rules
     /// (e.g. a bare `Read`, or `additionalDirectories`) would let an agent that a pull
@@ -330,6 +333,7 @@ impl Default for AgentsConfig {
         Self {
             max_review: 2,
             claude: None,
+            codex: None,
             claude_user_settings: false,
         }
     }

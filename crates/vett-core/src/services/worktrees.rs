@@ -181,7 +181,7 @@ impl WorktreeService {
                     report.skipped.push((path, "agent scan failed".to_string()));
                     continue;
                 }
-                Some(agents) if !agents.is_empty() => continue,
+                Some(agents) if agents.iter().any(AgentProcess::is_active_agent) => continue,
                 Some(_) => {}
             }
             if row.dirty == Some(true) && !force {
@@ -199,6 +199,7 @@ impl WorktreeService {
             };
             let busy = agents
                 .iter()
+                .filter(|a| a.is_active_agent())
                 .any(|a| owner(&paths, &canonical(&a.cwd)) == Some(i));
             if busy {
                 report.skipped.push((path, "agent running".to_string()));

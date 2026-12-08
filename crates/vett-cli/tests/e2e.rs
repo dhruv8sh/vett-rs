@@ -2560,6 +2560,150 @@ fn worktree_list_and_prune_dry_run() {
 }
 
 #[test]
+fn launcher_list_and_unknown_via() {
+    let env = Env::new();
+    let _record = fake_terminal(&env);
+
+    let (code, list) = env.json(&["launcher", "list"]);
+    assert_eq!(code, 0, "{list}");
+    let ids: Vec<&str> = list["launchers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["claude", "codex", "vscode-claude", "vscode-codex"]);
+
+    let (code, task) = env.json(&["task", "new", "Check via"]);
+    assert_eq!(code, 0, "{task}");
+    let (code, err) = env.json(&["task", "launch", "check-via", "--via", "nope", "--yes"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("vscode-codex"),
+        "{err}"
+    );
+}
+
+fn write_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn task_launch_via_codex_and_vscode_codex() {
+    use std::fmt::Write as _;
+
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "Add codex"]);
+    assert_eq!(code, 0, "{task}");
+    let worktree = task["worktree"].as_str().unwrap().to_string();
+
+    let term_dir = env.home.path().join("term");
+    let fake_codex = term_dir.join("codex");
+    write_executable(&fake_codex, "#!/bin/sh\n");
+
+    let code_record = term_dir.join("code_argv");
+    let fake_code = term_dir.join("code");
+    write_executable(
+        &fake_code,
+        &format!(
+            "#!/bin/sh\n{{ printf '%s\\0' \"$VETT_TASK\" \"$@\"; }} >> '{}'\n",
+            code_record.display()
+        ),
+    );
+
+    let url_record = term_dir.join("url_argv");
+    let fake_open = term_dir.join("open-url");
+    write_executable(
+        &fake_open,
+        &format!(
+            "#!/bin/sh\n{{ printf '%s\\0' \"$@\"; }} > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+            url_record.display()
+        ),
+    );
+
+    let cfg_path = env.home.path().join("config/config.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let _ = writeln!(cfg, "\n[agents]\ncodex = \"{}\"", fake_codex.display());
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    let (code, launched) = env.json(&[
+        "task",
+        "launch",
+        "add-codex",
+        "--via",
+        "codex",
+        "-p",
+        "ship it",
+        "--mode",
+        "auto",
+        "--effort",
+        "high",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["launcher"], "codex");
+    assert_eq!(launched["mode"], "auto");
+    assert_eq!(launched["prompt_delivery"], "cli_arg");
+    let argv = recorded_argv(&record);
+    assert_eq!(argv[0], worktree);
+    assert_eq!(
+        argv[6..],
+        [
+            "env",
+            "VETT_TASK=add-codex",
+            fake_codex.to_str().unwrap(),
+            "--full-auto",
+            "-c",
+            "model_reasoning_effort=high",
+            "--",
+            "ship it",
+        ]
+    );
+
+    let (c1, _) = env.json(&["config", "set", "apps.vscode", fake_code.to_str().unwrap()]);
+    let (c2, _) = env.json(&["config", "set", "apps.browser", fake_open.to_str().unwrap()]);
+    assert_eq!((c1, c2), (0, 0));
+
+    let (code, launched) = env.json(&[
+        "task",
+        "launch",
+        "add-codex",
+        "--via",
+        "vscode-codex",
+        "-p",
+        "hello vscode codex",
+        "--mode",
+        "plan",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    assert_eq!(launched["launcher"], "vscode-codex");
+    assert_eq!(launched["mode"], "default");
+    assert_eq!(launched["pid"], serde_json::Value::Null);
+    assert_eq!(launched["target"], "vscode (openai.chatgpt)");
+    assert_eq!(
+        recorded_argv(&code_record),
+        [
+            "add-codex",
+            &worktree,
+            "--open-url",
+            "vscode://openai.chatgpt/open"
+        ]
+    );
+    assert!(
+        !url_record.exists(),
+        "apps.browser must not receive vscode:// URIs"
+    );
+    let warnings = launched["warnings"].to_string();
+    assert!(warnings.contains("mode=plan"), "{warnings}");
+}
+
+#[test]
 fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
     let env = Env::new();
     let record = fake_terminal(&env);

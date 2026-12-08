@@ -217,6 +217,8 @@ pub enum Action {
     },
     /// Open the new task form as given (prefilled).
     OpenNewTask(Box<new_task::NewTaskForm>),
+    /// Start a review for a specific PR (`project_id`, `repo`, `number`).
+    StartPrReview(Option<String>, String, u64),
     /// Show the settings of this scope.
     SettingsScope(settings::ScopeRef),
     /// Set a setting (a choice picked).
@@ -231,6 +233,20 @@ pub enum Action {
     LaunchPlain {
         path: String,
         project: String,
+    },
+    /// Open a terminal shell in the worktree `path` of `project`.
+    OpenShell {
+        path: String,
+        project: String,
+    },
+    /// Launch a worktree row (asking if an agent already runs).
+    LaunchWorktree(Box<vett_api::WorktreeRowDto>),
+    /// Ask to remove one specific worktree (`x` in Worktrees).
+    ConfirmRemoveWorktree(Box<vett_api::WorktreeRowDto>),
+    /// Remove one specific worktree (confirmed).
+    RemoveWorktree {
+        path: String,
+        force: bool,
     },
     /// Remove the idle worktrees the dry run listed.
     /// The worktrees the user confirmed removing.
@@ -249,6 +265,7 @@ pub enum Modal {
         on_yes: Action,
         on_no: Option<Action>,
         on_alt: Option<Box<Action>>,
+        extras: Vec<(char, Action)>,
     },
     /// `enter` performs `actions[chosen]` (one action per option).
     Picker {
@@ -677,6 +694,23 @@ impl App {
             on_yes,
             on_no: None,
             on_alt: None,
+            extras: Vec::new(),
+        });
+    }
+
+    /// Like [`Self::confirm`], with extra keyed actions (`ConfirmDialog::with_extra`).
+    pub fn confirm_with(
+        &mut self,
+        dialog: ConfirmDialog,
+        on_yes: Action,
+        extras: Vec<(char, Action)>,
+    ) {
+        self.modal = Some(Modal::Confirm {
+            dialog,
+            on_yes,
+            on_no: None,
+            on_alt: None,
+            extras,
         });
     }
 
@@ -687,6 +721,7 @@ impl App {
             on_yes,
             on_no: None,
             on_alt: Some(Box::new(on_alt)),
+            extras: Vec::new(),
         });
     }
 
@@ -697,6 +732,7 @@ impl App {
             on_yes,
             on_no: Some(on_no),
             on_alt: None,
+            extras: Vec::new(),
         });
     }
 
@@ -981,7 +1017,8 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             task,
             launch,
             prompt,
-        } => new_task::on_created(app, &task, launch, prompt),
+            untrusted,
+        } => new_task::on_created(app, &task, launch, prompt, untrusted),
         Done::ShellOpened { path, terminal } => {
             app.info(format!("opened a {terminal} window in {path}"));
             Vec::new()
@@ -1407,10 +1444,15 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             on_yes,
             on_no,
             on_alt,
+            mut extras,
         } => match key.code {
             KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
             KeyCode::Char(c) if dialog.alt_confirms(c) && on_alt.is_some() => {
                 on_alt.map(|a| perform(app, *a)).unwrap_or_default()
+            }
+            KeyCode::Char(c) if let Some(pos) = extras.iter().position(|(k, _)| *k == c) => {
+                let (_, action) = extras.swap_remove(pos);
+                perform(app, action)
             }
             KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -1430,6 +1472,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                     on_yes,
                     on_no,
                     on_alt,
+                    extras,
                 });
                 Vec::new()
             }
@@ -1627,6 +1670,22 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
     }
 }
 
+fn start_reviews_action(
+    app: &mut App,
+    prs: Vec<ReviewPrRef>,
+    effort: Option<String>,
+    model: Option<String>,
+    priority: Option<String>,
+    selection: vett_api::SelectionRequestDto,
+    agents: Option<u32>,
+) -> Vec<Effect> {
+    let effects = reviews::plan_start(app, prs, effort, model, priority, selection);
+    if let Some(plan) = app.reviews.plan.as_mut() {
+        plan.agents = agents;
+    }
+    effects
+}
+
 /// Carries out a confirmed or picked [`Action`].
 pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
     match action {
@@ -1645,13 +1704,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             priority,
             selection,
             agents,
-        } => {
-            let effects = reviews::plan_start(app, prs, effort, model, priority, selection);
-            if let Some(plan) = app.reviews.plan.as_mut() {
-                plan.agents = agents;
-            }
-            effects
-        }
+        } => start_reviews_action(app, prs, effort, model, priority, selection, agents),
         Action::ChooseGuide { project, path } => reviews::choose_guide(app, project, path),
         Action::RememberGuide { project, choice } => {
             let mut effects = vec![Effect::RememberGuide { project, choice }];
@@ -1675,24 +1728,8 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("discarded the unsaved changes");
             Vec::new()
         }
-        Action::DiscardReviewDraft { id, delete } => {
-            app.reviews.editor = None;
-            if delete {
-                app.info("deleting the review…");
-                vec![Effect::DeleteReviews { ids: vec![id] }]
-            } else {
-                app.info("discarding the draft…");
-                vec![Effect::CancelReview { id }]
-            }
-        }
-        Action::DeleteReviews { ids } => {
-            app.info(if ids.len() == 1 {
-                "deleting the review…".to_string()
-            } else {
-                format!("deleting {} reviews…", ids.len())
-            });
-            vec![Effect::DeleteReviews { ids }]
-        }
+        Action::DiscardReviewDraft { id, delete } => discard_review_draft(app, id, delete),
+        Action::DeleteReviews { ids } => delete_reviews_action(app, ids),
         Action::ConfirmMilestone { item, milestone } => {
             item_edit::confirm_milestone(app, item, milestone)
         }
@@ -1706,6 +1743,9 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }
         Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
         Action::OpenNewTask(form) => new_task::show(app, *form),
+        Action::StartPrReview(project_id, repo, number) => {
+            prs::open_review_start(app, project_id.as_deref(), &repo, number)
+        }
         Action::SettingsScope(scope) => settings::choose_scope(app, scope),
         Action::SetSetting {
             project,
@@ -1718,17 +1758,42 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }],
         Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
         Action::LaunchPlain { path, project } => {
-            app.info("opening claude…");
+            app.info("opening session…");
             vec![Effect::LaunchPlain { path, project }]
         }
+        Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
+        Action::LaunchWorktree(row) => worktrees::launch_from_popup(app, &row),
+        Action::ConfirmRemoveWorktree(row) => worktrees::confirm_remove(app, &row),
+        Action::RemoveWorktree { path, force } => worktrees::execute_remove(app, path, force),
         Action::PruneWorktrees(paths) => {
             app.info("removing the idle worktrees…");
             vec![Effect::PruneWorktrees {
                 dry_run: false,
+                force: false,
                 only: Some(paths),
             }]
         }
     }
+}
+
+fn discard_review_draft(app: &mut App, id: String, delete: bool) -> Vec<Effect> {
+    app.reviews.editor = None;
+    if delete {
+        app.info("deleting the review…");
+        vec![Effect::DeleteReviews { ids: vec![id] }]
+    } else {
+        app.info("discarding the draft…");
+        vec![Effect::CancelReview { id }]
+    }
+}
+
+fn delete_reviews_action(app: &mut App, ids: Vec<String>) -> Vec<Effect> {
+    app.info(if ids.len() == 1 {
+        "deleting the review…".to_string()
+    } else {
+        format!("deleting {} reviews…", ids.len())
+    });
+    vec![Effect::DeleteReviews { ids }]
 }
 
 #[cfg(test)]

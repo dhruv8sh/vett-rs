@@ -38,6 +38,11 @@ pub enum Command {
     },
     /// List pull requests, issues or worktrees across projects
     List(ListArgs),
+    /// List available interactive launchers (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
+    Launcher {
+        #[command(subcommand)]
+        command: LauncherCommand,
+    },
     /// First-run setup: check tools, record your GitHub login, register this repo
     Setup(SetupArgs),
     /// Create and manage tasks (one branch and worktree each)
@@ -334,10 +339,13 @@ pub enum WorktreeCommand {
         /// A worktree path, or a task slug
         target: String,
     },
-    /// Open claude in a worktree (a task's worktree goes through `task launch`)
+    /// Open an agent/IDE launcher in a worktree (a task's worktree goes through `task launch`)
     Launch {
         /// A worktree path, or a task slug
         target: String,
+        /// Launcher to open (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
+        #[arg(long, value_name = "LAUNCHER")]
+        via: Option<String>,
         /// Do not ask to launch; refuse when an agent already runs there
         #[arg(long)]
         yes: bool,
@@ -481,18 +489,27 @@ pub struct TaskNewArgs {
 }
 
 pub const LAUNCH_HELP: &str = "\
-The window runs `claude` in the task's worktree. Files become `@path` references in the
-prompt (as in Claude Code); files outside the worktree also get `--add-dir`. The project's
-context.launch files are attached too (--no-context leaves them out). Without -p or
---prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR) for the prompt.
+Opens an interactive session for the task using --via LAUNCHER (default: `agent.launch.launcher`,
+initially `claude`). Built-in launchers: `claude`, `codex` (terminal CLIs), `vscode-claude`, and
+`vscode-codex` (VS Code + extension chat window, prompt copied to clipboard). See `vett launcher list`.
+
+Files become `@path` references in the prompt; terminal CLI launchers also pass `--add-dir` for
+files outside the worktree. The project's context.launch files are attached too (--no-context leaves
+them out). Without -p or --prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR).
 
 Mode, effort and model default to the project's agent.launch.* settings (`vett config list`).
 The terminal is the apps.terminal setting (`command` under `[terminal]` in the config file),
 else $TERMINAL, else the first found of kitty, alacritty, foot, wezterm, ghostty, konsole,
-gnome-terminal, xterm.
+gnome-terminal, xterm. VS Code launchers use `apps.vscode` (default `code`).
 
---mode bypassPermissions lets claude run any command without asking: on a terminal you must
-type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
+--mode bypassPermissions lets a terminal CLI agent run any command without asking: on a terminal
+you must type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
+
+#[derive(Debug, Subcommand)]
+pub enum LauncherCommand {
+    /// List registered launchers and whether their dependencies are available here
+    List,
+}
 
 #[derive(Debug, Args)]
 pub struct TaskLaunchArgs {
@@ -525,9 +542,12 @@ pub struct LaunchArgs {
     /// The model, e.g. `opus` (default: the project's `agent.launch.model`)
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// The agent (only `claude`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    /// The agent (`claude` or `codex`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
     pub agent: Option<String>,
+    /// Launcher front-end (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
+    #[arg(long, value_name = "LAUNCHER")]
+    pub via: Option<String>,
     /// Attach none of the project's `context.launch` files
     #[arg(long)]
     pub no_context: bool,

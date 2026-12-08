@@ -59,6 +59,7 @@ pub async fn create(
             owned_paths: req.owned_paths,
             priority,
             issue: req.issue,
+            pr: req.pr,
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))
@@ -230,6 +231,7 @@ pub async fn launched(
                 mode: req.mode,
                 effort: req.effort,
                 terminal: req.terminal,
+                launcher: req.launcher,
             },
         )
         .await?;

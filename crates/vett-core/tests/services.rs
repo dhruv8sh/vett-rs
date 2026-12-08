@@ -676,6 +676,8 @@ fn agent(pid: u32, cwd: &Path) -> AgentProcess {
         started: "2026-12-04T10:00:00Z".parse().unwrap(),
         cwd: cwd.to_path_buf(),
         vett_task: None,
+        launcher: "claude".to_string(),
+        status: None,
     }
 }
 
@@ -858,6 +860,34 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
     assert_eq!(
         names(&m.base, &left),
         vec!["src/widget", "src/widget/nested", "data/reviews/abc/wt"]
+    );
+}
+
+#[tokio::test]
+async fn prune_ignores_plain_vscode_window_and_removes_worktree() {
+    let m = MapWorld::new().await;
+    let mut vscode_win = agent(99, &m.p("data/worktrees/widget/fix"));
+    vscode_win.launcher = "vscode".to_string();
+    vscode_win.status = Some("open".to_string());
+    m.w.processes.set_agents(vec![vscode_win]);
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    let fix_row = map
+        .rows
+        .items
+        .iter()
+        .find(|r| r.entry.path == m.p("data/worktrees/widget/fix"))
+        .unwrap();
+    assert_eq!(fix_row.agents.as_ref().map(Vec::len), Some(1));
+
+    let report = m
+        .worktrees()
+        .prune(Scope::All, true, false, None)
+        .await
+        .unwrap();
+    assert!(
+        names(&m.base, &report.removed).contains(&"data/worktrees/widget/fix".to_string()),
+        "{:?}",
+        report.removed
     );
 }
 

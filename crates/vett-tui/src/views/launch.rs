@@ -37,15 +37,17 @@ pub enum Field {
     Files,
     Mode,
     Effort,
+    Launcher,
 }
 
 impl Field {
-    const ALL: [Field; 5] = [
+    const ALL: [Field; 6] = [
         Self::Prompt,
         Self::Who,
         Self::Files,
         Self::Mode,
         Self::Effort,
+        Self::Launcher,
     ];
 
     fn step(self, by: isize) -> Self {
@@ -80,10 +82,12 @@ pub enum Plan {
 
 /// Fields the user changed: a plan arriving later leaves them alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Touched {
     pub mode: bool,
     pub effort: bool,
     pub model: bool,
+    pub launcher: bool,
 }
 
 /// `ctrl-f`: check several of the worktree's files at once.
@@ -167,8 +171,10 @@ pub struct LaunchForm {
     /// Over the Context row: `context`, then the attached `files` not among them.
     pub file_cursor: usize,
     pub mode: Mode,
-    /// `None`: Claude Code's default.
+    /// `None`: agent's default.
     pub effort: Option<&'static str>,
+    /// Selected launcher id (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...).
+    pub launcher: String,
     pub touched: Touched,
     pub plan: Plan,
     /// The number of the latest `launch-plan` request.
@@ -203,6 +209,7 @@ impl LaunchForm {
             file_cursor: 0,
             mode: Mode::Default,
             effort: None,
+            launcher: "claude".to_string(),
             touched: Touched::default(),
             plan: Plan::Pending,
             plan_seq: 0,
@@ -329,6 +336,19 @@ impl LaunchForm {
         self.touched.effort = true;
     }
 
+    fn cycle_launcher(&mut self, by: isize) {
+        let reg = vett_launch::launchers::default_registry();
+        let ids: Vec<String> = reg.list().iter().map(|l| l.id().to_string()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let i = ids.iter().position(|id| *id == self.launcher).unwrap_or(0);
+        let n = ids.len().cast_signed();
+        self.launcher
+            .clone_from(&ids[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()]);
+        self.touched.launcher = true;
+    }
+
     fn spec(&self) -> LaunchSpec {
         let mut files = self.context.clone();
         for f in &self.files {
@@ -341,6 +361,7 @@ impl LaunchForm {
             slug: self.slug.clone(),
             project: self.project.clone(),
             worktree: self.worktree.clone(),
+            launcher: self.launcher.clone(),
             prompt: self.prompt.trim_end().to_string(),
             files,
             mode: self.mode,
@@ -403,6 +424,11 @@ impl LaunchForm {
         }
         if !self.touched.model {
             self.model = text(app, project, "agent.launch.model");
+        }
+        if !self.touched.launcher
+            && let Some(launcher) = text(app, project, "agent.launch.launcher")
+        {
+            self.launcher = launcher;
         }
         self.context = setting(app, project, "context.launch")
             .map(vett_api::SettingDto::files)
@@ -513,6 +539,23 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     }
     app.modal = Some(Modal::Launch(Box::new(form)));
     effects
+}
+
+/// The open launch form is for a worktree seeded from a pull request's head (possibly a
+/// fork): its `CLAUDE.md`, `AGENTS.md` and tool config are unreviewed, so the form starts
+/// in `default` mode whatever the project's profile says, and says why.
+pub fn start_untrusted(app: &mut App) {
+    if let Some(Modal::Launch(form)) = &mut app.modal {
+        form.mode = Mode::Default;
+        form.touched.mode = true;
+    } else {
+        return;
+    }
+    {
+        app.info(
+            "this worktree holds the PR's unreviewed code (agent config included): launching in default mode",
+        );
+    }
 }
 
 /// The worktree's files arrived (for the form still open on that worktree).
@@ -682,6 +725,12 @@ fn field_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> Vec<Effect>
         (Field::Effort, KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k')) => {
             form.cycle_effort(-1);
         }
+        (Field::Launcher, KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j' | ' ')) => {
+            form.cycle_launcher(1);
+        }
+        (Field::Launcher, KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k')) => {
+            form.cycle_launcher(-1);
+        }
         _ => {}
     }
     Vec::new()
@@ -766,7 +815,8 @@ fn launch(app: &mut App, form: Box<LaunchForm>) -> Vec<Effect> {
     }
     app.modal = None;
     app.info(format!(
-        "opening claude ({}) for {}…",
+        "opening {} ({}) for {}…",
+        form.launcher,
         form.mode.as_str(),
         form.slug
     ));
@@ -815,7 +865,7 @@ pub fn render(form: &LaunchForm, frame: &mut Frame) -> ModalHit {
         Style::new().yellow()
     };
     let block = Block::bordered()
-        .title(Line::from(format!(" Launch claude: {} ", form.slug)).bold())
+        .title(Line::from(format!(" Launch {}: {} ", form.launcher, form.slug)).bold())
         .title_bottom(bottom)
         .border_style(border);
     let inner = block.inner(area);
@@ -872,10 +922,12 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         files_area,
         mode_area,
         effort_area,
+        launcher_area,
         preview_area,
     ] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -944,6 +996,18 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
             .dim(),
         ])),
         effort_area,
+    );
+    let launcher_note = vett_launch::launchers::default_registry()
+        .get(&form.launcher)
+        .ok()
+        .map_or_else(String::new, |l| l.description().to_string());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            label("via", form.focus == Field::Launcher),
+            Span::from(format!("‹ {} ›", form.launcher)).cyan(),
+            Span::from(format!("  {launcher_note}")).dim(),
+        ])),
+        launcher_area,
     );
     frame.render_widget(Paragraph::new(preview(form)), preview_area);
     render_popup(form, frame, pinner, last_y)
@@ -1072,10 +1136,7 @@ fn render_confirm(form: &LaunchForm, frame: &mut Frame, outer: Rect) -> ModalHit
             .join(" ")
     };
     let lines = vec![
-        Line::from(format!(
-            "Open claude in a new terminal window for {}?",
-            form.slug
-        )),
+        Line::from(format!("Open {} for {}?", form.launcher, form.slug)),
         Line::from(format!("  in    {}", form.worktree)),
         Line::from(vec![
             Span::from("  mode  "),
@@ -1318,6 +1379,7 @@ mod tests {
                 slug: "fix-login".into(),
                 project: "vett".into(),
                 worktree: "/wt/fix-login".into(),
+                launcher: "claude".into(),
                 prompt: "go".into(),
                 files: vec!["docs/arch.md".into()],
                 mode: Mode::BypassPermissions,
@@ -1367,6 +1429,7 @@ mod tests {
                 slug: "fix-login".into(),
                 project: "vett".into(),
                 worktree: "/wt/fix-login".into(),
+                launcher: "claude".into(),
                 prompt: "fix @README.md".into(),
                 files: vec!["docs/guide.md".into()],
                 mode: Mode::AcceptEdits,
@@ -1390,6 +1453,7 @@ mod tests {
     #[test]
     fn bypass_needs_a_second_red_confirmation_typed_yes() {
         let mut app = form_app();
+        update(&mut app, code(KeyCode::BackTab));
         update(&mut app, code(KeyCode::BackTab));
         update(&mut app, code(KeyCode::BackTab));
         assert_eq!(form(&app).focus, Field::Mode);
@@ -1551,6 +1615,7 @@ mod tests {
         let mut app = app_with_form_unlisted();
         update(&mut app, code(KeyCode::BackTab));
         update(&mut app, code(KeyCode::BackTab));
+        update(&mut app, code(KeyCode::BackTab));
         assert_eq!(form(&app).focus, Field::Mode);
         update(&mut app, code(KeyCode::Right));
         assert_eq!(form(&app).mode, Mode::AcceptEdits);
@@ -1621,5 +1686,19 @@ mod tests {
         ] {
             assert!(screen.contains(text), "{text}: {screen}");
         }
+    }
+
+    #[test]
+    fn cycling_launcher_selects_codex_and_vscode_launchers() {
+        let mut app = form_app();
+        update(&mut app, code(KeyCode::BackTab));
+        assert_eq!(form(&app).focus, Field::Launcher);
+        assert_eq!(form(&app).launcher, "claude");
+        update(&mut app, code(KeyCode::Right));
+        assert_eq!(form(&app).launcher, "codex");
+        update(&mut app, code(KeyCode::Right));
+        assert_eq!(form(&app).launcher, "vscode-claude");
+        update(&mut app, code(KeyCode::Right));
+        assert_eq!(form(&app).launcher, "vscode-codex");
     }
 }

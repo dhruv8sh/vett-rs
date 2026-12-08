@@ -422,6 +422,13 @@ pub const SETTINGS: &[SettingDef] = &[
         DefaultValue::Str("default"),
         "The permission mode launched sessions start in (bypass always asks first)"
     ),
+    def!(
+        "agent.launch.launcher",
+        Agents,
+        Kind::Text,
+        DefaultValue::Str("claude"),
+        "Default launcher for `vett task launch` and `vett worktree launch` (e.g. claude, codex, vscode-claude, vscode-codex)"
+    ),
     HELPER_PROFILE[0],
     HELPER_PROFILE[1],
     HELPER_PROFILE[2],
@@ -457,6 +464,13 @@ pub const SETTINGS: &[SettingDef] = &[
             "$TERMINAL, then the first found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
         ),
         "Terminal for launched sessions; one of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
+    ),
+    def!(
+        "apps.vscode",
+        Apps,
+        Kind::Command,
+        DefaultValue::Str("code"),
+        "VS Code CLI command for `vscode-*` launchers (e.g. code, cursor, codium)"
     ),
     def!(
         "open_in_browser.on_create_issue",

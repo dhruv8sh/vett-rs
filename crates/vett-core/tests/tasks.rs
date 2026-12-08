@@ -64,6 +64,7 @@ fn new(project: ProjectId, name: &str) -> NewTask {
         owned_paths: vec!["src/login/**".into()],
         priority: vett_core::task::TaskPriority::Normal,
         issue: None,
+        pr: None,
     }
 }
 
@@ -346,6 +347,7 @@ async fn record_launch_emits_task_launched_without_the_prompt() {
                 mode: "plan".into(),
                 effort: Some("high".into()),
                 terminal: "kitty".into(),
+                launcher: Some("claude".into()),
             },
         )
         .await
@@ -370,6 +372,7 @@ async fn record_launch_emits_task_launched_without_the_prompt() {
                 mode: "plan".into(),
                 effort: None,
                 terminal: "kitty".into(),
+                launcher: None,
             },
         )
         .await
@@ -652,4 +655,28 @@ async fn the_issue_context_has_its_title_labels_body_and_comments() {
 
     let plain = h.tasks.create(new(h.widget, "no issue")).await.unwrap();
     assert_eq!(h.tasks.issue_context(&plain).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_task_from_pr_fetches_pr_head_cleans_ref_and_keeps_branch_base() {
+    let h = harness().await;
+    h.vcs.set_pr_head("/src/widget", 7, "fork-pr-head-sha");
+    let task = h
+        .tasks
+        .create(NewTask {
+            pr: Some(7),
+            ..new(h.widget, "Fix fork PR")
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.base, "main");
+    assert_eq!(task.pr_number, None);
+    assert_eq!(
+        h.vcs.fetches(),
+        vec![(PathBuf::from("/src/widget"), 7, "HEAD".into())]
+    );
+    assert_eq!(
+        h.vcs.deleted_refs(),
+        vec![(PathBuf::from("/src/widget"), "refs/vett/pr/7/".into())]
+    );
 }

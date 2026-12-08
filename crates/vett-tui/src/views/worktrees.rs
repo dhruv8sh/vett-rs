@@ -18,15 +18,14 @@ use crate::widgets::{
 
 pub const SHOWN: &[Resource] = &[Resource::Worktrees];
 pub const KEYS: &[(&str, &str)] = &[
+    (
+        "enter",
+        "inspect worktree and pick action (terminal, remove)",
+    ),
     ("t", "open a terminal with your shell in the worktree"),
-    (
-        "l",
-        "launch claude there (a task's worktree opens the launch form); asks when an agent already runs",
-    ),
-    (
-        "P",
-        "prune: remove the worktrees without an agent (asks first; dirty ones and branches are kept)",
-    ),
+    ("l", "launch an agent/IDE there (asks if one already runs)"),
+    ("x", "remove this worktree (asks first; branches kept)"),
+    ("P", "remove the worktrees without an agent (asks first)"),
     ("i", "show only the worktrees without an agent"),
 ];
 
@@ -42,11 +41,15 @@ pub struct WorktreesState {
 }
 
 fn is_idle(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(Vec::is_empty)
+    row.agents
+        .as_ref()
+        .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
 fn is_busy(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(|a| !a.is_empty())
+    row.agents
+        .as_ref()
+        .is_some_and(|a| a.iter().any(AgentDto::is_active_agent))
 }
 
 /// The texts `/` matches.
@@ -96,6 +99,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             on_loaded(app);
             Some(Vec::new())
         }
+        KeyCode::Enter => {
+            inspect_selected(app);
+            Some(Vec::new())
+        }
         KeyCode::Char('t') => Some(with_row(app, |_, row| {
             vec![Effect::OpenShell {
                 path: row.path.clone(),
@@ -103,15 +110,175 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             }]
         })),
         KeyCode::Char('l') => Some(with_row(app, launch)),
+        KeyCode::Char('x') => Some(if let Some(row) = selected(app) {
+            confirm_remove(app, &row)
+        } else {
+            app.error("no worktree selected");
+            Vec::new()
+        }),
         KeyCode::Char('P') => {
             app.info("looking for idle worktrees…");
             Some(vec![Effect::PruneWorktrees {
                 dry_run: true,
+                force: false,
                 only: None,
             }])
         }
         _ => None,
     }
+}
+
+pub(crate) fn launch_from_popup(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect> {
+    if row.missing {
+        app.error(format!("the worktree is missing: {}", row.path));
+        return Vec::new();
+    }
+    launch(app, row)
+}
+
+pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect> {
+    if row.kind == "main" {
+        app.error("cannot remove a project's main checkout");
+        return Vec::new();
+    }
+    if is_busy(row) {
+        app.error(format!("an agent is running in {}", row.path));
+        return Vec::new();
+    }
+    if row.agents.is_none() {
+        app.error("agent scan failed; cannot verify the worktree is idle");
+        return Vec::new();
+    }
+    let dirty = !row.missing && row.dirty == Some(true);
+    let mut lines = vec![
+        format!("project  {}", row.project),
+        format!("path     {}", row.path),
+        format!("branch   {}", row.branch.as_deref().unwrap_or("(detached)")),
+        String::new(),
+    ];
+    let (title, button) = if row.missing {
+        lines.push("Directory is missing; this cleans up git's worktree entry.".to_string());
+        ("Clean up missing worktree?", "clean up")
+    } else if dirty {
+        lines.push("✘ Worktree has uncommitted changes — removing will discard them!".to_string());
+        lines.push("Branch is kept.".to_string());
+        ("Force remove dirty worktree?", "force remove")
+    } else {
+        lines.push("Branch is kept.".to_string());
+        ("Remove idle worktree?", "remove")
+    };
+    app.confirm(
+        ConfirmDialog::new(title, lines)
+            .with_marks()
+            .with_key('y', button),
+        Action::RemoveWorktree {
+            path: row.path.clone(),
+            force: dirty,
+        },
+    );
+    Vec::new()
+}
+
+pub(crate) fn execute_remove(app: &mut App, path: String, force: bool) -> Vec<Effect> {
+    app.info(format!("removing worktree {path}…"));
+    vec![Effect::PruneWorktrees {
+        dry_run: false,
+        force,
+        only: Some(vec![path]),
+    }]
+}
+
+fn inspect_selected(app: &mut App) {
+    let Some(row) = selected(app) else {
+        app.info("no worktree selected");
+        return;
+    };
+    let branch = row
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("detached {}", row.head.chars().take(8).collect::<String>()));
+    let kind = match &row.task {
+        Some(slug) => format!("{} (task {slug})", row.kind),
+        None => row.kind.clone(),
+    };
+    let dirty = if row.missing {
+        "missing on disk".to_string()
+    } else {
+        match row.dirty {
+            Some(true) => "dirty (uncommitted changes)".to_string(),
+            Some(false) => "clean".to_string(),
+            None => "unknown".to_string(),
+        }
+    };
+    let agents = match &row.agents {
+        None => "unknown (process scan failed)".to_string(),
+        Some(a) if a.is_empty() => "idle".to_string(),
+        Some(a) => a
+            .iter()
+            .map(|p| {
+                let mut parts = vec![fmt::age(&p.started, app.wall)];
+                if let Some(t) = &p.vett_task {
+                    parts.push(format!("task {t}"));
+                }
+                if let Some(s) = &p.status {
+                    parts.push(s.clone());
+                }
+                format!("{} {} ({})", p.launcher, p.pid, parts.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mut lines = vec![
+        format!("project  {}", row.project),
+        format!("path     {}", row.path),
+        format!("branch   {branch}"),
+        format!("kind     {kind}"),
+        format!("state    {dirty}"),
+        format!("agents   {agents}"),
+    ];
+    let removable = row.kind != "main" && is_idle(&row);
+    if !removable {
+        lines.push(String::new());
+        if row.kind == "main" {
+            lines.push("● Main checkout cannot be removed.".to_string());
+        } else if is_busy(&row) {
+            lines.push("● Cannot remove while an agent is running.".to_string());
+        }
+    }
+
+    let title = format!("Worktree: {}", row.project);
+    if row.missing {
+        let dialog = ConfirmDialog::new(title, lines)
+            .with_marks()
+            .with_key('x', "clean up")
+            .with_esc("close");
+        app.confirm(dialog, Action::ConfirmRemoveWorktree(Box::new(row)));
+        return;
+    }
+
+    let mut dialog = ConfirmDialog::new(title, lines)
+        .with_marks()
+        .with_key('t', "terminal")
+        .with_extra('l', "launch")
+        .with_esc("close");
+    let mut extras = vec![('l', Action::LaunchWorktree(Box::new(row.clone())))];
+    if removable {
+        let remove_label = if row.dirty == Some(true) {
+            "force remove"
+        } else {
+            "remove"
+        };
+        dialog = dialog.with_extra('x', remove_label);
+        extras.push(('x', Action::ConfirmRemoveWorktree(Box::new(row.clone()))));
+    }
+    app.confirm_with(
+        dialog,
+        Action::OpenShell {
+            path: row.path,
+            project: row.project,
+        },
+        extras,
+    );
 }
 
 /// Runs `f` on the selected row that still has a directory; says why when there is none.
@@ -275,8 +442,8 @@ pub fn remember(app: &mut App) {
     app.worktrees.sel.remember(key.as_deref());
 }
 
-/// `● 1 (3h)` for one session, `● 1 vett (12m)` when vett launched it (the oldest of
-/// several gives the age), `idle`, or `?` when the process scan failed.
+/// `● 1 (3h)` for one claude session, `● 1 vett (12m)` when vett launched it, `● 1 codex (3h)`
+/// for other launchers (the oldest of several gives the age), `idle`, or `?` when the scan failed.
 fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'static> {
     let Some(agents) = agents else {
         return Cell::from("?").yellow();
@@ -287,13 +454,30 @@ fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'stati
     else {
         return Cell::from("idle").dim();
     };
+    let mut launchers: Vec<&str> = agents
+        .iter()
+        .map(|a| a.launcher.as_str())
+        .filter(|l| *l != "claude")
+        .collect();
+    launchers.sort_unstable();
+    launchers.dedup();
+    let launcher_tag = if launchers.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", launchers.join(","))
+    };
     let vett = if agents.iter().any(|a| a.vett_task.is_some()) {
         " vett"
     } else {
         ""
     };
+    let status = oldest
+        .status
+        .as_deref()
+        .map(|s| format!(", {s}"))
+        .unwrap_or_default();
     Cell::from(format!(
-        "● {}{vett} ({})",
+        "● {}{launcher_tag}{vett} ({}{status})",
         agents.len(),
         fmt::age(&oldest.started, now)
     ))
@@ -334,11 +518,12 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             .checkable(false)
         })
         .collect();
-    let mut title = format!(
-        " Worktrees ({}){}",
-        filter.count(rows.len(), total),
-        filter.suffix()
-    );
+    let count = if rows.len() != total || filter.is_active() {
+        format!("{}/{total}", rows.len())
+    } else {
+        total.to_string()
+    };
+    let mut title = format!(" Worktrees ({count}){}", filter.suffix());
     if app.worktrees.idle_only {
         title.push_str(" idle only");
     }
@@ -541,6 +726,7 @@ mod tests {
             fx,
             [Effect::PruneWorktrees {
                 dry_run: true,
+                force: false,
                 only: None
             }]
         );
@@ -571,6 +757,7 @@ mod tests {
             fx,
             [Effect::PruneWorktrees {
                 dry_run: false,
+                force: false,
                 only: Some(vec!["/wt/docs".into(), "/wt/scratch".into()])
             }]
         );
@@ -626,5 +813,66 @@ mod tests {
             screen.contains("remove the worktrees without an agent"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn enter_opens_worktree_popup_and_x_removes_single_idle_worktree() {
+        let mut app = open();
+        // Move to idle clean worktree `/wt/docs` (row index 2).
+        update(&mut app, key('j'));
+        update(&mut app, key('j'));
+        update(&mut app, code(crossterm::event::KeyCode::Enter));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("[t terminal]"), "{screen}");
+        assert!(screen.contains("[l launch]"), "{screen}");
+        assert!(screen.contains("[x remove]"), "{screen}");
+
+        // Pressing `x` opens confirmation for ONLY `/wt/docs`.
+        update(&mut app, key('x'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Remove idle worktree?"), "{screen}");
+        assert!(screen.contains("/wt/docs"), "{screen}");
+
+        let fx = update(&mut app, key('y'));
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: false,
+                force: false,
+                only: Some(vec!["/wt/docs".into()])
+            }]
+        );
+    }
+
+    #[test]
+    fn title_shows_filtered_count_when_idle_or_project_focus_narrows_rows() {
+        let mut app = open();
+        update(&mut app, key('i'));
+        let screen = render(&app, 150, 12);
+        assert!(screen.contains("Worktrees (2/4)"), "{screen}");
+    }
+
+    #[test]
+    fn plain_vscode_window_shows_in_map_but_counts_as_idle() {
+        let mut app = open();
+        let mut map = worktree_map();
+        map.items[2].agents = Some(vec![vett_api::AgentDto {
+            pid: 99,
+            started: "2026-12-08T09:00:00Z".into(),
+            vett_task: None,
+            launcher: "vscode".into(),
+            status: Some("open".into()),
+        }]);
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+        update(&mut app, key('i'));
+        let screen = render(&app, 150, 12);
+        assert!(screen.contains("Worktrees (2/4)"), "{screen}");
+        assert!(screen.contains("vscode"), "{screen}");
+
+        // `/wt/docs` has only a plain `vscode` window, so `x` still allows removing it.
+        update(&mut app, key('j'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Remove idle worktree?"), "{screen}");
     }
 }

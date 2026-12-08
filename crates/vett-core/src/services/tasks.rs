@@ -27,6 +27,9 @@ pub struct NewTask {
     /// The issue (of the project's repository) the task is for. It must exist; an empty
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
+    /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
+    /// seeds `base` when `base` is `None`.
+    pub pr: Option<u64>,
 }
 
 /// What a launched Claude Code session was started with. The prompt is deliberately not
@@ -35,8 +38,10 @@ pub struct NewTask {
 pub struct Launch {
     pub mode: String,
     pub effort: Option<String>,
-    /// The terminal program that opened the window, e.g. `kitty`.
+    /// The terminal program or target that opened the session, e.g. `kitty` or `vscode (openai.chatgpt)`.
     pub terminal: String,
+    /// Which launcher opened the session, e.g. `claude`, `codex`, `vscode-codex`.
+    pub launcher: Option<String>,
 }
 
 /// How many open and how many closed pull requests [`TaskService::sync_prs`] reads per
@@ -121,12 +126,21 @@ impl TaskService {
             });
         }
         let now = self.clock.now();
+        let base = new.base.unwrap_or_else(|| project.default_branch.clone());
+        let start_point = match new.pr {
+            Some(number) => Some(
+                self.vcs
+                    .fetch_pr_head(&project.root, project.require_repo()?, number)
+                    .await?,
+            ),
+            None => None,
+        };
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
             project: project.id,
             name: new.name,
             branch: branch_for(&slug),
-            base: new.base.unwrap_or_else(|| project.default_branch.clone()),
+            base,
             worktree: self.worktree_root.join(&project.name).join(&slug),
             slug,
             kind: new.kind,
@@ -139,9 +153,18 @@ impl TaskService {
             created_at: now,
             updated_at: now,
         };
-        self.vcs
-            .create_worktree(&project.root, &task.worktree, &task.branch, &task.base)
-            .await?;
+        let worktree_base = start_point.as_deref().unwrap_or(&task.base);
+        let created_wt = self
+            .vcs
+            .create_worktree(&project.root, &task.worktree, &task.branch, worktree_base)
+            .await;
+        if let Some(number) = new.pr {
+            let _ = self
+                .vcs
+                .delete_refs(&project.root, &format!("refs/vett/pr/{number}/"))
+                .await;
+        }
+        created_wt?;
         if let Err(e) = self.tasks.insert_task(&task).await {
             // Best effort: the original error is what the caller needs to see.
             let _ = self
@@ -429,7 +452,7 @@ impl TaskService {
         }
     }
 
-    /// Records that a Claude Code session was launched for the task: emits `task.launched`.
+    /// Records that an interactive session was launched for the task: emits `task.launched`.
     /// An abandoned task is refused with `Invalid`.
     pub async fn record_launch(&self, id: TaskId, launch: Launch) -> CoreResult<Task> {
         let task = self.get(id).await?;
@@ -439,18 +462,17 @@ impl TaskService {
                 hint: Some("create a new task with `vett task new`".to_string()),
             });
         }
-        self.emit(
-            EventKind::TaskLaunched,
-            &task,
-            json!({
-                "task": task.id,
-                "slug": task.slug,
-                "mode": launch.mode,
-                "effort": launch.effort,
-                "terminal": launch.terminal,
-            }),
-        )
-        .await?;
+        let mut payload = json!({
+            "task": task.id,
+            "slug": task.slug,
+            "mode": launch.mode,
+            "effort": launch.effort,
+            "terminal": launch.terminal,
+        });
+        if let Some(launcher) = launch.launcher {
+            payload["launcher"] = json!(launcher);
+        }
+        self.emit(EventKind::TaskLaunched, &task, payload).await?;
         Ok(task)
     }
 

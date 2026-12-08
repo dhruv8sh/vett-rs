@@ -239,6 +239,8 @@ fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
                     pid: a.pid,
                     started: a.started.to_string(),
                     vett_task: a.vett_task,
+                    launcher: a.launcher,
+                    status: a.status,
                 })
                 .collect()
         }),

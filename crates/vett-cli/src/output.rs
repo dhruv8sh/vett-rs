@@ -81,7 +81,7 @@ pub fn fmt_uptime(secs: u64) -> String {
     }
 }
 
-fn table(header: &[&str]) -> Table {
+pub(crate) fn table(header: &[&str]) -> Table {
     let mut t = Table::new();
     t.load_style(presets::NOTHING)
         .set_content_arrangement(ContentArrangement::Dynamic)
@@ -290,10 +290,14 @@ pub fn agents_cell(agents: Option<&[vett_api::AgentDto]>, now: jiff::Timestamp) 
         .iter()
         .map(|a| {
             let age = fmt_age(age_between(&a.started, now));
-            match &a.vett_task {
-                Some(t) => format!("claude {} ({age}, task {t})", a.pid),
-                None => format!("claude {} ({age})", a.pid),
+            let mut details = vec![age];
+            if let Some(t) = &a.vett_task {
+                details.push(format!("task {t}"));
             }
+            if let Some(status) = &a.status {
+                details.push(status.clone());
+            }
+            format!("{} {} ({})", a.launcher, a.pid, details.join(", "))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -674,16 +678,20 @@ mod tests {
                 pid: 12345,
                 started: "2026-12-04T10:00:00Z".into(),
                 vett_task: Some("fix-login".into()),
+                launcher: "claude".into(),
+                status: None,
             },
             vett_api::AgentDto {
                 pid: 7,
                 started: "2026-12-04T11:55:00Z".into(),
                 vett_task: None,
+                launcher: "vscode-codex".into(),
+                status: Some("active".into()),
             },
         ];
         assert_eq!(
             agents_cell(Some(&agents), now),
-            "claude 12345 (2h, task fix-login), claude 7 (5m)"
+            "claude 12345 (2h, task fix-login), vscode-codex 7 (5m, active)"
         );
     }
 

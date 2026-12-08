@@ -342,6 +342,14 @@ pub trait Vcs: Send + Sync {
         number: u64,
         base_ref: &str,
     ) -> Result<FetchedPr, PortError>;
+    /// Fetches pull request `number` of `repo` into `refs/vett/pr/<number>/head` and
+    /// returns the resolved head commit SHA (works for both same-repo and fork PRs).
+    async fn fetch_pr_head(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<String, PortError>;
     /// Deletes every ref under `prefix` (which must start with `refs/vett/`). Succeeds when
     /// there are none.
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError>;

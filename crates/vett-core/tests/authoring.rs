@@ -815,3 +815,73 @@ async fn the_issue_stored_on_the_task_is_the_one_the_pull_request_closes() {
     assert_eq!(plan.issue.as_ref().map(|i| i.number), Some(7));
     assert_eq!(plan.draft.body, "Body\n\nCloses #7");
 }
+
+#[tokio::test]
+async fn a_task_created_from_a_pr_keeps_branch_base_for_plan_pr_and_create_pr() {
+    let w = world().await;
+    w.vcs.set_pr_head(ROOT, 7, "fork-pr-head-sha");
+    let log = Arc::new(EventLog::new(
+        w.store.clone(),
+        Arc::new(FixedClock::default()),
+        w.events.clone(),
+    ));
+    let ids = Arc::new(vett_testkit::fakes::SeqIds::default());
+    // Skip `world()`'s task(1, ...) id so MemStore does not collide on TaskId.
+    let _ = vett_core::ports::IdGen::new_uuid(ids.as_ref());
+    let tasks = vett_core::services::tasks::TaskService::new(
+        w.store.clone(),
+        w.store.clone(),
+        w.vcs.clone(),
+        w.forge.clone(),
+        Arc::new(FixedClock::default()),
+        ids,
+        log,
+        std::path::PathBuf::from("/tmp/wt"),
+    );
+    let created_task = tasks
+        .create(vett_core::services::tasks::NewTask {
+            project: w.project.id,
+            name: "Fix fork PR 7".into(),
+            kind: vett_core::task::TaskKind::Dev,
+            base: None,
+            owned_paths: Vec::new(),
+            priority: vett_core::task::TaskPriority::Normal,
+            issue: None,
+            pr: Some(7),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created_task.base, "main");
+    assert_eq!(created_task.pr_number, None);
+
+    w.vcs.set_comparison(ROOT, &created_task.branch, cmp(2));
+    w.writer.answer("Fix PR 7", "Follow-up fix");
+    let plan = w
+        .service
+        .plan_pr(
+            w.writer(),
+            created_task.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.base, "main");
+
+    let opened = w
+        .service
+        .create_pr(
+            created_task.id,
+            CreatePr {
+                title: plan.draft.title,
+                body: plan.draft.body,
+                ..CreatePr::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.base, "main");
+    assert_eq!(opened.task.base, "main");
+    assert_eq!(opened.task.pr_number, Some(opened.created.number));
+    assert_ne!(opened.created.number, 7);
+}

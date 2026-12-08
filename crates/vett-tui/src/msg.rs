@@ -195,6 +195,9 @@ pub enum Done {
         launch: bool,
         /// The launch form's prompt, prefilled.
         prompt: Option<String>,
+        /// The worktree starts at a pull request's fetched head: code nobody here has
+        /// reviewed, so the launch form starts in `default` mode.
+        untrusted: bool,
     },
     /// A task's priority was changed.
     TaskUpdated(Box<TaskDto>),

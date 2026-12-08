@@ -228,6 +228,8 @@ pub struct ConfirmDialog {
     pub esc_label: Option<String>,
     /// A second confirming key and what it does (see `App::confirm_alt`).
     pub alt: Option<(char, String)>,
+    /// Extra action keys shown as cyan buttons (see `App::confirm_with`).
+    pub extras: Vec<(char, String)>,
     /// Colours verdict markers (`✔`, `✘`, `●`) in the lines.
     pub marks: bool,
     pub scroll: Scroll,
@@ -243,6 +245,7 @@ impl ConfirmDialog {
             no_label: None,
             esc_label: None,
             alt: None,
+            extras: Vec::new(),
             marks: false,
             scroll: Scroll::default(),
         }
@@ -252,6 +255,13 @@ impl ConfirmDialog {
     #[must_use]
     pub fn with_alt(mut self, key: char, label: impl Into<String>) -> Self {
         self.alt = Some((key, label.into()));
+        self
+    }
+
+    /// Adds an extra action button (`key`, `label`) handled by `App::confirm_with`.
+    #[must_use]
+    pub fn with_extra(mut self, key: char, label: impl Into<String>) -> Self {
+        self.extras.push((key, label.into()));
         self
     }
 
@@ -309,6 +319,15 @@ impl ConfirmDialog {
                 label.clone(),
                 KeyCode::Char(*key),
                 green,
+            ));
+        }
+        let cyan = Style::new().cyan();
+        for (key, label) in &self.extras {
+            buttons.push(Button::new(
+                key.to_string(),
+                label.clone(),
+                KeyCode::Char(*key),
+                cyan,
             ));
         }
         let esc = self

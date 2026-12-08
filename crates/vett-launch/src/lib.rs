@@ -10,7 +10,10 @@
 //! - [`plan`] and [`spawn`]: the command, and opening the window detached.
 
 pub mod apps;
+pub mod clipboard;
 pub mod files;
+pub mod launcher;
+pub mod launchers;
 pub mod mode;
 pub mod refs;
 pub mod terminal;
@@ -168,7 +171,7 @@ pub fn shell_plan(dir: &Path, title: &str, shell: &Path, terminal: &Terminal) ->
 /// `command` in a window titled `title` in `dir`. Terminals that take no directory (xterm)
 /// start in it anyway: [`spawn`] runs the terminal with `dir` as its working directory, and
 /// the terminal execs `command` without changing it.
-fn build_plan(
+pub(crate) fn build_plan(
     dir: &Path,
     title: &str,
     command: &[OsString],

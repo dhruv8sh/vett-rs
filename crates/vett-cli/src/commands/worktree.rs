@@ -6,11 +6,12 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use vett_api::{
-    ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto, TaskQuery,
-    WorktreeMapDto, WorktreeRowDto, routes,
+    AgentDto, ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto,
+    TaskQuery, WorktreeMapDto, WorktreeRowDto, routes,
 };
 use vett_daemon::config::Config;
-use vett_launch::{Mode, Request};
+use vett_launch::Mode;
+use vett_launch::launcher::LaunchInput;
 
 use super::{CmdResult, apps, cwd};
 use crate::cli::{LaunchArgs, WorktreeCommand};
@@ -25,7 +26,7 @@ pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
             project,
         } => list(ctx, idle, current, &project).await,
         WorktreeCommand::Open { target } => open(ctx, &target).await,
-        WorktreeCommand::Launch { target, yes } => launch(ctx, &target, yes).await,
+        WorktreeCommand::Launch { target, via, yes } => launch(ctx, &target, via, yes).await,
         WorktreeCommand::Prune {
             force,
             yes,
@@ -48,7 +49,9 @@ fn scope(current: bool) -> Result<ScopeParams, ErrorBody> {
 }
 
 fn is_idle(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(Vec::is_empty)
+    row.agents
+        .as_ref()
+        .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
 async fn list(ctx: &Ctx, idle: bool, current: bool, project: &[String]) -> CmdResult {
@@ -159,9 +162,12 @@ fn has_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-async fn launch(ctx: &Ctx, target: &str, yes: bool) -> CmdResult {
+async fn launch(ctx: &Ctx, target: &str, via: Option<String>, yes: bool) -> CmdResult {
     let row = target_row(ctx, target).await?;
-    let busy = row.agents.as_ref().is_some_and(|a| !a.is_empty());
+    let busy = row
+        .agents
+        .as_ref()
+        .is_some_and(|a| a.iter().any(AgentDto::is_active_agent));
     if busy {
         if yes || !has_tty() {
             return Err(ErrorBody::new(
@@ -192,31 +198,40 @@ async fn launch(ctx: &Ctx, target: &str, yes: bool) -> CmdResult {
             .await?;
         let opts = LaunchArgs {
             yes: yes || busy,
+            via,
             ..LaunchArgs::default()
         };
         return super::launch::run(ctx, &task, Some(row.project.clone()), opts).await;
     }
-    launch_plain(ctx, &row, yes || busy).await
+    launch_plain(ctx, &row, via, yes || busy).await
 }
 
-/// `claude` without a prompt in a terminal in a worktree that belongs to no task.
-async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
+/// Opens a launcher without a prompt in a worktree that belongs to no task.
+async fn launch_plain(
+    ctx: &Ctx,
+    row: &WorktreeRowDto,
+    via: Option<String>,
+    yes: bool,
+) -> CmdResult {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&row.project)).await;
-    let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
+    let launcher_id = super::launch::resolve_launcher_id(
+        &LaunchArgs {
+            via,
+            ..LaunchArgs::default()
+        },
+        settings.as_ref(),
+    )?;
+    let registry = vett_launch::launchers::default_registry();
+    let launcher = registry
+        .get(&launcher_id)
+        .map_err(|e| super::launch::launch_error(&e))?;
+    let env = super::launch::build_env(ctx, settings.as_ref(), &config);
+
     let name = dir_name(&row.path);
     let mode = Mode::Default;
-    vett_launch::confirmations(mode, has_tty(), yes, false)
-        .map_err(|m| ErrorBody::new(ErrorCode::Usage, m))
-        .and_then(|asks| {
-            if asks.launch && !confirm(&format!("Open claude in {}?", row.path), true) {
-                Err(ErrorBody::new(ErrorCode::Interrupted, "not launched"))
-            } else {
-                Ok(())
-            }
-        })?;
-    let req = Request {
+    let input = LaunchInput {
         task: name,
         worktree: PathBuf::from(&row.path),
         prompt: String::new(),
@@ -225,21 +240,36 @@ async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
         effort: None,
         model: None,
         persona: None,
-        claude: config
-            .agents
-            .claude
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("claude")),
+        env,
     };
-    let plan = vett_launch::plan(&req, &term)
-        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
-    spawn(&plan)?;
+    let prepared = launcher
+        .prepare(&input)
+        .map_err(|e| super::launch::launch_error(&e))?;
+
+    vett_launch::confirmations(mode, has_tty(), yes, false)
+        .map_err(|m| ErrorBody::new(ErrorCode::Usage, m))
+        .and_then(|asks| {
+            if asks.launch && !confirm(&format!("Open {} in {}?", launcher.id(), row.path), true) {
+                Err(ErrorBody::new(ErrorCode::Interrupted, "not launched"))
+            } else {
+                Ok(())
+            }
+        })?;
+
+    let outcome = super::launch::execute_prepared(ctx, prepared).await?;
     if ctx.json {
-        output::print_json(&serde_json::json!({ "path": row.path, "terminal": term.kind.name() }));
+        output::print_json(&serde_json::json!({
+            "path": row.path,
+            "launcher": outcome.launcher,
+            "target": outcome.target,
+            "terminal": outcome.target,
+            "pid": outcome.pid,
+        }));
     } else {
         out!(
-            "Launched claude in a new {} window: {}",
-            term.kind.name(),
+            "Launched {} in {}: {}",
+            outcome.launcher,
+            outcome.target,
             row.path
         );
     }
