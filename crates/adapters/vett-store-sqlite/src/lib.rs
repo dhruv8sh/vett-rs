@@ -269,10 +269,26 @@ impl SqliteStore {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), PortError> {
+/// Whether this build can open the database at `path`, without opening it for writing or
+/// migrating it: `Invalid` (with an upgrade hint) when its schema is newer than this build
+/// supports. A missing database is fine: opening it creates it.
+pub fn check_schema(path: &Path) -> Result<(), PortError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| sql_err(&e))?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| sql_err(&e))?;
+    supported(version).map(|_| ())
+}
+
+/// `version` as a migration count, if this build knows every migration it counts.
+fn supported(version: i64) -> Result<usize, PortError> {
     let current =
         usize::try_from(version).map_err(|_| PortError::internal("negative schema version"))?;
     if current > MIGRATIONS.len() {
@@ -285,6 +301,14 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )
         .with_hint("upgrade vett to the latest version"));
     }
+    Ok(current)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), PortError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?;
+    let current = supported(version)?;
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         tx.execute_batch(sql).map_err(|e| sql_err(&e))?;

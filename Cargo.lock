@@ -2749,6 +2749,7 @@ dependencies = [
  "dialoguer",
  "futures",
  "jiff",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

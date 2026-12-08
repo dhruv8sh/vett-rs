@@ -42,6 +42,28 @@ async fn newer_schema_is_refused() {
     assert!(err.hint.is_some());
 }
 
+#[test]
+fn check_schema_refuses_a_newer_schema_without_changing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    // No database yet: this build creates it.
+    vett_store_sqlite::check_schema(&path).unwrap();
+    assert!(!path.exists(), "checking must not create the database");
+
+    drop(SqliteStore::open(&path).unwrap());
+    vett_store_sqlite::check_schema(&path).unwrap();
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    let before = std::fs::read(&path).unwrap();
+    let err = vett_store_sqlite::check_schema(&path).unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Invalid);
+    assert!(err.message.contains("99"), "{}", err.message);
+    assert!(err.hint.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 #[tokio::test]
 async fn sqlite_store_satisfies_task_store_contract() {
     vett_testkit::contract::task_store_contract(|| {

@@ -82,6 +82,15 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     served.context("server error")
 }
 
+/// What a daemon from this build would refuse at startup, checked without starting one or
+/// changing anything: the config file, and a database schema newer than this build supports.
+/// `daemon restart` runs it before it stops the running daemon.
+pub fn preflight(paths: &Paths) -> Result<(), ErrorBody> {
+    Config::load(&paths.config_file())
+        .map_err(|e| startup_error_body(&ConfigError(format!("{e:#}")).into()))?;
+    vett_store_sqlite::check_schema(&paths.db_file()).map_err(crate::error::port_body)
+}
+
 /// Everything that can fail before the daemon serves: the lock first, then config and
 /// database, and only then the socket, so a daemon that cannot start never leaves a socket.
 async fn start(paths: &Paths) -> anyhow::Result<Started> {
