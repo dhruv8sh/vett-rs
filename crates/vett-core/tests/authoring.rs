@@ -263,6 +263,36 @@ async fn a_name_without_a_number_or_a_missing_issue_has_no_linked_issue() {
 }
 
 #[tokio::test]
+async fn a_given_body_closes_the_linked_issue() {
+    let w = world().await;
+    w.forge.add_item(forge_item(
+        "acme/widget",
+        ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    ));
+    let profile = AgentProfile::default();
+    let plan = |body: &str| {
+        w.service.plan_pr(
+            no_writer,
+            w.task.id,
+            PrOptions {
+                title: Some("My title".into()),
+                body: Some(body.into()),
+                ..PrOptions::default()
+            },
+            &profile,
+        )
+    };
+    let p = plan("My body").await.unwrap();
+    assert!(!p.generated);
+    assert_eq!(p.draft.body, "My body\n\nCloses #42");
+    // Already says so: left as is.
+    let p = plan("Fixes it.\n\nCloses #42").await.unwrap();
+    assert_eq!(p.draft.body, "Fixes it.\n\nCloses #42");
+}
+
+#[tokio::test]
 async fn given_title_and_body_skip_the_agent() {
     let w = world().await;
     let plan = w

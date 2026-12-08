@@ -256,7 +256,12 @@ pub fn clean_draft(raw: &Draft, closes_issue: Option<u64>) -> CoreResult<Draft> 
             Some("try again, or pass --title"),
         )
     })?;
-    let mut body = clean_body(&raw.body);
+    let body = close_issue(clean_body(&raw.body), closes_issue);
+    Ok(Draft { title, body })
+}
+
+/// `body` ending with `Closes #N` for `closes_issue`, unless it already says so.
+pub fn close_issue(mut body: String, closes_issue: Option<u64>) -> String {
     if let Some(n) = closes_issue
         && !closes(&body, n)
     {
@@ -266,7 +271,7 @@ pub fn clean_draft(raw: &Draft, closes_issue: Option<u64>) -> CoreResult<Draft> 
         body.push_str("Closes #");
         body.push_str(&n.to_string());
     }
-    Ok(Draft { title, body })
+    body
 }
 
 /// A review comment turned into an issue's rough description and its source line.
