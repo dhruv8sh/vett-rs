@@ -64,10 +64,16 @@ pub fn app(state: AppState) -> Router {
             routes::FORGE_PROJECT_VIEW_ITEMS,
             get(forge::project_view_items),
         )
-        .route(routes::FORGE_LABELS, get(forge::labels))
+        .route(
+            routes::FORGE_LABELS,
+            get(forge::labels).post(forge::create_label),
+        )
         .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
         .route(routes::FORGE_PR_DRAFT, post(forge::set_pr_draft))
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
+        .route(routes::FORGE_ITEM_PARENT, post(forge::set_parent))
+        .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))
+        .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::WORKTREES_MAP, get(worktrees::map))
         .route(routes::WORKTREES_PRUNE, post(worktrees::prune))

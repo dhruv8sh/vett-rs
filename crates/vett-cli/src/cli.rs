@@ -76,6 +76,11 @@ pub enum Command {
         #[command(subcommand)]
         command: IssueCommand,
     },
+    /// Create and list repository labels
+    Label {
+        #[command(subcommand)]
+        command: LabelCommand,
+    },
     /// What agent calls cost: totals since a time, by project, action, day or model
     Cost(CostArgs),
     /// Desktop notifications (sent by the daemon per `notifications.*`)
@@ -1053,6 +1058,8 @@ pub enum PrCommand {
     Label(ItemLabelArgs),
     /// Put a pull request in an open milestone, or take it out with --none
     Milestone(ItemMilestoneArgs),
+    /// Set a pull request's Status on the project's board (`[projects."owner/name"] board`)
+    Status(ItemStatusArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1102,13 +1109,194 @@ pub struct ItemMilestoneArgs {
 pub enum IssueCommand {
     /// Open an issue; its milestone, labels and board status must exist
     #[command(after_help = AUTHOR_HELP)]
-    Create(IssueCreateArgs),
+    Create(Box<IssueCreateArgs>),
     /// Open an issue in the browser (`apps.browser`)
     Open(ItemOpenArgs),
     /// Add or remove existing labels of an issue
     Label(ItemLabelArgs),
     /// Put an issue in an open milestone, or take it out with --none
     Milestone(ItemMilestoneArgs),
+    /// Make an issue a sub-issue of another, or of none with --none
+    Parent(IssueParentArgs),
+    /// Mark an issue as blocked by another, or no longer with --unblock
+    Block(IssueBlockArgs),
+    /// Set an issue's Status on the project's board (`[projects."owner/name"] board`)
+    Status(ItemStatusArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ItemStatusArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// One of the board's Status options, e.g. `In Progress`
+    pub status: String,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueParentArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// The parent issue's number (same repository)
+    #[arg(
+        value_name = "PARENT",
+        required_unless_present = "none",
+        conflicts_with = "none"
+    )]
+    pub parent: Option<u64>,
+    /// Unlink it from its parent
+    #[arg(long)]
+    pub none: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueBlockArgs {
+    #[command(flatten)]
+    pub item: ItemRefArgs,
+    /// The blocking issue's number (same repository)
+    #[arg(long, value_name = "N")]
+    pub by: u64,
+    /// Remove the dependency instead
+    #[arg(long)]
+    pub unblock: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LabelCommand {
+    /// Create a label in a project's repository
+    Create(LabelCreateArgs),
+    /// List the labels of the registered repositories (as `vett list labels`)
+    List(LabelListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LabelCreateArgs {
+    pub name: String,
+    /// Six hex digits, `#` optional (default: GitHub picks one)
+    #[arg(long)]
+    pub color: Option<String>,
+    #[arg(long, default_value = "")]
+    pub description: String,
+    /// Project (name, id, root or owner/name); default: the current directory's
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LabelListArgs {
+    /// Only the project containing the current directory
+    #[arg(long, conflicts_with = "project")]
+    pub current: bool,
+    /// Only this project (name, id, root or owner/name)
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+}
+
+#[cfg(test)]
+mod link_tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, IssueCommand, LabelCommand, PrCommand};
+
+    fn parse(args: &[&str]) -> Command {
+        Cli::try_parse_from(args).unwrap().command.unwrap()
+    }
+
+    #[test]
+    fn label_create_and_list() {
+        let Command::Label {
+            command: LabelCommand::Create(a),
+        } = parse(&[
+            "vett",
+            "label",
+            "create",
+            "epic",
+            "--color",
+            "a2eeef",
+            "--description",
+            "Big",
+        ])
+        else {
+            panic!("expected label create")
+        };
+        assert_eq!(
+            (a.name.as_str(), a.color.as_deref(), a.description.as_str()),
+            ("epic", Some("a2eeef"), "Big")
+        );
+        assert!(matches!(
+            parse(&["vett", "label", "list", "--project", "widget"]),
+            Command::Label {
+                command: LabelCommand::List(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn issue_parent_needs_a_parent_or_none() {
+        assert!(Cli::try_parse_from(["vett", "issue", "parent", "12"]).is_err());
+        assert!(Cli::try_parse_from(["vett", "issue", "parent", "12", "7", "--none"]).is_err());
+        let Command::Issue {
+            command: IssueCommand::Parent(a),
+        } = parse(&["vett", "issue", "parent", "12", "7"])
+        else {
+            panic!("expected issue parent")
+        };
+        assert_eq!((a.item.item.as_str(), a.parent), ("12", Some(7)));
+        let Command::Issue {
+            command: IssueCommand::Parent(a),
+        } = parse(&["vett", "issue", "parent", "acme/widget#12", "--none"])
+        else {
+            panic!("expected issue parent")
+        };
+        assert!(a.none && a.parent.is_none());
+    }
+
+    #[test]
+    fn issue_block_and_unblock() {
+        assert!(Cli::try_parse_from(["vett", "issue", "block", "12"]).is_err());
+        let Command::Issue {
+            command: IssueCommand::Block(a),
+        } = parse(&["vett", "issue", "block", "12", "--by", "9", "--unblock"])
+        else {
+            panic!("expected issue block")
+        };
+        assert_eq!((a.by, a.unblock), (9, true));
+    }
+
+    #[test]
+    fn issue_create_links_and_status_commands() {
+        let Command::Issue {
+            command: IssueCommand::Create(a),
+        } = parse(&[
+            "vett",
+            "issue",
+            "create",
+            "--title",
+            "T",
+            "--parent",
+            "7",
+            "--blocked-by",
+            "9",
+            "--blocked-by",
+            "10",
+        ])
+        else {
+            panic!("expected issue create")
+        };
+        assert_eq!((a.parent, a.blocked_by), (Some(7), vec![9, 10]));
+        let Command::Issue {
+            command: IssueCommand::Status(a),
+        } = parse(&["vett", "issue", "status", "12", "Ready"])
+        else {
+            panic!("expected issue status")
+        };
+        assert_eq!(a.status, "Ready");
+        assert!(matches!(
+            parse(&["vett", "pr", "status", "40", "In Review"]),
+            Command::Pr {
+                command: PrCommand::Status(_)
+            }
+        ));
+    }
 }
 
 pub const AUTHOR_HELP: &str = "\
@@ -1177,6 +1365,12 @@ pub struct IssueCreateArgs {
     /// The Status on the project's board (`[projects."owner/name"] board`)
     #[arg(long)]
     pub status: Option<String>,
+    /// Make it a sub-issue of issue N (same repository)
+    #[arg(long, value_name = "N")]
+    pub parent: Option<u64>,
+    /// Mark it blocked by issue N (same repository); repeatable
+    #[arg(long, value_name = "N")]
+    pub blocked_by: Vec<u64>,
     /// Draft it from a review's comment (with --comment)
     #[arg(long, value_name = "RUN", requires = "comment")]
     pub from_review: Option<String>,

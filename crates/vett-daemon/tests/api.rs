@@ -2592,6 +2592,230 @@ mod milestones_and_labels {
     }
 }
 
+mod item_links {
+    use vett_core::project::RepoSlug;
+    use vett_testkit::builders::label;
+    use vett_testkit::fakes::ForgeEdit;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let mut config = Config::default();
+        config.projects.insert(
+            "acme/widget".into(),
+            vett_daemon::config::RepoConfig {
+                board: Some(vett_core::forge::BoardRef::Number(3)),
+                ..Default::default()
+            },
+        );
+        let h = harness_with(config);
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.add_label(label("acme/widget", "bug"));
+        h.forge
+            .add_board("acme/widget", 3, "Roadmap", &["Todo", "Ready", "Done"]);
+        h
+    }
+
+    fn repo() -> RepoSlug {
+        RepoSlug::new("acme", "widget")
+    }
+
+    #[tokio::test]
+    async fn create_label_route() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(
+                json!({"repo": "acme/widget", "name": "epic", "color": "#A2EEEF",
+                        "description": "Big things"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "name": "epic", "color": "a2eeef",
+                   "description": "Big things"})
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "acme/widget", "name": "BUG"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "nobody/here", "name": "x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/labels",
+            Some(json!({"repo": "bad", "name": "x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn parent_and_blocked_by_routes() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/parent",
+            Some(json!({"parent": 7})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "kind": "issue", "number": 12,
+                   "change": "parent", "parent": 7})
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/parent",
+            Some(json!({"parent": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["parent"].is_null());
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/blocked-by",
+            Some(json!({"by": 9, "blocked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["change"], "blocked_by");
+        assert_eq!(body["by"], 9);
+        assert_eq!(body["blocked"], true);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/12/blocked-by",
+            Some(json!({"by": 12, "blocked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            h.forge.edits(),
+            [
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: 12,
+                    parent: Some(7)
+                },
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: 12,
+                    parent: None
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: 12,
+                    by: 9,
+                    blocked: true
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_route_moves_an_existing_item() {
+        let h = world().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/40/status",
+            Some(json!({"kind": "pr", "status": "Ready"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"repo": "acme/widget", "kind": "pr", "number": 40,
+                   "change": "status", "board": "Roadmap", "status": "Ready"})
+        );
+        assert_eq!(
+            h.forge.board_adds(),
+            [(
+                repo(),
+                "https://github.com/acme/widget/pull/40".to_string(),
+                Some("Ready".to_string())
+            )]
+        );
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/40/status",
+            Some(json!({"kind": "pr", "status": "Nope"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn issues_are_created_as_sub_issues_and_blocked() {
+        let h = world().await;
+        let (status, c) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "Child", "parent": 7,
+                        "blocked_by": [9, 10]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        let n = c["number"].as_u64().unwrap();
+        assert_eq!(c["parent"], json!({"number": 7, "error": null}));
+        assert_eq!(c["blocked_by"][1], json!({"number": 10, "error": null}));
+        assert_eq!(
+            h.forge.edits(),
+            [
+                ForgeEdit::Parent {
+                    repo: repo(),
+                    child: n,
+                    parent: Some(7)
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: n,
+                    by: 9,
+                    blocked: true
+                },
+                ForgeEdit::BlockedBy {
+                    repo: repo(),
+                    number: n,
+                    by: 10,
+                    blocked: true
+                },
+            ]
+        );
+        // Without them, nothing is linked and the fields stay out of the way.
+        let (_, c) = call(
+            &h.app,
+            "POST",
+            "/v1/issues",
+            Some(json!({"project": "widget", "title": "Plain"})),
+        )
+        .await;
+        assert!(c.get("parent").is_none_or(Value::is_null), "{c}");
+        assert_eq!(h.forge.edits().len(), 3);
+    }
+}
+
 #[tokio::test]
 async fn suggest_base_gathers_the_context_and_validates_the_pick() {
     let h = harness();

@@ -1531,6 +1531,55 @@ pub enum ItemChangeDto {
     Draft {
         draft: bool,
     },
+    /// The issue is now a sub-issue of issue `parent` (`None`: of none).
+    Parent {
+        parent: Option<u64>,
+    },
+    /// The issue is now blocked by issue `by` (`blocked`), or no longer.
+    BlockedBy {
+        by: u64,
+        blocked: bool,
+    },
+    /// The item now has Status `status` on board `board` (its title).
+    Status {
+        board: String,
+        status: String,
+    },
+}
+
+/// Body of `POST /v1/forge/labels`: a label to create in `repo` (`owner/name`). `color` is
+/// six hex digits (`#` optional); without it GitHub picks one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateLabelReq {
+    pub repo: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/parent`: the issue to make it a
+/// sub-issue of, or `null` for none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetParentReq {
+    pub parent: Option<u64>,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: marks the issue as
+/// blocked by issue `by` (`blocked`), or no longer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetBlockedByReq {
+    pub by: u64,
+    pub blocked: bool,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/status`: the Status to set on the
+/// repository's configured board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetStatusReq {
+    pub kind: ItemKindDto,
+    pub status: String,
 }
 
 /// Answer of the item edit routes.
@@ -1813,6 +1862,20 @@ pub struct CreateIssueReq {
     /// The Status to set on the project's configured board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// The issue to make it a sub-issue of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// The issues it is blocked by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<u64>,
+}
+
+/// How linking the new issue to another one (its parent or a blocker) went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkOutcomeDto {
+    pub number: u64,
+    /// Why it was not linked (the issue exists regardless).
+    pub error: Option<String>,
 }
 
 /// How adding the new issue to the configured board went.
@@ -1837,6 +1900,10 @@ pub struct IssueCreatedDto {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardOutcomeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<LinkOutcomeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<LinkOutcomeDto>,
     /// `open_in_browser.on_create_issue` of the project.
     #[serde(default)]
     pub open_in_browser: bool,

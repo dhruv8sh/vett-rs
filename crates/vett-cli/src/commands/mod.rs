@@ -6,6 +6,7 @@ mod cost;
 pub mod daemon;
 mod events;
 mod item;
+mod label;
 mod launch;
 mod list;
 mod notify;
@@ -58,6 +59,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Events { after, kinds } => events::run(&ctx, after, &kinds).await,
         Command::Pr { command } => author::pr(&ctx, command).await,
         Command::Issue { command } => author::issue(&ctx, command).await,
+        Command::Label { command } => label::run(&ctx, command).await,
         Command::Cost(args) => cost::run(&ctx, args).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
