@@ -33,7 +33,6 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     let options = vett_tui::Options {
         terminal: config.terminal.command,
         claude: config.agents.claude,
-        launchers: ctx.paths.launchers(),
     };
     vett_tui::run(ctx.plain_client.clone(), options)
         .await

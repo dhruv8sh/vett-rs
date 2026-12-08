@@ -179,11 +179,6 @@ pub fn choose_here(configured: Option<&str>) -> Result<Terminal, TerminalError> 
     choose(configured, env.as_deref(), |name| which::which(name).ok())
 }
 
-/// `s` quoted for a POSIX shell (single quotes).
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,11 +291,5 @@ mod tests {
         assert_eq!(t.kind, Kind::Konsole);
         assert_eq!(t.program, PathBuf::from("/usr/bin/konsole"));
         assert!(TerminalError::NoneFound.hint().contains("[terminal]"));
-    }
-
-    #[test]
-    fn shell_quoting() {
-        assert_eq!(sh_quote("a b"), "'a b'");
-        assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }
 }

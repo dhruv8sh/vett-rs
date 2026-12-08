@@ -40,8 +40,6 @@ pub struct Options {
     pub terminal: Option<String>,
     /// `[agents] claude`; `None`: `claude`.
     pub claude: Option<PathBuf>,
-    /// Where launcher scripts go (for terminals that take no working directory).
-    pub launchers: PathBuf,
 }
 
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
@@ -612,13 +610,7 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
-    let plan = vett_launch::shell_plan(
-        Path::new(&path),
-        &dir_name(&path),
-        &shell,
-        &terminal,
-        &options.launchers,
-    );
+    let plan = vett_launch::shell_plan(Path::new(&path), &dir_name(&path), &shell, &terminal);
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(spawn_failed(&terminal, &e));
     }
@@ -653,7 +645,7 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = match vett_launch::plan(&req, &terminal, &options.launchers) {
+    let plan = match vett_launch::plan(&req, &terminal) {
         Ok(plan) => plan,
         Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
     };
@@ -698,7 +690,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = match vett_launch::plan(&req, &terminal, &options.launchers) {
+    let plan = match vett_launch::plan(&req, &terminal) {
         Ok(plan) => plan,
         Err(e) => return failed(ErrorBody::new(ErrorCode::Invalid, e.to_string())),
     };

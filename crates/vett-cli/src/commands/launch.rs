@@ -116,7 +116,7 @@ pub async fn start(
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
+    let plan = vett_launch::plan(&req, &term)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
     ask(asks, mode, &task.slug, term.kind.name())?;
 

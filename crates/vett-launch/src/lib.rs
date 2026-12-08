@@ -16,8 +16,6 @@ pub mod refs;
 pub mod terminal;
 
 use std::ffi::OsString;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -133,20 +131,11 @@ pub struct Plan {
     pub cwd: PathBuf,
     /// The claude command run in the window.
     pub claude: Vec<OsString>,
-    /// A launcher script to write first (mode 0700), for terminals that take no directory.
-    pub script: Option<Script>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Script {
-    pub path: PathBuf,
-    pub text: String,
 }
 
 /// The terminal invocation for `req`, or why there is none: a prompt over
-/// [`MAX_PROMPT_BYTES`]. Launcher scripts go in `script_dir`, named uniquely; a script deletes
-/// itself when it runs.
-pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Result<Plan, PromptTooLong> {
+/// [`MAX_PROMPT_BYTES`]. No shell is involved: every argument reaches the program as is.
+pub fn plan(req: &Request, terminal: &Terminal) -> Result<Plan, PromptTooLong> {
     let size = req.full_prompt().len();
     if size > MAX_PROMPT_BYTES {
         return Err(PromptTooLong { size });
@@ -158,99 +147,46 @@ pub fn plan(req: &Request, terminal: &Terminal, script_dir: &Path) -> Result<Pla
     Ok(build_plan(
         &req.worktree,
         &req.title(),
-        tagged,
+        &tagged,
         claude,
         terminal,
-        script_dir,
     ))
 }
 
 /// The terminal invocation opening `shell` (the user's `$SHELL`, else `/bin/sh`) in `dir`,
 /// titled `vett: <title>`. Built like [`plan`]; `Plan::claude` is empty.
-pub fn shell_plan(
-    dir: &Path,
-    title: &str,
-    shell: &Path,
-    terminal: &Terminal,
-    script_dir: &Path,
-) -> Plan {
+pub fn shell_plan(dir: &Path, title: &str, shell: &Path, terminal: &Terminal) -> Plan {
     build_plan(
         dir,
         &format!("vett: {title}"),
-        vec![shell.as_os_str().to_owned()],
+        &[shell.as_os_str().to_owned()],
         Vec::new(),
         terminal,
-        script_dir,
     )
 }
 
-/// `command` in a window titled `title` in `dir`: directly, or through a launcher script for
-/// terminals that take no directory.
+/// `command` in a window titled `title` in `dir`. Terminals that take no directory (xterm)
+/// start in it anyway: [`spawn`] runs the terminal with `dir` as its working directory, and
+/// the terminal execs `command` without changing it.
 fn build_plan(
     dir: &Path,
     title: &str,
-    command: Vec<OsString>,
+    command: &[OsString],
     claude: Vec<OsString>,
     terminal: &Terminal,
-    script_dir: &Path,
 ) -> Plan {
-    let (cmd, script) = if terminal.kind.needs_script() {
-        let path = script_dir.join(format!(
-            "launch-{}-{}.sh",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let text = script_text(dir, &command);
-        (
-            vec![OsString::from("/bin/sh"), path.clone().into_os_string()],
-            Some(Script { path, text }),
-        )
-    } else {
-        (command, None)
-    };
     Plan {
-        args: terminal.kind.args(dir, title, &cmd),
+        args: terminal.kind.args(dir, title, command),
         terminal: terminal.clone(),
         cwd: dir.to_path_buf(),
         claude,
-        script,
     }
 }
 
-/// A POSIX shell script that removes itself, changes into `dir` and execs `argv`, every
-/// word single-quoted.
-pub fn script_text(dir: &Path, argv: &[OsString]) -> String {
-    let words: Vec<String> = argv
-        .iter()
-        .map(|a| terminal::sh_quote(&a.to_string_lossy()))
-        .collect();
-    format!(
-        "#!/bin/sh\nrm -f -- \"$0\"\ncd -- {} || exit 1\nexec {}\n",
-        terminal::sh_quote(&dir.to_string_lossy()),
-        words.join(" ")
-    )
-}
-
-/// Opens the window: writes the launcher script if any, then starts the terminal in its own
-/// process group with stdio on `/dev/null`, so it outlives trd. Returns the terminal's pid.
-/// The child is reaped by a background thread.
+/// Opens the window: starts the terminal in `plan.cwd`, in its own process group with stdio on
+/// `/dev/null`, so it outlives trd. Returns the terminal's pid. The child is reaped by a
+/// background thread.
 pub fn spawn(plan: &Plan) -> std::io::Result<u32> {
-    if let Some(script) = &plan.script {
-        if let Some(dir) = script.path.parent() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&script.path)?;
-        f.write_all(script.text.as_bytes())?;
-    }
     let mut child = Command::new(&plan.terminal.program)
         .args(&plan.args)
         .current_dir(&plan.cwd)
@@ -327,7 +263,7 @@ mod tests {
         };
         let mut r = req();
         r.persona = Some("p".repeat(MAX_PROMPT_BYTES));
-        let e = plan(&r, &t, Path::new("/data/launchers")).unwrap_err();
+        let e = plan(&r, &t).unwrap_err();
         assert!(e.size > MAX_PROMPT_BYTES);
         let text = e.to_string();
         assert!(
@@ -335,7 +271,7 @@ mod tests {
             "{text}"
         );
         r.persona = Some("p".repeat(MAX_PROMPT_BYTES / 2));
-        assert!(plan(&r, &t, Path::new("/data/launchers")).is_ok());
+        assert!(plan(&r, &t).is_ok());
     }
 
     #[test]
@@ -376,8 +312,7 @@ mod tests {
             kind: Kind::Kitty,
             program: "kitty".into(),
         };
-        let p = plan(&req(), &t, Path::new("/data/launchers")).unwrap();
-        assert!(p.script.is_none());
+        let p = plan(&req(), &t).unwrap();
         let args = strs(&p.args);
         assert_eq!(
             &args[..5],
@@ -396,31 +331,22 @@ mod tests {
     }
 
     #[test]
-    fn xterm_goes_through_a_quoted_launcher_script() {
+    fn xterm_runs_the_command_directly_in_the_worktree() {
+        use std::os::unix::ffi::OsStrExt;
         let t = Terminal {
             kind: Kind::Xterm,
             program: "xterm".into(),
         };
-        let p = plan(&req(), &t, Path::new("/data/launchers")).unwrap();
-        let script = p.script.clone().unwrap();
-        assert!(script.path.starts_with("/data/launchers"));
-        let args = strs(&p.args);
-        assert_eq!(args[..3], ["-T", "vett: fix-login", "-e"]);
-        assert_eq!(args[3], "/bin/sh");
-        assert_eq!(args[4], script.path.to_string_lossy());
-        assert!(script.text.contains("cd -- '/wt/fix login' || exit 1\n"));
-        assert!(
-            script
-                .text
-                .contains("exec 'env' 'VETT_TASK=fix-login' 'claude' "),
-            "{}",
-            script.text
-        );
-        assert!(
-            script
-                .text
-                .contains(r"'-rf; fix @src/a.rs $(whoami) '\''q'\''")
-        );
+        let mut r = req();
+        // Not UTF-8: must reach the terminal byte for byte, not lossily re-encoded.
+        r.claude = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/cl\xffaude"));
+        let p = plan(&r, &t).unwrap();
+        assert_eq!(p.cwd, PathBuf::from("/wt/fix login"));
+        assert_eq!(strs(&p.args[..3]), ["-T", "vett: fix-login", "-e"]);
+        let mut tagged: Vec<OsString> = vec!["env".into(), "VETT_TASK=fix-login".into()];
+        tagged.extend(p.claude.iter().cloned());
+        assert_eq!(p.args[3..], tagged[..]);
+        assert_eq!(p.args[5].as_bytes(), b"/opt/cl\xffaude");
     }
 
     #[test]
@@ -429,14 +355,8 @@ mod tests {
             kind: Kind::Kitty,
             program: "kitty".into(),
         };
-        let p = shell_plan(
-            Path::new("/wt/a"),
-            "a",
-            Path::new("/bin/zsh"),
-            &kitty,
-            Path::new("/data/launchers"),
-        );
-        assert!(p.script.is_none() && p.claude.is_empty());
+        let p = shell_plan(Path::new("/wt/a"), "a", Path::new("/bin/zsh"), &kitty);
+        assert_eq!(p.claude, Vec::<OsString>::new());
         assert_eq!(p.cwd, PathBuf::from("/wt/a"));
         assert_eq!(
             strs(&p.args),
@@ -453,46 +373,21 @@ mod tests {
             kind: Kind::Xterm,
             program: "xterm".into(),
         };
-        let p = shell_plan(
-            Path::new("/wt/a"),
-            "a",
-            Path::new("/bin/zsh"),
-            &xterm,
-            Path::new("/data/launchers"),
-        );
-        let script = p.script.unwrap();
-        assert!(
-            script
-                .text
-                .contains("cd -- '/wt/a' || exit 1\nexec '/bin/zsh'\n")
-        );
-        assert_eq!(strs(&p.args)[..2], ["-T", "vett: a"]);
+        let p = shell_plan(Path::new("/wt/a"), "a", Path::new("/bin/zsh"), &xterm);
+        assert_eq!(p.cwd, PathBuf::from("/wt/a"));
+        assert_eq!(strs(&p.args), ["-T", "vett: a", "-e", "/bin/zsh"]);
     }
 
     #[test]
-    fn script_round_trips_hostile_arguments_through_sh() {
-        let dir = tempfile::tempdir().unwrap();
-        let hostile = "a'b \"c\" $(echo pwned) `x` \\ \n; rm";
-        let argv: Vec<OsString> = vec!["printf".into(), "%s|".into(), hostile.into()];
-        let text = script_text(dir.path(), &argv).replace("exec ", "");
-        let out = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(text.lines().skip(2).collect::<Vec<_>>().join("\n"))
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{hostile}|"));
-    }
-
-    #[test]
-    fn spawn_runs_the_program_detached_and_writes_the_script() {
+    fn spawn_runs_the_program_detached_in_the_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("argv");
         let fake = dir.path().join("xterm");
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > {}\n",
-                terminal::sh_quote(&record.to_string_lossy())
+                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{}'\n",
+                record.display()
             ),
         )
         .unwrap();
@@ -504,16 +399,12 @@ mod tests {
             kind: Kind::Xterm,
             program: fake,
         };
-        let p = plan(&r, &t, &dir.path().join("launchers")).unwrap();
+        let p = plan(&r, &t).unwrap();
         // Another test thread forking while the fake was open for writing leaves its child
-        // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly. The failed
-        // attempt already wrote the launcher script, which spawn creates exclusively, so remove it.
+        // holding the file for a moment: exec then fails with ETXTBSY. Retry briefly.
         for attempt in 0.. {
             match spawn(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
-                    if let Some(s) = &p.script {
-                        let _ = std::fs::remove_file(&s.path);
-                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 other => {
@@ -522,12 +413,6 @@ mod tests {
                 }
             }
         }
-        let script = p.script.unwrap();
-        let mode = std::fs::metadata(&script.path).unwrap().permissions();
-        assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
-            0o700
-        );
         for _ in 0..200 {
             if record.exists() && std::fs::read_to_string(&record).unwrap().ends_with('\n') {
                 break;
@@ -537,6 +422,9 @@ mod tests {
         let lines = std::fs::read_to_string(&record).unwrap();
         let lines: Vec<&str> = lines.lines().collect();
         assert_eq!(lines[0], dir.path().to_string_lossy());
-        assert_eq!(lines[1..4], ["-T", "vett: fix-login", "-e"]);
+        assert_eq!(
+            lines[1..6],
+            ["-T", "vett: fix-login", "-e", "env", "VETT_TASK=fix-login"]
+        );
     }
 }
