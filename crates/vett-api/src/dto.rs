@@ -1558,6 +1558,7 @@ pub const SETTING_SECTIONS: &[&str] = &[
     "reviews",
     "notifications",
     "cost",
+    "ui",
 ];
 /// Where a setting's value came from, as [`SettingDto::source`] spells it.
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];

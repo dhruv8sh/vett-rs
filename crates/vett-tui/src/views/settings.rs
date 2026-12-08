@@ -17,13 +17,13 @@ use ratatui::widgets::{Block, Cell, List, ListItem, Paragraph};
 use serde_json::Value;
 use vett_api::{ErrorBody, ProjectDto, SettingDto, SettingsDto};
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, DefaultFocus};
 use crate::effect::Effect;
 use crate::msg::describe;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, Picker, SelectableTable, TableRow};
 
 /// Sections, in order: (`section` of [`SettingDto`], title).
-pub const SECTIONS: [(&str, &str); 7] = [
+pub const SECTIONS: [(&str, &str); 8] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
@@ -31,6 +31,7 @@ pub const SECTIONS: [(&str, &str); 7] = [
     ("reviews", "Reviews"),
     ("notifications", "Notifications"),
     ("cost", "Cost"),
+    ("ui", "Interface"),
 ];
 
 /// `@` suggestions shown at once in the file list editor.
@@ -628,13 +629,26 @@ pub fn on_settings(
     app.settings.loading.retain(|k| *k != key);
     match result {
         Ok(s) => {
+            let mut fx = Vec::new();
             if project.is_none() {
                 apply_global(app, &s);
+                if app.default_focus == DefaultFocus::Unread {
+                    app.default_focus = DefaultFocus::Pending(
+                        s.get("ui.default_projects")
+                            .and_then(|v| v.value.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect(),
+                    );
+                    fx = app.apply_default_focus();
+                }
             }
             app.settings.cache.insert(key.clone(), s);
             let len = rows(app).len();
             app.settings.sel.clamp(len);
             super::launch::on_settings(app, &key);
+            return fx;
         }
         Err(e) => app.error(format!("cannot load the settings: {}", describe(&e))),
     }

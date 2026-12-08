@@ -151,6 +151,10 @@ vett config list                      # every setting, its value and where it co
 
 Run `vett <command> --help` for all options.
 
+Every listing (`vett list …`, `vett worktree list`, `vett task list`, `vett review list|requests`,
+`vett cost`) takes `--project` (name, id, root path or `owner/name`) one or more times, e.g.
+`vett list prs --project widget --project acme/gadget`; `--json` output is narrowed the same way.
+
 ### Shell completions
 
 ```sh
@@ -168,6 +172,7 @@ and press `?` for every key.
   toggles one, `c` clears, `enter` applies). Every screen then shows only those projects, and the
   top bar shows `Focus: …`. The Dashboard's Projects pane does the same (`space` toggles,
   `a` all, `c` clears). Focus lasts for the session; choosing every project is the same as none.
+  To start focused, set `vett config set ui.default_projects widget,acme/gadget`.
 - **Pull requests.** The `checks` column shows a red `conflict` badge and the CI rollup
   (`✔ CI`, `● CI` pending, `✘ CI` failing); a pull request with failing CI is shown in red.
   `enter` or `v` opens its details (mergeability, failing checks with their links, who

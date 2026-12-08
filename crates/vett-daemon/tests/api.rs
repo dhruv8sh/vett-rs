@@ -4218,6 +4218,7 @@ async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
     let h = harness();
     let mut ids = Vec::new();
@@ -4270,9 +4271,9 @@ async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
     };
     let one = ids[0].clone();
     let two = format!("{},{}", ids[0], ids[1]);
-    for (filter, want) in [
-        (one.as_str(), vec!["acme/widget"]),
-        (two.as_str(), vec!["acme/gadget", "acme/widget"]),
+    for (filter, want, usd) in [
+        (one.as_str(), vec!["acme/widget"], 1.0),
+        (two.as_str(), vec!["acme/gadget", "acme/widget"], 2.0),
     ] {
         for uri in ["/v1/forge/issues", "/v1/forge/milestones"] {
             let (status, body) =
@@ -4293,11 +4294,7 @@ async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
         let (status, body) =
             call(&h.app, "GET", &format!("/v1/costs?projects={filter}"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            body["total"]["cost_usd"],
-            json!(want.len() as f64),
-            "{body}"
-        );
+        assert_eq!(body["total"]["cost_usd"], json!(usd), "{body}");
         let (status, body) = call(
             &h.app,
             "GET",
@@ -4306,11 +4303,7 @@ async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            body["today_total"]["cost_usd"],
-            json!(want.len() as f64),
-            "{body}"
-        );
+        assert_eq!(body["today_total"]["cost_usd"], json!(usd), "{body}");
     }
     // Names and `owner/name` work too, and no filter means every project.
     let (_, body) = call(

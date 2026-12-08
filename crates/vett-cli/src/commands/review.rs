@@ -24,6 +24,31 @@ use crate::review_fmt::{
 
 const POLL: Duration = Duration::from_millis(200);
 
+/// `vett review list`: of the projects named (every project when none).
+async fn list(ctx: &Ctx, state: &[String], limit: u32, project: &[String]) -> CmdResult {
+    // Resolved here: a path like `.` works, and an older daemon that ignores the filter is
+    // filtered after it.
+    let projects = super::find_projects(ctx, project).await?;
+    let mut runs = ctx
+        .client
+        .reviews(&ReviewListParams {
+            state: (!state.is_empty()).then(|| state.join(",")),
+            limit,
+            project: match projects.as_slice() {
+                [one] => Some(one.id.clone()),
+                _ => None,
+            },
+            projects: super::project_ids(&projects),
+            ..Default::default()
+        })
+        .await?;
+    if !projects.is_empty() {
+        runs.retain(|r| projects.iter().any(|p| p.id == r.project_id));
+    }
+    output::reviews(ctx.json, &runs, |_| false);
+    Ok(())
+}
+
 pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
     match command {
         ReviewCommand::Requests { project } => {
@@ -42,28 +67,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             state,
             limit,
             project,
-        } => {
-            // Resolved here: a path like `.` works, and an older daemon that ignores the
-            // filter is filtered after it.
-            let projects = super::find_projects(ctx, &project).await?;
-            let mut runs = ctx
-                .client
-                .reviews(&ReviewListParams {
-                    state: (!state.is_empty()).then(|| state.join(",")),
-                    limit,
-                    project: match projects.as_slice() {
-                        [one] => Some(one.id.clone()),
-                        _ => None,
-                    },
-                    projects: super::project_ids(&projects),
-                    ..Default::default()
-                })
-                .await?;
-            if !projects.is_empty() {
-                runs.retain(|r| projects.iter().any(|p| p.id == r.project_id));
-            }
-            output::reviews(ctx.json, &runs, |_| false);
-        }
+        } => list(ctx, &state, limit, &project).await?,
         ReviewCommand::Show { review } => {
             let run = ctx.client.review(&review).await?;
             if ctx.json {
