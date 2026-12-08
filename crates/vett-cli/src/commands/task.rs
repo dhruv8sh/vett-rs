@@ -355,7 +355,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         priority: Some(args.priority.as_str().to_string()),
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
-    if args.launch {
+    let launched = if args.launch {
         if !ctx.json {
             out!(
                 "Created task {} in {} on branch {} (from {})",
@@ -365,26 +365,26 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
                 task.base
             );
         }
-        return super::launch::run_with(
-            ctx,
-            &task,
-            launch_project,
-            args.launch_opts,
-            suggestion.as_ref(),
-        )
-        .await;
-    }
+        super::launch::start(ctx, &task, launch_project, args.launch_opts).await?
+    } else {
+        None
+    };
     if ctx.json {
         let mut doc = serde_json::to_value(&task)
             .map_err(|e| ErrorBody::internal(format!("serializing the task: {e}")))?;
-        if let (Some(s), Some(obj)) = (&suggestion, doc.as_object_mut()) {
-            obj.insert(
-                "suggested_base".to_string(),
-                serde_json::to_value(s).unwrap_or_default(),
-            );
+        if let Some(obj) = doc.as_object_mut() {
+            if let Some(s) = &suggestion {
+                obj.insert(
+                    "suggested_base".to_string(),
+                    serde_json::to_value(s).unwrap_or_default(),
+                );
+            }
+            if let Some(l) = launched {
+                obj.insert("launch".to_string(), l);
+            }
         }
         output::print_json(&doc);
-    } else {
+    } else if !args.launch {
         out!(
             "Created task {} in {} on branch {} (from {})",
             task.slug,
