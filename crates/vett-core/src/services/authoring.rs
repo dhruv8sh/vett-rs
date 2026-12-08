@@ -224,15 +224,10 @@ impl AuthoringService {
         project: &Project,
         base: &str,
     ) -> CoreResult<authoring::Comparison> {
+        let repo = project.require_repo()?;
         let cmp = self
             .vcs
-            .compare(
-                &project.root,
-                &project.repo,
-                base,
-                &task.branch,
-                MAX_DIFF_BYTES,
-            )
+            .compare(&project.root, repo, base, &task.branch, MAX_DIFF_BYTES)
             .await?;
         if cmp.ahead == 0 {
             return Err(invalid(
@@ -278,6 +273,7 @@ impl AuthoringService {
         profile: &AgentProfile,
     ) -> CoreResult<PrPlan> {
         let (task, project) = self.task(id).await?;
+        let repo = project.require_repo()?.clone();
         let base = options.base.clone().unwrap_or_else(|| task.base.clone());
         let cmp = self.ahead(&task, &project, &base).await?;
         let number =
@@ -285,7 +281,7 @@ impl AuthoringService {
         let issue = match number {
             Some(n) => self
                 .forge
-                .issue(&project.repo, n)
+                .issue(&repo, n)
                 .await
                 .ok()
                 .filter(|i| i.kind == ItemKind::Issue),
@@ -313,7 +309,7 @@ impl AuthoringService {
             .vcs
             .files_at(
                 &project.root,
-                &project.repo,
+                &repo,
                 &base,
                 &PR_TEMPLATE_FILES,
                 &[PR_TEMPLATE_DIR],
@@ -325,7 +321,7 @@ impl AuthoringService {
         let mut commits = cmp.commits.clone();
         commits.truncate(MAX_COMMITS);
         let request = DraftRequest::PullRequest(PrContext {
-            repo: project.repo.clone(),
+            repo,
             base: base.clone(),
             head: task.branch.clone(),
             stat: cmp.stat.clone(),
@@ -371,18 +367,19 @@ impl AuthoringService {
     pub async fn create_pr(&self, id: TaskId, pr: CreatePr) -> CoreResult<PrCreated> {
         let _guard = self.lock.lock().await;
         let (mut task, project) = self.task(id).await?;
+        let repo_slug = project.require_repo()?.clone();
         let base = pr.base.clone().unwrap_or_else(|| task.base.clone());
         let title = clean_title(&pr.title)?;
         let body = clean_body(&pr.body);
         self.ahead(&task, &project, &base).await?;
-        if let Some(existing) = self.forge.pr_for_head(&project.repo, &task.branch).await? {
+        if let Some(existing) = self.forge.pr_for_head(&repo_slug, &task.branch).await? {
             return Err(already_open(&task.branch, &existing.url));
         }
         let remote = self.push(&task, &project).await?;
         let created = self
             .forge
             .create_pr(
-                &project.repo,
+                &repo_slug,
                 &NewPr {
                     base: base.clone(),
                     head: task.branch.clone(),
@@ -433,7 +430,7 @@ impl AuthoringService {
                 payload: json!({
                     "task": task.id,
                     "slug": task.slug,
-                    "repo": project.repo.to_string(),
+                    "repo": repo_slug.to_string(),
                     "number": created.number,
                     "url": created.url,
                     "base": base,
@@ -455,8 +452,9 @@ impl AuthoringService {
 
     /// Pushes the task's branch, never forced; a rejected push is a `Conflict`.
     async fn push(&self, task: &Task, project: &Project) -> CoreResult<String> {
+        let repo = project.require_repo()?;
         self.vcs
-            .push_branch(&project.root, &project.repo, &task.branch)
+            .push_branch(&project.root, repo, &task.branch)
             .await
             .map_err(|e| {
                 if e.kind == PortErrorKind::Conflict {
@@ -477,11 +475,14 @@ impl AuthoringService {
 
     /// Sets the new pull request's milestone and labels; failures are warnings.
     async fn copy_meta(&self, project: &Project, number: u64, pr: &CreatePr) -> Vec<String> {
+        let Some(repo) = project.repo.as_ref() else {
+            return Vec::new();
+        };
         let mut warnings = Vec::new();
         if let Some(milestone) = &pr.milestone
             && let Err(e) = self
                 .forge
-                .set_milestone(&project.repo, ItemKind::Pr, number, Some(milestone))
+                .set_milestone(repo, ItemKind::Pr, number, Some(milestone))
                 .await
         {
             warnings.push(format!("could not set the milestone {milestone}: {e}"));
@@ -493,7 +494,7 @@ impl AuthoringService {
             };
             if let Err(e) = self
                 .forge
-                .edit_labels(&project.repo, ItemKind::Pr, number, &edit)
+                .edit_labels(repo, ItemKind::Pr, number, &edit)
                 .await
             {
                 warnings.push(format!("could not add the labels: {e}"));
@@ -512,6 +513,7 @@ impl AuthoringService {
         profile: &AgentProfile,
     ) -> CoreResult<IssuePlan> {
         let project = self.project(project).await?;
+        let repo = project.require_repo()?.clone();
         let given_title = options.title.as_deref().map(clean_title).transpose()?;
         let given_body = options.body.as_deref().map(clean_body);
         let description = options
@@ -543,7 +545,7 @@ impl AuthoringService {
             .vcs
             .files_at(
                 &project.root,
-                &project.repo,
+                &repo,
                 &project.default_branch,
                 &[],
                 &[ISSUE_TEMPLATE_DIR],
@@ -553,7 +555,7 @@ impl AuthoringService {
         let templates = authoring::issue_templates(&files);
         let guidance = self.guidance(&project, "issue_create").await?;
         let request = DraftRequest::Issue(IssueBrief {
-            repo: project.repo.clone(),
+            repo,
             description,
             source: options.source.clone(),
             milestone: options.milestone.clone(),
@@ -582,10 +584,13 @@ impl AuthoringService {
     /// board is configured for its repository.
     pub async fn board(&self, project: ProjectId) -> CoreResult<Option<BoardInfo>> {
         let project = self.project(project).await?;
-        let Some(board) = self.boards.get(&project.repo) else {
+        let Some(repo) = project.repo.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(self.forge.board(&project.repo, board).await?))
+        let Some(board) = self.boards.get(repo) else {
+            return Ok(None);
+        };
+        Ok(Some(self.forge.board(repo, board).await?))
     }
 
     /// Creates the issue (its milestone and labels must exist in the repository; so must
@@ -598,7 +603,7 @@ impl AuthoringService {
     ) -> CoreResult<IssueCreated> {
         let _guard = self.lock.lock().await;
         let project = self.project(project).await?;
-        let repo = &project.repo;
+        let repo = project.require_repo()?;
         let title = clean_title(&issue.title)?;
         let body = clean_body(&issue.body);
         let labels = self.check_meta(repo, &issue).await?;

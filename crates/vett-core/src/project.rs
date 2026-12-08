@@ -51,7 +51,23 @@ pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub root: PathBuf,
-    pub repo: RepoSlug,
+    /// GitHub `owner/name`, or `None` for a local-only repository without a GitHub remote.
+    pub repo: Option<RepoSlug>,
     pub default_branch: String,
     pub registered_at: Timestamp,
+}
+
+impl Project {
+    /// Returns the GitHub repository slug, or `Invalid` when the project has no GitHub remote.
+    pub fn require_repo(&self) -> crate::error::CoreResult<&RepoSlug> {
+        self.repo
+            .as_ref()
+            .ok_or_else(|| crate::error::CoreError::Invalid {
+                message: format!("project `{}` has no GitHub remote configured", self.name),
+                hint: Some(
+                    "add one with `git remote add origin git@github.com:OWNER/REPO.git`"
+                        .to_string(),
+                ),
+            })
+    }
 }

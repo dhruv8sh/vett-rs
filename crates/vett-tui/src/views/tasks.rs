@@ -196,6 +196,7 @@ pub fn visible(app: &App) -> Vec<&TaskDto> {
     let tasks = app.data.tasks.as_deref().unwrap_or_default();
     let mut shown: Vec<&TaskDto> = tasks
         .iter()
+        .filter(|t| app.matches_project_id(&t.project_id))
         .filter(|t| app.tasks.filter.matches(fields(t)))
         .collect();
     let updated = |t: &TaskDto| t.updated_at.parse::<jiff::Timestamp>().ok();

@@ -1,0 +1,2 @@
+[alias]
+install-cli = "install --locked --path crates/vett-cli"

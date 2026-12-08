@@ -4,7 +4,7 @@ use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFil
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
-pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews";
+pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
 pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
@@ -51,11 +51,16 @@ pub fn issue_list_args(repo: &RepoSlug, query: &ListQuery) -> Vec<String> {
     args
 }
 
-pub const REVIEW_FIELDS: &str = "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews";
+pub const REVIEW_FIELDS: &str = "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews,mergeable,statusCheckRollup";
 
 /// Open PRs that request the current user's review.
 pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
-    let mut args = base("pr", repo, 100, REVIEW_FIELDS);
+    review_requests_args_with_limit(repo, 100)
+}
+
+/// Open PRs that request the current user's review, up to `limit`.
+pub fn review_requests_args_with_limit(repo: &RepoSlug, limit: u32) -> Vec<String> {
+    let mut args = base("pr", repo, limit.clamp(1, 200), REVIEW_FIELDS);
     args.extend([
         "--state".into(),
         "open".into(),
@@ -172,8 +177,9 @@ pub fn milestone_linked_prs_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
-/// Most items one [`project_items_args`] query asks about.
-pub const PROJECT_ITEMS_BATCH: usize = 100;
+/// Most items one [`project_items_args`] query asks about (kept small to avoid GitHub
+/// GraphQL 502s when multiple repositories are queried concurrently).
+pub const PROJECT_ITEMS_BATCH: usize = 25;
 
 /// The fragments of [`project_items_query`]: an issue's or pull request's first 10 project
 /// items, each with its project and Status option (name and colour).

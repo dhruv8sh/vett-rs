@@ -117,6 +117,7 @@ async fn review_methods_call_their_routes() {
             state: Some("queued,drafted".into()),
             limit: 5,
             project: None,
+            ..Default::default()
         })
         .await
         .unwrap();

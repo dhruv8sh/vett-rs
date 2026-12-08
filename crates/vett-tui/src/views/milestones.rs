@@ -157,7 +157,7 @@ pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
             .find(|w| w.repo == repo)
             .map(warning_text)
     };
-    for board in &data.items {
+    for board in data.items.iter().filter(|b| app.matches_repo(&b.repo)) {
         let views: Vec<&ProjectViewDto> = board
             .views
             .iter()
@@ -306,6 +306,7 @@ fn milestone_state_text(state: MilestoneStateDto) -> &'static str {
 pub(crate) fn listed(app: &App) -> Vec<&MilestoneDto> {
     all_listed(app)
         .iter()
+        .filter(|m| app.matches_repo(&m.repo))
         .filter(|m| {
             let (due, open, closed) = (
                 day(m.due_on.as_deref()),

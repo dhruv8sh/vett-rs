@@ -330,7 +330,11 @@ pub fn projects(json: bool, projects: &[ProjectDto]) {
     for p in projects {
         t.add_row(vec![
             p.name.clone(),
-            p.repo.clone(),
+            if p.repo.is_empty() {
+                "(local)".to_string()
+            } else {
+                p.repo.clone()
+            },
             p.default_branch.clone(),
             p.root.clone(),
         ]);

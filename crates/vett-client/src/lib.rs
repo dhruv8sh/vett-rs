@@ -252,6 +252,32 @@ impl Client {
         Ok(sse::blocks(Box::pin(BodyStream::new(resp.into_body()))))
     }
 
+    pub(crate) async fn open_json_stream<Q: Serialize, T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Result<
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, ClientError>> + Send>>,
+        ClientError,
+    > {
+        let qs =
+            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let full = if qs.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{qs}")
+        };
+        let resp = tokio::time::timeout(self.response_timeout, self.send(Method::GET, &full, None))
+            .await
+            .map_err(|_| self.not_responding(self.response_timeout))??;
+        if !resp.status().is_success() {
+            return Err(error_from(resp).await);
+        }
+        Ok(sse::json_blocks(Box::pin(BodyStream::new(
+            resp.into_body(),
+        ))))
+    }
+
     pub(crate) fn unavailable(&self, reason: impl std::fmt::Display) -> ClientError {
         ClientError::DaemonUnavailable {
             socket: self.socket.clone(),

@@ -1,12 +1,14 @@
 //! Typed calls for agent reviews (`/v1/reviews...`).
 
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures::Stream;
 use hyper::Method;
 use vett_api::{
     CancelReviewReq, GuideChoiceDto, ListDto, PostReviewRequest, ReviewDraftDto, ReviewDto,
     ReviewGuidesDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewRequestDto,
-    ReviewRequestsParams, StartReviewsRequest, routes,
+    ReviewRequestsParams, StartReviewsRequest, StreamFrameDto, routes,
 };
 
 use crate::{Client, ClientError};
@@ -24,8 +26,29 @@ impl Client {
     ) -> Result<ListDto<ReviewRequestDto>, ClientError> {
         let params = ReviewRequestsParams {
             project: project.map(str::to_string),
+            ..Default::default()
         };
         self.get_query(routes::REVIEW_REQUESTS, &params).await
+    }
+
+    /// `GET /v1/reviews/requests` with pagination and project filters.
+    pub async fn review_requests_query(
+        &self,
+        params: &ReviewRequestsParams,
+    ) -> Result<ListDto<ReviewRequestDto>, ClientError> {
+        self.get_query(routes::REVIEW_REQUESTS, params).await
+    }
+
+    /// `GET /v1/reviews/requests/stream`: streams per-repo batches as each repository finishes.
+    pub async fn review_requests_stream(
+        &self,
+        params: &ReviewRequestsParams,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<StreamFrameDto<ReviewRequestDto>, ClientError>> + Send>>,
+        ClientError,
+    > {
+        self.open_json_stream(routes::REVIEW_REQUESTS_STREAM, params)
+            .await
     }
 
     /// `POST /v1/reviews/start`: queues reviews (existing ones of the same head are returned

@@ -303,6 +303,9 @@ impl TaskService {
         projects.dedup();
         for id in projects {
             let project = self.project(id).await?;
+            if project.repo.is_none() {
+                continue;
+            }
             let prs = match self.project_prs(&project).await {
                 Ok(prs) => prs,
                 Err(e) => {
@@ -347,6 +350,9 @@ impl TaskService {
 
     /// Open pull requests first, then closed ones, each newest first.
     async fn project_prs(&self, project: &Project) -> Result<Vec<PullRequest>, PortError> {
+        let Some(repo) = &project.repo else {
+            return Ok(Vec::new());
+        };
         let mut prs = Vec::new();
         for state in [StateFilter::Open, StateFilter::Closed] {
             let query = ListQuery {
@@ -354,7 +360,7 @@ impl TaskService {
                 mine: false,
                 limit: SYNC_PR_LIMIT,
             };
-            prs.extend(self.forge.list_prs(&project.repo, &query).await?);
+            prs.extend(self.forge.list_prs(repo, &query).await?);
         }
         Ok(prs)
     }

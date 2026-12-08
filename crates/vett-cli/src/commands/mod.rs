@@ -32,9 +32,19 @@ pub type CmdResult = Result<(), ErrorBody>;
 pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     let ctx = Ctx::new(json)?;
     // The TUI checks the daemon version itself, before it opens.
-    let check_version = !matches!(command, Command::Daemon(_) | Command::Tui);
+    let check_version = !matches!(command, Command::Daemon(_) | Command::Stop | Command::Tui);
     let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
+        Command::Stop => {
+            daemon::run(
+                &ctx,
+                crate::cli::DaemonArgs {
+                    command: Some(crate::cli::DaemonCommand::Stop),
+                    detach: false,
+                },
+            )
+            .await
+        }
         Command::Status => status::run(&ctx).await,
         Command::Profile { command } => profile::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,

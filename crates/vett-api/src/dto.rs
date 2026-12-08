@@ -102,6 +102,31 @@ pub enum ItemStateDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheckDto {
+    pub name: String,
+    /// `success`, `failure`, `pending` or `neutral`.
+    pub state: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CiStatusDto {
+    /// `success`, `failure`, `pending`, `neutral`, or `null` when no checks exist.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Failing checks (names and failure detail).
+    #[serde(default)]
+    pub failed: Vec<CiCheckDto>,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub pending: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestDto {
     pub repo: String,
     pub number: u64,
@@ -111,6 +136,8 @@ pub struct PullRequestDto {
     pub draft: bool,
     pub url: String,
     pub head_ref: String,
+    #[serde(default)]
+    pub base_ref: String,
     /// Title of the milestone, if any.
     #[serde(default)]
     pub milestone: Option<String>,
@@ -123,6 +150,12 @@ pub struct PullRequestDto {
     /// The overall review status; `null` when unknown (an older daemon).
     #[serde(default)]
     pub review_status: Option<ReviewStatusDto>,
+    /// `mergeable`, `conflicting`, or `unknown` (empty from older daemons).
+    #[serde(default)]
+    pub mergeable: String,
+    /// Rollup of CI checks on the PR head; `null` when none or unknown.
+    #[serde(default)]
+    pub ci_status: Option<CiStatusDto>,
 }
 
 /// A pull request's overall review status.
@@ -132,6 +165,12 @@ pub struct ReviewStatusDto {
     pub status: String,
     /// Submitted reviews that only comment.
     pub comments: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes_requested_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_from: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +353,11 @@ fn default_limit() -> u32 {
     30
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListParams {
     #[serde(default)]
@@ -326,6 +370,41 @@ pub struct ListParams {
     pub mine: bool,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+    /// Comma-separated project selectors (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+}
+
+impl Default for ListParams {
+    fn default() -> Self {
+        Self {
+            scope: ScopeParam::default(),
+            cwd: None,
+            state: StateParam::default(),
+            mine: false,
+            limit: default_limit(),
+            offset: 0,
+            projects: None,
+        }
+    }
+}
+
+/// Frame emitted on streaming list endpoints (`GET /v1/forge/prs/stream`,
+/// `GET /v1/reviews/requests/stream`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamFrameDto<T> {
+    Batch {
+        repo: String,
+        items: Vec<T>,
+        #[serde(default)]
+        warnings: Vec<WarningDto>,
+    },
+    Done {
+        has_more: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -968,14 +1047,43 @@ pub struct ReviewRequestDto {
     /// The overall review status; `null` when unknown (an older daemon).
     #[serde(default)]
     pub review_status: Option<ReviewStatusDto>,
+    /// `mergeable`, `conflicting`, or `unknown` (empty from older daemons).
+    #[serde(default)]
+    pub mergeable: String,
+    /// Rollup of CI checks on the PR head; `null` when none or unknown.
+    #[serde(default)]
+    pub ci_status: Option<CiStatusDto>,
 }
 
-/// Query for `GET /v1/reviews/requests`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_request_limit() -> u32 {
+    50
+}
+
+/// Query for `GET /v1/reviews/requests` and `GET /v1/reviews/requests/stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRequestsParams {
     /// Project name, id, root path or `owner/name` repository; every project when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Comma-separated project selectors (overrides `project` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    /// Per-repo (and overall) page limit; clamped to 1..=200.
+    #[serde(default = "default_request_limit")]
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+}
+
+impl Default for ReviewRequestsParams {
+    fn default() -> Self {
+        Self {
+            project: None,
+            projects: None,
+            limit: default_request_limit(),
+            offset: 0,
+        }
+    }
 }
 
 /// A pull request to review.
@@ -1188,9 +1296,15 @@ pub struct ReviewListParams {
     /// Newest first; clamped to 1..=500.
     #[serde(default = "default_review_limit")]
     pub limit: u32,
-    /// Only this project (name, id, root path or `owner/repo`), among the 500 newest.
+    /// Pagination offset into matching reviews.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+    /// Only this project (name, id, root path or `owner/repo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Comma-separated project selectors (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 impl Default for ReviewListParams {
@@ -1198,7 +1312,9 @@ impl Default for ReviewListParams {
         Self {
             state: None,
             limit: default_review_limit(),
+            offset: 0,
             project: None,
+            projects: None,
         }
     }
 }

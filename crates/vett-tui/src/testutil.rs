@@ -395,6 +395,7 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             draft: false,
             url: "https://github.com/o/a/pull/1".into(),
             head_ref: "add-thing".into(),
+            base_ref: "main".into(),
             milestone: Some("v2.1".into()),
             labels: vec!["bug".into()],
             updated_at: "2026-11-26T11:00:00Z".into(),
@@ -402,7 +403,12 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             review_status: Some(vett_api::ReviewStatusDto {
                 status: "approved".into(),
                 comments: 2,
+                changes_requested_by: Vec::new(),
+                approved_by: vec!["carol".into()],
+                pending_from: Vec::new(),
             }),
+            mergeable: "mergeable".into(),
+            ci_status: None,
         }],
         warnings: vec![],
     }
@@ -447,6 +453,8 @@ pub fn request(repo: &str, number: u64, title: &str) -> ReviewRequestDto {
         review: None,
         board_status: None,
         review_status: None,
+        mergeable: "unknown".into(),
+        ci_status: None,
     }
 }
 
@@ -461,6 +469,9 @@ pub fn requests() -> ListDto<ReviewRequestDto> {
     first.review_status = Some(vett_api::ReviewStatusDto {
         status: "changes_requested".into(),
         comments: 0,
+        changes_requested_by: vec!["bob".into()],
+        approved_by: Vec::new(),
+        pending_from: Vec::new(),
     });
     ListDto {
         items: vec![first, request("o/b", 8, "Another one")],

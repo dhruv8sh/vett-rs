@@ -7,8 +7,9 @@ use serde::de::DeserializeOwned;
 use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LinkedPr,
-    Milestone, MilestoneState, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
+    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, ItemKind,
+    ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState, PrReviews,
+    ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -89,6 +90,111 @@ fn pr_reviews(requests: Vec<GhRequestedReviewer>, reviews: Vec<GhPrReview>) -> P
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GhCheckItem {
+    /// `CheckRun` fields.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    details_url: Option<String>,
+    /// `StatusContext` fields.
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    target_url: Option<String>,
+}
+
+fn merge_state(raw: Option<&str>) -> MergeState {
+    match raw {
+        Some("MERGEABLE") => MergeState::Mergeable,
+        Some("CONFLICTING") => MergeState::Conflicting,
+        _ => MergeState::Unknown,
+    }
+}
+
+fn parse_check_item(item: GhCheckItem) -> Option<CiCheck> {
+    if let Some(name) = item.name {
+        let status = item.status.as_deref().unwrap_or("");
+        let conclusion = item.conclusion.as_deref().unwrap_or("");
+        let (state, detail) = if !status.is_empty() && status != "COMPLETED" {
+            (CiConclusion::Pending, status.to_string())
+        } else {
+            match conclusion {
+                "SUCCESS" => (CiConclusion::Success, conclusion.to_string()),
+                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "ERROR" => {
+                    (CiConclusion::Failure, conclusion.to_string())
+                }
+                "NEUTRAL" | "SKIPPED" | "CANCELLED" => {
+                    (CiConclusion::Neutral, conclusion.to_string())
+                }
+                "" => (CiConclusion::Pending, "PENDING".to_string()),
+                other => (CiConclusion::Neutral, other.to_string()),
+            }
+        };
+        return Some(CiCheck {
+            name,
+            state,
+            detail,
+            url: item.details_url,
+        });
+    }
+    let context = item.context?;
+    let raw_state = item.state.as_deref().unwrap_or("PENDING");
+    let state = match raw_state {
+        "SUCCESS" => CiConclusion::Success,
+        "FAILURE" | "ERROR" => CiConclusion::Failure,
+        "PENDING" | "EXPECTED" => CiConclusion::Pending,
+        _ => CiConclusion::Neutral,
+    };
+    Some(CiCheck {
+        name: context,
+        state,
+        detail: raw_state.to_string(),
+        url: item.target_url,
+    })
+}
+
+fn ci_status(rollup: Option<Vec<GhCheckItem>>) -> Option<CiStatus> {
+    let checks: Vec<CiCheck> = rollup?.into_iter().filter_map(parse_check_item).collect();
+    if checks.is_empty() {
+        return None;
+    }
+    let total = u32::try_from(checks.len()).unwrap_or(u32::MAX);
+    let mut failed = Vec::new();
+    let mut pending = 0u32;
+    let mut has_success = false;
+    for c in checks {
+        match c.state {
+            CiConclusion::Failure => failed.push(c),
+            CiConclusion::Pending => pending = pending.saturating_add(1),
+            CiConclusion::Success => has_success = true,
+            CiConclusion::Neutral => {}
+        }
+    }
+    let state = if !failed.is_empty() {
+        Some(CiConclusion::Failure)
+    } else if pending > 0 {
+        Some(CiConclusion::Pending)
+    } else if has_success {
+        Some(CiConclusion::Success)
+    } else {
+        Some(CiConclusion::Neutral)
+    };
+    Some(CiStatus {
+        state,
+        failed,
+        total,
+        pending,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GhPr {
     number: u64,
     title: String,
@@ -108,6 +214,10 @@ struct GhPr {
     review_requests: Vec<GhRequestedReviewer>,
     #[serde(default)]
     reviews: Vec<GhPrReview>,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Option<Vec<GhCheckItem>>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +241,10 @@ struct GhReviewRequest {
     review_requests: Vec<GhRequestedReviewer>,
     #[serde(default)]
     reviews: Vec<GhPrReview>,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Option<Vec<GhCheckItem>>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +312,8 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             updated_at: p.updated_at,
             board_status: None,
             reviews: pr_reviews(p.review_requests, p.reviews),
+            mergeable: merge_state(p.mergeable.as_deref()),
+            ci_status: ci_status(p.status_check_rollup),
         })
         .collect())
 }
@@ -238,6 +354,8 @@ fn review_request(repo: &RepoSlug, p: GhReviewRequest) -> ReviewRequest {
         labels: label_names(p.labels),
         board_status: None,
         reviews: pr_reviews(p.review_requests, p.reviews),
+        mergeable: merge_state(p.mergeable.as_deref()),
+        ci_status: ci_status(p.status_check_rollup),
     }
 }
 

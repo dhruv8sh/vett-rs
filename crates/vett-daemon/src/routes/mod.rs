@@ -55,6 +55,7 @@ pub fn app(state: AppState) -> Router {
             put(selection::set_user_default).delete(selection::forget_user_default),
         )
         .route(routes::FORGE_PRS, get(forge::prs))
+        .route(routes::FORGE_PRS_STREAM, get(forge::prs_stream))
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
@@ -93,6 +94,10 @@ pub fn app(state: AppState) -> Router {
         .route(routes::BUILD_FETCH, post(builds::fetch))
         .route(routes::REVIEWS, get(reviews::list))
         .route(routes::REVIEW_REQUESTS, get(reviews::requests))
+        .route(
+            routes::REVIEW_REQUESTS_STREAM,
+            get(reviews::requests_stream),
+        )
         .route(routes::REVIEWS_START, post(reviews::start))
         .route(routes::REVIEW, get(reviews::show).delete(reviews::delete))
         .route(routes::REVIEW_DRAFT, put(reviews::edit_draft))
@@ -116,7 +121,7 @@ async fn not_found(method: Method, uri: Uri) -> ApiError {
 /// For `scope=current`, a git checkout vett cannot use as a project (no GitHub `origin`, a
 /// bare repository, a submodule) means "not inside a project" (exit 3), not a usage error.
 /// `project add` reports the same conditions as `invalid`.
-fn not_a_project(e: ApiError) -> ApiError {
+pub(crate) fn not_a_project(e: ApiError) -> ApiError {
     if e.0.code != ErrorCode::Invalid {
         return e;
     }

@@ -36,6 +36,71 @@ pub struct ListQuery {
     pub limit: u32,
 }
 
+/// Mergeability of a pull request against its base branch, as GitHub reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeState {
+    #[default]
+    Unknown,
+    Mergeable,
+    Conflicting,
+}
+
+impl MergeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Mergeable => "mergeable",
+            Self::Conflicting => "conflicting",
+        }
+    }
+}
+
+/// Outcome category of one CI check or commit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiConclusion {
+    Success,
+    Failure,
+    Pending,
+    Neutral,
+}
+
+impl CiConclusion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Pending => "pending",
+            Self::Neutral => "neutral",
+        }
+    }
+}
+
+/// One CI check run or commit status on a pull request's head commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheck {
+    pub name: String,
+    pub state: CiConclusion,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Summary of all CI checks on a pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiStatus {
+    #[serde(default)]
+    pub state: Option<CiConclusion>,
+    #[serde(default)]
+    pub failed: Vec<CiCheck>,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub pending: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequest {
     pub repo: RepoSlug,
@@ -59,6 +124,12 @@ pub struct PullRequest {
     /// Review requests and reviews; empty when not fetched.
     #[serde(default)]
     pub reviews: PrReviews,
+    /// Mergeability against `base_ref`.
+    #[serde(default)]
+    pub mergeable: MergeState,
+    /// Rollup of CI checks on the PR head; `None` when no checks or not fetched.
+    #[serde(default)]
+    pub ci_status: Option<CiStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,11 +484,17 @@ impl ReviewStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSummary {
     pub status: ReviewStatus,
     /// Submitted reviews whose state is `COMMENTED`.
     pub comments: u32,
+    #[serde(default)]
+    pub changes_requested_by: Vec<String>,
+    #[serde(default)]
+    pub approved_by: Vec<String>,
+    #[serde(default)]
+    pub pending_from: Vec<String>,
 }
 
 impl PrReviews {
@@ -443,19 +520,33 @@ impl PrReviews {
             }
         }
         let requested = |who: &str| self.requested.iter().any(|r| r == who);
-        let status = if verdicts
+        let changes_requested_by: Vec<String> = verdicts
             .iter()
-            .any(|(a, s)| *s == PrReviewState::ChangesRequested && !requested(a))
-        {
+            .filter(|(a, s)| *s == PrReviewState::ChangesRequested && !requested(a))
+            .map(|(a, _)| (*a).to_string())
+            .collect();
+        let approved_by: Vec<String> = verdicts
+            .iter()
+            .filter(|(a, s)| *s == PrReviewState::Approved && !requested(a))
+            .map(|(a, _)| (*a).to_string())
+            .collect();
+        let pending_from = self.requested.clone();
+        let status = if !changes_requested_by.is_empty() {
             ReviewStatus::ChangesRequested
         } else if !self.requested.is_empty() {
             ReviewStatus::Pending
-        } else if verdicts.iter().any(|(_, s)| *s == PrReviewState::Approved) {
+        } else if !approved_by.is_empty() {
             ReviewStatus::Approved
         } else {
             ReviewStatus::None
         };
-        ReviewSummary { status, comments }
+        ReviewSummary {
+            status,
+            comments,
+            changes_requested_by,
+            approved_by,
+            pending_from,
+        }
     }
 }
 

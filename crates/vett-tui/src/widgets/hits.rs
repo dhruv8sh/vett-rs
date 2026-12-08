@@ -20,6 +20,8 @@ use ratatui::layout::{Position, Rect};
 /// A list pane a table row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneId {
+    /// Registered projects on the dashboard (checkboxes toggle session focus).
+    Projects,
     /// Both PR tables (one cursor over mine, then requested).
     Prs,
     /// Queue and recent builds (one cursor).

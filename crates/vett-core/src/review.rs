@@ -472,6 +472,12 @@ pub struct ReviewRequest {
     /// Review requests and reviews; empty when not fetched.
     #[serde(default)]
     pub reviews: crate::forge::PrReviews,
+    /// Mergeability against `base_ref`.
+    #[serde(default)]
+    pub mergeable: crate::forge::MergeState,
+    /// Rollup of CI checks on `head_sha`; `None` when no checks or not fetched.
+    #[serde(default)]
+    pub ci_status: Option<crate::forge::CiStatus>,
 }
 
 /// A review as GitHub receives it.

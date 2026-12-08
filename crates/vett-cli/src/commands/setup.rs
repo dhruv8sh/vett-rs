@@ -27,7 +27,7 @@ struct Dependency {
 #[derive(Serialize)]
 struct SetupReport {
     dependencies: Vec<Dependency>,
-    login: String,
+    login: Option<String>,
     project: Option<ProjectDto>,
     note: Option<String>,
 }
@@ -96,10 +96,29 @@ pub async fn run(ctx: &Ctx, args: SetupArgs) -> CmdResult {
         return Err(e);
     }
 
-    let identity: IdentityDto = ctx.client.post_empty(routes::IDENTITY).await?;
-    if !ctx.json {
-        out!("✓ GitHub login: {}", identity.login);
-    }
+    let login = match ctx.client.post_empty::<IdentityDto>(routes::IDENTITY).await {
+        Ok(identity) => {
+            if !ctx.json {
+                out!("✓ GitHub login: {}", identity.login);
+            }
+            Some(identity.login)
+        }
+        Err(ClientError::Api(body))
+            if matches!(
+                body.code,
+                ErrorCode::Auth | ErrorCode::Unavailable | ErrorCode::DependencyMissing
+            ) =>
+        {
+            if !ctx.json {
+                out!(
+                    "- GitHub login: skipped ({}; offline features still work)",
+                    body.message
+                );
+            }
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let here = cwd()?;
     let interactive = should_prompt(
@@ -149,12 +168,15 @@ pub async fn run(ctx: &Ctx, args: SetupArgs) -> CmdResult {
     if ctx.json {
         output::print_json(&SetupReport {
             dependencies,
-            login: identity.login,
+            login,
             project,
             note,
         });
     } else {
         match (&project, &note) {
+            (Some(p), _) if p.repo.is_empty() => {
+                out!("✓ project: {} (local — no GitHub remote)", p.name);
+            }
             (Some(p), _) => out!("✓ project: {} ({})", p.name, p.repo),
             (None, Some(n)) => out!("- {n}"),
             (None, None) => {}

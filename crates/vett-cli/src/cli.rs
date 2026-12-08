@@ -22,6 +22,8 @@ pub struct Cli {
 pub enum Command {
     /// Run the background daemon, or control it
     Daemon(DaemonArgs),
+    /// Stop the running background daemon (`vett daemon stop`)
+    Stop,
     /// Show daemon status
     Status,
     /// List profiles and personas, and choose default profiles

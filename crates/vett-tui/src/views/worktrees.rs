@@ -68,6 +68,7 @@ pub fn visible(app: &App) -> Vec<&WorktreeRowDto> {
         .as_ref()
         .map_or(&[][..], |m| m.items.as_slice());
     rows.iter()
+        .filter(|r| app.matches_project_name(Some(&r.project)))
         .filter(|r| !app.worktrees.idle_only || is_idle(r))
         .filter(|r| app.worktrees.filter.matches(fields(r)))
         .collect()

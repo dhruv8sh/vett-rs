@@ -32,6 +32,8 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         updated_at: ts(updated),
         board_status: None,
         reviews: vett_core::forge::PrReviews::default(),
+        mergeable: vett_core::forge::MergeState::Unknown,
+        ci_status: None,
     }
 }
 
@@ -70,7 +72,7 @@ pub fn project(n: u128, name: &str, root: &str, repo: &str) -> Project {
         id: ProjectId(Uuid::from_u128(n)),
         name: name.to_string(),
         root: PathBuf::from(root),
-        repo: slug(repo),
+        repo: (!repo.is_empty()).then(|| slug(repo)),
         default_branch: "main".to_string(),
         registered_at: ts("2026-11-01T00:00:00Z"),
     }
@@ -147,6 +149,8 @@ pub fn review_request(repo: &str, number: u64, updated: &str) -> vett_core::revi
         labels: Vec::new(),
         board_status: None,
         reviews: vett_core::forge::PrReviews::default(),
+        mergeable: vett_core::forge::MergeState::Unknown,
+        ci_status: None,
     }
 }
 

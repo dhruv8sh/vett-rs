@@ -111,6 +111,7 @@ async fn forge_methods_call_their_routes() {
         state: vett_api::StateParam::Open,
         mine: true,
         limit: 5,
+        ..Default::default()
     };
     assert_eq!(client.prs(&list).await.unwrap().items.len(), 1);
     assert_eq!(client.issues(&list).await.unwrap().items.len(), 0);
@@ -218,6 +219,7 @@ async fn board_status_and_board_warnings_come_through() {
         state: vett_api::StateParam::Open,
         mine: false,
         limit: 5,
+        ..Default::default()
     };
     let prs = client.prs(&list).await.unwrap();
     let status = prs.items[0].board_status.as_ref().unwrap();

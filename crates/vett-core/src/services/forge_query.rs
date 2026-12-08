@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::future::join_all;
+use futures::stream::{self, BoxStream, FuturesUnordered, StreamExt};
 
 use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError};
@@ -15,6 +16,16 @@ use crate::services::boards::{BoardPrefs, Boards};
 pub enum Scope {
     All,
     Project(Project),
+    Projects(Vec<Project>),
+}
+
+/// One repository's results emitted as soon as that repository completes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoBatch<T> {
+    pub repo: RepoSlug,
+    pub items: Vec<T>,
+    pub warnings: Vec<RepoWarning>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +68,10 @@ pub(crate) async fn scope_projects(store: &dyn Store, scope: Scope) -> CoreResul
             projects
         }
         Scope::Project(project) => vec![project],
+        Scope::Projects(mut projects) => {
+            projects.sort_by(|a, b| a.name.cmp(&b.name));
+            projects
+        }
     })
 }
 
@@ -64,6 +79,68 @@ pub struct ForgeQueryService {
     store: Arc<dyn Store>,
     forge: Arc<dyn Forge>,
     boards: Boards,
+}
+
+const WAVE_CAPS: &[u32] = &[20, 100];
+
+fn initial_wave_cap(max_limit: u32) -> u32 {
+    WAVE_CAPS[0].min(max_limit.max(1))
+}
+
+fn next_wave_cap(current: u32, max_limit: u32) -> Option<u32> {
+    if current >= max_limit {
+        return None;
+    }
+    let next = WAVE_CAPS
+        .iter()
+        .copied()
+        .find(|&cap| cap > current && cap < max_limit)
+        .unwrap_or(max_limit);
+    Some(next)
+}
+
+/// Streams each source starting with a fast small wave ([`initial_wave_cap`]) so results appear
+/// immediately, then automatically re-fetches larger waves only for truncated sources until every
+/// source completes or hits `max_limit`.
+pub(crate) fn stream_in_waves<S, T, F, Fut>(
+    sources: Vec<S>,
+    max_limit: u32,
+    fetch_one: F,
+) -> BoxStream<'static, RepoBatch<T>>
+where
+    S: Clone + Send + 'static,
+    T: Send + 'static,
+    F: Fn(S, u32) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (RepoBatch<T>, bool)> + Send + 'static,
+{
+    let start_cap = initial_wave_cap(max_limit);
+    let make_fut = move |source: S, cap: u32| {
+        let fetch = fetch_one.clone();
+        async move {
+            let (batch, more) = fetch(source.clone(), cap).await;
+            (source, cap, more, batch)
+        }
+    };
+    let futs: FuturesUnordered<_> = sources
+        .into_iter()
+        .map(|source| make_fut(source, start_cap))
+        .collect();
+    stream::unfold(futs, move |mut pending| {
+        let make_fut = make_fut.clone();
+        async move {
+            let (source, cap, more, mut batch) = pending.next().await?;
+            if more {
+                if let Some(next_cap) = next_wave_cap(cap, max_limit) {
+                    batch.truncated = false;
+                    pending.push(make_fut(source, next_cap));
+                } else {
+                    batch.truncated = true;
+                }
+            }
+            Some((batch, pending))
+        }
+    })
+    .boxed()
 }
 
 impl ForgeQueryService {
@@ -88,9 +165,24 @@ impl ForgeQueryService {
         scope: Scope,
         query: ListQuery,
     ) -> CoreResult<Listing<PullRequest>> {
+        self.list_prs_page(scope, query, 0).await
+    }
+
+    pub async fn list_prs_page(
+        &self,
+        scope: Scope,
+        query: ListQuery,
+        offset: u32,
+    ) -> CoreResult<Listing<PullRequest>> {
         let repos = self.repos(scope).await?;
-        let results = join_all(repos.iter().map(|r| self.forge.list_prs(r, &query))).await;
-        let mut listing = merge(&repos, results, query.limit, |p: &PullRequest| p.updated_at)?;
+        let fetch_query = ListQuery {
+            limit: query.limit.saturating_add(offset),
+            ..query
+        };
+        let results = join_all(repos.iter().map(|r| self.forge.list_prs(r, &fetch_query))).await;
+        let mut listing = merge_page(&repos, results, query.limit, offset, |p: &PullRequest| {
+            p.updated_at
+        })?;
         let warnings = self
             .boards
             .annotate(
@@ -101,6 +193,68 @@ impl ForgeQueryService {
             .await;
         listing.warnings.extend(warnings);
         Ok(listing)
+    }
+
+    /// Streams pull requests per repository in fast incremental waves (`20 -> 100 -> limit`),
+    /// emitting each repository as soon as it finishes until every repository is complete.
+    pub async fn stream_prs(
+        &self,
+        scope: Scope,
+        query: ListQuery,
+    ) -> CoreResult<BoxStream<'static, RepoBatch<PullRequest>>> {
+        let repos = self.repos(scope).await?;
+        let max_limit = query.limit.max(1);
+        let forge = self.forge.clone();
+        let boards = self.boards.clone();
+        let board_cache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        Ok(stream_in_waves(repos, max_limit, move |repo, cap| {
+            let forge = forge.clone();
+            let boards = boards.clone();
+            let board_cache = board_cache.clone();
+            let per_repo_query = ListQuery {
+                limit: cap.saturating_add(1),
+                ..query
+            };
+            let take = cap as usize;
+            async move {
+                match forge.list_prs(&repo, &per_repo_query).await {
+                    Ok(mut items) => {
+                        let more = items.len() > take;
+                        items.truncate(take);
+                        let warnings = boards
+                            .annotate_cached(
+                                &mut items,
+                                &board_cache,
+                                |p| (&p.repo, p.number),
+                                |p| &mut p.board_status,
+                            )
+                            .await;
+                        (
+                            RepoBatch {
+                                repo,
+                                items,
+                                warnings,
+                                truncated: false,
+                            },
+                            more,
+                        )
+                    }
+                    Err(error) => (
+                        RepoBatch {
+                            repo: repo.clone(),
+                            items: Vec::new(),
+                            warnings: vec![RepoWarning {
+                                repo,
+                                error,
+                                board: false,
+                            }],
+                            truncated: false,
+                        },
+                        false,
+                    ),
+                }
+            }
+        }))
     }
 
     pub async fn list_issues(&self, scope: Scope, query: ListQuery) -> CoreResult<Listing<Issue>> {
@@ -120,22 +274,33 @@ impl ForgeQueryService {
     }
 
     /// Distinct repositories in scope: two clones of one GitHub repo are queried once.
+    /// Local-only projects without a GitHub remote are skipped.
     async fn repos(&self, scope: Scope) -> CoreResult<Vec<RepoSlug>> {
         let mut seen = HashSet::new();
         Ok(scope_projects(&*self.store, scope)
             .await?
             .into_iter()
-            .map(|p| p.repo)
+            .filter_map(|p| p.repo)
             .filter(|r| seen.insert(r.clone()))
             .collect())
     }
 }
 
-/// Merges per-repo results: newest first by `key`, truncated to `limit`.
+/// Merges per-repo results: newest first by `key`, skipped by `offset` and truncated to `limit`.
 fn merge<T>(
     repos: &[RepoSlug],
     results: Vec<Result<Vec<T>, PortError>>,
     limit: u32,
+    key: impl Fn(&T) -> Timestamp,
+) -> CoreResult<Listing<T>> {
+    merge_page(repos, results, limit, 0, key)
+}
+
+fn merge_page<T>(
+    repos: &[RepoSlug],
+    results: Vec<Result<Vec<T>, PortError>>,
+    limit: u32,
+    offset: u32,
     key: impl Fn(&T) -> Timestamp,
 ) -> CoreResult<Listing<T>> {
     let mut listing = Listing::empty();
@@ -151,8 +316,15 @@ fn merge<T>(
     }
     let mut listing = listing.fail_if_all_failed(repos.len())?;
     listing.items.sort_by_key(|item| Reverse(key(item)));
-    listing
-        .items
-        .truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    if skip > 0 {
+        if skip >= listing.items.len() {
+            listing.items.clear();
+        } else {
+            listing.items.drain(..skip);
+        }
+    }
+    listing.items.truncate(take);
     Ok(listing)
 }

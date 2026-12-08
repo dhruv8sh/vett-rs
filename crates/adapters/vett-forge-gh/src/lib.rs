@@ -49,6 +49,18 @@ impl GhForge {
             .await
     }
 
+    /// Idempotent read query: retries once after a brief pause when GitHub returns a
+    /// transient 502/503/504 gateway failure.
+    async fn gh_read(&self, args: Vec<String>) -> Result<String, PortError> {
+        match self.gh(args.clone()).await {
+            Err(err) if is_transient_gateway(&err) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                self.gh(args).await
+            }
+            other => other,
+        }
+    }
+
     /// Like [`Self::gh`], with the long (`post_timeout`) limit for slow paginated reads.
     async fn gh_slow(&self, args: Vec<String>) -> Result<String, PortError> {
         self.run(Cmd::new(&self.bin).args(args).timeout(self.post_timeout))
@@ -65,6 +77,15 @@ impl GhForge {
     }
 }
 
+fn is_transient_gateway(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Internal
+    ) && ["502", "503", "504", "bad gateway", "service unavailable"]
+        .iter()
+        .any(|needle| err.message.to_ascii_lowercase().contains(needle))
+}
+
 #[async_trait]
 impl Forge for GhForge {
     async fn list_prs(
@@ -72,7 +93,7 @@ impl Forge for GhForge {
         repo: &RepoSlug,
         query: &ListQuery,
     ) -> Result<Vec<PullRequest>, PortError> {
-        let json = self.gh(args::pr_list_args(repo, query)).await?;
+        let json = self.gh_read(args::pr_list_args(repo, query)).await?;
         let mut prs = parse::parse_prs(repo, &json)?;
         if query.state == StateFilter::Closed {
             prs.retain(|p| p.state != ItemState::Open);
@@ -85,7 +106,7 @@ impl Forge for GhForge {
         repo: &RepoSlug,
         query: &ListQuery,
     ) -> Result<Vec<Issue>, PortError> {
-        let json = self.gh(args::issue_list_args(repo, query)).await?;
+        let json = self.gh_read(args::issue_list_args(repo, query)).await?;
         parse::parse_issues(repo, &json)
     }
 
@@ -102,7 +123,18 @@ impl Forge for GhForge {
     }
 
     async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError> {
-        let json = self.gh(args::review_requests_args(repo)).await?;
+        let json = self.gh_read(args::review_requests_args(repo)).await?;
+        parse::parse_review_requests(repo, &json)
+    }
+
+    async fn review_requests_limited(
+        &self,
+        repo: &RepoSlug,
+        limit: u32,
+    ) -> Result<Vec<ReviewRequest>, PortError> {
+        let json = self
+            .gh_read(args::review_requests_args_with_limit(repo, limit))
+            .await?;
         parse::parse_review_requests(repo, &json)
     }
 
@@ -185,7 +217,7 @@ impl Forge for GhForge {
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError> {
         let mut found = HashMap::new();
         for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
-            let json = self.gh(args::project_items_args(repo, batch)).await?;
+            let json = self.gh_read(args::project_items_args(repo, batch)).await?;
             found.extend(parse::parse_project_items(&json)?);
         }
         Ok(found)

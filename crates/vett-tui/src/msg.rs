@@ -18,6 +18,7 @@ use vett_api::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Resource {
     Status,
+    Projects,
     Builds,
     Reviews,
     Tasks,
@@ -35,8 +36,9 @@ pub enum Resource {
 }
 
 impl Resource {
-    pub const ALL: [Resource; 9] = [
+    pub const ALL: [Resource; 10] = [
         Self::Status,
+        Self::Projects,
         Self::Builds,
         Self::Reviews,
         Self::Tasks,
@@ -60,6 +62,7 @@ impl Resource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::Projects => "projects",
             Self::Builds => "builds",
             Self::Reviews => "reviews",
             Self::Tasks => "tasks",
@@ -107,6 +110,7 @@ impl Resource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Loaded {
     Status(StatusDto),
+    Projects(Vec<ProjectDto>),
     Builds(Vec<BuildDto>),
     Reviews(Vec<ReviewDto>),
     Tasks(Vec<TaskDto>),
@@ -123,6 +127,7 @@ impl Loaded {
     pub fn resource(&self) -> Resource {
         match self {
             Self::Status(_) => Resource::Status,
+            Self::Projects(_) => Resource::Projects,
             Self::Builds(_) => Resource::Builds,
             Self::Reviews(_) => Resource::Reviews,
             Self::Tasks(_) => Resource::Tasks,
@@ -219,6 +224,16 @@ pub enum Msg {
     Event(EventDto),
     Connection(Connection),
     Loaded(Loaded),
+    /// One incremental batch or end marker from `/v1/forge/prs/stream`.
+    PrsStream {
+        seq: u64,
+        result: Result<vett_api::StreamFrameDto<PullRequestDto>, String>,
+    },
+    /// One incremental batch or end marker from `/v1/reviews/requests/stream`.
+    RequestsStream {
+        seq: u64,
+        result: Result<vett_api::StreamFrameDto<ReviewRequestDto>, String>,
+    },
     FetchFailed {
         resource: Resource,
         error: String,

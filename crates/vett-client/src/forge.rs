@@ -1,9 +1,13 @@
 //! Typed calls for GitHub data (`/v1/forge/...`).
 
+use std::pin::Pin;
+
+use futures::Stream;
 use vett_api::{
     BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto,
     ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
-    PullRequestDto, SetDraftReq, SetMilestoneReq, ViewItemsDto, ViewItemsParams, routes,
+    PullRequestDto, SetDraftReq, SetMilestoneReq, StreamFrameDto, ViewItemsDto, ViewItemsParams,
+    routes,
 };
 
 use crate::{Client, ClientError};
@@ -12,6 +16,18 @@ impl Client {
     /// `GET /v1/forge/prs`.
     pub async fn prs(&self, params: &ListParams) -> Result<ListDto<PullRequestDto>, ClientError> {
         self.get_query(routes::FORGE_PRS, params).await
+    }
+
+    /// `GET /v1/forge/prs/stream`: streams per-repo batches as each repository finishes.
+    pub async fn prs_stream(
+        &self,
+        params: &ListParams,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<StreamFrameDto<PullRequestDto>, ClientError>> + Send>>,
+        ClientError,
+    > {
+        self.open_json_stream(routes::FORGE_PRS_STREAM, params)
+            .await
     }
 
     /// `GET /v1/forge/issues`.

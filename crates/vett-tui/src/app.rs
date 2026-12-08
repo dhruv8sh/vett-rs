@@ -3,26 +3,26 @@
 //! Nothing here does I/O: input, time and daemon results arrive as [`Msg`]s, and everything
 //! the app wants done is returned as [`Effect`]s for the [runtime](crate::runtime).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 use vett_api::{
-    BuildDto, EventDto, ListDto, MilestoneDto, PullRequestDto, ReviewDraftDto, ReviewDto,
-    ReviewPrRef, ReviewRequestDto, StatusDto, TaskDto, WarningDto,
+    BuildDto, EventDto, ListDto, MilestoneDto, ProjectDto, PullRequestDto, ReviewDraftDto,
+    ReviewDto, ReviewPrRef, ReviewRequestDto, StatusDto, StreamFrameDto, TaskDto, WarningDto,
 };
 
 use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
-    self, author, builds, item_edit, launch, milestones, new_task, prs, review_start, reviews,
-    settings, tasks, worktrees,
+    self, author, builds, dashboard, item_edit, launch, milestones, new_task, prs, review_start,
+    reviews, settings, tasks, worktrees,
 };
 use crate::widgets::{
-    ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, Hover, LogPane, Nav, Notice, PaneId,
-    Picker, Scroll,
+    ChecklistItem, ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, Hover, LogPane, Nav,
+    Notice, PaneId, Picker, Scroll,
 };
 
 /// Events kept for the dashboard (newest first).
@@ -95,6 +95,7 @@ impl ViewId {
 #[derive(Debug, Clone, Default)]
 pub struct Data {
     pub status: Option<StatusDto>,
+    pub projects: Option<Vec<ProjectDto>>,
     /// Queued and running builds plus recent finished ones, newest first.
     pub builds: Option<Vec<BuildDto>>,
     /// Recent review runs (any state), newest first.
@@ -115,6 +116,7 @@ impl Data {
     fn store(&mut self, loaded: Loaded) {
         match loaded {
             Loaded::Status(v) => self.status = Some(v),
+            Loaded::Projects(v) => self.projects = Some(v),
             Loaded::Builds(v) => self.builds = Some(v),
             Loaded::Reviews(v) => self.reviews = Some(v),
             Loaded::Tasks(v) => self.tasks = Some(v),
@@ -260,6 +262,8 @@ pub enum Modal {
         item: ItemRef,
         picker: ChecklistPicker,
     },
+    /// Toggle 0 or more projects to focus on for this TUI session (empty = all).
+    FocusProjects(ChecklistPicker),
     /// The launch form of a task (`l` in Tasks).
     Launch(Box<launch::LaunchForm>),
     /// The review start dialog (`s` in Reviews).
@@ -277,10 +281,52 @@ pub struct StatusMessage {
     pub at: Instant,
 }
 
+/// Tracks per-repository streaming progress for one resource (`MyPrs` or `ReviewRequests`).
+#[derive(Debug)]
+pub struct StreamMerge<T> {
+    pub active_seq: Option<u64>,
+    pub seen_repos: HashSet<String>,
+    /// True on background/periodic refreshes when rows are already shown, so intermediate
+    /// waves stage off-screen instead of shrinking loaded rows (`34 -> 20`).
+    pub background: bool,
+    pub staged: HashMap<String, (Vec<T>, Vec<WarningDto>)>,
+}
+
+impl<T> Default for StreamMerge<T> {
+    fn default() -> Self {
+        Self {
+            active_seq: None,
+            seen_repos: HashSet::new(),
+            background: false,
+            staged: HashMap::new(),
+        }
+    }
+}
+
+/// Request parameters derived from the app's current focus and pagination state.
+#[derive(Debug, Clone, Default)]
+pub struct FetchOptions {
+    /// Focused project IDs (`empty` = all projects).
+    pub projects: Vec<String>,
+    pub prs_limit: u32,
+    pub requests_limit: u32,
+    pub reviews_limit: u32,
+    pub prs_seq: u64,
+    pub requests_seq: u64,
+}
+
+impl FetchOptions {
+    /// Comma-separated project IDs for query params, when focused on a subset.
+    pub fn projects_csv(&self) -> Option<String> {
+        (!self.projects.is_empty()).then(|| self.projects.join(","))
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     pub view: ViewId,
     pub data: Data,
+    pub dashboard: dashboard::DashboardState,
     pub prs: prs::PrsState,
     pub builds: builds::BuildsState,
     pub tasks: tasks::TasksState,
@@ -311,6 +357,13 @@ pub struct App {
     pub board_warned: bool,
     /// The last author form's session (answers for older forms are dropped).
     pub author_seq: u64,
+    /// Project IDs focused for this TUI session; empty means all registered projects.
+    pub focused_projects: Vec<String>,
+    /// Latest stream sequence numbers for `MyPrs` and `ReviewRequests`.
+    pub prs_seq: u64,
+    pub requests_seq: u64,
+    pub prs_stream: StreamMerge<PullRequestDto>,
+    pub requests_stream: StreamMerge<ReviewRequestDto>,
 }
 
 impl App {
@@ -318,6 +371,7 @@ impl App {
         Self {
             view: ViewId::Dashboard,
             data: Data::default(),
+            dashboard: dashboard::DashboardState::default(),
             prs: prs::PrsState::default(),
             builds: builds::BuildsState::default(),
             tasks: tasks::TasksState::default(),
@@ -338,7 +392,182 @@ impl App {
             last_click: None,
             board_warned: false,
             author_seq: 0,
+            focused_projects: Vec::new(),
+            prs_seq: 0,
+            requests_seq: 0,
+            prs_stream: StreamMerge::default(),
+            requests_stream: StreamMerge::default(),
         }
+    }
+
+    /// Snapshot of focus and page limits for outbound fetches.
+    pub fn fetch_options(&self) -> FetchOptions {
+        FetchOptions {
+            projects: self.focused_projects.clone(),
+            prs_limit: self.prs.page_limit,
+            requests_limit: self.prs.page_limit.max(self.reviews.requests_limit),
+            reviews_limit: self.reviews.runs_limit,
+            prs_seq: self.prs_seq,
+            requests_seq: self.requests_seq,
+        }
+    }
+
+    /// Advances stream sequence counters when dispatching a fetch effect and returns
+    /// [`Self::fetch_options`].
+    pub fn prepare_fetch_for(&mut self, effect: &Effect) -> FetchOptions {
+        match effect {
+            Effect::Fetch(Resource::MyPrs) => {
+                self.prs_seq += 1;
+                let has_visible = self
+                    .data
+                    .my_prs
+                    .as_ref()
+                    .is_some_and(|l| l.items.iter().any(|p| self.matches_repo(&p.repo)));
+                self.prs.mine.streaming = !has_visible;
+            }
+            Effect::Fetch(Resource::ReviewRequests) => {
+                self.requests_seq += 1;
+                let has_visible = self.data.review_requests.as_ref().is_some_and(|l| {
+                    l.items
+                        .iter()
+                        .any(|r| self.matches_project_or_repo(&r.project_id, &r.repo))
+                });
+                self.prs.requested.streaming = !has_visible;
+            }
+            _ => {}
+        }
+        self.fetch_options()
+    }
+
+    /// Updates session-focused project IDs (normalizing "all selected" to empty), keeps
+    /// Dashboard checkmarks & cursors in sync, and schedules refetches for affected views.
+    pub fn set_focused_projects(&mut self, mut ids: Vec<String>) -> Vec<Effect> {
+        if let Some(projects) = &self.data.projects
+            && !projects.is_empty()
+            && projects.iter().all(|p| ids.iter().any(|id| id == &p.id))
+        {
+            ids.clear();
+        }
+        let changed = self.focused_projects != ids;
+        self.focused_projects = ids;
+        self.dashboard
+            .sel
+            .set_checked(self.focused_projects.iter().cloned());
+        views::refollow(self);
+        if self.focused_projects.is_empty() {
+            self.info("focused on all projects");
+        } else {
+            self.info(format!("focused on {}", self.focused_labels().join(", ")));
+        }
+        if !changed {
+            return Vec::new();
+        }
+        for r in [
+            Resource::MyPrs,
+            Resource::ReviewRequests,
+            Resource::Milestones,
+            Resource::Costs,
+        ] {
+            self.refresh.invalidate(r);
+        }
+        let shown: Vec<Resource> = views::shown(self.view)
+            .iter()
+            .copied()
+            .filter(|r| r.is_forge())
+            .collect();
+        let mut fx = self.request(&shown);
+        fx.extend(self.request(&[Resource::Costs]));
+        fx
+    }
+
+    /// Whether the session is narrowed to a subset of projects.
+    pub fn is_focused(&self) -> bool {
+        !self.focused_projects.is_empty()
+    }
+
+    /// The [`ProjectDto`]s currently focused, in project list order.
+    pub fn focused_project_list(&self) -> Vec<&ProjectDto> {
+        let Some(projects) = &self.data.projects else {
+            return Vec::new();
+        };
+        projects
+            .iter()
+            .filter(|p| self.focused_projects.iter().any(|id| id == &p.id))
+            .collect()
+    }
+
+    /// Display labels for the focused projects header bar (`owner/repo`, or project name
+    /// when local-only).
+    pub fn focused_labels(&self) -> Vec<String> {
+        let resolved = self.focused_project_list();
+        if resolved.is_empty() {
+            return self.focused_projects.clone();
+        }
+        resolved
+            .into_iter()
+            .map(|p| {
+                if p.repo.is_empty() {
+                    p.name.clone()
+                } else {
+                    p.repo.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Whether `project_id` is in the focused set (or no focus is set).
+    pub fn matches_project_id(&self, project_id: &str) -> bool {
+        self.focused_projects.is_empty() || self.focused_projects.iter().any(|id| id == project_id)
+    }
+
+    /// Whether a project named `name` is in the focused set (or no focus is set).
+    pub fn matches_project_name(&self, name: Option<&str>) -> bool {
+        if self.focused_projects.is_empty() {
+            return true;
+        }
+        name.is_some_and(|n| self.focused_project_list().iter().any(|p| p.name == n))
+    }
+
+    /// Whether GitHub repository `repo` belongs to a focused project (or no focus is set).
+    pub fn matches_repo(&self, repo: &str) -> bool {
+        if self.focused_projects.is_empty() {
+            return true;
+        }
+        self.focused_project_list()
+            .iter()
+            .any(|p| !p.repo.is_empty() && p.repo == repo)
+    }
+
+    /// Matches by known project ID if `project_id` belongs to a registered project in
+    /// [`Data::projects`], falling back to `repo` otherwise.
+    pub fn matches_project_or_repo(&self, project_id: &str, repo: &str) -> bool {
+        if self.focused_projects.is_empty() {
+            return true;
+        }
+        if !project_id.is_empty()
+            && self
+                .data
+                .projects
+                .as_ref()
+                .is_some_and(|ps| ps.iter().any(|p| p.id == project_id))
+        {
+            return self.matches_project_id(project_id);
+        }
+        self.matches_repo(repo)
+    }
+
+    /// Whether an event belongs to a focused project (or no focus is set).
+    pub fn matches_event(&self, e: &EventDto) -> bool {
+        if self.focused_projects.is_empty() {
+            return true;
+        }
+        if let Some(pid) = e.project.as_deref() {
+            return self.matches_project_id(pid);
+        }
+        e.payload
+            .get("repo")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| self.matches_repo(r))
     }
 
     /// The first fetches (and the global settings, which the whole TUI reads).
@@ -496,19 +725,10 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             on_connection(app, connection);
             Vec::new()
         }
-        Msg::Loaded(loaded) => {
-            let resource = loaded.resource();
-            app.refresh.done(resource);
-            note_board(app, &loaded);
-            app.data.store(loaded);
-            views::on_loaded(app, resource);
-            Vec::new()
-        }
-        Msg::FetchFailed { resource, error } => {
-            app.refresh.done(resource);
-            app.error(format!("cannot load {}: {error}", resource.label()));
-            Vec::new()
-        }
+        Msg::Loaded(loaded) => on_loaded(app, loaded),
+        Msg::PrsStream { seq, result } => on_prs_stream(app, seq, result),
+        Msg::RequestsStream { seq, result } => on_requests_stream(app, seq, result),
+        Msg::FetchFailed { resource, error } => on_fetch_failed(app, resource, &error),
         Msg::BuildLog { id, chunk } => {
             builds::on_log(app, &id, &chunk);
             Vec::new()
@@ -575,6 +795,59 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             }
         },
     }
+}
+
+fn on_fetch_failed(app: &mut App, resource: Resource, error: &str) -> Vec<Effect> {
+    app.refresh.done(resource);
+    if resource == Resource::MyPrs {
+        app.prs.mine.streaming = false;
+    } else if resource == Resource::ReviewRequests {
+        app.prs.requested.streaming = false;
+    }
+    app.error(format!("cannot load {}: {error}", resource.label()));
+    Vec::new()
+}
+
+fn on_loaded(app: &mut App, loaded: Loaded) -> Vec<Effect> {
+    let resource = loaded.resource();
+    app.refresh.done(resource);
+    match &loaded {
+        Loaded::Projects(projects) => {
+            app.focused_projects
+                .retain(|id| projects.iter().any(|p| &p.id == id));
+            if !projects.is_empty()
+                && projects
+                    .iter()
+                    .all(|p| app.focused_projects.iter().any(|id| id == &p.id))
+            {
+                app.focused_projects.clear();
+            }
+            app.dashboard
+                .sel
+                .set_checked(app.focused_projects.iter().cloned());
+            app.settings.projects = Some(projects.clone());
+        }
+        Loaded::Reviews(runs) => {
+            app.reviews.runs_has_more =
+                runs.len() >= usize::try_from(app.reviews.runs_limit).unwrap_or(usize::MAX);
+        }
+        Loaded::MyPrs(list) => {
+            app.prs.mine.streaming = false;
+            app.prs.mine.has_more =
+                list.items.len() >= usize::try_from(app.prs.page_limit).unwrap_or(usize::MAX);
+        }
+        Loaded::ReviewRequests(list) => {
+            app.prs.requested.streaming = false;
+            let limit = app.prs.page_limit.max(app.reviews.requests_limit);
+            app.prs.requested.has_more =
+                list.items.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+        }
+        _ => {}
+    }
+    note_board(app, &loaded);
+    app.data.store(loaded);
+    views::on_loaded(app, resource);
+    Vec::new()
 }
 
 /// File listings and the settings effects' answers.
@@ -739,6 +1012,224 @@ fn note_board(app: &mut App, loaded: &Loaded) {
     }
 }
 
+struct StreamTarget<'a, T> {
+    resource: Resource,
+    now: Instant,
+    expected_seq: u64,
+    limit: u32,
+    list: &'a mut Option<ListDto<T>>,
+    merge: &'a mut StreamMerge<T>,
+    streaming: &'a mut bool,
+    has_more: &'a mut bool,
+}
+
+enum StreamOutcome {
+    Updated(Vec<WarningDto>, bool),
+    Done(Option<(Vec<WarningDto>, bool)>),
+    Failed(String),
+    Stale,
+}
+
+fn has_repo_error(warnings: &[WarningDto]) -> bool {
+    warnings.iter().any(|w| !w.board)
+}
+
+fn apply_stream_frame<T>(
+    target: &mut StreamTarget<'_, T>,
+    refresh: &mut Refresh,
+    seq: u64,
+    result: Result<StreamFrameDto<T>, String>,
+    repo_of: impl Fn(&T) -> &str,
+    has_board: impl Fn(&T) -> bool,
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) -> StreamOutcome {
+    if seq != target.expected_seq {
+        return StreamOutcome::Stale;
+    }
+    match result {
+        Ok(StreamFrameDto::Batch {
+            repo,
+            items,
+            warnings,
+        }) => {
+            if target.merge.active_seq != Some(seq) {
+                target.merge.active_seq = Some(seq);
+                target.merge.seen_repos.clear();
+                target.merge.staged.clear();
+                target.merge.background = target.list.as_ref().is_some_and(|l| !l.items.is_empty());
+            }
+            target.merge.seen_repos.insert(repo.clone());
+            if target.merge.background {
+                target.merge.staged.insert(repo, (items, warnings));
+                return StreamOutcome::Stale;
+            }
+            let list = target.list.get_or_insert_with(|| ListDto {
+                items: Vec::new(),
+                warnings: Vec::new(),
+            });
+            if !(items.is_empty() && has_repo_error(&warnings)) {
+                list.items.retain(|item| repo_of(item) != repo);
+                list.items.extend(items);
+                list.items.sort_by(&mut cmp);
+            }
+            list.warnings.retain(|w| w.repo != repo);
+            list.warnings.extend(warnings);
+            let fetched = list.items.iter().any(has_board);
+            StreamOutcome::Updated(list.warnings.clone(), fetched)
+        }
+        Ok(StreamFrameDto::Done { has_more }) => {
+            *target.streaming = false;
+            refresh.done_at(target.resource, target.now);
+            let staged = std::mem::take(&mut target.merge.staged);
+            let background = target.merge.background;
+            target.merge.background = false;
+            let list = target.list.get_or_insert_with(|| ListDto {
+                items: Vec::new(),
+                warnings: Vec::new(),
+            });
+            if background {
+                for (repo, (items, warnings)) in staged {
+                    if !(items.is_empty() && has_repo_error(&warnings)) {
+                        list.items.retain(|item| repo_of(item) != repo);
+                        list.items.extend(items);
+                    }
+                    list.warnings.retain(|w| w.repo != repo);
+                    list.warnings.extend(warnings);
+                }
+            }
+            if target.merge.active_seq == Some(seq) {
+                list.items
+                    .retain(|item| target.merge.seen_repos.contains(repo_of(item)));
+                list.warnings
+                    .retain(|w| target.merge.seen_repos.contains(&w.repo) || w.repo.is_empty());
+            } else {
+                list.items.clear();
+                list.warnings.clear();
+            }
+            list.items.sort_by(cmp);
+            let limit = usize::try_from(target.limit).unwrap_or(usize::MAX);
+            let overflow = list.items.len() > limit;
+            if overflow {
+                list.items.truncate(limit);
+            }
+            *target.has_more = has_more || overflow;
+            let note = if background {
+                let fetched = list.items.iter().any(has_board);
+                Some((list.warnings.clone(), fetched))
+            } else {
+                None
+            };
+            StreamOutcome::Done(note)
+        }
+        Err(error) => {
+            *target.streaming = false;
+            target.merge.staged.clear();
+            target.merge.background = false;
+            refresh.done(target.resource);
+            StreamOutcome::Failed(error)
+        }
+    }
+}
+
+fn on_prs_stream(
+    app: &mut App,
+    seq: u64,
+    result: Result<StreamFrameDto<PullRequestDto>, String>,
+) -> Vec<Effect> {
+    let mut target = StreamTarget {
+        resource: Resource::MyPrs,
+        now: app.now,
+        expected_seq: app.prs_seq,
+        limit: app.prs.page_limit,
+        list: &mut app.data.my_prs,
+        merge: &mut app.prs_stream,
+        streaming: &mut app.prs.mine.streaming,
+        has_more: &mut app.prs.mine.has_more,
+    };
+    let outcome = apply_stream_frame(
+        &mut target,
+        &mut app.refresh,
+        seq,
+        result,
+        |p| &p.repo,
+        |p| p.board_status.is_some(),
+        |a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.repo.cmp(&b.repo))
+                .then_with(|| a.number.cmp(&b.number))
+        },
+    );
+    match outcome {
+        StreamOutcome::Updated(warnings, fetched) => {
+            app.note_board_warnings(&warnings, fetched);
+            views::on_loaded(app, Resource::MyPrs);
+        }
+        StreamOutcome::Done(note) => {
+            if let Some((warnings, fetched)) = note {
+                app.note_board_warnings(&warnings, fetched);
+            }
+            views::on_loaded(app, Resource::MyPrs);
+        }
+        StreamOutcome::Failed(error) => {
+            app.error(format!("cannot load {}: {error}", Resource::MyPrs.label()));
+        }
+        StreamOutcome::Stale => {}
+    }
+    Vec::new()
+}
+
+fn on_requests_stream(
+    app: &mut App,
+    seq: u64,
+    result: Result<StreamFrameDto<ReviewRequestDto>, String>,
+) -> Vec<Effect> {
+    let mut target = StreamTarget {
+        resource: Resource::ReviewRequests,
+        now: app.now,
+        expected_seq: app.requests_seq,
+        limit: app.prs.page_limit.max(app.reviews.requests_limit),
+        list: &mut app.data.review_requests,
+        merge: &mut app.requests_stream,
+        streaming: &mut app.prs.requested.streaming,
+        has_more: &mut app.prs.requested.has_more,
+    };
+    let outcome = apply_stream_frame(
+        &mut target,
+        &mut app.refresh,
+        seq,
+        result,
+        |r| &r.repo,
+        |r| r.board_status.is_some(),
+        |a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.repo.cmp(&b.repo))
+                .then_with(|| a.number.cmp(&b.number))
+        },
+    );
+    match outcome {
+        StreamOutcome::Updated(warnings, fetched) => {
+            app.note_board_warnings(&warnings, fetched);
+            views::on_loaded(app, Resource::ReviewRequests);
+        }
+        StreamOutcome::Done(note) => {
+            if let Some((warnings, fetched)) = note {
+                app.note_board_warnings(&warnings, fetched);
+            }
+            views::on_loaded(app, Resource::ReviewRequests);
+        }
+        StreamOutcome::Failed(error) => {
+            app.error(format!(
+                "cannot load {}: {error}",
+                Resource::ReviewRequests.label()
+            ));
+        }
+        StreamOutcome::Stale => {}
+    }
+    Vec::new()
+}
+
 fn expire_status(app: &mut App) {
     if let Some(s) = &app.status {
         let ttl = if s.error { ERROR_TTL } else { INFO_TTL };
@@ -779,6 +1270,9 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Char('q') => app.quit = true,
         KeyCode::Char('?') => app.modal = Some(Modal::Help(Scroll::default())),
+        KeyCode::Char('F') if app.reviews.editor.is_none() && app.settings.editor.is_none() => {
+            return open_focus_picker(app);
+        }
         KeyCode::Char('r') => {
             let mut wanted = views::shown(app.view).to_vec();
             wanted.push(Resource::Status);
@@ -795,6 +1289,40 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         KeyCode::BackTab => app.view = app.view.prev(),
         _ => {}
     }
+    Vec::new()
+}
+
+fn open_focus_picker(app: &mut App) -> Vec<Effect> {
+    let Some(projects) = app.data.projects.as_ref() else {
+        app.info("loading projects…");
+        return app.request(&[Resource::Projects]);
+    };
+    if projects.is_empty() {
+        app.info("no projects registered");
+        return Vec::new();
+    }
+    let items: Vec<ChecklistItem> = projects
+        .iter()
+        .map(|p| {
+            let (text, detail) = if p.repo.is_empty() {
+                (p.name.clone(), format!("local · {}", p.root))
+            } else {
+                (p.repo.clone(), format!("{} · {}", p.name, p.root))
+            };
+            ChecklistItem {
+                key: p.id.clone(),
+                swatch: None,
+                text,
+                detail,
+            }
+        })
+        .collect();
+    let checked: Vec<&str> = app.focused_projects.iter().map(String::as_str).collect();
+    app.modal = Some(Modal::FocusProjects(ChecklistPicker::new(
+        "Focus repos (c clears; none = all)",
+        items,
+        checked,
+    )));
     Vec::new()
 }
 
@@ -875,6 +1403,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             }
         },
         Modal::LabelPicker { item, picker } => item_edit::label_picker_key(app, item, picker, key),
+        Modal::FocusProjects(picker) => focus_projects_key(app, picker, key),
         Modal::Launch(form) => launch::key(app, form, key),
         Modal::ReviewStart(form) => review_start::key(app, form, key),
         Modal::NewTask(form) => new_task::key(app, form, key),
@@ -886,6 +1415,31 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 }
                 app.modal = Some(Modal::Notice(notice));
             }
+            Vec::new()
+        }
+    }
+}
+
+/// Keys inside the session repository focus checklist modal.
+fn focus_projects_key(app: &mut App, mut picker: ChecklistPicker, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
+        KeyCode::Char(' ') => {
+            picker.toggle();
+            app.modal = Some(Modal::FocusProjects(picker));
+            Vec::new()
+        }
+        KeyCode::Char('c') => {
+            picker.selection.clear_checked();
+            app.modal = Some(Modal::FocusProjects(picker));
+            Vec::new()
+        }
+        KeyCode::Enter => app.set_focused_projects(picker.checked()),
+        _ => {
+            if let Some(nav) = nav_of(key) {
+                picker.nav(nav);
+            }
+            app.modal = Some(Modal::FocusProjects(picker));
             Vec::new()
         }
     }
@@ -945,7 +1499,9 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
         Hit::Option(i) => {
             match app.modal.as_mut() {
                 Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
-                Some(Modal::LabelPicker { picker, .. }) => picker.click(i),
+                Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
+                    picker.click(i);
+                }
                 Some(Modal::Launch(form)) => launch::click_option(form, i),
                 Some(Modal::ReviewStart(form)) => review_start::click_option(form, i),
                 _ => {}
@@ -1003,7 +1559,9 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Confirm { dialog, .. }) => dialog.scroll.nav(nav),
             Some(Modal::Notice(notice)) => notice.scroll.nav(nav),
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
-            Some(Modal::LabelPicker { picker, .. }) => picker.nav(nav),
+            Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
+                picker.nav(nav);
+            }
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
             Some(Modal::ReviewStart(form)) => review_start::wheel(form, !up),
             Some(Modal::NewTask(_) | Modal::Author(_)) | None => {}
@@ -1296,5 +1854,106 @@ mod tests {
             },
         );
         assert!(app.status.as_ref().unwrap().text.contains("editor"));
+    }
+
+    #[test]
+    fn focusing_all_projects_clears_focus_indicator() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Loaded(Loaded::Projects(vec![
+                ProjectDto {
+                    id: "p1".into(),
+                    name: "a".into(),
+                    root: "/tmp/a".into(),
+                    repo: "o/a".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+                ProjectDto {
+                    id: "p2".into(),
+                    name: "b".into(),
+                    root: "/tmp/b".into(),
+                    repo: "o/b".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+            ])),
+        );
+        app.set_focused_projects(vec!["p1".into()]);
+        assert!(app.is_focused());
+        // Selecting every project collapses back to unfiltered ("all").
+        app.set_focused_projects(vec!["p1".into(), "p2".into()]);
+        assert!(!app.is_focused());
+        assert_eq!(app.focused_projects, Vec::<String>::new());
+        assert_eq!(app.dashboard.sel.checked_count(), 0);
+    }
+
+    #[test]
+    fn background_refresh_keeps_full_count_across_waves_and_errors() {
+        let mut app = app();
+        update(&mut app, key('3'));
+        let template = crate::testutil::my_prs().items.into_iter().next().unwrap();
+        let make_prs = |count: u64| {
+            (1..=count)
+                .map(|n| {
+                    let mut p = template.clone();
+                    p.repo = "o/big".into();
+                    p.number = n;
+                    p.url = format!("https://github.com/o/big/pull/{n}");
+                    p
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Initial stream completes with 34 PRs.
+        let opts1 = app.prepare_fetch_for(&Effect::Fetch(Resource::MyPrs));
+        update(
+            &mut app,
+            Msg::PrsStream {
+                seq: opts1.prs_seq,
+                result: Ok(StreamFrameDto::Batch {
+                    repo: "o/big".into(),
+                    items: make_prs(34),
+                    warnings: vec![],
+                }),
+            },
+        );
+        update(
+            &mut app,
+            Msg::PrsStream {
+                seq: opts1.prs_seq,
+                result: Ok(StreamFrameDto::Done { has_more: false }),
+            },
+        );
+        assert_eq!(app.data.my_prs.as_ref().unwrap().items.len(), 34);
+
+        // Background refresh arrives: Wave 1 (20 items) must NOT shrink the visible 34 items
+        // or show "streaming…" again.
+        let opts2 = app.prepare_fetch_for(&Effect::Fetch(Resource::MyPrs));
+        assert!(!app.prs.mine.streaming);
+        update(
+            &mut app,
+            Msg::PrsStream {
+                seq: opts2.prs_seq,
+                result: Ok(StreamFrameDto::Batch {
+                    repo: "o/big".into(),
+                    items: make_prs(20),
+                    warnings: vec![],
+                }),
+            },
+        );
+        assert_eq!(app.data.my_prs.as_ref().unwrap().items.len(), 34);
+
+        // If a stream error arrives mid-refresh, all 34 PRs remain intact.
+        update(
+            &mut app,
+            Msg::PrsStream {
+                seq: opts2.prs_seq,
+                result: Err("transient error".into()),
+            },
+        );
+        assert_eq!(app.data.my_prs.as_ref().unwrap().items.len(), 34);
+        assert!(!app.prs.mine.streaming);
     }
 }
