@@ -738,6 +738,35 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn parses_issue_comments_across_pages() {
+        let json = r#"[[{"user": {"login": "maria"}, "body": "Also on iOS."}],
+                       [{"user": null, "body": null}]]"#;
+        let comments = vett_forge_gh::parse::parse_issue_comments(json).unwrap();
+        assert_eq!(
+            comments,
+            [
+                vett_core::forge::IssueComment {
+                    author: "maria".into(),
+                    body: "Also on iOS.".into(),
+                },
+                vett_core::forge::IssueComment {
+                    author: "ghost".into(),
+                    body: String::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            vett_forge_gh::args::issue_comments_args(&repo(), 40),
+            [
+                "api",
+                "repos/acme/widget/issues/40/comments?per_page=100",
+                "--paginate",
+                "--slurp"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_milestone_items_across_pages_without_the_prs() {
         let items = parse_milestone_items(&repo(), &read("milestone_items.json")).unwrap();
         // The fixture holds issues #40 and #43 and pull requests #41 and #42: the PRs

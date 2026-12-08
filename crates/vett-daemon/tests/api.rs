@@ -4217,3 +4217,107 @@ async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
     let cut = requests_stream_text(&h, "limit=20").await;
     assert!(cut.contains("\"has_more\":true"), "{cut}");
 }
+
+#[tokio::test]
+async fn a_task_from_an_issue_carries_it_into_its_launch_plan() {
+    let h = harness();
+    launchable(&h).await;
+    let mut issue = vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    );
+    issue.title = "Login fails on Safari".into();
+    issue.body = "Steps: open the page.".into();
+    h.forge.add_item(issue);
+    h.forge.add_issue_comment(
+        "acme/widget",
+        42,
+        vett_core::forge::IssueComment {
+            author: "maria".into(),
+            body: "Also on iOS.".into(),
+        },
+    );
+
+    let (status, task) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["slug"], "login-fails-on-safari");
+    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["issue"], 42);
+
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/login-fails-on-safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let text = plan["issue"].as_str().unwrap();
+    assert!(text.contains("Login fails on Safari"), "{text}");
+    assert!(text.contains("Also on iOS."), "{text}");
+
+    // A task without an issue has none; an unknown issue creates nothing.
+    let (_, no_issue) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(no_issue["issue"], Value::Null, "{no_issue}");
+    assert!(no_issue.get("warnings").is_none() || no_issue["warnings"] == json!([]));
+    let (status, missing) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "", "project": "widget", "issue": 9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn an_unreadable_issue_warns_but_still_plans_the_launch() {
+    let h = harness();
+    launchable(&h).await;
+    h.forge.add_item(vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    ));
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "name": "safari", "project": "widget", "issue": 42 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    h.forge.fail_repo(
+        "acme/widget",
+        vett_core::error::PortError::internal("gh is down"),
+    );
+    let (status, plan) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/safari/launch-plan",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["issue"], Value::Null);
+    let warning = plan["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("#42") && warning.contains("gh is down"),
+        "{warning}"
+    );
+}

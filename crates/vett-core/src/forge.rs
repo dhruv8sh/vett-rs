@@ -250,6 +250,13 @@ pub struct LinkedPr {
     pub board_status: Option<BoardStatus>,
 }
 
+/// A comment on an issue (not a review comment).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub author: String,
+    pub body: String,
+}
+
 /// Labels to add to and remove from an item. Never both for one name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelEdit {

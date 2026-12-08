@@ -321,6 +321,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
             "--issue needs --base auto",
         ));
     }
+    let from_issue = args.from_issue.as_deref().map(own_issue).transpose()?;
     let here = match args.project {
         Some(_) => None,
         None => Some(cwd()?.display().to_string()),
@@ -328,6 +329,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     let mut suggestion = None;
     if auto {
         let issue = args.issue.as_deref().map(parse_issue).transpose()?;
+        let issue = issue.or_else(|| from_issue.clone());
         let suggested = ctx
             .client
             .suggest_base(&SuggestBaseReq {
@@ -346,13 +348,14 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
     }
     let launch_project = args.project.clone();
     let req = CreateTaskReq {
-        name: args.name,
+        name: args.name.unwrap_or_default(),
         cwd: here,
         project: args.project,
         kind: Some(args.kind.as_str().to_string()),
         base: args.base,
         owned_paths: args.owns,
         priority: Some(args.priority.as_str().to_string()),
+        issue: from_issue.map(|i| i.number),
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
     let launched = if args.launch {
@@ -395,6 +398,17 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
+}
+
+/// `--from-issue`: `N` or `#N`, an issue of the project's own repository.
+fn own_issue(raw: &str) -> Result<IssueRef, ErrorBody> {
+    match parse_issue(raw) {
+        Ok(i) if i.repo.is_empty() => Ok(i),
+        _ => Err(ErrorBody::new(
+            ErrorCode::Usage,
+            format!("--from-issue `{raw}`: use N or #N (an issue of the project's repository)"),
+        )),
+    }
 }
 
 /// `owner/repo#N`, or `N` (`#N`) for the project's own repository.

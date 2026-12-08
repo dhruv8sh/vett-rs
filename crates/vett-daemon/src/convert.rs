@@ -358,6 +358,7 @@ pub fn task(
         owned_paths: t.owned_paths.clone(),
         status: t.status.as_str().to_string(),
         pr_number: t.pr_number,
+        issue: t.issue,
         priority: t.priority.as_str().to_string(),
         created_at: t.created_at.to_string(),
         updated_at: t.updated_at.to_string(),

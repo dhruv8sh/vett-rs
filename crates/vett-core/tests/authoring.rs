@@ -709,3 +709,38 @@ async fn context_files_must_be_readable() {
         "{e:?}"
     );
 }
+
+#[tokio::test]
+async fn the_issue_stored_on_the_task_is_the_one_the_pull_request_closes() {
+    let w = world().await;
+    w.forge.add_item(forge_item(
+        "acme/widget",
+        ItemKind::Issue,
+        7,
+        "2026-11-01T00:00:00Z",
+    ));
+    // Issue 42 (from the name) exists too: the stored link wins.
+    w.forge.add_item(forge_item(
+        "acme/widget",
+        ItemKind::Issue,
+        42,
+        "2026-11-01T00:00:00Z",
+    ));
+    let mut t = task(3, &w.project, "fix-login-again");
+    t.issue = Some(7);
+    w.store.insert_task(&t).await.unwrap();
+    w.vcs.set_comparison(ROOT, &t.branch, cmp(1));
+    w.writer.answer("Fix login", "Body");
+    let plan = w
+        .service
+        .plan_pr(
+            w.writer(),
+            t.id,
+            PrOptions::default(),
+            &AgentProfile::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.issue.as_ref().map(|i| i.number), Some(7));
+    assert_eq!(plan.draft.body, "Body\n\nCloses #7");
+}

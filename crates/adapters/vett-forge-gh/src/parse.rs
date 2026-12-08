@@ -7,9 +7,9 @@ use serde::de::DeserializeOwned;
 use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, ItemKind,
-    ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState, PrReviews,
-    ProjectItem, PullRequest, SubmittedReview,
+    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
+    ItemKind, ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState,
+    PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -468,6 +468,25 @@ fn rest_issue(repo: &RepoSlug, i: GhRestIssue) -> ForgeItem {
         linked_prs: Vec::new(),
         board_status: None,
     }
+}
+
+#[derive(Deserialize)]
+struct GhIssueComment {
+    user: Option<GhUser>,
+    body: Option<String>,
+}
+
+/// Output of [`crate::args::issue_comments_args`]: the slurped pages of comments.
+pub fn parse_issue_comments(json: &str) -> Result<Vec<IssueComment>, PortError> {
+    let pages: Vec<Vec<GhIssueComment>> = decode(json)?;
+    Ok(pages
+        .into_iter()
+        .flatten()
+        .map(|c| IssueComment {
+            author: login(c.user),
+            body: c.body.unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Output of `gh api repos/{o}/{r}/issues/N`. `Invalid` for a pull request.

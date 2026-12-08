@@ -426,8 +426,13 @@ pub enum TaskCommand {
 
 #[derive(Debug, Args)]
 pub struct TaskNewArgs {
-    /// What the task is, e.g. "Fix login"
-    pub name: String,
+    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title)
+    #[arg(required_unless_present = "from_issue")]
+    pub name: Option<String>,
+    /// The issue of the project's repository the task is for, `N` or `#N`: the pull request
+    /// closes it, and its sessions start with its title, labels, body and comments
+    #[arg(long, value_name = "N")]
+    pub from_issue: Option<String>,
     /// Project name or id (default: the project containing the current directory)
     #[arg(long)]
     pub project: Option<String>,
@@ -669,7 +674,7 @@ mod tests {
         else {
             panic!("expected task new")
         };
-        assert_eq!(args.name, "Fix login");
+        assert_eq!(args.name.as_deref(), Some("Fix login"));
         assert_eq!(args.owns, vec!["src/**", "Cargo.toml"]);
         assert!(matches!(args.kind, super::TaskKindArg::Review));
     }

@@ -92,6 +92,11 @@ pub async fn start(
         &mut warnings,
     )
     .await?;
+    for w in &launch.warnings {
+        eprintln!("warning: {w}");
+        warnings.push(w.clone());
+    }
+    let prompt = with_issue(launch.issue.as_deref(), prompt);
     let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let asks =
         vett_launch::confirmations(mode, tty, opts.yes, opts.i_understand_bypass).map_err(usage)?;
@@ -378,6 +383,15 @@ async fn edit_prompt(
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the prompt file: {e}")))?;
     Ok(strip_comments(&edited))
+}
+
+/// The task's issue first, then what the user wrote.
+fn with_issue(issue: Option<&str>, prompt: String) -> String {
+    match issue.map(str::trim) {
+        Some(issue) if !issue.is_empty() && prompt.is_empty() => issue.to_string(),
+        Some(issue) if !issue.is_empty() => format!("{issue}\n\n{prompt}"),
+        _ => prompt,
+    }
 }
 
 fn strip_comments(text: &str) -> String {
