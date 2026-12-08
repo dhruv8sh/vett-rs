@@ -1694,6 +1694,7 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
         Done::BuildCancelled(_)
         | Done::BuildQueued(_)
         | Done::ItemUpdated(_)
+        | Done::MilestoneChanged(_)
         | Done::Launched { .. }
         | Done::ShellOpened { .. }
         | Done::TaskCreated { .. }

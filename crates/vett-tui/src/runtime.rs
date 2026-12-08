@@ -253,6 +253,10 @@ fn effect_name(effect: &Effect) -> &'static str {
             "a milestone or label lookup"
         }
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
+        Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
+        Effect::CreateMilestone { .. }
+        | Effect::RollMilestone { .. }
+        | Effect::CloseMilestone { .. } => "a milestone change",
         Effect::Suspend { .. } | Effect::Edit { .. } => "a terminal command",
         Effect::Author { .. } => "a pull request or issue call",
     }
@@ -323,6 +327,11 @@ async fn execute(
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
         | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
+        milestone @ (Effect::LoadNextVersions { .. }
+        | Effect::PlanRoll { .. }
+        | Effect::CreateMilestone { .. }
+        | Effect::RollMilestone { .. }
+        | Effect::CloseMilestone { .. }) => execute_milestone(client, milestone).await,
         Effect::ListFiles { worktree } => {
             let dir = PathBuf::from(&worktree);
             let entries = tokio::task::spawn_blocking(move || vett_launch::files::list(&dir))
@@ -955,6 +964,174 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
         other => Msg::Failed {
             what: format!("internal: {other:?}"),
             error: ErrorBody::internal("not a forge effect"),
+        },
+    }
+}
+
+/// The next patch, minor and major versions of `repo`'s milestones.
+async fn next_versions(client: &Client, repo: String) -> Msg {
+    use vett_api::{BumpDto, NextMilestoneParams};
+    let mut versions = Vec::new();
+    for (name, bump) in [
+        ("patch", BumpDto::Patch),
+        ("minor", BumpDto::Minor),
+        ("major", BumpDto::Major),
+    ] {
+        let params = NextMilestoneParams {
+            repo: repo.clone(),
+            bump,
+        };
+        match client.next_milestone(&params).await {
+            Ok(next) => versions.push((name, next.version)),
+            Err(e) => {
+                return Msg::NextVersions {
+                    repo,
+                    result: Err(e.body()),
+                };
+            }
+        }
+    }
+    Msg::NextVersions {
+        repo,
+        result: Ok(versions),
+    }
+}
+
+/// Closes `milestone`, first rolling the listed items into `roll.0` when given; refused if
+/// items appeared meanwhile, as in the CLI.
+async fn close_milestone(
+    client: &Client,
+    repo: String,
+    milestone: String,
+    roll: Option<(String, Vec<u64>)>,
+    force: bool,
+) -> Msg {
+    use vett_api::{CloseMilestoneReq, RollMilestoneReq};
+    let mut rolled = String::new();
+    if let Some((to, only)) = roll {
+        let req = RollMilestoneReq {
+            repo: repo.clone(),
+            from: milestone.clone(),
+            to: to.clone(),
+            only: Some(only),
+            dry_run: false,
+        };
+        match client.roll_milestone(&req).await {
+            Ok(r) => rolled = format!(" (moved {} to {to})", items_text(r.items.len())),
+            Err(e) => {
+                return Msg::Failed {
+                    what: format!("cannot roll {milestone} into {to}"),
+                    error: e.body(),
+                };
+            }
+        }
+    }
+    let req = CloseMilestoneReq {
+        repo,
+        milestone: milestone.clone(),
+        roll_to: None,
+        force,
+    };
+    match client.close_milestone(&req).await {
+        Ok(c) => Msg::Done(Done::MilestoneChanged(format!(
+            "closed {}{rolled}",
+            c.milestone.title
+        ))),
+        Err(e) => Msg::Failed {
+            what: format!("cannot close {milestone}{rolled}"),
+            error: e.body(),
+        },
+    }
+}
+
+fn items_text(n: usize) -> String {
+    format!("{n} item{}", if n == 1 { "" } else { "s" })
+}
+
+/// The milestone management effects of [`execute`].
+async fn execute_milestone(client: &Client, effect: Effect) -> Msg {
+    use vett_api::{CreateMilestoneReq, RollMilestoneReq};
+    match effect {
+        Effect::LoadNextVersions { repo } => next_versions(client, repo).await,
+        Effect::PlanRoll {
+            repo,
+            from,
+            to,
+            close,
+        } => {
+            let req = RollMilestoneReq {
+                repo: repo.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                only: None,
+                dry_run: true,
+            };
+            let result = client
+                .roll_milestone(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.body());
+            Msg::RollPlan {
+                repo,
+                from,
+                to,
+                close,
+                result,
+            }
+        }
+        Effect::CreateMilestone { repo, title } => {
+            let req = CreateMilestoneReq {
+                repo: repo.clone(),
+                title: title.clone(),
+                description: String::new(),
+                due_on: None,
+            };
+            match client.create_milestone(&req).await {
+                Ok(m) => Msg::Done(Done::MilestoneChanged(format!(
+                    "created {} in {}",
+                    m.title, m.repo
+                ))),
+                Err(e) => Msg::Failed {
+                    what: format!("cannot create {title} in {repo}"),
+                    error: e.body(),
+                },
+            }
+        }
+        Effect::RollMilestone {
+            repo,
+            from,
+            to,
+            only,
+        } => {
+            let req = RollMilestoneReq {
+                repo,
+                from: from.clone(),
+                to: to.clone(),
+                only: Some(only),
+                dry_run: false,
+            };
+            match client.roll_milestone(&req).await {
+                Ok(r) => Msg::Done(Done::MilestoneChanged(format!(
+                    "moved {} from {} to {}",
+                    items_text(r.items.len()),
+                    r.from.title,
+                    r.to.title
+                ))),
+                Err(e) => Msg::Failed {
+                    what: format!("cannot roll {from} into {to}"),
+                    error: e.body(),
+                },
+            }
+        }
+        Effect::CloseMilestone {
+            repo,
+            milestone,
+            roll,
+            force,
+        } => close_milestone(client, repo, milestone, roll, force).await,
+        other => Msg::Failed {
+            what: format!("internal: {other:?}"),
+            error: ErrorBody::internal("not a milestone effect"),
         },
     }
 }

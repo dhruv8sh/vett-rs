@@ -180,6 +180,8 @@ pub enum Done {
     ReviewPosted(Box<ReviewDto>),
     /// A project's remembered review guide choice was saved.
     GuideRemembered(Box<ReviewGuidesDto>),
+    /// A milestone was created, closed or rolled; the text says what happened.
+    MilestoneChanged(String),
     /// An item's milestone or labels were changed on GitHub.
     ItemUpdated(Box<ItemUpdateDto>),
     /// A claude window was opened for task `slug` in `terminal`; `warning` if the daemon
@@ -304,6 +306,19 @@ pub enum Msg {
     MilestoneChoices {
         item: ItemRef,
         result: Result<Vec<MilestoneDto>, ErrorBody>,
+    },
+    /// The answer to `Effect::LoadNextVersions`: `(bump, version)`, patch first.
+    NextVersions {
+        repo: String,
+        result: Result<Vec<(&'static str, String)>, ErrorBody>,
+    },
+    /// The answer to `Effect::PlanRoll`.
+    RollPlan {
+        repo: String,
+        from: String,
+        to: String,
+        close: bool,
+        result: Result<Box<vett_api::MilestoneRollDto>, ErrorBody>,
     },
     /// The answer to `Effect::LoadLabelChoices`: every label of the item's repo.
     LabelChoices {
