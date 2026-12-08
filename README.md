@@ -156,7 +156,8 @@ vett build wait <id>                  # follow it; exits with its outcome
 vett build rerun <id>                 # same command, place and target again
 
 # Everything else
-vett status                           # daemon status, build and review queues
+vett status                           # daemon status, build and review queues, GitHub budget
+vett gh limits                        # GitHub REST and GraphQL budgets left, reset times
 vett daemon restart                   # e.g. after installing a new vett
 vett stop                             # stop the daemon (same as `vett daemon stop`)
 vett daemon logs -f                   # follow the daemon log
@@ -308,6 +309,26 @@ wins). Change them with `vett config set` or in the TUI's settings view. Some ex
 | `cost.daily_cap_usd` | Refuse new agent runs past this daily spend |
 | `power.keep_awake` | Keep the machine awake: `while_busy` (default), `always` or `off` (Linux) |
 | `notifications.*` | Which events send desktop notifications |
+| `github.poll.task_sync_secs` | How often tasks follow their pull requests (default 300) |
+| `github.max_calls_per_hour` | vett's own cap on each GitHub budget (0: GitHub's 5,000) |
+| `github.floor_pct` | Below this percent left, background polling pauses (default 10) |
+
+## GitHub API budget
+
+vett and the agents it runs share one GitHub budget per user: 5,000 REST and 5,000 GraphQL
+points an hour. vett reads the budgets (free) and:
+
+- slows background polling 2× below half, 4× below a fifth, and pauses it below
+  `github.floor_pct` until the budget resets, keeping the rest for commands you run;
+- lists pull requests and issues over REST while GraphQL is low (or rate limited) and REST is
+  not; REST lists carry no reviews, mergeability or checks;
+- reports running out as a `rate_limited` error (exit code 7) with the reset time, never as
+  an empty list.
+
+`vett gh limits` (and `vett status`) shows both budgets; `--json` for scripts.
+
+Agents polling GitHub themselves should check `vett gh limits --json` first and treat any
+failed `gh` call as "unknown", never as "nothing open" or "done".
 
 ## Files
 

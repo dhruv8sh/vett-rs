@@ -16,6 +16,7 @@ pub mod power;
 pub mod project;
 pub mod project_sort;
 pub mod project_view;
+pub mod ratelimit;
 pub mod review;
 pub mod selection;
 pub mod services;

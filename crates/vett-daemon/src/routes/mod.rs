@@ -29,6 +29,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route(routes::HEALTH, get(system::health))
         .route(routes::STATUS, get(system::status))
+        .route(routes::GITHUB_LIMITS, get(system::github_limits))
         .route(routes::SHUTDOWN, post(system::shutdown))
         .route(
             routes::PROJECTS,

@@ -75,12 +75,14 @@ pub enum Section {
     Reviews,
     Notifications,
     Cost,
+    /// GitHub API usage.
+    Github,
     /// The terminal UI.
     Ui,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Self::Context,
         Self::Agents,
         Self::Apps,
@@ -88,6 +90,7 @@ impl Section {
         Self::Reviews,
         Self::Notifications,
         Self::Cost,
+        Self::Github,
         Self::Ui,
     ];
 
@@ -100,6 +103,7 @@ impl Section {
             Self::Reviews => "reviews",
             Self::Notifications => "notifications",
             Self::Cost => "cost",
+            Self::Github => "github",
             Self::Ui => "ui",
         }
     }
@@ -113,6 +117,7 @@ impl Section {
             Self::Reviews => "Reviews",
             Self::Notifications => "Notifications",
             Self::Cost => "Cost",
+            Self::Github => "GitHub",
             Self::Ui => "Interface",
         }
     }
@@ -616,6 +621,33 @@ pub const SETTINGS: &[SettingDef] = &[
         "Most US dollars agent calls may cost per local day (empty: no cap); past it new background calls are refused"
     ),
     def!(
+        GITHUB_TASK_SYNC_SECS,
+        Github,
+        Kind::Int {
+            min: 60,
+            max: 86_400
+        },
+        DefaultValue::Int(300),
+        "How often the daemon moves tasks along from their pull requests, in seconds (slowed as the GitHub budget runs low)"
+    ),
+    def!(
+        GITHUB_MAX_CALLS,
+        Github,
+        Kind::Int {
+            min: 0,
+            max: 1_000_000
+        },
+        DefaultValue::Int(0),
+        "Most GitHub points per hour vett plans with, per API (0: GitHub's own limit); background polling slows as it runs out (global only)"
+    ),
+    def!(
+        GITHUB_FLOOR_PCT,
+        Github,
+        Kind::Int { min: 0, max: 100 },
+        DefaultValue::Int(10),
+        "Below this percent of a GitHub budget, background polling pauses until it resets and reads go through the other API (global only)"
+    ),
+    def!(
         "ui.default_projects",
         Ui,
         Kind::Names,
@@ -624,9 +656,19 @@ pub const SETTINGS: &[SettingDef] = &[
     ),
 ];
 
+/// How often the daemon syncs tasks with their pull requests.
+pub const GITHUB_TASK_SYNC_SECS: &str = "github.poll.task_sync_secs";
+/// vett's own hourly cap on each GitHub API budget.
+pub const GITHUB_MAX_CALLS: &str = "github.max_calls_per_hour";
+/// Percent of a GitHub budget below which background polling pauses.
+pub const GITHUB_FLOOR_PCT: &str = "github.floor_pct";
+
 /// Settings only the global scope may set.
 pub fn global_only(key: &str) -> bool {
-    matches!(key, "explain.max_concurrent" | "ui.default_projects")
+    matches!(
+        key,
+        "explain.max_concurrent" | "ui.default_projects" | GITHUB_MAX_CALLS | GITHUB_FLOOR_PCT
+    )
 }
 
 /// The setting named `key`.

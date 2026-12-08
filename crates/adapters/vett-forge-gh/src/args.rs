@@ -637,3 +637,59 @@ pub fn mutation_args(mutation: &str, vars: &[(&str, &str)]) -> Vec<String> {
     }
     args
 }
+
+/// GitHub's largest REST page.
+pub const REST_PAGE: u32 = 100;
+
+/// `GET /rate_limit`: both budgets. Free: it does not count against either.
+pub fn rate_limit_args() -> Vec<String> {
+    vec!["api".into(), "rate_limit".into()]
+}
+
+fn rest_state(state: StateFilter) -> &'static str {
+    match state {
+        StateFilter::Open => "open",
+        StateFilter::Closed => "closed",
+    }
+}
+
+/// Page `page` (from 1) of a repository's pull requests over REST, newest update first:
+/// the fallback for `gh pr list` (GraphQL) while the GraphQL budget is low.
+pub fn rest_pulls_args(
+    repo: &RepoSlug,
+    state: StateFilter,
+    page: u32,
+    per_page: u32,
+) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/pulls?state={}&sort=updated&direction=desc&per_page={per_page}&page={page}",
+            repo.owner,
+            repo.name,
+            rest_state(state)
+        ),
+    ]
+}
+
+/// Page `page` (from 1) of a repository's issues over REST (pull requests included; the
+/// parser drops them), newest update first, assigned to `assignee` when given.
+pub fn rest_issues_args(
+    repo: &RepoSlug,
+    state: StateFilter,
+    assignee: Option<&str>,
+    page: u32,
+    per_page: u32,
+) -> Vec<String> {
+    let mut path = format!(
+        "repos/{}/{}/issues?state={}&sort=updated&direction=desc&per_page={per_page}&page={page}",
+        repo.owner,
+        repo.name,
+        rest_state(state)
+    );
+    if let Some(login) = assignee {
+        path.push_str("&assignee=");
+        path.push_str(login);
+    }
+    vec!["api".into(), path]
+}

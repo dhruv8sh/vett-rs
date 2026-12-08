@@ -1673,3 +1673,132 @@ mod milestone_writes {
         );
     }
 }
+
+/// `gh api rate_limit` output with `graphql` GraphQL points left (of 5000).
+fn rate_limit_json(rest: u64, graphql: u64) -> String {
+    format!(
+        r#"{{"resources":{{"core":{{"limit":5000,"remaining":{rest},"used":{},"reset":4102444800}},"graphql":{{"limit":5000,"remaining":{graphql},"used":{},"reset":4102444800}}}}}}"#,
+        5000 - rest,
+        5000 - graphql
+    )
+}
+
+const REST_PULLS: &str = r#"[
+  {"number":7,"title":"Fix it","user":{"login":"ana"},"state":"open","merged_at":null,"draft":true,
+   "html_url":"https://github.com/acme/widget/pull/7","head":{"ref":"fix"},"base":{"ref":"main"},
+   "milestone":{"title":"v1"},"labels":[{"name":"bug"}],"updated_at":"2026-12-01T10:00:00Z",
+   "requested_reviewers":[{"login":"bo"}],"requested_teams":[{"slug":"core","name":"Core"}]},
+  {"number":6,"title":"Old","user":null,"state":"closed","merged_at":"2026-11-01T10:00:00Z","draft":false,
+   "html_url":"https://github.com/acme/widget/pull/6","head":{"ref":"old"},"base":{"ref":"main"},
+   "milestone":null,"labels":[],"updated_at":"2026-11-01T10:00:00Z"}
+]"#;
+
+/// A fake `gh` that answers `api rate_limit` with `limits`, `api repos/...` with `rest`
+/// (recording the path), and fails every other (GraphQL) command with `graphql_err`.
+fn budget_gh(dir: &Path, limits: &str, rest: &str, graphql_err: &str) -> PathBuf {
+    let limits_file = dir.join("limits.json");
+    let rest_file = dir.join("rest.json");
+    std::fs::write(&limits_file, limits).unwrap();
+    std::fs::write(&rest_file, rest).unwrap();
+    let calls = dir.join("calls");
+    fake_gh(
+        dir,
+        &format!(
+            "echo \"$*\" >> '{calls}'\n\
+             if [ \"$1 $2\" = 'api rate_limit' ]; then cat '{limits}'; exit 0; fi\n\
+             if [ \"$1\" = api ]; then cat '{rest}'; exit 0; fi\n\
+             echo '{graphql_err}' >&2; exit 1",
+            calls = calls.display(),
+            limits = limits_file.display(),
+            rest = rest_file.display(),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn low_graphql_budget_lists_prs_over_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = budget_gh(
+        dir.path(),
+        &rate_limit_json(4000, 10),
+        REST_PULLS,
+        "should not be called",
+    );
+    let prs = GhForge::new(gh)
+        .list_prs(&repo(), &q(StateFilter::Open, false))
+        .await
+        .unwrap();
+    assert_eq!(prs.len(), 2);
+    assert_eq!(prs[0].number, 7);
+    assert!(prs[0].is_draft);
+    assert_eq!(prs[0].head_ref, "fix");
+    assert_eq!(prs[0].reviews.requested, ["bo", "core"]);
+    assert_eq!(prs[1].state, ItemState::Merged);
+    assert_eq!(prs[1].author, "ghost");
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(!calls.contains("pr list"), "{calls}");
+    assert!(
+        calls.contains("api repos/acme/widget/pulls?state=open&sort=updated"),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn graphql_rate_limit_error_falls_back_to_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    // The reading still shows budget left (stale), but GraphQL answers rate limited.
+    let gh = budget_gh(
+        dir.path(),
+        &rate_limit_json(4000, 4000),
+        r#"[{"number":3,"title":"Bug","user":{"login":"ana"},"assignees":[],"state":"open",
+            "labels":[],"milestone":null,"html_url":"https://github.com/acme/widget/issues/3",
+            "updated_at":"2026-12-01T10:00:00Z"},
+           {"number":4,"title":"A PR","user":{"login":"ana"},"assignees":[],"state":"open",
+            "labels":[],"milestone":null,"html_url":"https://github.com/acme/widget/pull/4",
+            "updated_at":"2026-12-01T10:00:00Z","pull_request":{}}]"#,
+        "GraphQL: API rate limit exceeded for user ID 1.",
+    );
+    let issues = GhForge::new(gh)
+        .list_issues(&repo(), &q(StateFilter::Open, false))
+        .await
+        .unwrap();
+    assert_eq!(issues.len(), 1, "pull requests are dropped");
+    assert_eq!(issues[0].number, 3);
+}
+
+#[tokio::test]
+async fn both_budgets_out_is_a_rate_limit_error_never_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(
+        dir.path(),
+        &format!(
+            "if [ \"$1 $2\" = 'api rate_limit' ]; then echo '{}'; exit 0; fi\n\
+             if [ \"$1\" = api ]; then echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1; fi\n\
+             echo 'GraphQL: API rate limit exceeded for user ID 1.' >&2; exit 1",
+            rate_limit_json(0, 0)
+        ),
+    );
+    let forge = GhForge::new(gh);
+    let err = forge
+        .list_prs(&repo(), &q(StateFilter::Open, false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::RateLimited);
+    let hint = err.hint.unwrap();
+    assert!(hint.contains("resets at 2100-01-01T00:00:00Z"), "{hint}");
+    let limits = forge.rate_limits(false).await.unwrap();
+    assert_eq!(limits.graphql.remaining, 0);
+    assert_eq!(limits.rest.limit, 5000);
+}
+
+#[test]
+fn classifies_rate_limits_by_api() {
+    let graphql = classify_failure("GraphQL: API rate limit exceeded for user ID 1.");
+    assert_eq!(graphql.kind, PortErrorKind::RateLimited);
+    assert!(graphql.message.contains("GraphQL"));
+    let rest = classify_failure("gh: API rate limit exceeded for user ID 1. (HTTP 403)");
+    assert!(rest.message.contains("REST"));
+    let secondary = classify_failure("You have exceeded a secondary rate limit.");
+    assert_eq!(secondary.kind, PortErrorKind::RateLimited);
+    assert!(secondary.message.contains("secondary"));
+}
