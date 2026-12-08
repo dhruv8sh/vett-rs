@@ -382,6 +382,41 @@ pub fn parse_review_url(json: &str) -> Result<String, PortError> {
 }
 
 #[derive(Deserialize)]
+struct GhListedReview {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    html_url: String,
+}
+
+/// Output of [`crate::args::list_reviews_args`]: the URL of the first review by `login` on
+/// `commit_id` whose body is `body` (line endings and surrounding blanks ignored).
+pub fn parse_found_review(
+    out: &str,
+    login: &str,
+    commit_id: &str,
+    body: &str,
+) -> Result<Option<String>, PortError> {
+    let norm = |s: &str| s.replace("\r\n", "\n").trim().to_string();
+    let want = norm(body);
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let r: GhListedReview = decode(line)?;
+        if r.login
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(login))
+            && r.commit_id.as_deref() == Some(commit_id)
+            && norm(r.body.as_deref().unwrap_or("")) == want
+        {
+            return Ok(Some(r.html_url));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
 struct GhMilestone {
     number: u64,
     title: String,
@@ -1807,4 +1842,33 @@ pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usi
         })
         .collect();
     Ok((issues, count))
+}
+
+#[cfg(test)]
+mod found_review_tests {
+    use super::parse_found_review;
+
+    #[test]
+    fn finds_only_the_users_review_on_that_commit_with_that_body() {
+        let out = concat!(
+            r#"{"login":"other","commit_id":"abc","body":"Two problems.","html_url":"u1"}"#,
+            "\n",
+            r#"{"login":"me","commit_id":"old","body":"Two problems.","html_url":"u2"}"#,
+            "\n",
+            r#"{"login":null,"commit_id":"abc","body":"Two problems.","html_url":"u3"}"#,
+            "\n",
+            r#"{"login":"Me","commit_id":"abc","body":"Two problems.\r\n","html_url":"u4"}"#,
+            "\n",
+        );
+        assert_eq!(
+            parse_found_review(out, "me", "abc", "Two problems.").unwrap(),
+            Some("u4".to_string())
+        );
+        assert_eq!(
+            parse_found_review(out, "me", "abc", "Other.").unwrap(),
+            None
+        );
+        assert_eq!(parse_found_review("", "me", "abc", "x").unwrap(), None);
+        assert!(parse_found_review("not json", "me", "abc", "x").is_err());
+    }
 }

@@ -405,6 +405,18 @@ impl Forge for GhForge {
         Ok(url)
     }
 
+    async fn find_review(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        commit_id: &str,
+        body: &str,
+    ) -> Result<Option<String>, PortError> {
+        let login = self.current_user().await?;
+        let out = self.gh_read(args::list_reviews_args(repo, number)).await?;
+        parse::parse_found_review(&out, &login, commit_id, body)
+    }
+
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
         let json = self.gh(args::issue_args(repo, number)).await?;
         parse::parse_issue(repo, &json)

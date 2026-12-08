@@ -110,6 +110,21 @@ pub fn post_review_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// Every review of a pull request, one compact JSON object per line with the fields
+/// [`crate::parse::parse_found_review`] needs.
+pub fn list_reviews_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/pulls/{number}/reviews?per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--jq".into(),
+        ".[] | {login: .user.login, commit_id, body, html_url}".into(),
+    ]
+}
+
 /// The JSON request body of GitHub's "create a review" endpoint.
 pub fn post_review_body(review: &PostReview) -> String {
     serde_json::json!({
