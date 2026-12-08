@@ -16,6 +16,7 @@
 mod advise;
 mod author;
 mod diff;
+mod reap;
 mod split;
 
 pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
@@ -1018,6 +1019,8 @@ impl ClaudeReviewAgent {
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
         let guard = GroupGuard(pgid);
+        // Lets the next daemon stop it if this one dies while it runs.
+        let record = pgid.and_then(|p| reap::Record::new(&spec.log, p));
         let mut reader = tokio::spawn(read_capped(child.stdout.take(), pgid));
         let log_path = spec.log.clone();
         let max_comments = spec.max_comments;
@@ -1028,6 +1031,7 @@ impl ClaudeReviewAgent {
         let done = async move {
             // Capture the whole guard (not just its field) so it drops with this future.
             let mut guard = guard;
+            let _record = record;
             // The handoff lives as long as claude may read it.
             let _handoff = handoff;
             let outcome = tokio::select! {
@@ -1087,6 +1091,13 @@ fn sum_usage(
 
 #[async_trait]
 impl ReviewAgent for ClaudeReviewAgent {
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        let log = log.to_path_buf();
+        tokio::task::spawn_blocking(move || reap::reap(&log))
+            .await
+            .map_err(|e| PortError::internal(format!("cannot stop leftover agents: {e}")))
+    }
+
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
         if !spec.cwd.is_dir() {
             return Err(PortError::new(
