@@ -5,10 +5,10 @@ use std::io::IsTerminal;
 
 use clap::{Args, Subcommand, ValueEnum};
 use vett_api::{
-    BumpDto, CloseMilestoneReq, CreateMilestoneReq, EditMilestoneReq, ErrorBody, ErrorCode,
-    ForgeItemDto, ForgeMetaParams, ItemKindDto, ItemStateDto, MilestoneDetailDto, MilestoneDto,
-    MilestoneRefReq, MilestoneRollDto, MilestoneStateDto, NextMilestoneParams, ReleaseNotesDto,
-    ReleaseNotesReq, RollMilestoneReq, ScopeParam,
+    BumpDto, CloseMilestoneReq, CreateMilestoneReq, DraftReleaseReq, EditMilestoneReq, ErrorBody,
+    ErrorCode, ForgeItemDto, ForgeMetaParams, ItemKindDto, ItemStateDto, MilestoneDetailDto,
+    MilestoneDto, MilestoneRefReq, MilestoneRollDto, MilestoneStateDto, NextMilestoneParams,
+    ReleaseNotesDto, ReleaseNotesReq, RollMilestoneReq, ScopeParam,
 };
 
 use super::CmdResult;
@@ -41,7 +41,8 @@ pub enum MilestoneCommand {
     /// Move the open issues and pull requests of one milestone to another
     Roll(RollArgs),
     /// Draft release notes from the closed issues and merged pull requests (agent); edit
-    /// them, then print them or write them to a file. Nothing is posted
+    /// them, then print them or write them to a file; --release also makes a draft GitHub
+    /// release of them (asks first)
     Notes(NotesArgs),
 }
 
@@ -173,6 +174,10 @@ pub struct NotesArgs {
     /// Effort level (default: the project's `agent.pr_issue.effort`)
     #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(crate::cli::EFFORTS))]
     pub effort: Option<String>,
+    /// Also create a *draft* GitHub release tagged with the milestone's title, with the
+    /// edited notes (asks first; nothing is published)
+    #[arg(long)]
+    pub release: bool,
     /// Do not open the editor or ask: take the draft as written
     #[arg(long, short)]
     pub yes: bool,
@@ -477,7 +482,8 @@ async fn roll_confirmed(
 }
 
 /// The agent drafts; on a terminal (without --yes) the draft opens in the editor; then the
-/// notes are printed, or written to --output once confirmed. Nothing goes to the forge.
+/// notes are printed, or written to --output once confirmed. With --release (once
+/// confirmed) they also become a draft release; otherwise nothing goes to the forge.
 async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
     // The editor needs the terminal: stdout too, unless the notes go to a file.
     let edit = !a.yes
@@ -488,8 +494,8 @@ async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
     let draft = ctx
         .client
         .release_notes(&ReleaseNotesReq {
-            repo: r.repo,
-            milestone: r.milestone,
+            repo: r.repo.clone(),
+            milestone: r.milestone.clone(),
             agent: a.agent,
             model: a.model,
             effort: a.effort,
@@ -502,6 +508,39 @@ async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
         (draft.title.clone(), draft.body.clone())
     };
     let text = super::author::to_file(&title, &body);
+    // Ask before anything is written, so a refusal leaves no half-done state.
+    let release = if a.release {
+        if !a.yes {
+            eprintln!("{}", text.trim_end());
+        }
+        let question = format!(
+            "Create a draft GitHub release {} of {} with these notes?",
+            draft.milestone, draft.repo
+        );
+        if !approved(a.yes, &question)? {
+            return Err(ErrorBody::new(
+                ErrorCode::Usage,
+                "cancelled; no release was made",
+            ));
+        }
+        Some(
+            ctx.client
+                .draft_release(&DraftReleaseReq {
+                    repo: r.repo,
+                    milestone: r.milestone,
+                    name: title.clone(),
+                    body: body.clone(),
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(rel) = &release
+        && !ctx.json
+    {
+        eprintln!("Created draft release {}: {}", rel.tag, rel.url);
+    }
     match &a.output {
         Some(path) => {
             if path.exists() && !approved(a.yes, &format!("Replace {}?", path.display()))? {
@@ -520,6 +559,7 @@ async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
                 output::print_json(&ReleaseNotesDto {
                     title,
                     body,
+                    release,
                     ..draft
                 });
             } else {
@@ -535,6 +575,7 @@ async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
         None if ctx.json => output::print_json(&ReleaseNotesDto {
             title,
             body,
+            release,
             ..draft
         }),
         None => out!("{}", text.trim_end()),

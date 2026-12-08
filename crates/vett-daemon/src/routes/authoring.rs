@@ -270,6 +270,7 @@ pub async fn release_notes(
         body: draft.body,
         issues,
         pull_requests,
+        release: None,
     }))
 }
 

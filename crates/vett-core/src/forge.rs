@@ -186,6 +186,23 @@ impl Milestone {
     }
 }
 
+/// A draft release to create: tag `tag` (made when the release is published), named
+/// `name`, with notes `body`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRelease {
+    pub tag: String,
+    pub name: String,
+    pub body: String,
+}
+
+/// A created (draft) release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub tag: String,
+    pub url: String,
+    pub draft: bool,
+}
+
 /// A milestone to create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMilestone {

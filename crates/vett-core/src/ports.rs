@@ -189,6 +189,20 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<Vec<ForgeItem>, PortError>;
+    /// The pull requests (any state; merged ones `Merged`) assigned to milestone `number`
+    /// of `repo` directly.
+    async fn milestone_pull_requests(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError>;
+    /// Creates a *draft* release of `repo` (not published: nobody is notified and the tag
+    /// is not made until someone publishes it).
+    async fn create_draft_release(
+        &self,
+        repo: &RepoSlug,
+        release: &crate::forge::NewRelease,
+    ) -> Result<crate::forge::Release, PortError>;
     /// The pull requests linked to (closing) each issue of milestone `number` of `repo`,
     /// fetched in one go: issue number to its PRs. Issues without any may be absent.
     async fn milestone_linked_prs(

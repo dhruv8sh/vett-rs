@@ -153,4 +153,27 @@ pub struct ReleaseNotesDto {
     /// The closed issues and merged pull requests the notes were written from.
     pub issues: Vec<u64>,
     pub pull_requests: Vec<u64>,
+    /// The draft release made from the notes (`vett milestone notes --release`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseDto>,
+}
+
+/// Request of `POST /v1/forge/milestones/release`: create a *draft* release of the
+/// milestone (tagged with its title) with these notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftReleaseReq {
+    pub repo: String,
+    pub milestone: String,
+    /// The release's name (default: the milestone's title).
+    #[serde(default)]
+    pub name: String,
+    pub body: String,
+}
+
+/// Response of `POST /v1/forge/milestones/release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseDto {
+    pub tag: String,
+    pub url: String,
+    pub draft: bool,
 }

@@ -31,6 +31,7 @@ pub fn routes() -> Router<AppState> {
         .route(routes::FORGE_MILESTONE_DELETE, post(delete))
         .route(routes::FORGE_MILESTONE_NEXT, get(next))
         .route(routes::FORGE_MILESTONE_ROLL, post(roll_items))
+        .route(routes::FORGE_MILESTONE_RELEASE, post(draft_release))
         .route(
             routes::FORGE_MILESTONE_NOTES,
             post(super::authoring::release_notes),
@@ -156,6 +157,22 @@ pub async fn delete(
         .delete(&repo(&req.repo)?, &req.milestone)
         .await?;
     Ok(Json(convert::milestone(m)))
+}
+
+/// `POST /v1/forge/milestones/release`: a draft release of the milestone with the notes.
+pub async fn draft_release(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<vett_api::DraftReleaseReq>,
+) -> Result<Json<vett_api::ReleaseDto>, ApiError> {
+    let r = s
+        .milestones
+        .draft_release(&repo(&req.repo)?, &req.milestone, &req.name, &req.body)
+        .await?;
+    Ok(Json(vett_api::ReleaseDto {
+        tag: r.tag,
+        url: r.url,
+        draft: r.draft,
+    }))
 }
 
 /// `GET /v1/forge/milestones/next?repo=&bump=`.

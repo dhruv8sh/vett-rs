@@ -536,8 +536,8 @@ mod milestones_and_labels {
         project_items_query, set_milestone_args, set_pr_draft_args,
     };
     use vett_forge_gh::parse::{
-        parse_issue, parse_labels, parse_linked_prs, parse_milestone_items, parse_milestones,
-        parse_project_items,
+        parse_issue, parse_labels, parse_linked_prs, parse_milestone_items,
+        parse_milestone_pull_requests, parse_milestones, parse_project_items, parse_release,
     };
 
     use super::*;
@@ -783,6 +783,54 @@ mod milestones_and_labels {
         assert_eq!(items[1].state, ItemState::Closed);
         assert_eq!(items[1].author, "ghost");
         assert_eq!(items[1].url, "https://github.com/acme/widget/issues/43");
+    }
+
+    #[test]
+    fn parses_the_milestone_pull_requests_merged_or_not() {
+        let prs = parse_milestone_pull_requests(&repo(), &read("milestone_items.json")).unwrap();
+        let got: Vec<(u64, ItemKind, ItemState)> =
+            prs.iter().map(|p| (p.number, p.kind, p.state)).collect();
+        assert_eq!(
+            got,
+            [
+                (41, ItemKind::Pr, ItemState::Merged),
+                (42, ItemKind::Pr, ItemState::Closed)
+            ]
+        );
+    }
+
+    #[test]
+    fn draft_releases_post_a_draft() {
+        assert_eq!(
+            vett_forge_gh::args::release_create_args(&repo()),
+            [
+                "api",
+                "repos/acme/widget/releases",
+                "--method",
+                "POST",
+                "--input",
+                "-"
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&vett_forge_gh::args::new_release_body(
+            &vett_core::forge::NewRelease {
+                tag: "v1.0.0".into(),
+                name: "Widget 1.0".into(),
+                body: "notes".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"tag_name": "v1.0.0", "name": "Widget 1.0", "body": "notes", "draft": true})
+        );
+        let r = parse_release(
+            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/acme/widget/releases/tag/untagged-1","draft":true}"#,
+        )
+        .unwrap();
+        assert_eq!(r.tag, "v1.0.0");
+        assert!(r.draft);
+        assert!(r.url.ends_with("untagged-1"));
     }
 
     #[test]

@@ -432,3 +432,54 @@ async fn delete_removes_the_milestone() {
     assert_eq!(gone.number, 1);
     assert_eq!(w.forge.milestones(), []);
 }
+
+#[tokio::test]
+async fn the_release_brief_keeps_prs_assigned_to_the_milestone_directly() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 1, "v0.4.0"));
+    w.forge
+        .add_item(item_in(ItemKind::Issue, 10, "v0.4.0", false));
+    let mut merged = item_in(ItemKind::Pr, 11, "v0.4.0", false);
+    merged.state = ItemState::Merged;
+    w.forge.add_item(merged);
+    // Closed without merging, and still open: neither is in the notes.
+    w.forge.add_item(item_in(ItemKind::Pr, 12, "v0.4.0", false));
+    w.forge.add_item(item_in(ItemKind::Pr, 13, "v0.4.0", true));
+    let (_, brief) = w.service.release_brief(&repo(), "v0.4.0").await.unwrap();
+    let issues: Vec<u64> = brief.issues.iter().map(|i| i.number).collect();
+    let prs: Vec<u64> = brief.pull_requests.iter().map(|p| p.number).collect();
+    assert_eq!(issues, [10]);
+    assert_eq!(prs, [11]);
+}
+
+#[tokio::test]
+async fn a_draft_release_is_tagged_with_the_milestone_title() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 1, "v0.4.0"));
+    let made = w
+        .service
+        .draft_release(&repo(), "1", "  ", "## Fixes\n- a\n")
+        .await
+        .unwrap();
+    assert_eq!(made.tag, "v0.4.0");
+    assert!(made.draft);
+    let releases = w.forge.releases();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].0, repo());
+    assert_eq!(releases[0].1.tag, "v0.4.0");
+    assert_eq!(releases[0].1.name, "v0.4.0");
+    assert_eq!(releases[0].1.body, "## Fixes\n- a\n");
+}
+
+#[tokio::test]
+async fn empty_notes_make_no_release() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 1, "v0.4.0"));
+    let err = w
+        .service
+        .draft_release(&repo(), "v0.4.0", "v0.4.0", " \n")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid { .. }), "{err:?}");
+    assert_eq!(w.forge.releases(), []);
+}

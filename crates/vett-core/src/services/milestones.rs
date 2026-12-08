@@ -7,7 +7,9 @@ use serde_json::json;
 
 use crate::error::{CoreError, CoreResult};
 use crate::event::{EventKind, NewEvent};
-use crate::forge::{ForgeItem, ItemState, Milestone, MilestoneEdit, MilestoneState, NewMilestone};
+use crate::forge::{
+    ForgeItem, ItemKind, ItemState, Milestone, MilestoneEdit, MilestoneState, NewMilestone,
+};
 use crate::milestone::{Bump, Version, is_high_priority};
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
@@ -106,7 +108,9 @@ impl MilestoneService {
     ) -> CoreResult<(Project, crate::authoring::ReleaseBrief)> {
         let project = self.project_of(repo).await?;
         let milestone = self.find_in(repo, selector).await?;
-        let items = self.forge.milestone_items(repo, milestone.number).await?;
+        // Pull requests assigned to the milestone directly count too, not only those
+        // closing its issues; the brief keeps each once.
+        let items = self.all_items(&milestone).await?;
         let linked = self
             .forge
             .milestone_linked_prs(repo, milestone.number)
@@ -211,6 +215,33 @@ impl MilestoneService {
             .await
     }
 
+    /// Creates a *draft* release of the milestone: tagged with its title (the version),
+    /// named `name`, with notes `body`. `Invalid` for empty notes.
+    pub async fn draft_release(
+        &self,
+        repo: &RepoSlug,
+        selector: &str,
+        name: &str,
+        body: &str,
+    ) -> CoreResult<crate::forge::Release> {
+        if body.trim().is_empty() {
+            return Err(invalid("the release notes are empty"));
+        }
+        self.project_of(repo).await?;
+        let milestone = self.find_in(repo, selector).await?;
+        let name = if name.trim().is_empty() {
+            milestone.title.clone()
+        } else {
+            name.trim().to_string()
+        };
+        let release = crate::forge::NewRelease {
+            tag: milestone.title.clone(),
+            name,
+            body: body.to_string(),
+        };
+        Ok(self.forge.create_draft_release(repo, &release).await?)
+    }
+
     /// Deletes a milestone; its items are left in none. Returns it as it was.
     pub async fn delete(&self, repo: &RepoSlug, selector: &str) -> CoreResult<Milestone> {
         let milestone = self.find(repo, selector).await?;
@@ -310,12 +341,19 @@ impl MilestoneService {
         Ok(self.forge.update_milestone(repo, number, &edit).await?)
     }
 
+    /// Every issue and pull request of `milestone` (any state).
+    async fn all_items(&self, milestone: &Milestone) -> CoreResult<Vec<ForgeItem>> {
+        let (repo, number) = (&milestone.repo, milestone.number);
+        let mut items = self.forge.milestone_items(repo, number).await?;
+        items.retain(|i| i.kind == ItemKind::Issue);
+        let prs = self.forge.milestone_pull_requests(repo, number).await?;
+        items.extend(prs.into_iter().filter(|p| p.kind == ItemKind::Pr));
+        Ok(items)
+    }
+
     /// Open issues and pull requests of `milestone`: issues first, then by number.
     async fn open_items(&self, milestone: &Milestone) -> CoreResult<Vec<ForgeItem>> {
-        let mut items = self
-            .forge
-            .milestone_items(&milestone.repo, milestone.number)
-            .await?;
+        let mut items = self.all_items(milestone).await?;
         items.retain(|i| i.state == ItemState::Open);
         items.sort_by_key(|i| (i.kind.as_str() != "issue", i.number));
         Ok(items)
