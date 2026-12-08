@@ -127,9 +127,9 @@ vett task new --from-issue 42 --launch  # named after issue #42; its PR closes i
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review
-vett task status fix-login blocked    # set a status by hand
-vett task sync                        # open PR → in_review, merged → done (the daemon does it every 5 min)
-vett task prune                       # remove worktrees abandoned tasks left behind
+vett task status fix-login blocked    # set a status by hand (an abandoned task can still be marked done)
+vett task sync                        # open PR → in_review, merged PR or branch merged without one → done (the daemon does it every 5 min)
+vett task prune                       # remove worktrees abandoned tasks left behind (--done: done tasks' too)
 
 # Pull requests and issues
 vett pr ready 123                     # or `vett pr draft 123`

@@ -633,6 +633,38 @@ impl Vcs for GitVcs {
         }
     }
 
+    async fn merged_since(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        base: &str,
+        branch: &str,
+        since: vett_core::Timestamp,
+    ) -> Result<bool, PortError> {
+        let Some(base_ref) = self.tracking_or_local(root, repo, base).await? else {
+            return Ok(false);
+        };
+        check_branch_name(self, root, branch).await?;
+        let branch_ref = format!("refs/heads/{branch}");
+        if !self.resolves(root, &branch_ref).await? {
+            return Ok(false);
+        }
+        let time = self
+            .git(root, &["log", "-1", "--format=%ct", &branch_ref])
+            .await?;
+        let committed: i64 = time.stdout.trim().parse().unwrap_or(i64::MIN);
+        if committed < since.as_second() {
+            return Ok(false);
+        }
+        let ancestor = self
+            .git(
+                root,
+                &["merge-base", "--is-ancestor", &branch_ref, &base_ref],
+            )
+            .await?;
+        Ok(ancestor.success())
+    }
+
     async fn compare(
         &self,
         root: &Path,

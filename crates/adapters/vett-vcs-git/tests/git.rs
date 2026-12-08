@@ -993,3 +993,43 @@ async fn unpushed_commits_counts_what_no_remote_has() {
     git(&root, &["push", "-q", "origin", "local-only"]);
     assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn merged_since_needs_new_commits_contained_in_the_base() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let past = vett_core::Timestamp::UNIX_EPOCH;
+    let future: vett_core::Timestamp = "2999-01-01T00:00:00Z".parse().unwrap();
+    git(&root, &["checkout", "-q", "-b", "vett/fix"]);
+    commit_file(&root, "fix.txt", "f\n", "Fix");
+    // Not in main yet.
+    assert!(
+        !vcs.merged_since(&root, &widget(), "main", "vett/fix", past)
+            .await
+            .unwrap()
+    );
+    git(&root, &["checkout", "-q", "main"]);
+    git(&root, &["merge", "-q", "--ff-only", "vett/fix"]);
+    assert!(
+        vcs.merged_since(&root, &widget(), "main", "vett/fix", past)
+            .await
+            .unwrap()
+    );
+    // Its tip predates the task: nothing was committed for it.
+    assert!(
+        !vcs.merged_since(&root, &widget(), "main", "vett/fix", future)
+            .await
+            .unwrap()
+    );
+    // A missing branch or base is never merged.
+    assert!(
+        !vcs.merged_since(&root, &widget(), "main", "vett/nope", past)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !vcs.merged_since(&root, &widget(), "nope", "vett/fix", past)
+            .await
+            .unwrap()
+    );
+}

@@ -48,13 +48,9 @@ async fn sync(ctx: &Ctx, project: Option<String>) -> CmdResult {
         out!("No task moved.");
     } else {
         for m in &sync.moved {
-            out!(
-                "{}: {} → {} (#{})",
-                m.task.slug,
-                m.from,
-                m.task.status,
-                m.pr
-            );
+            let why =
+                m.pr.map_or_else(|| "branch merged".to_string(), |n| format!("#{n}"));
+            out!("{}: {} → {} ({why})", m.task.slug, m.from, m.task.status);
         }
     }
     Ok(())
@@ -157,9 +153,10 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
         }
         TaskCommand::Prune {
             project,
+            done,
             force,
             dry_run,
-        } => prune(ctx, project, force, dry_run).await?,
+        } => prune(ctx, project, done, force, dry_run).await?,
         TaskCommand::Abandon {
             task,
             project,
@@ -215,18 +212,24 @@ struct Pruned {
     error: Option<ErrorBody>,
 }
 
-/// Removes the worktree of every abandoned task that still has one. A worktree with local
-/// changes is kept unless `force`; the others are still removed.
-async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -> CmdResult {
+/// Removes the worktree of every abandoned task (and done task, with `done`) that still has
+/// one. A worktree with local changes is kept unless `force`; the others are still removed.
+async fn prune(
+    ctx: &Ctx,
+    project: Option<String>,
+    done: bool,
+    force: bool,
+    dry_run: bool,
+) -> CmdResult {
     let tasks: Vec<TaskDto> = ctx
         .client
         .get_query(routes::TASKS, &TaskQuery { project })
         .await?;
     let mut results = Vec::new();
-    for task in tasks
-        .into_iter()
-        .filter(|t| t.status == "abandoned" && std::path::Path::new(&t.worktree).exists())
-    {
+    for task in tasks.into_iter().filter(|t| {
+        (t.status == "abandoned" || (done && t.status == "done"))
+            && std::path::Path::new(&t.worktree).exists()
+    }) {
         let mut result = Pruned {
             task: task.slug.clone(),
             project: task.project.clone(),
@@ -266,7 +269,11 @@ async fn prune(ctx: &Ctx, project: Option<String>, force: bool, dry_run: bool) -
     if ctx.json {
         output::print_json(&serde_json::json!({ "results": results }));
     } else if results.is_empty() {
-        out!("No abandoned task has a worktree left.");
+        if done {
+            out!("No abandoned or done task has a worktree left.");
+        } else {
+            out!("No abandoned task has a worktree left.");
+        }
     } else {
         for r in &results {
             match r.outcome {
