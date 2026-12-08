@@ -1550,7 +1550,13 @@ fn task_new_launch_and_terminal_errors() {
     let record = fake_terminal(&env);
     let (code, launched) = env.json(&["task", "new", "Quick fix", "--launch", "-p", "go", "--yes"]);
     assert_eq!(code, 0, "{launched}");
-    assert_eq!(launched["task"], "quick-fix");
+    // One document: the created task, with the launch result under `launch`.
+    assert_eq!(launched["slug"], "quick-fix");
+    assert!(launched["branch"].is_string(), "{launched}");
+    assert!(launched["base"].is_string(), "{launched}");
+    assert_eq!(launched["launch"]["task"], "quick-fix");
+    assert!(launched["launch"]["pid"].is_u64(), "{launched}");
+    assert_eq!(launched["launch"]["worktree"], launched["worktree"]);
     let argv = recorded_argv(&record);
     assert_eq!(argv.last().unwrap(), "go");
     assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["claude", "--"]);
@@ -1677,7 +1683,9 @@ fn task_new_base_auto_works_with_launch() {
         "go",
     ]);
     assert_eq!(code, 0, "{launched}");
-    assert_eq!(launched["task"], "fix-login");
+    assert_eq!(launched["slug"], "fix-login");
+    assert_eq!(launched["base"], "release");
+    assert_eq!(launched["launch"]["task"], "fix-login");
     assert_eq!(launched["suggested_base"]["base"], "release");
     let (_, task) = env.json(&["task", "show", "fix-login"]);
     assert_eq!(task["base"], "release");
