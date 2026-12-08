@@ -1825,6 +1825,7 @@ impl ReviewStore for MemStore {
                 stored.head_sha.clone_from(&run.head_sha);
                 stored.cost_micros = run.cost_micros;
                 stored.too_large = run.too_large;
+                stored.interruptions = run.interruptions;
                 Ok(true)
             }
             None => Ok(false),
@@ -1887,12 +1888,19 @@ pub struct FakeReviewAgent {
     held: AtomicU64,
     /// What each run reports it cost.
     usage: Mutex<Option<vett_core::cost::AgentUsage>>,
+    /// The logs `reap` was asked about, in order.
+    reaped: Mutex<Vec<PathBuf>>,
 }
 
 impl FakeReviewAgent {
     /// Specs in start order (failed starts are not recorded).
     pub fn started(&self) -> Vec<ReviewSpec> {
         self.started.lock().unwrap().clone()
+    }
+
+    /// The logs whose leftover agents `reap` was asked to stop, in order.
+    pub fn reaped(&self) -> Vec<PathBuf> {
+        self.reaped.lock().unwrap().clone()
     }
 
     /// `pr_url`s of the reviews still running.
@@ -1962,6 +1970,11 @@ impl FakeReviewAgent {
 
 #[async_trait]
 impl ReviewAgent for FakeReviewAgent {
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        self.reaped.lock().unwrap().push(log.to_path_buf());
+        Ok(0)
+    }
+
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
         let gate = self.gate.lock().unwrap().take();
         if let Some(gate) = gate {

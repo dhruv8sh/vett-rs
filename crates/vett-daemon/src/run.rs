@@ -166,9 +166,14 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
             "cancelled builds left over by the previous daemon"
         );
     }
-    let failed = state.start_reviews().await?;
-    if failed > 0 {
-        tracing::info!(failed, "failed reviews left running by the previous daemon");
+    let recovered = state.start_reviews().await?;
+    if recovered != Default::default() {
+        tracing::info!(
+            requeued = recovered.requeued,
+            failed = recovered.failed,
+            agents_stopped = recovered.agents_stopped,
+            "recovered reviews left running by the previous daemon"
+        );
     }
     state.start_keep_awake();
     state.start_notifications();

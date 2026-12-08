@@ -43,6 +43,33 @@ pub struct StatusDto {
     /// Each configured `[remote.NAME]` build host, by name.
     #[serde(default)]
     pub remotes: Vec<RemoteStatusDto>,
+    /// What this daemon recovered at startup from a previous one that died.
+    #[serde(default)]
+    pub recovered: RecoveredDto,
+}
+
+/// Work a previous daemon left running, and what this one did with it when it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredDto {
+    /// Interrupted reviews queued again: they draft again, and never post on their own.
+    #[serde(default)]
+    pub reviews_requeued: usize,
+    /// Interrupted reviews failed: restarts interrupted them too often.
+    #[serde(default)]
+    pub reviews_failed: usize,
+    /// Interrupted builds, cancelled (a build is not run twice on its own).
+    #[serde(default)]
+    pub builds_cancelled: usize,
+    /// Agent processes the previous daemon left running, stopped.
+    #[serde(default)]
+    pub agents_stopped: usize,
+}
+
+impl RecoveredDto {
+    /// Whether there was anything to recover.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 /// A remote build host's load.
@@ -912,6 +939,9 @@ pub struct ReviewDto {
     /// with that many to review it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_large: Option<TooLargeDto>,
+    /// How many times a daemon restart interrupted it while it ran (it was queued again).
+    #[serde(default)]
+    pub interruptions: u32,
 }
 
 /// A review guide given to a review run (its content stays in the daemon).

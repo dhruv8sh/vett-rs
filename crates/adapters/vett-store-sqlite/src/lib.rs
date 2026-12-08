@@ -212,6 +212,10 @@ DROP TABLE guide_move;
 ALTER TABLE reviews ADD COLUMN agents INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE reviews ADD COLUMN too_large TEXT;
 ",
+    // How many times a daemon restart interrupted a running review (it was queued again).
+    r"
+ALTER TABLE reviews ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 const PROJECT_COLUMNS: &str = "id, name, root, owner, repo, default_branch, registered_at";
@@ -947,7 +951,8 @@ impl BuildStore for SqliteStore {
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
                               finished_at, posted_at, guide_path, guide_content, model, \
-                              priority, cost_micros, force_over_cap, agents, too_large";
+                              priority, cost_micros, force_over_cap, agents, too_large, \
+                              interruptions";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -975,6 +980,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let force_over_cap: bool = row.get(22)?;
     let agents: i64 = row.get(23)?;
     let too_large: Option<String> = row.get(24)?;
+    let interruptions: i64 = row.get(25)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -1014,6 +1020,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
             too_large: too_large
                 .map(|t| serde_json::from_str::<TooLarge>(&t).map_err(corrupt))
                 .transpose()?,
+            interruptions: u32::try_from(interruptions).map_err(corrupt)?,
         })
     })())
 }
@@ -1047,7 +1054,7 @@ impl ReviewStore for SqliteStore {
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
                 ),
                 params![
                     r.id.to_string(),
@@ -1079,6 +1086,7 @@ impl ReviewStore for SqliteStore {
                     r.force_over_cap,
                     r.agents,
                     too_large,
+                    r.interruptions,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -1095,7 +1103,7 @@ impl ReviewStore for SqliteStore {
             Ok(c.execute(
                 "UPDATE reviews SET state = ?2, draft = ?3, reason = ?4, started_at = ?5, \
                  finished_at = ?6, posted_at = ?7, head_sha = ?8, cost_micros = ?9, \
-                 too_large = ?10 WHERE id = ?1",
+                 too_large = ?10, interruptions = ?11 WHERE id = ?1",
                 params![
                     r.id.to_string(),
                     r.state.as_str(),
@@ -1110,6 +1118,7 @@ impl ReviewStore for SqliteStore {
                         .transpose()
                         .map_err(corrupt)?,
                     too_large,
+                    r.interruptions,
                 ],
             )
             .map_err(|e| sql_err(&e))?

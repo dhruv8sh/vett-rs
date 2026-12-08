@@ -15,10 +15,12 @@ use vett_core::review::{
 };
 use vett_core::selection::{Origin, PersonaRef, Profile};
 use vett_core::services::events::EventLog;
-use vett_core::services::reviews::{GuidePlan, Pumped, ReviewPaths, ReviewService, StartReview};
+use vett_core::services::reviews::{
+    GuidePlan, MAX_INTERRUPTIONS, Pumped, Recovered, ReviewPaths, ReviewService, StartReview,
+};
 use vett_core::settings::{ProfileOverride, Scope};
 use vett_core::task::TaskPriority;
-use vett_testkit::builders::{project, review_request, review_run, slug};
+use vett_testkit::builders::{project, review_request, review_run, slug, ts};
 use vett_testkit::fakes::{
     FakeForge, FakeReviewAgent, FakeSelectionFiles, FakeVcs, FixedClock, MemStore,
     RecordingPublisher, SeqIds,
@@ -761,10 +763,11 @@ async fn cancel_before_the_agent_starts_never_starts_it() {
 }
 
 #[tokio::test]
-async fn recover_fails_leftover_running_reviews() {
+async fn recover_requeues_leftover_running_reviews() {
     let h = harness(1).await;
     let mut stale = review_run(100, 5, "2026-11-26T11:00:00Z");
     stale.state = ReviewState::Running;
+    stale.started_at = Some(ts("2026-11-26T11:00:05Z"));
     let queued = review_run(101, 6, "2026-11-26T11:00:01Z");
     let mut kept = review_run(102, 7, "2026-11-26T11:00:02Z");
     kept.state = ReviewState::Drafted;
@@ -778,18 +781,97 @@ async fn recover_fails_leftover_running_reviews() {
         .await
         .unwrap();
 
-    assert_eq!(h.reviews.recover().await.unwrap(), 1);
+    let recovered = h.reviews.recover().await.unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            requeued: 1,
+            ..Recovered::default()
+        }
+    );
     let stale = h.get(&stale).await;
-    assert_eq!(stale.state, ReviewState::Failed);
-    assert_eq!(stale.reason.as_deref(), Some("daemon restarted"));
+    assert_eq!(stale.state, ReviewState::Queued);
+    assert_eq!(stale.interruptions, 1);
+    assert_eq!(stale.started_at, None);
     assert_eq!(h.get(&queued).await.state, ReviewState::Queued);
     assert_eq!(h.get(&kept).await.state, ReviewState::Drafted);
     assert!(
         h.vcs.worktree_paths(ROOT).is_empty(),
         "leftover worktree removed"
     );
+    assert_eq!(h.kinds(), vec![EventKind::ReviewQueued]);
+    assert_eq!(h.reviews.recover().await.unwrap(), Recovered::default());
+}
+
+#[tokio::test]
+async fn recover_fails_a_review_interrupted_too_often() {
+    let h = harness(1).await;
+    let mut stale = review_run(100, 5, "2026-11-26T11:00:00Z");
+    stale.state = ReviewState::Running;
+    stale.interruptions = MAX_INTERRUPTIONS;
+    h.store.insert_review(&stale).await.unwrap();
+
+    let recovered = h.reviews.recover().await.unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            failed: 1,
+            ..Recovered::default()
+        }
+    );
+    let stale = h.get(&stale).await;
+    assert_eq!(stale.state, ReviewState::Failed);
+    let reason = stale.reason.unwrap();
+    assert!(reason.contains("daemon restart"), "{reason}");
+    assert!(reason.contains("vett review retry"), "{reason}");
     assert_eq!(h.kinds(), vec![EventKind::ReviewFailed]);
-    assert_eq!(h.reviews.recover().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn recover_stops_the_agent_a_previous_daemon_left_running() {
+    let h = harness(1).await;
+    let mut stale = review_run(100, 5, "2026-11-26T11:00:00Z");
+    stale.state = ReviewState::Running;
+    h.store.insert_review(&stale).await.unwrap();
+
+    h.reviews.recover().await.unwrap();
+    assert_eq!(
+        h.agent.reaped(),
+        vec![PathBuf::from(format!("/logs/reviews/{}.log", stale.id))]
+    );
+}
+
+#[tokio::test]
+async fn a_review_requeued_after_a_crash_drafts_again_and_posts_nothing() {
+    let h = harness(1).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    let run = h.start(&[1]).await.unwrap().remove(0);
+    // The daemon dies while the agent runs: the row stays `running`.
+    let crashed: Vec<_> = pump(&h).await.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.running().contains(&url(1))).await;
+    for task in crashed {
+        task.abort();
+    }
+    // Its agent is gone with it.
+    h.agent.finish(&url(1), ReviewOutcome::Cancelled);
+
+    let after = h.restarted();
+    assert_eq!(after.recover().await.unwrap().requeued, 1);
+    let Pumped { started, error } = after.pump().await;
+    assert_eq!(error, None);
+    let tasks: Vec<_> = started.into_iter().map(tokio::spawn).collect();
+    until(|| h.agent.started().len() == 2).await;
+    h.agent.finish(&url(1), ReviewOutcome::Drafted(draft()));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let run = h.get(&run).await;
+    assert_eq!(run.state, ReviewState::Drafted);
+    assert_eq!(run.interruptions, 1);
+    assert!(
+        h.forge.posted().is_empty(),
+        "a recovered review never posts"
+    );
 }
 
 #[tokio::test]

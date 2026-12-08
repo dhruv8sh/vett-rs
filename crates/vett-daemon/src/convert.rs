@@ -487,6 +487,7 @@ pub fn review(
             limit_bytes: t.limit_bytes,
             agents: t.agents,
         }),
+        interruptions: r.interruptions,
     }
 }
 

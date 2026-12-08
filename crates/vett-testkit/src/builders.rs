@@ -182,6 +182,7 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> vett_core::review::Revi
         force_over_cap: false,
         agents: 1,
         too_large: None,
+        interruptions: 0,
     }
 }
 
