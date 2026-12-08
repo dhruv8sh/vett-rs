@@ -1059,6 +1059,11 @@ fn default_request_limit() -> u32 {
     50
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_request_limit(v: &u32) -> bool {
+    *v == default_request_limit()
+}
+
 /// Query for `GET /v1/reviews/requests` and `GET /v1/reviews/requests/stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRequestsParams {
@@ -1069,7 +1074,10 @@ pub struct ReviewRequestsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects: Option<String>,
     /// Per-repo (and overall) page limit; clamped to 1..=200.
-    #[serde(default = "default_request_limit")]
+    #[serde(
+        default = "default_request_limit",
+        skip_serializing_if = "is_default_request_limit"
+    )]
     pub limit: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u32,
