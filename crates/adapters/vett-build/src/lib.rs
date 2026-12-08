@@ -41,6 +41,13 @@ pub(crate) fn signal_group(pgid: Option<Pid>, signal: Signal) {
 
 #[async_trait]
 impl BuildRunner for LocalRunner {
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        let log = log.to_path_buf();
+        tokio::task::spawn_blocking(move || vett_proc::group::reap(&log))
+            .await
+            .map_err(|e| PortError::internal(format!("cannot stop leftover builds: {e}")))
+    }
+
     async fn start(
         &self,
         command: &str,
@@ -83,9 +90,12 @@ impl BuildRunner for LocalRunner {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
+        // The record lets the next daemon stop the group if this one dies while it runs.
+        let record = vett_proc::group::Record::of(log, pgid);
         let cancelled = Arc::new(Notify::new());
         let trigger = cancelled.clone();
         let done = async move {
+            let _record = record;
             tokio::select! {
                 status = child.wait() => match status {
                     Ok(s) => match (s.code(), s.signal()) {

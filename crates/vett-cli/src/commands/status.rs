@@ -52,6 +52,9 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
         if let Some(line) = recovered_line(&status.recovered) {
             out!("recovered {line}");
         }
+        for line in rerun_hints(&status.recovered) {
+            out!("          {line}");
+        }
     }
     Ok(())
 }
@@ -80,6 +83,12 @@ fn recovered_line(r: &RecoveredDto) -> Option<String> {
             count(r.builds_cancelled, "build", "builds")
         ));
     }
+    if r.builds_stopped > 0 {
+        parts.push(format!(
+            "{} stopped",
+            count(r.builds_stopped, "leftover build", "leftover builds")
+        ));
+    }
     if r.agents_stopped > 0 {
         parts.push(format!(
             "{} stopped",
@@ -89,11 +98,34 @@ fn recovered_line(r: &RecoveredDto) -> Option<String> {
     (!parts.is_empty()).then(|| format!("after a crash: {}", parts.join(", ")))
 }
 
+/// How to run again each build cancelled because the daemon restarted: builds are not
+/// idempotent, so they are not rerun on their own.
+fn rerun_hints(r: &RecoveredDto) -> Vec<String> {
+    r.builds_cancelled_ids
+        .iter()
+        .map(|id| format!("run build {id} again with `vett build rerun {id}`"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use vett_api::RecoveredDto;
 
-    use super::recovered_line;
+    use super::{recovered_line, rerun_hints};
+
+    #[test]
+    fn cancelled_builds_are_offered_a_rerun() {
+        let r = RecoveredDto {
+            builds_cancelled: 1,
+            builds_cancelled_ids: vec!["b-1".into()],
+            ..RecoveredDto::default()
+        };
+        assert_eq!(
+            rerun_hints(&r),
+            vec!["run build b-1 again with `vett build rerun b-1`".to_string()]
+        );
+        assert_eq!(rerun_hints(&RecoveredDto::default()), Vec::<String>::new());
+    }
 
     #[test]
     fn nothing_recovered_says_nothing() {
@@ -106,13 +138,15 @@ mod tests {
             reviews_requeued: 2,
             reviews_failed: 1,
             builds_cancelled: 3,
+            builds_stopped: 1,
             agents_stopped: 2,
+            ..RecoveredDto::default()
         };
         assert_eq!(
             recovered_line(&r).as_deref(),
             Some(
                 "after a crash: 2 reviews requeued, 1 review failed (interrupted too often), \
-                 3 builds cancelled, 2 leftover agents stopped"
+                 3 builds cancelled, 1 leftover build stopped, 2 leftover agents stopped"
             )
         );
         let only = RecoveredDto {

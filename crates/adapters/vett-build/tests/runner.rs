@@ -121,3 +121,56 @@ async fn missing_directory_is_an_error() {
         .expect("start fails");
     assert!(err.message.contains("nope"), "{err:?}");
 }
+
+/// A daemon killed with SIGKILL leaves its builds' process groups running; the next one
+/// stops them (`reap`) before it cancels the rows.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_build_left_by_a_daemon_that_died_is_reaped_by_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let log = dir.path().join("out.log");
+    let started = LocalRunner::new()
+        .start("sleep 300 & echo $! > child.pid; wait", dir.path(), &log)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&pid_file)
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "child never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The daemon dies: nothing it held is dropped.
+    std::mem::forget(started);
+
+    let next = LocalRunner::new();
+    assert_eq!(next.reap(&log).await.unwrap(), 1);
+    let gone = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{child}")).exists() {
+        assert!(Instant::now() < gone, "grandchild {child} survived reap");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(next.reap(&log).await.unwrap(), 0, "the record is gone");
+}
+
+#[tokio::test]
+async fn a_build_that_ended_leaves_nothing_to_reap() {
+    let dir = tempfile::tempdir().unwrap();
+    run("true", dir.path()).await;
+    assert_eq!(
+        LocalRunner::new()
+            .reap(&dir.path().join("out.log"))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!dir.path().join("out.log.agents").exists());
+}

@@ -96,6 +96,16 @@ enum Pick {
     UnknownHost(BuildJob),
 }
 
+/// What [`BuildService::recover`] did with the builds a previous daemon left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveredBuilds {
+    /// Cancelled with reason `daemon restarted`, newest first; `vett build rerun`
+    /// runs one again.
+    pub cancelled: Vec<BuildJobId>,
+    /// Process groups they left running, stopped.
+    pub stopped: usize,
+}
+
 pub struct BuildService {
     store: Arc<dyn BuildStore>,
     runner: Arc<dyn BuildRunner>,
@@ -466,12 +476,14 @@ impl BuildService {
         Ok(job)
     }
 
-    /// Marks every `queued` or `running` row `cancelled` with reason `daemon restarted`:
-    /// their processes did not survive the daemon. Call once at startup, before `pump`.
-    pub async fn recover(&self) -> CoreResult<usize> {
+    /// Marks every `queued` or `running` row `cancelled` with reason `daemon restarted`,
+    /// first stopping the process group a `running` one left behind (it outlives a daemon
+    /// killed with SIGKILL). Builds are not idempotent: they are not run again on their own.
+    /// Call once at startup, before `pump`.
+    pub async fn recover(&self) -> CoreResult<RecoveredBuilds> {
         let running = self.running.lock().await;
         let now = self.clock.now();
-        let mut count = 0;
+        let mut recovered = RecoveredBuilds::default();
         loop {
             let leftover: Vec<BuildJob> = self
                 .store
@@ -481,12 +493,16 @@ impl BuildService {
                 .filter(|j| !running.contains_key(&j.id))
                 .collect();
             if leftover.is_empty() {
-                return Ok(count);
+                return Ok(recovered);
             }
             for mut job in leftover {
+                if job.state == BuildState::Running {
+                    // Best effort: the row is cancelled either way.
+                    recovered.stopped += self.runner.reap(&job.log).await.unwrap_or(0);
+                }
                 job.cancel(now, Some("daemon restarted".to_string()))?;
                 self.record(EventKind::BuildCancelled, &job).await?;
-                count += 1;
+                recovered.cancelled.push(job.id);
             }
         }
     }

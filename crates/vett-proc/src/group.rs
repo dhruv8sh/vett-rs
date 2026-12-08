@@ -1,8 +1,8 @@
-//! Agents a daemon that died left running. Each agent runs in its own process group, so it
-//! outlives a daemon killed with SIGKILL. While it runs, a record next to the review's log
-//! names its group and when its leader started; the next daemon stops the groups whose
-//! leader is still that process (a recycled pid has another start time) before the review
-//! runs again.
+//! Process groups a daemon that died left running. Agents and builds each run in their own
+//! process group, so they outlive a daemon killed with SIGKILL. While one runs, a record next
+//! to its log names its group and when its leader started; the next daemon stops the groups
+//! whose leader is still that process (a recycled pid has another start time) before it
+//! cancels or reruns the work.
 //!
 //! Only Linux tells a process's start time (`/proc`): elsewhere nothing is recorded, and
 //! nothing is stopped.
@@ -15,7 +15,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 /// How long a group gets to end after SIGTERM before it is killed.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
-/// The directory of records for the review logging to `log`: `<log>.agents`.
+/// The directory of records for the work logging to `log`: `<log>.agents`.
 fn records_dir(log: &Path) -> PathBuf {
     let mut name = log.as_os_str().to_owned();
     name.push(".agents");
@@ -35,13 +35,13 @@ fn start_time(pid: Pid) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
-/// Names a running agent's group while it lives; dropping it (the agent ended) forgets it.
-pub(crate) struct Record(PathBuf);
+/// Names a running group while it lives; dropping it (the work ended) forgets it.
+pub struct Record(PathBuf);
 
 impl Record {
-    /// Records `pgid`, led by a process that is running now, for the review logging to
-    /// `log`. `None` when it cannot be recorded: the agent then runs unrecorded.
-    pub(crate) fn new(log: &Path, pgid: Pid) -> Option<Self> {
+    /// Records `pgid`, led by a process that is running now, for the work logging to
+    /// `log`. `None` when it cannot be recorded: the work then runs unrecorded.
+    pub fn new(log: &Path, pgid: Pid) -> Option<Self> {
         let started = start_time(pgid)?;
         let dir = records_dir(log);
         std::fs::create_dir_all(&dir).ok()?;
@@ -51,12 +51,12 @@ impl Record {
     }
 
     /// [`Record::new`] for a group that may not have started (no pid).
-    pub(crate) fn of(log: &Path, pgid: Option<Pid>) -> Option<Self> {
+    pub fn of(log: &Path, pgid: Option<Pid>) -> Option<Self> {
         Self::new(log, pgid?)
     }
 
     #[cfg(test)]
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -65,16 +65,16 @@ impl Drop for Record {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
         if let Some(dir) = self.0.parent() {
-            // Only when empty: another part of the review may still run.
+            // Only when empty: another part of the work may still run.
             let _ = std::fs::remove_dir(dir);
         }
     }
 }
 
-/// Stops every agent group recorded for the review logging to `log` whose leader is still
+/// Stops every group recorded for the work logging to `log` whose leader is still
 /// the recorded process: SIGTERM, then SIGKILL after [`TERM_GRACE`]. Forgets every record.
 /// Returns how many groups it stopped.
-pub(crate) fn reap(log: &Path) -> usize {
+pub fn reap(log: &Path) -> usize {
     let dir = records_dir(log);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;

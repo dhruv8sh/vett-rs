@@ -77,7 +77,7 @@ pub struct GhLimitsDto {
 }
 
 /// Work a previous daemon left running, and what this one did with it when it started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredDto {
     /// Interrupted reviews queued again: they draft again, and never post on their own.
     #[serde(default)]
@@ -88,6 +88,12 @@ pub struct RecoveredDto {
     /// Interrupted builds, cancelled (a build is not run twice on its own).
     #[serde(default)]
     pub builds_cancelled: usize,
+    /// The ids of those builds, to offer running them again (`vett build rerun <id>`).
+    #[serde(default)]
+    pub builds_cancelled_ids: Vec<String>,
+    /// Build process groups the previous daemon left running, stopped.
+    #[serde(default)]
+    pub builds_stopped: usize,
     /// Agent processes the previous daemon left running, stopped.
     #[serde(default)]
     pub agents_stopped: usize,

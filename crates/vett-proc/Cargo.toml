@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 vett-core.workspace = true
+rustix.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

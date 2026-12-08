@@ -471,6 +471,14 @@ pub trait BuildRunner: Send + Sync {
     /// `cancel` ends the whole process tree; `done` then resolves to `Cancelled`.
     async fn start(&self, command: &str, cwd: &Path, log: &Path)
     -> Result<StartedBuild, PortError>;
+
+    /// Stops what a previous daemon started for the build whose output went to `log` and
+    /// left running when it died. Returns how many process groups it stopped. Runners that
+    /// leave nothing running need not implement it.
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        let _ = log;
+        Ok(0)
+    }
 }
 
 /// What a remote runner needs to stage and run one build. Never holds credentials.

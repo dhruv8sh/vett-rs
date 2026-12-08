@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 vett-core.workspace = true
+vett-proc.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 jiff.workspace = true

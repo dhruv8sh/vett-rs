@@ -16,7 +16,6 @@
 mod advise;
 mod author;
 mod diff;
-mod reap;
 mod split;
 
 pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
@@ -42,6 +41,7 @@ use vett_core::review::{
     MAX_AGENTS, ReviewDraft, ReviewOutcome, ReviewSpec, Severity, Side, StartedReview, TooLarge,
     Verdict, is_hidden_at,
 };
+use vett_proc::group::Record;
 
 use crate::diff::{DiffError, DiffInfo, MAX_DIFF_BYTES, number_diff, run_git_diff};
 
@@ -1019,7 +1019,7 @@ impl ClaudeReviewAgent {
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
         // The record lets the next daemon stop the group if this one dies while it runs.
-        let guard = (GroupGuard(pgid), reap::Record::of(&spec.log, pgid));
+        let guard = (GroupGuard(pgid), Record::of(&spec.log, pgid));
         let mut reader = tokio::spawn(read_capped(child.stdout.take(), pgid));
         let log_path = spec.log.clone();
         let max_comments = spec.max_comments;
@@ -1091,7 +1091,7 @@ fn sum_usage(
 impl ReviewAgent for ClaudeReviewAgent {
     async fn reap(&self, log: &Path) -> Result<usize, PortError> {
         let log = log.to_path_buf();
-        tokio::task::spawn_blocking(move || reap::reap(&log))
+        tokio::task::spawn_blocking(move || vett_proc::group::reap(&log))
             .await
             .map_err(|e| PortError::internal(format!("cannot stop leftover agents: {e}")))
     }
