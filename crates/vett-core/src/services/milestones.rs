@@ -97,6 +97,24 @@ impl MilestoneService {
         })
     }
 
+    /// What release notes for the milestone are written from: its closed issues and the
+    /// merged pull requests that closed them. Changes nothing.
+    pub async fn release_brief(
+        &self,
+        repo: &RepoSlug,
+        selector: &str,
+    ) -> CoreResult<(Project, crate::authoring::ReleaseBrief)> {
+        let project = self.project_of(repo).await?;
+        let milestone = self.find_in(repo, selector).await?;
+        let items = self.forge.milestone_items(repo, milestone.number).await?;
+        let linked = self
+            .forge
+            .milestone_linked_prs(repo, milestone.number)
+            .await?;
+        let brief = crate::authoring::release_brief(&milestone, &items, &linked)?;
+        Ok((project, brief))
+    }
+
     /// Creates a milestone. `Invalid` for an empty title (or, with `milestones.semver`, one
     /// that is not a version; versions are written `vX.Y.Z`), `Conflict` when the title is
     /// taken.

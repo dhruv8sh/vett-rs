@@ -5,7 +5,8 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
     BoardDto, BoardOutcomeDto, CreateIssueReq, CreatePrReq, IssueCreatedDto, IssueDraftDto,
-    IssueDraftReq, LinkOutcomeDto, LinkedIssueDto, PrCreatedDto, PrDraftDto, PrDraftReq, TaskQuery,
+    IssueDraftReq, LinkOutcomeDto, LinkedIssueDto, PrCreatedDto, PrDraftDto, PrDraftReq,
+    ReleaseNotesDto, ReleaseNotesReq, TaskQuery,
 };
 use vett_core::authoring;
 use vett_core::services::authoring::{CreateIssue, CreatePr, IssueOptions, PrOptions};
@@ -221,6 +222,54 @@ pub async fn issue_draft(
         generated: plan.generated,
         templates: plan.templates,
         source,
+    }))
+}
+
+/// `POST /v1/forge/milestones/notes`: the agent drafts release notes from the milestone's
+/// closed issues and merged pull requests. Changes nothing.
+pub async fn release_notes(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<ReleaseNotesReq>,
+) -> Result<Json<ReleaseNotesDto>, ApiError> {
+    let repo: vett_core::project::RepoSlug = req
+        .repo
+        .parse()
+        .map_err(|e: vett_core::project::ParseSlugError| ApiError::usage(e.to_string()))?;
+    let (project, brief) = s.milestones.release_brief(&repo, &req.milestone).await?;
+    let profile = profile(
+        &s,
+        project.id,
+        ProfileOverride {
+            agent: req.agent,
+            model: req.model,
+            effort: req.effort,
+        },
+    )
+    .await?;
+    s.costs.gate(Some(project.id), req.force_over_cap).await?;
+    let writer = metered(
+        &s,
+        project.id,
+        format!("release-notes:{repo}:{}", brief.milestone),
+    )()?;
+    let _busy = s.keep_awake.helper_call();
+    let issues = brief.issues.iter().map(|i| i.number).collect();
+    let pull_requests = brief.pull_requests.iter().map(|p| p.number).collect();
+    let milestone = brief.milestone.clone();
+    let raw = writer
+        .write_draft(&authoring::DraftRequest::ReleaseNotes(brief), &[], &profile)
+        .await
+        .map_err(vett_core::error::CoreError::from)?
+        .value;
+    let draft = authoring::clean_draft(&raw, None)?;
+    Ok(Json(ReleaseNotesDto {
+        repo: repo.to_string(),
+        milestone,
+        project_id: project.id.to_string(),
+        title: draft.title,
+        body: draft.body,
+        issues,
+        pull_requests,
     }))
 }
 

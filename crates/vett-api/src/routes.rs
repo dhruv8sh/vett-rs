@@ -23,6 +23,7 @@ pub const FORGE_MILESTONE_REOPEN: &str = "/v1/forge/milestones/reopen";
 pub const FORGE_MILESTONE_DELETE: &str = "/v1/forge/milestones/delete";
 pub const FORGE_MILESTONE_NEXT: &str = "/v1/forge/milestones/next";
 pub const FORGE_MILESTONE_ROLL: &str = "/v1/forge/milestones/roll";
+pub const FORGE_MILESTONE_NOTES: &str = "/v1/forge/milestones/notes";
 pub const FORGE_PROJECT_VIEWS: &str = "/v1/forge/project-views";
 pub const FORGE_PROJECT_VIEW_ITEMS: &str = "/v1/forge/project-views/items";
 pub const FORGE_LABELS: &str = "/v1/forge/labels";

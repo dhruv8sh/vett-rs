@@ -1,5 +1,5 @@
 //! `vett milestone ...`: list, show, create, edit, close, reopen, delete and roll a
-//! project's milestones, and create the next version.
+//! project's milestones, create the next version, and draft release notes.
 
 use std::io::IsTerminal;
 
@@ -7,8 +7,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use vett_api::{
     BumpDto, CloseMilestoneReq, CreateMilestoneReq, EditMilestoneReq, ErrorBody, ErrorCode,
     ForgeItemDto, ForgeMetaParams, ItemKindDto, ItemStateDto, MilestoneDetailDto, MilestoneDto,
-    MilestoneRefReq, MilestoneRollDto, MilestoneStateDto, NextMilestoneParams, RollMilestoneReq,
-    ScopeParam,
+    MilestoneRefReq, MilestoneRollDto, MilestoneStateDto, NextMilestoneParams, ReleaseNotesDto,
+    ReleaseNotesReq, RollMilestoneReq, ScopeParam,
 };
 
 use super::CmdResult;
@@ -40,6 +40,9 @@ pub enum MilestoneCommand {
     Next(NextArgs),
     /// Move the open issues and pull requests of one milestone to another
     Roll(RollArgs),
+    /// Draft release notes from the closed issues and merged pull requests (agent); edit
+    /// them, then print them or write them to a file. Nothing is posted
+    Notes(NotesArgs),
 }
 
 #[derive(Debug, Args)]
@@ -154,6 +157,30 @@ pub struct RollArgs {
     pub project: ProjectArg,
 }
 
+#[derive(Debug, Args)]
+pub struct NotesArgs {
+    #[command(flatten)]
+    pub milestone: MilestoneRef,
+    /// Write the notes to this file (asks before replacing one) instead of printing them
+    #[arg(long, short, value_name = "FILE")]
+    pub output: Option<std::path::PathBuf>,
+    /// The agent (only `claude`)
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    pub agent: Option<String>,
+    /// The model (default: the project's `agent.pr_issue.model`)
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Effort level (default: the project's `agent.pr_issue.effort`)
+    #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(crate::cli::EFFORTS))]
+    pub effort: Option<String>,
+    /// Do not open the editor or ask: take the draft as written
+    #[arg(long, short)]
+    pub yes: bool,
+    /// Run the agent even past `cost.daily_cap_usd` (otherwise refused with exit 4)
+    #[arg(long)]
+    pub force_over_cap: bool,
+}
+
 pub async fn run(ctx: &Ctx, command: MilestoneCommand) -> CmdResult {
     match command {
         MilestoneCommand::List(p) => list(ctx, p).await,
@@ -170,6 +197,7 @@ pub async fn run(ctx: &Ctx, command: MilestoneCommand) -> CmdResult {
         MilestoneCommand::Delete(a) => delete(ctx, a).await,
         MilestoneCommand::Next(a) => next(ctx, a).await,
         MilestoneCommand::Roll(a) => roll(ctx, a).await,
+        MilestoneCommand::Notes(a) => notes(ctx, a).await,
     }
 }
 
@@ -446,6 +474,72 @@ async fn roll_confirmed(
         })
         .await?;
     Ok(Some(done))
+}
+
+/// The agent drafts; on a terminal (without --yes) the draft opens in the editor; then the
+/// notes are printed, or written to --output once confirmed. Nothing goes to the forge.
+async fn notes(ctx: &Ctx, a: NotesArgs) -> CmdResult {
+    // The editor needs the terminal: stdout too, unless the notes go to a file.
+    let edit = !a.yes
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+        && (a.output.is_some() || std::io::stdout().is_terminal());
+    let r = reference(ctx, &a.milestone).await?;
+    let draft = ctx
+        .client
+        .release_notes(&ReleaseNotesReq {
+            repo: r.repo,
+            milestone: r.milestone,
+            agent: a.agent,
+            model: a.model,
+            effort: a.effort,
+            force_over_cap: a.force_over_cap,
+        })
+        .await?;
+    let (title, body) = if edit {
+        super::author::edit_draft(ctx, &draft.project_id, &draft.title, &draft.body).await?
+    } else {
+        (draft.title.clone(), draft.body.clone())
+    };
+    let text = super::author::to_file(&title, &body);
+    match &a.output {
+        Some(path) => {
+            if path.exists() && !approved(a.yes, &format!("Replace {}?", path.display()))? {
+                return Err(ErrorBody::new(
+                    ErrorCode::Usage,
+                    "cancelled; nothing was written",
+                ));
+            }
+            std::fs::write(path, &text).map_err(|e| {
+                ErrorBody::new(
+                    ErrorCode::Usage,
+                    format!("cannot write {}: {e}", path.display()),
+                )
+            })?;
+            if ctx.json {
+                output::print_json(&ReleaseNotesDto {
+                    title,
+                    body,
+                    ..draft
+                });
+            } else {
+                out!(
+                    "Wrote the notes of {} ({} issues, {} pull requests) to {}",
+                    draft.milestone,
+                    draft.issues.len(),
+                    draft.pull_requests.len(),
+                    path.display()
+                );
+            }
+        }
+        None if ctx.json => output::print_json(&ReleaseNotesDto {
+            title,
+            body,
+            ..draft
+        }),
+        None => out!("{}", text.trim_end()),
+    }
+    Ok(())
 }
 
 fn items(n: usize) -> String {

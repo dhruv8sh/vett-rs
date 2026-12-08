@@ -62,14 +62,6 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ISSUES, get(forge::issues))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
-        .route(routes::FORGE_MILESTONE_SHOW, get(milestones::show))
-        .route(routes::FORGE_MILESTONE_CREATE, post(milestones::create))
-        .route(routes::FORGE_MILESTONE_EDIT, post(milestones::edit))
-        .route(routes::FORGE_MILESTONE_CLOSE, post(milestones::close))
-        .route(routes::FORGE_MILESTONE_REOPEN, post(milestones::reopen))
-        .route(routes::FORGE_MILESTONE_DELETE, post(milestones::delete))
-        .route(routes::FORGE_MILESTONE_NEXT, get(milestones::next))
-        .route(routes::FORGE_MILESTONE_ROLL, post(milestones::roll_items))
         .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))
         .route(
             routes::FORGE_PROJECT_VIEW_ITEMS,
@@ -86,6 +78,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))
         .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .merge(worktrees::routes())
+        .merge(milestones::routes())
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
         .route(routes::TASKS, get(tasks::list).post(tasks::create))

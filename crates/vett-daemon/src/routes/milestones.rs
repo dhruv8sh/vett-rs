@@ -1,12 +1,13 @@
 //! `/v1/forge/milestones/...`: creating, editing, closing, reopening, deleting and rolling
 //! milestones, and proposing the next version.
 
-use axum::Json;
 use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use vett_api::{
     BumpDto, CloseMilestoneReq, ClosedMilestoneDto, CreateMilestoneReq, EditMilestoneReq,
     MilestoneDetailDto, MilestoneDto, MilestoneRefReq, MilestoneRollDto, NextMilestoneDto,
-    NextMilestoneParams, RollMilestoneReq,
+    NextMilestoneParams, RollMilestoneReq, routes,
 };
 use vett_core::Timestamp;
 use vett_core::forge::{MilestoneEdit, NewMilestone};
@@ -18,6 +19,23 @@ use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::AppState;
+
+/// `/v1/forge/milestones/...` (listing and items stay with the forge routes).
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(routes::FORGE_MILESTONE_SHOW, get(show))
+        .route(routes::FORGE_MILESTONE_CREATE, post(create))
+        .route(routes::FORGE_MILESTONE_EDIT, post(edit))
+        .route(routes::FORGE_MILESTONE_CLOSE, post(close))
+        .route(routes::FORGE_MILESTONE_REOPEN, post(reopen))
+        .route(routes::FORGE_MILESTONE_DELETE, post(delete))
+        .route(routes::FORGE_MILESTONE_NEXT, get(next))
+        .route(routes::FORGE_MILESTONE_ROLL, post(roll_items))
+        .route(
+            routes::FORGE_MILESTONE_NOTES,
+            post(super::authoring::release_notes),
+        )
+}
 
 fn repo(repo: &str) -> Result<RepoSlug, ApiError> {
     repo.parse()
