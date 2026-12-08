@@ -81,9 +81,19 @@ fn is_transient_gateway(err: &PortError) -> bool {
     matches!(
         err.kind,
         PortErrorKind::Unavailable | PortErrorKind::Internal
-    ) && ["502", "503", "504", "bad gateway", "service unavailable"]
+    ) && {
+        let message = err.message.to_ascii_lowercase();
+        [
+            "http 502",
+            "http 503",
+            "http 504",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+        ]
         .iter()
-        .any(|needle| err.message.to_ascii_lowercase().contains(needle))
+        .any(|needle| message.contains(needle))
+    }
 }
 
 #[async_trait]
@@ -458,4 +468,28 @@ fn maybe_posted(repo: &RepoSlug, number: u64, cause: &str) -> PortError {
     .with_hint(format!(
         "check https://github.com/{repo}/pull/{number} for your review before posting again"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_gateway_failures_are_transient() {
+        let err = |kind, msg: &str| PortError::new(kind, msg);
+        assert!(is_transient_gateway(&err(
+            PortErrorKind::Unavailable,
+            "gh: Bad Gateway (HTTP 502)"
+        )));
+        assert!(is_transient_gateway(&err(
+            PortErrorKind::Internal,
+            "HTTP 504: Gateway Timeout"
+        )));
+        // A number that merely contains 502 is not a gateway failure.
+        assert!(!is_transient_gateway(&err(
+            PortErrorKind::Internal,
+            "could not resolve pull request #502"
+        )));
+        assert!(!is_transient_gateway(&err(PortErrorKind::Auth, "HTTP 502")));
+    }
 }

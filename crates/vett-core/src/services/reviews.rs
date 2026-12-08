@@ -292,7 +292,7 @@ impl ReviewService {
         project: Option<ProjectId>,
     ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
         let projects = project.map(|id| vec![id]);
-        self.requests_page(projects.as_deref(), 100, 0).await
+        self.requests_page(projects.as_deref(), None, 0).await
     }
 
     async fn request_projects(&self, filter: Option<&[ProjectId]>) -> CoreResult<Vec<Project>> {
@@ -315,11 +315,13 @@ impl ReviewService {
         Ok(projects)
     }
 
-    /// Paginated review requests across `projects` (or all projects when `None`).
+    /// Review requests across `projects` (or all projects when `None`), skipping `offset` and
+    /// keeping at most `limit` overall. Without a `limit`, every request each repository
+    /// returns is kept (as [`Forge::review_requests`] fetches them).
     pub async fn requests_page(
         &self,
         projects: Option<&[ProjectId]>,
-        limit: u32,
+        limit: Option<u32>,
         offset: u32,
     ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
         self.requests_page_inner(projects, limit, offset, true)
@@ -332,21 +334,26 @@ impl ReviewService {
         &self,
         projects: Option<&[ProjectId]>,
     ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
-        self.requests_page_inner(projects, 100, 0, false).await
+        self.requests_page_inner(projects, None, 0, false).await
     }
 
     async fn requests_page_inner(
         &self,
         projects: Option<&[ProjectId]>,
-        limit: u32,
+        limit: Option<u32>,
         offset: u32,
         annotate_boards: bool,
     ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
         let projects = self.request_projects(projects).await?;
-        let per_repo_limit = limit.saturating_add(offset);
         let results = join_all(projects.iter().map(|p| {
             let repo = p.repo.as_ref().expect("filtered to projects with a repo");
-            self.forge.review_requests_limited(repo, per_repo_limit)
+            match limit {
+                Some(limit) => self
+                    .forge
+                    .review_requests_limited(repo, limit.saturating_add(offset))
+                    .boxed(),
+                None => self.forge.review_requests(repo).boxed(),
+            }
         }))
         .await;
         let mut listing = Listing::empty();
@@ -374,7 +381,7 @@ impl ReviewService {
             ))
         });
         let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        let take = limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
         if skip > 0 {
             if skip >= listing.items.len() {
                 listing.items.clear();

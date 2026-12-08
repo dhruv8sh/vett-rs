@@ -4127,7 +4127,9 @@ async fn forge_prs_and_reviews_support_projects_limit_offset_and_streaming() {
     assert!(sse_text.contains("acme/widget"), "{sse_text}");
     assert!(sse_text.contains("acme/gadget"), "{sse_text}");
     assert!(!sse_text.contains("acme/extra"), "{sse_text}");
-    assert!(sse_text.contains("\"has_more\":true"), "{sse_text}");
+    // Every repository sent all it has (3 items over limit 2 is the client's to trim), so
+    // nothing more is left to fetch.
+    assert!(sse_text.contains("\"has_more\":false"), "{sse_text}");
     let _ = p_m;
 }
 
@@ -4169,4 +4171,48 @@ async fn review_requests_stream_filters_focused_projects() {
     assert!(req_sse.contains("acme/widget"), "{req_sse}");
     assert!(!req_sse.contains("acme/extra"), "{req_sse}");
     assert!(req_sse.contains("\"has_more\":false"), "{req_sse}");
+}
+
+async fn requests_stream_text(h: &Harness, query: &str) -> String {
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/reviews/requests/stream?{query}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    for n in 1..=21_u64 {
+        h.forge.add_review_request(review_request(
+            "acme/widget",
+            n,
+            &format!("2026-11-20T00:{n:02}:00Z"),
+        ));
+    }
+    // Wave 1 sends 20, wave 2 resends all 21: 41 items sent, yet nothing is missing.
+    let all = requests_stream_text(&h, "limit=30").await;
+    assert!(all.contains("\"has_more\":false"), "{all}");
+    // 21 requests over a limit of 20: the repository is truncated.
+    let cut = requests_stream_text(&h, "limit=20").await;
+    assert!(cut.contains("\"has_more\":true"), "{cut}");
 }

@@ -1427,6 +1427,9 @@ mod project_views {
         let args = vett_forge_gh::args::review_requests_args_with_limit(&repo(), 25);
         let i = args.iter().position(|a| a == "--limit").unwrap();
         assert_eq!(args[i + 1], "25");
+        // Not capped: the stream asks for one more than it keeps to see a repo was cut off.
+        let args = vett_forge_gh::args::review_requests_args_with_limit(&repo(), 201);
+        assert_eq!(args[i + 1], "201");
     }
 
     #[tokio::test]

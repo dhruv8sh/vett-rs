@@ -127,7 +127,7 @@ impl WorktreeService {
                     repo: project
                         .repo
                         .clone()
-                        .unwrap_or_else(|| RepoSlug::new("local", &project.name)),
+                        .unwrap_or_else(|| RepoSlug::local(&project.name)),
                     error,
                     board: false,
                 }),
@@ -236,7 +236,7 @@ impl WorktreeService {
                         repo: project
                             .repo
                             .clone()
-                            .unwrap_or_else(|| RepoSlug::new("local", &project.name)),
+                            .unwrap_or_else(|| RepoSlug::local(&project.name)),
                         error,
                         board: false,
                     });

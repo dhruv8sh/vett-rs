@@ -78,18 +78,15 @@ pub async fn prs_stream(
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let scope = prs_scope(&s, &p).await?;
     let q = query(&p);
-    let limit = usize::try_from(q.limit).unwrap_or(usize::MAX);
     let inner = s.forge_query.stream_prs(scope, q).await?;
     let out = futures::stream::unfold(
-        (inner, 0_usize, false, false),
-        move |(mut stream, mut total_sent, mut has_more, done)| async move {
+        (inner, false, false),
+        move |(mut stream, mut has_more, done)| async move {
             if done {
                 return None;
             }
             if let Some(batch) = stream.next().await {
                 has_more |= batch.truncated;
-                total_sent = total_sent.saturating_add(batch.items.len());
-                has_more |= total_sent > limit;
                 let frame = StreamFrameDto::Batch {
                     repo: batch.repo.to_string(),
                     items: batch.items.into_iter().map(convert::pr).collect(),
@@ -99,14 +96,14 @@ pub async fn prs_stream(
                     .event("batch")
                     .json_data(frame)
                     .expect("StreamFrameDto serializes");
-                Some((Ok(ev), (stream, total_sent, has_more, false)))
+                Some((Ok(ev), (stream, has_more, false)))
             } else {
                 let frame: StreamFrameDto<PullRequestDto> = StreamFrameDto::Done { has_more };
                 let ev = SseEvent::default()
                     .event("done")
                     .json_data(frame)
                     .expect("StreamFrameDto serializes");
-                Some((Ok(ev), (stream, total_sent, has_more, true)))
+                Some((Ok(ev), (stream, has_more, true)))
             }
         },
     );

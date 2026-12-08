@@ -59,7 +59,11 @@ pub async fn requests(
     let filter = resolve_project_filter(&s, q.project.as_deref(), q.projects.as_deref()).await?;
     let listing = s
         .reviews
-        .requests_page(filter.as_deref(), q.limit.clamp(1, 200), q.offset)
+        .requests_page(
+            filter.as_deref(),
+            q.limit.map(|l| l.clamp(1, 200)),
+            q.offset,
+        )
         .await?;
     // Newest first, so the first match is the newest run of that head.
     let recent = s.reviews.list(&[], RECENT_REVIEWS).await?;
@@ -78,23 +82,20 @@ pub async fn requests_stream(
     ApiQuery(q): ApiQuery<ReviewRequestsParams>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let filter = resolve_project_filter(&s, q.project.as_deref(), q.projects.as_deref()).await?;
-    let limit_u32 = q.limit.clamp(1, 200);
-    let limit = usize::try_from(limit_u32).unwrap_or(usize::MAX);
+    let limit_u32 = q.limit.unwrap_or(200).clamp(1, 200);
     let inner = s
         .reviews
         .stream_requests(filter.as_deref(), limit_u32)
         .await?;
     let recent = std::sync::Arc::new(s.reviews.list(&[], RECENT_REVIEWS).await?);
     let out = futures::stream::unfold(
-        (inner, recent, 0_usize, false, false),
-        move |(mut stream, recent, mut total_sent, mut has_more, done)| async move {
+        (inner, recent, false, false),
+        move |(mut stream, recent, mut has_more, done)| async move {
             if done {
                 return None;
             }
             if let Some(batch) = stream.next().await {
                 has_more |= batch.truncated;
-                total_sent = total_sent.saturating_add(batch.items.len());
-                has_more |= total_sent > limit;
                 let items = batch
                     .items
                     .into_iter()
@@ -116,14 +117,14 @@ pub async fn requests_stream(
                     .event("batch")
                     .json_data(frame)
                     .expect("StreamFrameDto serializes");
-                Some((Ok(ev), (stream, recent, total_sent, has_more, false)))
+                Some((Ok(ev), (stream, recent, has_more, false)))
             } else {
                 let frame: StreamFrameDto<ReviewRequestDto> = StreamFrameDto::Done { has_more };
                 let ev = SseEvent::default()
                     .event("done")
                     .json_data(frame)
                     .expect("StreamFrameDto serializes");
-                Some((Ok(ev), (stream, recent, total_sent, has_more, true)))
+                Some((Ok(ev), (stream, recent, has_more, true)))
             }
         },
     );

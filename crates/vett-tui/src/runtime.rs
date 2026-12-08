@@ -1048,7 +1048,7 @@ async fn fetch_requests_stream(
     let params = ReviewRequestsParams {
         project: None,
         projects: fetch_opts.projects_csv(),
-        limit: fetch_opts.requests_limit,
+        limit: Some(fetch_opts.requests_limit),
         offset: 0,
     };
     match client.review_requests_stream(&params).await {
@@ -1134,7 +1134,7 @@ async fn fetch(
             let params = ReviewRequestsParams {
                 project: None,
                 projects: fetch_opts.projects_csv(),
-                limit: fetch_opts.requests_limit,
+                limit: Some(fetch_opts.requests_limit),
                 offset: 0,
             };
             Loaded::ReviewRequests(client.review_requests_query(&params).await?)

@@ -21,10 +21,19 @@ impl RepoSlug {
             name: name.into(),
         }
     }
+
+    /// Labels a local-only project (no GitHub remote) where a slug is expected, e.g. in a
+    /// warning: no owner, and it displays as just the project's name.
+    pub fn local(project: impl Into<String>) -> Self {
+        Self::new(String::new(), project)
+    }
 }
 
 impl fmt::Display for RepoSlug {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.owner.is_empty() {
+            return f.write_str(&self.name);
+        }
         write!(f, "{}/{}", self.owner, self.name)
     }
 }

@@ -1055,17 +1055,8 @@ pub struct ReviewRequestDto {
     pub ci_status: Option<CiStatusDto>,
 }
 
-fn default_request_limit() -> u32 {
-    50
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_default_request_limit(v: &u32) -> bool {
-    *v == default_request_limit()
-}
-
 /// Query for `GET /v1/reviews/requests` and `GET /v1/reviews/requests/stream`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReviewRequestsParams {
     /// Project name, id, root path or `owner/name` repository; every project when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1073,25 +1064,12 @@ pub struct ReviewRequestsParams {
     /// Comma-separated project selectors (overrides `project` when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects: Option<String>,
-    /// Per-repo (and overall) page limit; clamped to 1..=200.
-    #[serde(
-        default = "default_request_limit",
-        skip_serializing_if = "is_default_request_limit"
-    )]
-    pub limit: u32,
+    /// Per-repo (and overall) page limit, clamped to 1..=200. Absent: no overall limit on
+    /// `/v1/reviews/requests` (every request each repository returns), 200 on the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u32,
-}
-
-impl Default for ReviewRequestsParams {
-    fn default() -> Self {
-        Self {
-            project: None,
-            projects: None,
-            limit: default_request_limit(),
-            offset: 0,
-        }
-    }
 }
 
 /// A pull request to review.

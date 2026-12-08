@@ -58,9 +58,10 @@ pub fn review_requests_args(repo: &RepoSlug) -> Vec<String> {
     review_requests_args_with_limit(repo, 100)
 }
 
-/// Open PRs that request the current user's review, up to `limit`.
+/// Open PRs that request the current user's review, up to `limit` (not capped here: callers
+/// ask for one more than they keep to learn whether there are more).
 pub fn review_requests_args_with_limit(repo: &RepoSlug, limit: u32) -> Vec<String> {
-    let mut args = base("pr", repo, limit.clamp(1, 200), REVIEW_FIELDS);
+    let mut args = base("pr", repo, limit.max(1), REVIEW_FIELDS);
     args.extend([
         "--state".into(),
         "open".into(),
