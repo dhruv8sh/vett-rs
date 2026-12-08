@@ -184,7 +184,13 @@ impl Launcher for VscodeLauncher {
             });
         }
 
-        let warnings = self.ignored_flag_warnings(input);
+        let mut warnings = self.ignored_flag_warnings(input);
+        // `code --open-url` takes no folder: VS Code hands the URI to its last focused
+        // window, which is the new worktree's only if it has opened and kept focus.
+        warnings.push(format!(
+            "{} opens its deep link in the last focused VS Code window; check it is {}'s",
+            self.id, input.task
+        ));
         let mut code_args: Vec<OsString> = extra.iter().map(OsString::from).collect();
         code_args.push(input.worktree.as_os_str().to_owned());
 

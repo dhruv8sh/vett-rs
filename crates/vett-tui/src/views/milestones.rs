@@ -1310,6 +1310,7 @@ mod tests {
                 task: Box::new(created),
                 launch: true,
                 prompt: Some(prompt.into()),
+                untrusted: false,
             }),
         );
         let Some(Modal::Launch(form)) = &app.modal else {

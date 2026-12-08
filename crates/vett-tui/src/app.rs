@@ -1017,7 +1017,8 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             task,
             launch,
             prompt,
-        } => new_task::on_created(app, &task, launch, prompt),
+            untrusted,
+        } => new_task::on_created(app, &task, launch, prompt, untrusted),
         Done::ShellOpened { path, terminal } => {
             app.info(format!("opened a {terminal} window in {path}"));
             Vec::new()

@@ -288,6 +288,7 @@ pub fn on_created(
     task: &TaskDto,
     launch: bool,
     prompt: Option<String>,
+    untrusted: bool,
 ) -> Vec<Effect> {
     app.info(format!(
         "created task {} on branch {} (from {})",
@@ -300,6 +301,9 @@ pub fn on_created(
             task,
             prompt.unwrap_or_default(),
         ));
+        if untrusted {
+            super::launch::start_untrusted(app);
+        }
     }
     effects
 }
@@ -464,6 +468,7 @@ mod tests {
     use crate::msg::{Done, Msg, Resource};
     use crate::testutil::*;
     use crossterm::event::KeyCode;
+    use vett_launch::Mode;
 
     #[test]
     fn n_creates_a_task_in_the_selected_tasks_project_then_opens_the_launch_form() {
@@ -499,6 +504,7 @@ mod tests {
                 task: Box::new(task("fix-it", "planned")),
                 launch: true,
                 prompt: None,
+                untrusted: false,
             }),
         );
         assert!(fx.contains(&Effect::Fetch(Resource::Tasks)), "{fx:?}");
@@ -506,6 +512,28 @@ mod tests {
             worktree: "/wt/fix-it".into()
         }));
         assert!(matches!(&app.modal, Some(Modal::Launch(f)) if f.slug == "fix-it"));
+    }
+
+    #[test]
+    fn a_task_from_a_pr_head_opens_the_launch_form_locked_to_default_mode() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Done(Done::TaskCreated {
+                task: Box::new(task("fix-pr", "planned")),
+                launch: true,
+                prompt: None,
+                untrusted: true,
+            }),
+        );
+        let Some(Modal::Launch(form)) = &app.modal else {
+            panic!("no launch form: {:?}", app.modal);
+        };
+        assert_eq!(form.mode, Mode::Default);
+        assert!(
+            form.touched.mode,
+            "the project's profile must not replace it"
+        );
     }
 
     #[test]

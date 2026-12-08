@@ -19,6 +19,11 @@ vett launcher list
 
 If `apps.vscode` points to a VS Code fork (e.g. `cursor`, `code-insiders`, `codium`), the URI scheme adapts automatically (`cursor://`, `vscode-insiders://`, `vscodium://`).
 
+VS Code launchers have two limits worth knowing:
+
+- `code --open-url` takes no folder, so VS Code hands the deep link to its last focused window. vett waits `uri_delay_ms` (1500 ms) after opening the worktree; if the window is slow to open or loses focus, the link (and, for `vscode-claude`, the prompt) lands in another workspace. The launch reports this as a warning.
+- `VETT_TASK` is set only on the `code <worktree>` process. When VS Code is already running, that process hands off to the existing instance, so extension-spawned `claude` / `codex` sessions usually lack the variable. They still show under their worktree in the worktree map (which groups agents by working directory), just without the task label.
+
 ## Selecting a launcher
 
 Pass `--via <launcher>` to `vett task launch`, `vett task new --launch`, or `vett worktree launch`:

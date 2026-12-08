@@ -514,11 +514,13 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         issue,
         pr,
     };
+    let untrusted = req.pr.is_some();
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
         Ok(task) => Msg::Done(Done::TaskCreated {
             task: Box::new(task),
             launch,
             prompt,
+            untrusted,
         }),
         Err(e) => Msg::Failed {
             what: "cannot create the task".to_string(),

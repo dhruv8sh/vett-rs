@@ -541,6 +541,23 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     effects
 }
 
+/// The open launch form is for a worktree seeded from a pull request's head (possibly a
+/// fork): its `CLAUDE.md`, `AGENTS.md` and tool config are unreviewed, so the form starts
+/// in `default` mode whatever the project's profile says, and says why.
+pub fn start_untrusted(app: &mut App) {
+    if let Some(Modal::Launch(form)) = &mut app.modal {
+        form.mode = Mode::Default;
+        form.touched.mode = true;
+    } else {
+        return;
+    }
+    {
+        app.info(
+            "this worktree holds the PR's unreviewed code (agent config included): launching in default mode",
+        );
+    }
+}
+
 /// The worktree's files arrived (for the form still open on that worktree).
 pub fn on_files(app: &mut App, worktree: &str, entries: Vec<String>) {
     if let Some(Modal::Launch(form)) = app.modal.as_mut()
