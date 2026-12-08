@@ -171,18 +171,26 @@ impl<'a> SelectableTable<'a> {
         };
         let table = Table::new(rows, widths)
             .header(Row::new(header).bold())
-            .block(block)
             .row_highlight_style(highlight)
             .highlight_symbol(HIGHLIGHT)
             .highlight_spacing(HighlightSpacing::Always);
         let cursor = self.cursor;
         let mut state = TableState::default().with_selected(cursor);
-        frame.render_stateful_widget(table, area, &mut state);
+        frame.render_stateful_widget(table, inner, &mut state);
+        let visible = usize::from(inner.height.saturating_sub(1));
+        let offset = state.offset();
+        if len > visible && visible > 0 {
+            let last = len.min(offset + visible);
+            block = block.title_bottom(
+                Line::from(format!(" {}-{last}/{len} j/k ", offset + 1))
+                    .dim()
+                    .right_aligned(),
+            );
+        }
+        frame.render_widget(block, area);
         if let Some((hits, pane, base)) = record {
             // Body rows start under the one-line header, from the offset ratatui scrolled to.
             let body_y = inner.y.saturating_add(1);
-            let visible = usize::from(inner.height.saturating_sub(1));
-            let offset = state.offset();
             let rows = (offset..len.min(offset + visible))
                 .map(|i| RowHit {
                     area: Rect::new(

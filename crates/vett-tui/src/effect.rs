@@ -196,6 +196,7 @@ pub enum Effect {
     /// `only`: remove at most these (the confirmed dry run's list).
     PruneWorktrees {
         dry_run: bool,
+        force: bool,
         only: Option<Vec<String>>,
     },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.

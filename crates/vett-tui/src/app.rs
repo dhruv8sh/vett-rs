@@ -234,6 +234,20 @@ pub enum Action {
         path: String,
         project: String,
     },
+    /// Open a terminal shell in the worktree `path` of `project`.
+    OpenShell {
+        path: String,
+        project: String,
+    },
+    /// Launch a worktree row (asking if an agent already runs).
+    LaunchWorktree(Box<vett_api::WorktreeRowDto>),
+    /// Ask to remove one specific worktree (`x` in Worktrees).
+    ConfirmRemoveWorktree(Box<vett_api::WorktreeRowDto>),
+    /// Remove one specific worktree (confirmed).
+    RemoveWorktree {
+        path: String,
+        force: bool,
+    },
     /// Remove the idle worktrees the dry run listed.
     /// The worktrees the user confirmed removing.
     PruneWorktrees(Vec<String>),
@@ -1656,24 +1670,8 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info("discarded the unsaved changes");
             Vec::new()
         }
-        Action::DiscardReviewDraft { id, delete } => {
-            app.reviews.editor = None;
-            if delete {
-                app.info("deleting the review…");
-                vec![Effect::DeleteReviews { ids: vec![id] }]
-            } else {
-                app.info("discarding the draft…");
-                vec![Effect::CancelReview { id }]
-            }
-        }
-        Action::DeleteReviews { ids } => {
-            app.info(if ids.len() == 1 {
-                "deleting the review…".to_string()
-            } else {
-                format!("deleting {} reviews…", ids.len())
-            });
-            vec![Effect::DeleteReviews { ids }]
-        }
+        Action::DiscardReviewDraft { id, delete } => discard_review_draft(app, id, delete),
+        Action::DeleteReviews { ids } => delete_reviews_action(app, ids),
         Action::ConfirmMilestone { item, milestone } => {
             item_edit::confirm_milestone(app, item, milestone)
         }
@@ -1702,17 +1700,42 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }],
         Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
         Action::LaunchPlain { path, project } => {
-            app.info("opening claude…");
+            app.info("opening session…");
             vec![Effect::LaunchPlain { path, project }]
         }
+        Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
+        Action::LaunchWorktree(row) => worktrees::launch_from_popup(app, &row),
+        Action::ConfirmRemoveWorktree(row) => worktrees::confirm_remove(app, &row),
+        Action::RemoveWorktree { path, force } => worktrees::execute_remove(app, path, force),
         Action::PruneWorktrees(paths) => {
             app.info("removing the idle worktrees…");
             vec![Effect::PruneWorktrees {
                 dry_run: false,
+                force: false,
                 only: Some(paths),
             }]
         }
     }
+}
+
+fn discard_review_draft(app: &mut App, id: String, delete: bool) -> Vec<Effect> {
+    app.reviews.editor = None;
+    if delete {
+        app.info("deleting the review…");
+        vec![Effect::DeleteReviews { ids: vec![id] }]
+    } else {
+        app.info("discarding the draft…");
+        vec![Effect::CancelReview { id }]
+    }
+}
+
+fn delete_reviews_action(app: &mut App, ids: Vec<String>) -> Vec<Effect> {
+    app.info(if ids.len() == 1 {
+        "deleting the review…".to_string()
+    } else {
+        format!("deleting {} reviews…", ids.len())
+    });
+    vec![Effect::DeleteReviews { ids }]
 }
 
 #[cfg(test)]
