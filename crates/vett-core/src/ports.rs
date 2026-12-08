@@ -192,6 +192,14 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// How many review threads of pull requests `numbers` of `repo` are neither resolved
+    /// nor outdated, fetched in batches (never one request per pull request). Numbers that
+    /// are not pull requests may be absent.
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of

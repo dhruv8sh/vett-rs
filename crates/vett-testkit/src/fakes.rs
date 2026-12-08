@@ -337,6 +337,10 @@ struct ForgeData {
     fail_project_items: Option<PortError>,
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
+    unresolved_threads: HashMap<(RepoSlug, u64), u32>,
+    fail_unresolved_threads: Option<PortError>,
+    /// The `numbers` of each `unresolved_threads` call, in order.
+    thread_calls: Vec<(RepoSlug, Vec<u64>)>,
     edits: Vec<ForgeEdit>,
     /// Open pull requests by head branch.
     open_heads: HashMap<(RepoSlug, String), Created>,
@@ -486,6 +490,22 @@ impl FakeForge {
     /// The repo and numbers of each `project_items` call so far.
     pub fn project_item_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
         self.0.lock().unwrap().project_item_calls.clone()
+    }
+    /// Pull request `number` of `repo` has `count` unresolved review threads (others: 0).
+    pub fn set_unresolved_threads(&self, repo: &str, number: u64, count: u32) {
+        self.0
+            .lock()
+            .unwrap()
+            .unresolved_threads
+            .insert((slug(repo), number), count);
+    }
+    /// Every later `unresolved_threads` fails with `error`.
+    pub fn fail_unresolved_threads(&self, error: PortError) {
+        self.0.lock().unwrap().fail_unresolved_threads = Some(error);
+    }
+    /// The repo and numbers of each `unresolved_threads` call so far.
+    pub fn thread_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
+        self.0.lock().unwrap().thread_calls.clone()
     }
     pub fn items(&self) -> Vec<ForgeItem> {
         self.0.lock().unwrap().items.clone()
@@ -854,6 +874,29 @@ impl Forge for FakeForge {
                 data.project_items
                     .get(&(repo.clone(), *n))
                     .map(|i| (*n, i.clone()))
+            })
+            .collect())
+    }
+
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.thread_calls.push((repo.clone(), numbers.to_vec()));
+        if let Some(err) = &data.fail_unresolved_threads {
+            return Err(err.clone());
+        }
+        Ok(numbers
+            .iter()
+            .map(|n| {
+                let count = data
+                    .unresolved_threads
+                    .get(&(repo.clone(), *n))
+                    .copied()
+                    .unwrap_or(0);
+                (*n, count)
             })
             .collect())
     }

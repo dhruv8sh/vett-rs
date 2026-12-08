@@ -156,6 +156,10 @@ pub struct PullRequestDto {
     /// Rollup of CI checks on the PR head; `null` when none or unknown.
     #[serde(default)]
     pub ci_status: Option<CiStatusDto>,
+    /// Review threads neither resolved nor outdated; `null` when not fetched (only your own
+    /// pull requests, `vett list my-prs`, are asked).
+    #[serde(default)]
+    pub unresolved_threads: Option<u32>,
 }
 
 /// A pull request's overall review status.

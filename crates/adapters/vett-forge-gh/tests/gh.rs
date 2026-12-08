@@ -1492,3 +1492,61 @@ mod project_views {
         assert_eq!(found[&41].len(), 3);
     }
 }
+
+mod review_threads {
+    use vett_forge_gh::args::{review_threads_args, review_threads_query};
+    use vett_forge_gh::parse::parse_unresolved_threads;
+
+    use super::*;
+
+    #[test]
+    fn review_threads_args_are_one_aliased_graphql_query() {
+        let args = review_threads_args(&repo(), &[5, 6]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={}", review_threads_query(&[5, 6])),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        let query = review_threads_query(&[5, 6]);
+        for part in [
+            "repository(owner: $owner, name: $name)",
+            "p5: pullRequest(number: 5) { ...T }",
+            "p6: pullRequest(number: 6) { ...T }",
+            "reviewThreads(first: 100) { nodes { isResolved isOutdated } }",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn counts_unresolved_threads_that_are_not_outdated() {
+        let json = r#"{"data": {"repository": {
+            "p5": {"reviewThreads": {"nodes": [
+                {"isResolved": true, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": true}
+            ]}},
+            "p6": {"reviewThreads": {"nodes": []}},
+            "p7": null
+        }}}"#;
+        let found = parse_unresolved_threads(json).unwrap();
+        assert_eq!(found.get(&5), Some(&2));
+        assert_eq!(found.get(&6), Some(&0));
+        assert_eq!(found.get(&7), None, "a missing PR is left out");
+    }
+
+    #[test]
+    fn review_threads_of_a_missing_repository_are_not_found() {
+        let err = parse_unresolved_threads(r#"{"data": {"repository": null}}"#).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+    }
+}

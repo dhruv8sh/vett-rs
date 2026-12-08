@@ -410,6 +410,7 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             }),
             mergeable: "mergeable".into(),
             ci_status: None,
+            unresolved_threads: Some(2),
         }],
         warnings: vec![],
     }

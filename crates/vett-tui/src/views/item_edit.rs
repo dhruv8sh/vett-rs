@@ -260,7 +260,6 @@ mod tests {
         let mut app = app();
         update(&mut app, key('3'));
         update(&mut app, Msg::Loaded(Loaded::MyPrs(my_prs())));
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
         app
     }
 

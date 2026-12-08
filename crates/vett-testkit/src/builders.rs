@@ -34,6 +34,7 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         reviews: vett_core::forge::PrReviews::default(),
         mergeable: vett_core::forge::MergeState::Unknown,
         ci_status: None,
+        unresolved_threads: None,
     }
 }
 
