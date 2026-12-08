@@ -313,6 +313,7 @@ impl Store for MemStore {
 
 #[derive(Default)]
 struct ForgeData {
+    rate_limits: Option<vett_core::ratelimit::RateLimits>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
     snapshots: HashMap<(RepoSlug, u64), ProjectSnapshot>,
@@ -397,6 +398,10 @@ impl FakeForge {
         let forge = Self::default();
         forge.0.lock().unwrap().user = Some(login.to_string());
         forge
+    }
+    /// What `rate_limits` reports (unset: an `Unavailable` error).
+    pub fn set_rate_limits(&self, limits: vett_core::ratelimit::RateLimits) {
+        self.0.lock().unwrap().rate_limits = Some(limits);
     }
     pub fn add_pr(&self, pr: PullRequest) {
         self.0.lock().unwrap().prs.push(pr);
@@ -710,6 +715,17 @@ impl Forge for FakeForge {
             .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
+    }
+
+    async fn rate_limits(
+        &self,
+        _fresh: bool,
+    ) -> Result<vett_core::ratelimit::RateLimits, PortError> {
+        self.0
+            .lock()
+            .unwrap()
+            .rate_limits
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "no rate limits set"))
     }
 
     async fn current_user(&self) -> Result<String, PortError> {

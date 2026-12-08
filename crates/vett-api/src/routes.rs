@@ -2,6 +2,8 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub const HEALTH: &str = "/v1/health";
 pub const STATUS: &str = "/v1/status";
+/// The GitHub API budgets; `?fresh=true` asks GitHub instead of using a recent reading.
+pub const GITHUB_LIMITS: &str = "/v1/github/limits";
 pub const SHUTDOWN: &str = "/v1/daemon/shutdown";
 /// [`SHUTDOWN`], refused with 409 unless no build and no review is queued or running.
 pub const SHUTDOWN_IF_IDLE: &str = "/v1/daemon/shutdown?if_idle=true";

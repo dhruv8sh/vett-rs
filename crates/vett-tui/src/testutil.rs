@@ -181,6 +181,7 @@ pub fn status() -> StatusDto {
         keep_awake: vett_api::KeepAwakeDto::default(),
         remotes: Vec::new(),
         recovered: vett_api::RecoveredDto::default(),
+        github: None,
     }
 }
 

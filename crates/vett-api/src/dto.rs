@@ -46,6 +46,34 @@ pub struct StatusDto {
     /// What this daemon recovered at startup from a previous one that died.
     #[serde(default)]
     pub recovered: RecoveredDto,
+    /// The GitHub API budgets; `None` when they could not be read.
+    #[serde(default)]
+    pub github: Option<GhLimitsDto>,
+}
+
+/// One GitHub API budget (`GET /rate_limit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhBudgetDto {
+    pub limit: u64,
+    pub remaining: u64,
+    pub used: u64,
+    /// RFC 3339; when `remaining` goes back to `limit`.
+    pub reset: String,
+    /// Below `github.floor_pct` (of `github.max_calls_per_hour` when set): background
+    /// polling of it pauses until `reset`.
+    pub low: bool,
+}
+
+/// Both GitHub API budgets, and how vett routes its reads (`/v1/github/limits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhLimitsDto {
+    pub rest: GhBudgetDto,
+    pub graphql: GhBudgetDto,
+    /// `graphql`, or `rest` while GraphQL is low and REST is not (pull request and issue
+    /// lists go over REST then).
+    pub reads_via: String,
+    /// RFC 3339; when GitHub reported these.
+    pub fetched_at: String,
 }
 
 /// Work a previous daemon left running, and what this one did with it when it started.

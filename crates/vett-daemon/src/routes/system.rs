@@ -1,7 +1,10 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use vett_api::{ErrorBody, ErrorCode, HealthDto, KeepAwakeDto, ShutdownParams, StatusDto, VERSION};
+use vett_api::{
+    ErrorBody, ErrorCode, GhBudgetDto, GhLimitsDto, HealthDto, KeepAwakeDto, ShutdownParams,
+    StatusDto, VERSION,
+};
 
 use vett_core::review::ReviewState;
 
@@ -46,7 +49,42 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         },
         remotes: remote_status(&s).await?,
         recovered: s.recovered(),
+        github: limits_dto(&s, false).await.ok(),
     }))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct LimitsParams {
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+pub async fn github_limits(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<LimitsParams>,
+) -> Result<Json<GhLimitsDto>, ApiError> {
+    Ok(Json(limits_dto(&s, q.fresh).await?))
+}
+
+async fn limits_dto(s: &AppState, fresh: bool) -> Result<GhLimitsDto, ApiError> {
+    use vett_core::ratelimit::{Api, Budget, is_low, read_api};
+    let limits = s.forge.rate_limits(fresh).await?;
+    let policy = s.budget_policy().await;
+    s.forge.set_budget_policy(policy);
+    let now = s.clock.now();
+    let budget = |api: Api, b: &Budget| GhBudgetDto {
+        limit: b.limit,
+        remaining: b.remaining,
+        used: b.used,
+        reset: b.reset.to_string(),
+        low: is_low(&limits, api, &policy, now),
+    };
+    Ok(GhLimitsDto {
+        rest: budget(Api::Rest, &limits.rest),
+        graphql: budget(Api::Graphql, &limits.graphql),
+        reads_via: read_api(&limits, &policy, now).as_str().to_string(),
+        fetched_at: limits.fetched_at.to_string(),
+    })
 }
 
 async fn remote_status(s: &AppState) -> Result<Vec<vett_api::RemoteStatusDto>, ApiError> {

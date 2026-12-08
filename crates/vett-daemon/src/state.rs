@@ -36,7 +36,8 @@ use crate::agent::{AgentLocator, LocatedAgent};
 use crate::bus::BroadcastPublisher;
 use crate::config::Config;
 
-/// How often the daemon moves tasks along from their pull requests.
+/// How often the daemon moves tasks along from their pull requests, unless
+/// `github.poll.task_sync_secs` says otherwise.
 pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 pub struct Ports {
@@ -597,6 +598,41 @@ impl AppState {
 
     /// Moves tasks along from their pull requests (see `TaskService::sync_prs`) now and every
     /// [`TASK_SYNC_INTERVAL`], until shutdown starts.
+    /// The GitHub budget settings (`github.max_calls_per_hour`, `github.floor_pct`).
+    pub async fn budget_policy(&self) -> vett_core::ratelimit::BudgetPolicy {
+        let max = self
+            .settings
+            .int(None, vett_core::settings::GITHUB_MAX_CALLS)
+            .await
+            .unwrap_or(0);
+        let floor = self
+            .settings
+            .int(None, vett_core::settings::GITHUB_FLOOR_PCT)
+            .await
+            .unwrap_or(10);
+        vett_core::ratelimit::policy_from(max, floor)
+    }
+
+    /// How long background GitHub polling waits after a run meant to repeat every `base`:
+    /// slowed as the budget of the API reads go through runs low, paused until it resets
+    /// below `github.floor_pct`. Also hands the forge the current policy.
+    pub async fn github_poll_delay(&self, base: Duration) -> Duration {
+        use vett_core::ratelimit::{poll_delay, read_api};
+        let policy = self.budget_policy().await;
+        self.forge.set_budget_policy(policy);
+        let Ok(limits) = self.forge.rate_limits(false).await else {
+            return base;
+        };
+        let now = self.clock.now();
+        poll_delay(
+            base,
+            read_api(&limits, &policy, now),
+            Some(&limits),
+            &policy,
+            now,
+        )
+    }
+
     pub fn start_task_sync(&self) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -620,9 +656,20 @@ impl AppState {
                     }
                     Err(e) => tracing::debug!(%e, "syncing tasks with pull requests failed"),
                 }
+                let base = state
+                    .settings
+                    .int(None, vett_core::settings::GITHUB_TASK_SYNC_SECS)
+                    .await
+                    .ok()
+                    .and_then(|s| u64::try_from(s).ok())
+                    .map_or(TASK_SYNC_INTERVAL, Duration::from_secs);
+                let wait = state.github_poll_delay(base).await;
+                if wait > base {
+                    tracing::info!(secs = wait.as_secs(), "GitHub budget low: task sync slowed");
+                }
                 tokio::select! {
                     () = &mut stopping => break,
-                    () = tokio::time::sleep(TASK_SYNC_INTERVAL) => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
         });
@@ -672,7 +719,9 @@ impl AppState {
                 if let Err(e) = state.notify.poll_requests(&state.reviews).await {
                     tracing::debug!(%e, "polling review requests failed");
                 }
-                let wait = Duration::from_secs(state.notify.poll_secs().await);
+                let wait = state
+                    .github_poll_delay(Duration::from_secs(state.notify.poll_secs().await))
+                    .await;
                 tokio::select! {
                     () = &mut stopping => break,
                     () = tokio::time::sleep(wait) => {}

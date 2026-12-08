@@ -94,6 +94,11 @@ pub enum Command {
     },
     /// What agent calls cost: totals since a time, by project, action, day or model
     Cost(CostArgs),
+    /// GitHub API usage: the REST and GraphQL budgets vett and its agents share
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
     /// Desktop notifications (sent by the daemon per `notifications.*`)
     Notify {
         #[command(subcommand)]
@@ -192,6 +197,16 @@ impl CostByArg {
             Self::Model => "model",
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GhCommand {
+    /// Remaining REST and GraphQL budget, reset times, and which API reads go through
+    Limits {
+        /// Ask GitHub now instead of using a reading up to a minute old
+        #[arg(long)]
+        fresh: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

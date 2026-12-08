@@ -796,9 +796,27 @@ pub fn classify_failure(stderr: &str) -> PortError {
     ]) {
         PortError::new(PortErrorKind::NotFound, first_line(text))
             .with_hint("check the repository exists and you have access")
+    } else if has(&[
+        "secondary rate limit",
+        "submitted too quickly",
+        "abuse detection",
+    ]) {
+        PortError::new(
+            PortErrorKind::RateLimited,
+            "GitHub secondary rate limit hit (too many requests at once)",
+        )
+        .with_hint("wait a minute and retry")
     } else if has(&["rate limit"]) {
-        PortError::new(PortErrorKind::RateLimited, "GitHub API rate limit exceeded")
-            .with_hint("wait a few minutes and retry")
+        let api = if lower.contains("graphql") {
+            "GraphQL"
+        } else {
+            "REST"
+        };
+        PortError::new(
+            PortErrorKind::RateLimited,
+            format!("GitHub {api} API rate limit exceeded"),
+        )
+        .with_hint("wait for the budget to reset (`vett gh limits`)")
     } else if has(&[
         "could not resolve host",
         "connection refused",
@@ -1629,4 +1647,164 @@ pub fn parse_issue_ids(json: &str, a: u64, b: Option<u64>) -> Result<IssueIds, P
         a_parent: node.parent.map(|p| p.id),
         b: b_id,
     })
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct GhRateResource {
+    limit: u64,
+    remaining: u64,
+    #[serde(default)]
+    used: u64,
+    /// Epoch seconds.
+    reset: i64,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct GhRateResources {
+    core: GhRateResource,
+    graphql: GhRateResource,
+}
+
+#[derive(Deserialize)]
+struct GhRateLimit {
+    resources: GhRateResources,
+}
+
+fn budget(r: GhRateResource) -> Result<vett_core::ratelimit::Budget, PortError> {
+    let reset = Timestamp::from_second(r.reset)
+        .map_err(|e| PortError::internal(format!("unexpected rate limit reset from gh: {e}")))?;
+    Ok(vett_core::ratelimit::Budget {
+        limit: r.limit,
+        remaining: r.remaining,
+        used: r.used,
+        reset,
+    })
+}
+
+/// Output of `gh api rate_limit`: the REST (`core`) and GraphQL budgets.
+pub fn parse_rate_limit(
+    json: &str,
+    fetched_at: Timestamp,
+) -> Result<vett_core::ratelimit::RateLimits, PortError> {
+    let raw: GhRateLimit = decode(json)?;
+    Ok(vett_core::ratelimit::RateLimits {
+        rest: budget(raw.resources.core)?,
+        graphql: budget(raw.resources.graphql)?,
+        fetched_at,
+    })
+}
+
+#[derive(Deserialize)]
+struct RestRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RestPull {
+    number: u64,
+    title: String,
+    user: Option<GhUser>,
+    state: String,
+    #[serde(default)]
+    merged_at: Option<Timestamp>,
+    #[serde(default)]
+    draft: bool,
+    html_url: String,
+    head: RestRef,
+    base: RestRef,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    updated_at: Timestamp,
+    #[serde(default)]
+    requested_reviewers: Vec<GhRequestedReviewer>,
+    #[serde(default)]
+    requested_teams: Vec<GhRequestedReviewer>,
+}
+
+/// A page of `GET /repos/{repo}/pulls`. REST lists carry no reviews, mergeability or
+/// checks: those stay unknown.
+pub fn parse_rest_pulls(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortError> {
+    let raw: Vec<RestPull> = decode(json)?;
+    Ok(raw
+        .into_iter()
+        .map(|p| {
+            let state = match (p.state.as_str(), p.merged_at) {
+                ("open", _) => ItemState::Open,
+                (_, Some(_)) => ItemState::Merged,
+                _ => ItemState::Closed,
+            };
+            let mut requested = p.requested_reviewers;
+            requested.extend(p.requested_teams);
+            PullRequest {
+                repo: repo.clone(),
+                number: p.number,
+                title: p.title,
+                author: login(p.user),
+                state,
+                is_draft: p.draft,
+                url: p.html_url,
+                head_ref: p.head.name,
+                base_ref: p.base.name,
+                milestone: milestone_title(p.milestone),
+                labels: label_names(p.labels),
+                updated_at: p.updated_at,
+                board_status: None,
+                reviews: pr_reviews(requested, Vec::new()),
+                mergeable: MergeState::Unknown,
+                ci_status: None,
+                unresolved_threads: None,
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct RestIssue {
+    number: u64,
+    title: String,
+    user: Option<GhUser>,
+    #[serde(default)]
+    assignees: Vec<GhUser>,
+    state: String,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    milestone: Option<GhMilestoneRef>,
+    html_url: String,
+    updated_at: Timestamp,
+    /// Set on pull requests, which the issues endpoint lists too.
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+/// A page of `GET /repos/{repo}/issues`, without the pull requests it also lists. The
+/// second value is how many entries the page had (to tell a short last page).
+pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usize), PortError> {
+    let raw: Vec<RestIssue> = decode(json)?;
+    let count = raw.len();
+    let issues = raw
+        .into_iter()
+        .filter(|i| i.pull_request.is_none())
+        .map(|i| Issue {
+            repo: repo.clone(),
+            number: i.number,
+            title: i.title,
+            author: login(i.user),
+            assignees: i.assignees.into_iter().map(|u| u.login).collect(),
+            state: if i.state == "open" {
+                ItemState::Open
+            } else {
+                ItemState::Closed
+            },
+            labels: label_names(i.labels),
+            milestone: milestone_title(i.milestone),
+            url: i.html_url,
+            updated_at: i.updated_at,
+            board_status: None,
+        })
+        .collect();
+    Ok((issues, count))
 }

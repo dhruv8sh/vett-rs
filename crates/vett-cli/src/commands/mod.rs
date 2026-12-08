@@ -5,6 +5,7 @@ mod config;
 mod cost;
 pub mod daemon;
 mod events;
+mod gh;
 mod item;
 mod label;
 mod launch;
@@ -65,6 +66,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Milestone { command } => milestone::run(&ctx, command).await,
         Command::Label { command } => label::run(&ctx, command).await,
         Command::Cost(args) => cost::run(&ctx, args).await,
+        Command::Gh { command } => gh::run(&ctx, command).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Tui => tui::run(&ctx).await,
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),

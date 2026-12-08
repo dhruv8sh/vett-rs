@@ -41,6 +41,14 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
             out!("          post them with `vett review post --all` (asks first)");
         }
         out!("awake     {}", output::keep_awake(&status.keep_awake));
+        match &status.github {
+            Some(limits) => {
+                for line in super::gh::summary(limits) {
+                    out!("github    {line}");
+                }
+            }
+            None => out!("github    budget unknown (`vett gh limits --fresh`)"),
+        }
         if let Some(line) = recovered_line(&status.recovered) {
             out!("recovered {line}");
         }

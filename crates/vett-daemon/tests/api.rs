@@ -4865,3 +4865,70 @@ mod milestone_management {
         );
     }
 }
+
+fn gh_limits(rest: u64, graphql: u64) -> vett_core::ratelimit::RateLimits {
+    let resets_at: vett_core::Timestamp = "2100-01-01T00:00:00Z".parse().unwrap();
+    let budget = |remaining| vett_core::ratelimit::Budget {
+        limit: 5000,
+        remaining,
+        used: 5000 - remaining,
+        reset: resets_at,
+    };
+    vett_core::ratelimit::RateLimits {
+        rest: budget(rest),
+        graphql: budget(graphql),
+        fetched_at: "2026-12-09T00:00:00Z".parse().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn github_limits_report_both_budgets_and_the_rest_fallback() {
+    let h = harness();
+    // Unreadable limits: status still answers, without them.
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status["github"], Value::Null);
+
+    h.forge.set_rate_limits(gh_limits(4200, 0));
+    let (code, limits) = call(&h.app, "GET", "/v1/github/limits?fresh=true", None).await;
+    assert_eq!(code, StatusCode::OK, "{limits}");
+    assert_eq!(limits["rest"]["remaining"], 4200);
+    assert_eq!(limits["rest"]["low"], false);
+    assert_eq!(limits["graphql"]["remaining"], 0);
+    assert_eq!(limits["graphql"]["low"], true);
+    assert_eq!(limits["graphql"]["reset"], "2100-01-01T00:00:00Z");
+    assert_eq!(limits["reads_via"], "rest");
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status["github"]["reads_via"], "rest");
+
+    // A higher floor makes REST low too: reads stay on GraphQL, both low.
+    let (code, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/settings/github.floor_pct",
+        Some(json!({ "value": 90 })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, limits) = call(&h.app, "GET", "/v1/github/limits", None).await;
+    assert_eq!(limits["rest"]["low"], true);
+    assert_eq!(limits["reads_via"], "graphql");
+}
+
+#[tokio::test]
+async fn github_poll_delay_backs_off_as_the_budget_drops() {
+    use std::time::Duration;
+    let h = harness();
+    let base = Duration::from_secs(300);
+    assert_eq!(
+        h.state.github_poll_delay(base).await,
+        base,
+        "unknown limits"
+    );
+    h.forge.set_rate_limits(gh_limits(5000, 2000));
+    assert_eq!(h.state.github_poll_delay(base).await, base * 2);
+    h.forge.set_rate_limits(gh_limits(800, 800));
+    assert_eq!(h.state.github_poll_delay(base).await, base * 4);
+    // Both below the floor: wait for the reset.
+    h.forge.set_rate_limits(gh_limits(0, 0));
+    assert!(h.state.github_poll_delay(base).await > Duration::from_secs(3600));
+}

@@ -13,7 +13,7 @@ use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
 use crate::cost::{CostEntry, Metered};
-use crate::error::PortError;
+use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
@@ -296,6 +296,19 @@ pub trait Forge: Send + Sync {
         board: &BoardRef,
         filter: Option<&str>,
     ) -> Result<ProjectSnapshot, PortError>;
+    /// Both GitHub API budgets. `fresh` asks GitHub now; otherwise a recent reading may be
+    /// returned. Reading them costs no budget.
+    async fn rate_limits(&self, fresh: bool) -> Result<crate::ratelimit::RateLimits, PortError> {
+        let _ = fresh;
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "this forge does not report rate limits",
+        ))
+    }
+    /// The budget settings to route reads by (see [`crate::ratelimit::is_low`]).
+    fn set_budget_policy(&self, policy: crate::ratelimit::BudgetPolicy) {
+        let _ = policy;
+    }
 }
 
 #[async_trait]

@@ -5,7 +5,8 @@ pub mod parse;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
@@ -16,6 +17,7 @@ use vett_core::forge::{
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
+use vett_core::ratelimit::{Api, BudgetPolicy, RateLimits};
 use vett_core::review::{PostReview, ReviewRequest};
 use vett_proc::Cmd;
 
@@ -27,7 +29,15 @@ pub struct GhForge {
     timeout: Duration,
     /// Creating a review is slower than a read and must not be abandoned lightly.
     post_timeout: Duration,
+    /// The last budgets read, and when.
+    limits: Mutex<Option<(Instant, RateLimits)>>,
+    policy: Mutex<BudgetPolicy>,
+    /// The signed-in login, once read (REST has no `@me` filter).
+    login: Mutex<Option<String>>,
 }
+
+/// How long a budget reading is trusted before routing asks GitHub again.
+const LIMITS_TTL: Duration = Duration::from_secs(60);
 
 impl GhForge {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
@@ -35,7 +45,175 @@ impl GhForge {
             bin: bin.into(),
             timeout: Duration::from_secs(30),
             post_timeout: Duration::from_secs(120),
+            limits: Mutex::new(None),
+            policy: Mutex::new(BudgetPolicy::default()),
+            login: Mutex::new(None),
         }
+    }
+
+    fn policy(&self) -> BudgetPolicy {
+        *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_limits(&self) -> Option<RateLimits> {
+        let cached = self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < LIMITS_TTL)
+            .map(|(_, l)| *l)
+    }
+
+    /// Reads both budgets from GitHub (free) and remembers them.
+    async fn fetch_limits(&self) -> Result<RateLimits, PortError> {
+        let json = self.gh(args::rate_limit_args()).await?;
+        let limits = parse::parse_rate_limit(&json, jiff::Timestamp::now())?;
+        *self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), limits));
+        Ok(limits)
+    }
+
+    /// Recent budgets, read again when stale; `None` when they cannot be read.
+    async fn current_limits(&self) -> Option<RateLimits> {
+        match self.cached_limits() {
+            Some(l) => Some(l),
+            None => self.fetch_limits().await.ok(),
+        }
+    }
+
+    /// Whether list reads should go over REST: GraphQL is below the floor and REST is not.
+    async fn prefer_rest(&self) -> bool {
+        let Some(limits) = self.current_limits().await else {
+            return false;
+        };
+        vett_core::ratelimit::read_api(&limits, &self.policy(), jiff::Timestamp::now()) == Api::Rest
+    }
+
+    /// `err`, with the reset time of the exhausted budget in its hint when it is a rate
+    /// limit error and the budgets can be read.
+    async fn with_reset(&self, err: PortError) -> PortError {
+        if err.kind != PortErrorKind::RateLimited {
+            return err;
+        }
+        let Ok(limits) = self.fetch_limits().await else {
+            return err;
+        };
+        let api = if err.message.contains("GraphQL") {
+            Api::Graphql
+        } else {
+            Api::Rest
+        };
+        let hint = format!(
+            "the GitHub {} budget resets at {}; see `vett gh limits`",
+            api.as_str(),
+            limits.budget(api).reset
+        );
+        err.with_hint(hint)
+    }
+
+    /// Whether `err` is a GraphQL budget running out (not a secondary limit, which covers
+    /// both APIs), so the read may go over REST instead.
+    fn graphql_exhausted(err: &PortError) -> bool {
+        err.kind == PortErrorKind::RateLimited
+            && err.message.contains("GraphQL")
+            && !err.message.contains("secondary")
+    }
+
+    async fn login(&self) -> Result<String, PortError> {
+        if let Some(l) = self
+            .login
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(l);
+        }
+        let l = self.current_user().await?;
+        *self
+            .login
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(l.clone());
+        Ok(l)
+    }
+
+    /// `list_prs` over REST, page by page up to `query.limit`.
+    async fn rest_prs(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<PullRequest>, PortError> {
+        let me = if query.mine {
+            Some(self.login().await?)
+        } else {
+            None
+        };
+        let limit = query.limit as usize;
+        let mut prs = Vec::new();
+        let mut page = 1;
+        while prs.len() < limit {
+            let json = self
+                .gh_read(args::rest_pulls_args(
+                    repo,
+                    query.state,
+                    page,
+                    args::REST_PAGE,
+                ))
+                .await?;
+            let got = parse::parse_rest_pulls(repo, &json)?;
+            let full = got.len() == args::REST_PAGE as usize;
+            prs.extend(
+                got.into_iter()
+                    .filter(|p| me.as_ref().is_none_or(|me| &p.author == me)),
+            );
+            if !full {
+                break;
+            }
+            page += 1;
+        }
+        prs.truncate(limit);
+        Ok(prs)
+    }
+
+    /// `list_issues` over REST, page by page up to `query.limit`.
+    async fn rest_issues(
+        &self,
+        repo: &RepoSlug,
+        query: &ListQuery,
+    ) -> Result<Vec<Issue>, PortError> {
+        let me = if query.mine {
+            Some(self.login().await?)
+        } else {
+            None
+        };
+        let limit = query.limit as usize;
+        let mut issues = Vec::new();
+        let mut page = 1;
+        while issues.len() < limit {
+            let json = self
+                .gh_read(args::rest_issues_args(
+                    repo,
+                    query.state,
+                    me.as_deref(),
+                    page,
+                    args::REST_PAGE,
+                ))
+                .await?;
+            let (got, count) = parse::parse_rest_issues(repo, &json)?;
+            issues.extend(got);
+            if count < args::REST_PAGE as usize {
+                break;
+            }
+            page += 1;
+        }
+        issues.truncate(limit);
+        Ok(issues)
     }
 
     /// Overrides the 120 s limit on posting a review and fetching a project view's items.
@@ -104,7 +282,20 @@ impl Forge for GhForge {
         repo: &RepoSlug,
         query: &ListQuery,
     ) -> Result<Vec<PullRequest>, PortError> {
-        let json = self.gh_read(args::pr_list_args(repo, query)).await?;
+        if self.prefer_rest().await {
+            return self.rest_prs(repo, query).await;
+        }
+        let json = match self.gh_read(args::pr_list_args(repo, query)).await {
+            Ok(json) => json,
+            Err(e) if Self::graphql_exhausted(&e) => {
+                // Failing over REST too, the GraphQL rate limit is the error to report.
+                return match self.rest_prs(repo, query).await {
+                    Ok(prs) => Ok(prs),
+                    Err(_) => Err(self.with_reset(e).await),
+                };
+            }
+            Err(e) => return Err(self.with_reset(e).await),
+        };
         let mut prs = parse::parse_prs(repo, &json)?;
         if query.state == StateFilter::Closed {
             prs.retain(|p| p.state != ItemState::Open);
@@ -117,8 +308,31 @@ impl Forge for GhForge {
         repo: &RepoSlug,
         query: &ListQuery,
     ) -> Result<Vec<Issue>, PortError> {
-        let json = self.gh_read(args::issue_list_args(repo, query)).await?;
-        parse::parse_issues(repo, &json)
+        if self.prefer_rest().await {
+            return self.rest_issues(repo, query).await;
+        }
+        match self.gh_read(args::issue_list_args(repo, query)).await {
+            Ok(json) => parse::parse_issues(repo, &json),
+            Err(e) if Self::graphql_exhausted(&e) => match self.rest_issues(repo, query).await {
+                Ok(issues) => Ok(issues),
+                Err(_) => Err(self.with_reset(e).await),
+            },
+            Err(e) => Err(self.with_reset(e).await),
+        }
+    }
+
+    async fn rate_limits(&self, fresh: bool) -> Result<RateLimits, PortError> {
+        match self.cached_limits() {
+            Some(l) if !fresh => Ok(l),
+            _ => self.fetch_limits().await,
+        }
+    }
+
+    fn set_budget_policy(&self, policy: BudgetPolicy) {
+        *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
     async fn current_user(&self) -> Result<String, PortError> {
