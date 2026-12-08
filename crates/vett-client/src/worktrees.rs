@@ -31,4 +31,13 @@ impl Client {
     pub async fn worktree_prune(&self, req: &PruneReq) -> Result<PruneReportDto, ClientError> {
         self.post(routes::WORKTREES_PRUNE, req).await
     }
+
+    /// `POST /v1/branches/prune`: deletes (or, with `dry_run`, lists) the local branches
+    /// that are safe to delete.
+    pub async fn branch_prune(
+        &self,
+        req: &vett_api::BranchPruneReq,
+    ) -> Result<vett_api::BranchPruneReportDto, ClientError> {
+        self.post(vett_api::routes::BRANCHES_PRUNE, req).await
+    }
 }

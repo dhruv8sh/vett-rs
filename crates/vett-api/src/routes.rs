@@ -79,6 +79,8 @@ pub const WORKTREES_MAP: &str = "/v1/worktrees/map";
 pub const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
 pub const WORKTREES_GC: &str = "/v1/worktrees/gc";
 pub const WORKTREES_DU: &str = "/v1/worktrees/du";
+/// Deletes the local branches that are safe to delete (`POST`).
+pub const BRANCHES_PRUNE: &str = "/v1/branches/prune";
 pub const EVENTS: &str = "/v1/events";
 /// SSE event name of the frame the daemon sends just before it ends event streams on
 /// shutdown. A stream that ends without it should be resumed.

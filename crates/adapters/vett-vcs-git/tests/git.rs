@@ -1033,3 +1033,26 @@ async fn merged_since_needs_new_commits_contained_in_the_base() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn local_branches_count_unpushed_and_ahead_commits() {
+    let (_tmp, root, _) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    let default = "main";
+    git(&root, &["branch", "empty"]);
+    git(&root, &["checkout", "-q", "-b", "work"]);
+    std::fs::write(root.join("w.txt"), "w\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "one"]);
+    git(&root, &["checkout", "-q", default]);
+    let get = |list: &[vett_core::vcs::LocalBranch], name: &str| {
+        let b = list.iter().find(|b| b.name == name).unwrap();
+        (b.unpushed, b.ahead)
+    };
+    let list = vcs.local_branches(&root, default).await.unwrap();
+    assert_eq!(get(&list, "empty"), (0, 0));
+    assert_eq!(get(&list, "work"), (1, 1));
+    git(&root, &["push", "-q", "origin", "work"]);
+    let list = vcs.local_branches(&root, default).await.unwrap();
+    assert_eq!(get(&list, "work"), (0, 1));
+}

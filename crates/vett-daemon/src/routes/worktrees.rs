@@ -20,6 +20,7 @@ pub fn routes() -> Router<AppState> {
         .route(vett_api::routes::WORKTREES_PRUNE, post(prune))
         .route(vett_api::routes::WORKTREES_GC, post(gc))
         .route(vett_api::routes::WORKTREES_DU, get(du))
+        .route(vett_api::routes::BRANCHES_PRUNE, post(prune_branches))
 }
 
 pub async fn list(
@@ -86,4 +87,23 @@ pub async fn prune(
         .prune(scope, req.force, req.dry_run, only.as_deref())
         .await?;
     Ok(Json(convert::prune_report(report)))
+}
+
+/// `POST /v1/branches/prune`.
+pub async fn prune_branches(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<vett_api::BranchPruneReq>,
+) -> Result<Json<vett_api::BranchPruneReportDto>, ApiError> {
+    let scope = resolve_scope(&s, req.scope, req.cwd.as_deref()).await?;
+    let opts = vett_core::services::branches::BranchPruneOpts {
+        all: req.all,
+        force: req.force,
+        dry_run: req.dry_run,
+        only: req
+            .only
+            .map(|o| o.into_iter().map(|b| (b.project, b.branch)).collect()),
+        cwd: req.cwd.map(std::path::PathBuf::from),
+    };
+    let report = s.tasks.prune_branches(scope, &*s.processes, &opts).await?;
+    Ok(Json(convert::branch_prune_report(report)))
 }

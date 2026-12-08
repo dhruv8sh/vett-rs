@@ -13,6 +13,16 @@ pub struct RepoInfo {
     pub default_branch: String,
 }
 
+/// A local branch and how far it is from being safe to delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBranch {
+    pub name: String,
+    /// Commits on it that no remote-tracking branch has (as last fetched).
+    pub unpushed: u64,
+    /// Commits on it that the default branch does not have.
+    pub ahead: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeEntry {
     pub path: PathBuf,

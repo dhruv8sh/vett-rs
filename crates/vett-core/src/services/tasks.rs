@@ -66,16 +66,16 @@ pub struct SyncReport {
 }
 
 pub struct TaskService {
-    store: Arc<dyn Store>,
-    tasks: Arc<dyn TaskStore>,
-    vcs: Arc<dyn Vcs>,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) tasks: Arc<dyn TaskStore>,
+    pub(crate) vcs: Arc<dyn Vcs>,
     forge: Arc<dyn Forge>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     events: Arc<EventLog>,
     worktree_root: PathBuf,
     /// Serializes create/abandon so two requests cannot race for one slug.
-    write_lock: futures::lock::Mutex<()>,
+    pub(crate) write_lock: futures::lock::Mutex<()>,
 }
 
 impl TaskService {
@@ -443,7 +443,10 @@ impl TaskService {
     }
 
     /// Open pull requests first, then closed ones, each newest first.
-    async fn project_prs(&self, project: &Project) -> Result<Vec<PullRequest>, PortError> {
+    pub(crate) async fn project_prs(
+        &self,
+        project: &Project,
+    ) -> Result<Vec<PullRequest>, PortError> {
         let Some(repo) = &project.repo else {
             return Ok(Vec::new());
         };
@@ -461,7 +464,12 @@ impl TaskService {
 
     /// Moves `task` (already checked) to `to`, recording `pr` on it, and emits
     /// `task.updated`. The caller holds the write lock.
-    async fn move_task(&self, mut task: Task, to: TaskStatus, pr: Option<u64>) -> CoreResult<Task> {
+    pub(crate) async fn move_task(
+        &self,
+        mut task: Task,
+        to: TaskStatus,
+        pr: Option<u64>,
+    ) -> CoreResult<Task> {
         let from = task.status;
         task.move_to(to, self.clock.now())?;
         if pr.is_some() {

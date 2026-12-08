@@ -1,6 +1,7 @@
 pub mod authoring;
 pub mod base;
 pub mod boards;
+pub mod branches;
 pub mod builds;
 pub mod costs;
 pub mod disk;

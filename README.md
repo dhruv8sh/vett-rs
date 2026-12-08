@@ -130,6 +130,7 @@ vett pr create fix-login              # push and open the PR (asks first); the t
 vett task status fix-login blocked    # set a status by hand (an abandoned task can still be marked done)
 vett task sync                        # open PR → in_review, merged PR or branch merged without one → done (the daemon does it every 5 min)
 vett task prune                       # remove worktrees abandoned tasks left behind (--done: done tasks' too)
+vett branch prune --dry-run           # which local branches are safe to delete, and why not
 
 # Pull requests and issues
 vett pr ready 123                     # or `vett pr draft 123`
@@ -301,7 +302,25 @@ Prune removes idle worktrees and is careful:
 - A worktree with uncommitted changes is skipped unless you pass `--force` (the TUI never
   forces).
 - A worktree whose directory is already gone is cleaned from git's list.
-- Branches are kept, and a task keeps its record.
+- Branches are kept, and a task keeps its record (`vett branch prune` deletes branches).
+
+### Pruning branches
+
+```
+vett branch prune [--dry-run] [--yes] [--force] [--all] [--current]   # --json for scripts
+```
+
+Deletes local `vett/*` branches (every local branch with `--all`; never the default one)
+that are safe to delete: their pull request merged or closed, no commits beyond the
+default branch, or every commit already on a remote. Each kept branch is listed with why:
+
+- the current branch (the main checkout's, or the one you are in): always kept;
+- a branch checked out in a worktree with a running agent: always kept;
+- a branch checked out in another worktree: kept unless `--force`, which removes that worktree;
+- unpushed commits and no pull request: kept unless `--force`.
+
+A deleted branch's task moves to `done` when its pull request merged, else to `abandoned`.
+It asks before deleting unless `--yes`.
 - It lists what it would remove and asks first (`--yes` skips the question, `--dry-run` only
   lists).
 

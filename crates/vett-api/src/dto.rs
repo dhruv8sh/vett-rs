@@ -348,6 +348,78 @@ pub struct PruneReq {
     pub only: Option<Vec<String>>,
 }
 
+/// `POST /v1/branches/prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BranchPruneReq {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Every local branch, not only `vett/*` ones.
+    #[serde(default)]
+    pub all: bool,
+    /// Also delete branches with unpushed commits and no pull request, and branches checked
+    /// out in a worktree without an agent (removing the worktree).
+    #[serde(default)]
+    pub force: bool,
+    /// Report what would be deleted, delete nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Delete at most these branches (the confirmed dry run's `deleted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<BranchRefDto>>,
+}
+
+/// A local branch of a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchRefDto {
+    pub project: String,
+    pub branch: String,
+}
+
+/// A branch `vett branch prune` deleted (or would).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedBranchDto {
+    pub project: String,
+    pub branch: String,
+    /// Why it is safe to delete.
+    pub reason: String,
+    /// The worktree removed with it (only with `force`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The linked task's slug, and the status it moved (or would move) to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+}
+
+/// A branch `vett branch prune` kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedBranchDto {
+    pub project: String,
+    pub branch: String,
+    pub reason: String,
+    /// `force` would delete it.
+    pub forcible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedBranchDto {
+    pub project: String,
+    pub branch: String,
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BranchPruneReportDto {
+    pub deleted: Vec<PrunedBranchDto>,
+    pub skipped: Vec<SkippedBranchDto>,
+    pub failed: Vec<FailedBranchDto>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// `POST /v1/worktrees/gc`: applies each project's `worktree.gc.*` policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GcReq {
