@@ -475,17 +475,21 @@ impl AppState {
 
     /// What this daemon recovered at startup from a previous one.
     pub fn recovered(&self) -> vett_api::RecoveredDto {
-        *self.recovered.lock().expect("recovered poisoned")
+        self.recovered.lock().expect("recovered poisoned").clone()
     }
 
     /// Cancels builds a previous daemon left queued or running, then re-checks the queue every
     /// second (load changes even when no build ends). Returns how many builds were cancelled.
     pub async fn start_builds(&self) -> anyhow::Result<usize> {
         let leftover = self.builds.recover().await?;
-        self.recovered
-            .lock()
-            .expect("recovered poisoned")
-            .builds_cancelled = leftover;
+        let count = leftover.cancelled.len();
+        {
+            let mut recovered = self.recovered.lock().expect("recovered poisoned");
+            recovered.builds_cancelled = count;
+            recovered.builds_cancelled_ids =
+                leftover.cancelled.iter().map(ToString::to_string).collect();
+            recovered.builds_stopped = leftover.stopped;
+        }
         let state = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -499,7 +503,7 @@ impl AppState {
                 }
             }
         });
-        Ok(leftover)
+        Ok(count)
     }
 
     /// Starts every review the queue admits now (in the background); each started review,

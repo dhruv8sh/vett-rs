@@ -173,12 +173,20 @@ fn state_text(b: &BuildDto) -> String {
     }
 }
 
-fn note(b: &BuildDto) -> &str {
+/// Why a build was cancelled when a daemon that died left it queued or running.
+const RESTARTED: &str = "daemon restarted";
+
+fn note(b: &BuildDto) -> std::borrow::Cow<'_, str> {
+    if b.state == "cancelled" && b.reason.as_deref() == Some(RESTARTED) {
+        // Builds are not rerun on their own: offer it.
+        return format!("{RESTARTED} · R to run again").into();
+    }
     b.waiting
         .as_deref()
         .or(b.fallback.as_deref())
         .or(b.reason.as_deref())
         .unwrap_or("")
+        .into()
 }
 
 /// The "where" column: `local`, the remote's name, or `name→local` after a fallback.
@@ -216,7 +224,7 @@ fn matches(filter: &Filter, b: &BuildDto) -> bool {
         &place,
         b.project.as_deref().unwrap_or("-"),
         &b.command,
-        note(b),
+        &note(b),
     ])
 }
 
@@ -595,6 +603,15 @@ mod tests {
             Msg::Done(Done::BuildCancelled(Box::new(build("run00001", "running")))),
         );
         assert!(fx.contains(&Effect::Fetch(Resource::Builds)));
+    }
+
+    #[test]
+    fn a_build_cancelled_by_a_restart_offers_a_rerun() {
+        let mut b = build("a", "cancelled");
+        b.reason = Some(RESTARTED.into());
+        assert_eq!(note(&b), "daemon restarted · R to run again");
+        b.reason = Some("cancelled by user".into());
+        assert_eq!(note(&b), "cancelled by user");
     }
 
     #[test]

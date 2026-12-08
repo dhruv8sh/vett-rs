@@ -1,5 +1,7 @@
 //! Runs external tools with a timeout and maps failures to `PortError`.
 
+pub mod group;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;

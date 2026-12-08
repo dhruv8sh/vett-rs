@@ -2002,9 +2002,16 @@ pub struct FakeRunner {
     running: Arc<Mutex<Running>>,
     started: Mutex<Vec<String>>,
     fail_next: Mutex<Option<PortError>>,
+    /// The logs `reap` was asked about, in order.
+    reaped: Mutex<Vec<PathBuf>>,
 }
 
 impl FakeRunner {
+    /// The logs whose leftover builds `reap` was asked to stop, in order.
+    pub fn reaped(&self) -> Vec<PathBuf> {
+        self.reaped.lock().unwrap().clone()
+    }
+
     /// Commands in start order (failed starts are not recorded).
     pub fn started(&self) -> Vec<String> {
         self.started.lock().unwrap().clone()
@@ -2029,6 +2036,12 @@ impl FakeRunner {
 
 #[async_trait]
 impl BuildRunner for FakeRunner {
+    /// Stops one group per log asked about.
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        self.reaped.lock().unwrap().push(log.to_path_buf());
+        Ok(1)
+    }
+
     async fn start(
         &self,
         command: &str,

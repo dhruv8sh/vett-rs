@@ -518,7 +518,11 @@ async fn recover_cancels_leftover_builds() {
     for job in [&running, &queued, &done] {
         h.store.insert_build(job).await.unwrap();
     }
-    assert_eq!(h.builds.recover().await.unwrap(), 2);
+    let recovered = h.builds.recover().await.unwrap();
+    assert_eq!(recovered.cancelled, vec![queued.id, running.id]);
+    // Only the running build had processes to stop.
+    assert_eq!(recovered.stopped, 1);
+    assert_eq!(h.runner.reaped(), vec![running.log.clone()]);
     for id in [running.id, queued.id] {
         let job = h.builds.get(id).await.unwrap();
         assert_eq!(job.state, BuildState::Cancelled);
