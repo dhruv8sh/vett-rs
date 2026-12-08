@@ -121,6 +121,7 @@ vett review open <id>                 # its pull request in the browser
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
+vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review

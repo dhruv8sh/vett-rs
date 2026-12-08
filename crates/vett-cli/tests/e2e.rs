@@ -34,6 +34,8 @@ case "$1 $2" in
   "label list") cat "$VETT_FAKE_GH_DIR/labels.json" ;;
   "api graphql") cat "$VETT_FAKE_GH_DIR/project_items.json" ;;
   "api repos/"*"/milestones?state=all&per_page=100") cat "$VETT_FAKE_GH_DIR/milestones.json" ;;
+  "api repos/"*"/issues/42/comments?per_page=100") echo '[[{"user":{"login":"maria"},"body":"Also on iOS."}]]' ;;
+  "api repos/"*"/issues/42") cat "$VETT_FAKE_GH_DIR/issue.json" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac
 "#;
@@ -2342,4 +2344,42 @@ fn worktree_list_and_prune_dry_run() {
     let (code, report) = env.json(&["worktree", "prune", "--yes", "--current"]);
     assert_eq!(code, 0, "{report}");
     assert!(!extra.exists());
+}
+
+#[test]
+fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "--from-issue", "#42"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["slug"], "login-fails-on-safari");
+    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["issue"], 42);
+
+    let (code, launched) = env.json(&[
+        "task",
+        "new",
+        "safari again",
+        "--from-issue",
+        "42",
+        "--launch",
+        "-p",
+        "go",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    let prompt = recorded_argv(&record).last().unwrap().clone();
+    assert!(
+        prompt.starts_with("This task is for issue #42 of acme/widget: Login fails on Safari"),
+        "{prompt}"
+    );
+    for part in ["Steps: open the page.", "maria", "Also on iOS."] {
+        assert!(prompt.contains(part), "{part} missing from {prompt}");
+    }
+    assert!(prompt.ends_with("\n\ngo"), "{prompt}");
+
+    let (code, err) = env.json(&["task", "new"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, err) = env.json(&["task", "new", "--from-issue", "acme/other#4"]);
+    assert_eq!(code, 2, "{err}");
 }

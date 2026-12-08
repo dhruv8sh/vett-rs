@@ -1,6 +1,7 @@
 //! Tasks: one branch and one worktree each, moving through a small state machine.
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -289,22 +290,17 @@ pub fn issue_prompt(issue: &ForgeItem, comments: &[IssueComment]) -> String {
         issue.number, issue.repo, issue.title, issue.url
     );
     if !issue.labels.is_empty() {
-        text.push_str(&format!("Labels: {}\n", issue.labels.join(", ")));
+        let _ = writeln!(text, "Labels: {}", issue.labels.join(", "));
     }
     let body = issue.body.trim();
-    text.push_str("\n");
-    text.push_str(if body.is_empty() {
+    let body = if body.is_empty() {
         "(no description)"
     } else {
         body
-    });
-    text.push('\n');
+    };
+    let _ = writeln!(text, "\n{body}");
     for c in comments {
-        text.push_str(&format!(
-            "\n---\nComment by {}:\n\n{}\n",
-            c.author,
-            c.body.trim()
-        ));
+        let _ = writeln!(text, "\n---\nComment by {}:\n\n{}", c.author, c.body.trim());
     }
     text
 }

@@ -173,6 +173,7 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
                 priority: form.priority.clone(),
                 launch: form.launch,
                 prompt: form.prompt.clone(),
+                issue: form.issue.as_ref().map(|(_, number)| *number),
             }];
         }
         KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % FIELDS,
@@ -466,6 +467,7 @@ mod tests {
                 priority: "normal".into(),
                 launch: true,
                 prompt: None,
+                issue: None,
             }),
             "{fx:?}"
         );
