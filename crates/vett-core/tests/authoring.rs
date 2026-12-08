@@ -8,7 +8,7 @@ use vett_core::forge::{BoardRef, ItemKind};
 use vett_core::ports::{DraftWriter, Store, TaskStore};
 use vett_core::project::{Project, RepoSlug};
 use vett_core::services::authoring::{
-    AuthoringService, CreateIssue, CreatePr, IssueOptions, PrOptions, WriterResult,
+    AuthoringService, CreateIssue, CreatePr, IssueOptions, LinkOutcome, PrOptions, WriterResult,
 };
 use vett_core::services::events::EventLog;
 use vett_core::services::settings::SettingsService;
@@ -558,7 +558,7 @@ async fn create_issue_checks_milestone_and_labels_exist() {
         body: "b".into(),
         milestone: milestone.map(str::to_string),
         labels: labels.iter().map(|s| (*s).to_string()).collect(),
-        status: None,
+        ..CreateIssue::default()
     };
     let e = w
         .service
@@ -678,6 +678,77 @@ async fn a_status_without_a_board_is_invalid() {
         .await
         .unwrap_err();
     assert!(matches!(e, CoreError::Invalid { .. }));
+}
+
+#[tokio::test]
+async fn a_new_issue_is_linked_to_its_parent_and_blockers_and_failures_are_reported() {
+    let w = world().await;
+    let created = w
+        .service
+        .create_issue(
+            w.project.id,
+            CreateIssue {
+                title: "Child".into(),
+                parent: Some(7),
+                blocked_by: vec![9, 9, 10],
+                ..CreateIssue::default()
+            },
+        )
+        .await
+        .unwrap();
+    let n = created.created.number;
+    let repo = RepoSlug::new("acme", "widget");
+    assert_eq!(
+        created.parent,
+        Some(LinkOutcome {
+            number: 7,
+            error: None
+        })
+    );
+    let blockers: Vec<u64> = created.blocked_by.iter().map(|l| l.number).collect();
+    assert_eq!(blockers, [9, 10], "deduplicated");
+    assert_eq!(
+        w.forge.edits(),
+        [
+            ForgeEdit::Parent {
+                repo: repo.clone(),
+                child: n,
+                parent: Some(7)
+            },
+            ForgeEdit::BlockedBy {
+                repo: repo.clone(),
+                number: n,
+                by: 9,
+                blocked: true
+            },
+            ForgeEdit::BlockedBy {
+                repo: repo.clone(),
+                number: n,
+                by: 10,
+                blocked: true
+            },
+        ]
+    );
+    // A link that fails is reported; the issue stays created.
+    w.forge
+        .fail_links(PortError::new(PortErrorKind::NotFound, "no issue #99"));
+    let created = w
+        .service
+        .create_issue(
+            w.project.id,
+            CreateIssue {
+                title: "y".into(),
+                parent: Some(99),
+                ..CreateIssue::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        created.parent.unwrap().error.unwrap().contains("#99"),
+        "the error is reported"
+    );
+    assert_eq!(w.forge.created_issues().len(), 2);
 }
 
 #[tokio::test]

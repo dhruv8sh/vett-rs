@@ -694,6 +694,7 @@ pub fn classify_failure(stderr: &str) -> PortError {
     } else if has(&[
         "could not resolve to a repository",
         "could not resolve to a pullrequest",
+        "could not resolve to an issue",
         "http 404",
     ]) {
         PortError::new(PortErrorKind::NotFound, first_line(text))
@@ -1458,4 +1459,77 @@ pub fn parse_project_snapshot(json: &str) -> Result<ProjectSnapshot, PortError> 
         );
     }
     snapshot.ok_or_else(|| PortError::internal("gh returned no pages"))
+}
+
+/// The label `POST repos/{o}/{r}/labels` answered with.
+pub fn parse_created_label(repo: &RepoSlug, json: &str) -> Result<Label, PortError> {
+    let l: GhRepoLabel = decode(json)?;
+    Ok(Label {
+        repo: repo.clone(),
+        name: l.name,
+        color: l.color,
+        description: l.description.unwrap_or_default(),
+    })
+}
+
+/// Whether a failed label creation failed because the label exists.
+pub fn label_exists(stdout: &str) -> bool {
+    stdout.contains("already_exists")
+}
+
+/// Node ids from [`crate::args::issue_ids_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueIds {
+    pub a: String,
+    pub a_parent: Option<String>,
+    pub b: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsData {
+    data: Option<GhIdsRepoWrap>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsRepoWrap {
+    repository: Option<GhIdsRepo>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsRepo {
+    a: Option<GhIdNode>,
+    #[serde(default)]
+    b: Option<GhIdNode>,
+}
+
+#[derive(Deserialize)]
+struct GhIdNode {
+    id: String,
+    #[serde(default)]
+    parent: Option<GhId>,
+}
+
+#[derive(Deserialize)]
+struct GhId {
+    id: String,
+}
+
+/// `NotFound` when issue `a` (or, when `b` was asked for, issue `b`) does not exist.
+pub fn parse_issue_ids(json: &str, a: u64, b: Option<u64>) -> Result<IssueIds, PortError> {
+    let raw: GhIdsData = decode(json)?;
+    let repo = raw.data.and_then(|d| d.repository).ok_or_else(|| {
+        PortError::new(PortErrorKind::NotFound, "repository not found")
+            .with_hint("check the repository exists and you have access")
+    })?;
+    let missing = |n: u64| PortError::new(PortErrorKind::NotFound, format!("no issue #{n}"));
+    let node = repo.a.ok_or_else(|| missing(a))?;
+    let b_id = match b {
+        Some(n) => Some(repo.b.ok_or_else(|| missing(n))?.id),
+        None => None,
+    };
+    Ok(IssueIds {
+        a: node.id,
+        a_parent: node.parent.map(|p| p.id),
+        b: b_id,
+    })
 }

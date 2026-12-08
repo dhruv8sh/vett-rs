@@ -17,7 +17,7 @@ use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -211,6 +211,24 @@ pub trait Forge: Send + Sync {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
+    ) -> Result<(), PortError>;
+    /// Creates label `label` in `repo` and returns it as GitHub stored it.
+    async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError>;
+    /// Makes issue `child` a sub-issue of issue `parent` (replacing any parent it had), or
+    /// of no issue (`None`; nothing to do when it has none).
+    async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> Result<(), PortError>;
+    /// Marks issue `number` as blocked by issue `by` (`blocked`), or no longer blocked by it.
+    async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
     ) -> Result<(), PortError>;
     /// The open pull request whose head is branch `head` of `repo`, if any.
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError>;

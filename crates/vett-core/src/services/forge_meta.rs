@@ -1,5 +1,6 @@
-//! Milestones and labels of the registered repositories: listing them, and changing an
-//! issue's or pull request's milestone or labels (only to ones that already exist).
+//! Milestones and labels of the registered repositories: listing them, creating labels, and
+//! changing an issue's or pull request's milestone or labels (only to ones that already
+//! exist), sub-issue parent, dependencies and board Status.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -10,7 +11,9 @@ use serde_json::json;
 
 use crate::error::{CoreError, CoreResult, PortError};
 use crate::event::{EventKind, NewEvent};
-use crate::forge::{ForgeItem, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState};
+use crate::forge::{
+    ForgeItem, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState, NewLabel,
+};
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
 use crate::services::boards::{BoardPrefs, Boards, board_warning};
@@ -25,6 +28,18 @@ pub enum ItemChange {
     Labels(LabelEdit),
     /// The pull request is now a draft (`true`) or ready for review (`false`).
     Draft(bool),
+    /// The issue is now a sub-issue of issue `N` (`None`: of none).
+    Parent(Option<u64>),
+    /// The issue is now blocked by issue `by` (`blocked`), or no longer.
+    BlockedBy {
+        by: u64,
+        blocked: bool,
+    },
+    /// The item now has Status `status` on board `board` (its title).
+    Status {
+        board: String,
+        status: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +55,7 @@ pub struct ForgeMetaService {
     forge: Arc<dyn Forge>,
     events: Arc<EventLog>,
     boards: Boards,
+    prefs: BoardPrefs,
 }
 
 impl ForgeMetaService {
@@ -50,13 +66,15 @@ impl ForgeMetaService {
             forge,
             events,
             boards,
+            prefs: BoardPrefs::new(),
         }
     }
 
     /// Prefers these boards when an item is on several projects.
     #[must_use]
     pub fn with_board_prefs(mut self, prefs: BoardPrefs) -> Self {
-        self.boards = Boards::new(self.forge.clone(), prefs);
+        self.boards = Boards::new(self.forge.clone(), prefs.clone());
+        self.prefs = prefs;
         self
     }
 
@@ -240,6 +258,145 @@ impl ForgeMetaService {
         Ok(update)
     }
 
+    /// Creates a label in `repo`. The name is trimmed; the colour (`#` optional) must be six
+    /// hex digits. `Invalid` for an empty name, a comma in it (gh cannot apply such a
+    /// label) or a bad colour; `Conflict` when `repo` has a label of that name (ignoring
+    /// case, as GitHub does).
+    pub async fn create_label(&self, repo: &RepoSlug, label: NewLabel) -> CoreResult<Label> {
+        self.project_of(repo).await?;
+        let name = label.name.trim().to_string();
+        if name.is_empty() {
+            return Err(invalid("the label needs a name"));
+        }
+        if name.contains(',') {
+            return Err(invalid(format!(
+                "label `{name}` has a comma: gh splits label names on commas"
+            )));
+        }
+        let color = match label.color.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(c) => {
+                let hex = c.strip_prefix('#').unwrap_or(c);
+                if hex.len() != 6 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Err(CoreError::Invalid {
+                        message: format!("`{c}` is not a colour"),
+                        hint: Some("use six hex digits, e.g. a2eeef or #a2eeef".to_string()),
+                    });
+                }
+                Some(hex.to_ascii_lowercase())
+            }
+        };
+        let existing = self.forge.list_labels(repo).await?;
+        if let Some(same) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&name)) {
+            return Err(CoreError::Conflict {
+                message: format!("{repo} already has label `{}`", same.name),
+                hint: None,
+            });
+        }
+        let label = NewLabel {
+            name,
+            color,
+            description: label.description.trim().to_string(),
+        };
+        Ok(self.forge.create_label(repo, &label).await?)
+    }
+
+    /// Makes issue `child` a sub-issue of issue `parent` of the same repository (replacing
+    /// its parent), or of none (`None`). `Invalid` when they are the same issue.
+    pub async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> CoreResult<ItemUpdate> {
+        let project = self.project_of(repo).await?;
+        if parent == Some(child) {
+            return Err(invalid(format!("#{child} cannot be its own parent")));
+        }
+        self.forge.set_parent(repo, child, parent).await?;
+        let update = ItemUpdate {
+            repo: repo.clone(),
+            kind: ItemKind::Issue,
+            number: child,
+            change: ItemChange::Parent(parent),
+        };
+        self.emit(&project, &update).await?;
+        Ok(update)
+    }
+
+    /// Marks issue `number` as blocked by issue `by` of the same repository (`blocked`), or
+    /// no longer. `Invalid` when they are the same issue.
+    pub async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
+    ) -> CoreResult<ItemUpdate> {
+        let project = self.project_of(repo).await?;
+        if number == by {
+            return Err(invalid(format!("#{number} cannot block itself")));
+        }
+        self.forge.set_blocked_by(repo, number, by, blocked).await?;
+        let update = ItemUpdate {
+            repo: repo.clone(),
+            kind: ItemKind::Issue,
+            number,
+            change: ItemChange::BlockedBy { by, blocked },
+        };
+        self.emit(&project, &update).await?;
+        Ok(update)
+    }
+
+    /// Sets the Status of an existing issue or pull request on the board configured for
+    /// `repo` (adding it to the board first when it is not on it). `Invalid` when no board
+    /// is configured or the board has no such Status.
+    pub async fn set_board_status(
+        &self,
+        repo: &RepoSlug,
+        kind: ItemKind,
+        number: u64,
+        status: &str,
+    ) -> CoreResult<ItemUpdate> {
+        let project = self.project_of(repo).await?;
+        let status = status.trim();
+        let Some(board) = self.prefs.get(repo) else {
+            return Err(CoreError::Invalid {
+                message: format!("no board is configured for {repo}, so there is no Status to set"),
+                hint: Some(format!(
+                    "set `board` under [projects.\"{repo}\"] in the vett config"
+                )),
+            });
+        };
+        let info = self.forge.board(repo, board).await?;
+        if !info.statuses.iter().any(|s| s == status) {
+            return Err(CoreError::Invalid {
+                message: format!("board {} has no Status `{status}`", info.title),
+                hint: Some(format!("pick one of: {}", info.statuses.join(", "))),
+            });
+        }
+        let path = match kind {
+            ItemKind::Issue => "issues",
+            ItemKind::Pr => "pull",
+        };
+        let url = format!("https://github.com/{repo}/{path}/{number}");
+        // Adding an item already on the board returns it, so this also moves existing ones.
+        self.forge
+            .add_to_board(repo, board, &url, Some(status))
+            .await?;
+        let update = ItemUpdate {
+            repo: repo.clone(),
+            kind,
+            number,
+            change: ItemChange::Status {
+                board: info.title,
+                status: status.to_string(),
+            },
+        };
+        self.emit(&project, &update).await?;
+        Ok(update)
+    }
+
     async fn emit(&self, project: &Project, update: &ItemUpdate) -> CoreResult<()> {
         let mut payload = json!({
             "repo": update.repo.to_string(),
@@ -253,6 +410,15 @@ impl ForgeMetaService {
                 payload["remove"] = json!(edit.remove);
             }
             ItemChange::Draft(draft) => payload["draft"] = json!(draft),
+            ItemChange::Parent(parent) => payload["parent"] = json!(parent),
+            ItemChange::BlockedBy { by, blocked } => {
+                payload["blocked_by"] = json!(by);
+                payload["blocked"] = json!(blocked);
+            }
+            ItemChange::Status { board, status } => {
+                payload["board"] = json!(board);
+                payload["status"] = json!(status);
+            }
         }
         self.events
             .emit(NewEvent {
