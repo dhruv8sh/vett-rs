@@ -33,6 +33,7 @@ jobs:
             runner: macos-15-intel
             cross: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -79,6 +80,7 @@ jobs:
     name: archlinux package
     runs-on: ubuntu-latest
     container: archlinux:base-devel
+    timeout-minutes: 30
     steps:
       - name: Install build tools
         run: pacman -Syu --noconfirm --needed git rust namcap
