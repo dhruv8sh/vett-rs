@@ -3,7 +3,7 @@
 # `_source` at the commit under test instead.
 pkgname=vett-git
 _name=vett
-pkgver=0.3.1.r0.g0000000
+pkgver=0.3.2.r0.g0000000
 pkgrel=1
 pkgdesc='Orchestrate agentic development and review'
 arch=('x86_64' 'aarch64')
