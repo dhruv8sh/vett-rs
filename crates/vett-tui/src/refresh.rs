@@ -12,6 +12,9 @@ pub const LOCAL_INTERVAL: Duration = Duration::from_secs(10);
 pub const FORGE_INTERVAL: Duration = Duration::from_secs(90);
 /// Coalesce bursts of events: a dirty resource waits this long after its last request.
 const LOCAL_GAP: Duration = Duration::from_secs(1);
+/// Worktree sizes walk every directory (build output included): seldom, and coalesced.
+pub const SIZES_INTERVAL: Duration = Duration::from_secs(120);
+const SIZES_GAP: Duration = Duration::from_secs(30);
 const FORGE_GAP: Duration = Duration::from_secs(5);
 /// Review requests run `gh` per project, and every `review.*` event marks them dirty (a bulk
 /// start sends several per run), so their event refetches are spread further apart.
@@ -23,6 +26,7 @@ fn timing(r: Resource) -> (Duration, Duration) {
     match r {
         Resource::ReviewRequests => (FORGE_INTERVAL, REQUESTS_GAP),
         r if r.is_forge() => (FORGE_INTERVAL, FORGE_GAP),
+        Resource::WorktreeSizes => (SIZES_INTERVAL, SIZES_GAP),
         _ => (LOCAL_INTERVAL, LOCAL_GAP),
     }
 }

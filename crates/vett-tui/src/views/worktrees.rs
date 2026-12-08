@@ -16,7 +16,7 @@ use crate::widgets::{
     ConfirmDialog, Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow,
 };
 
-pub const SHOWN: &[Resource] = &[Resource::Worktrees];
+pub const SHOWN: &[Resource] = &[Resource::Worktrees, Resource::WorktreeSizes];
 pub const KEYS: &[(&str, &str)] = &[
     (
         "enter",
@@ -484,6 +484,18 @@ fn agents_cell(agents: Option<&[AgentDto]>, now: jiff::Timestamp) -> Cell<'stati
     .green()
 }
 
+/// The size column: the worktree's total, `…` until measured.
+fn size_cell(app: &App, row: &WorktreeRowDto) -> Cell<'static> {
+    let Some(sizes) = &app.data.worktree_sizes else {
+        return Cell::from("…").dim();
+    };
+    match sizes.items.iter().find(|d| d.path == row.path) {
+        Some(d) if d.missing => Cell::from(""),
+        Some(d) => Cell::from(vett_api::units::human_bytes(d.total_bytes)),
+        None => Cell::from("?").dim(),
+    }
+}
+
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let rows = visible(app);
     let all = app.data.worktrees.as_ref();
@@ -512,6 +524,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                         Some(false) => Cell::from(""),
                         None => Cell::from("?").dim(),
                     },
+                    size_cell(app, r),
                     agents_cell(r.agents.as_deref(), app.wall),
                 ],
             )
@@ -533,13 +546,16 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     title.push(' ');
     SelectableTable::new(
         title,
-        &["project", "path", "branch", "kind", "dirty", "agents"],
+        &[
+            "project", "path", "branch", "kind", "dirty", "size", "agents",
+        ],
         vec![
             Constraint::Fill(1),
             Constraint::Fill(4),
             Constraint::Fill(2),
             Constraint::Length(11),
             Constraint::Length(5),
+            Constraint::Length(10),
             Constraint::Length(16),
         ],
         table_rows,
@@ -588,6 +604,35 @@ mod tests {
         );
         assert!(row("/wt/docs").contains("idle"), "{screen}");
         assert!(row("/wt/scratch").contains("other"), "{screen}");
+    }
+
+    #[test]
+    fn the_size_column_shows_each_worktrees_disk_use() {
+        let mut app = open();
+        let screen = render(&app, 170, 12);
+        assert!(screen.contains("size"), "{screen}");
+        let sizes = vett_api::ListDto {
+            items: vec![vett_api::DiskUsageDto {
+                project: "widget".into(),
+                path: "/wt/fix-login".into(),
+                kind: "task".into(),
+                task: Some("fix-login".into()),
+                missing: false,
+                total_bytes: 3 * 1024 * 1024 * 1024,
+                build_bytes: 2 * 1024 * 1024 * 1024,
+            }],
+            warnings: Vec::new(),
+        };
+        update(&mut app, Msg::Loaded(Loaded::WorktreeSizes(sizes)));
+        let screen = render(&app, 170, 12);
+        let row = |p: &str| screen.lines().find(|l| l.contains(p)).unwrap().to_string();
+        assert!(row("/wt/fix-login").contains("3.0 GiB"), "{screen}");
+    }
+
+    #[test]
+    fn the_sizes_are_fetched_only_with_the_tab_open() {
+        assert!(super::SHOWN.contains(&Resource::WorktreeSizes));
+        assert!(Resource::WorktreeSizes.only_when_shown());
     }
 
     #[test]

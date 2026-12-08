@@ -4247,6 +4247,70 @@ async fn pruning_removes_idle_worktrees_and_reports_the_rest() {
 }
 
 #[tokio::test]
+async fn worktree_gc_follows_the_policy_and_du_measures() {
+    let h = harness();
+    let (_dir, task_path) = worktree_fixture(&h).await;
+    let target = task_path.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), "Signature").unwrap();
+    std::fs::write(target.join("big"), vec![0u8; 32 * 1024]).unwrap();
+
+    let (status, du) = call(&h.app, "GET", "/v1/worktrees/du", None).await;
+    assert_eq!(status, StatusCode::OK, "{du}");
+    let row = du["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["task"] == "fix-login")
+        .unwrap();
+    assert!(row["build_bytes"].as_u64().unwrap() >= 32 * 1024, "{du}");
+    assert!(row["total_bytes"].as_u64().unwrap() >= row["build_bytes"].as_u64().unwrap());
+
+    // Off by default.
+    let (_, off) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/gc",
+        Some(json!({ "dry_run": true })),
+    )
+    .await;
+    assert_eq!(off["actions"], json!([]), "{off}");
+
+    for key in [
+        "worktree.gc.remove_after_days",
+        "worktree.gc.clean_build_after_days",
+    ] {
+        let (code, set) = call(
+            &h.app,
+            "PUT",
+            &format!("/v1/settings/{key}"),
+            Some(json!({ "value": 7 })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{set}");
+    }
+    h.clock.advance_secs(10 * 86_400);
+    let (status, dry) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/gc",
+        Some(json!({ "dry_run": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    // The task is still open: only its build output goes.
+    assert_eq!(dry["actions"].as_array().unwrap().len(), 1, "{dry}");
+    assert_eq!(dry["actions"][0]["action"], "clean_build");
+    assert_eq!(dry["actions"][0]["task"], "fix-login");
+    assert!(target.exists());
+
+    let (_, done) = call(&h.app, "POST", "/v1/worktrees/gc", Some(json!({}))).await;
+    assert_eq!(done["actions"][0]["action"], "clean_build", "{done}");
+    assert!(!target.exists());
+    assert!(task_path.exists());
+}
+
+#[tokio::test]
 async fn local_repo_without_origin_registers_and_uses_offline_endpoints() {
     let h = harness();
     h.vcs

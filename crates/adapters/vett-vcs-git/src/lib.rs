@@ -356,6 +356,26 @@ impl Vcs for GitVcs {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
+        let out = self
+            .git(path, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            .await?;
+        if !out.success() {
+            return Err(PortError::internal(format!(
+                "git rev-list failed in {}: {}",
+                path.display(),
+                out.stderr.trim()
+            )));
+        }
+        out.stdout.trim().parse().map_err(|_| {
+            PortError::internal(format!(
+                "git rev-list printed no count in {}: {}",
+                path.display(),
+                out.stdout.trim()
+            ))
+        })
+    }
+
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
         let refname = format!("refs/heads/{branch}");
         let out = self

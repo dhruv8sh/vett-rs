@@ -1,13 +1,13 @@
 //! `vett worktree`: which agents run in which worktrees, and acting on them. Open and launch
-//! run here (this process has the desktop session's environment); the daemon only maps and
-//! prunes.
+//! run here (this process has the desktop session's environment); the daemon maps, measures,
+//! prunes and cleans up.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use vett_api::{
-    AgentDto, ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto,
-    TaskQuery, WorktreeMapDto, WorktreeRowDto, routes,
+    AgentDto, ErrorBody, ErrorCode, GcReportDto, GcReq, PruneReportDto, PruneReq, ScopeParam,
+    ScopeParams, TaskDto, TaskQuery, WorktreeMapDto, WorktreeRowDto, routes,
 };
 use vett_daemon::config::Config;
 use vett_launch::Mode;
@@ -27,6 +27,12 @@ pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
         } => list(ctx, idle, current, &project).await,
         WorktreeCommand::Open { target } => open(ctx, &target).await,
         WorktreeCommand::Launch { target, via, yes } => launch(ctx, &target, via, yes).await,
+        WorktreeCommand::Du { current, project } => du(ctx, current, &project).await,
+        WorktreeCommand::Gc {
+            dry_run,
+            yes,
+            current,
+        } => gc(ctx, dry_run, yes, current).await,
         WorktreeCommand::Prune {
             force,
             yes,
@@ -339,5 +345,94 @@ fn report(json: bool, r: &PruneReportDto, would: bool) {
         out!("No idle worktrees to remove.");
     } else if !r.skipped.is_empty() {
         out!("Worktrees with local changes are kept; --force removes them too.");
+    }
+}
+
+async fn du(ctx: &Ctx, current: bool, project: &[String]) -> CmdResult {
+    let projects = super::find_projects(ctx, project).await?;
+    let list = ctx
+        .client
+        .worktree_du(&ScopeParams {
+            projects: super::project_ids(&projects),
+            ..scope(current)?
+        })
+        .await?;
+    output::worktree_du(ctx.json, &list);
+    Ok(())
+}
+
+async fn gc(ctx: &Ctx, dry_run: bool, yes: bool, current: bool) -> CmdResult {
+    let ScopeParams { scope, cwd, .. } = scope(current)?;
+    let mut req = GcReq {
+        scope,
+        cwd,
+        dry_run: true,
+        only: None,
+    };
+    let preview = ctx.client.worktree_gc(&req).await?;
+    if dry_run || preview.actions.is_empty() {
+        gc_report(ctx.json, &preview, true);
+        return Ok(());
+    }
+    if !yes {
+        if ctx.json || !has_tty() {
+            return Err(ErrorBody::new(
+                ErrorCode::Refused,
+                "nothing changed: the cleanup was not confirmed",
+            )
+            .with_hint("pass --yes, or --dry-run to only list"));
+        }
+        gc_report(false, &preview, true);
+        if !confirm(
+            &format!("Clean up {} worktree(s)?", preview.actions.len()),
+            false,
+        ) {
+            return Err(ErrorBody::new(ErrorCode::Interrupted, "nothing changed"));
+        }
+    }
+    req.dry_run = false;
+    req.only = Some(preview.actions.iter().map(|a| a.path.clone()).collect());
+    let done = ctx.client.worktree_gc(&req).await?;
+    gc_report(ctx.json, &done, false);
+    if !done.failed.is_empty() {
+        output::set_exit_code(ErrorCode::Internal.exit_code());
+    }
+    Ok(())
+}
+
+fn gc_report(json: bool, r: &GcReportDto, would: bool) {
+    use vett_api::units::human_bytes;
+    if json {
+        return output::print_json(r);
+    }
+    let mut freed = 0u64;
+    for a in &r.actions {
+        let verb = match (a.action.as_str(), would) {
+            ("remove", true) => "would remove     ",
+            ("remove", false) => "removed          ",
+            (_, true) => "would clean build",
+            (_, false) => "cleaned build    ",
+        };
+        freed = freed.saturating_add(a.bytes);
+        out!(
+            "{verb}  {}  ({}; {})",
+            a.path,
+            human_bytes(a.bytes),
+            a.reason
+        );
+    }
+    for k in &r.kept {
+        out!("kept               {}  ({})", k.path, k.reason);
+    }
+    for f in &r.failed {
+        out!("failed             {}: {}", f.path, f.error.message);
+    }
+    if r.actions.is_empty() && r.kept.is_empty() && r.failed.is_empty() {
+        out!(
+            "Nothing to clean up. The policy is set with `vett config set worktree.gc.remove_after_days <days>` and `worktree.gc.clean_build_after_days`."
+        );
+    } else if !r.actions.is_empty() {
+        let verb = if would { "would free" } else { "freed" };
+        out!("{} {verb}.", human_bytes(freed));
     }
 }

@@ -33,10 +33,13 @@ pub enum Resource {
     /// Every worktree and the Claude Code sessions in it (scans processes: only fetched while
     /// the Worktrees tab is open).
     Worktrees,
+    /// The disk each worktree uses (walks every directory: only fetched while the Worktrees
+    /// tab is open, and seldom).
+    WorktreeSizes,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 10] = [
+    pub const ALL: [Resource; 11] = [
         Self::Status,
         Self::Projects,
         Self::Builds,
@@ -47,6 +50,7 @@ impl Resource {
         Self::Milestones,
         Self::Costs,
         Self::Worktrees,
+        Self::WorktreeSizes,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
@@ -56,7 +60,7 @@ impl Resource {
 
     /// Only fetched while a view shows it (it asks GitHub, or scans processes).
     pub fn only_when_shown(self) -> bool {
-        self.is_forge() || self == Self::Worktrees
+        self.is_forge() || matches!(self, Self::Worktrees | Self::WorktreeSizes)
     }
 
     pub fn label(self) -> &'static str {
@@ -71,6 +75,7 @@ impl Resource {
             Self::Milestones => "milestones",
             Self::Costs => "costs",
             Self::Worktrees => "worktrees",
+            Self::WorktreeSizes => "worktree sizes",
         }
     }
 
@@ -92,7 +97,7 @@ impl Resource {
                 Self::Costs,
             ],
             "cost" => &[Self::Costs],
-            "task" | "worktree" => &[Self::Tasks, Self::Worktrees],
+            "task" | "worktree" => &[Self::Tasks, Self::Worktrees, Self::WorktreeSizes],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
             "issue" => &[Self::Milestones],
@@ -121,6 +126,7 @@ pub enum Loaded {
     ProjectViews(ListDto<vett_api::BoardViewsDto>),
     Costs(vett_api::CostSummaryDto),
     Worktrees(vett_api::WorktreeMapDto),
+    WorktreeSizes(ListDto<vett_api::DiskUsageDto>),
 }
 
 impl Loaded {
@@ -136,6 +142,7 @@ impl Loaded {
             Self::Milestones(_) | Self::ProjectViews(_) => Resource::Milestones,
             Self::Costs(_) => Resource::Costs,
             Self::Worktrees(_) => Resource::Worktrees,
+            Self::WorktreeSizes(_) => Resource::WorktreeSizes,
         }
     }
 }

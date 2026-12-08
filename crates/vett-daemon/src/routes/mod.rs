@@ -87,6 +87,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::WORKTREES, get(worktrees::list))
         .route(routes::WORKTREES_MAP, get(worktrees::map))
         .route(routes::WORKTREES_PRUNE, post(worktrees::prune))
+        .route(routes::WORKTREES_GC, post(worktrees::gc))
+        .route(routes::WORKTREES_DU, get(worktrees::du))
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
         .route(routes::TASKS, get(tasks::list).post(tasks::create))

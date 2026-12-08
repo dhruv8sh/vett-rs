@@ -306,6 +306,9 @@ pub trait Vcs: Send + Sync {
     async fn list_worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>, PortError>;
     /// Whether the worktree at `path` has uncommitted changes (tracked or untracked).
     async fn is_dirty(&self, path: &Path) -> Result<bool, PortError>;
+    /// Commits reachable from the worktree at `path`'s `HEAD` that no remote-tracking branch
+    /// has (as last fetched). A branch never pushed counts all its commits.
+    async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
@@ -397,6 +400,20 @@ pub trait Vcs: Send + Sync {
         dirs: &[&str],
         max_bytes: usize,
     ) -> Result<Vec<RepoFile>, PortError>;
+}
+
+/// Disk usage and build-output cleanup of worktrees. The walks block; an adapter runs them
+/// off the async runtime. [`crate::services::disk::InlineDisk`] runs them in place.
+#[async_trait]
+pub trait Disk: Send + Sync {
+    /// Bytes under `path` (never following symlinks).
+    async fn dir_size(&self, path: &Path) -> u64;
+    /// The worktree's size and its build output's.
+    async fn sizes(&self, root: &Path) -> crate::services::disk::Sizes;
+    /// The worktree's cargo build directory, when it has one.
+    async fn build_dir(&self, root: &Path) -> Option<PathBuf>;
+    /// Deletes the directory `path` and everything in it.
+    async fn remove_dir_all(&self, path: &Path) -> Result<(), PortError>;
 }
 
 #[async_trait]

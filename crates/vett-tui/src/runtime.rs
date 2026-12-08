@@ -1255,6 +1255,11 @@ async fn fetch(
                 .worktree_map(&vett_api::ScopeParams::default())
                 .await?,
         ),
+        Resource::WorktreeSizes => Loaded::WorktreeSizes(
+            client
+                .worktree_du(&vett_api::ScopeParams::default())
+                .await?,
+        ),
     })
 }
 

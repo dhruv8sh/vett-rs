@@ -3,6 +3,7 @@ pub mod base;
 pub mod boards;
 pub mod builds;
 pub mod costs;
+pub mod disk;
 pub mod events;
 pub mod forge_meta;
 pub mod forge_query;

@@ -977,3 +977,19 @@ async fn is_dirty_sees_untracked_and_modified_files() {
     std::fs::write(root.join("README.md"), "changed\n").unwrap();
     assert!(vcs.is_dirty(&root).await.unwrap());
 }
+
+#[tokio::test]
+async fn unpushed_commits_counts_what_no_remote_has() {
+    let (_tmp, root, _) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 0);
+    git(&root, &["checkout", "-q", "-b", "local-only"]);
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "one"]);
+    std::fs::write(root.join("b.txt"), "bb\n").unwrap();
+    git(&root, &["commit", "-q", "-am", "two"]);
+    assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 2);
+    git(&root, &["push", "-q", "origin", "local-only"]);
+    assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 0);
+}

@@ -1,6 +1,9 @@
 use axum::Json;
 use axum::extract::State;
-use vett_api::{ListDto, PruneReportDto, PruneReq, ScopeParams, WorktreeDto, WorktreeMapDto};
+use vett_api::{
+    DiskUsageDto, GcReportDto, GcReq, ListDto, PruneReportDto, PruneReq, ScopeParams, WorktreeDto,
+    WorktreeMapDto,
+};
 
 use super::{resolve_scope, resolve_scope_in};
 use crate::convert;
@@ -25,6 +28,38 @@ pub async fn map(
 ) -> Result<Json<WorktreeMapDto>, ApiError> {
     let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     Ok(Json(convert::worktree_map(s.worktrees.map(scope).await?)))
+}
+
+pub async fn du(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<ScopeParams>,
+) -> Result<Json<ListDto<DiskUsageDto>>, ApiError> {
+    let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
+    Ok(Json(convert::listing(
+        s.worktrees.disk_usage(scope).await?,
+        convert::disk_usage,
+    )))
+}
+
+pub async fn gc(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<GcReq>,
+) -> Result<Json<GcReportDto>, ApiError> {
+    let scope = resolve_scope(&s, req.scope, req.cwd.as_deref()).await?;
+    let only: Option<Vec<std::path::PathBuf>> = req
+        .only
+        .map(|o| o.into_iter().map(std::path::PathBuf::from).collect());
+    let report = s
+        .worktrees
+        .gc(
+            scope,
+            &s.settings,
+            s.clock.now(),
+            req.dry_run,
+            only.as_deref(),
+        )
+        .await?;
+    Ok(Json(convert::gc_report(report)))
 }
 
 pub async fn prune(

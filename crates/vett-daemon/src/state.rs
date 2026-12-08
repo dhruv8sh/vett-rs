@@ -38,6 +38,10 @@ use crate::config::Config;
 
 /// How often the daemon moves tasks along from their pull requests.
 pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How often the daemon applies the worktree cleanup policy (`worktree.gc.*`).
+pub const WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long after starting the daemon first applies it, so startup stays quick.
+const WORKTREE_GC_FIRST: Duration = Duration::from_secs(5 * 60);
 
 pub struct Ports {
     pub store: Arc<dyn Store>,
@@ -279,6 +283,7 @@ fn worktree_service(
         managed_root,
         review_paths(paths).work_dir,
     )
+    .with_disk(Arc::new(crate::disk::BlockingDisk))
 }
 
 /// Costs are counted per local day, in the daemon's time zone.
@@ -626,6 +631,56 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// Applies each project's worktree cleanup policy [`WORKTREE_GC_FIRST`] after starting
+    /// and then every [`WORKTREE_GC_INTERVAL`], until shutdown starts. Projects whose policy
+    /// is off (the default) are left alone.
+    pub fn start_worktree_gc(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            let mut wait = WORKTREE_GC_FIRST;
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                wait = WORKTREE_GC_INTERVAL;
+                state.run_worktree_gc().await;
+            }
+        });
+    }
+
+    async fn run_worktree_gc(&self) {
+        let scope = vett_core::services::forge_query::Scope::All;
+        let report = match self
+            .worktrees
+            .gc(scope, &self.settings, self.clock.now(), false, None)
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                tracing::debug!(%e, "worktree cleanup failed");
+                return;
+            }
+        };
+        for a in &report.actions {
+            tracing::info!(
+                path = %a.path.display(),
+                action = a.action.as_str(),
+                bytes = a.bytes,
+                reason = %a.reason,
+                "worktree cleanup"
+            );
+        }
+        for k in &report.kept {
+            tracing::debug!(path = %k.path.display(), reason = %k.reason, "worktree cleanup kept");
+        }
+        for (path, e) in &report.failed {
+            tracing::warn!(path = %path.display(), %e, "worktree cleanup failed");
+        }
     }
 
     /// Turns events into desktop notifications (sending coalesced ones when due) and polls
