@@ -589,7 +589,7 @@ fn an_empty_global_list_is_no_never_and_nested_agents_are_no_guides() {
 }
 
 #[tokio::test]
-async fn version_13_reviews_migrate_never_interrupted() {
+async fn version_14_reviews_migrate_never_interrupted() {
     use vett_core::ports::ReviewStore;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vett.db");
@@ -602,7 +602,7 @@ async fn version_13_reviews_migrate_never_interrupted() {
     store.insert_review(&run).await.unwrap();
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 13;")
+    conn.execute_batch("ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 14;")
         .unwrap();
     drop(conn);
 
