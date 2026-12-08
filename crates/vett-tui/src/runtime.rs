@@ -1136,7 +1136,17 @@ async fn fetch(
         Resource::Milestones => {
             Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
         }
-        Resource::Costs => Loaded::Costs(client.cost_summary(single_project).await?),
+        Resource::Costs => Loaded::Costs(
+            client
+                .get_query(
+                    routes::COSTS_SUMMARY,
+                    &vett_api::CostSummaryParams {
+                        project: None,
+                        projects: fetch_opts.projects_csv(),
+                    },
+                )
+                .await?,
+        ),
         Resource::Worktrees => Loaded::Worktrees(
             client
                 .worktree_map(&vett_api::ScopeParams::default())

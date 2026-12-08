@@ -60,22 +60,34 @@ async fn sync(ctx: &Ctx, project: Option<String>) -> CmdResult {
     Ok(())
 }
 
+/// `vett task list`: of the projects named (every project when none).
+async fn list(ctx: &Ctx, project: &[String], sort: TaskSortArg) -> CmdResult {
+    let projects = super::find_projects(ctx, project).await?;
+    let project = match projects.as_slice() {
+        [one] => Some(one.id.clone()),
+        _ => None,
+    };
+    let mut tasks: Vec<TaskDto> = ctx
+        .client
+        .get_query(routes::TASKS, &TaskQuery { project })
+        .await?;
+    if !projects.is_empty() {
+        tasks.retain(|t| projects.iter().any(|p| p.id == t.project_id));
+    }
+    if sort == TaskSortArg::Priority {
+        output::sort_tasks_by_priority(&mut tasks);
+    }
+    output::tasks(ctx.json, &tasks);
+    Ok(())
+}
+
 pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
     match command {
         TaskCommand::New(args) if args.launch_opts.selection.dry_run_selection => {
             new_dry_run(ctx, &args).await?;
         }
         TaskCommand::New(args) => new(ctx, args).await?,
-        TaskCommand::List { project, sort } => {
-            let mut tasks: Vec<TaskDto> = ctx
-                .client
-                .get_query(routes::TASKS, &TaskQuery { project })
-                .await?;
-            if sort == TaskSortArg::Priority {
-                output::sort_tasks_by_priority(&mut tasks);
-            }
-            output::tasks(ctx.json, &tasks);
-        }
+        TaskCommand::List { project, sort } => list(ctx, &project, sort).await?,
         TaskCommand::Priority {
             task,
             priority,

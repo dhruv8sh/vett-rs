@@ -4219,6 +4219,120 @@ async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn listings_narrow_to_one_or_several_projects_and_refuse_unknown_ones() {
+    let h = harness();
+    let mut ids = Vec::new();
+    for name in ["widget", "gadget", "extra"] {
+        let root = format!("/src/{name}");
+        let project = h.register(&root, &format!("acme/{name}")).await;
+        ids.push(project["id"].as_str().unwrap().to_string());
+        h.vcs
+            .set_worktrees(&root, vec![worktree(&root, Some("main"))]);
+        h.forge.add_issue(vett_testkit::builders::issue(
+            &format!("acme/{name}"),
+            1,
+            &[],
+            ItemState::Open,
+            "2026-11-20T00:00:00Z",
+        ));
+        h.forge.add_milestone(vett_testkit::builders::milestone(
+            &format!("acme/{name}"),
+            1,
+            "v1",
+        ));
+        let usage = vett_core::cost::AgentUsage {
+            model: Some("opus".into()),
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_micros: 1_000_000,
+        };
+        h.state
+            .costs
+            .record(
+                Some(ids.last().unwrap().parse().unwrap()),
+                vett_core::settings::AgentClass::Review,
+                "r",
+                &usage,
+            )
+            .await
+            .unwrap();
+    }
+    let repos = |body: &Value| -> Vec<String> {
+        let mut repos: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["repo"].as_str().unwrap_or_default().to_string())
+            .collect();
+        repos.sort();
+        repos
+    };
+    let one = ids[0].clone();
+    let two = format!("{},{}", ids[0], ids[1]);
+    for (filter, want, usd) in [
+        (one.as_str(), vec!["acme/widget"], 1.0),
+        (two.as_str(), vec!["acme/gadget", "acme/widget"], 2.0),
+    ] {
+        for uri in ["/v1/forge/issues", "/v1/forge/milestones"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(repos(&body), want, "{uri}: {body}");
+        }
+        for uri in ["/v1/worktrees", "/v1/worktrees/map"] {
+            let (status, body) =
+                call(&h.app, "GET", &format!("{uri}?projects={filter}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(
+                body["items"].as_array().unwrap().len(),
+                want.len(),
+                "{uri}: {body}"
+            );
+        }
+        let (status, body) =
+            call(&h.app, "GET", &format!("/v1/costs?projects={filter}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"]["cost_usd"], json!(usd), "{body}");
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("/v1/costs/summary?projects={filter}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["today_total"]["cost_usd"], json!(usd), "{body}");
+    }
+    // Names and `owner/name` work too, and no filter means every project.
+    let (_, body) = call(
+        &h.app,
+        "GET",
+        "/v1/forge/issues?projects=widget,acme%2Fgadget",
+        None,
+    )
+    .await;
+    assert_eq!(repos(&body), ["acme/gadget", "acme/widget"], "{body}");
+    let (_, body) = call(&h.app, "GET", "/v1/costs", None).await;
+    assert_eq!(body["total"]["cost_usd"], json!(3.0), "{body}");
+    // An unknown project is not found, wherever it is given.
+    for uri in [
+        "/v1/forge/issues",
+        "/v1/forge/milestones",
+        "/v1/worktrees",
+        "/v1/worktrees/map",
+        "/v1/costs",
+        "/v1/costs/summary",
+    ] {
+        let (status, body) =
+            call(&h.app, "GET", &format!("{uri}?projects=widget,nope"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn a_task_from_an_issue_carries_it_into_its_launch_plan() {
     let h = harness();
     launchable(&h).await;

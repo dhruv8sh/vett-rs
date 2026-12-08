@@ -116,8 +116,8 @@ impl SettingsService {
         if def.kind == Kind::Files {
             value = self.check_files(scope, def, value).await?;
         }
-        if def.key == "explain.max_concurrent" && scope != Scope::Global {
-            return Err(invalid("explain.max_concurrent is global only".to_string()));
+        if settings::global_only(def.key) && scope != Scope::Global {
+            return Err(invalid(format!("{} is global only", def.key)));
         }
         self.store.set_setting(scope, def.key, &value).await?;
         // A persona and a profile for reviews exclude each other within a scope.

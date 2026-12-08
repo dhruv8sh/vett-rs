@@ -417,6 +417,9 @@ pub struct ScopeParams {
     pub scope: ScopeParam,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Comma-separated project selectors, instead of `scope` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// Query for `GET /v1/events` (server-sent events). Where the stream starts, first match wins:
@@ -1443,6 +1446,9 @@ pub struct ForgeMetaParams {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Comma-separated project selectors, after `repo` and `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// A table view of a GitHub Projects board.
@@ -1574,6 +1580,7 @@ pub const SETTING_SECTIONS: &[&str] = &[
     "reviews",
     "notifications",
     "cost",
+    "ui",
 ];
 /// Where a setting's value came from, as [`SettingDto::source`] spells it.
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
@@ -1890,9 +1897,23 @@ pub struct CostParams {
     /// Only this project (name, id, root or `owner/name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Comma-separated project selectors, instead of `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
     /// One of [`COST_GROUPS`] (default `action`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+}
+
+/// Query of `GET /v1/costs/summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CostSummaryParams {
+    /// Only this project (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Comma-separated project selectors, instead of `project` (name, id, root or `owner/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
 }
 
 /// A cost total: of one group, or of everything (`key` = `total`).

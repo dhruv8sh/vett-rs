@@ -303,6 +303,18 @@ impl<T> Default for StreamMerge<T> {
     }
 }
 
+/// Where `ui.default_projects` stands this session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DefaultFocus {
+    /// The global settings have not loaded yet.
+    #[default]
+    Unread,
+    /// Read, waiting for the projects.
+    Pending(Vec<String>),
+    /// Applied (or empty): not again this session.
+    Applied,
+}
+
 /// Request parameters derived from the app's current focus and pagination state.
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
@@ -359,6 +371,8 @@ pub struct App {
     pub author_seq: u64,
     /// Project IDs focused for this TUI session; empty means all registered projects.
     pub focused_projects: Vec<String>,
+    /// `ui.default_projects`, applied once when both it and the projects have loaded.
+    pub default_focus: DefaultFocus,
     /// Latest stream sequence numbers for `MyPrs` and `ReviewRequests`.
     pub prs_seq: u64,
     pub requests_seq: u64,
@@ -393,6 +407,7 @@ impl App {
             board_warned: false,
             author_seq: 0,
             focused_projects: Vec::new(),
+            default_focus: DefaultFocus::default(),
             prs_seq: 0,
             requests_seq: 0,
             prs_stream: StreamMerge::default(),
@@ -477,6 +492,45 @@ impl App {
             .collect();
         let mut fx = self.request(&shown);
         fx.extend(self.request(&[Resource::Costs]));
+        fx
+    }
+
+    /// Focuses the session on `ui.default_projects` once it and the projects have loaded,
+    /// unless a focus was chosen meanwhile. Names that match no project are said.
+    pub fn apply_default_focus(&mut self) -> Vec<Effect> {
+        let (DefaultFocus::Pending(_), Some(projects)) = (&self.default_focus, &self.data.projects)
+        else {
+            return Vec::new();
+        };
+        let DefaultFocus::Pending(names) =
+            std::mem::replace(&mut self.default_focus, DefaultFocus::Applied)
+        else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        for name in names {
+            let found = projects.iter().find(|p| {
+                [&p.name, &p.id, &p.root].contains(&&name)
+                    || (!p.repo.is_empty() && p.repo.eq_ignore_ascii_case(&name))
+            });
+            match found {
+                Some(p) if !ids.contains(&p.id) => ids.push(p.id.clone()),
+                Some(_) => {}
+                None => unknown.push(name),
+            }
+        }
+        let fx = if self.focused_projects.is_empty() && !ids.is_empty() {
+            self.set_focused_projects(ids)
+        } else {
+            Vec::new()
+        };
+        if !unknown.is_empty() {
+            self.error(format!(
+                "ui.default_projects: no project {}",
+                unknown.join(", ")
+            ));
+        }
         fx
     }
 
@@ -847,6 +901,9 @@ fn on_loaded(app: &mut App, loaded: Loaded) -> Vec<Effect> {
     note_board(app, &loaded);
     app.data.store(loaded);
     views::on_loaded(app, resource);
+    if resource == Resource::Projects {
+        return app.apply_default_focus();
+    }
     Vec::new()
 }
 
@@ -1890,6 +1947,92 @@ mod tests {
         assert!(!app.is_focused());
         assert_eq!(app.focused_projects, Vec::<String>::new());
         assert_eq!(app.dashboard.sel.checked_count(), 0);
+    }
+
+    fn two_projects() -> Msg {
+        let project = |id: &str, name: &str| ProjectDto {
+            id: id.into(),
+            name: name.into(),
+            root: format!("/tmp/{name}"),
+            repo: format!("o/{name}"),
+            default_branch: "main".into(),
+            registered_at: "2026-01-01T00:00:00Z".into(),
+        };
+        Msg::Loaded(Loaded::Projects(vec![
+            project("p1", "a"),
+            project("p2", "b"),
+        ]))
+    }
+
+    fn global_with_default_projects(names: serde_json::Value) -> Msg {
+        let mut dto = crate::testutil::settings_dto(None);
+        dto.settings.push(crate::testutil::setting_dto(
+            "ui.default_projects",
+            "ui",
+            "names",
+            names,
+        ));
+        Msg::Settings {
+            project: None,
+            result: Ok(dto),
+        }
+    }
+
+    #[test]
+    fn the_session_starts_focused_on_the_default_projects() {
+        let focus_after = |first: Msg, second: Msg| {
+            let mut app = app();
+            update(&mut app, first);
+            update(&mut app, second);
+            app
+        };
+        // Settings first, then the projects.
+        let mut first = app();
+        update(
+            &mut first,
+            global_with_default_projects(serde_json::json!(["o/b"])),
+        );
+        assert!(!first.is_focused());
+        update(&mut first, two_projects());
+        assert_eq!(first.focused_projects, ["p2"]);
+        // Every fetch from now on asks for it.
+        assert_eq!(first.fetch_options().projects_csv().as_deref(), Some("p2"));
+        // Applied once: clearing the focus sticks when the settings load again.
+        first.set_focused_projects(Vec::new());
+        update(
+            &mut first,
+            global_with_default_projects(serde_json::json!(["o/b"])),
+        );
+        update(&mut first, two_projects());
+        assert!(!first.is_focused());
+
+        // Projects first; by name, id or root. Both projects are every project: no focus.
+        let both = focus_after(
+            two_projects(),
+            global_with_default_projects(serde_json::json!(["a", "/tmp/b"])),
+        );
+        assert!(!both.is_focused());
+        let by_id = focus_after(
+            two_projects(),
+            global_with_default_projects(serde_json::json!(["p1"])),
+        );
+        assert_eq!(by_id.focused_projects, ["p1"]);
+
+        // An unknown one is said, and the others still apply.
+        let unknown = focus_after(
+            two_projects(),
+            global_with_default_projects(serde_json::json!(["nope", "b"])),
+        );
+        assert_eq!(unknown.focused_projects, ["p2"]);
+        let status = unknown.status.as_ref().unwrap();
+        assert!(status.error && status.text.contains("nope"), "{status:?}");
+
+        // Empty: all projects.
+        let empty = focus_after(
+            two_projects(),
+            global_with_default_projects(serde_json::json!([])),
+        );
+        assert!(!empty.is_focused());
     }
 
     #[test]

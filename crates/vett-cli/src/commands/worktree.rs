@@ -19,7 +19,11 @@ use crate::output;
 
 pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
     match command {
-        WorktreeCommand::List { idle, current } => list(ctx, idle, current).await,
+        WorktreeCommand::List {
+            idle,
+            current,
+            project,
+        } => list(ctx, idle, current, &project).await,
         WorktreeCommand::Open { target } => open(ctx, &target).await,
         WorktreeCommand::Launch { target, yes } => launch(ctx, &target, yes).await,
         WorktreeCommand::Prune {
@@ -39,6 +43,7 @@ fn scope(current: bool) -> Result<ScopeParams, ErrorBody> {
             ScopeParam::All
         },
         cwd: Some(cwd()?.display().to_string()),
+        projects: None,
     })
 }
 
@@ -46,8 +51,15 @@ fn is_idle(row: &WorktreeRowDto) -> bool {
     row.agents.as_ref().is_some_and(Vec::is_empty)
 }
 
-async fn list(ctx: &Ctx, idle: bool, current: bool) -> CmdResult {
-    let mut map = ctx.client.worktree_map(&scope(current)?).await?;
+async fn list(ctx: &Ctx, idle: bool, current: bool, project: &[String]) -> CmdResult {
+    let projects = super::find_projects(ctx, project).await?;
+    let mut map = ctx
+        .client
+        .worktree_map(&ScopeParams {
+            projects: super::project_ids(&projects),
+            ..scope(current)?
+        })
+        .await?;
     if idle {
         map.items.retain(is_idle);
     }
@@ -236,7 +248,7 @@ async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
 
 #[allow(clippy::fn_params_excessive_bools)]
 async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) -> CmdResult {
-    let ScopeParams { scope, cwd } = scope(current)?;
+    let ScopeParams { scope, cwd, .. } = scope(current)?;
     let mut req = PruneReq {
         scope,
         cwd,
