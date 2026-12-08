@@ -22,6 +22,33 @@ fn slugify_keeps_ascii_letters_and_digits() {
 }
 
 #[test]
+fn slugify_truncates_long_names_at_a_word_boundary() {
+    assert_eq!(
+        slugify("Create labels and link sub-issues from vett").unwrap(),
+        "create-labels-and-link-sub-issues-from"
+    );
+    // A slug of exactly 40 characters is kept whole.
+    let forty = format!("{} {}", "a".repeat(19), "b".repeat(20));
+    assert_eq!(
+        slugify(&forty).unwrap(),
+        format!("{}-{}", "a".repeat(19), "b".repeat(20))
+    );
+    // A word that ends exactly at the limit is kept whole.
+    let at_limit = format!("{} {} more", "a".repeat(19), "b".repeat(20));
+    assert_eq!(
+        slugify(&at_limit).unwrap(),
+        format!("{}-{}", "a".repeat(19), "b".repeat(20))
+    );
+}
+
+#[test]
+fn slugify_hard_cuts_a_first_word_longer_than_the_limit() {
+    let word = "x".repeat(50);
+    assert_eq!(slugify(&word).unwrap(), "x".repeat(40));
+    assert_eq!(slugify(&format!("{word} tail")).unwrap(), "x".repeat(40));
+}
+
+#[test]
 fn slugify_rejects_names_without_letters_or_digits() {
     match slugify("!!! ---").unwrap_err() {
         CoreError::Invalid { message, hint } => {

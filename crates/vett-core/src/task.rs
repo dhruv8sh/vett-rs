@@ -249,7 +249,9 @@ impl Task {
 }
 
 /// `Fix the Login page!` → `fix-the-login-page`: ASCII letters and digits, lowercased, runs of
-/// anything else become one `-`, at most 40 characters, no leading or trailing `-`.
+/// anything else become one `-`, at most 40 characters, no leading or trailing `-`. A longer
+/// slug is cut at the last `-` within the limit, or hard at the limit when its first word is
+/// longer than that.
 pub fn slugify(name: &str) -> CoreResult<String> {
     let mut slug = String::new();
     for c in name.chars() {
@@ -259,7 +261,12 @@ pub fn slugify(name: &str) -> CoreResult<String> {
             slug.push('-');
         }
     }
-    slug.truncate(MAX_SLUG);
+    if slug.len() > MAX_SLUG {
+        // The slug is ASCII, so byte indices are character boundaries. Looking at one byte past
+        // the limit keeps a word that ends exactly at it.
+        let cut = slug[..=MAX_SLUG].rfind('-').unwrap_or(MAX_SLUG);
+        slug.truncate(cut);
+    }
     let slug = slug.trim_end_matches('-').to_string();
     if slug.is_empty() {
         return Err(CoreError::Invalid {
