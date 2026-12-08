@@ -1,6 +1,6 @@
 //! Argument vectors for the `gh` subcommands the adapter runs.
 
-use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewPr, StateFilter};
+use vett_core::forge::{ItemKind, LabelEdit, ListQuery, NewIssue, NewLabel, NewPr, StateFilter};
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
@@ -518,6 +518,70 @@ pub fn project_snapshot_args(
     ];
     if let Some(q) = filter.filter(|q| !q.trim().is_empty()) {
         args.extend(["-f".into(), format!("q={q}")]);
+    }
+    args
+}
+
+/// `gh api -X POST repos/{o}/{r}/labels`: answers with the label as GitHub stored it.
+pub fn create_label_args(repo: &RepoSlug, label: &NewLabel) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "-X".into(),
+        "POST".into(),
+        format!("repos/{repo}/labels"),
+        "-f".into(),
+        format!("name={}", label.name),
+    ];
+    if let Some(color) = &label.color {
+        args.extend(["-f".into(), format!("color={color}")]);
+    }
+    args.extend(["-f".into(), format!("description={}", label.description)]);
+    args
+}
+
+/// The node ids of issue `a` (with its parent's) and, when given, of issue `b`.
+pub fn issue_ids_query(with_b: bool) -> String {
+    if with_b {
+        "query($owner: String!, $name: String!, $a: Int!, $b: Int!) { repository(owner: $owner, name: $name) { a: issue(number: $a) { id parent { id } } b: issue(number: $b) { id } } }".to_string()
+    } else {
+        "query($owner: String!, $name: String!, $a: Int!) { repository(owner: $owner, name: $name) { a: issue(number: $a) { id parent { id } } } }".to_string()
+    }
+}
+
+pub fn issue_ids_args(repo: &RepoSlug, a: u64, b: Option<u64>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", issue_ids_query(b.is_some())),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("a={a}"),
+    ];
+    if let Some(b) = b {
+        args.extend(["-F".into(), format!("b={b}")]);
+    }
+    args
+}
+
+pub const ADD_SUB_ISSUE: &str = "mutation($issue: ID!, $sub: ID!) { addSubIssue(input: {issueId: $issue, subIssueId: $sub, replaceParent: true}) { clientMutationId } }";
+pub const REMOVE_SUB_ISSUE: &str = "mutation($issue: ID!, $sub: ID!) { removeSubIssue(input: {issueId: $issue, subIssueId: $sub}) { clientMutationId } }";
+pub const ADD_BLOCKED_BY: &str = "mutation($issue: ID!, $by: ID!) { addBlockedBy(input: {issueId: $issue, blockingIssueId: $by}) { clientMutationId } }";
+pub const REMOVE_BLOCKED_BY: &str = "mutation($issue: ID!, $by: ID!) { removeBlockedBy(input: {issueId: $issue, blockingIssueId: $by}) { clientMutationId } }";
+
+/// `gh api graphql` running `mutation` with string variables `vars`.
+pub fn mutation_args(mutation: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={mutation}"),
+    ];
+    for (k, v) in vars {
+        args.extend(["-f".into(), format!("{k}={v}")]);
     }
     args
 }

@@ -189,6 +189,9 @@ pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
                 remove: edit.remove,
                 labels,
             },
+            ItemChange::Parent(parent) => ItemChangeDto::Parent { parent },
+            ItemChange::BlockedBy { by, blocked } => ItemChangeDto::BlockedBy { by, blocked },
+            ItemChange::Status { board, status } => ItemChangeDto::Status { board, status },
         },
     }
 }

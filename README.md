@@ -133,6 +133,11 @@ vett task prune                       # remove worktrees abandoned tasks left be
 vett pr ready 123                     # or `vett pr draft 123`
 vett pr label 123 --add bug --remove wip
 vett issue milestone 45 v2.1          # or `--none`
+vett label create epic --color a2eeef # a new label (`vett label list` lists them)
+vett issue parent 46 45               # 46 becomes a sub-issue of 45; `--none` unlinks
+vett issue block 46 --by 44           # 46 is blocked by 44; `--unblock` removes it
+vett issue status 46 Ready            # board Status of an existing issue (`vett pr status` too)
+vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
 
 # Builds

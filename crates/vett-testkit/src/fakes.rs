@@ -16,7 +16,7 @@ use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    LinkedPr, ListQuery, Milestone, NewIssue, NewLabel, NewPr, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -349,6 +349,8 @@ struct ForgeData {
     fail_next_create: Option<PortError>,
     next_number: u64,
     boards: Vec<(RepoSlug, BoardInfo)>,
+    created_labels: Vec<NewLabel>,
+    fail_links: Option<PortError>,
     board_adds: Vec<(RepoSlug, String, Option<String>)>,
     fail_board_add: Option<PortError>,
 }
@@ -372,6 +374,17 @@ pub enum ForgeEdit {
         repo: RepoSlug,
         number: u64,
         draft: bool,
+    },
+    Parent {
+        repo: RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    },
+    BlockedBy {
+        repo: RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
     },
 }
 
@@ -509,6 +522,18 @@ impl FakeForge {
     }
     pub fn items(&self) -> Vec<ForgeItem> {
         self.0.lock().unwrap().items.clone()
+    }
+    /// Every label, added or created.
+    pub fn labels(&self) -> Vec<Label> {
+        self.0.lock().unwrap().labels.clone()
+    }
+    /// Every later `set_parent` and `set_blocked_by` fails with `error`.
+    pub fn fail_links(&self, error: PortError) {
+        self.0.lock().unwrap().fail_links = Some(error);
+    }
+    /// Labels created with `create_label` so far, as asked for.
+    pub fn created_labels(&self) -> Vec<NewLabel> {
+        self.0.lock().unwrap().created_labels.clone()
     }
     /// Milestone and label changes applied so far, in order.
     pub fn edits(&self) -> Vec<ForgeEdit> {
@@ -1002,6 +1027,60 @@ impl Forge for FakeForge {
             edit: edit.clone(),
         });
         Ok(labels)
+    }
+
+    async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let created = Label {
+            repo: repo.clone(),
+            name: label.name.clone(),
+            color: label.color.clone().unwrap_or_else(|| "ededed".to_string()),
+            description: label.description.clone(),
+        };
+        data.created_labels.push(label.clone());
+        data.labels.push(created.clone());
+        Ok(created)
+    }
+
+    async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo).or(data.fail_links.as_ref()) {
+            return Err(err.clone());
+        }
+        data.edits.push(ForgeEdit::Parent {
+            repo: repo.clone(),
+            child,
+            parent,
+        });
+        Ok(())
+    }
+
+    async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo).or(data.fail_links.as_ref()) {
+            return Err(err.clone());
+        }
+        data.edits.push(ForgeEdit::BlockedBy {
+            repo: repo.clone(),
+            number,
+            by,
+            blocked,
+        });
+        Ok(())
     }
 
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {

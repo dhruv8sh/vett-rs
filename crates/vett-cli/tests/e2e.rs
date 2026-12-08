@@ -21,6 +21,8 @@ for a in "$@"; do
 done
 case "$*" in
   "pr list "*--head=*) echo '[]'; exit 0 ;;
+  "api -X POST repos/acme/widget/labels "*)
+    echo '{"name":"epic","color":"a2eeef","description":"Big things"}'; exit 0 ;;
   "pr create "*|"issue create "*)
     printf '%s\n' "$*" >> "$(dirname "$0")/created.log"
     cat >> "$(dirname "$0")/created.log"
@@ -399,6 +401,35 @@ fn listings_take_one_or_several_projects() {
         let (code, body) = env.json(&unknown);
         assert_eq!(code, 3, "{args:?}: {body}");
     }
+}
+
+#[test]
+fn label_create_and_list() {
+    let env = Env::new();
+    let (code, body) = env.json(&[
+        "label",
+        "create",
+        "epic",
+        "--color",
+        "#A2EEEF",
+        "--description",
+        "Big things",
+    ]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(
+        body,
+        json!({"repo": "acme/widget", "name": "epic", "color": "a2eeef",
+               "description": "Big things"})
+    );
+    // An existing label (ignoring case) is refused before gh is asked.
+    let (code, body) = env.json(&["label", "create", "BUG"]);
+    assert_ne!(code, 0, "{body}");
+    assert_eq!(body["error"]["code"], "conflict", "{body}");
+    let (code, body) = env.json(&["label", "create", "x", "--color", "red"]);
+    assert_ne!(code, 0, "{body}");
+    let (code, body) = env.json(&["label", "list", "--project", "widget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["name"], "bug");
 }
 
 #[test]

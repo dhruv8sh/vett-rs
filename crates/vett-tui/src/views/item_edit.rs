@@ -239,6 +239,13 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
                 .collect();
             format!("labels {}", parts.join(" "))
         }
+        ItemChangeDto::Parent { parent } => match parent {
+            Some(p) => format!("sub-issue of #{p}"),
+            None => "no parent".to_string(),
+        },
+        ItemChangeDto::BlockedBy { by, blocked: true } => format!("blocked by #{by}"),
+        ItemChangeDto::BlockedBy { by, blocked: false } => format!("no longer blocked by #{by}"),
+        ItemChangeDto::Status { board, status } => format!("{board}: {status}"),
     };
     app.info(format!("{}#{}: {what}", update.repo, update.number));
     views::milestones::mark_items_stale(app);

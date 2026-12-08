@@ -4,10 +4,10 @@ use std::pin::Pin;
 
 use futures::Stream;
 use vett_api::{
-    BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto,
-    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
-    PullRequestDto, SetDraftReq, SetMilestoneReq, StreamFrameDto, ViewItemsDto, ViewItemsParams,
-    routes,
+    BoardViewsDto, CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto,
+    ItemKindDto, ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
+    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
+    StreamFrameDto, ViewItemsDto, ViewItemsParams, routes,
 };
 
 use crate::{Client, ClientError};
@@ -126,6 +126,59 @@ impl Client {
             remove: remove.to_vec(),
         };
         self.post(&routes::forge_item_labels(repo, number), &req)
+            .await
+    }
+
+    /// `POST /v1/forge/labels`: creates a label in `req.repo`.
+    pub async fn create_label(&self, req: &CreateLabelReq) -> Result<LabelDto, ClientError> {
+        self.post(routes::FORGE_LABELS, req).await
+    }
+
+    /// `POST /v1/forge/items/{owner}/{name}/{number}/parent`: makes issue `number` a
+    /// sub-issue of issue `parent`, or of none (`None`).
+    pub async fn set_parent(
+        &self,
+        repo: &str,
+        number: u64,
+        parent: Option<u64>,
+    ) -> Result<ItemUpdateDto, ClientError> {
+        self.post(
+            &routes::forge_item_parent(repo, number),
+            &SetParentReq { parent },
+        )
+        .await
+    }
+
+    /// `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: marks issue `number` as
+    /// blocked by issue `by` (`blocked`), or no longer.
+    pub async fn set_blocked_by(
+        &self,
+        repo: &str,
+        number: u64,
+        by: u64,
+        blocked: bool,
+    ) -> Result<ItemUpdateDto, ClientError> {
+        self.post(
+            &routes::forge_item_blocked_by(repo, number),
+            &SetBlockedByReq { by, blocked },
+        )
+        .await
+    }
+
+    /// `POST /v1/forge/items/{owner}/{name}/{number}/status`: sets the item's Status on the
+    /// repository's configured board.
+    pub async fn set_status(
+        &self,
+        repo: &str,
+        kind: ItemKindDto,
+        number: u64,
+        status: &str,
+    ) -> Result<ItemUpdateDto, ClientError> {
+        let req = SetStatusReq {
+            kind,
+            status: status.to_string(),
+        };
+        self.post(&routes::forge_item_status(repo, number), &req)
             .await
     }
 }

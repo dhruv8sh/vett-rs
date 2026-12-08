@@ -1,9 +1,13 @@
-//! Small edits of one pull request or issue on GitHub: draft/ready, labels, milestone.
+//! Small edits of one pull request or issue on GitHub: draft/ready, labels, milestone,
+//! sub-issue parent, dependencies and board Status.
 
 use vett_api::{ErrorBody, ErrorCode, ItemChangeDto, ItemKindDto, ItemUpdateDto};
 
 use super::CmdResult;
-use crate::cli::{ItemLabelArgs, ItemMilestoneArgs, ItemOpenArgs, ItemRefArgs};
+use crate::cli::{
+    IssueBlockArgs, IssueParentArgs, ItemLabelArgs, ItemMilestoneArgs, ItemOpenArgs, ItemRefArgs,
+    ItemStatusArgs,
+};
 use crate::ctx::Ctx;
 use crate::output;
 use crate::review_fmt::parse_pr_ref;
@@ -58,6 +62,13 @@ fn report(ctx: &Ctx, update: &ItemUpdateDto) {
                 .collect();
             format!("labels {}", parts.join(" "))
         }
+        ItemChangeDto::Parent { parent: Some(p) } => format!("is a sub-issue of #{p}"),
+        ItemChangeDto::Parent { parent: None } => "has no parent".to_string(),
+        ItemChangeDto::BlockedBy { by, blocked: true } => format!("is blocked by #{by}"),
+        ItemChangeDto::BlockedBy { by, blocked: false } => {
+            format!("is no longer blocked by #{by}")
+        }
+        ItemChangeDto::Status { board, status } => format!("is {status} on {board}"),
     };
     out!("{}#{} {what}", update.repo, update.number);
 }
@@ -91,6 +102,36 @@ pub async fn milestone(ctx: &Ctx, kind: ItemKindDto, args: ItemMilestoneArgs) ->
     let update = ctx
         .client
         .set_milestone(&repo, kind, number, args.milestone.as_deref())
+        .await?;
+    report(ctx, &update);
+    Ok(())
+}
+
+/// `vett issue parent`.
+pub async fn parent(ctx: &Ctx, args: IssueParentArgs) -> CmdResult {
+    let (repo, number) = resolve(ctx, &args.item, ItemKindDto::Issue).await?;
+    let update = ctx.client.set_parent(&repo, number, args.parent).await?;
+    report(ctx, &update);
+    Ok(())
+}
+
+/// `vett issue block`.
+pub async fn block(ctx: &Ctx, args: IssueBlockArgs) -> CmdResult {
+    let (repo, number) = resolve(ctx, &args.item, ItemKindDto::Issue).await?;
+    let update = ctx
+        .client
+        .set_blocked_by(&repo, number, args.by, !args.unblock)
+        .await?;
+    report(ctx, &update);
+    Ok(())
+}
+
+/// `vett pr status` and `vett issue status`.
+pub async fn status(ctx: &Ctx, kind: ItemKindDto, args: ItemStatusArgs) -> CmdResult {
+    let (repo, number) = resolve(ctx, &args.item, kind).await?;
+    let update = ctx
+        .client
+        .set_status(&repo, kind, number, &args.status)
         .await?;
     report(ctx, &update);
     Ok(())

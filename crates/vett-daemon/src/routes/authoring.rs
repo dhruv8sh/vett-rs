@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
     BoardDto, BoardOutcomeDto, CreateIssueReq, CreatePrReq, IssueCreatedDto, IssueDraftDto,
-    IssueDraftReq, LinkedIssueDto, PrCreatedDto, PrDraftDto, PrDraftReq, TaskQuery,
+    IssueDraftReq, LinkOutcomeDto, LinkedIssueDto, PrCreatedDto, PrDraftDto, PrDraftReq, TaskQuery,
 };
 use vett_core::authoring;
 use vett_core::services::authoring::{CreateIssue, CreatePr, IssueOptions, PrOptions};
@@ -240,6 +240,8 @@ pub async fn create_issue(
                 milestone: req.milestone.clone(),
                 labels: req.labels.clone(),
                 status: req.status,
+                parent: req.parent,
+                blocked_by: req.blocked_by,
             },
         )
         .await?;
@@ -262,8 +264,17 @@ pub async fn create_issue(
             status: b.status,
             error: b.error,
         }),
+        parent: created.parent.map(link_outcome),
+        blocked_by: created.blocked_by.into_iter().map(link_outcome).collect(),
         open_in_browser: open,
     }))
+}
+
+fn link_outcome(l: vett_core::services::authoring::LinkOutcome) -> LinkOutcomeDto {
+    LinkOutcomeDto {
+        number: l.number,
+        error: l.error,
+    }
 }
 
 /// `GET /v1/projects/{selector}/board`.

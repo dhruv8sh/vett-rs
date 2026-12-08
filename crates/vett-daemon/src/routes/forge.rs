@@ -6,11 +6,12 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use futures::Stream;
 use futures::StreamExt;
 use vett_api::{
-    BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto,
-    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
-    SetMilestoneReq, StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
+    BoardViewsDto, CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto,
+    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
+    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
+    StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
 };
-use vett_core::forge::{LabelEdit, ListQuery, StateFilter};
+use vett_core::forge::{LabelEdit, ListQuery, NewLabel, StateFilter};
 use vett_core::project::{Project, RepoSlug};
 use vett_core::services::forge_query::Scope;
 
@@ -233,6 +234,70 @@ pub async fn edit_labels(
     let update = s
         .forge_meta
         .edit_labels(&repo, convert::item_kind_from(req.kind), number, edit)
+        .await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/labels`: creates a label in a registered project's repository.
+pub async fn create_label(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CreateLabelReq>,
+) -> Result<Json<LabelDto>, ApiError> {
+    let repo = parse_repo(&req.repo)?;
+    let label = s
+        .forge_meta
+        .create_label(
+            &repo,
+            NewLabel {
+                name: req.name,
+                color: req.color,
+                description: req.description,
+            },
+        )
+        .await?;
+    Ok(Json(convert::label(label)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/parent`.
+pub async fn set_parent(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetParentReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s.forge_meta.set_parent(&repo, number, req.parent).await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`.
+pub async fn set_blocked_by(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetBlockedByReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s
+        .forge_meta
+        .set_blocked_by(&repo, number, req.by, req.blocked)
+        .await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/status`.
+pub async fn set_status(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetStatusReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s
+        .forge_meta
+        .set_board_status(
+            &repo,
+            convert::item_kind_from(req.kind),
+            number,
+            &req.status,
+        )
         .await?;
     Ok(Json(convert::item_update(update)))
 }

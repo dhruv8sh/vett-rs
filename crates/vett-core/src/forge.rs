@@ -274,6 +274,15 @@ impl LabelEdit {
     }
 }
 
+/// A label to create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewLabel {
+    pub name: String,
+    /// Six hex digits, without `#`; `None` lets the forge pick one.
+    pub color: Option<String>,
+    pub description: String,
+}
+
 /// The column (Status) an issue or pull request sits in on a GitHub Projects board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardStatus {
