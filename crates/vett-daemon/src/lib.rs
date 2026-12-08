@@ -17,4 +17,4 @@ pub mod state;
 pub use error::startup_error_body;
 pub use lock::LockError;
 pub use routes::app;
-pub use run::{RunOptions, run};
+pub use run::{RunOptions, preflight, run};

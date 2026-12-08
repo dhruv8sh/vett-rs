@@ -138,6 +138,21 @@ pub struct GuideInfo {
 /// Every future in `started` must be polled to completion (spawned): it fetches the PR, runs
 /// the agent and records the outcome. Dropping one leaves the review `running` and its slot
 /// leaked.
+/// Most times daemon restarts may interrupt one review before recovery fails it instead of
+/// queueing it again.
+pub const MAX_INTERRUPTIONS: u32 = 2;
+
+/// What [`ReviewService::recover`] did with the reviews a previous daemon left running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// Queued again: they run from the start.
+    pub requeued: usize,
+    /// Failed: restarts interrupted them [`MAX_INTERRUPTIONS`] times already.
+    pub failed: usize,
+    /// Agent processes the previous daemon left running, now stopped.
+    pub agents_stopped: usize,
+}
+
 #[must_use = "every started future must be spawned"]
 pub struct Pumped {
     /// One per review started this round (also returned when `error` is set). Each resolves
@@ -781,6 +796,7 @@ impl ReviewService {
             force_over_cap,
             agents: 1,
             too_large: None,
+            interruptions: 0,
         }
     }
 
@@ -1260,13 +1276,15 @@ impl ReviewService {
         Ok(run)
     }
 
-    /// Marks every `running` row this service does not drive `failed` with reason `daemon
-    /// restarted` and removes its worktree (best effort); queued rows stay queued. Call once
-    /// at startup, before `pump`.
-    pub async fn recover(&self) -> CoreResult<usize> {
+    /// Recovers every `running` row this service does not drive, left by a daemon that
+    /// died: stops the agent it left running (best effort), removes its worktree (best
+    /// effort), and queues it again, or fails it once restarts interrupted it
+    /// [`MAX_INTERRUPTIONS`] times. A recovered review only drafts again: it never posts.
+    /// Queued rows stay queued. Call once at startup, before `pump`.
+    pub async fn recover(&self) -> CoreResult<Recovered> {
         let running = self.running.lock().await;
         let now = self.clock.now();
-        let mut count = 0;
+        let mut recovered = Recovered::default();
         loop {
             let leftover: Vec<ReviewRun> = self
                 .store
@@ -1276,11 +1294,13 @@ impl ReviewService {
                 .filter(|r| !running.contains_key(&r.id))
                 .collect();
             if leftover.is_empty() {
-                return Ok(count);
+                return Ok(recovered);
             }
             for mut run in leftover {
-                run.fail(now, "daemon restarted".to_string())?;
-                self.record(EventKind::ReviewFailed, &run).await?;
+                // Before it runs again: two agents must never review into one log. Best
+                // effort, like the worktree: the review is recovered either way.
+                recovered.agents_stopped +=
+                    self.agent.reap(&self.paths.log(run.id)).await.unwrap_or(0);
                 if let Ok(Some(project)) = self.projects.get_project(run.project).await {
                     let _ = self
                         .vcs
@@ -1295,7 +1315,22 @@ impl ReviewService {
                         .remove_empty_dir(&self.paths.work_dir.join(run.id.to_string()))
                         .await;
                 }
-                count += 1;
+                if run.interruptions < MAX_INTERRUPTIONS {
+                    run.requeue()?;
+                    self.record(EventKind::ReviewQueued, &run).await?;
+                    recovered.requeued += 1;
+                } else {
+                    run.fail(
+                        now,
+                        format!(
+                            "daemon restarts interrupted it {} times; run it again with \
+                             `vett review retry`",
+                            run.interruptions + 1
+                        ),
+                    )?;
+                    self.record(EventKind::ReviewFailed, &run).await?;
+                    recovered.failed += 1;
+                }
             }
         }
     }

@@ -18,7 +18,7 @@ use vett_core::services::events::EventLog;
 use vett_core::services::forge_query::{ForgeQueryService, Scope};
 use vett_core::services::projects::ProjectService;
 use vett_core::services::worktrees::{WorktreeKind, WorktreeMap, WorktreeRow, WorktreeService};
-use vett_testkit::builders::{issue, pr, repo_info, worktree};
+use vett_testkit::builders::{issue, pr, repo_info, slug, worktree};
 use vett_testkit::fakes::{
     FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
 };
@@ -593,7 +593,6 @@ async fn listed_prs_and_issues_carry_the_preferred_board_status_in_one_batch_per
     use std::collections::HashMap;
 
     use vett_core::forge::BoardRef;
-    use vett_testkit::builders::slug;
 
     let w = World::new();
     w.with_repo("/src/a", "o/a").await;
@@ -1048,4 +1047,92 @@ async fn stream_prs_iterates_in_waves_until_done() {
     assert!(!big_batches[0].truncated);
     assert_eq!(big_batches[1].items.len(), 25);
     assert!(!big_batches[1].truncated);
+}
+
+#[tokio::test]
+async fn my_prs_carry_their_unresolved_review_threads_and_other_listings_do_not() {
+    let w = World::new();
+    w.with_repo("/src/a", "o/a").await;
+    w.forge
+        .add_pr(pr("o/a", 1, "me", ItemState::Open, "2026-11-20T00:00:00Z"));
+    w.forge
+        .add_pr(pr("o/a", 2, "me", ItemState::Open, "2026-11-21T00:00:00Z"));
+    w.forge.set_unresolved_threads("o/a", 1, 2);
+    let mine = ListQuery {
+        state: StateFilter::Open,
+        mine: true,
+        limit: 10,
+    };
+    let prs = w.forge_query().list_prs(Scope::All, mine).await.unwrap();
+    assert!(prs.warnings.is_empty(), "{:?}", prs.warnings);
+    let threads: Vec<(u64, Option<u32>)> = prs
+        .items
+        .iter()
+        .map(|p| (p.number, p.unresolved_threads))
+        .collect();
+    assert_eq!(threads, [(2, Some(0)), (1, Some(2))]);
+    assert_eq!(w.forge.thread_calls(), [(slug("o/a"), vec![2, 1])]);
+
+    let all = ListQuery {
+        mine: false,
+        ..mine
+    };
+    let prs = w.forge_query().list_prs(Scope::All, all).await.unwrap();
+    assert!(prs.items.iter().all(|p| p.unresolved_threads.is_none()));
+    assert_eq!(w.forge.thread_calls().len(), 1, "not fetched for all PRs");
+}
+
+#[tokio::test]
+async fn a_failed_thread_fetch_keeps_my_prs_and_adds_one_warning() {
+    let w = World::new();
+    w.with_repo("/src/a", "o/a").await;
+    w.forge
+        .add_pr(pr("o/a", 1, "me", ItemState::Open, "2026-11-20T00:00:00Z"));
+    w.forge
+        .fail_unresolved_threads(PortError::new(PortErrorKind::Internal, "gh failed"));
+    let mine = ListQuery {
+        state: StateFilter::Open,
+        mine: true,
+        limit: 10,
+    };
+    let prs = w.forge_query().list_prs(Scope::All, mine).await.unwrap();
+    assert_eq!(prs.items.len(), 1);
+    assert_eq!(prs.items[0].unresolved_threads, None);
+    assert_eq!(prs.warnings.len(), 1);
+    assert!(
+        prs.warnings[0].board,
+        "an annotation, not a listing failure"
+    );
+    assert!(
+        prs.warnings[0]
+            .error
+            .message
+            .starts_with("review threads unavailable: gh failed"),
+        "{:?}",
+        prs.warnings
+    );
+}
+
+#[tokio::test]
+async fn streamed_my_prs_carry_their_unresolved_review_threads() {
+    use futures::StreamExt;
+
+    let w = World::new();
+    w.with_repo("/src/a", "o/a").await;
+    w.forge
+        .add_pr(pr("o/a", 1, "me", ItemState::Open, "2026-11-20T00:00:00Z"));
+    w.forge.set_unresolved_threads("o/a", 1, 3);
+    let mine = ListQuery {
+        state: StateFilter::Open,
+        mine: true,
+        limit: 10,
+    };
+    let batches: Vec<_> = w
+        .forge_query()
+        .stream_prs(Scope::All, mine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(batches[0].items[0].unresolved_threads, Some(3));
 }

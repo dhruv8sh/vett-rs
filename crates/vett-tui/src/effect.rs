@@ -118,6 +118,8 @@ pub enum Effect {
         launch: bool,
         /// The launch form's prompt, prefilled (e.g. from an issue).
         prompt: Option<String>,
+        /// The issue (of the project's repository) the task is for.
+        issue: Option<u64>,
     },
     /// Set task `id`'s priority; answered with `Msg::Done(Done::TaskUpdated)` or
     /// `Msg::Failed`.

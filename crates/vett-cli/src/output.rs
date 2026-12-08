@@ -116,7 +116,31 @@ fn day(rfc3339: &str) -> &str {
     rfc3339.get(..10).unwrap_or(rfc3339)
 }
 
-pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
+/// What a pull request of yours waits on you for: who requested changes (their latest
+/// verdict) and how many review threads are unresolved; `-` when nothing.
+fn needs_action_cell(p: &PullRequestDto) -> String {
+    let mut parts = Vec::new();
+    let changes = p
+        .review_status
+        .as_ref()
+        .map_or(&[][..], |r| r.changes_requested_by.as_slice());
+    if !changes.is_empty() {
+        parts.push(format!("changes: {}", changes.join(",")));
+    }
+    match p.unresolved_threads {
+        Some(1) => parts.push("1 thread".to_string()),
+        Some(n) if n > 1 => parts.push(format!("{n} threads")),
+        _ => {}
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// `mine` (`vett list my-prs`) adds a REVIEWS column of what needs your action.
+pub fn prs(json: bool, list: &ListDto<PullRequestDto>, mine: bool) {
     if json {
         return print_json(list);
     }
@@ -124,17 +148,26 @@ pub fn prs(json: bool, list: &ListDto<PullRequestDto>) {
     if list.items.is_empty() {
         return out!("No pull requests.");
     }
-    let mut t = table(&["REPO", "#", "TITLE", "AUTHOR", "STATE", "STATUS", "UPDATED"]);
+    let mut header = vec!["REPO", "#", "TITLE", "AUTHOR", "STATE", "STATUS"];
+    if mine {
+        header.push("REVIEWS");
+    }
+    header.push("UPDATED");
+    let mut t = table(&header);
     for p in &list.items {
-        t.add_row(vec![
+        let mut row = vec![
             p.repo.clone(),
             p.number.to_string(),
             truncate(&p.title, 60),
             p.author.clone(),
             state(p.state, p.draft).to_string(),
             board(p.board_status.as_ref()),
-            day(&p.updated_at).to_string(),
-        ]);
+        ];
+        if mine {
+            row.push(needs_action_cell(p));
+        }
+        row.push(day(&p.updated_at).to_string());
+        t.add_row(row);
     }
     out!("{t}");
 }
@@ -605,7 +638,35 @@ pub fn cost_table(r: &vett_api::CostReportDto) -> Table {
 
 #[cfg(test)]
 mod tests {
-    use super::{agents_cell, fmt_uptime, guide_cell, truncate, write_outcome};
+    use super::{agents_cell, fmt_uptime, guide_cell, needs_action_cell, truncate, write_outcome};
+
+    fn my_pr(changes_by: &[&str], threads: Option<u32>) -> vett_api::PullRequestDto {
+        serde_json::from_value(serde_json::json!({
+            "repo": "acme/widget", "number": 7, "title": "t", "author": "me",
+            "state": "open", "draft": false, "url": "u", "head_ref": "b",
+            "updated_at": "2026-12-04T10:00:00Z",
+            "review_status": {
+                "status": if changes_by.is_empty() { "approved" } else { "changes_requested" },
+                "comments": 4,
+                "changes_requested_by": changes_by,
+                "approved_by": ["carol"],
+            },
+            "unresolved_threads": threads,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn needs_action_shows_only_change_requests_and_unresolved_threads() {
+        assert_eq!(needs_action_cell(&my_pr(&[], Some(0))), "-");
+        assert_eq!(needs_action_cell(&my_pr(&[], None)), "-");
+        assert_eq!(needs_action_cell(&my_pr(&[], Some(2))), "2 threads");
+        assert_eq!(needs_action_cell(&my_pr(&[], Some(1))), "1 thread");
+        assert_eq!(
+            needs_action_cell(&my_pr(&["alice", "bob"], Some(1))),
+            "changes: alice,bob; 1 thread"
+        );
+    }
 
     #[test]
     fn agents_cell_shows_idle_unknown_and_sessions() {

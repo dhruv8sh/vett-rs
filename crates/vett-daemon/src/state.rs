@@ -20,6 +20,7 @@ use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
+use vett_core::services::milestones::MilestoneService;
 use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::project_views::ProjectViewsService;
@@ -76,6 +77,7 @@ pub struct Inner {
     pub projects: ProjectService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
+    pub milestones: MilestoneService,
     pub project_views: ProjectViewsService,
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
@@ -98,6 +100,8 @@ pub struct Inner {
     pub paths: Paths,
     pub started_at: Timestamp,
     pub shutdown: watch::Sender<bool>,
+    /// What `start_builds` and `start_reviews` recovered from a previous daemon.
+    recovered: std::sync::Mutex<vett_api::RecoveredDto>,
 }
 
 #[derive(Clone)]
@@ -164,6 +168,19 @@ fn authoring_service(
         events.clone(),
     )
     .with_board_prefs(boards.clone())
+}
+
+fn milestone_service(
+    ports: &Ports,
+    events: &Arc<EventLog>,
+    settings: &Arc<SettingsService>,
+) -> MilestoneService {
+    MilestoneService::new(
+        ports.store.clone(),
+        ports.forge.clone(),
+        events.clone(),
+        settings.clone(),
+    )
 }
 
 fn keep_awake_service(
@@ -375,6 +392,7 @@ impl AppState {
             projects,
             forge_query,
             forge_meta,
+            milestones: milestone_service(&ports, &events, &settings),
             project_views,
             worktrees,
             tasks,
@@ -397,6 +415,7 @@ impl AppState {
             config: RwLock::new(config),
             paths,
             shutdown,
+            recovered: std::sync::Mutex::default(),
         })))
     }
 
@@ -448,10 +467,19 @@ impl AppState {
         });
     }
 
+    /// What this daemon recovered at startup from a previous one.
+    pub fn recovered(&self) -> vett_api::RecoveredDto {
+        *self.recovered.lock().expect("recovered poisoned")
+    }
+
     /// Cancels builds a previous daemon left queued or running, then re-checks the queue every
     /// second (load changes even when no build ends). Returns how many builds were cancelled.
     pub async fn start_builds(&self) -> anyhow::Result<usize> {
         let leftover = self.builds.recover().await?;
+        self.recovered
+            .lock()
+            .expect("recovered poisoned")
+            .builds_cancelled = leftover;
         let state = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -494,11 +522,17 @@ impl AppState {
         });
     }
 
-    /// Fails reviews a previous daemon left running (queued ones stay queued and start
-    /// now), then re-checks the queue every 5 s so a failed pump is retried. Returns how
-    /// many reviews were failed.
-    pub async fn start_reviews(&self) -> anyhow::Result<usize> {
+    /// Recovers reviews a previous daemon left running (see `ReviewService::recover`;
+    /// queued ones stay queued), starts what the queue admits, then re-checks the queue
+    /// every 5 s so a failed pump is retried.
+    pub async fn start_reviews(&self) -> anyhow::Result<reviews::Recovered> {
         let leftover = self.reviews.recover().await?;
+        {
+            let mut recovered = self.recovered.lock().expect("recovered poisoned");
+            recovered.reviews_requeued = leftover.requeued;
+            recovered.reviews_failed = leftover.failed;
+            recovered.agents_stopped = leftover.agents_stopped;
+        }
         self.pump_reviews();
         let state = self.clone();
         tokio::spawn(async move {

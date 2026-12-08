@@ -13,7 +13,7 @@ use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
 use crate::project::Project;
 use crate::services::events::EventLog;
-use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, slugify};
+use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, issue_prompt, slugify};
 
 #[derive(Debug, Clone)]
 pub struct NewTask {
@@ -24,6 +24,9 @@ pub struct NewTask {
     pub base: Option<String>,
     pub owned_paths: Vec<String>,
     pub priority: TaskPriority,
+    /// The issue (of the project's repository) the task is for. It must exist; an empty
+    /// `name` then means the issue's title.
+    pub issue: Option<u64>,
 }
 
 /// What a launched Claude Code session was started with. The prompt is deliberately not
@@ -102,8 +105,14 @@ impl TaskService {
     /// A failure before the row is inserted is rolled back completely. An `Err` returned after
     /// the row was inserted (event emission failed) means the task, branch and worktree all
     /// exist; retrying the same name then returns `Conflict`.
-    pub async fn create(&self, new: NewTask) -> CoreResult<Task> {
+    pub async fn create(&self, mut new: NewTask) -> CoreResult<Task> {
         let project = self.project(new.project).await?;
+        if let Some(number) = new.issue {
+            let issue = self.forge.issue(project.require_repo()?, number).await?;
+            if new.name.trim().is_empty() {
+                new.name = issue.title;
+            }
+        }
         let slug = slugify(&new.name)?;
         let _guard = self.write_lock.lock().await;
         let existing = self.tasks.list_tasks(Some(project.id)).await?;
@@ -127,6 +136,7 @@ impl TaskService {
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
             pr_number: None,
+            issue: new.issue,
             priority: new.priority,
             created_at: now,
             updated_at: now,
@@ -157,6 +167,19 @@ impl TaskService {
         )
         .await?;
         Ok(task)
+    }
+
+    /// The text of the task's issue (title, labels, body and comments) for the first prompt
+    /// of its sessions; `None` when the task has no issue.
+    pub async fn issue_context(&self, task: &Task) -> CoreResult<Option<String>> {
+        let Some(number) = task.issue else {
+            return Ok(None);
+        };
+        let project = self.project(task.project).await?;
+        let repo = project.require_repo()?;
+        let issue = self.forge.issue(repo, number).await?;
+        let comments = self.forge.issue_comments(repo, number).await?;
+        Ok(Some(issue_prompt(&issue, &comments)))
     }
 
     pub async fn list(&self, project: Option<ProjectId>) -> CoreResult<Vec<Task>> {

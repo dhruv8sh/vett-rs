@@ -299,3 +299,25 @@ fn the_queue_starts_the_most_urgent_review_then_the_oldest() {
     assert_eq!(order, [2, 3, 1, 4], "high FIFO, then normal, then low");
     assert!(next_queued(&[], |_| false).is_none());
 }
+
+#[test]
+fn an_interrupted_run_is_requeued_and_counts_the_interruption() {
+    let at = ts("2026-11-26T12:00:01Z");
+    let mut run = review_run(1, 7, "2026-11-26T12:00:00Z");
+    assert!(run.requeue().is_err(), "only a running review is requeued");
+    run.start(at).unwrap();
+    run.requeue().unwrap();
+    assert_eq!(run.state, ReviewState::Queued);
+    assert_eq!(run.started_at, None);
+    assert_eq!(run.interruptions, 1);
+    run.start(at).unwrap();
+    run.requeue().unwrap();
+    assert_eq!(run.interruptions, 2);
+
+    run.start(at).unwrap();
+    run.drafted(at, draft()).unwrap();
+    assert!(
+        run.requeue().is_err(),
+        "a drafted review is never run again"
+    );
+}

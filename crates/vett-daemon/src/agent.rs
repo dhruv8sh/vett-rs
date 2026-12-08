@@ -133,6 +133,14 @@ impl ReviewAgent for LocatedAgent {
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
         self.0.locate()?.start(spec).await
     }
+
+    async fn reap(&self, log: &std::path::Path) -> Result<usize, PortError> {
+        // An agent that cannot be found now left nothing to stop, or nothing we can name.
+        match self.0.locate() {
+            Ok(agent) => agent.reap(log).await,
+            Err(_) => Ok(0),
+        }
+    }
 }
 
 #[cfg(test)]

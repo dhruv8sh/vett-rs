@@ -3,6 +3,7 @@
 mod authoring;
 mod error;
 mod forge;
+mod milestones;
 mod reviews;
 mod selection;
 mod settings;

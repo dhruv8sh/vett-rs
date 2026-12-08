@@ -58,6 +58,7 @@ pub async fn create(
             base: req.base,
             owned_paths: req.owned_paths,
             priority,
+            issue: req.issue,
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))
@@ -267,6 +268,18 @@ pub async fn launch_plan(
     });
     let prepared = s.selection.load(task.project, files).await?;
     let selection = prepared.selection;
+    // A launch goes on without the issue: the session can still read it itself.
+    let mut warnings = Vec::new();
+    let issue = match s.tasks.issue_context(&task).await {
+        Ok(text) => text,
+        Err(e) => {
+            warnings.push(format!(
+                "issue #{} not added to the prompt: {e}",
+                task.issue.unwrap_or_default()
+            ));
+            None
+        }
+    };
     Ok(Json(TaskLaunchPlanDto {
         profile: selection.profile.map(|(name, _)| name.to_string()),
         mode: selection
@@ -276,6 +289,8 @@ pub async fn launch_plan(
         model: selection.model,
         persona: prepared.persona_text,
         context: prepared.context_files.into_iter().map(|g| g.path).collect(),
+        issue,
+        warnings,
     }))
 }
 

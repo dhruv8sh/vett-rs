@@ -13,6 +13,14 @@ pub const FORGE_PRS_STREAM: &str = "/v1/forge/prs/stream";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
 pub const FORGE_MILESTONES: &str = "/v1/forge/milestones";
 pub const FORGE_MILESTONE_ITEMS: &str = "/v1/forge/milestones/items";
+pub const FORGE_MILESTONE_SHOW: &str = "/v1/forge/milestones/show";
+pub const FORGE_MILESTONE_CREATE: &str = "/v1/forge/milestones/create";
+pub const FORGE_MILESTONE_EDIT: &str = "/v1/forge/milestones/edit";
+pub const FORGE_MILESTONE_CLOSE: &str = "/v1/forge/milestones/close";
+pub const FORGE_MILESTONE_REOPEN: &str = "/v1/forge/milestones/reopen";
+pub const FORGE_MILESTONE_DELETE: &str = "/v1/forge/milestones/delete";
+pub const FORGE_MILESTONE_NEXT: &str = "/v1/forge/milestones/next";
+pub const FORGE_MILESTONE_ROLL: &str = "/v1/forge/milestones/roll";
 pub const FORGE_PROJECT_VIEWS: &str = "/v1/forge/project-views";
 pub const FORGE_PROJECT_VIEW_ITEMS: &str = "/v1/forge/project-views/items";
 pub const FORGE_LABELS: &str = "/v1/forge/labels";
@@ -37,6 +45,25 @@ pub fn forge_item_milestone(repo: &str, number: u64) -> String {
 
 pub fn forge_item_labels(repo: &str, number: u64) -> String {
     format!("{}/labels", forge_item(repo, number))
+}
+
+/// axum route pattern; build concrete paths with [`forge_item_parent`].
+pub const FORGE_ITEM_PARENT: &str = "/v1/forge/items/{owner}/{name}/{number}/parent";
+/// axum route pattern; build concrete paths with [`forge_item_blocked_by`].
+pub const FORGE_ITEM_BLOCKED_BY: &str = "/v1/forge/items/{owner}/{name}/{number}/blocked-by";
+/// axum route pattern; build concrete paths with [`forge_item_status`].
+pub const FORGE_ITEM_STATUS: &str = "/v1/forge/items/{owner}/{name}/{number}/status";
+
+pub fn forge_item_parent(repo: &str, number: u64) -> String {
+    format!("{}/parent", forge_item(repo, number))
+}
+
+pub fn forge_item_blocked_by(repo: &str, number: u64) -> String {
+    format!("{}/blocked-by", forge_item(repo, number))
+}
+
+pub fn forge_item_status(repo: &str, number: u64) -> String {
+    format!("{}/status", forge_item(repo, number))
 }
 /// axum route pattern; build concrete paths with [`forge_pr_draft`].
 pub const FORGE_PR_DRAFT: &str = "/v1/forge/prs/{owner}/{name}/{number}/draft";

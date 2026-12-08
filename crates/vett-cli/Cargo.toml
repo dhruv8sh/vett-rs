@@ -39,6 +39,7 @@ clap_complete.workspace = true
 assert_cmd.workspace = true
 serde_json.workspace = true
 axum.workspace = true
+rusqlite.workspace = true
 vett-core.workspace = true
 vett-testkit.workspace = true
 

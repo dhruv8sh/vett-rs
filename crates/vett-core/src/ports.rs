@@ -16,8 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
+    LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr,
+    ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -163,6 +164,12 @@ pub trait Forge: Send + Sync {
     /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
     /// when it does not exist, `Invalid` when it is a pull request.
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError>;
+    /// The comments of issue `number` of `repo`, oldest first.
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError>;
     /// Every milestone of `repo`, open and closed.
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError>;
     /// The issues (not pull requests; any state) in milestone `number` of `repo`.
@@ -186,10 +193,33 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// Creates a milestone. `Conflict` when `repo` already has one with that title.
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        milestone: &NewMilestone,
+    ) -> Result<Milestone, PortError>;
+    /// Changes milestone `number` of `repo` (title, description, due date, open/closed).
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError>;
+    /// Deletes milestone `number` of `repo` (its items are left in no milestone).
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError>;
+    /// How many review threads of pull requests `numbers` of `repo` are neither resolved
+    /// nor outdated, fetched in batches (never one request per pull request). Numbers that
+    /// are not pull requests may be absent.
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
-    /// its milestone (`None`). Never creates a milestone.
+    /// its milestone (`None`).
     async fn set_milestone(
         &self,
         repo: &RepoSlug,
@@ -204,13 +234,32 @@ pub trait Forge: Send + Sync {
         number: u64,
         draft: bool,
     ) -> Result<(), PortError>;
-    /// Adds and removes existing labels of item `number`. Never creates a label.
+    /// Adds and removes existing labels of item `number`, and answers its labels after the
+    /// change. Never creates a label.
     async fn edit_labels(
         &self,
         repo: &RepoSlug,
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
+    ) -> Result<Vec<String>, PortError>;
+    /// Creates label `label` in `repo` and returns it as GitHub stored it.
+    async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError>;
+    /// Makes issue `child` a sub-issue of issue `parent` (replacing any parent it had), or
+    /// of no issue (`None`; nothing to do when it has none).
+    async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> Result<(), PortError>;
+    /// Marks issue `number` as blocked by issue `by` (`blocked`), or no longer blocked by it.
+    async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
     ) -> Result<(), PortError>;
     /// The open pull request whose head is branch `head` of `repo`, if any.
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError>;
@@ -438,6 +487,14 @@ pub trait ReviewAgent: Send + Sync {
     /// Starts reviewing `spec.base_rev...spec.head_rev` in `spec.cwd`, appending its output
     /// stream to `spec.log`. `cancel` stops it; `done` then resolves to `Cancelled`.
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError>;
+
+    /// Stops what a previous daemon started for the review whose output went to `log` and
+    /// left running when it died. Returns how many processes it stopped. Agents that leave
+    /// nothing running need not implement it.
+    async fn reap(&self, log: &std::path::Path) -> Result<usize, PortError> {
+        let _ = log;
+        Ok(0)
+    }
 }
 
 #[async_trait]
@@ -445,8 +502,8 @@ pub trait ReviewStore: Send + Sync {
     /// `Conflict` when the id is already used.
     async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError>;
     /// Updates only the changeable fields of the row with `run.id`: `state`, `draft`,
-    /// `reason`, `started_at`, `finished_at`, `posted_at`, `head_sha` and `cost_micros`. The rest is
-    /// immutable and ignored. Returns whether the row existed.
+    /// `reason`, `started_at`, `finished_at`, `posted_at`, `head_sha`, `cost_micros`,
+    /// `too_large` and `interruptions`. The rest is immutable and ignored. Returns whether the row existed.
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
     async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
     /// Removes the row with `id`. Returns whether it existed.

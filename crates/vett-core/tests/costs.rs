@@ -282,9 +282,48 @@ async fn a_project_cap_counts_only_that_project() {
     assert_eq!(status.spent_micros, 1_000_000);
     let report = h
         .costs
-        .report(h.costs.since("today").unwrap(), None, CostGroup::Project)
+        .report(h.costs.since("today").unwrap(), &[], CostGroup::Project)
         .await
         .unwrap();
     assert_eq!(report.rows[0].key, "gadget");
     assert_eq!(report.total.cost_micros, 51_000_000);
+}
+
+#[tokio::test]
+async fn reports_and_summaries_narrow_to_several_projects() {
+    let h = harness().await;
+    let other = pid(3);
+    h.spend(h.widget, 1_000_000).await;
+    h.spend(h.gadget, 2_000_000).await;
+    h.spend(other, 4_000_000).await;
+    let since = h.costs.since("today").unwrap();
+
+    let one = h
+        .costs
+        .report(since, &[h.widget], CostGroup::Project)
+        .await
+        .unwrap();
+    assert_eq!(one.total.cost_micros, 1_000_000);
+
+    let two = h
+        .costs
+        .report(since, &[h.widget, h.gadget], CostGroup::Project)
+        .await
+        .unwrap();
+    let keys: Vec<&str> = two.rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["gadget", "widget"]);
+    assert_eq!(two.total.cost_micros, 3_000_000);
+
+    let all = h
+        .costs
+        .report(since, &[], CostGroup::Project)
+        .await
+        .unwrap();
+    assert_eq!(all.total.cost_micros, 7_000_000);
+
+    let sum = h.costs.summary(&[h.widget, h.gadget]).await.unwrap();
+    assert_eq!(sum.today_total.cost_micros, 3_000_000);
+    assert_eq!(sum.week_total.cost_micros, 3_000_000);
+    let sum = h.costs.summary(&[h.gadget]).await.unwrap();
+    assert_eq!(sum.today_total.cost_micros, 2_000_000);
 }

@@ -180,6 +180,7 @@ pub fn status() -> StatusDto {
         reviews_drafted: 1,
         keep_awake: vett_api::KeepAwakeDto::default(),
         remotes: Vec::new(),
+        recovered: vett_api::RecoveredDto::default(),
     }
 }
 
@@ -256,6 +257,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         cost_usd: None,
         agents: 1,
         too_large: None,
+        interruptions: 0,
     }
 }
 
@@ -315,6 +317,7 @@ pub fn task(slug: &str, status: &str) -> TaskDto {
         kind: "dev".into(),
         owner: None,
         pr_number: None,
+        issue: None,
         branch: format!("vett/{slug}"),
         base: "main".into(),
         worktree: format!("/wt/{slug}"),
@@ -411,6 +414,7 @@ pub fn my_prs() -> ListDto<PullRequestDto> {
             }),
             mergeable: "mergeable".into(),
             ci_status: None,
+            unresolved_threads: Some(2),
         }],
         warnings: vec![],
     }

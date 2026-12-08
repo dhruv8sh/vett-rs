@@ -21,6 +21,8 @@ for a in "$@"; do
 done
 case "$*" in
   "pr list "*--head=*) echo '[]'; exit 0 ;;
+  "api -X POST repos/acme/widget/labels "*)
+    echo '{"name":"epic","color":"a2eeef","description":"Big things"}'; exit 0 ;;
   "pr create "*|"issue create "*)
     printf '%s\n' "$*" >> "$(dirname "$0")/created.log"
     cat >> "$(dirname "$0")/created.log"
@@ -34,6 +36,8 @@ case "$1 $2" in
   "label list") cat "$VETT_FAKE_GH_DIR/labels.json" ;;
   "api graphql") cat "$VETT_FAKE_GH_DIR/project_items.json" ;;
   "api repos/"*"/milestones?state=all&per_page=100") cat "$VETT_FAKE_GH_DIR/milestones.json" ;;
+  "api repos/"*"/issues/42/comments?per_page=100") echo '[[{"user":{"login":"maria"},"body":"Also on iOS."}]]' ;;
+  "api repos/"*"/issues/42") cat "$VETT_FAKE_GH_DIR/issue.json" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac
 "#;
@@ -280,9 +284,152 @@ fn list_milestones_and_labels_as_json_and_tables() {
 
     let (code, body) = env.json(&["list", "labels", "--project", "nope"]);
     assert_eq!(code, 3, "{body}");
-    let (code, body) = env.json(&["list", "prs", "--project", "widget"]);
+}
+
+/// The `repo` of every item, sorted and deduplicated.
+fn repos_of(body: &Value) -> Vec<String> {
+    let mut repos: Vec<String> = body["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .map(|i| i["repo"].as_str().unwrap_or_default().to_string())
+        .collect();
+    repos.sort();
+    repos.dedup();
+    repos
+}
+
+#[test]
+fn listings_take_one_or_several_projects() {
+    let env = Env::new();
+    let gadget = env.add_repo("gadget", Some("acme/gadget"));
+    let extra = env.add_repo("extra", Some("acme/extra"));
+    env.vett().args(["project", "add"]).assert().success();
+    for dir in [&gadget, &extra] {
+        env.vett()
+            .current_dir(dir)
+            .args(["project", "add"])
+            .assert()
+            .success();
+    }
+    for what in [
+        "prs",
+        "issues",
+        "my-prs",
+        "my-issues",
+        "milestones",
+        "labels",
+    ] {
+        let (code, body) = env.json(&["list", what, "--project", "widget"]);
+        assert_eq!(code, 0, "{what}: {body}");
+        assert_eq!(repos_of(&body), ["acme/widget"], "{what}: {body}");
+        // By name, root path (`.` is the widget clone) or `owner/name`.
+        let (code, body) = env.json(&["list", what, "--project", ".", "--project", "acme/gadget"]);
+        assert_eq!(code, 0, "{what}: {body}");
+        assert_eq!(
+            repos_of(&body),
+            ["acme/gadget", "acme/widget"],
+            "{what}: {body}"
+        );
+        let (code, body) = env.json(&["list", what, "--project", "widget", "--project", "nope"]);
+        assert_eq!(code, 3, "{what}: {body}");
+        assert_eq!(body["error"]["code"], "not_found", "{what}: {body}");
+    }
+    let (code, body) = env.json(&[
+        "list",
+        "worktrees",
+        "--project",
+        "widget",
+        "--project",
+        "gadget",
+    ]);
+    assert_eq!(code, 0, "{body}");
+    let mut projects: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["project"].as_str().unwrap())
+        .collect();
+    projects.sort_unstable();
+    assert_eq!(projects, ["gadget", "widget"], "{body}");
+    let (code, body) = env.json(&["worktree", "list", "--project", "extra"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+
+    // `--current` and `--project` exclude each other.
+    let (code, body) = env.json(&["list", "prs", "--current", "--project", "widget"]);
     assert_eq!(code, 2, "{body}");
-    assert_eq!(body["error"]["code"], "usage");
+
+    for name in ["one", "two"] {
+        env.json(&["task", "new", name, "--project", "widget"]);
+    }
+    env.json(&["task", "new", "three", "--project", "gadget"]);
+    env.json(&["task", "new", "four", "--project", "extra"]);
+    let names = |body: &Value| -> Vec<String> {
+        let mut names: Vec<String> = body
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let (code, body) = env.json(&["task", "list", "--project", "widget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(names(&body), ["one", "two"]);
+    let (code, body) = env.json(&["task", "list", "--project", "widget", "--project", "gadget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(names(&body), ["one", "three", "two"]);
+    let (code, _) = env.json(&["task", "list", "--project", "nope"]);
+    assert_eq!(code, 3);
+
+    // (This fake `gh` has no review requests: only the unknown project is checked there.)
+    for args in [
+        &["review", "list"][..],
+        &["review", "requests"][..],
+        &["cost"][..],
+    ] {
+        if args[1..] != ["requests"] {
+            let mut many = args.to_vec();
+            many.extend(["--project", "widget", "--project", "gadget"]);
+            let (code, body) = env.json(&many);
+            assert_eq!(code, 0, "{args:?}: {body}");
+        }
+        let mut unknown = args.to_vec();
+        unknown.extend(["--project", "widget", "--project", "nope"]);
+        let (code, body) = env.json(&unknown);
+        assert_eq!(code, 3, "{args:?}: {body}");
+    }
+}
+
+#[test]
+fn label_create_and_list() {
+    let env = Env::new();
+    let (code, body) = env.json(&[
+        "label",
+        "create",
+        "epic",
+        "--color",
+        "#A2EEEF",
+        "--description",
+        "Big things",
+    ]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(
+        body,
+        json!({"repo": "acme/widget", "name": "epic", "color": "a2eeef",
+               "description": "Big things"})
+    );
+    // An existing label (ignoring case) is refused before gh is asked.
+    let (code, body) = env.json(&["label", "create", "BUG"]);
+    assert_ne!(code, 0, "{body}");
+    assert_eq!(body["error"]["code"], "conflict", "{body}");
+    let (code, body) = env.json(&["label", "create", "x", "--color", "red"]);
+    assert_ne!(code, 0, "{body}");
+    let (code, body) = env.json(&["label", "list", "--project", "widget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["name"], "bug");
 }
 
 #[test]
@@ -685,6 +832,66 @@ fn newer_database_schema_fails_fast_with_upgrade_hint() {
             .contains("upgrade vett"),
         "{body}"
     );
+}
+
+/// Sets the database's schema version to `version` through SQLite, as a newer vett's
+/// migration would, while a daemon may hold the database open.
+fn set_schema_version(env: &Env, version: u32) {
+    let conn = rusqlite::Connection::open(env.home.path().join("data/vett.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+#[test]
+fn restart_leaves_the_daemon_running_when_this_build_cannot_open_the_database() {
+    let env = Env::new();
+    let (_, first) = env.json(&["status"]);
+    set_schema_version(&env, 999);
+
+    let (code, body) = env.json(&["daemon", "restart"]);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "invalid", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("schema version 999"), "{body}");
+    let hint = body["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("upgrade vett"), "{body}");
+    assert!(hint.contains("--force"), "{body}");
+    let pid = first["pid"].to_string();
+    assert!(alive(&pid), "the running daemon was stopped");
+    let _guard = KillOnDrop(pid.clone());
+
+    // `--force` stops it anyway; this build then cannot start one.
+    let (code, body) = env.json(&["daemon", "restart", "--force"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(env.daemon_pids().is_empty(), "{:?}", env.daemon_pids());
+}
+
+#[test]
+fn a_different_build_is_not_replaced_when_this_build_cannot_open_the_database() {
+    let env = Env::new();
+    // Another build of the same version: the same binary with a byte appended.
+    let other = env.home.path().join("other-vett");
+    let mut bytes = std::fs::read(assert_cmd::cargo::cargo_bin("vett")).unwrap();
+    bytes.push(0);
+    std::fs::write(&other, bytes).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = StdCommand::new(&other)
+        .args(["daemon", "--detach"])
+        .envs(env.std_trd().get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .current_dir(&env.repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pids = env.daemon_pids();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    let _guard = KillOnDrop(pids[0].to_string());
+    set_schema_version(&env, 999);
+
+    let out = env.vett().args(["project", "list"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("stopped the daemon"), "{stderr}");
+    assert!(stderr.contains("upgrade vett"), "{stderr}");
+    assert_eq!(env.daemon_pids(), pids);
 }
 
 fn alive(pid: &str) -> bool {
@@ -1550,7 +1757,13 @@ fn task_new_launch_and_terminal_errors() {
     let record = fake_terminal(&env);
     let (code, launched) = env.json(&["task", "new", "Quick fix", "--launch", "-p", "go", "--yes"]);
     assert_eq!(code, 0, "{launched}");
-    assert_eq!(launched["task"], "quick-fix");
+    // One document: the created task, with the launch result under `launch`.
+    assert_eq!(launched["slug"], "quick-fix");
+    assert!(launched["branch"].is_string(), "{launched}");
+    assert!(launched["base"].is_string(), "{launched}");
+    assert_eq!(launched["launch"]["task"], "quick-fix");
+    assert!(launched["launch"]["pid"].is_u64(), "{launched}");
+    assert_eq!(launched["launch"]["worktree"], launched["worktree"]);
     let argv = recorded_argv(&record);
     assert_eq!(argv.last().unwrap(), "go");
     assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["claude", "--"]);
@@ -1677,7 +1890,9 @@ fn task_new_base_auto_works_with_launch() {
         "go",
     ]);
     assert_eq!(code, 0, "{launched}");
-    assert_eq!(launched["task"], "fix-login");
+    assert_eq!(launched["slug"], "fix-login");
+    assert_eq!(launched["base"], "release");
+    assert_eq!(launched["launch"]["task"], "fix-login");
     assert_eq!(launched["suggested_base"]["base"], "release");
     let (_, task) = env.json(&["task", "show", "fix-login"]);
     assert_eq!(task["base"], "release");
@@ -2474,4 +2689,67 @@ fn task_launch_via_codex_and_vscode_codex() {
     assert_eq!(recorded_argv(&url_record), ["vscode://openai.chatgpt/open"]);
     let warnings = launched["warnings"].to_string();
     assert!(warnings.contains("--mode plan"), "{warnings}");
+}
+
+#[test]
+fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let (code, task) = env.json(&["task", "new", "--from-issue", "#42"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["slug"], "login-fails-on-safari");
+    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["issue"], 42);
+
+    let (code, launched) = env.json(&[
+        "task",
+        "new",
+        "safari again",
+        "--from-issue",
+        "42",
+        "--launch",
+        "-p",
+        "go",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{launched}");
+    let prompt = recorded_argv(&record).last().unwrap().clone();
+    assert!(
+        prompt.starts_with("This task is for issue #42 of acme/widget: Login fails on Safari"),
+        "{prompt}"
+    );
+    for part in ["Steps: open the page.", "maria", "Also on iOS."] {
+        assert!(prompt.contains(part), "{part} missing from {prompt}");
+    }
+    assert!(prompt.ends_with("\n\ngo"), "{prompt}");
+
+    let (code, err) = env.json(&["task", "new"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, err) = env.json(&["task", "new", "--from-issue", "acme/other#4"]);
+    assert_eq!(code, 2, "{err}");
+}
+
+#[test]
+fn milestone_list_next_and_usage_errors() {
+    let env = Env::new();
+    let (code, body) = env.json(&["milestone", "list"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["title"], "v2.1");
+    assert_eq!(body["items"][0]["repo"], "acme/widget");
+
+    // The fixture's titles (v2.1, v1.0) are not three-part versions: next starts at v0.1.0.
+    let (code, body) = env.json(&["milestone", "next", "--dry-run"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["version"], "v0.1.0");
+    let (code, body) = env.json(&["milestone", "next", "major", "--dry-run"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["version"], "v1.0.0");
+
+    let (code, body) = env.json(&["milestone", "edit", "v2.1"]);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "usage");
+    let (code, body) = env.json(&["milestone", "create", "v9.0.0", "--due", "tomorrow"]);
+    assert_eq!(code, 2, "{body}");
+    let (code, body) = env.json(&["milestone", "roll", "v2.1", "v1.0", "--project", "nope"]);
+    assert_eq!(code, 3, "{body}");
 }

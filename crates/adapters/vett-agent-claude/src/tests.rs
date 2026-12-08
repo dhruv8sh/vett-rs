@@ -213,6 +213,47 @@ async fn cancel_kills_the_process_group() {
     assert!(!pid_alive(grandchild), "grandchild survived");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_agent_left_by_a_daemon_that_died_is_reaped_by_the_next() {
+    let marker = "marker";
+    let f = fixture(&format!("sleep 30 &\necho $! > {marker}\nwait"));
+    let pidfile = f.spec.cwd.join(marker);
+    let started = f.agent.start(&f.spec).await.unwrap();
+    let t0 = Instant::now();
+    while !pidfile.exists() || std::fs::read_to_string(&pidfile).unwrap().trim().is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "script did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let grandchild: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The daemon dies: nothing it holds is dropped, so nothing is stopped.
+    std::mem::forget(started);
+    assert!(pid_alive(grandchild));
+
+    let next = ClaudeReviewAgent::new(f.dir.path().join("claude"));
+    assert_eq!(next.reap(&f.spec.log).await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!pid_alive(grandchild), "the leftover agent survived");
+    assert_eq!(next.reap(&f.spec.log).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_agent_that_ended_leaves_nothing_to_reap() {
+    let doc = json!({"is_error": false, "result": "ignored", "structured_output": serde_json::from_str::<Value>(GOOD).unwrap()});
+    let f = fixture(&echo_json(&doc));
+    run(&f).await;
+    let records = f.dir.path().join("logs/review.log.agents");
+    assert!(!records.exists(), "{}", records.display());
+    assert_eq!(f.agent.reap(&f.spec.log).await.unwrap(), 0);
+}
+
 const RECORD_ARGV: &str = "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > argv.txt";
 
 /// The argv the fake claude recorded (empty arguments kept).

@@ -1,6 +1,7 @@
 //! `vett pr create` and `vett issue create`: the daemon drafts (the agent writes what the flags
 //! leave out), the user edits and confirms on a terminal, then the daemon creates it.
 
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -23,12 +24,13 @@ pub async fn pr(ctx: &Ctx, command: PrCommand) -> CmdResult {
         PrCommand::Milestone(args) => {
             super::item::milestone(ctx, vett_api::ItemKindDto::Pr, args).await
         }
+        PrCommand::Status(args) => super::item::status(ctx, vett_api::ItemKindDto::Pr, args).await,
     }
 }
 
 pub async fn issue(ctx: &Ctx, command: IssueCommand) -> CmdResult {
     match command {
-        IssueCommand::Create(args) => create_issue(ctx, args).await,
+        IssueCommand::Create(args) => create_issue(ctx, *args).await,
         IssueCommand::Open(args) => {
             super::item::open(ctx, vett_api::ItemKindDto::Issue, args).await
         }
@@ -37,6 +39,11 @@ pub async fn issue(ctx: &Ctx, command: IssueCommand) -> CmdResult {
         }
         IssueCommand::Milestone(args) => {
             super::item::milestone(ctx, vett_api::ItemKindDto::Issue, args).await
+        }
+        IssueCommand::Parent(args) => super::item::parent(ctx, args).await,
+        IssueCommand::Block(args) => super::item::block(ctx, args).await,
+        IssueCommand::Status(args) => {
+            super::item::status(ctx, vett_api::ItemKindDto::Issue, args).await
         }
     }
 }
@@ -263,6 +270,12 @@ async fn create_issue(ctx: &Ctx, args: IssueCreateArgs) -> CmdResult {
             extra.push_str(" status ");
             extra.push_str(s);
         }
+        if let Some(p) = args.parent {
+            let _ = write!(extra, " parent #{p}");
+        }
+        for b in &args.blocked_by {
+            let _ = write!(extra, " blocked by #{b}");
+        }
         eprintln!("{}: {extra}\n\n{title}\n\n{body}\n", draft.repo);
         if !confirm("Create this issue?") {
             return Err(cancelled());
@@ -278,10 +291,22 @@ async fn create_issue(ctx: &Ctx, args: IssueCreateArgs) -> CmdResult {
             milestone: args.milestone,
             labels: args.labels,
             status: args.status,
+            parent: args.parent,
+            blocked_by: args.blocked_by,
         })
         .await?;
     if let Some(error) = created.board.as_ref().and_then(|b| b.error.as_ref()) {
         eprintln!("warning: not added to the board: {error}");
+    }
+    if let Some(p) = &created.parent
+        && let Some(error) = &p.error
+    {
+        eprintln!("warning: not made a sub-issue of #{}: {error}", p.number);
+    }
+    for b in &created.blocked_by {
+        if let Some(error) = &b.error {
+            eprintln!("warning: not marked blocked by #{}: {error}", b.number);
+        }
     }
     if ctx.json {
         output::print_json(&created);

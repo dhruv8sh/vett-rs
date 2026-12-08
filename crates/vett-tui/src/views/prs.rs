@@ -1,7 +1,7 @@
-//! PRs: open pull requests you authored and those awaiting your review, across projects.
-//! One cursor runs over both sections; `o` opens the selected PR in the browser. The status
-//! column is the PR's GitHub Projects board Status (`-` on no board); the reviews column is
-//! its GitHub review status (see [`fmt::review_status_spans`]).
+//! PRs: your open pull requests across projects (review requests are on the Reviews tab,
+//! where they can be started); `o` opens the selected PR in the browser. The status column
+//! is the PR's GitHub Projects board Status (`-` on no board); the reviews column shows only
+//! what needs your action (see [`fmt::needs_action_spans`]), and `enter` the full status.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -10,11 +10,11 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph};
 use vett_api::{
-    CiStatusDto, ItemKindDto, ListDto, PullRequestDto, ReviewPrRef, ReviewRequestDto,
-    ReviewStatusDto, TaskDto, WarningDto,
+    CiStatusDto, ItemKindDto, ListDto, PullRequestDto, ReviewPrRef, ReviewStatusDto, TaskDto,
+    WarningDto,
 };
 
-use crate::app::{Action, App, Data};
+use crate::app::{Action, App};
 use crate::effect::{Effect, ItemRef};
 use crate::fmt;
 use crate::msg::Resource;
@@ -24,11 +24,11 @@ use crate::views::new_task::{BaseMode, NewTaskForm};
 use crate::widgets::filter::NO_MATCH;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
-pub const SHOWN: &[Resource] = &[Resource::MyPrs, Resource::ReviewRequests];
+pub const SHOWN: &[Resource] = &[Resource::MyPrs];
 pub const KEYS: &[(&str, &str)] = &[
     (
         "enter / v",
-        "inspect PR status (conflicts, CI checks, reviews) before opening",
+        "inspect PR status (conflicts, CI checks, all reviews) before opening",
     ),
     (
         "l",
@@ -46,18 +46,17 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "reviews",
-        "✔ approved, ✘ changes requested, ● reviews pending, – none requested; ✎ N comments",
+        "what needs your action: ✘ who requested changes, ✎ N unresolved threads; blank when nothing",
     ),
     ("m", "set the selected PR's milestone (asks first)"),
     ("L", "add / remove the selected PR's labels (asks first)"),
     ("I", "new issue in the selected PR's repository"),
-    ("K / J", "jump to the Mine / Review requested pane"),
 ];
 
 /// Max PRs requested per stream (stream iterates in fast incremental waves until done).
 pub const PAGE_SIZE: u32 = 500;
 
-/// Streaming & pagination state for one PR list pane.
+/// Streaming & pagination state for one PR list.
 #[derive(Debug, Default)]
 pub struct StreamStatus {
     pub streaming: bool,
@@ -66,13 +65,13 @@ pub struct StreamStatus {
 
 #[derive(Debug)]
 pub struct PrsState {
-    /// Over [`entries`]: mine first, then review requested.
+    /// Over [`entries`].
     pub sel: ListSelection,
-    /// Over both tables.
     pub filter: Filter,
     /// Page size for PR and review-request fetches; `M` adds [`PAGE_SIZE`].
     pub page_limit: u32,
     pub mine: StreamStatus,
+    /// The review requests stream (shown on the Reviews tab).
     pub requested: StreamStatus,
 }
 
@@ -88,138 +87,60 @@ impl Default for PrsState {
     }
 }
 
-/// A row of the PRs view.
-#[derive(Debug, Clone, Copy)]
-pub enum Entry<'a> {
-    Mine(&'a PullRequestDto),
-    Requested(&'a ReviewRequestDto),
-}
-
-impl Entry<'_> {
-    pub fn url(&self) -> &str {
-        match self {
-            Self::Mine(pr) => &pr.url,
-            Self::Requested(r) => &r.url,
-        }
-    }
-
-    /// The PR as the milestone and label pickers need it.
-    pub fn item(&self) -> ItemRef {
-        let (repo, number, milestone, labels) = match self {
-            Self::Mine(pr) => (&pr.repo, pr.number, &pr.milestone, &pr.labels),
-            Self::Requested(r) => (&r.repo, r.number, &r.milestone, &r.labels),
-        };
-        ItemRef {
-            repo: repo.clone(),
-            kind: ItemKindDto::Pr,
-            number,
-            milestone: milestone.clone(),
-            labels: labels.clone(),
-        }
+/// The PR as the milestone and label pickers need it.
+fn item(pr: &PullRequestDto) -> ItemRef {
+    ItemRef {
+        repo: pr.repo.clone(),
+        kind: ItemKindDto::Pr,
+        number: pr.number,
+        milestone: pr.milestone.clone(),
+        labels: pr.labels.clone(),
     }
 }
 
-fn items<T>(list: Option<&ListDto<T>>) -> &[T] {
-    list.map_or(&[], |l| l.items.as_slice())
+/// Whether `/` lets the PR through: its columns (but its relative age), board Status,
+/// labels and milestone.
+fn matches(pr: &PullRequestDto, filter: &Filter) -> bool {
+    let mut fields: Vec<String> = vec![
+        format!("#{}", pr.number),
+        pr.repo.clone(),
+        pr.title.clone(),
+        (if pr.draft { "draft" } else { "ready" }).to_string(),
+        fmt::board_text(pr.board_status.as_ref()).to_string(),
+        fmt::checks_text(&pr.mergeable, pr.ci_status.as_ref()),
+        fmt::needs_action_text(pr.review_status.as_ref(), pr.unresolved_threads),
+        pr.head_ref.clone(),
+    ];
+    fields.extend(pr.milestone.iter().cloned());
+    fields.extend(pr.labels.iter().cloned());
+    filter.matches(fields.iter().map(String::as_str))
 }
 
-/// The review column of a requested PR.
-fn review_text(r: &ReviewRequestDto) -> String {
-    r.review
+/// The rows the filter shows.
+pub fn entries(app: &App) -> Vec<&PullRequestDto> {
+    app.data
+        .my_prs
         .as_ref()
-        .map_or(String::new(), |rv| format!("{} {}", rv.short_id, rv.state))
-}
-
-impl Entry<'_> {
-    /// Whether `/` lets the PR through: its columns (but its relative age), board Status,
-    /// labels and milestone.
-    fn matches(&self, filter: &Filter) -> bool {
-        let number = match self {
-            Self::Mine(pr) => format!("#{}", pr.number),
-            Self::Requested(r) => format!("#{}", r.number),
-        };
-        let mut fields: Vec<String> = vec![number];
-        let (milestone, labels) = match self {
-            Self::Mine(pr) => {
-                fields.extend([
-                    pr.repo.clone(),
-                    pr.title.clone(),
-                    (if pr.draft { "draft" } else { "ready" }).to_string(),
-                    fmt::board_text(pr.board_status.as_ref()).to_string(),
-                    fmt::checks_text(&pr.mergeable, pr.ci_status.as_ref()),
-                    fmt::review_status_text(pr.review_status.as_ref()),
-                    pr.head_ref.clone(),
-                ]);
-                (&pr.milestone, &pr.labels)
-            }
-            Self::Requested(r) => {
-                fields.extend([
-                    r.repo.clone(),
-                    r.title.clone(),
-                    r.author.clone(),
-                    fmt::board_text(r.board_status.as_ref()).to_string(),
-                    fmt::checks_text(&r.mergeable, r.ci_status.as_ref()),
-                    fmt::review_status_text(r.review_status.as_ref()),
-                    review_text(r),
-                ]);
-                (&r.milestone, &r.labels)
-            }
-        };
-        fields.extend(milestone.iter().cloned());
-        fields.extend(labels.iter().cloned());
-        filter.matches(fields.iter().map(String::as_str))
-    }
-}
-
-/// The rows the filter shows: mine, then review requested.
-pub fn entries(app: &App) -> Vec<Entry<'_>> {
-    let data: &Data = &app.data;
-    items(data.my_prs.as_ref())
+        .map_or(&[][..], |l| l.items.as_slice())
         .iter()
         .filter(|pr| app.matches_repo(&pr.repo))
-        .map(Entry::Mine)
-        .chain(
-            items(data.review_requests.as_ref())
-                .iter()
-                .filter(|r| app.matches_project_or_repo(&r.project_id, &r.repo))
-                .map(Entry::Requested),
-        )
-        .filter(|e| e.matches(&app.prs.filter))
+        .filter(|pr| matches(pr, &app.prs.filter))
         .collect()
+}
+
+fn selected(app: &App) -> Option<&PullRequestDto> {
+    let entries = entries(app);
+    app.prs.sel.selected(entries.len()).map(|i| entries[i])
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match key.code {
-        KeyCode::Char('K') => {
-            let entries = entries(app);
-            if entries.iter().any(|e| matches!(e, Entry::Mine(_))) {
-                app.prs.sel.set_cursor(0, entries.len());
-            }
-            Some(Vec::new())
-        }
-        KeyCode::Char('J') => {
-            let entries = entries(app);
-            let mine_len = entries
-                .iter()
-                .filter(|e| matches!(e, Entry::Mine(_)))
-                .count();
-            if entries.len() > mine_len {
-                app.prs.sel.set_cursor(mine_len, entries.len());
-            }
-            Some(Vec::new())
-        }
         KeyCode::Enter | KeyCode::Char('v') => {
             inspect_selected(app);
             Some(Vec::new())
         }
         KeyCode::Char('o') => {
-            let entries = entries(app);
-            let url = app
-                .prs
-                .sel
-                .selected(entries.len())
-                .map(|i| entries[i].url().to_string());
-            if let Some(url) = url {
+            if let Some(url) = selected(app).map(|pr| pr.url.clone()) {
                 app.info(format!("opening {url}"));
                 Some(vec![Effect::OpenUrl(url)])
             } else {
@@ -230,15 +151,15 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('s') => Some(start_review(app)),
         KeyCode::Char('l') => Some(launch_pr(app)),
         KeyCode::Char('m') => {
-            let item = selected_item(app);
+            let item = selected(app).map(item);
             Some(item_edit::pick_milestone(app, item))
         }
         KeyCode::Char('L') => {
-            let item = selected_item(app);
+            let item = selected(app).map(item);
             Some(item_edit::pick_labels(app, item))
         }
         KeyCode::Char('I') => {
-            let Some(item) = selected_item(app) else {
+            let Some(item) = selected(app).map(item) else {
                 app.info("no PR selected: its repository gets the issue");
                 return Some(Vec::new());
             };
@@ -263,35 +184,19 @@ struct SelectedPr<'a> {
 }
 
 fn selected_pr(app: &App) -> Option<SelectedPr<'_>> {
-    let entries = entries(app);
-    let entry = app.prs.sel.selected(entries.len()).map(|i| entries[i])?;
-    Some(match entry {
-        Entry::Mine(pr) => SelectedPr {
-            repo: &pr.repo,
-            number: pr.number,
-            title: &pr.title,
-            head_ref: &pr.head_ref,
-            base_ref: &pr.base_ref,
-            url: &pr.url,
-            mergeable: &pr.mergeable,
-            ci_status: pr.ci_status.as_ref(),
-            review_status: pr.review_status.as_ref(),
-            project_id: None,
-            project_name: None,
-        },
-        Entry::Requested(r) => SelectedPr {
-            repo: &r.repo,
-            number: r.number,
-            title: &r.title,
-            head_ref: &r.head_ref,
-            base_ref: &r.base_ref,
-            url: &r.url,
-            mergeable: &r.mergeable,
-            ci_status: r.ci_status.as_ref(),
-            review_status: r.review_status.as_ref(),
-            project_id: Some(&r.project_id),
-            project_name: Some(&r.project),
-        },
+    let pr = selected(app)?;
+    Some(SelectedPr {
+        repo: &pr.repo,
+        number: pr.number,
+        title: &pr.title,
+        head_ref: &pr.head_ref,
+        base_ref: &pr.base_ref,
+        url: &pr.url,
+        mergeable: &pr.mergeable,
+        ci_status: pr.ci_status.as_ref(),
+        review_status: pr.review_status.as_ref(),
+        project_id: None,
+        project_name: None,
     })
 }
 
@@ -475,73 +380,41 @@ fn launch_pr(app: &mut App) -> Vec<Effect> {
 }
 
 fn inspect_selected(app: &mut App) {
-    let entries = entries(app);
-    let Some(entry) = app.prs.sel.selected(entries.len()).map(|i| entries[i]) else {
+    let Some(pr) = selected(app) else {
         app.info("no PR selected");
         return;
     };
-    let (mut dialog, url) = match entry {
-        Entry::Mine(pr) => (
-            fmt::inspect_pr_dialog(
-                &pr.repo,
-                pr.number,
-                &pr.title,
-                &pr.author,
-                &pr.head_ref,
-                &pr.base_ref,
-                pr.draft,
-                &pr.updated_at,
-                app.wall,
-                &pr.mergeable,
-                pr.ci_status.as_ref(),
-                pr.review_status.as_ref(),
-                pr.board_status.as_ref(),
-                &pr.url,
-            ),
-            pr.url.clone(),
-        ),
-        Entry::Requested(r) => (
-            fmt::inspect_pr_dialog(
-                &r.repo,
-                r.number,
-                &r.title,
-                &r.author,
-                &r.head_ref,
-                &r.base_ref,
-                r.is_draft,
-                &r.updated_at,
-                app.wall,
-                &r.mergeable,
-                r.ci_status.as_ref(),
-                r.review_status.as_ref(),
-                r.board_status.as_ref(),
-                &r.url,
-            ),
-            r.url.clone(),
-        ),
-    };
-    let Some(pr) = selected_pr(app) else {
+    let mut dialog = fmt::inspect_pr_dialog(
+        &pr.repo,
+        pr.number,
+        &pr.title,
+        &pr.author,
+        &pr.head_ref,
+        &pr.base_ref,
+        pr.draft,
+        &pr.updated_at,
+        app.wall,
+        &pr.mergeable,
+        pr.ci_status.as_ref(),
+        pr.review_status.as_ref(),
+        pr.board_status.as_ref(),
+        &pr.url,
+    );
+    let url = pr.url.clone();
+    let Some(pr_sel) = selected_pr(app) else {
         return;
     };
-    let (task_label, task_action) = pr_task_action(app, &pr);
-    let (project_id, _) = resolve_project(app, &pr);
+    let (task_label, task_action) = pr_task_action(app, &pr_sel);
+    let (project_id, _) = resolve_project(app, &pr_sel);
     dialog = dialog.with_extra('l', task_label).with_extra('s', "review");
     let extras = vec![
         ('l', task_action),
         (
             's',
-            Action::StartPrReview(project_id, pr.repo.to_string(), pr.number),
+            Action::StartPrReview(project_id, pr_sel.repo.to_string(), pr_sel.number),
         ),
     ];
     app.confirm_with(dialog, Action::OpenUrls(vec![url]), extras);
-}
-
-fn selected_item(app: &App) -> Option<ItemRef> {
-    let entries = entries(app);
-    app.prs
-        .sel
-        .selected(entries.len())
-        .map(|i| entries[i].item())
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
@@ -549,30 +422,20 @@ pub fn nav(app: &mut App, nav: Nav) {
     app.prs.sel.nav(nav, len);
 }
 
-impl Entry<'_> {
-    /// A stable key for the cursor.
-    pub fn key(&self) -> String {
-        match self {
-            Self::Mine(pr) => format!("mine {}", pr.url),
-            Self::Requested(r) => format!("requested {}", r.url),
-        }
-    }
+/// A stable key for the cursor.
+fn cursor_key(pr: &PullRequestDto) -> String {
+    format!("mine {}", pr.url)
 }
 
 pub fn on_loaded(app: &mut App) {
-    let keys: Vec<String> = entries(app).iter().map(Entry::key).collect();
+    let keys: Vec<String> = entries(app).into_iter().map(cursor_key).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     app.prs.sel.follow(&keys);
 }
 
 /// Remembers the highlighted PR so a refetch keeps the cursor on it.
 pub fn remember(app: &mut App) {
-    let entries = entries(app);
-    let key = app
-        .prs
-        .sel
-        .selected(entries.len())
-        .map(|i| entries[i].key());
+    let key = selected(app).map(cursor_key);
     app.prs.sel.remember(key.as_deref());
 }
 
@@ -615,77 +478,28 @@ fn title(
     }
 }
 
-pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    let data = &app.data;
-    let shown = entries(app);
-    let mine: Vec<&PullRequestDto> = shown
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Mine(pr) => Some(*pr),
-            Entry::Requested(_) => None,
-        })
-        .collect();
-    let requested: Vec<&ReviewRequestDto> = shown
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Requested(r) => Some(*r),
-            Entry::Mine(_) => None,
-        })
-        .collect();
-    let cursor = app.prs.sel.selected(shown.len());
-    let warnings: Vec<&WarningDto> = data
-        .my_prs
-        .iter()
-        .flat_map(|l| repo_warnings(&l.warnings))
-        .chain(
-            data.review_requests
-                .iter()
-                .flat_map(|l| repo_warnings(&l.warnings)),
-        )
-        .collect();
-    let warn_h = u16::try_from(warnings.len().min(3)).unwrap_or(3);
-    let [top, bottom, warn] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Fill(1),
-        Constraint::Length(warn_h),
-    ])
-    .areas(area);
-    draw_mine(app, &mine, requested.len(), cursor, frame, top);
-    let requested_cursor = cursor.and_then(|c| c.checked_sub(mine.len()));
-    draw_requested(app, &requested, requested_cursor, mine.len(), frame, bottom);
-
-    let lines: Vec<Line> = warnings
-        .iter()
-        .take(3)
-        .map(|w| Line::from(format!("⚠ {}: {}", w.repo, w.message)).yellow())
-        .collect();
-    frame.render_widget(Paragraph::new(lines), warn);
-}
-
-/// Fits `✘ changes, ✎ 99`.
+/// Fits `✘ alice +1, ✎ 99`.
 const REVIEWS_WIDTH: u16 = 17;
 /// Fits `conflict ✘ CI`.
 pub const CHECKS_WIDTH: u16 = 13;
-
-fn reviews_cell(status: Option<&vett_api::ReviewStatusDto>) -> Cell<'static> {
-    Cell::from(Line::from(fmt::review_status_spans(status)))
-}
 
 fn checks_cell(mergeable: &str, ci: Option<&vett_api::CiStatusDto>) -> Cell<'static> {
     Cell::from(Line::from(fmt::checks_spans(mergeable, ci)))
 }
 
-/// The PRs you authored; `cursor` when it is on one of them.
-fn draw_mine(
-    app: &App,
-    mine: &[&PullRequestDto],
-    requested_len: usize,
-    cursor: Option<usize>,
-    frame: &mut Frame,
-    area: Rect,
-) {
+pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let (data, filter) = (&app.data, &app.prs.filter);
-    let mine_rows = mine
+    let mine = entries(app);
+    let cursor = app.prs.sel.selected(mine.len());
+    let warnings: Vec<&WarningDto> = data
+        .my_prs
+        .iter()
+        .flat_map(|l| repo_warnings(&l.warnings))
+        .collect();
+    let warn_h = u16::try_from(warnings.len().min(3)).unwrap_or(3);
+    let [table, warn] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(warn_h)]).areas(area);
+    let rows = mine
         .iter()
         .map(|pr| {
             let failing = fmt::is_ci_failing(pr.ci_status.as_ref());
@@ -705,7 +519,10 @@ fn draw_mine(
                     Cell::from(if pr.draft { "draft" } else { "ready" }),
                     Cell::from(fmt::board_span(pr.board_status.as_ref())),
                     checks_cell(&pr.mergeable, pr.ci_status.as_ref()),
-                    reviews_cell(pr.review_status.as_ref()),
+                    Cell::from(Line::from(fmt::needs_action_spans(
+                        pr.review_status.as_ref(),
+                        pr.unresolved_threads,
+                    ))),
                     Cell::from(pr.head_ref.as_str()),
                     Cell::from(fmt::age(&pr.updated_at, app.wall)),
                 ],
@@ -735,10 +552,10 @@ fn draw_mine(
             Constraint::Fill(1),
             Constraint::Length(7),
         ],
-        mine_rows,
+        rows,
     )
-    .cursor(cursor.filter(|c| *c < mine.len()))
-    .focused((mine.is_empty() && requested_len == 0) || cursor.is_some_and(|c| c < mine.len()))
+    .cursor(cursor)
+    .focused(true)
     .record(&app.hits, PaneId::Prs, 0)
     .empty(if data.my_prs.is_none() || app.prs.mine.streaming {
         "loading…"
@@ -747,85 +564,14 @@ fn draw_mine(
     } else {
         "no open PRs of yours"
     })
-    .render(frame, area);
-}
+    .render(frame, table);
 
-/// The PRs awaiting your review, numbered on from `base` in the PRs cursor.
-fn draw_requested(
-    app: &App,
-    requested: &[&ReviewRequestDto],
-    cursor: Option<usize>,
-    base: usize,
-    frame: &mut Frame,
-    area: Rect,
-) {
-    let (data, filter) = (&app.data, &app.prs.filter);
-    let requested_rows = requested
+    let lines: Vec<Line> = warnings
         .iter()
-        .map(|r| {
-            let review = review_text(r);
-            let failing = fmt::is_ci_failing(r.ci_status.as_ref());
-            let num_cell = Cell::from(format!("#{}", r.number));
-            let title_cell = Cell::from(r.title.as_str());
-            let (num_cell, title_cell) = if failing {
-                (num_cell.red(), title_cell.red())
-            } else {
-                (num_cell, title_cell)
-            };
-            TableRow::new(
-                r.url.clone(),
-                [
-                    Cell::from(r.repo.as_str()),
-                    num_cell,
-                    title_cell,
-                    Cell::from(fmt::board_span(r.board_status.as_ref())),
-                    checks_cell(&r.mergeable, r.ci_status.as_ref()),
-                    reviews_cell(r.review_status.as_ref()),
-                    Cell::from(r.author.as_str()),
-                    Cell::from(fmt::age(&r.updated_at, app.wall)),
-                    Cell::from(review),
-                ],
-            )
-        })
+        .take(3)
+        .map(|w| Line::from(format!("⚠ {}: {}", w.repo, w.message)).yellow())
         .collect();
-    SelectableTable::new(
-        title(
-            "Review requested",
-            data.review_requests.as_ref(),
-            requested.len(),
-            filter,
-            app.prs.requested.streaming,
-            app.prs.requested.has_more,
-        ),
-        &[
-            "repo", "#", "title", "status", "checks", "reviews", "author", "updated", "review",
-        ],
-        vec![
-            Constraint::Fill(1),
-            Constraint::Length(6),
-            Constraint::Fill(3),
-            Constraint::Length(STATUS_WIDTH),
-            Constraint::Length(CHECKS_WIDTH),
-            Constraint::Length(REVIEWS_WIDTH),
-            Constraint::Length(12),
-            Constraint::Length(7),
-            Constraint::Length(18),
-        ],
-        requested_rows,
-    )
-    .cursor(cursor)
-    .focused(cursor.is_some())
-    .record(&app.hits, PaneId::Prs, base)
-    .empty(
-        if data.review_requests.is_none() || app.prs.requested.streaming {
-            "loading…"
-        } else if filter.is_active() {
-            NO_MATCH
-        } else {
-            "no PRs awaiting your review"
-        },
-    )
-    .render(frame, area);
+    frame.render_widget(Paragraph::new(lines), warn);
 }
 
 #[cfg(test)]
@@ -837,16 +583,48 @@ mod tests {
     use crate::msg::{Loaded, Msg};
     use crate::testutil::*;
 
+    /// Mine: `o/a#1` (approved, 2 unresolved threads, In Review), `o/b#7` (changes requested
+    /// by alice, on no board), `o/c#9` (approved, no threads).
+    fn three_prs() -> ListDto<PullRequestDto> {
+        let mut list = my_prs();
+        let mut changes = list.items[0].clone();
+        changes.repo = "o/b".into();
+        changes.number = 7;
+        changes.title = "Fix the bug".into();
+        changes.url = "https://github.com/o/b/pull/7".into();
+        changes.board_status = None;
+        changes.unresolved_threads = Some(0);
+        changes.review_status = Some(vett_api::ReviewStatusDto {
+            status: "changes_requested".into(),
+            comments: 3,
+            changes_requested_by: vec!["alice".into()],
+            approved_by: Vec::new(),
+            pending_from: Vec::new(),
+        });
+        let mut quiet = list.items[0].clone();
+        quiet.repo = "o/c".into();
+        quiet.number = 9;
+        quiet.title = "Another one".into();
+        quiet.url = "https://github.com/o/c/pull/9".into();
+        quiet.board_status = None;
+        quiet.unresolved_threads = Some(0);
+        list.items.extend([changes, quiet]);
+        list
+    }
+
     fn on_prs() -> App {
         let mut app = app();
         update(&mut app, key('3'));
-        update(&mut app, Msg::Loaded(Loaded::MyPrs(my_prs())));
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
+        update(&mut app, Msg::Loaded(Loaded::MyPrs(three_prs())));
         app
     }
 
+    fn shown(app: &App) -> Vec<String> {
+        entries(app).into_iter().map(cursor_key).collect()
+    }
+
     #[test]
-    fn o_opens_the_selected_pr_across_sections() {
+    fn o_opens_the_selected_pr() {
         let mut app = on_prs();
         let fx = update(&mut app, key('o'));
         assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/1".into())));
@@ -867,48 +645,58 @@ mod tests {
     }
 
     #[test]
-    fn renders_both_sections_and_warnings() {
-        let app = on_prs();
+    fn shows_only_my_prs_not_review_requests() {
+        let mut app = on_prs();
+        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
         let screen = render(&app, 120, 24);
-        assert!(screen.contains("Mine (1)"), "{screen}");
-        assert!(screen.contains("Review requested (2, 1 warning)"));
-        assert!(screen.contains("Add a thing"));
-        assert!(screen.contains("Fix the bug"));
-        assert!(screen.contains("rev00001 drafted"));
-        assert!(screen.contains("o/c: gh failed"));
+        assert!(screen.contains("Mine (3)"), "{screen}");
+        assert!(!screen.contains("Review requested"), "{screen}");
+        assert!(!screen.contains("rev00001"), "{screen}");
+        assert_eq!(shown(&app).len(), 3);
     }
 
     #[test]
-    fn both_sections_show_the_board_status_in_its_colour_at_120_columns() {
+    fn renders_my_repo_warnings_under_the_table() {
+        let mut app = app();
+        update(&mut app, key('3'));
+        let mut mine = my_prs();
+        mine.warnings.push(WarningDto {
+            repo: "o/c".into(),
+            code: vett_api::ErrorCode::Internal,
+            message: "gh failed".into(),
+            hint: None,
+            board: false,
+        });
+        update(&mut app, Msg::Loaded(Loaded::MyPrs(mine)));
+        let screen = render(&app, 120, 24);
+        assert!(screen.contains("Mine (1, 1 warning)"), "{screen}");
+        assert!(screen.contains("o/c: gh failed"), "{screen}");
+    }
+
+    #[test]
+    fn shows_the_board_status_in_its_colour_at_120_columns() {
         let app = on_prs();
         let buffer = render_buffer(&app, 120, 24);
         assert_eq!(fg_of(&buffer, "In Review"), Color::Magenta);
-        assert_eq!(fg_of(&buffer, "Backlog"), Color::Green);
         let screen = render(&app, 120, 24);
         let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
         for text in ["o/a", "#1", "ready", "In Review", "add-thing", "1h"] {
             assert!(mine.contains(text), "{text}: {mine}");
-        }
-        let fixed = screen.lines().find(|l| l.contains("Fix the bug")).unwrap();
-        for text in ["o/b", "#7", "Backlog", "bob", "rev00001 drafted"] {
-            assert!(fixed.contains(text), "{text}: {fixed}");
         }
         let other = screen.lines().find(|l| l.contains("Another one")).unwrap();
         assert!(other.contains(" - "), "on no board: {other}");
     }
 
     #[test]
-    fn the_filter_matches_the_board_status() {
+    fn the_filter_matches_the_board_status_and_what_needs_action() {
         let mut app = on_prs();
         update(&mut app, key('/'));
         type_text(&mut app, "in review");
-        let shown: Vec<String> = entries(&app).iter().map(Entry::key).collect();
-        assert_eq!(shown, ["mine https://github.com/o/a/pull/1"]);
-        update(&mut app, code(crossterm::event::KeyCode::Esc));
+        assert_eq!(shown(&app), ["mine https://github.com/o/a/pull/1"]);
+        update(&mut app, code(KeyCode::Esc));
         update(&mut app, key('/'));
-        type_text(&mut app, "backlog");
-        let shown: Vec<String> = entries(&app).iter().map(Entry::key).collect();
-        assert_eq!(shown, ["requested https://github.com/o/b/pull/7"]);
+        type_text(&mut app, "alice");
+        assert_eq!(shown(&app), ["mine https://github.com/o/b/pull/7"]);
     }
 
     #[test]
@@ -918,41 +706,43 @@ mod tests {
         let mut mine = my_prs();
         mine.items[0].board_status = None;
         mine.warnings = vec![board_warning("o/a")];
-        let mut reqs = requests();
-        reqs.items[0].board_status = None;
-        reqs.warnings.push(board_warning("o/b"));
         update(&mut app, Msg::Loaded(Loaded::MyPrs(mine)));
         let said = app.status.clone().unwrap();
         assert!(
             said.text.contains("⚠ o/a: board status unavailable"),
             "{said:?}"
         );
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(reqs)));
-        assert_eq!(app.status, Some(said), "one warning, not one per list");
         let screen = render(&app, 120, 24);
         assert!(screen.contains("Mine (1)"), "{screen}");
-        assert!(
-            screen.contains("Review requested (2, 1 warning)"),
-            "{screen}"
+        assert_eq!(
+            screen.matches("⚠ o/a").count(),
+            1,
+            "status line only: {screen}"
         );
-        assert!(screen.contains("o/c: gh failed"), "{screen}");
-        assert!(!screen.contains("⚠ o/b"), "{screen}");
         let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
         assert!(mine.contains("ready") && mine.contains(" - "), "{mine}");
     }
 
     #[test]
-    fn the_reviews_column_shows_the_status_and_comments_in_colour() {
+    fn the_reviews_column_shows_only_change_requests_and_unresolved_threads() {
         let app = on_prs();
         let buffer = render_buffer(&app, 140, 24);
-        assert_eq!(fg_of(&buffer, "✔ approved"), Color::Green);
         assert_eq!(fg_of(&buffer, "✎ 2"), Color::Cyan);
-        assert_eq!(fg_of(&buffer, "✘ changes"), Color::Red);
+        assert_eq!(fg_of(&buffer, "✘ alice"), Color::Red);
         let screen = render(&app, 140, 24);
-        let mine = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
-        assert!(mine.contains("✔ approved, ✎ 2"), "{mine}");
-        let other = screen.lines().find(|l| l.contains("Another one")).unwrap();
-        assert!(other.contains("–"), "unknown shows a dash: {other}");
+        assert!(
+            !screen.contains("approved"),
+            "approvals are dropped: {screen}"
+        );
+        let threads = screen.lines().find(|l| l.contains("Add a thing")).unwrap();
+        assert!(threads.contains("✎ 2"), "{threads}");
+        let changes = screen.lines().find(|l| l.contains("Fix the bug")).unwrap();
+        assert!(changes.contains("✘ alice"), "{changes}");
+        assert!(!changes.contains('✎'), "no unresolved threads: {changes}");
+        let quiet = screen.lines().find(|l| l.contains("Another one")).unwrap();
+        for mark in ['✔', '✘', '✎', '●'] {
+            assert!(!quiet.contains(mark), "nothing to act on: {quiet}");
+        }
     }
 
     #[test]
@@ -1050,8 +840,14 @@ mod tests {
             ])),
         );
         update(&mut app, key('3'));
-        update(&mut app, Msg::Loaded(Loaded::MyPrs(my_prs())));
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
+        let mut mine = my_prs();
+        let mut other = mine.items[0].clone();
+        other.repo = "o/b".into();
+        other.number = 7;
+        other.title = "Fix the bug".into();
+        other.url = "https://github.com/o/b/pull/7".into();
+        mine.items.push(other);
+        update(&mut app, Msg::Loaded(Loaded::MyPrs(mine)));
 
         // Default: all projects shown, no Focus line above tabs.
         let before = render(&app, 120, 24);
@@ -1216,7 +1012,7 @@ mod tests {
         let mut app = app();
         update(&mut app, key('3'));
         let template = my_prs().items.into_iter().next().unwrap();
-        let items: Vec<_> = (1..=15)
+        let items: Vec<_> = (1..=40)
             .map(|n| {
                 let mut p = template.clone();
                 p.number = n;
@@ -1232,34 +1028,14 @@ mod tests {
                 warnings: vec![],
             })),
         );
-        // At height 20, top pane shows ~6 rows; PR item 12 is initially off-screen.
+        // At height 20 the table shows ~15 rows; PR item 30 is initially off-screen.
         let before = render(&app, 120, 20);
-        assert!(!before.contains("PR item 12"), "{before}");
-        for _ in 0..11 {
+        assert!(!before.contains("PR item 30"), "{before}");
+        for _ in 0..29 {
             update(&mut app, code(KeyCode::Down));
         }
         let after = render(&app, 120, 20);
-        assert!(after.contains("PR item 12"), "{after}");
-    }
-
-    #[test]
-    fn prs_focus_border_and_kj_switch_between_upper_and_lower_panes() {
-        let mut app = on_prs();
-        // Cursor starts on top pane (Mine).
-        let buf = render_buffer(&app, 120, 24);
-        assert_eq!(fg_of(&buf, "Mine (1)"), Color::Cyan);
-        assert_ne!(fg_of(&buf, "Review requested (2, 1 warning)"), Color::Cyan);
-
-        // `J` jumps focus to bottom pane (Review requested).
-        update(&mut app, key('J'));
-        let buf = render_buffer(&app, 120, 24);
-        assert_ne!(fg_of(&buf, "Mine (1)"), Color::Cyan);
-        assert_eq!(fg_of(&buf, "Review requested (2, 1 warning)"), Color::Cyan);
-
-        // `K` jumps focus back to top pane (Mine).
-        update(&mut app, key('K'));
-        let buf = render_buffer(&app, 120, 24);
-        assert_eq!(fg_of(&buf, "Mine (1)"), Color::Cyan);
+        assert!(after.contains("PR item 30"), "{after}");
     }
 
     #[test]

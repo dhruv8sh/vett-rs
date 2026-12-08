@@ -231,7 +231,7 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
         ItemChangeDto::Draft { draft } => {
             if *draft { "draft" } else { "ready for review" }.to_string()
         }
-        ItemChangeDto::Labels { add, remove } => {
+        ItemChangeDto::Labels { add, remove, .. } => {
             let parts: Vec<String> = add
                 .iter()
                 .map(|l| format!("+{l}"))
@@ -239,6 +239,13 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
                 .collect();
             format!("labels {}", parts.join(" "))
         }
+        ItemChangeDto::Parent { parent } => match parent {
+            Some(p) => format!("sub-issue of #{p}"),
+            None => "no parent".to_string(),
+        },
+        ItemChangeDto::BlockedBy { by, blocked: true } => format!("blocked by #{by}"),
+        ItemChangeDto::BlockedBy { by, blocked: false } => format!("no longer blocked by #{by}"),
+        ItemChangeDto::Status { board, status } => format!("{board}: {status}"),
     };
     app.info(format!("{}#{}: {what}", update.repo, update.number));
     views::milestones::mark_items_stale(app);
@@ -260,7 +267,6 @@ mod tests {
         let mut app = app();
         update(&mut app, key('3'));
         update(&mut app, Msg::Loaded(Loaded::MyPrs(my_prs())));
-        update(&mut app, Msg::Loaded(Loaded::ReviewRequests(requests())));
         app
     }
 
@@ -452,6 +458,7 @@ mod tests {
                 change: ItemChangeDto::Labels {
                     add: vec!["wip".into()],
                     remove: vec![],
+                    labels: vec!["wip".into()],
                 },
             }))),
         );

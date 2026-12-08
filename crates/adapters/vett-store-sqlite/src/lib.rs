@@ -212,6 +212,14 @@ DROP TABLE guide_move;
 ALTER TABLE reviews ADD COLUMN agents INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE reviews ADD COLUMN too_large TEXT;
 ",
+    // The issue a task is for (`task new --from-issue`).
+    r"
+ALTER TABLE tasks ADD COLUMN issue_number INTEGER;
+",
+    // How many times a daemon restart interrupted a running review (it was queued again).
+    r"
+ALTER TABLE reviews ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 const PROJECT_COLUMNS: &str = "id, name, root, owner, repo, default_branch, registered_at";
@@ -269,10 +277,26 @@ impl SqliteStore {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), PortError> {
+/// Whether this build can open the database at `path`, without opening it for writing or
+/// migrating it: `Invalid` (with an upgrade hint) when its schema is newer than this build
+/// supports. A missing database is fine: opening it creates it.
+pub fn check_schema(path: &Path) -> Result<(), PortError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| sql_err(&e))?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| sql_err(&e))?;
+    supported(version).map(|_| ())
+}
+
+/// `version` as a migration count, if this build knows every migration it counts.
+fn supported(version: i64) -> Result<usize, PortError> {
     let current =
         usize::try_from(version).map_err(|_| PortError::internal("negative schema version"))?;
     if current > MIGRATIONS.len() {
@@ -285,6 +309,14 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )
         .with_hint("upgrade vett to the latest version"));
     }
+    Ok(current)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), PortError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?;
+    let current = supported(version)?;
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         tx.execute_batch(sql).map_err(|e| sql_err(&e))?;
@@ -568,9 +600,16 @@ impl Store for SqliteStore {
 }
 
 const TASK_COLUMNS: &str = "id, project_id, name, slug, kind, owner, branch, base, worktree, \
-                            owned_paths, status, created_at, updated_at, pr_number, priority";
+                            owned_paths, status, created_at, updated_at, pr_number, priority, \
+                            issue_number";
 
-struct RawTask([String; 13], Option<String>, Option<i64>, String);
+struct RawTask(
+    [String; 13],
+    Option<String>,
+    Option<i64>,
+    String,
+    Option<i64>,
+);
 
 fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
     Ok(RawTask(
@@ -592,6 +631,7 @@ fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
         row.get(5)?,
         row.get(13)?,
         row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -616,6 +656,7 @@ impl RawTask {
             owner,
             pr_number,
             priority,
+            issue,
         ) = self;
         Ok(Task {
             id: id.parse::<TaskId>().map_err(corrupt)?,
@@ -634,6 +675,7 @@ impl RawTask {
             status: TaskStatus::parse(&status)
                 .ok_or_else(|| corrupt(format!("task status {status}")))?,
             pr_number: pr_number.map(u64::try_from).transpose().map_err(corrupt)?,
+            issue: issue.map(u64::try_from).transpose().map_err(corrupt)?,
             priority: TaskPriority::parse(&priority)
                 .ok_or_else(|| corrupt(format!("task priority {priority}")))?,
             created_at: created.parse::<Timestamp>().map_err(corrupt)?,
@@ -657,7 +699,7 @@ impl TaskStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO tasks ({TASK_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                 ),
                 params![
                     t.id.to_string(),
@@ -678,6 +720,7 @@ impl TaskStore for SqliteStore {
                         .transpose()
                         .map_err(corrupt)?,
                     t.priority.as_str(),
+                    t.issue.map(i64::try_from).transpose().map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -923,7 +966,8 @@ impl BuildStore for SqliteStore {
 const REVIEW_COLUMNS: &str = "id, project_id, repo, number, title, author, url, base_ref, \
                               head_sha, effort, state, draft, reason, queued_at, started_at, \
                               finished_at, posted_at, guide_path, guide_content, model, \
-                              priority, cost_micros, force_over_cap, agents, too_large";
+                              priority, cost_micros, force_over_cap, agents, too_large, \
+                              interruptions";
 
 fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, PortError>> {
     let id: String = row.get(0)?;
@@ -951,6 +995,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
     let force_over_cap: bool = row.get(22)?;
     let agents: i64 = row.get(23)?;
     let too_large: Option<String> = row.get(24)?;
+    let interruptions: i64 = row.get(25)?;
     Ok((|| {
         Ok(ReviewRun {
             id: id.parse::<ReviewId>().map_err(corrupt)?,
@@ -990,6 +1035,7 @@ fn review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewRun, Por
             too_large: too_large
                 .map(|t| serde_json::from_str::<TooLarge>(&t).map_err(corrupt))
                 .transpose()?,
+            interruptions: u32::try_from(interruptions).map_err(corrupt)?,
         })
     })())
 }
@@ -1023,7 +1069,7 @@ impl ReviewStore for SqliteStore {
                 &format!(
                     "INSERT INTO reviews ({REVIEW_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
                 ),
                 params![
                     r.id.to_string(),
@@ -1055,6 +1101,7 @@ impl ReviewStore for SqliteStore {
                     r.force_over_cap,
                     r.agents,
                     too_large,
+                    r.interruptions,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -1071,7 +1118,7 @@ impl ReviewStore for SqliteStore {
             Ok(c.execute(
                 "UPDATE reviews SET state = ?2, draft = ?3, reason = ?4, started_at = ?5, \
                  finished_at = ?6, posted_at = ?7, head_sha = ?8, cost_micros = ?9, \
-                 too_large = ?10 WHERE id = ?1",
+                 too_large = ?10, interruptions = ?11 WHERE id = ?1",
                 params![
                     r.id.to_string(),
                     r.state.as_str(),
@@ -1086,6 +1133,7 @@ impl ReviewStore for SqliteStore {
                         .transpose()
                         .map_err(corrupt)?,
                     too_large,
+                    r.interruptions,
                 ],
             )
             .map_err(|e| sql_err(&e))?

@@ -302,11 +302,15 @@ impl ReviewState {
     }
 
     /// `Queued` → `Running`, `Failed`, `Cancelled`; `Running` → `Drafted`, `Failed`,
-    /// `Cancelled`; `Drafted` → `Posted`, `Cancelled` (draft discarded).
+    /// `Cancelled`, `Queued` (interrupted by a daemon restart); `Drafted` → `Posted`,
+    /// `Cancelled` (draft discarded).
     pub fn can_move_to(self, to: Self) -> bool {
         match self {
             Self::Queued => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
-            Self::Running => matches!(to, Self::Drafted | Self::Failed | Self::Cancelled),
+            Self::Running => matches!(
+                to,
+                Self::Drafted | Self::Failed | Self::Cancelled | Self::Queued
+            ),
             Self::Drafted => matches!(to, Self::Posted | Self::Cancelled),
             Self::Posted | Self::Failed | Self::Cancelled => false,
         }
@@ -358,6 +362,9 @@ pub struct ReviewRun {
     /// Set when it failed because the diff takes more agents than `agents`.
     #[serde(default)]
     pub too_large: Option<TooLarge>,
+    /// How many times a daemon restart interrupted it while it ran (it was queued again).
+    #[serde(default)]
+    pub interruptions: u32,
 }
 
 /// The queued review to start next: the most urgent, then the oldest (then by id), among
@@ -386,6 +393,16 @@ impl ReviewRun {
         self.check_move(ReviewState::Running)?;
         self.state = ReviewState::Running;
         self.started_at = Some(at);
+        Ok(())
+    }
+
+    /// `Running` → `Queued`: a daemon restart interrupted it, and it runs again from the
+    /// start. Counts the interruption.
+    pub fn requeue(&mut self) -> CoreResult<()> {
+        self.check_move(ReviewState::Queued)?;
+        self.state = ReviewState::Queued;
+        self.started_at = None;
+        self.interruptions += 1;
         Ok(())
     }
 

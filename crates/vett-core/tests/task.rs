@@ -117,6 +117,7 @@ fn task() -> Task {
         owned_paths: vec!["src/login/**".into()],
         status: TaskStatus::Planned,
         pr_number: None,
+        issue: None,
         priority: TaskPriority::Normal,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
@@ -231,4 +232,45 @@ fn tasks_sort_by_priority_then_most_recent() {
     sort_by_priority(&mut tasks);
     let slugs: Vec<_> = tasks.iter().map(|t| t.slug.as_str()).collect();
     assert_eq!(slugs, ["urgent", "new-normal", "old-normal", "low"]);
+}
+
+#[test]
+fn the_issue_prompt_lists_the_issue_then_its_comments() {
+    let mut issue = vett_testkit::builders::forge_item(
+        "acme/widget",
+        vett_core::forge::ItemKind::Issue,
+        7,
+        "2026-01-01T00:00:00Z",
+    );
+    issue.title = "Crash".to_string();
+    issue.body = "  It crashes.\n".to_string();
+    issue.labels = vec!["bug".to_string()];
+    let comments = [
+        vett_core::forge::IssueComment {
+            author: "a".to_string(),
+            body: "first".to_string(),
+        },
+        vett_core::forge::IssueComment {
+            author: "b".to_string(),
+            body: "second".to_string(),
+        },
+    ];
+    assert_eq!(
+        vett_core::task::issue_prompt(&issue, &comments),
+        "This task is for issue #7 of acme/widget: Crash\n\
+         https://github.com/acme/widget/issues/7\n\
+         Labels: bug\n\
+         \n\
+         It crashes.\n\
+         \n---\nComment by a:\n\nfirst\n\
+         \n---\nComment by b:\n\nsecond\n"
+    );
+    issue.labels.clear();
+    issue.body.clear();
+    assert_eq!(
+        vett_core::task::issue_prompt(&issue, &[]),
+        "This task is for issue #7 of acme/widget: Crash\n\
+         https://github.com/acme/widget/issues/7\n\
+         \n(no description)\n"
+    );
 }

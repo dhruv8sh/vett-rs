@@ -488,6 +488,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         priority,
         launch,
         prompt,
+        issue,
     } = effect
     else {
         return Msg::Failed {
@@ -509,6 +510,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         base,
         owned_paths: Vec::new(),
         priority: Some(priority),
+        issue,
     };
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
         Ok(task) => Msg::Done(Done::TaskCreated {
@@ -617,13 +619,7 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
-    let plan = vett_launch::shell_plan(
-        Path::new(&path),
-        &dir_name(&path),
-        &shell,
-        &terminal,
-        &options.launchers,
-    );
+    let plan = vett_launch::shell_plan(Path::new(&path), &dir_name(&path), &shell, &terminal);
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(spawn_failed(&terminal, &e));
     }
@@ -1239,7 +1235,17 @@ async fn fetch(
         Resource::Milestones => {
             Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
         }
-        Resource::Costs => Loaded::Costs(client.cost_summary(single_project).await?),
+        Resource::Costs => Loaded::Costs(
+            client
+                .get_query(
+                    routes::COSTS_SUMMARY,
+                    &vett_api::CostSummaryParams {
+                        project: None,
+                        projects: fetch_opts.projects_csv(),
+                    },
+                )
+                .await?,
+        ),
         Resource::Worktrees => Loaded::Worktrees(
             client
                 .worktree_map(&vett_api::ScopeParams::default())

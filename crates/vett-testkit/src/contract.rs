@@ -204,6 +204,7 @@ async fn tasks_round_trip<S: Store + TaskStore>(store: &S) {
     });
     let mut b = task(11, &widget, "b");
     b.created_at = ts("2026-11-26T13:00:00Z");
+    b.issue = Some(34);
     let c = task(12, &gadget, "c");
     for t in [&b, &a, &c] {
         store.insert_task(t).await.unwrap();
@@ -448,6 +449,7 @@ pub async fn review_store_contract<S: ReviewStore + 'static>(make: impl Fn() -> 
     posted.posted_at = Some(ts("2026-11-26T13:00:00Z"));
     posted.draft = None;
     posted.reason = None;
+    posted.interruptions = 2;
     assert!(store.update_review(&posted).await.unwrap());
     assert_eq!(store.get_review(b.id).await.unwrap(), Some(posted.clone()));
 

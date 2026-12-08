@@ -22,7 +22,10 @@ pub async fn run(ctx: &Ctx, args: DaemonArgs) -> CmdResult {
             }
             Ok(())
         }
-        (Some(DaemonCommand::Restart), _) => {
+        (Some(DaemonCommand::Restart { force }), _) => {
+            if !force {
+                vett_daemon::preflight(&ctx.paths).map_err(refuse_restart)?;
+            }
             let stopped = stop(ctx).await?;
             // The client starts a daemon when none is running.
             let health: HealthDto = ctx.client.get(routes::HEALTH).await?;
@@ -69,6 +72,17 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
     })
     .await
     .map_err(|e| vett_daemon::startup_error_body(&e))
+}
+
+/// Why this build cannot replace the running daemon, said as a refusal to: the daemon is
+/// left running.
+fn refuse_restart(mut body: ErrorBody) -> ErrorBody {
+    let left = "the running daemon was left running; `vett daemon restart --force` stops it anyway";
+    body.hint = Some(match body.hint {
+        Some(hint) => format!("{hint}; {left}"),
+        None => left.to_string(),
+    });
+    body
 }
 
 /// How long `daemon stop` waits for the shutdown request to be answered.

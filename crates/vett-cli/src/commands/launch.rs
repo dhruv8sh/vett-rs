@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use vett_api::{
-    ErrorBody, ErrorCode, SelectionRequestDto, SettingsDto, SuggestBaseDto, TaskDto,
-    TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
+    ErrorBody, ErrorCode, SelectionRequestDto, SettingsDto, TaskDto, TaskLaunchPlanDto,
+    TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
 };
 use vett_daemon::config::Config;
 use vett_launch::launcher::{LaunchEnv, LaunchError, LaunchInput, LaunchOutcome, PreparedLaunch};
@@ -45,9 +45,6 @@ struct Launched<'a> {
     /// Whether the daemon recorded the launch (`task.launched`).
     recorded: bool,
     warnings: Vec<String>,
-    /// The agent's suggestion, when the task was created with `--base auto`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suggested_base: Option<&'a SuggestBaseDto>,
 }
 
 fn usage(message: impl Into<String>) -> ErrorBody {
@@ -61,18 +58,21 @@ pub async fn run(
     project: Option<String>,
     opts: LaunchArgs,
 ) -> CmdResult {
-    run_with(ctx, task, project, opts, None).await
+    if let Some(doc) = start(ctx, task, project, opts).await? {
+        output::print_json(&doc);
+    }
+    Ok(())
 }
 
-/// [`run`], with the base suggestion the task was created from in the `--json` document.
+/// [`run`], but with `--json` the launch document is returned instead of printed, so
+/// `task new --launch` can put it in the task's document.
 #[allow(clippy::too_many_lines)]
-pub async fn run_with(
+pub async fn start(
     ctx: &Ctx,
     task: &TaskDto,
     project: Option<String>,
     opts: LaunchArgs,
-    suggested_base: Option<&SuggestBaseDto>,
-) -> CmdResult {
+) -> Result<Option<serde_json::Value>, ErrorBody> {
     let config = Config::load(&ctx.paths.config_file())
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
@@ -80,7 +80,8 @@ pub async fn run_with(
     let registry = vett_launch::launchers::default_registry();
     let launcher = registry.get(&launcher_id).map_err(|e| launch_error(&e))?;
     if opts.selection.dry_run_selection {
-        return dry_run(ctx, &task.project_id, &opts).await;
+        dry_run(ctx, &task.project_id, &opts).await?;
+        return Ok(None);
     }
 
     let env = build_env(ctx, settings.as_ref(), &config);
@@ -100,6 +101,11 @@ pub async fn run_with(
         &mut warnings,
     )
     .await?;
+    for w in &launch.warnings {
+        eprintln!("warning: {w}");
+        warnings.push(w.clone());
+    }
+    let prompt = with_issue(launch.issue.as_deref(), prompt);
     let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let effective_mode = if launcher.capabilities().supports_mode {
         mode
@@ -147,7 +153,7 @@ pub async fn run_with(
     }
     if ctx.json {
         let argv = outcome.commands.first().cloned().unwrap_or_default();
-        output::print_json(&Launched {
+        let doc = serde_json::to_value(Launched {
             task: &task.slug,
             project: &task.project,
             worktree: &task.worktree,
@@ -165,19 +171,19 @@ pub async fn run_with(
             pid: outcome.pid.unwrap_or(0),
             recorded: recorded.is_ok(),
             warnings,
-            suggested_base,
-        });
-    } else {
-        out!(
-            "Launched {} ({}) for {} in {}",
-            outcome.launcher,
-            effective_mode.as_str(),
-            task.slug,
-            outcome.target
-        );
-        out!("  worktree: {}", task.worktree);
+        })
+        .map_err(|e| ErrorBody::internal(format!("serializing the launch: {e}")))?;
+        return Ok(Some(doc));
     }
-    Ok(())
+    out!(
+        "Launched {} ({}) for {} in {}",
+        outcome.launcher,
+        effective_mode.as_str(),
+        task.slug,
+        outcome.target
+    );
+    out!("  worktree: {}", task.worktree);
+    Ok(None)
 }
 
 /// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
@@ -185,7 +191,7 @@ pub(super) async fn execute_prepared(
     ctx: &Ctx,
     prepared: PreparedLaunch,
 ) -> Result<LaunchOutcome, ErrorBody> {
-    let dir = ctx.paths.launchers();
+    let dir = ctx.paths.data_dir.join("launchers");
     tokio::task::spawn_blocking(move || prepared.execute(&dir))
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
@@ -246,7 +252,7 @@ pub(super) fn build_env(ctx: &Ctx, settings: Option<&SettingsDto>, config: &Conf
     LaunchEnv {
         terminal,
         terminal_error,
-        script_dir: ctx.paths.launchers(),
+        script_dir: ctx.paths.data_dir.join("launchers"),
         claude_bin: config
             .agents
             .claude
@@ -477,6 +483,15 @@ async fn edit_prompt(
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the prompt file: {e}")))?;
     Ok(strip_comments(&edited))
+}
+
+/// The task's issue first, then what the user wrote.
+fn with_issue(issue: Option<&str>, prompt: String) -> String {
+    match issue.map(str::trim) {
+        Some(issue) if !issue.is_empty() && prompt.is_empty() => issue.to_string(),
+        Some(issue) if !issue.is_empty() => format!("{issue}\n\n{prompt}"),
+        _ => prompt,
+    }
 }
 
 fn strip_comments(text: &str) -> String {

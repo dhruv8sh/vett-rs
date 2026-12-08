@@ -23,6 +23,11 @@ It is built for two kinds of user:
   for a task with `--via <launcher>`, then open its pull request, with an agent drafting the title
   and body. A task follows its pull request: `in_review` once it is open, `done` once it merged.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
+- **Milestones.** Create, edit, close, reopen and delete milestones, roll open items to the
+  next one, and propose the next version (`milestones.semver` makes titles `vX.Y.Z`).
+- **Pull request status.** Pull requests and review requests show merge conflicts and CI
+  status, with failing checks highlighted; open one to see its failing checks and reviews
+  before going to the browser.
 - **Worktree map.** Which Claude Code sessions run in which worktree, with idle ones marked;
   open a terminal, launch claude or prune from the CLI or the TUI.
 - **Builds.** A machine-wide build queue, so parallel agents don't all compile at once. Builds
@@ -35,6 +40,9 @@ It is built for two kinds of user:
 
 A background daemon owns all state (SQLite) and the agent queue. The CLI and TUI start it
 when needed and talk to it over a Unix socket.
+
+A repository without a GitHub remote can be registered too, under its directory name. Tasks,
+worktrees and builds work in it; pull requests, reviews and issues need a GitHub `origin`.
 
 ## Safety
 
@@ -50,7 +58,7 @@ when needed and talk to it over a Unix socket.
 
 - Linux or macOS
 - [`git`](https://git-scm.com/)
-- [`gh`](https://cli.github.com/), signed in (`gh auth login`)
+- [`gh`](https://cli.github.com/), signed in (`gh auth login`), for anything on GitHub
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude` on your `PATH`), signed in
 - Optional, Linux: `notify-send` for desktop notifications, `systemd-inhibit` to keep the
   machine awake while agents run (`power.keep_awake`)
@@ -73,7 +81,7 @@ for Linux (static, so any distribution) and macOS, on x86_64 and arm64, with a s
 ```sh
 git clone https://github.com/dhruv8sh/vett-rs
 cd vett-rs
-cargo install --locked --path crates/vett-cli
+cargo install --locked --path crates/vett-cli    # or: cargo install-cli
 ```
 
 **Arch Linux:** `packaging/arch/PKGBUILD` builds `vett-git` from the latest commit on main,
@@ -83,7 +91,7 @@ with completions for bash, zsh and fish:
 mkdir vett-pkg && cp packaging/arch/PKGBUILD vett-pkg/ && cd vett-pkg && makepkg -si
 ```
 
-**Binaries from CI:** every push and pull request builds `vett` for Linux (static, so any
+**Binaries from CI:** every pull request to `main` builds `vett` for Linux (static, so any
 distribution) and macOS, on x86_64 and arm64, plus the Arch package. Download them from the
 run's **Artifacts** on the [bins workflow](https://github.com/dhruv8sh/vett-rs/actions/workflows/bins.yml)
 page (signed in to GitHub; kept 14 days). On macOS, clear the quarantine flag of a downloaded
@@ -94,6 +102,7 @@ binary first: `xattr -d com.apple.quarantine vett`.
 ```sh
 cd path/to/your/repo
 vett setup                  # check tools, record your GitHub login, register this repo
+                            # (offline or without a GitHub remote, it registers it as local)
 vett                        # open the terminal UI
 ```
 
@@ -114,6 +123,7 @@ vett review open <id>                 # its pull request in the browser
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
+vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review
@@ -125,7 +135,19 @@ vett task prune                       # remove worktrees abandoned tasks left be
 vett pr ready 123                     # or `vett pr draft 123`
 vett pr label 123 --add bug --remove wip
 vett issue milestone 45 v2.1          # or `--none`
+vett label create epic --color a2eeef # a new label (`vett label list` lists them)
+vett issue parent 46 45               # 46 becomes a sub-issue of 45; `--none` unlinks
+vett issue block 46 --by 44           # 46 is blocked by 44; `--unblock` removes it
+vett issue status 46 Ready            # board Status of an existing issue (`vett pr status` too)
+vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
+
+# Milestones
+vett milestone create v0.5.0 --due 2027-01-31
+vett milestone show v0.4.0            # progress, open P0/P1 count, open items
+vett milestone next minor             # create the version after the latest one (asks first)
+vett milestone roll v0.4.0 v0.5.0     # move the open items (lists them and asks first)
+vett milestone close v0.4.0           # refused with open items: --roll-to v0.5.0 or --force
 
 # Builds
 vett build run -- cargo test          # through the machine-wide queue
@@ -136,12 +158,17 @@ vett build rerun <id>                 # same command, place and target again
 # Everything else
 vett status                           # daemon status, build and review queues
 vett daemon restart                   # e.g. after installing a new vett
+vett stop                             # stop the daemon (same as `vett daemon stop`)
 vett daemon logs -f                   # follow the daemon log
 vett cost                             # what agent calls cost
 vett config list                      # every setting, its value and where it comes from
 ```
 
 Run `vett <command> --help` for all options.
+
+Every listing (`vett list …`, `vett worktree list`, `vett task list`, `vett review list|requests`,
+`vett cost`) takes `--project` (name, id, root path or `owner/name`) one or more times, e.g.
+`vett list prs --project widget --project acme/gadget`; `--json` output is narrowed the same way.
 
 ### Shell completions
 
@@ -150,6 +177,26 @@ vett completions bash > ~/.local/share/bash-completion/completions/vett
 vett completions zsh > "${fpath[1]}/_vett"
 vett completions fish > ~/.config/fish/completions/vett.fish
 ```
+
+## Terminal UI
+
+`vett` with no arguments opens the TUI. Switch screens with `1`–`9` or `tab`, refresh with `r`,
+and press `?` for every key.
+
+- **Project focus.** Press `F` on any screen to pick the projects you are working on (`space`
+  toggles one, `c` clears, `enter` applies). Every screen then shows only those projects, and the
+  top bar shows `Focus: …`. The Dashboard's Projects pane does the same (`space` toggles,
+  `a` all, `c` clears). Focus lasts for the session; choosing every project is the same as none.
+  To start focused, set `vett config set ui.default_projects widget,acme/gadget`.
+- **Pull requests.** The `checks` column shows a red `conflict` badge and the CI rollup
+  (`✔ CI`, `● CI` pending, `✘ CI` failing); a pull request with failing CI is shown in red.
+  `enter` or `v` opens its details (mergeability, failing checks with their links, who
+  approved, requested changes or is still asked), `o` opens it in the browser. `K` and `J` jump
+  between your pull requests and the ones asking for your review.
+- **Loading.** Pull requests and review requests appear repository by repository as they
+  arrive, small batches first, and a background refresh only replaces the list once it is
+  complete. The title says `streaming…` while loading and `capped` when a repository had more
+  than the screen loads.
 
 ## Review guides
 

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -32,7 +32,8 @@ pub struct RepoBatch<T> {
 pub struct RepoWarning {
     pub repo: RepoSlug,
     pub error: PortError,
-    /// Only the board Status could not be fetched: the items are there, without it.
+    /// Only an annotation (the board Status, or your PRs' unresolved review threads) could
+    /// not be fetched: the items are there, without it.
     pub board: bool,
 }
 
@@ -192,6 +193,10 @@ impl ForgeQueryService {
             )
             .await;
         listing.warnings.extend(warnings);
+        if query.mine {
+            let warnings = annotate_threads(&*self.forge, &mut listing.items).await;
+            listing.warnings.extend(warnings);
+        }
         Ok(listing)
     }
 
@@ -221,7 +226,7 @@ impl ForgeQueryService {
                     Ok(mut items) => {
                         let more = items.len() > take;
                         items.truncate(take);
-                        let warnings = boards
+                        let mut warnings = boards
                             .annotate_cached(
                                 &mut items,
                                 &board_cache,
@@ -229,6 +234,9 @@ impl ForgeQueryService {
                                 |p| &mut p.board_status,
                             )
                             .await;
+                        if query.mine {
+                            warnings.extend(annotate_threads(&*forge, &mut items).await);
+                        }
                         (
                             RepoBatch {
                                 repo,
@@ -284,6 +292,44 @@ impl ForgeQueryService {
             .filter(|r| seen.insert(r.clone()))
             .collect())
     }
+}
+
+/// Sets `unresolved_threads` on every pull request, one forge call per repository
+/// (concurrently). A repository whose threads cannot be fetched leaves its pull requests at
+/// `None` and adds a warning.
+async fn annotate_threads(forge: &dyn Forge, items: &mut [PullRequest]) -> Vec<RepoWarning> {
+    let mut by_repo: Vec<(RepoSlug, Vec<u64>)> = Vec::new();
+    for pr in items.iter() {
+        match by_repo.iter_mut().find(|(r, _)| *r == pr.repo) {
+            Some((_, numbers)) => numbers.push(pr.number),
+            None => by_repo.push((pr.repo.clone(), vec![pr.number])),
+        }
+    }
+    let results = join_all(
+        by_repo
+            .iter()
+            .map(|(repo, numbers)| forge.unresolved_threads(repo, numbers)),
+    )
+    .await;
+    let mut found: HashMap<(RepoSlug, u64), u32> = HashMap::new();
+    let mut warnings = Vec::new();
+    for ((repo, _), result) in by_repo.into_iter().zip(results) {
+        match result {
+            Ok(counts) => found.extend(counts.into_iter().map(|(n, c)| ((repo.clone(), n), c))),
+            Err(error) => warnings.push(RepoWarning {
+                error: PortError {
+                    message: format!("review threads unavailable: {}", error.message),
+                    ..error
+                },
+                repo,
+                board: true,
+            }),
+        }
+    }
+    for pr in items.iter_mut() {
+        pr.unresolved_threads = found.get(&(pr.repo.clone(), pr.number)).copied();
+    }
+    warnings
 }
 
 /// Merges per-repo results: newest first by `key`, skipped by `offset` and truncated to `limit`.

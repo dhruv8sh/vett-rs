@@ -34,6 +34,7 @@ pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str
         reviews: vett_core::forge::PrReviews::default(),
         mergeable: vett_core::forge::MergeState::Unknown,
         ci_status: None,
+        unresolved_threads: None,
     }
 }
 
@@ -103,6 +104,7 @@ pub fn task(n: u128, project: &Project, slug: &str) -> vett_core::task::Task {
         owned_paths: Vec::new(),
         status: TaskStatus::Planned,
         pr_number: None,
+        issue: None,
         priority: vett_core::task::TaskPriority::Normal,
         created_at: ts("2026-11-26T12:00:00Z"),
         updated_at: ts("2026-11-26T12:00:00Z"),
@@ -182,6 +184,7 @@ pub fn review_run(n: u128, number: u64, queued: &str) -> vett_core::review::Revi
         force_over_cap: false,
         agents: 1,
         too_large: None,
+        interruptions: 0,
     }
 }
 

@@ -146,10 +146,9 @@ impl Launcher for CodexCliLauncher {
         let plan = build_plan(
             &input.worktree,
             &input.title(),
-            tagged,
+            &tagged,
             codex.clone(),
             terminal,
-            &input.env.script_dir,
         );
 
         let mut full_cmd = vec![plan.terminal.program.to_string_lossy().into_owned()];
