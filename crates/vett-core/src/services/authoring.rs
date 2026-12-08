@@ -304,7 +304,10 @@ impl AuthoringService {
             None => None,
         };
         let given_title = options.title.as_deref().map(clean_title).transpose()?;
-        let given_body = options.body.as_deref().map(clean_body);
+        let given_body = options
+            .body
+            .as_deref()
+            .map(|b| authoring::close_issue(clean_body(b), issue.as_ref().map(|i| i.number)));
         if let (Some(title), Some(body)) = (&given_title, &given_body) {
             return Ok(PrPlan {
                 task,

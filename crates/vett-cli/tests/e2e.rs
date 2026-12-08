@@ -150,6 +150,7 @@ impl Env {
             .env("VETT_FAKE_GH_DIR", Self::fixtures())
             .env_remove("VETT_RUNTIME_DIR")
             .env_remove("VETT_NO_AUTOSTART")
+            .env_remove("VETT_TASK")
             .current_dir(&self.repo);
         cmd
     }
