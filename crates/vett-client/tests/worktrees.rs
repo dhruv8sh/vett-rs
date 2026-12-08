@@ -72,6 +72,7 @@ async fn worktree_methods_call_their_routes() {
         .worktree_map(&ScopeParams {
             scope: ScopeParam::Current,
             cwd: Some("/src/widget".into()),
+            ..Default::default()
         })
         .await
         .unwrap();

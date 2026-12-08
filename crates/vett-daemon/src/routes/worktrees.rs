@@ -2,7 +2,7 @@ use axum::Json;
 use axum::extract::State;
 use vett_api::{ListDto, PruneReportDto, PruneReq, ScopeParams, WorktreeDto, WorktreeMapDto};
 
-use super::resolve_scope;
+use super::{resolve_scope, resolve_scope_in};
 use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
@@ -12,7 +12,7 @@ pub async fn list(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<ScopeParams>,
 ) -> Result<Json<ListDto<WorktreeDto>>, ApiError> {
-    let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
+    let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     Ok(Json(convert::listing(
         s.worktrees.list(scope).await?,
         convert::worktree,
@@ -23,7 +23,7 @@ pub async fn map(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<ScopeParams>,
 ) -> Result<Json<WorktreeMapDto>, ApiError> {
-    let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
+    let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     Ok(Json(convert::worktree_map(s.worktrees.map(scope).await?)))
 }
 

@@ -240,14 +240,14 @@ impl CostService {
             .collect())
     }
 
-    /// Entries since `since` (of `project`, when given), totalled by `by`.
+    /// Entries since `since` (of `projects`, when any), totalled by `by`.
     pub async fn report(
         &self,
         since: Timestamp,
-        project: Option<ProjectId>,
+        projects: &[ProjectId],
         by: CostGroup,
     ) -> CoreResult<CostReport> {
-        let entries = self.costs.list_costs(since, project).await?;
+        let entries = self.entries(since, projects).await?;
         let names = self.names().await?;
         let (rows, total) = cost::aggregate(&entries, by, &self.tz, |id| {
             names.get(&id).cloned().unwrap_or_else(|| id.to_string())
@@ -260,12 +260,13 @@ impl CostService {
         })
     }
 
-    /// Today and the last 7 days by action, each day's total, and the cap.
-    pub async fn summary(&self, project: Option<ProjectId>) -> CoreResult<CostSummary> {
+    /// Today and the last 7 days by action, each day's total, and the cap (of the one
+    /// project given, else the global one), of `projects` (every project when empty).
+    pub async fn summary(&self, projects: &[ProjectId]) -> CoreResult<CostSummary> {
         let now = self.clock.now();
         let today_start = cost::day_start(now, &self.tz);
         let week_start = cost::days_back(now, &self.tz, 6);
-        let entries = self.costs.list_costs(week_start, project).await?;
+        let entries = self.entries(week_start, projects).await?;
         let today: Vec<CostEntry> = entries
             .iter()
             .filter(|e| e.ts >= today_start)
@@ -281,8 +282,21 @@ impl CostService {
             week,
             week_total,
             daily: cost::daily(&entries, now, &self.tz, 7),
-            cap: self.status(project).await?,
+            cap: self.status(only(projects)).await?,
         })
+    }
+
+    /// Entries since `since` of `projects` (every project when empty).
+    async fn entries(
+        &self,
+        since: Timestamp,
+        projects: &[ProjectId],
+    ) -> CoreResult<Vec<CostEntry>> {
+        let mut entries = self.costs.list_costs(since, only(projects)).await?;
+        if projects.len() > 1 {
+            entries.retain(|e| e.project.is_some_and(|p| projects.contains(&p)));
+        }
+        Ok(entries)
     }
 
     /// `parse_since` against this service's clock and time zone.
@@ -291,6 +305,14 @@ impl CostService {
             message,
             hint: Some("e.g. --since today, 24h, 7d, 30d or 2026-11-01".to_string()),
         })
+    }
+}
+
+/// The one project of a filter, if it names exactly one.
+pub fn only(projects: &[ProjectId]) -> Option<ProjectId> {
+    match projects {
+        [one] => Some(*one),
+        _ => None,
     }
 }
 
