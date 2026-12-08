@@ -394,3 +394,55 @@ async fn edit_labels_reports_the_items_labels_after_the_edit() {
         }
     );
 }
+
+#[tokio::test]
+async fn open_milestones_count_their_open_p0_p1_items_and_reuse_the_count() {
+    let w = world().await;
+    let mut busy = milestone("acme/widget", 1, "v0.4.0");
+    busy.open_issues = 3;
+    let mut closed = milestone("acme/widget", 2, "v0.3.0");
+    closed.state = MilestoneState::Closed;
+    closed.open_issues = 1;
+    let empty = milestone("acme/widget", 3, "v0.5.0");
+    for m in [&busy, &closed, &empty] {
+        w.forge.add_milestone(m.clone());
+    }
+    let add = |n, labels: &[&str], state, title: &str| {
+        let mut item = forge_item("acme/widget", ItemKind::Issue, n, "2026-11-20T00:00:00Z");
+        item.labels = labels.iter().map(ToString::to_string).collect();
+        item.state = state;
+        item.milestone = Some(title.to_string());
+        w.forge.add_item(item);
+    };
+    add(10, &["P0"], ItemState::Open, "v0.4.0");
+    add(11, &["bug", "p1"], ItemState::Open, "v0.4.0");
+    add(12, &["P2"], ItemState::Open, "v0.4.0");
+    add(13, &["P0"], ItemState::Closed, "v0.4.0");
+    add(14, &["P0"], ItemState::Open, "v0.3.0");
+    let milestones = [busy.clone(), closed, empty];
+    let counts = w.service.open_high_priority(&milestones).await;
+    assert_eq!(counts.get(&(slug("acme/widget"), 1)), Some(&2));
+    assert_eq!(counts.get(&(slug("acme/widget"), 2)), None, "closed");
+    assert_eq!(counts.get(&(slug("acme/widget"), 3)), Some(&0));
+    // Unchanged counts reuse the cached figure even when labels change meanwhile...
+    add(15, &["P1"], ItemState::Open, "v0.4.0");
+    let counts = w.service.open_high_priority(&milestones).await;
+    assert_eq!(counts.get(&(slug("acme/widget"), 1)), Some(&2));
+    // ...while a changed item count fetches again.
+    busy.open_issues = 4;
+    let counts = w.service.open_high_priority(&[busy]).await;
+    assert_eq!(counts.get(&(slug("acme/widget"), 1)), Some(&3));
+}
+
+#[tokio::test]
+async fn a_failing_items_fetch_leaves_the_count_out() {
+    let w = world().await;
+    let mut m = milestone("acme/gadget", 1, "g1");
+    m.open_issues = 1;
+    w.forge.add_milestone(m.clone());
+    w.forge.fail_repo(
+        "acme/gadget",
+        PortError::new(PortErrorKind::Unavailable, "down"),
+    );
+    assert!(w.service.open_high_priority(&[m]).await.is_empty());
+}

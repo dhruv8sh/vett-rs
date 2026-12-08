@@ -1,4 +1,4 @@
-//! Milestones: every milestone of every project, with its progress. `enter` lists the
+//! Milestones: every milestone of every project, with its progress and open P0/P1 count. `enter` lists the
 //! milestone's issues, each followed by the PRs that close it (`↳` rows).
 //! Each row shows its GitHub state as a marker (`●` open, `◆` merged, `✕` closed) and its
 //! GitHub Projects board Status in the board's colour (`-` on no board).
@@ -311,6 +311,15 @@ fn all_listed(app: &App) -> &[MilestoneDto] {
         .milestones
         .as_ref()
         .map_or(&[], |l| l.items.as_slice())
+}
+
+/// The open P0/P1 count: red when any, `-` when unknown (closed, or not fetched).
+fn high_priority_cell(count: Option<usize>) -> Cell<'static> {
+    match count {
+        None => Cell::from("-").dim(),
+        Some(0) => Cell::from("0"),
+        Some(n) => Cell::from(n.to_string()).red().bold(),
+    }
 }
 
 fn milestone_state_text(state: MilestoneStateDto) -> &'static str {
@@ -1074,7 +1083,16 @@ fn project_row(app: &App, row: &ListRow) -> TableRow<'static> {
     let empty = || Cell::from("");
     TableRow::new(
         row.key(),
-        [first, second, empty(), empty(), empty(), empty(), empty()],
+        [
+            first,
+            second,
+            empty(),
+            empty(),
+            empty(),
+            empty(),
+            empty(),
+            empty(),
+        ],
     )
 }
 
@@ -1104,6 +1122,7 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
                     Cell::from(m.title.as_str()),
                     Cell::from(day(m.due_on.as_deref())),
                     Cell::from(m.open_issues.to_string()),
+                    high_priority_cell(m.open_high_priority),
                     Cell::from(m.closed_issues.to_string()),
                     Cell::from(progress_bar(m.percent_complete, 10)),
                     state,
@@ -1129,12 +1148,13 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
     SelectableTable::new(
         title,
         &[
-            "repo", "title", "due", "open", "closed", "progress", "state",
+            "repo", "title", "due", "open", "p0/p1", "closed", "progress", "state",
         ],
         vec![
             Constraint::Fill(1),
             Constraint::Fill(2),
             Constraint::Length(10),
+            Constraint::Length(5),
             Constraint::Length(5),
             Constraint::Length(6),
             Constraint::Length(15),
@@ -1327,6 +1347,7 @@ mod tests {
             "repo",
             "due",
             "progress",
+            "p0/p1",
             "v2.1",
             "2026-12-15",
             "██░░░░░░░░  25%",
