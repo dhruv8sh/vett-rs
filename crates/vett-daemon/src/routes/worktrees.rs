@@ -1,5 +1,6 @@
-use axum::Json;
 use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use vett_api::{
     DiskUsageDto, GcReportDto, GcReq, ListDto, PruneReportDto, PruneReq, ScopeParams, WorktreeDto,
     WorktreeMapDto,
@@ -10,6 +11,16 @@ use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::AppState;
+
+/// `/v1/worktrees...`.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(vett_api::routes::WORKTREES, get(list))
+        .route(vett_api::routes::WORKTREES_MAP, get(map))
+        .route(vett_api::routes::WORKTREES_PRUNE, post(prune))
+        .route(vett_api::routes::WORKTREES_GC, post(gc))
+        .route(vett_api::routes::WORKTREES_DU, get(du))
+}
 
 pub async fn list(
     State(s): State<AppState>,
