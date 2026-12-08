@@ -5,6 +5,11 @@
 //! There `m`/`L` change an item's milestone or labels, and `l` on an issue starts a task
 //! for it (or offers its existing one) and opens the launch form with the issue as the
 //! prompt. On a `↳` linked-PR row `l` only hints.
+//!
+//! On the list, `n` creates the next version of the selected milestone's project (a
+//! picker of the next patch, minor and major), `R` rolls the selected milestone's open items
+//! into another open milestone and `x` closes it (rolling its open items first, or leaving
+//! them). Rolling lists the items that will move and asks before moving them.
 
 use std::time::Instant;
 
@@ -15,18 +20,19 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
 use vett_api::{
-    BoardViewsDto, ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto,
-    MilestoneStateDto, ProjectViewDto, TaskDto,
+    BoardViewsDto, ErrorBody, ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto,
+    MilestoneRollDto, MilestoneStateDto, ProjectViewDto, TaskDto,
 };
 
 use crate::app::{Action, App};
 use crate::effect::{Effect, ItemRef};
 use crate::fmt;
-use crate::msg::Resource;
+use crate::msg::{Resource, describe};
 use crate::refresh::FORGE_INTERVAL;
 use crate::views::item_edit;
 use crate::views::new_task::{self, BaseMode, NewTaskForm};
 use crate::views::project_views;
+use crate::widgets::Picker;
 use crate::widgets::filter::NO_MATCH;
 use crate::widgets::modal::ConfirmDialog;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
@@ -49,6 +55,18 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "I",
         "new issue in the milestone (the agent drafts it; asks first)",
+    ),
+    (
+        "n",
+        "new milestone: the next version of the project (asks first)",
+    ),
+    (
+        "R",
+        "roll the milestone's open items into another open milestone (lists them, asks first)",
+    ),
+    (
+        "x",
+        "close the milestone, rolling its open items first or leaving them (asks first)",
     ),
     ("esc", "items: back to the milestones"),
     (
@@ -399,8 +417,288 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info("open a milestone (enter) and select an issue to launch it");
             Some(Vec::new())
         }
+        KeyCode::Char('n') => {
+            let repo = selected_milestone(app).map(|m| m.repo.clone()).or_else(|| {
+                // No milestone selected: the only project shown, if just one.
+                let mut repos: Vec<&str> = listed(app).iter().map(|m| m.repo.as_str()).collect();
+                repos.dedup();
+                (repos.len() == 1).then(|| repos[0].to_string())
+            });
+            let Some(repo) = repo else {
+                app.info("select a milestone of the project to create one in");
+                return Some(Vec::new());
+            };
+            app.info(format!("finding the next versions of {repo}…"));
+            Some(vec![Effect::LoadNextVersions { repo }])
+        }
+        KeyCode::Char('R') => {
+            let Some(m) = selected_milestone(app).cloned() else {
+                app.info("no milestone selected");
+                return Some(Vec::new());
+            };
+            Some(pick_roll_target(app, &m, false))
+        }
+        KeyCode::Char('x') => {
+            let Some(m) = selected_milestone(app).cloned() else {
+                app.info("no milestone selected");
+                return Some(Vec::new());
+            };
+            Some(close(app, &m))
+        }
         _ => None,
     }
+}
+
+/// The open milestones of `m`'s repo other than `m`, latest first, as roll targets.
+fn roll_targets<'a>(app: &'a App, m: &MilestoneDto) -> Vec<&'a MilestoneDto> {
+    let mut targets: Vec<&MilestoneDto> = all_listed(app)
+        .iter()
+        .filter(|t| t.repo == m.repo && t.number != m.number)
+        .filter(|t| t.state == MilestoneStateDto::Open)
+        .collect();
+    targets.sort_by_key(|t| std::cmp::Reverse(t.number));
+    targets
+}
+
+/// `R` (and `x` with open items): pick the milestone to move the open items into.
+fn pick_roll_target(app: &mut App, m: &MilestoneDto, close: bool) -> Vec<Effect> {
+    if !close && m.open_issues == 0 {
+        app.info(format!("{} has no open items to move", m.title));
+        return Vec::new();
+    }
+    let targets = roll_targets(app, m);
+    let mut options: Vec<String> = targets
+        .iter()
+        .map(|t| format!("roll into {}", t.title))
+        .collect();
+    let mut actions: Vec<Action> = targets
+        .iter()
+        .map(|t| Action::PlanRoll {
+            repo: m.repo.clone(),
+            from: m.title.clone(),
+            to: t.title.clone(),
+            close,
+        })
+        .collect();
+    if close {
+        options.push(format!(
+            "close anyway, leaving {} open",
+            items_text(m.open_issues)
+        ));
+        actions.push(Action::ConfirmCloseMilestone {
+            repo: m.repo.clone(),
+            milestone: m.title.clone(),
+            open: m.open_issues,
+        });
+    } else if targets.is_empty() {
+        app.info(format!(
+            "{} has no other open milestone to roll into (n creates one)",
+            m.repo
+        ));
+        return Vec::new();
+    }
+    let title = if close {
+        format!("Close {}: {} open", m.title, items_text(m.open_issues))
+    } else {
+        format!("Roll the open items of {} into", m.title)
+    };
+    app.pick(Picker::new(title, options), actions);
+    Vec::new()
+}
+
+/// `x`: ask to close a milestone without open items; with some, pick where they go.
+fn close(app: &mut App, m: &MilestoneDto) -> Vec<Effect> {
+    if m.state == MilestoneStateDto::Closed {
+        app.info(format!("{} is already closed", m.title));
+        return Vec::new();
+    }
+    if m.open_issues > 0 {
+        return pick_roll_target(app, m, true);
+    }
+    confirm_close(app, m.repo.clone(), m.title.clone(), 0)
+}
+
+fn items_text(n: impl Into<u64>) -> String {
+    let n = n.into();
+    format!("{n} item{}", if n == 1 { "" } else { "s" })
+}
+
+/// Ask before closing `milestone`, leaving its `open` items (forced when there are any).
+pub fn confirm_close(app: &mut App, repo: String, milestone: String, open: u64) -> Vec<Effect> {
+    let lines = if open == 0 {
+        vec![format!("{repo}: close {milestone}")]
+    } else {
+        vec![format!(
+            "{repo}: close {milestone}, leaving {} open in it",
+            items_text(open)
+        )]
+    };
+    let dialog = ConfirmDialog::new("Close the milestone on GitHub?", lines);
+    let effect = Effect::CloseMilestone {
+        repo,
+        milestone,
+        roll: None,
+        force: open > 0,
+    };
+    app.confirm(dialog, Action::Milestone(Box::new(effect)));
+    Vec::new()
+}
+
+/// The next versions arrived: pick one to create.
+pub fn on_next_versions(
+    app: &mut App,
+    repo: &str,
+    result: Result<Vec<(&'static str, String)>, ErrorBody>,
+) -> Vec<Effect> {
+    let versions = match result {
+        Ok(v) => v,
+        Err(e) => {
+            app.error(format!(
+                "cannot find the next version of {repo}: {}",
+                describe(&e)
+            ));
+            return Vec::new();
+        }
+    };
+    if app.modal.is_some() {
+        return Vec::new();
+    }
+    let options = versions
+        .iter()
+        .map(|(bump, v)| format!("{v}  ({bump})"))
+        .collect();
+    let actions = versions
+        .into_iter()
+        .map(|(_, title)| Action::ConfirmCreateMilestone {
+            repo: repo.to_string(),
+            title,
+        })
+        .collect();
+    // Minor first, as `vett milestone next` does.
+    let picker = Picker::new(format!("New milestone in {repo}"), options).with_cursor(1);
+    app.pick(picker, actions);
+    Vec::new()
+}
+
+/// A version was picked: ask before creating it.
+pub fn confirm_create(app: &mut App, repo: String, title: String) -> Vec<Effect> {
+    let dialog = ConfirmDialog::new(
+        "Create the milestone on GitHub?",
+        vec![format!("{repo}: new milestone {title}")],
+    );
+    let effect = Effect::CreateMilestone { repo, title };
+    app.confirm(dialog, Action::Milestone(Box::new(effect)));
+    Vec::new()
+}
+
+/// The roll plan arrived: list what moves and ask, as `vett milestone roll` does. Only
+/// the listed items move.
+pub fn on_roll_plan(
+    app: &mut App,
+    repo: String,
+    from: String,
+    to: String,
+    close: bool,
+    result: Result<Box<MilestoneRollDto>, ErrorBody>,
+) -> Vec<Effect> {
+    let plan = match result {
+        Ok(p) => p,
+        Err(e) => {
+            app.error(format!(
+                "cannot list what moves from {from} to {to}: {}",
+                describe(&e)
+            ));
+            return Vec::new();
+        }
+    };
+    if app.modal.is_some() {
+        return Vec::new();
+    }
+    if plan.items.is_empty() {
+        if close {
+            return confirm_close(app, repo, from, 0);
+        }
+        app.info(format!("{from} has no open items to move"));
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = plan
+        .items
+        .iter()
+        .map(|i| {
+            let kind = match i.kind {
+                vett_api::ItemKindDto::Pr => "PR ",
+                vett_api::ItemKindDto::Issue => "",
+            };
+            format!("{kind}#{} {}", i.number, i.title)
+        })
+        .collect();
+    if close {
+        lines.push(format!("then close {from}"));
+    }
+    let title = format!(
+        "Move {} from {from} to {to}{}?",
+        items_text(plan.items.len() as u64),
+        if close { " and close it" } else { "" }
+    );
+    let only: Vec<u64> = plan.items.iter().map(|i| i.number).collect();
+    let effect = if close {
+        Effect::CloseMilestone {
+            repo,
+            milestone: from,
+            roll: Some((to, only)),
+            force: false,
+        }
+    } else {
+        Effect::RollMilestone {
+            repo,
+            from,
+            to,
+            only,
+        }
+    };
+    app.confirm(
+        ConfirmDialog::new(title, lines),
+        Action::Milestone(Box::new(effect)),
+    );
+    Vec::new()
+}
+
+/// The milestone management actions of [`crate::app::perform`].
+pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::ConfirmCreateMilestone { repo, title } => confirm_create(app, repo, title),
+        Action::PlanRoll {
+            repo,
+            from,
+            to,
+            close,
+        } => {
+            app.info(format!("listing what moves from {from} to {to}…"));
+            vec![Effect::PlanRoll {
+                repo,
+                from,
+                to,
+                close,
+            }]
+        }
+        Action::ConfirmCloseMilestone {
+            repo,
+            milestone,
+            open,
+        } => confirm_close(app, repo, milestone, open),
+        Action::Milestone(effect) => {
+            app.info("changing the milestone on GitHub…");
+            vec![*effect]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A milestone was created, closed or rolled: say so and refetch.
+pub fn on_changed(app: &mut App, text: String) -> Vec<Effect> {
+    app.info(text);
+    mark_items_stale(app);
+    app.request(SHOWN)
 }
 
 fn selected_milestone(app: &App) -> Option<&MilestoneDto> {
@@ -1585,5 +1883,176 @@ mod tests {
             },
         );
         assert!(render(&app, 120, 20).contains("cannot load the items: gh failed"));
+    }
+
+    fn confirm_lines(app: &App) -> (String, Vec<String>) {
+        match &app.modal {
+            Some(Modal::Confirm { dialog, .. }) => (dialog.title.clone(), dialog.lines.clone()),
+            other => panic!("no confirm: {other:?}"),
+        }
+    }
+
+    fn picker_options(app: &App) -> Vec<String> {
+        match &app.modal {
+            Some(Modal::Picker { picker, .. }) => picker.options.clone(),
+            other => panic!("no picker: {other:?}"),
+        }
+    }
+
+    fn plan(close: bool) -> Msg {
+        let items = milestone_items()
+            .into_iter()
+            .filter(|i| i.state == vett_api::ItemStateDto::Open)
+            .collect();
+        let all = milestones().items;
+        Msg::RollPlan {
+            repo: "o/a".into(),
+            from: "v2.1".into(),
+            to: "v2.2".into(),
+            close,
+            result: Ok(Box::new(MilestoneRollDto {
+                from: all[0].clone(),
+                to: all[1].clone(),
+                items,
+                applied: false,
+            })),
+        }
+    }
+
+    #[test]
+    fn n_picks_the_next_version_and_creates_it_after_confirming() {
+        let mut app = on_milestones();
+        let fx = update(&mut app, key('n'));
+        assert_eq!(fx, vec![Effect::LoadNextVersions { repo: "o/a".into() }]);
+        update(
+            &mut app,
+            Msg::NextVersions {
+                repo: "o/a".into(),
+                result: Ok(vec![
+                    ("patch", "v2.2.1".into()),
+                    ("minor", "v2.3.0".into()),
+                    ("major", "v3.0.0".into()),
+                ]),
+            },
+        );
+        assert_eq!(
+            picker_options(&app),
+            ["v2.2.1  (patch)", "v2.3.0  (minor)", "v3.0.0  (major)"]
+        );
+        update(&mut app, code(KeyCode::Enter)); // minor, the default
+        let (_, lines) = confirm_lines(&app);
+        assert_eq!(lines, ["o/a: new milestone v2.3.0"]);
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::CreateMilestone {
+                repo: "o/a".into(),
+                title: "v2.3.0".into()
+            }),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn capital_r_lists_what_moves_and_rolls_only_those_items() {
+        let mut app = on_milestones();
+        update(&mut app, key('R'));
+        assert_eq!(picker_options(&app), ["roll into v2.2"]);
+        let fx = update(&mut app, code(KeyCode::Enter));
+        assert_eq!(
+            fx,
+            vec![Effect::PlanRoll {
+                repo: "o/a".into(),
+                from: "v2.1".into(),
+                to: "v2.2".into(),
+                close: false,
+            }]
+        );
+        update(&mut app, plan(false));
+        let (title, lines) = confirm_lines(&app);
+        assert_eq!(title, "Move 1 item from v2.1 to v2.2?");
+        assert_eq!(lines, ["#1613 Crash on start"]);
+        // `n` moves nothing.
+        let fx = update(&mut app, key('n'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::RollMilestone { .. })));
+        update(&mut app, plan(false));
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::RollMilestone {
+                repo: "o/a".into(),
+                from: "v2.1".into(),
+                to: "v2.2".into(),
+                only: vec![1613],
+            }),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn x_with_open_items_rolls_then_closes_or_closes_anyway() {
+        let mut app = on_milestones();
+        update(&mut app, key('x'));
+        assert_eq!(
+            picker_options(&app),
+            ["roll into v2.2", "close anyway, leaving 3 items open"]
+        );
+        update(&mut app, code(KeyCode::Enter));
+        update(&mut app, plan(true));
+        let (_, lines) = confirm_lines(&app);
+        assert_eq!(lines, ["#1613 Crash on start", "then close v2.1"]);
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::CloseMilestone {
+                repo: "o/a".into(),
+                milestone: "v2.1".into(),
+                roll: Some(("v2.2".into(), vec![1613])),
+                force: false,
+            }),
+            "{fx:?}"
+        );
+
+        update(&mut app, key('x'));
+        update(&mut app, key('G'));
+        update(&mut app, code(KeyCode::Enter));
+        let (_, lines) = confirm_lines(&app);
+        assert_eq!(lines, ["o/a: close v2.1, leaving 3 items open in it"]);
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.contains(&Effect::CloseMilestone {
+                repo: "o/a".into(),
+                milestone: "v2.1".into(),
+                roll: None,
+                force: true,
+            }),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn x_without_open_items_just_asks_and_closed_ones_are_refused() {
+        let mut app = on_milestones();
+        update(&mut app, key('j')); // v2.2: nothing open
+        update(&mut app, key('x'));
+        let (_, lines) = confirm_lines(&app);
+        assert_eq!(lines, ["o/a: close v2.2"]);
+        update(&mut app, key('n'));
+        update(&mut app, key('j')); // v1.0: closed
+        assert_eq!(update(&mut app, key('x')), vec![]);
+        assert_eq!(app.modal, None);
+        assert!(app.status.as_ref().unwrap().text.contains("already closed"));
+        // Nothing open to roll from v2.2.
+        update(&mut app, key('k'));
+        assert_eq!(update(&mut app, key('R')), vec![]);
+        assert_eq!(app.modal, None);
+    }
+
+    #[test]
+    fn a_milestone_change_is_said_and_refetches_the_milestones() {
+        let mut app = on_milestones();
+        let fx = update(
+            &mut app,
+            Msg::Done(Done::MilestoneChanged("closed v2.1".into())),
+        );
+        assert!(fx.contains(&Effect::Fetch(Resource::Milestones)), "{fx:?}");
+        assert_eq!(app.status.as_ref().unwrap().text, "closed v2.1");
     }
 }

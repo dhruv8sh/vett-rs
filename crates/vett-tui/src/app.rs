@@ -210,6 +210,26 @@ pub enum Action {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// Ask before creating milestone `title` in `repo`.
+    ConfirmCreateMilestone {
+        repo: String,
+        title: String,
+    },
+    /// Plan rolling `from` into `to` (dry run), then ask; `close`: close `from` after.
+    PlanRoll {
+        repo: String,
+        from: String,
+        to: String,
+        close: bool,
+    },
+    /// Ask before closing `milestone`, leaving its open items where they are.
+    ConfirmCloseMilestone {
+        repo: String,
+        milestone: String,
+        open: u64,
+    },
+    /// Send this milestone change (confirmed).
+    Milestone(Box<Effect>),
     /// Open the launch form of `task` with `prompt` prefilled.
     LaunchTask {
         task: Box<TaskDto>,
@@ -832,6 +852,14 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         | Msg::ViewItems { .. }
         | Msg::MilestoneChoices { .. }
         | Msg::LabelChoices { .. }) => handle_forge(app, msg),
+        Msg::NextVersions { repo, result } => milestones::on_next_versions(app, &repo, result),
+        Msg::RollPlan {
+            repo,
+            from,
+            to,
+            close,
+            result,
+        } => milestones::on_roll_plan(app, repo, from, to, close, result),
         msg @ (Msg::ReviewLog { .. } | Msg::ReviewLogFailed { .. }) => {
             reviews::on_log_msg(app, msg);
             Vec::new()
@@ -998,6 +1026,7 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             app.request(&[Resource::Builds, Resource::Status])
         }
         Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
+        Done::MilestoneChanged(text) => milestones::on_changed(app, text),
         Done::Launched {
             slug,
             terminal,
@@ -1741,6 +1770,10 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info(format!("changing the labels of {}…", item.label()));
             vec![Effect::EditLabels { item, add, remove }]
         }
+        action @ (Action::ConfirmCreateMilestone { .. }
+        | Action::PlanRoll { .. }
+        | Action::ConfirmCloseMilestone { .. }
+        | Action::Milestone(_)) => milestones::perform(app, action),
         Action::LaunchTask { task, prompt } => launch::open_with_prompt(app, &task, prompt),
         Action::OpenNewTask(form) => new_task::show(app, *form),
         Action::StartPrReview(project_id, repo, number) => {

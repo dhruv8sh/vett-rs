@@ -101,6 +101,37 @@ pub enum Effect {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// The next patch, minor and major versions of `repo`'s milestones, for `n` in
+    /// Milestones; answered with `Msg::NextVersions`.
+    LoadNextVersions { repo: String },
+    /// What rolling `from` into `to` would move (a dry run); answered with
+    /// `Msg::RollPlan`. `close`: the plan is for closing `from`.
+    PlanRoll {
+        repo: String,
+        from: String,
+        to: String,
+        close: bool,
+    },
+    /// Create milestone `title` in `repo`; answered with
+    /// `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
+    CreateMilestone { repo: String, title: String },
+    /// Move the open items numbered `only` (those the confirm dialog listed) from `from`
+    /// to `to`; answered with `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
+    RollMilestone {
+        repo: String,
+        from: String,
+        to: String,
+        only: Vec<u64>,
+    },
+    /// Close `milestone`, first rolling the listed items into `roll.0` when given;
+    /// `force` leaves open items where they are. Answered with
+    /// `Msg::Done(Done::MilestoneChanged)` or `Msg::Failed`.
+    CloseMilestone {
+        repo: String,
+        milestone: String,
+        roll: Option<(String, Vec<u64>)>,
+        force: bool,
+    },
     /// List the worktree's files for `@` completion; answered with `Msg::Files`.
     ListFiles { worktree: String },
     /// Open claude in a new terminal window and record the launch; answered with
