@@ -123,6 +123,7 @@ vett review open <id>                 # its pull request in the browser
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
+vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review
@@ -134,6 +135,11 @@ vett task prune                       # remove worktrees abandoned tasks left be
 vett pr ready 123                     # or `vett pr draft 123`
 vett pr label 123 --add bug --remove wip
 vett issue milestone 45 v2.1          # or `--none`
+vett label create epic --color a2eeef # a new label (`vett label list` lists them)
+vett issue parent 46 45               # 46 becomes a sub-issue of 45; `--none` unlinks
+vett issue block 46 --by 44           # 46 is blocked by 44; `--unblock` removes it
+vett issue status 46 Ready            # board Status of an existing issue (`vett pr status` too)
+vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
 
 # Milestones
@@ -160,6 +166,10 @@ vett config list                      # every setting, its value and where it co
 
 Run `vett <command> --help` for all options.
 
+Every listing (`vett list …`, `vett worktree list`, `vett task list`, `vett review list|requests`,
+`vett cost`) takes `--project` (name, id, root path or `owner/name`) one or more times, e.g.
+`vett list prs --project widget --project acme/gadget`; `--json` output is narrowed the same way.
+
 ### Shell completions
 
 ```sh
@@ -177,6 +187,7 @@ and press `?` for every key.
   toggles one, `c` clears, `enter` applies). Every screen then shows only those projects, and the
   top bar shows `Focus: …`. The Dashboard's Projects pane does the same (`space` toggles,
   `a` all, `c` clears). Focus lasts for the session; choosing every project is the same as none.
+  To start focused, set `vett config set ui.default_projects widget,acme/gadget`.
 - **Pull requests.** The `checks` column shows a red `conflict` badge and the CI rollup
   (`✔ CI`, `● CI` pending, `✘ CI` failing); a pull request with failing CI is shown in red.
   `enter` or `v` opens its details (mergeability, failing checks with their links, who

@@ -367,3 +367,30 @@ async fn edit_labels_refuses_unknown_duplicate_or_empty_edits() {
         .unwrap_err();
     assert!(matches!(err, CoreError::NotFound { .. }));
 }
+
+#[tokio::test]
+async fn edit_labels_reports_the_items_labels_after_the_edit() {
+    let w = world().await;
+    for name in ["bug", "wip", "cli"] {
+        w.forge.add_label(label("acme/widget", name));
+    }
+    let mut item = forge_item("acme/widget", ItemKind::Issue, 31, "2026-11-26T00:00:00Z");
+    item.labels = vec!["cli".into(), "wip".into()];
+    w.forge.add_item(item);
+    let edit = LabelEdit {
+        add: vec!["bug".into()],
+        remove: vec!["wip".into()],
+    };
+    let update = w
+        .service
+        .edit_labels(&slug("acme/widget"), ItemKind::Issue, 31, edit.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        update.change,
+        ItemChange::Labels {
+            edit,
+            labels: vec!["cli".into(), "bug".into()],
+        }
+    );
+}

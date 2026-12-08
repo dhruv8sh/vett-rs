@@ -370,6 +370,12 @@ impl LaunchForm {
         }
         self.persona = plan.persona;
         self.context = plan.context;
+        // The task's issue starts an empty prompt; a prompt already there is left alone.
+        if self.prompt.trim().is_empty()
+            && let Some(issue) = plan.issue
+        {
+            self.prompt = issue;
+        }
         self.file_cursor = self.file_cursor.min(self.rows().len().saturating_sub(1));
         self.prefilled = true;
         self.plan = Plan::Ready {
@@ -1185,6 +1191,8 @@ mod tests {
                 model: None,
                 persona: None,
                 context: Vec::new(),
+                issue: None,
+                warnings: Vec::new(),
             }),
         );
         app
@@ -1291,6 +1299,8 @@ mod tests {
                     model: Some("haiku".into()),
                     persona: Some("Be terse.".into()),
                     context: vec!["docs/arch.md".into()],
+                    issue: None,
+                    warnings: Vec::new(),
                 }),
             },
         );
@@ -1503,6 +1513,8 @@ mod tests {
                     model: None,
                     persona: Some("old".into()),
                     context: Vec::new(),
+                    issue: None,
+                    warnings: Vec::new(),
                 }),
             },
         );
@@ -1551,6 +1563,8 @@ mod tests {
                 model: Some("haiku".into()),
                 persona: Some("Be terse.".into()),
                 context: vec!["docs/arch.md".into()],
+                issue: None,
+                warnings: Vec::new(),
             }),
         );
         let f = form(&app);
@@ -1559,6 +1573,39 @@ mod tests {
         assert_eq!(f.model.as_deref(), Some("haiku"));
         assert_eq!(f.persona.as_deref(), Some("Be terse."));
         assert_eq!(f.context, ["docs/arch.md"]);
+    }
+
+    /// The form of `fix-login` before its plan arrived.
+    fn form_app_without_plan() -> crate::app::App {
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('l'));
+        app
+    }
+
+    fn issue_plan() -> vett_api::TaskLaunchPlanDto {
+        vett_api::TaskLaunchPlanDto {
+            profile: None,
+            mode: "default".into(),
+            effort: None,
+            model: None,
+            persona: None,
+            context: Vec::new(),
+            issue: Some("This task is for issue #42".into()),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_task_issue_fills_an_empty_prompt_but_never_replaces_one() {
+        let mut app = form_app_without_plan();
+        update(&mut app, plan(issue_plan()));
+        assert_eq!(form(&app).prompt, "This task is for issue #42");
+
+        let mut app = form_app_without_plan();
+        type_text(&mut app, "mine");
+        update(&mut app, plan(issue_plan()));
+        assert_eq!(form(&app).prompt, "mine");
     }
 
     #[test]

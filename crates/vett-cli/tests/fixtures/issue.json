@@ -1,0 +1,4 @@
+{"number": 42, "title": "Login fails on Safari", "state": "open",
+ "html_url": "https://github.com/acme/widget/issues/42", "user": {"login": "reporter"},
+ "labels": [{"name": "bug"}], "milestone": null, "updated_at": "2026-11-01T00:00:00Z",
+ "body": "Steps: open the page."}

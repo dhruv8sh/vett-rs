@@ -7,9 +7,9 @@ use serde::de::DeserializeOwned;
 use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, ItemKind,
-    ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState, PrReviews,
-    ProjectItem, PullRequest, SubmittedReview,
+    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
+    ItemKind, ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState,
+    PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -314,6 +314,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             reviews: pr_reviews(p.review_requests, p.reviews),
             mergeable: merge_state(p.mergeable.as_deref()),
             ci_status: ci_status(p.status_check_rollup),
+            unresolved_threads: None,
         })
         .collect())
 }
@@ -476,6 +477,25 @@ fn rest_issue(repo: &RepoSlug, i: GhRestIssue) -> ForgeItem {
         linked_prs: Vec::new(),
         board_status: None,
     }
+}
+
+#[derive(Deserialize)]
+struct GhIssueComment {
+    user: Option<GhUser>,
+    body: Option<String>,
+}
+
+/// Output of [`crate::args::issue_comments_args`]: the slurped pages of comments.
+pub fn parse_issue_comments(json: &str) -> Result<Vec<IssueComment>, PortError> {
+    let pages: Vec<Vec<GhIssueComment>> = decode(json)?;
+    Ok(pages
+        .into_iter()
+        .flatten()
+        .map(|c| IssueComment {
+            author: login(c.user),
+            body: c.body.unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Output of `gh api repos/{o}/{r}/issues/N`. `Invalid` for a pull request.
@@ -660,6 +680,64 @@ pub fn parse_project_items(json: &str) -> Result<HashMap<u64, Vec<ProjectItem>>,
 }
 
 #[derive(Deserialize)]
+struct GqlThreadsResponse {
+    data: GqlThreadsData,
+}
+
+#[derive(Deserialize)]
+struct GqlThreadsData {
+    /// Alias `p<N>` to the pull request (`null` when there is none).
+    repository: Option<HashMap<String, Option<GqlThreadsPr>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlThreadsPr {
+    #[serde(default)]
+    review_threads: Option<GqlNodes<GqlThread>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlThread {
+    #[serde(default)]
+    is_resolved: bool,
+    #[serde(default)]
+    is_outdated: bool,
+}
+
+/// Output of `gh api graphql` with [`review_threads_query`](crate::args::review_threads_query):
+/// pull request number to its count of review threads that are neither resolved nor outdated.
+/// Numbers that are not pull requests are left out. `NotFound` when the repository does not
+/// exist.
+pub fn parse_unresolved_threads(json: &str) -> Result<HashMap<u64, u32>, PortError> {
+    let response: GqlThreadsResponse = decode(json)?;
+    let Some(repository) = response.data.repository else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "repository not found",
+        ));
+    };
+    let mut found = HashMap::new();
+    for (alias, pr) in repository {
+        let Some(number) = alias.strip_prefix('p').and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(pr) = pr else { continue };
+        let open = pr
+            .review_threads
+            .map(|t| t.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_resolved && !t.is_outdated)
+            .count();
+        found.insert(number, u32::try_from(open).unwrap_or(u32::MAX));
+    }
+    Ok(found)
+}
+
+#[derive(Deserialize)]
 struct GhRepoLabel {
     name: String,
     #[serde(default)]
@@ -682,6 +760,17 @@ pub fn parse_labels(repo: &RepoSlug, json: &str) -> Result<Vec<Label>, PortError
         .collect())
 }
 
+#[derive(Deserialize)]
+struct GhItemLabels {
+    labels: Vec<GhLabel>,
+}
+
+/// Output of `gh issue|pr view N --json labels`: the item's label names.
+pub fn parse_item_labels(json: &str) -> Result<Vec<String>, PortError> {
+    let raw: GhItemLabels = decode(json)?;
+    Ok(label_names(raw.labels))
+}
+
 /// Maps a failed `gh` run's stderr to a `PortError`. Matching is case-insensitive.
 pub fn classify_failure(stderr: &str) -> PortError {
     let text = stderr.trim();
@@ -702,6 +791,7 @@ pub fn classify_failure(stderr: &str) -> PortError {
     } else if has(&[
         "could not resolve to a repository",
         "could not resolve to a pullrequest",
+        "could not resolve to an issue",
         "http 404",
     ]) {
         PortError::new(PortErrorKind::NotFound, first_line(text))
@@ -1466,4 +1556,77 @@ pub fn parse_project_snapshot(json: &str) -> Result<ProjectSnapshot, PortError> 
         );
     }
     snapshot.ok_or_else(|| PortError::internal("gh returned no pages"))
+}
+
+/// The label `POST repos/{o}/{r}/labels` answered with.
+pub fn parse_created_label(repo: &RepoSlug, json: &str) -> Result<Label, PortError> {
+    let l: GhRepoLabel = decode(json)?;
+    Ok(Label {
+        repo: repo.clone(),
+        name: l.name,
+        color: l.color,
+        description: l.description.unwrap_or_default(),
+    })
+}
+
+/// Whether a failed label creation failed because the label exists.
+pub fn label_exists(stdout: &str) -> bool {
+    stdout.contains("already_exists")
+}
+
+/// Node ids from [`crate::args::issue_ids_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueIds {
+    pub a: String,
+    pub a_parent: Option<String>,
+    pub b: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsData {
+    data: Option<GhIdsRepoWrap>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsRepoWrap {
+    repository: Option<GhIdsRepo>,
+}
+
+#[derive(Deserialize)]
+struct GhIdsRepo {
+    a: Option<GhIdNode>,
+    #[serde(default)]
+    b: Option<GhIdNode>,
+}
+
+#[derive(Deserialize)]
+struct GhIdNode {
+    id: String,
+    #[serde(default)]
+    parent: Option<GhId>,
+}
+
+#[derive(Deserialize)]
+struct GhId {
+    id: String,
+}
+
+/// `NotFound` when issue `a` (or, when `b` was asked for, issue `b`) does not exist.
+pub fn parse_issue_ids(json: &str, a: u64, b: Option<u64>) -> Result<IssueIds, PortError> {
+    let raw: GhIdsData = decode(json)?;
+    let repo = raw.data.and_then(|d| d.repository).ok_or_else(|| {
+        PortError::new(PortErrorKind::NotFound, "repository not found")
+            .with_hint("check the repository exists and you have access")
+    })?;
+    let missing = |n: u64| PortError::new(PortErrorKind::NotFound, format!("no issue #{n}"));
+    let node = repo.a.ok_or_else(|| missing(a))?;
+    let b_id = match b {
+        Some(n) => Some(repo.b.ok_or_else(|| missing(n))?.id),
+        None => None,
+    };
+    Ok(IssueIds {
+        a: node.id,
+        a_parent: node.parent.map(|p| p.id),
+        b: b_id,
+    })
 }

@@ -6,16 +6,17 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use futures::Stream;
 use futures::StreamExt;
 use vett_api::{
-    BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto,
-    ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
-    SetMilestoneReq, StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
+    BoardViewsDto, CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto,
+    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
+    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
+    StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
 };
-use vett_core::forge::{LabelEdit, ListQuery, StateFilter};
+use vett_core::forge::{LabelEdit, ListQuery, NewLabel, StateFilter};
 use vett_core::project::{Project, RepoSlug};
 use vett_core::services::forge_query::Scope;
 
 use super::reviews::find_project;
-use super::{not_a_project, resolve_scope};
+use super::{not_a_project, resolve_scope, resolve_scope_in, selected_projects};
 use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
@@ -33,19 +34,8 @@ fn query(p: &ListParams) -> ListQuery {
 }
 
 async fn prs_scope(s: &AppState, p: &ListParams) -> Result<Scope, ApiError> {
-    if let Some(list) = p.projects.as_deref() {
-        let selectors: Vec<&str> = list
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect();
-        if !selectors.is_empty() {
-            let mut projects = Vec::with_capacity(selectors.len());
-            for sel in selectors {
-                projects.push(find_project(s, sel).await?);
-            }
-            return Ok(Scope::Projects(projects));
-        }
+    if let Some(projects) = selected_projects(s, p.projects.as_deref()).await? {
+        return Ok(Scope::Projects(projects));
     }
     match resolve_scope(s, p.scope, p.cwd.as_deref()).await? {
         Scope::Project(project) => {
@@ -114,18 +104,19 @@ pub async fn issues(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<ListParams>,
 ) -> Result<Json<ListDto<IssueDto>>, ApiError> {
-    let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
+    let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     let listing = s.forge_query.list_issues(scope, query(&p)).await?;
     Ok(Json(convert::listing(listing, convert::issue)))
 }
 
-/// The scope of a milestones or labels query: `repo`, else `project`, else `scope`/`cwd`.
+/// The scope of a milestones or labels query: `repo`, else `project`, else `projects`, else
+/// `scope`/`cwd`.
 async fn meta_scope(s: &AppState, p: &ForgeMetaParams) -> Result<Scope, ApiError> {
     match (&p.repo, &p.project) {
         (Some(_), Some(_)) => Err(ApiError::usage("give `repo` or `project`, not both")),
         (Some(repo), None) => Ok(Scope::Project(registered(s, &parse_repo(repo)?).await?)),
         (None, Some(selector)) => Ok(Scope::Project(find_project(s, selector).await?)),
-        (None, None) => resolve_scope(s, p.scope, p.cwd.as_deref()).await,
+        (None, None) => resolve_scope_in(s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await,
     }
 }
 
@@ -243,6 +234,70 @@ pub async fn edit_labels(
     let update = s
         .forge_meta
         .edit_labels(&repo, convert::item_kind_from(req.kind), number, edit)
+        .await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/labels`: creates a label in a registered project's repository.
+pub async fn create_label(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CreateLabelReq>,
+) -> Result<Json<LabelDto>, ApiError> {
+    let repo = parse_repo(&req.repo)?;
+    let label = s
+        .forge_meta
+        .create_label(
+            &repo,
+            NewLabel {
+                name: req.name,
+                color: req.color,
+                description: req.description,
+            },
+        )
+        .await?;
+    Ok(Json(convert::label(label)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/parent`.
+pub async fn set_parent(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetParentReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s.forge_meta.set_parent(&repo, number, req.parent).await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`.
+pub async fn set_blocked_by(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetBlockedByReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s
+        .forge_meta
+        .set_blocked_by(&repo, number, req.by, req.blocked)
+        .await?;
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/status`.
+pub async fn set_status(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<SetStatusReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s
+        .forge_meta
+        .set_board_status(
+            &repo,
+            convert::item_kind_from(req.kind),
+            number,
+            &req.status,
+        )
         .await?;
     Ok(Json(convert::item_update(update)))
 }

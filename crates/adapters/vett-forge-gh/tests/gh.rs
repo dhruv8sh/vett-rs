@@ -738,6 +738,35 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn parses_issue_comments_across_pages() {
+        let json = r#"[[{"user": {"login": "maria"}, "body": "Also on iOS."}],
+                       [{"user": null, "body": null}]]"#;
+        let comments = vett_forge_gh::parse::parse_issue_comments(json).unwrap();
+        assert_eq!(
+            comments,
+            [
+                vett_core::forge::IssueComment {
+                    author: "maria".into(),
+                    body: "Also on iOS.".into(),
+                },
+                vett_core::forge::IssueComment {
+                    author: "ghost".into(),
+                    body: String::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            vett_forge_gh::args::issue_comments_args(&repo(), 40),
+            [
+                "api",
+                "repos/acme/widget/issues/40/comments?per_page=100",
+                "--paginate",
+                "--slurp"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_milestone_items_across_pages_without_the_prs() {
         let items = parse_milestone_items(&repo(), &read("milestone_items.json")).unwrap();
         // The fixture holds issues #40 and #43 and pull requests #41 and #42: the PRs
@@ -796,18 +825,30 @@ mod milestones_and_labels {
             recorded,
             "issue\nedit\n5\n--repo\nacme/widget\n--remove-milestone\n"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_labels_edits_then_reads_the_items_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = format!(
+            "printf '%s ' \"$@\" >> '{calls}'\necho >> '{calls}'\ncase \"$2\" in\n  view) echo '{{\"labels\":[{{\"id\":\"L1\",\"name\":\"cli\"}},{{\"id\":\"L2\",\"name\":\"bug\"}}]}}' ;;\n  *) : ;;\nesac",
+            calls = calls.display(),
+        );
+        let forge = GhForge::new(fake_gh(dir.path(), &script));
         let edit = LabelEdit {
             add: vec!["bug".into()],
             remove: vec![],
         };
-        forge
+        let labels = forge
             .edit_labels(&repo(), ItemKind::Pr, 6, &edit)
             .await
             .unwrap();
-        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(labels, ["cli", "bug"]);
         assert_eq!(
-            recorded,
-            "pr\nedit\n6\n--repo\nacme/widget\n--add-label\nbug\n"
+            std::fs::read_to_string(&calls).unwrap(),
+            "pr edit 6 --repo acme/widget --add-label bug \n\
+             pr view 6 --repo acme/widget --json labels \n"
         );
     }
 
@@ -1449,6 +1490,64 @@ mod project_views {
             .await
             .unwrap();
         assert_eq!(found[&41].len(), 3);
+    }
+}
+
+mod review_threads {
+    use vett_forge_gh::args::{review_threads_args, review_threads_query};
+    use vett_forge_gh::parse::parse_unresolved_threads;
+
+    use super::*;
+
+    #[test]
+    fn review_threads_args_are_one_aliased_graphql_query() {
+        let args = review_threads_args(&repo(), &[5, 6]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={}", review_threads_query(&[5, 6])),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        let query = review_threads_query(&[5, 6]);
+        for part in [
+            "repository(owner: $owner, name: $name)",
+            "p5: pullRequest(number: 5) { ...T }",
+            "p6: pullRequest(number: 6) { ...T }",
+            "reviewThreads(first: 100) { nodes { isResolved isOutdated } }",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn counts_unresolved_threads_that_are_not_outdated() {
+        let json = r#"{"data": {"repository": {
+            "p5": {"reviewThreads": {"nodes": [
+                {"isResolved": true, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": false},
+                {"isResolved": false, "isOutdated": true}
+            ]}},
+            "p6": {"reviewThreads": {"nodes": []}},
+            "p7": null
+        }}}"#;
+        let found = parse_unresolved_threads(json).unwrap();
+        assert_eq!(found.get(&5), Some(&2));
+        assert_eq!(found.get(&6), Some(&0));
+        assert_eq!(found.get(&7), None, "a missing PR is left out");
+    }
+
+    #[test]
+    fn review_threads_of_a_missing_repository_are_not_found() {
+        let err = parse_unresolved_threads(r#"{"data": {"repository": null}}"#).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
     }
 }
 

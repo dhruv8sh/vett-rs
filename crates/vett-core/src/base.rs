@@ -209,6 +209,7 @@ mod tests {
             reviews: crate::forge::PrReviews::default(),
             mergeable: crate::forge::MergeState::Unknown,
             ci_status: None,
+            unresolved_threads: None,
         }
     }
 

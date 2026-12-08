@@ -46,6 +46,25 @@ pub fn forge_item_milestone(repo: &str, number: u64) -> String {
 pub fn forge_item_labels(repo: &str, number: u64) -> String {
     format!("{}/labels", forge_item(repo, number))
 }
+
+/// axum route pattern; build concrete paths with [`forge_item_parent`].
+pub const FORGE_ITEM_PARENT: &str = "/v1/forge/items/{owner}/{name}/{number}/parent";
+/// axum route pattern; build concrete paths with [`forge_item_blocked_by`].
+pub const FORGE_ITEM_BLOCKED_BY: &str = "/v1/forge/items/{owner}/{name}/{number}/blocked-by";
+/// axum route pattern; build concrete paths with [`forge_item_status`].
+pub const FORGE_ITEM_STATUS: &str = "/v1/forge/items/{owner}/{name}/{number}/status";
+
+pub fn forge_item_parent(repo: &str, number: u64) -> String {
+    format!("{}/parent", forge_item(repo, number))
+}
+
+pub fn forge_item_blocked_by(repo: &str, number: u64) -> String {
+    format!("{}/blocked-by", forge_item(repo, number))
+}
+
+pub fn forge_item_status(repo: &str, number: u64) -> String {
+    format!("{}/status", forge_item(repo, number))
+}
 /// axum route pattern; build concrete paths with [`forge_pr_draft`].
 pub const FORGE_PR_DRAFT: &str = "/v1/forge/prs/{owner}/{name}/{number}/draft";
 pub fn forge_pr_draft(repo: &str, number: u64) -> String {

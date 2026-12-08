@@ -32,19 +32,8 @@ async fn resolve_project_filter(
     project: Option<&str>,
     projects: Option<&str>,
 ) -> Result<Option<Vec<ProjectId>>, ApiError> {
-    if let Some(list) = projects {
-        let selectors: Vec<&str> = list
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect();
-        if !selectors.is_empty() {
-            let mut ids = Vec::with_capacity(selectors.len());
-            for sel in selectors {
-                ids.push(find_project(s, sel).await?.id);
-            }
-            return Ok(Some(ids));
-        }
+    if let Some(found) = super::selected_projects(s, projects).await? {
+        return Ok(Some(found.into_iter().map(|p| p.id).collect()));
     }
     Ok(match project {
         Some(selector) => Some(vec![find_project(s, selector).await?.id]),

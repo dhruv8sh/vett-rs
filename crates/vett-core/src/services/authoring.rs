@@ -120,6 +120,18 @@ pub struct CreateIssue {
     pub labels: Vec<String>,
     /// The Status to set on the project's configured board.
     pub status: Option<String>,
+    /// The issue (of the same repository) to make it a sub-issue of.
+    pub parent: Option<u64>,
+    /// The issues (of the same repository) it is blocked by.
+    pub blocked_by: Vec<u64>,
+}
+
+/// How linking a new issue to another one (as its parent or a blocker) went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkOutcome {
+    pub number: u64,
+    /// Why it was not linked (the issue exists regardless).
+    pub error: Option<String>,
 }
 
 /// How adding a new issue to the configured board went.
@@ -137,6 +149,8 @@ pub struct IssueCreated {
     pub created: Created,
     pub title: String,
     pub board: Option<BoardOutcome>,
+    pub parent: Option<LinkOutcome>,
+    pub blocked_by: Vec<LinkOutcome>,
 }
 
 pub struct AuthoringService {
@@ -276,8 +290,10 @@ impl AuthoringService {
         let repo = project.require_repo()?.clone();
         let base = options.base.clone().unwrap_or_else(|| task.base.clone());
         let cmp = self.ahead(&task, &project, &base).await?;
-        let number =
-            authoring::linked_issue(&task.name).or_else(|| authoring::linked_issue(&task.slug));
+        let number = task
+            .issue
+            .or_else(|| authoring::linked_issue(&task.name))
+            .or_else(|| authoring::linked_issue(&task.slug));
         let issue = match number {
             Some(n) => self
                 .forge
@@ -595,7 +611,8 @@ impl AuthoringService {
 
     /// Creates the issue (its milestone and labels must exist in the repository; so must
     /// the Status on the configured board), emits `issue.created`, then adds it to the
-    /// configured board (a failure there is reported, not an error).
+    /// configured board and links it to its parent and blockers (a failure there is
+    /// reported, not an error).
     pub async fn create_issue(
         &self,
         project: ProjectId,
@@ -656,11 +673,42 @@ impl AuthoringService {
             }
             None => None,
         };
+        let parent = match issue.parent {
+            Some(number) => Some(LinkOutcome {
+                number,
+                error: self
+                    .forge
+                    .set_parent(repo, created.number, Some(number))
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            }),
+            None => None,
+        };
+        let mut blockers: Vec<u64> = Vec::new();
+        for n in issue.blocked_by {
+            if !blockers.contains(&n) {
+                blockers.push(n);
+            }
+        }
+        let mut blocked_by = Vec::new();
+        for number in blockers {
+            let result = self
+                .forge
+                .set_blocked_by(repo, created.number, number, true)
+                .await;
+            blocked_by.push(LinkOutcome {
+                number,
+                error: result.err().map(|e| e.to_string()),
+            });
+        }
         Ok(IssueCreated {
             project,
             created,
             title,
             board,
+            parent,
+            blocked_by,
         })
     }
 }

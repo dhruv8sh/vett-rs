@@ -57,6 +57,7 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         review_status: Some(review_status(&p.reviews)),
         mergeable: p.mergeable.as_str().to_string(),
         ci_status: p.ci_status.map(ci_status),
+        unresolved_threads: p.unresolved_threads,
     }
 }
 
@@ -183,10 +184,14 @@ pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
         change: match u.change {
             ItemChange::Milestone(milestone) => ItemChangeDto::Milestone { milestone },
             ItemChange::Draft(draft) => ItemChangeDto::Draft { draft },
-            ItemChange::Labels(edit) => ItemChangeDto::Labels {
+            ItemChange::Labels { edit, labels } => ItemChangeDto::Labels {
                 add: edit.add,
                 remove: edit.remove,
+                labels,
             },
+            ItemChange::Parent(parent) => ItemChangeDto::Parent { parent },
+            ItemChange::BlockedBy { by, blocked } => ItemChangeDto::BlockedBy { by, blocked },
+            ItemChange::Status { board, status } => ItemChangeDto::Status { board, status },
         },
     }
 }
@@ -357,6 +362,7 @@ pub fn task(
         owned_paths: t.owned_paths.clone(),
         status: t.status.as_str().to_string(),
         pr_number: t.pr_number,
+        issue: t.issue,
         priority: t.priority.as_str().to_string(),
         created_at: t.created_at.to_string(),
         updated_at: t.updated_at.to_string(),

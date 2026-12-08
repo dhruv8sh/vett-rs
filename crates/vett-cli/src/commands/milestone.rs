@@ -238,6 +238,7 @@ async fn list(ctx: &Ctx, project: ProjectArg) -> CmdResult {
         cwd: None,
         project: None,
         repo: Some(repo(ctx, &project).await?),
+        projects: None,
     };
     let list = ctx.client.milestones(&params).await?;
     output::milestones(ctx.json, &list);

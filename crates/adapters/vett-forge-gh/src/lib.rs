@@ -10,9 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, ItemState, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewMilestone, NewPr, ProjectItem,
-    PullRequest, StateFilter,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
+    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone,
+    NewPr, ProjectItem, PullRequest, StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -196,6 +196,15 @@ impl Forge for GhForge {
         parse::parse_issue(repo, &json)
     }
 
+    async fn issue_comments(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<IssueComment>, PortError> {
+        let json = self.gh(args::issue_comments_args(repo, number)).await?;
+        parse::parse_issue_comments(&json)
+    }
+
     async fn list_milestones(&self, repo: &RepoSlug) -> Result<Vec<Milestone>, PortError> {
         let json = self.gh(args::milestones_args(repo)).await?;
         parse::parse_milestones(repo, &json)
@@ -230,6 +239,19 @@ impl Forge for GhForge {
         for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
             let json = self.gh_read(args::project_items_args(repo, batch)).await?;
             found.extend(parse::parse_project_items(&json)?);
+        }
+        Ok(found)
+    }
+
+    async fn unresolved_threads(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, u32>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self.gh_read(args::review_threads_args(repo, batch)).await?;
+            found.extend(parse::parse_unresolved_threads(&json)?);
         }
         Ok(found)
     }
@@ -307,7 +329,7 @@ impl Forge for GhForge {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<String>, PortError> {
         if let Some(name) = edit
             .add
             .iter()
@@ -322,6 +344,70 @@ impl Forge for GhForge {
         }
         self.gh(args::edit_labels_args(repo, kind, number, edit))
             .await?;
+        // `gh issue|pr edit` prints only the URL: read the labels the edit left.
+        let json = self.gh(args::item_labels_args(repo, kind, number)).await?;
+        parse::parse_item_labels(&json)
+    }
+
+    async fn create_label(&self, repo: &RepoSlug, label: &NewLabel) -> Result<Label, PortError> {
+        let out = Cmd::new(&self.bin)
+            .args(args::create_label_args(repo, label))
+            .timeout(self.timeout)
+            .missing_hint(MISSING_HINT)
+            .output()
+            .await?;
+        if !out.success() {
+            if parse::label_exists(&out.stdout) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("{repo} already has label `{}`", label.name),
+                ));
+            }
+            return Err(parse::classify_output_failure(&out.stderr, &out.stdout));
+        }
+        parse::parse_created_label(repo, &out.stdout)
+    }
+
+    async fn set_parent(
+        &self,
+        repo: &RepoSlug,
+        child: u64,
+        parent: Option<u64>,
+    ) -> Result<(), PortError> {
+        let ids = self.issue_ids(repo, child, parent).await?;
+        let (mutation, issue) = match (ids.b, ids.a_parent) {
+            (Some(new), current) if current.as_ref() != Some(&new) => (args::ADD_SUB_ISSUE, new),
+            (None, Some(current)) => (args::REMOVE_SUB_ISSUE, current),
+            // Already its parent, or unlinking an issue without one.
+            _ => return Ok(()),
+        };
+        self.gh(args::mutation_args(
+            mutation,
+            &[("issue", &issue), ("sub", &ids.a)],
+        ))
+        .await?;
+        Ok(())
+    }
+
+    async fn set_blocked_by(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        by: u64,
+        blocked: bool,
+    ) -> Result<(), PortError> {
+        let ids = self.issue_ids(repo, number, Some(by)).await?;
+        let mutation = if blocked {
+            args::ADD_BLOCKED_BY
+        } else {
+            args::REMOVE_BLOCKED_BY
+        };
+        let by = ids.b.unwrap_or_default();
+        self.gh(args::mutation_args(
+            mutation,
+            &[("issue", &ids.a), ("by", &by)],
+        ))
+        .await?;
         Ok(())
     }
 
@@ -455,6 +541,17 @@ impl Forge for GhForge {
 }
 
 impl GhForge {
+    /// The node ids of issues `a` (and its parent) and `b` of `repo`.
+    async fn issue_ids(
+        &self,
+        repo: &RepoSlug,
+        a: u64,
+        b: Option<u64>,
+    ) -> Result<parse::IssueIds, PortError> {
+        let json = self.gh(args::issue_ids_args(repo, a, b)).await?;
+        parse::parse_issue_ids(&json, a, b)
+    }
+
     /// Runs a creating `gh` command with `body` on stdin. A timeout while it may have been
     /// sent is reported as maybe created.
     async fn create(

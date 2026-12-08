@@ -1,12 +1,14 @@
 //! Tasks: one branch and one worktree each, moving through a small state machine.
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 use crate::error::{CoreError, CoreResult};
+use crate::forge::{ForgeItem, IssueComment};
 use crate::ids::{ProjectId, TaskId};
 
 const MAX_SLUG: usize = 40;
@@ -227,6 +229,9 @@ pub struct Task {
     /// The pull request vett opened for the task's branch, if any.
     #[serde(default)]
     pub pr_number: Option<u64>,
+    /// The issue of the project's repository the task is for (`task new --from-issue`).
+    #[serde(default)]
+    pub issue: Option<u64>,
     #[serde(default)]
     pub priority: TaskPriority,
     pub created_at: Timestamp,
@@ -275,6 +280,29 @@ pub fn slugify(name: &str) -> CoreResult<String> {
         });
     }
     Ok(slug)
+}
+
+/// The issue a task is for, as the start of its sessions' first prompt: number, title, link,
+/// labels, body and comments (oldest first).
+pub fn issue_prompt(issue: &ForgeItem, comments: &[IssueComment]) -> String {
+    let mut text = format!(
+        "This task is for issue #{} of {}: {}\n{}\n",
+        issue.number, issue.repo, issue.title, issue.url
+    );
+    if !issue.labels.is_empty() {
+        let _ = writeln!(text, "Labels: {}", issue.labels.join(", "));
+    }
+    let body = issue.body.trim();
+    let body = if body.is_empty() {
+        "(no description)"
+    } else {
+        body
+    };
+    let _ = writeln!(text, "\n{body}");
+    for c in comments {
+        let _ = writeln!(text, "\n---\nComment by {}:\n\n{}", c.author, c.body.trim());
+    }
+    text
 }
 
 /// The branch a task without a ticket works on.

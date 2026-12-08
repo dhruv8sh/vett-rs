@@ -472,6 +472,7 @@ fn create_call(form: &AuthorForm) -> AuthorCall {
             milestone: milestone.clone(),
             labels: labels.clone(),
             status: status.clone(),
+            ..CreateIssueReq::default()
         }),
     }
 }
@@ -1186,6 +1187,7 @@ mod tests {
                     milestone: Some("v1".into()),
                     labels: vec!["bug".into()],
                     status: Some("Todo".into()),
+                    ..CreateIssueReq::default()
                 }),
             }),
             "{fx:?}"
@@ -1204,6 +1206,8 @@ mod tests {
                     milestone: Some("v1".into()),
                     labels: vec!["bug".into()],
                     board: None,
+                    parent: None,
+                    blocked_by: Vec::new(),
                     open_in_browser: false,
                 }))),
             ),

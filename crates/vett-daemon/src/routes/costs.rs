@@ -3,10 +3,12 @@
 use axum::Json;
 use axum::extract::State;
 use vett_api::{
-    CostCapDto, CostDayDto, CostParams, CostReportDto, CostRowDto, CostSummaryDto, SettingsParams,
+    CostCapDto, CostDayDto, CostParams, CostReportDto, CostRowDto, CostSummaryDto,
+    CostSummaryParams,
 };
 use vett_core::cost::{self, CostGroup, CostRow};
-use vett_core::services::costs::CapStatus;
+use vett_core::ids::ProjectId;
+use vett_core::services::costs::{CapStatus, only};
 
 use super::reviews::find_project;
 use crate::error::ApiError;
@@ -34,13 +36,18 @@ fn cap(c: &CapStatus) -> CostCapDto {
     }
 }
 
-async fn project_id(
+/// The ids of `projects` (comma-separated) when it names any, else of `project`; empty: all.
+async fn project_ids(
     s: &AppState,
-    selector: Option<&str>,
-) -> Result<Option<vett_core::ids::ProjectId>, ApiError> {
-    Ok(match selector {
-        Some(selector) => Some(find_project(s, selector).await?.id),
-        None => None,
+    project: Option<&str>,
+    projects: Option<&str>,
+) -> Result<Vec<ProjectId>, ApiError> {
+    if let Some(found) = super::selected_projects(s, projects).await? {
+        return Ok(found.into_iter().map(|p| p.id).collect());
+    }
+    Ok(match project {
+        Some(selector) => vec![find_project(s, selector).await?.id],
+        None => Vec::new(),
     })
 }
 
@@ -49,7 +56,7 @@ pub async fn report(
     State(s): State<AppState>,
     ApiQuery(q): ApiQuery<CostParams>,
 ) -> Result<Json<CostReportDto>, ApiError> {
-    let project = project_id(&s, q.project.as_deref()).await?;
+    let projects = project_ids(&s, q.project.as_deref(), q.projects.as_deref()).await?;
     let by = match q.by.as_deref() {
         None => CostGroup::Action,
         Some(b) => CostGroup::parse(b).ok_or_else(|| {
@@ -60,8 +67,8 @@ pub async fn report(
         })?,
     };
     let since = s.costs.since(q.since.as_deref().unwrap_or("today"))?;
-    let report = s.costs.report(since, project, by).await?;
-    let status = s.costs.status(project).await?;
+    let report = s.costs.report(since, &projects, by).await?;
+    let status = s.costs.status(only(&projects)).await?;
     Ok(Json(CostReportDto {
         since: report.since.to_string(),
         by: by.as_str().to_string(),
@@ -75,10 +82,10 @@ pub async fn report(
 /// `GET /v1/costs/summary`.
 pub async fn summary(
     State(s): State<AppState>,
-    ApiQuery(q): ApiQuery<SettingsParams>,
+    ApiQuery(q): ApiQuery<CostSummaryParams>,
 ) -> Result<Json<CostSummaryDto>, ApiError> {
-    let project = project_id(&s, q.project.as_deref()).await?;
-    let sum = s.costs.summary(project).await?;
+    let projects = project_ids(&s, q.project.as_deref(), q.projects.as_deref()).await?;
+    let sum = s.costs.summary(&projects).await?;
     Ok(Json(CostSummaryDto {
         today: sum.today.iter().map(row).collect(),
         today_total: row(&sum.today_total),
