@@ -781,7 +781,7 @@ fn current_in_a_repo_without_github_origin_exits_3() {
             .contains("git remote add origin")
     );
 
-    // Registering it explicitly is still a usage problem (invalid), not "not found".
+    // Registering it explicitly is allowed: it becomes a local (offline) project.
     let (code, body) = {
         let out = env
             .vett()
@@ -794,8 +794,9 @@ fn current_in_a_repo_without_github_origin_exits_3() {
             serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         )
     };
-    assert_eq!(code, Some(2), "{body}");
-    assert_eq!(body["error"]["code"], "invalid");
+    assert_eq!(code, Some(0), "{body}");
+    assert_eq!(body["name"], "local-only");
+    assert_eq!(body["repo"], "");
 }
 
 #[test]
