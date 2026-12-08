@@ -653,7 +653,9 @@ impl Vcs for GitVcs {
             .git(root, &["log", "-1", "--format=%ct", &branch_ref])
             .await?;
         let committed: i64 = time.stdout.trim().parse().unwrap_or(i64::MIN);
-        if committed < since.as_second() {
+        // Commit times are whole seconds: one in `since`'s own second may be the commit
+        // the branch started from, so only a later second counts.
+        if committed <= since.as_second() {
             return Ok(false);
         }
         let ancestor = self

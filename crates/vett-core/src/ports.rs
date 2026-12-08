@@ -402,7 +402,7 @@ pub trait Vcs: Send + Sync {
         branch: &str,
         max_diff: usize,
     ) -> Result<Comparison, PortError>;
-    /// Whether local branch `branch` was committed to at or after `since` and its tip is
+    /// Whether local branch `branch` was committed to after `since` (in a later second) and its tip is
     /// contained in `base` (resolved like `compare`'s base): work that landed without a
     /// pull request vett saw. A branch whose tip is older than `since` (nothing committed
     /// since the task began) is never merged. `false` when either branch is missing.
