@@ -22,7 +22,10 @@ pub fn project(p: &Project) -> ProjectDto {
         id: p.id.to_string(),
         name: p.name.clone(),
         root: p.root.display().to_string(),
-        repo: p.repo.to_string(),
+        repo: p
+            .repo
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string),
         default_branch: p.default_branch.clone(),
         registered_at: p.registered_at.to_string(),
     }
@@ -46,11 +49,32 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         draft: p.is_draft,
         url: p.url,
         head_ref: p.head_ref,
+        base_ref: p.base_ref,
         milestone: p.milestone,
         labels: p.labels,
         updated_at: p.updated_at.to_string(),
         board_status: board_status(p.board_status),
         review_status: Some(review_status(&p.reviews)),
+        mergeable: p.mergeable.as_str().to_string(),
+        ci_status: p.ci_status.map(ci_status),
+    }
+}
+
+pub fn ci_status(c: vett_core::forge::CiStatus) -> vett_api::CiStatusDto {
+    vett_api::CiStatusDto {
+        state: c.state.map(|s| s.as_str().to_string()),
+        failed: c
+            .failed
+            .into_iter()
+            .map(|f| vett_api::CiCheckDto {
+                name: f.name,
+                state: f.state.as_str().to_string(),
+                detail: f.detail,
+                url: f.url,
+            })
+            .collect(),
+        total: c.total,
+        pending: c.pending,
     }
 }
 
@@ -59,6 +83,9 @@ pub fn review_status(r: &vett_core::forge::PrReviews) -> vett_api::ReviewStatusD
     vett_api::ReviewStatusDto {
         status: summary.status.as_str().to_string(),
         comments: summary.comments,
+        changes_requested_by: summary.changes_requested_by,
+        approved_by: summary.approved_by,
+        pending_from: summary.pending_from,
     }
 }
 
@@ -236,7 +263,7 @@ pub fn prune_report(r: PruneReport) -> PruneReportDto {
     }
 }
 
-fn warning(w: RepoWarning) -> WarningDto {
+pub fn warning(w: RepoWarning) -> WarningDto {
     WarningDto {
         repo: w.repo.to_string(),
         code: port_code(w.error.kind),
@@ -314,7 +341,9 @@ pub fn task(
         id: t.id.to_string(),
         project: project.map_or_else(|| "?".to_string(), |p| p.name.clone()),
         project_id: t.project.to_string(),
-        repo: project.map(|p| p.repo.to_string()).unwrap_or_default(),
+        repo: project
+            .and_then(|p| p.repo.as_ref())
+            .map_or_else(String::new, ToString::to_string),
         name: t.name.clone(),
         slug: t.slug.clone(),
         kind: t.kind.as_str().to_string(),
@@ -559,6 +588,8 @@ pub fn review_request(
         labels: r.labels,
         board_status: board_status(r.board_status),
         review_status: Some(review_status(&r.reviews)),
+        mergeable: r.mergeable.as_str().to_string(),
+        ci_status: r.ci_status.map(ci_status),
         review: review.map(|run| {
             let id = run.id.to_string();
             vett_api::ReviewRefDto {

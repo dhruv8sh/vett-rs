@@ -2,7 +2,7 @@
 
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Span;
-use vett_api::{BoardStatusDto, ItemStateDto, ReviewDto, ReviewStatusDto};
+use vett_api::{BoardStatusDto, CiStatusDto, ItemStateDto, ReviewDto, ReviewStatusDto};
 
 /// How long ago `at` (RFC 3339) was, compactly: `42s`, `5m`, `3h`, `2d`. `?` if unparsable.
 pub fn age(at: &str, now: jiff::Timestamp) -> String {
@@ -203,7 +203,7 @@ pub fn tail_lines(text: &str, max: usize) -> Vec<&str> {
 }
 
 /// A pull request's review status: green `✔ approved`, red `✘ changes`, yellow `● pending`,
-/// grey `– none` (also when unknown), then `, ✎ N` in blue when reviews only commented.
+/// grey `– none` (also when unknown), then `, ✎ N` in cyan when reviews also commented.
 /// Uses the verdict markers' glyphs so a tick means the same everywhere.
 pub fn review_status_spans(status: Option<&ReviewStatusDto>) -> Vec<Span<'static>> {
     let Some(s) = status else {
@@ -217,7 +217,7 @@ pub fn review_status_spans(status: Option<&ReviewStatusDto>) -> Vec<Span<'static
     }];
     if s.comments > 0 {
         spans.push(Span::raw(", "));
-        spans.push(Span::raw(format!("✎ {}", s.comments)).blue());
+        spans.push(Span::raw(format!("✎ {}", s.comments)).cyan());
     }
     spans
 }
@@ -228,6 +228,181 @@ pub fn review_status_text(status: Option<&ReviewStatusDto>) -> String {
         .iter()
         .map(|s| s.content.as_ref())
         .collect()
+}
+
+/// Whether the pull request has failing CI checks.
+pub fn is_ci_failing(ci: Option<&CiStatusDto>) -> bool {
+    ci.is_some_and(|c| c.state.as_deref() == Some("failure"))
+}
+
+/// Whether the pull request has merge conflicts against its base branch.
+pub fn is_conflicting(mergeable: &str) -> bool {
+    mergeable == "conflicting"
+}
+
+/// Compact `checks` column spans: red `conflict` badge and/or CI status (`✘ CI`, `● CI`,
+/// `✔ CI`, or dim `–`).
+pub fn checks_spans(mergeable: &str, ci: Option<&CiStatusDto>) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let conflict = is_conflicting(mergeable);
+    if conflict {
+        spans.push("conflict".red().bold());
+    }
+    let ci_span = match ci.and_then(|c| c.state.as_deref()) {
+        Some("failure") => Some("✘ CI".red()),
+        Some("pending") => Some("● CI".yellow()),
+        Some("success") => Some("✔ CI".green()),
+        _ => None,
+    };
+    if let Some(s) = ci_span {
+        if conflict {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(s);
+    } else if !conflict {
+        spans.push("–".dark_gray());
+    }
+    spans
+}
+
+/// Plain text for `/` filtering across conflict state, CI state, and failing check names.
+pub fn checks_text(mergeable: &str, ci: Option<&CiStatusDto>) -> String {
+    let mut parts = Vec::new();
+    if is_conflicting(mergeable) {
+        parts.push("conflict".to_string());
+    }
+    if let Some(c) = ci {
+        match c.state.as_deref() {
+            Some("failure") => {
+                parts.push("ci fail".to_string());
+                for f in &c.failed {
+                    parts.push(f.name.clone());
+                }
+            }
+            Some("pending") => parts.push("ci pending".to_string()),
+            Some("success") => parts.push("ci pass".to_string()),
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
+/// Builds the PR inspection dialog showing merge conflicts, failing CI checks, review
+/// verdicts, and board status before opening in the browser.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_pr_dialog(
+    repo: &str,
+    number: u64,
+    title: &str,
+    author: &str,
+    head_ref: &str,
+    base_ref: &str,
+    is_draft: bool,
+    updated_at: &str,
+    wall: jiff::Timestamp,
+    mergeable: &str,
+    ci: Option<&CiStatusDto>,
+    review_status: Option<&ReviewStatusDto>,
+    board_status: Option<&BoardStatusDto>,
+    url: &str,
+) -> crate::widgets::ConfirmDialog {
+    let branch = if base_ref.is_empty() {
+        head_ref.to_string()
+    } else {
+        format!("{head_ref} -> {base_ref}")
+    };
+    let draft_tag = if is_draft { " [draft]" } else { "" };
+    let mut lines = vec![
+        format!("title   {title}{draft_tag}"),
+        format!("branch  {branch}"),
+        format!("author  {author} · updated {}", age(updated_at, wall)),
+        String::new(),
+    ];
+    let merge_line = match mergeable {
+        "conflicting" => {
+            let base = if base_ref.is_empty() {
+                "base branch"
+            } else {
+                base_ref
+            };
+            format!("✘ Merge conflicts against {base} — resolve before merging")
+        }
+        "mergeable" => "✔ No merge conflicts".to_string(),
+        _ => "● Mergeability unknown".to_string(),
+    };
+    lines.push(merge_line);
+    match ci {
+        Some(c) => match c.state.as_deref() {
+            Some("failure") => {
+                lines.push(format!(
+                    "✘ CI failing ({} of {} checks failed):",
+                    c.failed.len(),
+                    c.total
+                ));
+                for f in &c.failed {
+                    let detail = if f.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", f.detail)
+                    };
+                    lines.push(format!("    ✘ {}{detail}", f.name));
+                }
+            }
+            Some("pending") => lines.push(format!(
+                "● CI running ({} of {} checks pending)",
+                c.pending, c.total
+            )),
+            Some("success") => lines.push(format!("✔ CI passing ({} checks)", c.total)),
+            _ => lines.push(format!("– CI neutral ({} checks)", c.total)),
+        },
+        None => lines.push("– No CI checks".to_string()),
+    }
+    match review_status {
+        Some(rs) => {
+            let mut line = match rs.status.as_str() {
+                "changes_requested" => {
+                    if rs.changes_requested_by.is_empty() {
+                        "✘ Changes requested".to_string()
+                    } else {
+                        format!(
+                            "✘ Changes requested by {}",
+                            rs.changes_requested_by.join(", ")
+                        )
+                    }
+                }
+                "pending" => {
+                    if rs.pending_from.is_empty() {
+                        "● Reviews pending".to_string()
+                    } else {
+                        format!("● Waiting on review from {}", rs.pending_from.join(", "))
+                    }
+                }
+                "approved" => {
+                    if rs.approved_by.is_empty() {
+                        "✔ Approved".to_string()
+                    } else {
+                        format!("✔ Approved by {}", rs.approved_by.join(", "))
+                    }
+                }
+                _ => "– No reviews yet".to_string(),
+            };
+            if rs.comments > 0 {
+                use std::fmt::Write as _;
+                let s = if rs.comments == 1 { "" } else { "s" };
+                let _ = write!(line, " ({} comment{s})", rs.comments);
+            }
+            lines.push(line);
+        }
+        None => lines.push("– Review status unknown".to_string()),
+    }
+    if let Some(b) = board_status {
+        lines.push(format!("board   {}: {}", b.project, b.name));
+    }
+    lines.push(format!("url     {url}"));
+    crate::widgets::ConfirmDialog::new(format!("{repo}#{number}"), lines)
+        .with_marks()
+        .with_key('o', "open in browser")
+        .with_esc("close")
 }
 
 #[cfg(test)]

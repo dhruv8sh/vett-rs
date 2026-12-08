@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
+use futures::stream::BoxStream;
 use jiff::SignedDuration;
 use serde_json::json;
 
@@ -34,7 +35,7 @@ use crate::selection::{Origin, SelectionRequest, WorkKind};
 use crate::services::boards::{BoardPrefs, Boards};
 use crate::services::costs::CostService;
 use crate::services::events::EventLog;
-use crate::services::forge_query::{Listing, RepoWarning};
+use crate::services::forge_query::{Listing, RepoBatch, RepoWarning};
 use crate::services::selection::{Prepared, SelectionService};
 use crate::services::settings::SettingsService;
 use crate::settings::{AgentClass, ProfileOverride, Scope, Source};
@@ -290,16 +291,71 @@ impl ReviewService {
         &self,
         project: Option<ProjectId>,
     ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
-        let projects = if let Some(id) = project {
-            vec![self.project(id).await?]
-        } else {
-            let mut all = self.projects.list_projects().await?;
-            all.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut seen = HashSet::new();
-            all.retain(|p| seen.insert(p.repo.clone()));
-            all
+        let projects = project.map(|id| vec![id]);
+        self.requests_page(projects.as_deref(), None, 0).await
+    }
+
+    async fn request_projects(&self, filter: Option<&[ProjectId]>) -> CoreResult<Vec<Project>> {
+        let mut projects = match filter {
+            Some(ids) => {
+                let mut out = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let p = self.project(id).await?;
+                    if p.repo.is_some() {
+                        out.push(p);
+                    }
+                }
+                out
+            }
+            None => self.projects.list_projects().await?,
         };
-        let results = join_all(projects.iter().map(|p| self.forge.review_requests(&p.repo))).await;
+        projects.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut seen = HashSet::new();
+        projects.retain(|p| p.repo.as_ref().is_some_and(|r| seen.insert(r.clone())));
+        Ok(projects)
+    }
+
+    /// Review requests across `projects` (or all projects when `None`), skipping `offset` and
+    /// keeping at most `limit` overall. Without a `limit`, every request each repository
+    /// returns is kept (as [`Forge::review_requests`] fetches them).
+    pub async fn requests_page(
+        &self,
+        projects: Option<&[ProjectId]>,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
+        self.requests_page_inner(projects, limit, offset, true)
+            .await
+    }
+
+    /// Lightweight review requests without GitHub Projects board GraphQL lookups (for
+    /// background notification polling).
+    pub async fn requests_without_boards(
+        &self,
+        projects: Option<&[ProjectId]>,
+    ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
+        self.requests_page_inner(projects, None, 0, false).await
+    }
+
+    async fn requests_page_inner(
+        &self,
+        projects: Option<&[ProjectId]>,
+        limit: Option<u32>,
+        offset: u32,
+        annotate_boards: bool,
+    ) -> CoreResult<Listing<(Project, ReviewRequest)>> {
+        let projects = self.request_projects(projects).await?;
+        let results = join_all(projects.iter().map(|p| {
+            let repo = p.repo.as_ref().expect("filtered to projects with a repo");
+            match limit {
+                Some(limit) => self
+                    .forge
+                    .review_requests_limited(repo, limit.saturating_add(offset))
+                    .boxed(),
+                None => self.forge.review_requests(repo).boxed(),
+            }
+        }))
+        .await;
         let mut listing = Listing::empty();
         for (project, result) in projects.iter().zip(results) {
             match result {
@@ -307,22 +363,16 @@ impl ReviewService {
                     .items
                     .extend(requests.into_iter().map(|r| (project.clone(), r))),
                 Err(error) => listing.warnings.push(RepoWarning {
-                    repo: project.repo.clone(),
+                    repo: project
+                        .repo
+                        .clone()
+                        .expect("filtered to projects with a repo"),
                     error,
                     board: false,
                 }),
             }
         }
         let mut listing = listing.fail_if_all_failed(projects.len())?;
-        let warnings = self
-            .boards
-            .annotate(
-                &mut listing.items,
-                |(_, r)| (&r.repo, r.number),
-                |(_, r)| &mut r.board_status,
-            )
-            .await;
-        listing.warnings.extend(warnings);
         listing.items.sort_by(|(_, a), (_, b)| {
             (a.updated_at, &a.repo.to_string(), a.number).cmp(&(
                 b.updated_at,
@@ -330,7 +380,97 @@ impl ReviewService {
                 b.number,
             ))
         });
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
+        if skip > 0 {
+            if skip >= listing.items.len() {
+                listing.items.clear();
+            } else {
+                listing.items.drain(..skip);
+            }
+        }
+        listing.items.truncate(take);
+        if annotate_boards {
+            let warnings = self
+                .boards
+                .annotate(
+                    &mut listing.items,
+                    |(_, r)| (&r.repo, r.number),
+                    |(_, r)| &mut r.board_status,
+                )
+                .await;
+            listing.warnings.extend(warnings);
+        }
         Ok(listing)
+    }
+
+    /// Streams open review requests per repository in fast incremental waves (`20 -> 100 -> limit`),
+    /// emitting each repository as soon as it completes until every repository is complete.
+    pub async fn stream_requests(
+        &self,
+        projects: Option<&[ProjectId]>,
+        limit: u32,
+    ) -> CoreResult<BoxStream<'static, RepoBatch<(Project, ReviewRequest)>>> {
+        let projects = self.request_projects(projects).await?;
+        let max_limit = limit.max(1);
+        let forge = self.forge.clone();
+        let boards = self.boards.clone();
+        let board_cache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        Ok(super::forge_query::stream_in_waves(
+            projects,
+            max_limit,
+            move |project, cap| {
+                let forge = forge.clone();
+                let boards = boards.clone();
+                let board_cache = board_cache.clone();
+                let repo = project
+                    .repo
+                    .clone()
+                    .expect("filtered to projects with a repo");
+                let per_repo_limit = cap.saturating_add(1);
+                let take = cap as usize;
+                async move {
+                    match forge.review_requests_limited(&repo, per_repo_limit).await {
+                        Ok(mut requests) => {
+                            let more = requests.len() > take;
+                            requests.truncate(take);
+                            let mut items: Vec<(Project, ReviewRequest)> =
+                                requests.into_iter().map(|r| (project.clone(), r)).collect();
+                            let warnings = boards
+                                .annotate_cached(
+                                    &mut items,
+                                    &board_cache,
+                                    |(_, r)| (&r.repo, r.number),
+                                    |(_, r)| &mut r.board_status,
+                                )
+                                .await;
+                            (
+                                RepoBatch {
+                                    repo,
+                                    items,
+                                    warnings,
+                                    truncated: false,
+                                },
+                                more,
+                            )
+                        }
+                        Err(error) => (
+                            RepoBatch {
+                                repo: repo.clone(),
+                                items: Vec::new(),
+                                warnings: vec![RepoWarning {
+                                    repo,
+                                    error,
+                                    board: false,
+                                }],
+                                truncated: false,
+                            },
+                            false,
+                        ),
+                    }
+                }
+            },
+        ))
     }
 
     /// Queues a review of each PR (`NotFound` when it does not exist; it need not be awaiting
@@ -351,18 +491,20 @@ impl ReviewService {
         for (project_id, number) in start.items {
             if let Entry::Vacant(slot) = cache.entry(project_id) {
                 let project = self.project(project_id).await?;
-                let requests = self.forge.review_requests(&project.repo).await?;
+                let repo = project.require_repo()?.clone();
+                let requests = self.forge.review_requests(&repo).await?;
                 slot.insert((project, requests));
             }
             let (project, requests) = &cache[&project_id];
+            let repo = project.require_repo()?;
             let request = match requests.iter().find(|r| r.number == number) {
                 Some(request) => request.clone(),
                 // Not (or no longer) awaiting your review, e.g. already reviewed.
-                None => match self.forge.pull_info(&project.repo, number).await {
+                None => match self.forge.pull_info(repo, number).await {
                     Ok(request) => request,
                     Err(e) if e.kind == PortErrorKind::NotFound => {
                         return Err(CoreError::NotFound {
-                            what: format!("pull request #{number} in {}", project.repo),
+                            what: format!("pull request #{number} in {repo}"),
                         });
                     }
                     Err(e) => return Err(e.into()),
@@ -1366,6 +1508,20 @@ impl ReviewService {
     /// Newest first; every state when `states` is empty.
     pub async fn list(&self, states: &[ReviewState], limit: u32) -> CoreResult<Vec<ReviewRun>> {
         Ok(self.store.list_reviews(states, limit).await?)
+    }
+
+    /// Paginated review runs, newest first.
+    pub async fn list_page(
+        &self,
+        states: &[ReviewState],
+        project: Option<ProjectId>,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<Vec<ReviewRun>> {
+        Ok(self
+            .store
+            .list_reviews_page(states, project, limit, offset)
+            .await?)
     }
 
     /// A full review id, or a unique prefix or suffix (at least four characters) of the

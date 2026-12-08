@@ -140,15 +140,14 @@ fn build_target(
     if req.local {
         return Ok(BuildTarget::Local);
     }
-    let name = match (&req.remote, project) {
-        (Some(name), _) => Some(name.clone()),
-        (None, Some(p)) => s
-            .config
-            .read()
-            .ok()
-            .and_then(|c| c.default_remote(Some(&p.repo.to_string()))),
-        (None, None) => None,
-    };
+    let name =
+        match (&req.remote, project) {
+            (Some(name), _) => Some(name.clone()),
+            (None, Some(p)) => s.config.read().ok().and_then(|c| {
+                c.default_remote(p.repo.as_ref().map(ToString::to_string).as_deref())
+            }),
+            (None, None) => None,
+        };
     match name {
         None => Ok(BuildTarget::Local),
         Some(name) => BuildTarget::parse(&format!("remote:{name}"))

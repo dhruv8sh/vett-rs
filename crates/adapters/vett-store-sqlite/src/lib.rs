@@ -336,11 +336,16 @@ fn raw_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProject> {
 
 impl RawProject {
     fn into_project(self) -> Result<Project, PortError> {
+        let repo = if self.owner.is_empty() && self.repo.is_empty() {
+            None
+        } else {
+            Some(RepoSlug::new(self.owner, self.repo))
+        };
         Ok(Project {
             id: self.id.parse::<ProjectId>().map_err(corrupt)?,
             name: self.name,
             root: PathBuf::from(self.root),
-            repo: RepoSlug::new(self.owner, self.repo),
+            repo,
             default_branch: self.default_branch,
             registered_at: self.registered_at.parse::<Timestamp>().map_err(corrupt)?,
         })
@@ -355,6 +360,10 @@ impl Store for SqliteStore {
             let root = p.root.to_str().ok_or_else(|| {
                 PortError::new(PortErrorKind::Invalid, "project path is not valid UTF-8")
             })?;
+            let (owner, repo_name) = match &p.repo {
+                Some(r) => (r.owner.as_str(), r.name.as_str()),
+                None => ("", ""),
+            };
             c.execute(
                 &format!(
                     "INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
@@ -363,8 +372,8 @@ impl Store for SqliteStore {
                     p.id.to_string(),
                     p.name,
                     root,
-                    p.repo.owner,
-                    p.repo.name,
+                    owner,
+                    repo_name,
                     p.default_branch,
                     p.registered_at.to_string()
                 ],
@@ -1115,22 +1124,43 @@ impl ReviewStore for SqliteStore {
         states: &[ReviewState],
         limit: u32,
     ) -> Result<Vec<ReviewRun>, PortError> {
-        let states: Vec<&'static str> = states.iter().map(|s| s.as_str()).collect();
+        self.list_reviews_page(states, None, limit, 0).await
+    }
+
+    async fn list_reviews_page(
+        &self,
+        states: &[ReviewState],
+        project: Option<ProjectId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        let states: Vec<String> = states.iter().map(|s| s.as_str().to_string()).collect();
+        let project = project.map(|p| p.to_string());
         self.call(move |c| {
-            let filter = if states.is_empty() {
+            let mut clauses = Vec::new();
+            let mut bound: Vec<String> = Vec::new();
+            if !states.is_empty() {
+                let marks = vec!["?"; states.len()].join(", ");
+                clauses.push(format!("state IN ({marks})"));
+                bound.extend(states);
+            }
+            if let Some(pid) = project {
+                clauses.push("project_id = ?".to_string());
+                bound.push(pid);
+            }
+            let filter = if clauses.is_empty() {
                 String::new()
             } else {
-                let marks = vec!["?"; states.len()].join(", ");
-                format!("WHERE state IN ({marks})")
+                format!("WHERE {}", clauses.join(" AND "))
             };
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {REVIEW_COLUMNS} FROM reviews {filter} \
-                     ORDER BY queued_at DESC, id DESC LIMIT {limit}"
+                     ORDER BY queued_at DESC, id DESC LIMIT {limit} OFFSET {offset}"
                 ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(states.iter()), review_row)
+                .query_map(rusqlite::params_from_iter(bound.iter()), review_row)
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
                 .collect()

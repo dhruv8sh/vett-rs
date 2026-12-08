@@ -8,8 +8,8 @@ use crate::msg::Resource;
 
 /// Refetch local daemon data at least this often.
 pub const LOCAL_INTERVAL: Duration = Duration::from_secs(10);
-/// Refetch GitHub-backed data at least this often while it is on screen.
-pub const FORGE_INTERVAL: Duration = Duration::from_secs(30);
+/// Refetch GitHub-backed data periodically while it is on screen (events and `r` refetch sooner).
+pub const FORGE_INTERVAL: Duration = Duration::from_secs(90);
 /// Coalesce bursts of events: a dirty resource waits this long after its last request.
 const LOCAL_GAP: Duration = Duration::from_secs(1);
 const FORGE_GAP: Duration = Duration::from_secs(5);
@@ -89,9 +89,22 @@ impl Refresh {
         self.dirty.insert(r);
     }
 
+    /// Forces `r` due immediately on the next check (e.g. when focused repos change).
+    pub fn invalidate(&mut self, r: Resource) {
+        self.requested_at.remove(&r);
+        self.dirty.insert(r);
+    }
+
     /// A fetch of `r` finished (either way).
     pub fn done(&mut self, r: Resource) {
         self.inflight.remove(&r);
+    }
+
+    /// Records completion at `now` so a slow multi-wave fetch is not immediately
+    /// considered due again by `FORGE_INTERVAL` or `FORGE_GAP`.
+    pub fn done_at(&mut self, r: Resource, now: Instant) {
+        self.inflight.remove(&r);
+        self.requested_at.insert(r, now);
     }
 
     pub fn is_inflight(&self, r: Resource) -> bool {

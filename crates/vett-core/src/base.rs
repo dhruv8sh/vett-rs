@@ -207,6 +207,8 @@ mod tests {
             updated_at: ts(),
             board_status: None,
             reviews: crate::forge::PrReviews::default(),
+            mergeable: crate::forge::MergeState::Unknown,
+            ci_status: None,
         }
     }
 

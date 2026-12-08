@@ -29,6 +29,7 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("j/k ↑/↓", "move"),
     ("g/G", "first / last"),
     ("r", "refresh this view"),
+    ("F", "focus repos for this session (empty = all)"),
     ("?", "this help"),
     ("q, ctrl-c", "quit"),
 ];
@@ -52,12 +53,31 @@ pub const MOUSE_KEYS: &[(&str, &str)] = &[
 pub fn draw(app: &App, frame: &mut Frame) {
     // Under a modal nothing but the modal is hovered.
     app.hits.reset(app.pointer.filter(|_| app.modal.is_none()));
-    let [tabs, body, status] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
+    let (tabs, body, status) = if app.is_focused() {
+        let [focus_bar, tabs, body, status] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        let labels = app.focused_labels().join(", ");
+        let line = Line::from(vec![
+            Span::from(" Focus: ").cyan().bold(),
+            Span::from(labels).bold(),
+            Span::from("  (F to change)").dim(),
+        ]);
+        frame.render_widget(Paragraph::new(line), focus_bar);
+        (tabs, body, status)
+    } else {
+        let [tabs, body, status] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        (tabs, body, status)
+    };
     let titles: Vec<String> = ViewId::ALL
         .iter()
         .enumerate()
@@ -87,7 +107,9 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Confirm { dialog, .. }) => Some(dialog.render(frame)),
         Some(Modal::Picker { picker, .. }) => Some(picker.render(frame)),
         Some(Modal::Notice(notice)) => Some(notice.render(frame)),
-        Some(Modal::LabelPicker { picker, .. }) => Some(picker.render(frame)),
+        Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
+            Some(picker.render(frame))
+        }
         Some(Modal::Launch(form)) => Some(crate::views::launch::render(form, frame)),
         Some(Modal::ReviewStart(form)) => Some(crate::views::review_start::render(form, frame)),
         Some(Modal::NewTask(form)) => Some(crate::views::new_task::render(form, frame, app.now)),
@@ -118,7 +140,12 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
     {
         right.push(Span::from("☕ ").yellow());
     }
-    right.extend([conn, Span::from("  ? help ").dim()]);
+    let focus_hint = if app.is_focused() {
+        Span::from(format!("  [F] focus ({})", app.focused_projects.len())).cyan()
+    } else {
+        Span::from("  [F] focus").dim()
+    };
+    right.extend([conn, focus_hint, Span::from("  ? help ").dim()]);
     let right_w: usize = right.iter().map(Span::width).sum();
     let room = usize::from(width).saturating_sub(right_w + 1);
     let left = match &app.status {

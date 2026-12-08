@@ -461,8 +461,9 @@ async fn current_scope_in_repo_without_github_remote_is_not_found() {
         Some(json!({ "path": "/src/local" })),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"]["code"], "invalid");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "local");
+    assert_eq!(body["repo"], "");
 }
 
 #[tokio::test]
@@ -2062,6 +2063,7 @@ async fn client_review_methods_work_against_the_daemon() {
             state: Some("drafted".into()),
             limit: 10,
             project: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4013,4 +4015,204 @@ async fn pruning_removes_idle_worktrees_and_reports_the_rest() {
         2,
         "main and the busy task"
     );
+}
+
+#[tokio::test]
+async fn local_repo_without_origin_registers_and_uses_offline_endpoints() {
+    let h = harness();
+    h.vcs
+        .add_repo("/src/local-init", repo_info("/src/local-init", None));
+    let (status, project) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({ "path": "/src/local-init" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    assert_eq!(project["repo"], "");
+    assert_eq!(project["name"], "local-init");
+
+    // Non-PR endpoints work with local-only project registered.
+    let (status, prs) = call(&h.app, "GET", "/v1/forge/prs", None).await;
+    assert_eq!(status, StatusCode::OK, "{prs}");
+    assert_eq!(prs["items"].as_array().unwrap().len(), 0);
+
+    let (status, costs) = call(&h.app, "GET", "/v1/costs/summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{costs}");
+}
+
+#[tokio::test]
+async fn forge_prs_and_reviews_support_projects_limit_offset_and_streaming() {
+    let h = harness();
+    let p_w = h.register("/src/widget", "acme/widget").await;
+    let p_g = h.register("/src/gadget", "acme/gadget").await;
+    let p_m = h.register("/src/extra", "acme/extra").await;
+
+    let mut pr1 = pr(
+        "acme/widget",
+        1,
+        "octocat",
+        ItemState::Open,
+        "2026-11-20T00:00:00Z",
+    );
+    pr1.mergeable = vett_core::forge::MergeState::Conflicting;
+    h.forge.add_pr(pr1);
+    h.forge.add_pr(pr(
+        "acme/widget",
+        2,
+        "octocat",
+        ItemState::Open,
+        "2026-11-21T00:00:00Z",
+    ));
+    h.forge.add_pr(pr(
+        "acme/gadget",
+        3,
+        "octocat",
+        ItemState::Open,
+        "2026-11-22T00:00:00Z",
+    ));
+    h.forge.add_pr(pr(
+        "acme/extra",
+        4,
+        "octocat",
+        ItemState::Open,
+        "2026-11-23T00:00:00Z",
+    ));
+
+    // Pagination + multi-project filter (`projects=widget,gadget`, limit=2, offset=1).
+    let ids = format!(
+        "{},{}",
+        p_w["id"].as_str().unwrap(),
+        p_g["id"].as_str().unwrap()
+    );
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/forge/prs?projects={ids}&limit=2&offset=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{page}");
+    assert_eq!(items[0]["number"], 2);
+    assert_eq!(items[1]["number"], 1);
+    assert_eq!(items[1]["mergeable"], "conflicting");
+
+    // SSE stream emits Batch frames per repo and finishes with Done.
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/forge/prs/stream?projects={ids}&limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let sse_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("acme/widget"), "{sse_text}");
+    assert!(sse_text.contains("acme/gadget"), "{sse_text}");
+    assert!(!sse_text.contains("acme/extra"), "{sse_text}");
+    // Every repository sent all it has (3 items over limit 2 is the client's to trim), so
+    // nothing more is left to fetch.
+    assert!(sse_text.contains("\"has_more\":false"), "{sse_text}");
+    let _ = p_m;
+}
+
+#[tokio::test]
+async fn review_requests_stream_filters_focused_projects() {
+    let h = harness();
+    let p_w = h.register("/src/widget", "acme/widget").await;
+    let _p_m = h.register("/src/extra", "acme/extra").await;
+
+    h.forge
+        .add_review_request(review_request("acme/widget", 10, "2026-11-20T00:00:00Z"));
+    h.forge
+        .add_review_request(review_request("acme/extra", 11, "2026-11-21T00:00:00Z"));
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/reviews/requests/stream?projects={}&limit=5",
+                    p_w["id"].as_str().unwrap()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let req_sse = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(req_sse.contains("acme/widget"), "{req_sse}");
+    assert!(!req_sse.contains("acme/extra"), "{req_sse}");
+    assert!(req_sse.contains("\"has_more\":false"), "{req_sse}");
+}
+
+async fn requests_stream_text(h: &Harness, query: &str) -> String {
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/reviews/requests/stream?{query}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_requests_stream_has_more_only_when_a_repo_was_cut_off() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    for n in 1..=21_u64 {
+        h.forge.add_review_request(review_request(
+            "acme/widget",
+            n,
+            &format!("2026-11-20T00:{n:02}:00Z"),
+        ));
+    }
+    // Wave 1 sends 20, wave 2 resends all 21: 41 items sent, yet nothing is missing.
+    let all = requests_stream_text(&h, "limit=30").await;
+    assert!(all.contains("\"has_more\":false"), "{all}");
+    // 21 requests over a limit of 20: the repository is truncated.
+    let cut = requests_stream_text(&h, "limit=20").await;
+    assert!(cut.contains("\"has_more\":true"), "{cut}");
 }

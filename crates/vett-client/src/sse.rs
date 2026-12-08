@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use hyper::body::Frame;
+use serde::de::DeserializeOwned;
 use vett_api::EventDto;
 use vett_api::routes::SHUTDOWN_EVENT;
 
@@ -57,6 +58,44 @@ pub(crate) fn blocks(frames: Frames) -> Blocks {
                         }
                     }
                     Some(Err(_)) | None => return None,
+                }
+            }
+        },
+    ))
+}
+
+/// Parses SSE blocks into typed JSON payloads `T`, ignoring comment-only/keepalive frames.
+pub(crate) fn json_blocks<T: DeserializeOwned + Send + 'static>(
+    frames: Frames,
+) -> Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>> {
+    Box::pin(futures::stream::unfold(
+        (frames, Vec::<u8>::new()),
+        |(mut frames, mut buf)| async move {
+            loop {
+                if let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+                    let block: Vec<u8> = buf.drain(..end + 2).collect();
+                    let text = String::from_utf8_lossy(&block);
+                    let data: Vec<&str> = field(&text, "data").collect();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let item = serde_json::from_str::<T>(&data.join("\n"))
+                        .map_err(|e| ClientError::Protocol(format!("bad stream frame: {e}")));
+                    return Some((item, (frames, buf)));
+                }
+                match frames.next().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            buf.extend_from_slice(&data);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        return Some((
+                            Err(ClientError::Protocol(format!("stream read error: {e}"))),
+                            (frames, buf),
+                        ));
+                    }
+                    None => return None,
                 }
             }
         },

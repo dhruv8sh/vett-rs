@@ -53,25 +53,15 @@ impl ProjectService {
         if let Some(found) = existing.iter().find(|p| p.root == info.root) {
             return Ok(found.clone());
         }
-        let Some(repo) = info.repo else {
-            return Err(CoreError::Invalid {
-                message: format!(
-                    "{} has no remote that vett recognises as a GitHub repository",
-                    info.root.display()
-                ),
-                hint: Some(
-                    "`git remote -v` lists the remotes; vett needs `origin` (or a single other \
-                     remote) pointing at github.com. Add one with \
-                     `git remote add origin git@github.com:OWNER/REPO.git`"
-                        .to_string(),
-                ),
-            });
+        let name = match &info.repo {
+            Some(repo) => unique_name(repo, &existing),
+            None => unique_local_name(&info.root, &existing),
         };
         let project = Project {
             id: ProjectId(self.ids.new_uuid()),
-            name: unique_name(&repo, &existing),
+            name,
             root: info.root,
-            repo,
+            repo: info.repo,
             default_branch: info.default_branch,
             registered_at: self.clock.now(),
         };
@@ -82,7 +72,7 @@ impl ProjectService {
                 project: Some(project.id),
                 payload: json!({
                     "name": project.name,
-                    "repo": project.repo.to_string(),
+                    "repo": project.repo.as_ref().map_or_else(String::new, ToString::to_string),
                     "root": project.root.display().to_string(),
                 }),
             })
@@ -140,8 +130,23 @@ fn unique_name(repo: &RepoSlug, existing: &[Project]) -> String {
         return repo.name.clone();
     }
     let base = format!("{}-{}", repo.owner, repo.name);
-    if !taken(&base) {
-        return base;
+    dedup_name(&base, existing)
+}
+
+/// Directory basename for local-only repos without a GitHub remote (`my-app`, `my-app-2`, ...).
+fn unique_local_name(root: &Path, existing: &[Project]) -> String {
+    let base = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project");
+    dedup_name(base, existing)
+}
+
+fn dedup_name(base: &str, existing: &[Project]) -> String {
+    let taken = |name: &str| existing.iter().any(|p| p.name == name);
+    if !taken(base) {
+        return base.to_string();
     }
     let mut n = 2;
     loop {

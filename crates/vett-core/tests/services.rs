@@ -167,7 +167,7 @@ async fn register_creates_project_and_emits_event() {
     let p = w.with_repo("/src/widget", "acme/widget").await;
     assert_eq!(p.name, "widget");
     assert_eq!(p.root, PathBuf::from("/src/widget"));
-    assert_eq!(p.repo.to_string(), "acme/widget");
+    assert_eq!(p.repo.as_ref().unwrap().to_string(), "acme/widget");
 
     let published = w.publisher.events();
     assert_eq!(published.len(), 1);
@@ -208,21 +208,23 @@ async fn register_from_worktree_reuses_project() {
 }
 
 #[tokio::test]
-async fn register_without_github_remote_is_invalid_with_hint() {
+async fn register_without_github_remote_succeeds_as_local_project() {
     let w = World::new();
     w.vcs.add_repo("/src/local", repo_info("/src/local", None));
-    match w
-        .projects
-        .register(Path::new("/src/local"))
+    let p = w.projects.register(Path::new("/src/local")).await.unwrap();
+    assert_eq!(p.name, "local");
+    assert_eq!(p.repo, None);
+    assert_eq!(p.default_branch, "main");
+    // Forge queries skip local-only projects cleanly.
+    let prs = w
+        .forge_query()
+        .list_prs(Scope::All, open(30))
         .await
-        .unwrap_err()
-    {
-        CoreError::Invalid { message, hint } => {
-            assert!(message.contains("GitHub repository"), "{message}");
-            assert!(hint.unwrap().contains("git remote add origin"));
-        }
-        other => panic!("unexpected {other:?}"),
-    }
+        .unwrap();
+    assert_eq!(prs.items.len(), 0);
+    assert_eq!(prs.warnings.len(), 0);
+    // Explicit forge operations fail with a clear hint.
+    assert!(matches!(p.require_repo(), Err(CoreError::Invalid { .. })));
 }
 
 #[tokio::test]
@@ -962,4 +964,58 @@ async fn prune_reports_failures_and_continues() {
         .unwrap();
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert_eq!(report.removed.len(), 3, "{report:?}");
+}
+
+#[tokio::test]
+async fn stream_prs_iterates_in_waves_until_done() {
+    use futures::StreamExt;
+
+    let w = World::new();
+    w.vcs
+        .add_repo("/src/big", repo_info("/src/big", Some("acme/big")));
+    w.projects.register(Path::new("/src/big")).await.unwrap();
+    w.vcs
+        .add_repo("/src/small", repo_info("/src/small", Some("acme/small")));
+    w.projects.register(Path::new("/src/small")).await.unwrap();
+    for n in 1..=25_u64 {
+        w.forge.add_pr(pr(
+            "acme/big",
+            n,
+            "octocat",
+            vett_core::forge::ItemState::Open,
+            &format!("2026-04-01T00:{n:02}:00Z"),
+        ));
+    }
+    w.forge.add_pr(pr(
+        "acme/small",
+        1,
+        "octocat",
+        vett_core::forge::ItemState::Open,
+        "2026-04-01T01:00:00Z",
+    ));
+
+    let batches: Vec<_> = w
+        .forge_query()
+        .stream_prs(Scope::All, open(100))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    // `acme/small` finishes in Wave 1 (1 batch), while `acme/big` emits Wave 1 (20) then Wave 2 (25).
+    let small_batches: Vec<_> = batches
+        .iter()
+        .filter(|b| b.repo.to_string() == "acme/small")
+        .collect();
+    let big_batches: Vec<_> = batches
+        .iter()
+        .filter(|b| b.repo.to_string() == "acme/big")
+        .collect();
+    assert_eq!(small_batches.len(), 1);
+    assert_eq!(small_batches[0].items.len(), 1);
+    assert_eq!(big_batches.len(), 2);
+    assert_eq!(big_batches[0].items.len(), 20);
+    assert!(!big_batches[0].truncated);
+    assert_eq!(big_batches[1].items.len(), 25);
+    assert!(!big_batches[1].truncated);
 }

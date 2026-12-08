@@ -90,7 +90,7 @@ pub async fn pr_draft(
         .await?;
     Ok(Json(PrDraftDto {
         task: one(&s, &plan.task).await?,
-        repo: plan.project.repo.to_string(),
+        repo: plan.project.require_repo()?.to_string(),
         head: plan.task.branch.clone(),
         base: plan.base,
         ahead: plan.ahead,
@@ -139,7 +139,7 @@ pub async fn create_pr(
         .unwrap_or(false);
     Ok(Json(PrCreatedDto {
         task: one(&s, &created.task).await?,
-        repo: created.project.repo.to_string(),
+        repo: created.project.require_repo()?.to_string(),
         number: created.created.number,
         url: created.created.url,
         base: created.base,
@@ -193,9 +193,8 @@ pub async fn issue_draft(
     if description.is_some() && (req.title.is_none() || req.body.is_none()) {
         s.costs.gate(Some(project.id), req.force_over_cap).await?;
     }
-    let reference = source
-        .clone()
-        .unwrap_or_else(|| format!("issue:{}", project.repo));
+    let repo = project.require_repo()?.clone();
+    let reference = source.clone().unwrap_or_else(|| format!("issue:{repo}"));
     let writer = metered(&s, project.id, reference);
     let _busy = s.keep_awake.helper_call();
     let plan = s
@@ -216,7 +215,7 @@ pub async fn issue_draft(
     Ok(Json(IssueDraftDto {
         project: plan.project.name.clone(),
         project_id: plan.project.id.to_string(),
-        repo: plan.project.repo.to_string(),
+        repo: repo.to_string(),
         title: plan.draft.title,
         body: plan.draft.body,
         generated: plan.generated,
@@ -252,7 +251,7 @@ pub async fn create_issue(
     Ok(Json(IssueCreatedDto {
         project: project.name.clone(),
         project_id: project.id.to_string(),
-        repo: project.repo.to_string(),
+        repo: project.require_repo()?.to_string(),
         number: created.created.number,
         url: created.created.url,
         title: created.title,

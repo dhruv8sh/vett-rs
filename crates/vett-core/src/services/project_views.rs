@@ -86,7 +86,7 @@ impl ProjectViewsService {
         let repos: Vec<RepoSlug> = scope_projects(&*self.store, scope)
             .await?
             .into_iter()
-            .map(|p| p.repo)
+            .filter_map(|p| p.repo)
             .filter(|r| seen.insert(r.clone()))
             .collect();
         let results = join_all(repos.iter().map(|r| self.repo_views(r))).await;
@@ -220,7 +220,7 @@ impl ProjectViewsService {
     /// vett only touches repositories it was given.
     async fn check_registered(&self, repo: &RepoSlug) -> CoreResult<()> {
         let projects = self.store.list_projects().await?;
-        if projects.iter().any(|p| &p.repo == repo) {
+        if projects.iter().any(|p| p.repo.as_ref() == Some(repo)) {
             Ok(())
         } else {
             Err(CoreError::NotFound {

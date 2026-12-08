@@ -40,7 +40,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "s",
         "start reviews of the selected (or highlighted) requests",
     ),
-    ("enter", "open the draft of a drafted run"),
+    (
+        "enter",
+        "open the draft of a drafted run (or inspect a request)",
+    ),
+    (
+        "v",
+        "requests: inspect PR status (conflicts, CI checks, reviews)",
+    ),
     ("P", "post selected (or highlighted) drafted runs"),
     (
         "/ filter",
@@ -60,6 +67,9 @@ pub const KEYS: &[(&str, &str)] = &[
     ("m", "requests: set the PR's milestone (asks first)"),
     ("L", "requests: add / remove the PR's labels (asks first)"),
 ];
+
+pub const REQUESTS_PAGE_SIZE: u32 = 200;
+pub const RUNS_PAGE_SIZE: u32 = 100;
 pub const EDITOR_KEYS: &[(&str, &str)] = &[
     ("space", "include / exclude the comment"),
     ("e", "edit the comment in $EDITOR"),
@@ -92,7 +102,7 @@ pub enum Pane {
     Runs,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReviewsState {
     pub focus: Pane,
     /// Over the shown review requests ([`visible_requests`]); checks keyed by
@@ -124,6 +134,34 @@ pub struct ReviewsState {
     /// Failed runs too large for one agent whose question was shown this session (see
     /// [`prompt_too_large`]).
     pub too_large_shown: HashSet<String>,
+    /// Page limits increased by `M`.
+    pub requests_limit: u32,
+    pub runs_limit: u32,
+    pub runs_has_more: bool,
+}
+
+impl Default for ReviewsState {
+    fn default() -> Self {
+        Self {
+            focus: Pane::default(),
+            requests: ListSelection::default(),
+            runs: ListSelection::default(),
+            requests_filter: Filter::default(),
+            runs_filter: Filter::default(),
+            log_open: false,
+            log: None,
+            editor: None,
+            sessions: 0,
+            starting: false,
+            plan: None,
+            last_start: None,
+            bulk: None,
+            too_large_shown: HashSet::new(),
+            requests_limit: REQUESTS_PAGE_SIZE,
+            runs_limit: RUNS_PAGE_SIZE,
+            runs_has_more: false,
+        }
+    }
 }
 
 /// A bulk post in flight: what is posted, and the outcomes so far (in order).
@@ -266,8 +304,10 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
     let filter = &app.reviews.requests_filter;
     requests(&app.data)
         .iter()
+        .filter(|r| app.matches_project_id(&r.project_id) || app.matches_repo(&r.repo))
         .filter(|r| {
             let pr = format!("{}#{}", r.repo, r.number);
+            let checks = fmt::checks_text(&r.mergeable, r.ci_status.as_ref());
             let review = review_text(&app.data, r)
                 .map(|(t, _)| t)
                 .unwrap_or_default();
@@ -275,6 +315,7 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
                 pr.as_str(),
                 &r.title,
                 fmt::board_text(r.board_status.as_ref()),
+                &checks,
                 &r.author,
                 if r.is_draft { "draft" } else { "" },
                 &review,
@@ -291,6 +332,7 @@ pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
     let filter = &app.reviews.runs_filter;
     runs(&app.data)
         .iter()
+        .filter(|r| app.matches_project_id(&r.project_id))
         .filter(|r| {
             let pr = format!("{}#{}", r.repo, r.number);
             let guide = r.guide.as_ref().map_or("", |g| guide_name(&g.path));
@@ -386,8 +428,16 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         }
         KeyCode::Char('P') => confirm_bulk_post(app),
         KeyCode::Char('s') => start(app),
+        KeyCode::Char('v') if app.reviews.focus == Pane::Requests => {
+            inspect_request(app);
+            Vec::new()
+        }
         KeyCode::Enter => {
-            open_editor(app);
+            if app.reviews.focus == Pane::Requests && !has_drafted_run(app) {
+                inspect_request(app);
+            } else {
+                open_editor(app);
+            }
             Vec::new()
         }
         KeyCode::Char('c') => {
@@ -409,16 +459,18 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             }
             Vec::new()
         }
-        KeyCode::Char('o') => {
-            let url = match app.reviews.focus {
-                Pane::Requests => highlighted_request(app).map(|r| r.url.clone()),
-                Pane::Runs => highlighted_run(app).map(|r| r.url.clone()),
-            };
-            url.map(Effect::OpenUrl).into_iter().collect()
-        }
+        KeyCode::Char('o') => open_selected(app),
         _ => return None,
     };
     Some(effects)
+}
+
+fn open_selected(app: &App) -> Vec<Effect> {
+    let url = match app.reviews.focus {
+        Pane::Requests => highlighted_request(app).map(|r| r.url.clone()),
+        Pane::Runs => highlighted_run(app).map(|r| r.url.clone()),
+    };
+    url.map(Effect::OpenUrl).into_iter().collect()
 }
 
 /// `a`: checks every shown request, or drafted run, of the focused pane (or unchecks them).
@@ -669,6 +721,41 @@ pub fn choose_guide(app: &mut App, project: String, path: Option<String>) -> Vec
         Action::ContinueStart,
     );
     Vec::new()
+}
+
+fn has_drafted_run(app: &App) -> bool {
+    highlighted_request(app).is_some_and(|r| {
+        runs(&app.data).iter().any(|run| {
+            run.repo == r.repo
+                && run.number == r.number
+                && run.head_sha == r.head_sha
+                && run.state == "drafted"
+        })
+    })
+}
+
+fn inspect_request(app: &mut App) {
+    let Some(r) = highlighted_request(app).cloned() else {
+        app.info("no review request selected");
+        return;
+    };
+    let dialog = fmt::inspect_pr_dialog(
+        &r.repo,
+        r.number,
+        &r.title,
+        &r.author,
+        &r.head_ref,
+        &r.base_ref,
+        r.is_draft,
+        &r.updated_at,
+        app.wall,
+        &r.mergeable,
+        r.ci_status.as_ref(),
+        r.review_status.as_ref(),
+        r.board_status.as_ref(),
+        &r.url,
+    );
+    app.confirm(dialog, Action::OpenUrls(vec![r.url]));
 }
 
 fn open_editor(app: &mut App) {
@@ -2018,18 +2105,35 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
             let _ = write!(title, " · cannot list {}", repos.join(", "));
         }
     }
+    if app.prs.requested.streaming {
+        title.push_str(" · streaming…");
+    } else if app.prs.requested.has_more {
+        title.push_str(" · capped");
+    }
     title.push_str(&filter.suffix());
     title.push(' ');
     let rows = reqs
         .iter()
         .map(|r| {
             let (review_text, state) = review_text(&app.data, r).unwrap_or_default();
+            let failing = fmt::is_ci_failing(r.ci_status.as_ref());
+            let pr_cell = Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH)));
+            let title_cell = Cell::from(one_line(&r.title));
+            let (pr_cell, title_cell) = if failing {
+                (pr_cell.red(), title_cell.red())
+            } else {
+                (pr_cell, title_cell)
+            };
             TableRow::new(
                 request_key(r),
                 [
-                    Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH))),
-                    Cell::from(one_line(&r.title)),
+                    pr_cell,
+                    title_cell,
                     Cell::from(fmt::board_span(r.board_status.as_ref())),
+                    Cell::from(Line::from(fmt::checks_spans(
+                        &r.mergeable,
+                        r.ci_status.as_ref(),
+                    ))),
                     Cell::from(one_line(&r.author)),
                     Cell::from(fmt::age(&r.updated_at, app.wall)),
                     Cell::from(if r.is_draft { "draft" } else { "" }).dim(),
@@ -2040,11 +2144,14 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
         .collect();
     SelectableTable::new(
         title,
-        &["PR", "title", "status", "author", "age", "draft", "review"],
+        &[
+            "PR", "title", "status", "checks", "author", "age", "draft", "review",
+        ],
         vec![
             Constraint::Length(PR_WIDTH),
             Constraint::Fill(1),
             Constraint::Length(crate::views::milestones::STATUS_WIDTH),
+            Constraint::Length(crate::views::prs::CHECKS_WIDTH),
             Constraint::Length(14),
             Constraint::Length(5),
             Constraint::Length(5),
@@ -2056,18 +2163,20 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
     .checkboxes(&app.reviews.requests)
     .focused(app.reviews.focus == Pane::Requests)
     .record(&app.hits, PaneId::Requests, 0)
-    .empty(if app.data.review_requests.is_none() {
-        "loading… (asks GitHub)"
-    } else if filter.is_active() {
-        NO_MATCH
-    } else {
-        "no open PRs await your review"
-    })
+    .empty(
+        if app.data.review_requests.is_none() || app.prs.requested.streaming {
+            "loading… (asks GitHub)"
+        } else if filter.is_active() {
+            NO_MATCH
+        } else {
+            "no open PRs await your review"
+        },
+    )
     .render(frame, area);
 }
 
 /// The title or reason, after the run's queue priority when it is not `normal`.
-fn note_cell(r: &ReviewDto, note: &str) -> Cell<'static> {
+fn note_cell(r: &ReviewDto, note: &str, failing: bool) -> Cell<'static> {
     let mut spans = Vec::new();
     if r.priority != "normal" {
         let marker = super::tasks::priority_span(&r.priority);
@@ -2076,8 +2185,20 @@ fn note_cell(r: &ReviewDto, note: &str) -> Cell<'static> {
             marker.style,
         ));
     }
-    spans.push(Span::from(one_line(note)).dim());
+    let title = Span::from(one_line(note));
+    spans.push(if failing { title.red() } else { title.dim() });
     Cell::from(Line::from(spans))
+}
+
+fn is_run_ci_failing(data: &Data, repo: &str, number: u64) -> bool {
+    requests(data)
+        .iter()
+        .any(|r| r.repo == repo && r.number == number && fmt::is_ci_failing(r.ci_status.as_ref()))
+        || data.my_prs.as_ref().is_some_and(|prs| {
+            prs.items.iter().any(|p| {
+                p.repo == repo && p.number == number && fmt::is_ci_failing(p.ci_status.as_ref())
+            })
+        })
 }
 
 fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
@@ -2093,17 +2214,20 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
                 .or(r.started_at.as_deref())
                 .unwrap_or(&r.queued_at);
             let note = r.reason.as_deref().unwrap_or(&r.title);
+            let failing = is_run_ci_failing(&app.data, &r.repo, r.number);
+            let pr_cell = Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH)));
+            let pr_cell = if failing { pr_cell.red() } else { pr_cell };
             TableRow::new(
                 r.id.clone(),
                 [
                     Cell::from(r.short_id.as_str()),
-                    Cell::from(fmt::pr_label(&r.repo, r.number, usize::from(PR_WIDTH))),
+                    pr_cell,
                     state_cell(r),
                     Cell::from(r.effort.as_str()),
                     guide_cell(r.guide.as_ref()),
                     Cell::from(fmt::age(when, app.wall)),
                     Cell::from(r.cost_usd.map(|c| format!("${c:.2}")).unwrap_or_default()),
-                    note_cell(r, note),
+                    note_cell(r, note, failing),
                 ],
             )
             .checkable(is_postable(r))
@@ -2123,6 +2247,9 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
             bulk.results.len() + 1,
             bulk.items.len()
         );
+    }
+    if app.reviews.runs_has_more {
+        title.push_str(" · latest 100");
     }
     title.push_str(&filter.suffix());
     title.push(' ');

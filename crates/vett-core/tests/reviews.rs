@@ -1991,3 +1991,28 @@ async fn a_review_that_cannot_reread_its_context_after_a_restart_fails_visibly()
     assert_eq!(h.agent.started(), Vec::<ReviewSpec>::new());
     assert_eq!(h.vcs.worktree_paths(ROOT), Vec::<PathBuf>::new());
 }
+
+#[tokio::test]
+async fn requests_without_a_limit_keep_every_request_newest_included() {
+    let h = harness(1).await;
+    for n in 1..=120_u64 {
+        let minute = n % 60;
+        let hour = n / 60;
+        h.forge.add_review_request(review_request(
+            "acme/widget",
+            n,
+            &format!("2026-11-26T{hour:02}:{minute:02}:00Z"),
+        ));
+    }
+    // `requests` (behind `review requests`, `review start --pending` and notifications) has
+    // no overall cap: the newest request is not cut off.
+    let all = h.reviews.requests(None).await.unwrap();
+    assert_eq!(all.items.len(), 120);
+    assert_eq!(all.items.last().unwrap().1.number, 120, "oldest first");
+    let quiet = h.reviews.requests_without_boards(None).await.unwrap();
+    assert_eq!(quiet.items.len(), 120);
+
+    let page = h.reviews.requests_page(None, Some(50), 10).await.unwrap();
+    let numbers: Vec<u64> = page.items.iter().map(|(_, r)| r.number).collect();
+    assert_eq!(numbers, (11..=60).collect::<Vec<_>>());
+}

@@ -40,7 +40,7 @@ fn open_pr_args() {
             "--limit",
             "25",
             "--json",
-            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews",
+            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup",
             "--state",
             "open",
             "--author",
@@ -283,7 +283,7 @@ mod reviews {
                 "--limit",
                 "100",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews,mergeable,statusCheckRollup",
                 "--state",
                 "open",
                 "--search",
@@ -303,7 +303,7 @@ mod reviews {
                 "--repo",
                 "acme/widget",
                 "--json",
-                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews",
+                "number,title,author,url,baseRefName,headRefName,headRefOid,updatedAt,isDraft,milestone,labels,reviewRequests,reviews,mergeable,statusCheckRollup",
             ]
         );
         assert_eq!(
@@ -1388,5 +1388,66 @@ mod project_views {
             let args = project_snapshot_args("acme", true, 3, none);
             assert!(!args.iter().any(|a| a.starts_with("q=")), "{args:?}");
         }
+    }
+
+    #[test]
+    fn parses_mergeable_and_status_check_rollup() {
+        let json = r#"[
+            {
+                "number": 99,
+                "title": "Rebase needed",
+                "state": "OPEN",
+                "author": {"login": "alice"},
+                "url": "https://github.com/acme/widget/pull/99",
+                "baseRefName": "main",
+                "headRefName": "feat",
+                "isDraft": false,
+                "updatedAt": "2026-04-01T10:00:00Z",
+                "mergeable": "CONFLICTING",
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "clippy", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/1"},
+                    {"__typename": "CheckRun", "name": "fmt", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "build/deploy", "state": "PENDING", "targetUrl": "https://ci/2"}
+                ]
+            }
+        ]"#;
+        let prs = vett_forge_gh::parse::parse_prs(&slug("acme/widget"), json).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].mergeable, vett_core::forge::MergeState::Conflicting);
+        let ci = prs[0].ci_status.as_ref().expect("ci status parsed");
+        assert_eq!(ci.state, Some(vett_core::forge::CiConclusion::Failure));
+        assert_eq!(ci.failed.len(), 1);
+        assert_eq!(ci.failed[0].name, "clippy");
+        assert_eq!(ci.pending, 1);
+        assert_eq!(ci.total, 3);
+    }
+
+    #[test]
+    fn review_requests_args_respects_custom_limit() {
+        let args = vett_forge_gh::args::review_requests_args_with_limit(&repo(), 25);
+        let i = args.iter().position(|a| a == "--limit").unwrap();
+        assert_eq!(args[i + 1], "25");
+        // Not capped: the stream asks for one more than it keeps to see a repo was cut off.
+        let args = vett_forge_gh::args::review_requests_args_with_limit(&repo(), 201);
+        assert_eq!(args[i + 1], "201");
+    }
+
+    #[tokio::test]
+    async fn retries_transient_502_on_project_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("retried");
+        let gh = fake_gh(
+            dir.path(),
+            &format!(
+                "if [ ! -f '{m}' ]; then touch '{m}'; echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1; fi\ncat '{items}'",
+                m = marker.display(),
+                items = fixture("project_items.json").display(),
+            ),
+        );
+        let found = GhForge::new(gh)
+            .project_items(&repo(), &[41])
+            .await
+            .unwrap();
+        assert_eq!(found[&41].len(), 3);
     }
 }

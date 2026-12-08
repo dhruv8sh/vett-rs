@@ -22,6 +22,8 @@ pub async fn run(ctx: &Ctx, command: ProjectCommand) -> CmdResult {
                 .await?;
             if ctx.json {
                 output::print_json(&project);
+            } else if project.repo.is_empty() {
+                out!("Registered {} (local) at {}", project.name, project.root);
             } else {
                 out!(
                     "Registered {} ({}) at {}",
@@ -39,6 +41,8 @@ pub async fn run(ctx: &Ctx, command: ProjectCommand) -> CmdResult {
             let removed: ProjectDto = ctx.client.delete(&routes::project(&project)).await?;
             if ctx.json {
                 output::print_json(&removed);
+            } else if removed.repo.is_empty() {
+                out!("Removed {} (local)", removed.name);
             } else {
                 out!("Removed {} ({})", removed.name, removed.repo);
             }

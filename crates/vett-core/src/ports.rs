@@ -138,6 +138,16 @@ pub trait Forge: Send + Sync {
     /// Open pull requests in `repo` that request the current user's review (draft PRs
     /// included; `is_draft` tells them apart).
     async fn review_requests(&self, repo: &RepoSlug) -> Result<Vec<ReviewRequest>, PortError>;
+    /// Open pull requests in `repo` requesting the current user's review, at most `limit`.
+    async fn review_requests_limited(
+        &self,
+        repo: &RepoSlug,
+        limit: u32,
+    ) -> Result<Vec<ReviewRequest>, PortError> {
+        let mut items = self.review_requests(repo).await?;
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items)
+    }
     /// Metadata of one pull request, whether or not the current user was asked to review it.
     /// `NotFound` when it does not exist.
     async fn pull_info(&self, repo: &RepoSlug, number: u64) -> Result<ReviewRequest, PortError>;
@@ -448,6 +458,26 @@ pub trait ReviewStore: Send + Sync {
         states: &[ReviewState],
         limit: u32,
     ) -> Result<Vec<ReviewRun>, PortError>;
+    /// Paginated review listing, newest `queued_at` first (then id).
+    async fn list_reviews_page(
+        &self,
+        states: &[ReviewState],
+        project: Option<ProjectId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ReviewRun>, PortError> {
+        let mut all = self
+            .list_reviews(states, limit.saturating_add(offset).max(500))
+            .await?;
+        if let Some(pid) = project {
+            all.retain(|r| r.project == pid);
+        }
+        Ok(all
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
+    }
 }
 
 /// Asks an agent which branch a new task should start from.

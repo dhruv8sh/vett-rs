@@ -25,6 +25,7 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
         },
         mine,
         limit: args.limit,
+        ..Default::default()
     };
     let meta = matches!(args.what, ListWhat::Milestones | ListWhat::Labels);
     if args.project.is_some() && !meta {

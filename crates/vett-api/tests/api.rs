@@ -45,21 +45,14 @@ fn list_params_round_trip_through_a_query_string() {
         state: StateParam::Closed,
         mine: true,
         limit: 5,
+        offset: 10,
+        projects: Some("a,b".into()),
     };
     let qs = serde_urlencoded::to_string(&p).unwrap();
     assert_eq!(serde_urlencoded::from_str::<ListParams>(&qs).unwrap(), p);
 
     let defaults: ListParams = serde_urlencoded::from_str("").unwrap();
-    assert_eq!(
-        defaults,
-        ListParams {
-            scope: ScopeParam::All,
-            cwd: None,
-            state: StateParam::Open,
-            mine: false,
-            limit: 30
-        }
-    );
+    assert_eq!(defaults, ListParams::default());
 }
 
 #[test]
@@ -126,6 +119,7 @@ fn review_params_round_trip_and_default() {
         state: Some("queued,running".into()),
         limit: 7,
         project: Some("widget".into()),
+        ..Default::default()
     };
     let qs = serde_urlencoded::to_string(&p).unwrap();
     assert_eq!(

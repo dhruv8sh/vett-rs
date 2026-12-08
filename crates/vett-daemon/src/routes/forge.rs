@@ -1,16 +1,21 @@
+use std::convert::Infallible;
+
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use futures::Stream;
+use futures::StreamExt;
 use vett_api::{
     BoardViewsDto, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto, LabelDto,
     ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto, SetDraftReq,
-    SetMilestoneReq, StateParam, ViewItemsDto, ViewItemsParams,
+    SetMilestoneReq, StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
 };
 use vett_core::forge::{LabelEdit, ListQuery, StateFilter};
 use vett_core::project::{Project, RepoSlug};
 use vett_core::services::forge_query::Scope;
 
-use super::resolve_scope;
 use super::reviews::find_project;
+use super::{not_a_project, resolve_scope};
 use crate::convert;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
@@ -27,13 +32,82 @@ fn query(p: &ListParams) -> ListQuery {
     }
 }
 
+async fn prs_scope(s: &AppState, p: &ListParams) -> Result<Scope, ApiError> {
+    if let Some(list) = p.projects.as_deref() {
+        let selectors: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if !selectors.is_empty() {
+            let mut projects = Vec::with_capacity(selectors.len());
+            for sel in selectors {
+                projects.push(find_project(s, sel).await?);
+            }
+            return Ok(Scope::Projects(projects));
+        }
+    }
+    match resolve_scope(s, p.scope, p.cwd.as_deref()).await? {
+        Scope::Project(project) => {
+            project
+                .require_repo()
+                .map_err(|e| not_a_project(ApiError::from(e)))?;
+            Ok(Scope::Project(project))
+        }
+        other => Ok(other),
+    }
+}
+
 pub async fn prs(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<ListParams>,
 ) -> Result<Json<ListDto<PullRequestDto>>, ApiError> {
-    let scope = resolve_scope(&s, p.scope, p.cwd.as_deref()).await?;
-    let listing = s.forge_query.list_prs(scope, query(&p)).await?;
+    let scope = prs_scope(&s, &p).await?;
+    let listing = s
+        .forge_query
+        .list_prs_page(scope, query(&p), p.offset)
+        .await?;
     Ok(Json(convert::listing(listing, convert::pr)))
+}
+
+/// `GET /v1/forge/prs/stream`: streams pull request batches per repository over SSE as
+/// each repository completes.
+pub async fn prs_stream(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<ListParams>,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    let scope = prs_scope(&s, &p).await?;
+    let q = query(&p);
+    let inner = s.forge_query.stream_prs(scope, q).await?;
+    let out = futures::stream::unfold(
+        (inner, false, false),
+        move |(mut stream, mut has_more, done)| async move {
+            if done {
+                return None;
+            }
+            if let Some(batch) = stream.next().await {
+                has_more |= batch.truncated;
+                let frame = StreamFrameDto::Batch {
+                    repo: batch.repo.to_string(),
+                    items: batch.items.into_iter().map(convert::pr).collect(),
+                    warnings: batch.warnings.into_iter().map(convert::warning).collect(),
+                };
+                let ev = SseEvent::default()
+                    .event("batch")
+                    .json_data(frame)
+                    .expect("StreamFrameDto serializes");
+                Some((Ok(ev), (stream, has_more, false)))
+            } else {
+                let frame: StreamFrameDto<PullRequestDto> = StreamFrameDto::Done { has_more };
+                let ev = SseEvent::default()
+                    .event("done")
+                    .json_data(frame)
+                    .expect("StreamFrameDto serializes");
+                Some((Ok(ev), (stream, has_more, true)))
+            }
+        },
+    );
+    Ok(Sse::new(out).keep_alive(KeepAlive::default()))
 }
 
 pub async fn issues(
@@ -66,7 +140,7 @@ async fn registered(s: &AppState, repo: &RepoSlug) -> Result<Project, ApiError> 
         .list()
         .await?
         .into_iter()
-        .find(|p| &p.repo == repo)
+        .find(|p| p.repo.as_ref() == Some(repo))
         .ok_or_else(|| ApiError::not_found(format!("no registered project for {repo}")))
 }
 

@@ -14,12 +14,13 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, CreateTaskReq,
     ErrorBody, ErrorCode, ForgeMetaParams, IssueRef, ListDto, ListParams, PullRequestDto,
-    ReviewListParams, ReviewLogParams, ScopeParam, StartReviewsRequest, StateParam, StatusDto,
-    SuggestBaseReq, TaskDto, TaskLaunchedReq, TaskQuery, routes,
+    ReviewListParams, ReviewLogParams, ReviewRequestsParams, ScopeParam, StartReviewsRequest,
+    StateParam, StatusDto, StreamFrameDto, SuggestBaseReq, TaskDto, TaskLaunchedReq, TaskQuery,
+    routes,
 };
 use vett_client::{Client, ClientError, Since};
 
-use crate::app::{App, step};
+use crate::app::{App, FetchOptions, step};
 use crate::effect::Effect;
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::terminal::TerminalGuard;
@@ -29,10 +30,8 @@ use crate::views::author::{AuthorCall, AuthorReply};
 const TICK: Duration = Duration::from_millis(250);
 const SSE_FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// Open PRs per project and list.
-const PR_LIMIT: u32 = 50;
+/// Open PRs / review runs fetched by default.
 const BUILD_LIMIT: u32 = 50;
-const REVIEW_LIMIT: u32 = 100;
 
 /// How the launch form opens Claude Code sessions (from the config file).
 #[derive(Debug, Clone, Default)]
@@ -136,7 +135,16 @@ async fn event_loop(
                     keys = EventStream::new();
                     let _ = tx.send(Msg::Edited { target, result });
                 }
-                other => spawn_effect(client.clone(), options.clone(), tx.clone(), other),
+                other => {
+                    let fetch_opts = app.prepare_fetch_for(&other);
+                    spawn_effect(
+                        client.clone(),
+                        options.clone(),
+                        fetch_opts,
+                        tx.clone(),
+                        other,
+                    );
+                }
             }
         }
         if redraw {
@@ -176,11 +184,20 @@ fn error_text(e: &ClientError) -> String {
 
 /// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
-fn spawn_effect(client: Client, options: Arc<Options>, tx: UnboundedSender<Msg>, effect: Effect) {
+fn spawn_effect(
+    client: Client,
+    options: Arc<Options>,
+    fetch_opts: FetchOptions,
+    tx: UnboundedSender<Msg>,
+    effect: Effect,
+) {
     let what = format!("internal error while running {}", effect_name(&effect));
     let bulk = matches!(effect, Effect::PostReviews { .. });
     let progress = tx.clone();
-    let task = tokio::spawn(async move { execute(&client, &options, &progress, effect).await });
+    let task =
+        tokio::spawn(
+            async move { execute(&client, &options, &fetch_opts, &progress, effect).await },
+        );
     tokio::spawn(async move {
         let msg = match task.await {
             Ok(msg) => msg,
@@ -252,12 +269,19 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 async fn execute(
     client: &Client,
     options: &Options,
+    fetch_opts: &FetchOptions,
     tx: &UnboundedSender<Msg>,
     effect: Effect,
 ) -> Option<Msg> {
+    if matches!(effect, Effect::Fetch(Resource::MyPrs)) {
+        return fetch_prs_stream(client, fetch_opts, tx).await;
+    }
+    if matches!(effect, Effect::Fetch(Resource::ReviewRequests)) {
+        return fetch_requests_stream(client, fetch_opts, tx).await;
+    }
     Some(match effect {
-        Effect::Fetch(Resource::Milestones) => fetch_milestones(client, tx).await,
-        Effect::Fetch(resource) => match fetch(client, resource).await {
+        Effect::Fetch(Resource::Milestones) => fetch_milestones(client, fetch_opts, tx).await,
+        Effect::Fetch(resource) => match fetch(client, resource, fetch_opts).await {
             Ok(loaded) => Msg::Loaded(loaded),
             Err(e) => Msg::FetchFailed {
                 resource,
@@ -724,10 +748,14 @@ async fn post_reviews(
 
 /// Milestones and the GitHub Projects views at once: sends the views (a failure as a board
 /// warning) and answers with the milestones.
-async fn fetch_milestones(client: &Client, tx: &UnboundedSender<Msg>) -> Msg {
+async fn fetch_milestones(
+    client: &Client,
+    fetch_opts: &FetchOptions,
+    tx: &UnboundedSender<Msg>,
+) -> Msg {
     let all = ForgeMetaParams::default();
     let (milestones, views) = futures::join!(
-        fetch(client, Resource::Milestones),
+        fetch(client, Resource::Milestones, fetch_opts),
         client.project_views(&all)
     );
     let views = views.unwrap_or_else(|e| ListDto {
@@ -946,28 +974,144 @@ async fn execute_review(client: &Client, effect: Effect) -> Msg {
     }
 }
 
-async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientError> {
+async fn forward_stream<T, S, M>(mut stream: S, tx: &UnboundedSender<Msg>, mut make_msg: M)
+where
+    S: futures::Stream<Item = Result<StreamFrameDto<T>, ClientError>> + Unpin,
+    M: FnMut(Result<StreamFrameDto<T>, String>) -> Msg,
+{
+    let mut saw_done = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(frame @ StreamFrameDto::Done { .. }) => {
+                saw_done = true;
+                let _ = tx.send(make_msg(Ok(frame)));
+            }
+            Ok(frame) => {
+                let _ = tx.send(make_msg(Ok(frame)));
+            }
+            Err(e) => {
+                saw_done = true;
+                let _ = tx.send(make_msg(Err(error_text(&e))));
+                break;
+            }
+        }
+    }
+    if !saw_done {
+        let _ = tx.send(make_msg(Ok(StreamFrameDto::Done { has_more: false })));
+    }
+}
+
+async fn fetch_prs_stream(
+    client: &Client,
+    fetch_opts: &FetchOptions,
+    tx: &UnboundedSender<Msg>,
+) -> Option<Msg> {
+    let params = ListParams {
+        scope: ScopeParam::All,
+        cwd: None,
+        state: StateParam::Open,
+        mine: true,
+        limit: fetch_opts.prs_limit,
+        offset: 0,
+        projects: fetch_opts.projects_csv(),
+    };
+    match client.prs_stream(&params).await {
+        Ok(stream) => {
+            let seq = fetch_opts.prs_seq;
+            forward_stream(stream, tx, |result| Msg::PrsStream { seq, result }).await;
+            None
+        }
+        Err(e) if e.body().code == ErrorCode::NotFound => Some(
+            match client
+                .get_query::<_, ListDto<PullRequestDto>>(routes::FORGE_PRS, &params)
+                .await
+            {
+                Ok(list) => Msg::Loaded(Loaded::MyPrs(list)),
+                Err(err) => Msg::FetchFailed {
+                    resource: Resource::MyPrs,
+                    error: error_text(&err),
+                },
+            },
+        ),
+        Err(e) => Some(Msg::FetchFailed {
+            resource: Resource::MyPrs,
+            error: error_text(&e),
+        }),
+    }
+}
+
+async fn fetch_requests_stream(
+    client: &Client,
+    fetch_opts: &FetchOptions,
+    tx: &UnboundedSender<Msg>,
+) -> Option<Msg> {
+    let params = ReviewRequestsParams {
+        project: None,
+        projects: fetch_opts.projects_csv(),
+        limit: Some(fetch_opts.requests_limit),
+        offset: 0,
+    };
+    match client.review_requests_stream(&params).await {
+        Ok(stream) => {
+            let seq = fetch_opts.requests_seq;
+            forward_stream(stream, tx, |result| Msg::RequestsStream { seq, result }).await;
+            None
+        }
+        Err(e) if e.body().code == ErrorCode::NotFound => {
+            Some(match client.review_requests_query(&params).await {
+                Ok(list) => Msg::Loaded(Loaded::ReviewRequests(list)),
+                Err(err) => Msg::FetchFailed {
+                    resource: Resource::ReviewRequests,
+                    error: error_text(&err),
+                },
+            })
+        }
+        Err(e) => Some(Msg::FetchFailed {
+            resource: Resource::ReviewRequests,
+            error: error_text(&e),
+        }),
+    }
+}
+
+async fn fetch(
+    client: &Client,
+    resource: Resource,
+    fetch_opts: &FetchOptions,
+) -> Result<Loaded, ClientError> {
+    let single_project = (fetch_opts.projects.len() == 1).then(|| fetch_opts.projects[0].as_str());
     Ok(match resource {
         Resource::Status => Loaded::Status(client.get::<StatusDto>(routes::STATUS).await?),
+        Resource::Projects => Loaded::Projects(
+            client
+                .get::<Vec<vett_api::ProjectDto>>(routes::PROJECTS)
+                .await?,
+        ),
         Resource::Builds => {
             let params = BuildListParams {
                 all: true,
                 limit: BUILD_LIMIT,
-                project: None,
+                project: single_project.map(str::to_string),
             };
             Loaded::Builds(client.get_query(routes::BUILDS, &params).await?)
         }
         Resource::Reviews => {
             let params = ReviewListParams {
                 state: None,
-                limit: REVIEW_LIMIT,
+                limit: fetch_opts.reviews_limit,
+                offset: 0,
                 project: None,
+                projects: fetch_opts.projects_csv(),
             };
             Loaded::Reviews(client.reviews(&params).await?)
         }
         Resource::Tasks => Loaded::Tasks(
             client
-                .get_query::<_, Vec<TaskDto>>(routes::TASKS, &TaskQuery { project: None })
+                .get_query::<_, Vec<TaskDto>>(
+                    routes::TASKS,
+                    &TaskQuery {
+                        project: single_project.map(str::to_string),
+                    },
+                )
                 .await?,
         ),
         Resource::MyPrs => {
@@ -976,7 +1120,9 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
                 cwd: None,
                 state: StateParam::Open,
                 mine: true,
-                limit: PR_LIMIT,
+                limit: fetch_opts.prs_limit,
+                offset: 0,
+                projects: fetch_opts.projects_csv(),
             };
             Loaded::MyPrs(
                 client
@@ -984,11 +1130,19 @@ async fn fetch(client: &Client, resource: Resource) -> Result<Loaded, ClientErro
                     .await?,
             )
         }
-        Resource::ReviewRequests => Loaded::ReviewRequests(client.review_requests(None).await?),
+        Resource::ReviewRequests => {
+            let params = ReviewRequestsParams {
+                project: None,
+                projects: fetch_opts.projects_csv(),
+                limit: Some(fetch_opts.requests_limit),
+                offset: 0,
+            };
+            Loaded::ReviewRequests(client.review_requests_query(&params).await?)
+        }
         Resource::Milestones => {
             Loaded::Milestones(client.milestones(&ForgeMetaParams::default()).await?)
         }
-        Resource::Costs => Loaded::Costs(client.cost_summary(None).await?),
+        Resource::Costs => Loaded::Costs(client.cost_summary(single_project).await?),
         Resource::Worktrees => Loaded::Worktrees(
             client
                 .worktree_map(&vett_api::ScopeParams::default())

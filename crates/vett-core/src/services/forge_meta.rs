@@ -270,7 +270,7 @@ impl ForgeMetaService {
         projects.sort_by(|a, b| a.name.cmp(&b.name));
         projects
             .into_iter()
-            .find(|p| &p.repo == repo)
+            .find(|p| p.repo.as_ref() == Some(repo))
             .ok_or_else(|| CoreError::NotFound {
                 what: format!("a project for {repo}"),
             })
@@ -281,7 +281,7 @@ impl ForgeMetaService {
         Ok(scope_projects(&*self.store, scope)
             .await?
             .into_iter()
-            .map(|p| p.repo)
+            .filter_map(|p| p.repo)
             .filter(|r| seen.insert(r.clone()))
             .collect())
     }

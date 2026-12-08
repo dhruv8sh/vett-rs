@@ -224,8 +224,8 @@ fn matches(filter: &Filter, b: &BuildDto) -> bool {
 pub fn visible_split(app: &App) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
     let f = &app.builds.filter;
     let (mut queue, mut recent) = split(&app.data);
-    queue.retain(|b| matches(f, b));
-    recent.retain(|b| matches(f, b));
+    queue.retain(|b| app.matches_project_name(b.project.as_deref()) && matches(f, b));
+    recent.retain(|b| app.matches_project_name(b.project.as_deref()) && matches(f, b));
     (queue, recent)
 }
 
@@ -417,6 +417,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         queue.into_iter().map(|b| row(b, app)).collect(),
     )
     .cursor(cursor.filter(|c| *c < queue_len))
+    .focused((queue_len == 0 && recent.is_empty()) || cursor.is_some_and(|c| c < queue_len))
     .record(&app.hits, PaneId::Builds, 0)
     .empty(if loading {
         "loading…"
@@ -437,6 +438,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         recent.into_iter().map(|b| row(b, app)).collect(),
     )
     .cursor(cursor.and_then(|c| c.checked_sub(queue_len)))
+    .focused(cursor.is_some_and(|c| c >= queue_len))
     .record(&app.hits, PaneId::Builds, queue_len)
     .empty(if loading {
         "loading…"

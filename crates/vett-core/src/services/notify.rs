@@ -167,7 +167,7 @@ impl NotifyService {
             }
             return Ok(Polled::Off);
         }
-        let listing = reviews.requests(None).await?;
+        let listing = reviews.requests_without_boards(None).await?;
         let current: BTreeSet<String> = listing
             .items
             .iter()

@@ -118,6 +118,14 @@ impl ListSelection {
         self.checked.clear();
     }
 
+    pub fn set_checked<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.checked = keys.into_iter().map(Into::into).collect();
+    }
+
     pub fn checked(&self) -> impl Iterator<Item = &str> {
         self.checked.iter().map(String::as_str)
     }

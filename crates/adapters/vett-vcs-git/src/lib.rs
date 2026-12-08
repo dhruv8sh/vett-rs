@@ -230,6 +230,14 @@ impl GitVcs {
             let name = origin_head.stdout.trim();
             return Ok(name.strip_prefix("origin/").unwrap_or(name).to_string());
         }
+        // `symbolic-ref HEAD` also works on an unborn branch in a freshly `git init`'d repo.
+        let sym_head = self
+            .git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await?;
+        let sym_name = sym_head.stdout.trim();
+        if sym_head.success() && !sym_name.is_empty() {
+            return Ok(sym_name.to_string());
+        }
         let head = self
             .git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .await?;

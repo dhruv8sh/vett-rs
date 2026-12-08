@@ -1,11 +1,10 @@
 # Builds the `vett` binary for Linux and macOS (x86_64 and arm64) and an Arch Linux package on
-# every push and pull request, and uploads them as workflow artifacts (Actions run page ->
-# Artifacts). Tagged releases are published by release.yml (dist); this is for trying a branch.
+# pull requests targeting `main`, and uploads them as workflow artifacts (Actions run page ->
+# Artifacts). Tagged releases are published by release.yml (dist); this is for trying a PR.
 name: bins
 on:
-  push:
-    branches: ['**']
   pull_request:
+    branches: [main]
 permissions:
   contents: read
 concurrency:
@@ -14,8 +13,6 @@ concurrency:
 jobs:
   binary:
     name: ${{ matrix.target }}
-    # A push already builds branches of this repository; pull requests only add forks.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +77,6 @@ jobs:
 
   arch:
     name: archlinux package
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:

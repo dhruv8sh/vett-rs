@@ -75,6 +75,7 @@ fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
 /// Keys of the current view; `None` when it does not handle `key`.
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match app.view {
+        ViewId::Dashboard => dashboard::on_key(app, key),
         ViewId::Reviews => reviews::on_key(app, key),
         ViewId::Prs => prs::on_key(app, key),
         ViewId::Builds => builds::on_key(app, key),
@@ -82,13 +83,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Worktrees => worktrees::on_key(app, key),
         ViewId::Tasks => tasks::on_key(app, key),
         ViewId::Settings => settings::on_key(app, key),
-        ViewId::Dashboard => None,
     }
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
     match app.view {
-        ViewId::Dashboard => {}
+        ViewId::Dashboard => dashboard::nav(app, nav),
         ViewId::Reviews => reviews::nav(app, nav),
         ViewId::Prs => prs::nav(app, nav),
         ViewId::Builds => builds::nav(app, nav),
@@ -102,6 +102,7 @@ pub fn nav(app: &mut App, nav: Nav) {
 /// Fresh data arrived: keep selections in bounds.
 pub fn on_loaded(app: &mut App, resource: Resource) {
     match resource {
+        Resource::Projects => dashboard::on_loaded(app),
         Resource::Builds => builds::on_loaded(app),
         Resource::Tasks => tasks::on_loaded(app),
         Resource::MyPrs | Resource::ReviewRequests => prs::on_loaded(app),
@@ -139,6 +140,7 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
 
 /// Puts every list's cursor back on its row among the rows now shown (a filter changed).
 pub fn refollow(app: &mut App) {
+    dashboard::on_loaded(app);
     builds::on_loaded(app);
     tasks::on_loaded(app);
     prs::on_loaded(app);
@@ -153,6 +155,7 @@ pub fn refollow(app: &mut App) {
 /// Rows `pane` shows (after its filter).
 fn pane_len(app: &App, pane: PaneId) -> usize {
     match pane {
+        PaneId::Projects => dashboard::projects_len(app),
         PaneId::Prs => prs::entries(app).len(),
         PaneId::Builds => builds::ordered(app).len(),
         PaneId::Tasks => tasks::visible(app).len(),
@@ -173,6 +176,7 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
 
 fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
     Some(match pane {
+        PaneId::Projects => &mut app.dashboard.sel,
         PaneId::Prs => &mut app.prs.sel,
         PaneId::Builds => &mut app.builds.sel,
         PaneId::Tasks => &mut app.tasks.sel,
@@ -228,6 +232,7 @@ pub fn select(app: &mut App, pane: PaneId, index: usize) {
 /// Lets every list remember its highlighted row (after each message), so the next refetch
 /// keeps the cursor on that row.
 pub fn remember(app: &mut App) {
+    dashboard::remember(app);
     builds::remember(app);
     prs::remember(app);
     tasks::remember(app);

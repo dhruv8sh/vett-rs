@@ -21,10 +21,19 @@ impl RepoSlug {
             name: name.into(),
         }
     }
+
+    /// Labels a local-only project (no GitHub remote) where a slug is expected, e.g. in a
+    /// warning: no owner, and it displays as just the project's name.
+    pub fn local(project: impl Into<String>) -> Self {
+        Self::new(String::new(), project)
+    }
 }
 
 impl fmt::Display for RepoSlug {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.owner.is_empty() {
+            return f.write_str(&self.name);
+        }
         write!(f, "{}/{}", self.owner, self.name)
     }
 }
@@ -51,7 +60,23 @@ pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub root: PathBuf,
-    pub repo: RepoSlug,
+    /// GitHub `owner/name`, or `None` for a local-only repository without a GitHub remote.
+    pub repo: Option<RepoSlug>,
     pub default_branch: String,
     pub registered_at: Timestamp,
+}
+
+impl Project {
+    /// Returns the GitHub repository slug, or `Invalid` when the project has no GitHub remote.
+    pub fn require_repo(&self) -> crate::error::CoreResult<&RepoSlug> {
+        self.repo
+            .as_ref()
+            .ok_or_else(|| crate::error::CoreError::Invalid {
+                message: format!("project `{}` has no GitHub remote configured", self.name),
+                hint: Some(
+                    "add one with `git remote add origin git@github.com:OWNER/REPO.git`"
+                        .to_string(),
+                ),
+            })
+    }
 }

@@ -124,7 +124,10 @@ impl WorktreeService {
                             }),
                     ),
                 Err(error) => listing.warnings.push(RepoWarning {
-                    repo: project.repo.clone(),
+                    repo: project
+                        .repo
+                        .clone()
+                        .unwrap_or_else(|| RepoSlug::local(&project.name)),
                     error,
                     board: false,
                 }),
@@ -230,7 +233,10 @@ impl WorktreeService {
                 Ok(entries) => entries,
                 Err(error) => {
                     warnings.push(RepoWarning {
-                        repo: project.repo.clone(),
+                        repo: project
+                            .repo
+                            .clone()
+                            .unwrap_or_else(|| RepoSlug::local(&project.name)),
                         error,
                         board: false,
                     });
@@ -251,7 +257,7 @@ impl WorktreeService {
                 roots.push(project.root.clone());
                 rows.push(WorktreeRow {
                     project: project.name.clone(),
-                    repo: Some(project.repo.clone()),
+                    repo: project.repo.clone(),
                     missing: !entry.path.exists(),
                     entry,
                     kind,

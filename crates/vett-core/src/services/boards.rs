@@ -85,6 +85,73 @@ impl Boards {
         }
         warnings
     }
+
+    /// Like [`Self::annotate`], reusing cached board statuses from earlier streaming waves so
+    /// Wave 2+ only queries GraphQL for newly discovered PR/issue numbers.
+    pub async fn annotate_cached<T>(
+        &self,
+        items: &mut [T],
+        cache: &std::sync::Mutex<HashMap<(RepoSlug, u64), Option<BoardStatus>>>,
+        key: impl Fn(&T) -> (&RepoSlug, u64),
+        status: impl Fn(&mut T) -> &mut Option<BoardStatus>,
+    ) -> Vec<RepoWarning> {
+        let mut uncached_keys: Vec<(RepoSlug, Vec<u64>)> = Vec::new();
+        {
+            let guard = cache.lock().expect("board cache poisoned");
+            for item in items.iter_mut() {
+                let (repo, number) = key(item);
+                let cache_key = (repo.clone(), number);
+                if let Some(cached) = guard.get(&cache_key) {
+                    if cached.is_some() {
+                        status(item).clone_from(cached);
+                    }
+                } else {
+                    match uncached_keys.iter_mut().find(|(r, _)| r == repo) {
+                        Some((_, nums)) => {
+                            if !nums.contains(&number) {
+                                nums.push(number);
+                            }
+                        }
+                        None => uncached_keys.push((repo.clone(), vec![number])),
+                    }
+                }
+            }
+        }
+        if uncached_keys.is_empty() {
+            return Vec::new();
+        }
+        let results = join_all(uncached_keys.iter().map(|(r, n)| self.statuses(r, n))).await;
+        let mut fetched: HashMap<(RepoSlug, u64), BoardStatus> = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut succeeded_repos = Vec::new();
+        for ((repo, numbers), result) in uncached_keys.into_iter().zip(results) {
+            match result {
+                Ok(statuses) => {
+                    for n in numbers {
+                        let got = statuses.get(&n).cloned();
+                        if let Some(s) = &got {
+                            fetched.insert((repo.clone(), n), s.clone());
+                        }
+                        succeeded_repos.push(((repo.clone(), n), got));
+                    }
+                }
+                Err(error) => warnings.push(board_warning(repo, error)),
+            }
+        }
+        {
+            let mut guard = cache.lock().expect("board cache poisoned");
+            for (k, v) in succeeded_repos {
+                guard.insert(k, v);
+            }
+        }
+        for item in items.iter_mut() {
+            let (repo, number) = key(item);
+            if let Some(got) = fetched.get(&(repo.clone(), number)) {
+                *status(item) = Some(got.clone());
+            }
+        }
+        warnings
+    }
 }
 
 /// The hint for a board fetch that failed without one (usually a token missing the scope).

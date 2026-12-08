@@ -49,6 +49,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
                     state: (!state.is_empty()).then(|| state.join(",")),
                     limit,
                     project: project.clone(),
+                    ..Default::default()
                 })
                 .await?;
             if let Some(id) = &project {
@@ -672,6 +673,7 @@ async fn bulk_targets(ctx: &Ctx, targets: Targets) -> Result<Vec<ReviewDto>, Err
                     state: Some("drafted".to_string()),
                     limit: 500,
                     project: None,
+                    ..Default::default()
                 })
                 .await?;
             runs.retain(|r| {

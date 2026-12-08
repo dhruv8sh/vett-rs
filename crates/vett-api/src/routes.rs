@@ -9,6 +9,7 @@ pub const PROJECTS: &str = "/v1/projects";
 /// axum route pattern; build concrete paths with [`project`].
 pub const PROJECT: &str = "/v1/projects/{selector}";
 pub const FORGE_PRS: &str = "/v1/forge/prs";
+pub const FORGE_PRS_STREAM: &str = "/v1/forge/prs/stream";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
 pub const FORGE_MILESTONES: &str = "/v1/forge/milestones";
 pub const FORGE_MILESTONE_ITEMS: &str = "/v1/forge/milestones/items";
@@ -250,6 +251,7 @@ pub fn build_fetch(key: &str) -> String {
 
 pub const REVIEWS: &str = "/v1/reviews";
 pub const REVIEW_REQUESTS: &str = "/v1/reviews/requests";
+pub const REVIEW_REQUESTS_STREAM: &str = "/v1/reviews/requests/stream";
 pub const REVIEWS_START: &str = "/v1/reviews/start";
 /// axum route pattern; build concrete paths with [`review`].
 pub const REVIEW: &str = "/v1/reviews/{key}";

@@ -1,20 +1,105 @@
 //! Dashboard: daemon summary, running and queued builds, review runs by state, and the most
 //! recent daemon events.
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
-use vett_api::{EventDto, ReviewDto};
+use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
+use vett_api::{EventDto, ProjectDto, ReviewDto};
 
 use crate::app::App;
+use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::builds;
+use crate::widgets::{ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::Status, Resource::Builds, Resource::Reviews];
-pub const KEYS: &[(&str, &str)] = &[];
+pub const KEYS: &[(&str, &str)] = &[
+    ("j/k ↑/↓", "move in the Projects list"),
+    ("space", "focus / unfocus the highlighted repo"),
+    ("a", "toggle all repos"),
+    ("c", "clear focus (show all repos)"),
+];
+
+#[derive(Debug, Default)]
+pub struct DashboardState {
+    pub sel: ListSelection,
+}
+
+fn sorted_projects(app: &App) -> Vec<&ProjectDto> {
+    let mut list: Vec<&ProjectDto> = app.data.projects.as_deref().unwrap_or(&[]).iter().collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+pub fn projects_len(app: &App) -> usize {
+    sorted_projects(app).len()
+}
+
+pub fn on_loaded(app: &mut App) {
+    let keys: Vec<String> = sorted_projects(app)
+        .into_iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    app.dashboard.sel.follow(&refs);
+    app.dashboard
+        .sel
+        .set_checked(app.focused_projects.iter().cloned());
+}
+
+pub fn remember(app: &mut App) {
+    let projects = sorted_projects(app);
+    let key = app
+        .dashboard
+        .sel
+        .selected(projects.len())
+        .map(|i| projects[i].id.clone());
+    app.dashboard.sel.remember(key.as_deref());
+}
+
+pub fn nav(app: &mut App, nav: Nav) {
+    let len = projects_len(app);
+    app.dashboard.sel.nav(nav, len);
+}
+
+pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    let projects = sorted_projects(app);
+    match key.code {
+        KeyCode::Char(' ') => {
+            let Some(i) = app.dashboard.sel.selected(projects.len()) else {
+                app.info("no projects registered");
+                return Some(Vec::new());
+            };
+            let id = projects[i].id.clone();
+            let mut next = app.focused_projects.clone();
+            if let Some(pos) = next.iter().position(|x| x == &id) {
+                next.remove(pos);
+            } else {
+                next.push(id);
+            }
+            Some(app.set_focused_projects(next))
+        }
+        KeyCode::Char('c') if !app.focused_projects.is_empty() => {
+            Some(app.set_focused_projects(Vec::new()))
+        }
+        KeyCode::Char('a') if !projects.is_empty() => {
+            let all_focused = projects
+                .iter()
+                .all(|p| app.focused_projects.iter().any(|id| id == &p.id));
+            let next = if all_focused {
+                Vec::new()
+            } else {
+                projects.iter().map(|p| p.id.clone()).collect()
+            };
+            Some(app.set_focused_projects(next))
+        }
+        _ => None,
+    }
+}
 
 /// Events listed on the dashboard.
 pub const EVENTS_SHOWN: usize = 20;
@@ -34,10 +119,50 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(top);
     draw_builds(app, frame, left);
     draw_reviews(app, frame, right);
-    let [costs, events] =
-        Layout::horizontal([Constraint::Length(44), Constraint::Fill(1)]).areas(bottom);
+    let proj_w = (area.width / 5).clamp(22, 34);
+    let [projs, costs, events] = Layout::horizontal([
+        Constraint::Length(proj_w),
+        Constraint::Length(44),
+        Constraint::Fill(1),
+    ])
+    .areas(bottom);
+    draw_projects(app, frame, projs);
     draw_costs(app, frame, costs);
     draw_events(app, frame, events);
+}
+
+fn draw_projects(app: &App, frame: &mut Frame, area: Rect) {
+    let projects = sorted_projects(app);
+    let len = projects.len();
+    let title = if app.is_focused() {
+        format!(
+            " Projects ({}/{len} focused · c all) ",
+            app.focused_projects.len()
+        )
+    } else {
+        format!(" Projects ({len}) · space focus ")
+    };
+    let rows = projects
+        .into_iter()
+        .map(|p| {
+            let label = if p.repo.is_empty() {
+                format!("{} (local)", p.name)
+            } else {
+                p.repo.clone()
+            };
+            TableRow::new(p.id.clone(), [Cell::from(label)])
+        })
+        .collect();
+    SelectableTable::new(title, &["repo / project"], vec![Constraint::Fill(1)], rows)
+        .cursor(app.dashboard.sel.selected(len))
+        .checkboxes(&app.dashboard.sel)
+        .record(&app.hits, PaneId::Projects, 0)
+        .empty(if app.data.projects.is_none() {
+            "loading…"
+        } else {
+            "no projects registered"
+        })
+        .render(frame, area);
 }
 
 /// `▁▂▃▄▅▆▇█`: each day's cost against the largest.
@@ -104,18 +229,60 @@ fn summary_line(app: &App) -> Line<'static> {
     let Some(s) = &app.data.status else {
         return Line::from("daemon: loading…".dim());
     };
+    let (projects, builds_running, builds_queued, reviews_running, reviews_queued, reviews_drafted) =
+        if app.is_focused() {
+            let (queue, _) = builds::split(&app.data);
+            let b_run = queue
+                .iter()
+                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "running")
+                .count();
+            let b_que = queue
+                .iter()
+                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "queued")
+                .count();
+            let runs = app.data.reviews.as_deref().unwrap_or(&[]);
+            let r_run = runs
+                .iter()
+                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "running")
+                .count();
+            let r_que = runs
+                .iter()
+                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "queued")
+                .count();
+            let r_dra = runs
+                .iter()
+                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "drafted")
+                .count();
+            (
+                app.focused_projects.len(),
+                b_run,
+                b_que,
+                r_run,
+                r_que,
+                r_dra,
+            )
+        } else {
+            (
+                s.projects,
+                s.builds_running,
+                s.builds_queued,
+                s.reviews_running,
+                s.reviews_queued,
+                s.reviews_drafted,
+            )
+        };
     let mut spans = vec![
         Span::from(format!(" vett {} ", s.version)).bold(),
         Span::from(format!(
             "· up {} · {} project{} · builds {} running, {} queued · reviews {} running, {} queued, {} drafted",
             uptime(s.uptime_secs),
-            s.projects,
-            if s.projects == 1 { "" } else { "s" },
-            s.builds_running,
-            s.builds_queued,
-            s.reviews_running,
-            s.reviews_queued,
-            s.reviews_drafted,
+            projects,
+            if projects == 1 { "" } else { "s" },
+            builds_running,
+            builds_queued,
+            reviews_running,
+            reviews_queued,
+            reviews_drafted,
         )),
     ];
     if s.keep_awake.active {
@@ -134,7 +301,8 @@ fn uptime(secs: u64) -> String {
 }
 
 fn draw_builds(app: &App, frame: &mut Frame, area: Rect) {
-    let (queue, _) = builds::split(&app.data);
+    let (mut queue, _) = builds::split(&app.data);
+    queue.retain(|b| app.matches_project_name(b.project.as_deref()));
     let lines: Vec<Line> = if app.data.builds.is_none() {
         vec![Line::from("loading…".dim())]
     } else if queue.is_empty() {
@@ -173,10 +341,17 @@ fn draw_reviews(app: &App, frame: &mut Frame, area: Rect) {
     let mut lines = Vec::new();
     match &app.data.reviews {
         None => lines.push(Line::from("loading…".dim())),
-        Some(runs) if runs.is_empty() => lines.push(Line::from("no review runs yet".dim())),
         Some(runs) => {
+            let runs: Vec<&ReviewDto> = runs
+                .iter()
+                .filter(|r| app.matches_project_id(&r.project_id))
+                .collect();
+            if runs.is_empty() {
+                lines.push(Line::from("no review runs yet".dim()));
+            }
             for state in REVIEW_GROUPS {
-                let group: Vec<&ReviewDto> = runs.iter().filter(|r| r.state == *state).collect();
+                let group: Vec<&ReviewDto> =
+                    runs.iter().copied().filter(|r| r.state == *state).collect();
                 if group.is_empty() {
                     continue;
                 }
@@ -229,12 +404,17 @@ fn payload_summary(e: &EventDto) -> String {
 }
 
 fn draw_events(app: &App, frame: &mut Frame, area: Rect) {
-    let lines: Vec<Line> = if app.events.is_empty() {
+    let visible: Vec<&EventDto> = app
+        .events
+        .iter()
+        .filter(|e| app.matches_event(e))
+        .take(EVENTS_SHOWN)
+        .collect();
+    let lines: Vec<Line> = if visible.is_empty() {
         vec![Line::from("no events since the TUI started".dim())]
     } else {
-        app.events
-            .iter()
-            .take(EVENTS_SHOWN)
+        visible
+            .into_iter()
             .map(|e| {
                 Line::from(vec![
                     Span::from(format!("{} ", fmt::clock(&e.at))).dim(),
@@ -251,7 +431,9 @@ fn draw_events(app: &App, frame: &mut Frame, area: Rect) {
             .collect()
     };
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Recent events ")),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title(" Recent events ")),
         area,
     );
 }
@@ -358,5 +540,47 @@ mod tests {
         let screen = render(&app, 100, 24);
         assert!(screen.contains("loading…"), "{screen}");
         assert!(screen.contains("no events since the TUI started"));
+    }
+
+    #[test]
+    fn space_and_c_toggle_focused_projects_directly_from_dashboard() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Loaded(crate::msg::Loaded::Projects(vec![
+                vett_api::ProjectDto {
+                    id: "p1".into(),
+                    name: "alpha".into(),
+                    root: "/tmp/alpha".into(),
+                    repo: "o/alpha".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+                vett_api::ProjectDto {
+                    id: "p2".into(),
+                    name: "beta".into(),
+                    root: "/tmp/beta".into(),
+                    repo: "o/beta".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+            ])),
+        );
+        let initial = render(&app, 140, 30);
+        assert!(initial.contains("Projects (2)"), "{initial}");
+        assert!(initial.contains("o/alpha"), "{initial}");
+
+        // Press Space on first project -> focuses o/alpha immediately.
+        update(&mut app, key(' '));
+        assert_eq!(app.focused_projects, vec!["p1".to_string()]);
+        let focused = render(&app, 140, 30);
+        assert!(focused.contains("Focus: o/alpha"), "{focused}");
+        assert!(focused.contains("1/2 focused"), "{focused}");
+
+        // Press c -> clears focus back to all.
+        update(&mut app, key('c'));
+        assert_eq!(app.focused_projects, Vec::<String>::new());
+        let cleared = render(&app, 140, 30);
+        assert!(!cleared.contains("Focus:"), "{cleared}");
     }
 }
