@@ -540,6 +540,14 @@ pub trait RemoteBuildRunner: Send + Sync {
         destination: &Path,
         paths: &[PathBuf],
     ) -> Result<(), PortError>;
+
+    /// Stops what a previous daemon started on this host for the build whose output went
+    /// to `log` and left running when it died: the remote process group, as `cancel` would.
+    /// Returns how many groups it stopped. The local `ssh` is the local runner's to reap.
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        let _ = log;
+        Ok(0)
+    }
 }
 
 #[async_trait]

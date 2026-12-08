@@ -508,6 +508,31 @@ async fn cancel_queued_running_and_finished() {
 }
 
 #[tokio::test]
+async fn recover_stops_a_remote_build_on_its_host_and_locally() {
+    let r = remote_harness(1, &[("a", 1, false), ("b", 1, false)]);
+    let mut on_a = build_job(1, "remote", "2026-11-26T11:00:00Z");
+    on_a.state = BuildState::Running;
+    on_a.target = BuildTarget::Remote { host: "a".into() };
+    // Fell back to a local run: nothing on `b`.
+    let mut fell_back = build_job(2, "fell back", "2026-11-26T11:00:01Z");
+    fell_back.state = BuildState::Running;
+    fell_back.target = BuildTarget::Remote { host: "b".into() };
+    fell_back.fallback = Some("b unreachable".into());
+    for job in [&on_a, &fell_back] {
+        r.h.store.insert_build(job).await.unwrap();
+    }
+    let recovered = r.h.builds.recover().await.unwrap();
+    assert_eq!(recovered.cancelled.len(), 2);
+    assert_eq!(r.host("a").inner.reaped(), vec![on_a.log.clone()]);
+    assert_eq!(r.host("b").inner.reaped(), Vec::<PathBuf>::new());
+    // The local `ssh` (or the fallback build) is the local runner's.
+    let mut local = r.h.runner.reaped();
+    local.sort();
+    assert_eq!(local, vec![on_a.log.clone(), fell_back.log.clone()]);
+    assert_eq!(recovered.stopped, 3);
+}
+
+#[tokio::test]
 async fn recover_cancels_leftover_builds() {
     let h = harness(1);
     let mut running = build_job(1, "was running", "2026-11-26T11:00:00Z");

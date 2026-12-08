@@ -293,15 +293,23 @@ impl SshRemoteRunner {
     /// Waits for the build's ssh process. Cancelling TERMs the remote group, then KILLs it
     /// after the grace period, then kills the local ssh. Afterwards the pid file is removed
     /// (best effort); the staged source stays for `fetch`.
+    ///
+    /// While it runs, two records next to `log` let a daemon that replaces a dead one stop it
+    /// (`reap`): the remote pid file's path, and the local ssh's process group.
     fn watch(
         &self,
         mut child: tokio::process::Child,
         pid_file: &str,
+        log: &Path,
     ) -> Result<StartedBuild, PortError> {
         let local_group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
+        let records = (
+            RemoteRecord::new(log, pid_file),
+            vett_proc::group::Record::of(log, local_group),
+        );
         // No `--`: dash's `kill` (Debian's and Ubuntu's `sh`) reads every argument after the
         // signal as a pid, so `--` is an "Illegal number" and nothing is signalled. A leading
         // `-` after the signal is a process group in every shell.
@@ -345,6 +353,7 @@ impl SshRemoteRunner {
                 Ok(o) => tracing::warn!(remote = %name, "cleanup failed: {}", o.stderr.trim()),
                 Err(e) => tracing::warn!(remote = %name, "cleanup failed: {e}"),
             }
+            drop(records);
             outcome
         }
         .boxed();
@@ -375,8 +384,85 @@ impl SshRemoteRunner {
     }
 }
 
+/// `<log>.remote`: names the remote pid file of the build logging to `log` while it runs.
+fn remote_record_path(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".remote");
+    PathBuf::from(name)
+}
+
+/// Names a running build's remote pid file; dropping it (the build ended) forgets it.
+struct RemoteRecord(PathBuf);
+
+impl RemoteRecord {
+    /// `None` when it cannot be written: the build then runs unrecorded.
+    fn new(log: &Path, pid_file: &str) -> Option<Self> {
+        let path = remote_record_path(log);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).ok()?;
+        }
+        std::fs::write(&path, pid_file).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for RemoteRecord {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[async_trait]
 impl RemoteBuildRunner for SshRemoteRunner {
+    /// Stops the remote group a dead daemon's build left running, as a cancel does: TERM,
+    /// then KILL once the grace period passes, then removes the pid file. Forgets the record.
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        let record = remote_record_path(log);
+        let pid_file = match std::fs::read_to_string(&record) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(PortError::internal(format!(
+                    "cannot read {}: {e}",
+                    record.display()
+                )));
+            }
+        };
+        // Only a pid file this runner names: `<root>/<project>/<job>/pid`.
+        let root = format!("{}/", self.host.root.trim_end_matches('/'));
+        if !pid_file.starts_with(&root) || !pid_file.ends_with("/pid") {
+            let _ = std::fs::remove_file(&record);
+            return Ok(0);
+        }
+        let k = self.host.kill_grace;
+        let grace = (k.as_secs() + u64::from(k.subsec_nanos() > 0)).max(1);
+        let p = quote(&pid_file);
+        // As in `watch`: no `--` before the group (dash's `kill`).
+        let script = format!(
+            "p=$(cat {p} 2>/dev/null) && kill -TERM -\"$p\" 2>/dev/null && {{ i=0; \
+             while kill -0 -\"$p\" 2>/dev/null && [ $i -lt {grace} ]; do sleep 1; i=$((i+1)); done; \
+             kill -KILL -\"$p\" 2>/dev/null; echo stopped; }}; rm -f -- {p}; true"
+        );
+        let out = self
+            .ssh_cmd(&script, SHORT_TIMEOUT + self.host.kill_grace)?
+            .output()
+            .await?;
+        if !out.success() {
+            // The row is cancelled either way: nothing will ask again.
+            let _ = std::fs::remove_file(&record);
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                failure(
+                    &format!("cannot stop a leftover build on `{}`", self.host.name),
+                    out.code,
+                    &out.stderr,
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(&record);
+        Ok(usize::from(out.stdout.lines().any(|l| l == "stopped")))
+    }
+
     async fn start(&self, stage: &RemoteStage) -> Result<StartedRemoteBuild, PortError> {
         if !stage.source_root.is_dir() {
             return Err(PortError::new(
@@ -434,7 +520,7 @@ impl RemoteBuildRunner for SshRemoteRunner {
                     PortError::internal(format!("cannot start ssh: {e}"))
                 }
             })?;
-        let build = self.watch(child, &pid_file)?;
+        let build = self.watch(child, &pid_file, &stage.log)?;
         Ok(StartedRemoteBuild { build, source })
     }
 

@@ -10,7 +10,7 @@ use vett_build::{SshHost, SshRemoteRunner};
 use vett_core::build::BuildOutcome;
 use vett_core::error::PortErrorKind;
 use vett_core::ids::BuildJobId;
-use vett_core::ports::{RemoteBuildRunner, RemoteStage};
+use vett_core::ports::{BuildRunner as _, RemoteBuildRunner, RemoteStage};
 
 /// Records its argv (one `[arg]` per argument, one line per call) and runs the remote command
 /// with `sh -c`, like a real ssh would on the host.
@@ -436,4 +436,66 @@ async fn hostile_commands_and_paths_reach_the_remote_shell_intact() {
     assert_eq!(started.build.done.await, BuildOutcome::Exited(0));
     let log = std::fs::read_to_string(&stage.log).unwrap();
     assert_eq!(log, "it's|$HOME|a\"b|`x`|semi;colon|3|");
+}
+
+/// A daemon killed with SIGKILL leaves the build running on the host and its `ssh` running
+/// here; the next daemon's runners stop both from the records next to the log.
+// Reads `/proc`, and the local record exists only on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_build_left_by_a_daemon_that_died_is_reaped_by_the_next() {
+    let fx = Fx::new();
+    let stage = fx.stage(9, "sleep 30 & sleep 30; wait");
+    let started = fx.runner().start(&stage).await.unwrap();
+    let pid_file = fx.path(&format!("remote/widget/{}/pid", stage.job));
+    let t0 = Instant::now();
+    while std::fs::read_to_string(&pid_file).map_or(true, |s| s.trim().is_empty()) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pgid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The daemon dies: nothing is dropped, nothing is cancelled.
+    std::mem::forget(started);
+
+    let next = fx.runner();
+    assert_eq!(next.reap(&stage.log).await.unwrap(), 1);
+    let t0 = Instant::now();
+    while !live_group_members(pgid).is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "group {pgid} survived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pid_file.exists(), "the remote pid file is removed");
+    assert_eq!(
+        next.reap(&stage.log).await.unwrap(),
+        0,
+        "the record is gone"
+    );
+    // The local ssh's group was recorded too, for the local runner to stop; it may have
+    // ended with the remote group.
+    vett_build::LocalRunner::new()
+        .reap(&stage.log)
+        .await
+        .unwrap();
+    let mut agents = stage.log.as_os_str().to_owned();
+    agents.push(".agents");
+    assert!(!PathBuf::from(agents).exists(), "the local record is gone");
+}
+
+#[tokio::test]
+async fn a_build_that_ended_leaves_nothing_to_reap() {
+    let fx = Fx::new();
+    let stage = fx.stage(10, "true");
+    let started = fx.runner().start(&stage).await.unwrap();
+    assert_eq!(started.build.done.await, BuildOutcome::Exited(0));
+    assert_eq!(fx.runner().reap(&stage.log).await.unwrap(), 0);
+    let mut remote = stage.log.as_os_str().to_owned();
+    remote.push(".remote");
+    assert!(!PathBuf::from(remote).exists());
 }

@@ -2170,6 +2170,11 @@ impl vett_core::ports::RemoteBuildRunner for FakeRemoteRunner {
         ));
         Ok(())
     }
+
+    /// Recorded in `inner.reaped()`.
+    async fn reap(&self, log: &Path) -> Result<usize, PortError> {
+        self.inner.reap(log).await
+    }
 }
 
 pub struct FakeLoad(Mutex<LoadSnapshot>);
