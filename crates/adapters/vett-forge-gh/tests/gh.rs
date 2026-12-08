@@ -796,18 +796,30 @@ mod milestones_and_labels {
             recorded,
             "issue\nedit\n5\n--repo\nacme/widget\n--remove-milestone\n"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_labels_edits_then_reads_the_items_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = format!(
+            "printf '%s ' \"$@\" >> '{calls}'\necho >> '{calls}'\ncase \"$2\" in\n  view) echo '{{\"labels\":[{{\"id\":\"L1\",\"name\":\"cli\"}},{{\"id\":\"L2\",\"name\":\"bug\"}}]}}' ;;\n  *) : ;;\nesac",
+            calls = calls.display(),
+        );
+        let forge = GhForge::new(fake_gh(dir.path(), &script));
         let edit = LabelEdit {
             add: vec!["bug".into()],
             remove: vec![],
         };
-        forge
+        let labels = forge
             .edit_labels(&repo(), ItemKind::Pr, 6, &edit)
             .await
             .unwrap();
-        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(labels, ["cli", "bug"]);
         assert_eq!(
-            recorded,
-            "pr\nedit\n6\n--repo\nacme/widget\n--add-label\nbug\n"
+            std::fs::read_to_string(&calls).unwrap(),
+            "pr edit 6 --repo acme/widget --add-label bug \n\
+             pr view 6 --repo acme/widget --json labels \n"
         );
     }
 

@@ -183,9 +183,10 @@ pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
         change: match u.change {
             ItemChange::Milestone(milestone) => ItemChangeDto::Milestone { milestone },
             ItemChange::Draft(draft) => ItemChangeDto::Draft { draft },
-            ItemChange::Labels(edit) => ItemChangeDto::Labels {
+            ItemChange::Labels { edit, labels } => ItemChangeDto::Labels {
                 add: edit.add,
                 remove: edit.remove,
+                labels,
             },
         },
     }

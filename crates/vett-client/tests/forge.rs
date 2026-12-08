@@ -84,7 +84,8 @@ async fn handler(
         ("POST", "/v1/forge/items/acme/widget/7/labels") => {
             let req: Value = serde_json::from_str(&sent).unwrap();
             json!({ "repo": "acme/widget", "kind": req["kind"], "number": 7,
-                    "change": "labels", "add": req["add"], "remove": req["remove"] })
+                    "change": "labels", "add": req["add"], "remove": req["remove"],
+                    "labels": req["add"] })
         }
         _ => return (StatusCode::NOT_FOUND, axum::Json(json!({}))),
     };
@@ -175,7 +176,8 @@ async fn forge_methods_call_their_routes() {
         edited.change,
         ItemChangeDto::Labels {
             add: vec!["bug".into()],
-            remove: vec!["wip".into()]
+            remove: vec!["wip".into()],
+            labels: vec!["bug".into()],
         }
     );
 

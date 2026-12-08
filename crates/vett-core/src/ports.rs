@@ -204,14 +204,15 @@ pub trait Forge: Send + Sync {
         number: u64,
         draft: bool,
     ) -> Result<(), PortError>;
-    /// Adds and removes existing labels of item `number`. Never creates a label.
+    /// Adds and removes existing labels of item `number`, and answers its labels after the
+    /// change. Never creates a label.
     async fn edit_labels(
         &self,
         repo: &RepoSlug,
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError>;
+    ) -> Result<Vec<String>, PortError>;
     /// The open pull request whose head is branch `head` of `repo`, if any.
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError>;
     /// Opens a pull request. `Conflict` when one already exists for the head (its URL is

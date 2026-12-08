@@ -267,7 +267,7 @@ impl Forge for GhForge {
         kind: ItemKind,
         number: u64,
         edit: &LabelEdit,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<String>, PortError> {
         if let Some(name) = edit
             .add
             .iter()
@@ -282,7 +282,9 @@ impl Forge for GhForge {
         }
         self.gh(args::edit_labels_args(repo, kind, number, edit))
             .await?;
-        Ok(())
+        // `gh issue|pr edit` prints only the URL: read the labels the edit left.
+        let json = self.gh(args::item_labels_args(repo, kind, number)).await?;
+        parse::parse_item_labels(&json)
     }
 
     async fn pr_for_head(&self, repo: &RepoSlug, head: &str) -> Result<Option<Created>, PortError> {

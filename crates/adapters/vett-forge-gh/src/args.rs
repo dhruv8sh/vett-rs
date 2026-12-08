@@ -284,6 +284,19 @@ pub fn edit_labels_args(
     args
 }
 
+/// `gh issue|pr view N --json labels`: the labels an item has.
+pub fn item_labels_args(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
+    vec![
+        kind.as_str().into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "labels".into(),
+    ]
+}
+
 /// The open pull request whose head is `head`.
 pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
     vec![
