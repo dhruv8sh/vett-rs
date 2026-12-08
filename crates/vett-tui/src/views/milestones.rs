@@ -1297,6 +1297,7 @@ mod tests {
                 priority: "normal".into(),
                 launch: true,
                 prompt: Some(prompt.into()),
+                issue: Some(1613),
             }),
             "{fx:?}"
         );

@@ -75,14 +75,12 @@ pub async fn run(ctx: &Ctx, args: ListArgs) -> CmdResult {
             output::worktrees(ctx.json, &list);
         }
         ListWhat::Prs | ListWhat::MyPrs => {
+            let mine = matches!(args.what, ListWhat::MyPrs);
             let list: ListDto<PullRequestDto> = ctx
                 .client
-                .get_query(
-                    routes::FORGE_PRS,
-                    &params(matches!(args.what, ListWhat::MyPrs)),
-                )
+                .get_query(routes::FORGE_PRS, &params(mine))
                 .await?;
-            output::prs(ctx.json, &list);
+            output::prs(ctx.json, &list, mine);
         }
         ListWhat::Issues | ListWhat::MyIssues => {
             let list: ListDto<IssueDto> = ctx

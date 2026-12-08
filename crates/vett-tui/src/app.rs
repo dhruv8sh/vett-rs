@@ -1810,7 +1810,10 @@ mod tests {
         let mut app = app();
         let fx = update(&mut app, key('3'));
         assert!(fx.contains(&Effect::Fetch(Resource::MyPrs)));
-        assert!(fx.contains(&Effect::Fetch(Resource::ReviewRequests)));
+        assert!(
+            !fx.contains(&Effect::Fetch(Resource::ReviewRequests)),
+            "review requests live on the Reviews tab"
+        );
         assert_eq!(update(&mut app, key('3')), vec![]);
     }
 

@@ -212,6 +212,10 @@ DROP TABLE guide_move;
 ALTER TABLE reviews ADD COLUMN agents INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE reviews ADD COLUMN too_large TEXT;
 ",
+    // The issue a task is for (`task new --from-issue`).
+    r"
+ALTER TABLE tasks ADD COLUMN issue_number INTEGER;
+",
 ];
 
 const PROJECT_COLUMNS: &str = "id, name, root, owner, repo, default_branch, registered_at";
@@ -568,9 +572,16 @@ impl Store for SqliteStore {
 }
 
 const TASK_COLUMNS: &str = "id, project_id, name, slug, kind, owner, branch, base, worktree, \
-                            owned_paths, status, created_at, updated_at, pr_number, priority";
+                            owned_paths, status, created_at, updated_at, pr_number, priority, \
+                            issue_number";
 
-struct RawTask([String; 13], Option<String>, Option<i64>, String);
+struct RawTask(
+    [String; 13],
+    Option<String>,
+    Option<i64>,
+    String,
+    Option<i64>,
+);
 
 fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
     Ok(RawTask(
@@ -592,6 +603,7 @@ fn raw_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTask> {
         row.get(5)?,
         row.get(13)?,
         row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -616,6 +628,7 @@ impl RawTask {
             owner,
             pr_number,
             priority,
+            issue,
         ) = self;
         Ok(Task {
             id: id.parse::<TaskId>().map_err(corrupt)?,
@@ -634,6 +647,7 @@ impl RawTask {
             status: TaskStatus::parse(&status)
                 .ok_or_else(|| corrupt(format!("task status {status}")))?,
             pr_number: pr_number.map(u64::try_from).transpose().map_err(corrupt)?,
+            issue: issue.map(u64::try_from).transpose().map_err(corrupt)?,
             priority: TaskPriority::parse(&priority)
                 .ok_or_else(|| corrupt(format!("task priority {priority}")))?,
             created_at: created.parse::<Timestamp>().map_err(corrupt)?,
@@ -657,7 +671,7 @@ impl TaskStore for SqliteStore {
             c.execute(
                 &format!(
                     "INSERT INTO tasks ({TASK_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                 ),
                 params![
                     t.id.to_string(),
@@ -678,6 +692,7 @@ impl TaskStore for SqliteStore {
                         .transpose()
                         .map_err(corrupt)?,
                     t.priority.as_str(),
+                    t.issue.map(i64::try_from).transpose().map_err(corrupt)?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;

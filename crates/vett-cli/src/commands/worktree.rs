@@ -119,13 +119,7 @@ async fn open(ctx: &Ctx, target: &str) -> CmdResult {
         .filter(|s| !s.is_empty())
         .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
     let name = dir_name(&row.path);
-    let plan = vett_launch::shell_plan(
-        Path::new(&row.path),
-        &name,
-        &shell,
-        &term,
-        &ctx.paths.launchers(),
-    );
+    let plan = vett_launch::shell_plan(Path::new(&row.path), &name, &shell, &term);
     spawn(&plan)?;
     if ctx.json {
         output::print_json(&serde_json::json!({ "path": row.path, "terminal": term.kind.name() }));
@@ -237,7 +231,7 @@ async fn launch_plain(ctx: &Ctx, row: &WorktreeRowDto, yes: bool) -> CmdResult {
             .clone()
             .unwrap_or_else(|| PathBuf::from("claude")),
     };
-    let plan = vett_launch::plan(&req, &term, &ctx.paths.launchers())
+    let plan = vett_launch::plan(&req, &term)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, e.to_string()))?;
     spawn(&plan)?;
     if ctx.json {

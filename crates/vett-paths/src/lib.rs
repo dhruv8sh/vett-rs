@@ -115,11 +115,6 @@ impl Paths {
         self.log_dir().join("daemon.log")
     }
 
-    /// Launcher scripts for terminals that cannot take a working directory (mode 0700).
-    pub fn launchers(&self) -> PathBuf {
-        self.data_dir.join("launchers")
-    }
-
     pub fn managed_worktrees(&self) -> PathBuf {
         self.data_dir.join("worktrees")
     }
