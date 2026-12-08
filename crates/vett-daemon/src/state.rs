@@ -20,6 +20,7 @@ use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
+use vett_core::services::milestones::MilestoneService;
 use vett_core::services::notify::NotifyService;
 use vett_core::services::power::KeepAwakeService;
 use vett_core::services::project_views::ProjectViewsService;
@@ -76,6 +77,7 @@ pub struct Inner {
     pub projects: ProjectService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
+    pub milestones: MilestoneService,
     pub project_views: ProjectViewsService,
     pub worktrees: WorktreeService,
     pub tasks: TaskService,
@@ -164,6 +166,19 @@ fn authoring_service(
         events.clone(),
     )
     .with_board_prefs(boards.clone())
+}
+
+fn milestone_service(
+    ports: &Ports,
+    events: &Arc<EventLog>,
+    settings: &Arc<SettingsService>,
+) -> MilestoneService {
+    MilestoneService::new(
+        ports.store.clone(),
+        ports.forge.clone(),
+        events.clone(),
+        settings.clone(),
+    )
 }
 
 fn keep_awake_service(
@@ -375,6 +390,7 @@ impl AppState {
             projects,
             forge_query,
             forge_meta,
+            milestones: milestone_service(&ports, &events, &settings),
             project_views,
             worktrees,
             tasks,

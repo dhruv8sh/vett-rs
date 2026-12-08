@@ -17,7 +17,7 @@ use crate::error::PortError;
 use crate::event::{Event, NewEvent};
 use crate::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, ItemKind, Label, LabelEdit, LinkedPr,
-    ListQuery, Milestone, NewIssue, NewPr, ProjectItem, PullRequest,
+    ListQuery, Milestone, MilestoneEdit, NewIssue, NewMilestone, NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -186,10 +186,25 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// Creates a milestone. `Conflict` when `repo` already has one with that title.
+    async fn create_milestone(
+        &self,
+        repo: &RepoSlug,
+        milestone: &NewMilestone,
+    ) -> Result<Milestone, PortError>;
+    /// Changes milestone `number` of `repo` (title, description, due date, open/closed).
+    async fn update_milestone(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        edit: &MilestoneEdit,
+    ) -> Result<Milestone, PortError>;
+    /// Deletes milestone `number` of `repo` (its items are left in no milestone).
+    async fn delete_milestone(&self, repo: &RepoSlug, number: u64) -> Result<(), PortError>;
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
-    /// its milestone (`None`). Never creates a milestone.
+    /// its milestone (`None`).
     async fn set_milestone(
         &self,
         repo: &RepoSlug,

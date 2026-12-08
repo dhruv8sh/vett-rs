@@ -23,6 +23,8 @@ It is built for two kinds of user:
   agent drafting the title and body. A task follows its pull request: `in_review` once it is
   open, `done` once it merged.
 - **Issues.** Open issues drafted by an agent from a rough description or a review comment.
+- **Milestones.** Create, edit, close, reopen and delete milestones, roll open items to the
+  next one, and propose the next version (`milestones.semver` makes titles `vX.Y.Z`).
 - **Pull request status.** Pull requests and review requests show merge conflicts and CI
   status, with failing checks highlighted; open one to see its failing checks and reviews
   before going to the browser.
@@ -133,6 +135,13 @@ vett pr ready 123                     # or `vett pr draft 123`
 vett pr label 123 --add bug --remove wip
 vett issue milestone 45 v2.1          # or `--none`
 vett pr open 123                      # in the browser; --print just prints the URL
+
+# Milestones
+vett milestone create v0.5.0 --due 2027-01-31
+vett milestone show v0.4.0            # progress, open P0/P1 count, open items
+vett milestone next minor             # create the version after the latest one (asks first)
+vett milestone roll v0.4.0 v0.5.0     # move the open items (lists them and asks first)
+vett milestone close v0.4.0           # refused with open items: --roll-to v0.5.0 or --force
 
 # Builds
 vett build run -- cargo test          # through the machine-wide queue

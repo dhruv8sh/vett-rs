@@ -2343,3 +2343,28 @@ fn worktree_list_and_prune_dry_run() {
     assert_eq!(code, 0, "{report}");
     assert!(!extra.exists());
 }
+
+#[test]
+fn milestone_list_next_and_usage_errors() {
+    let env = Env::new();
+    let (code, body) = env.json(&["milestone", "list"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"][0]["title"], "v2.1");
+    assert_eq!(body["items"][0]["repo"], "acme/widget");
+
+    // The fixture's titles (v2.1, v1.0) are not three-part versions: next starts at v0.1.0.
+    let (code, body) = env.json(&["milestone", "next", "--dry-run"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["version"], "v0.1.0");
+    let (code, body) = env.json(&["milestone", "next", "major", "--dry-run"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["version"], "v1.0.0");
+
+    let (code, body) = env.json(&["milestone", "edit", "v2.1"]);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "usage");
+    let (code, body) = env.json(&["milestone", "create", "v9.0.0", "--due", "tomorrow"]);
+    assert_eq!(code, 2, "{body}");
+    let (code, body) = env.json(&["milestone", "roll", "v2.1", "v1.0", "--project", "nope"]);
+    assert_eq!(code, 3, "{body}");
+}

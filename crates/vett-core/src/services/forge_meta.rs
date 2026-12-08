@@ -159,7 +159,10 @@ impl ForgeMetaService {
             {
                 return Err(CoreError::Invalid {
                     message: format!("{repo} has no open milestone `{title}`"),
-                    hint: Some("vett never creates milestones; pick an existing one".to_string()),
+                    hint: Some(
+                        "create it with `vett milestone create`, or pick an existing one"
+                            .to_string(),
+                    ),
                 });
             }
         }

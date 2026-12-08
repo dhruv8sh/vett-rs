@@ -1451,3 +1451,126 @@ mod project_views {
         assert_eq!(found[&41].len(), 3);
     }
 }
+
+mod milestone_writes {
+    use vett_core::Timestamp;
+    use vett_core::forge::{MilestoneEdit, MilestoneState, NewMilestone};
+
+    use super::*;
+
+    const MILESTONE: &str = r#"{"url": "https://api.github.com/repos/acme/widget/milestones/4",
+        "html_url": "https://github.com/acme/widget/milestone/4", "number": 4, "title": "v0.5.0",
+        "description": "Next", "state": "open", "open_issues": 0, "closed_issues": 0,
+        "due_on": "2027-01-31T08:00:00Z"}"#;
+
+    /// A fake gh that records its argv and stdin, then prints `MILESTONE`.
+    fn gh(dir: &Path) -> PathBuf {
+        let response = dir.join("response.json");
+        std::fs::write(&response, MILESTONE).unwrap();
+        fake_gh(
+            dir,
+            &format!(
+                "printf '%s\\n' \"$@\" > '{d}/argv'\ncat > '{d}/stdin'\ncat '{r}'",
+                d = dir.display(),
+                r = response.display()
+            ),
+        )
+    }
+
+    fn argv(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn stdin(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("stdin")).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_milestone_posts_the_fields_and_reads_the_new_milestone() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = GhForge::new(gh(dir.path()))
+            .create_milestone(
+                &repo(),
+                &NewMilestone {
+                    title: "v0.5.0".into(),
+                    description: "Next".into(),
+                    due_on: Some("2027-01-31T12:00:00Z".parse::<Timestamp>().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(made.number, 4);
+        assert_eq!(made.repo, repo());
+        assert_eq!(made.state, MilestoneState::Open);
+        assert_eq!(
+            argv(dir.path()),
+            [
+                "api",
+                "repos/acme/widget/milestones",
+                "--method",
+                "POST",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(
+            stdin(dir.path()),
+            serde_json::json!({
+                "title": "v0.5.0",
+                "description": "Next",
+                "due_on": "2027-01-31T12:00:00Z",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_milestone_patches_only_the_given_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        GhForge::new(gh(dir.path()))
+            .update_milestone(
+                &repo(),
+                4,
+                &MilestoneEdit {
+                    due_on: Some(None),
+                    state: Some(MilestoneState::Closed),
+                    ..MilestoneEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            argv(dir.path())[..4],
+            ["api", "repos/acme/widget/milestones/4", "--method", "PATCH"]
+        );
+        assert_eq!(
+            stdin(dir.path()),
+            serde_json::json!({ "due_on": null, "state": "closed" })
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_milestone_sends_a_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "printf '%s\\n' \"$@\" > '{d}/argv'",
+            d = dir.path().display()
+        );
+        GhForge::new(fake_gh(dir.path(), &script))
+            .delete_milestone(&repo(), 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            argv(dir.path()),
+            [
+                "api",
+                "repos/acme/widget/milestones/4",
+                "--method",
+                "DELETE"
+            ]
+        );
+    }
+}

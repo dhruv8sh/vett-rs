@@ -76,6 +76,12 @@ pub enum Command {
         #[command(subcommand)]
         command: IssueCommand,
     },
+    /// Create, close and roll milestones (versions like v0.5.0 with `milestones.semver`)
+    #[command(after_help = crate::commands::milestone::MILESTONE_HELP)]
+    Milestone {
+        #[command(subcommand)]
+        command: crate::commands::milestone::MilestoneCommand,
+    },
     /// What agent calls cost: totals since a time, by project, action, day or model
     Cost(CostArgs),
     /// Desktop notifications (sent by the daemon per `notifications.*`)
