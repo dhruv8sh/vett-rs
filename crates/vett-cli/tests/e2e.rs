@@ -2432,6 +2432,7 @@ fn task_launch_via_codex_and_vscode_codex() {
     ]);
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["launcher"], "codex");
+    assert_eq!(launched["mode"], "auto");
     assert_eq!(launched["prompt_delivery"], "cli_arg");
     let argv = recorded_argv(&record);
     assert_eq!(argv[0], worktree);
@@ -2467,6 +2468,7 @@ fn task_launch_via_codex_and_vscode_codex() {
     ]);
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["launcher"], "vscode-codex");
+    assert_eq!(launched["mode"], "default");
     assert_eq!(launched["target"], "vscode (openai.chatgpt)");
     assert_eq!(recorded_argv(&code_record), ["add-codex", &worktree]);
     assert_eq!(recorded_argv(&url_record), ["vscode://openai.chatgpt/open"]);

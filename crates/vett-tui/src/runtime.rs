@@ -697,6 +697,17 @@ fn launch_error_body(err: &vett_launch::launcher::LaunchError) -> ErrorBody {
     }
 }
 
+/// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
+async fn execute_prepared(
+    prepared: vett_launch::launcher::PreparedLaunch,
+    dir: PathBuf,
+) -> Result<vett_launch::launcher::LaunchOutcome, ErrorBody> {
+    tokio::task::spawn_blocking(move || prepared.execute(&dir))
+        .await
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
+        .map_err(|e| launch_error_body(&e))
+}
+
 /// Opens the configured default launcher without a prompt in the worktree.
 async fn launch_plain(client: &Client, options: &Options, path: String, project: String) -> Msg {
     let name = dir_name(&path);
@@ -730,9 +741,9 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match prepared.execute(&options.launchers) {
+    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
         Ok(o) => o,
-        Err(e) => return failed(launch_error_body(&e)),
+        Err(e) => return failed(e),
     };
     Msg::Done(Done::Launched {
         slug: name,
@@ -751,6 +762,11 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
     let launcher = match registry.get(&spec.launcher) {
         Ok(l) => l,
         Err(e) => return failed(launch_error_body(&e)),
+    };
+    let effective_mode = if launcher.capabilities().supports_mode {
+        spec.mode
+    } else {
+        vett_launch::Mode::Default
     };
     let env = launch_env(client, options, &spec.project).await;
     let input = vett_launch::launcher::LaunchInput {
@@ -775,9 +791,9 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match prepared.execute(&options.launchers) {
+    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
         Ok(o) => o,
-        Err(e) => return failed(launch_error_body(&e)),
+        Err(e) => return failed(e),
     };
     let recorded = client
         .post_query::<_, _, TaskDto>(
@@ -786,7 +802,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
                 project: Some(spec.project.clone()),
             },
             &TaskLaunchedReq {
-                mode: spec.mode.as_str().to_string(),
+                mode: effective_mode.as_str().to_string(),
                 effort: spec.effort.clone(),
                 terminal: outcome.target.clone(),
                 launcher: Some(outcome.launcher.clone()),

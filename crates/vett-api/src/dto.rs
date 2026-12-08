@@ -223,6 +223,15 @@ pub struct AgentDto {
     pub status: Option<String>,
 }
 
+impl AgentDto {
+    /// Returns `true` when this entry represents an active AI agent session rather than a
+    /// passive open IDE window (`vscode`).
+    #[must_use]
+    pub fn is_active_agent(&self) -> bool {
+        self.launcher != "vscode"
+    }
+}
+
 /// A worktree of a registered project and the sessions running in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRowDto {

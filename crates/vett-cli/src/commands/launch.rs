@@ -11,7 +11,7 @@ use vett_api::{
     TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskQuery, routes,
 };
 use vett_daemon::config::Config;
-use vett_launch::launcher::{LaunchEnv, LaunchError, LaunchInput};
+use vett_launch::launcher::{LaunchEnv, LaunchError, LaunchInput, LaunchOutcome, PreparedLaunch};
 use vett_launch::{Attached, Mode, refs, terminal};
 
 use super::{CmdResult, apps, cwd};
@@ -123,9 +123,7 @@ pub async fn run_with(
     let prepared = launcher.prepare(&input).map_err(|e| launch_error(&e))?;
     ask(asks, mode, &task.slug, launcher.id(), &prepared.target)?;
 
-    let outcome = prepared
-        .execute(&ctx.paths.launchers())
-        .map_err(|e| launch_error(&e))?;
+    let outcome = execute_prepared(ctx, prepared).await?;
     for w in &outcome.warnings {
         eprintln!("warning: {w}");
     }
@@ -137,7 +135,7 @@ pub async fn run_with(
             &routes::task_launched(&task.id),
             &TaskQuery { project },
             &TaskLaunchedReq {
-                mode: mode.as_str().to_string(),
+                mode: effective_mode.as_str().to_string(),
                 effort: launch.effort.clone(),
                 terminal: outcome.target.clone(),
                 launcher: Some(outcome.launcher.clone()),
@@ -156,7 +154,7 @@ pub async fn run_with(
             launcher: &outcome.launcher,
             target: &outcome.target,
             prompt_delivery: outcome.prompt_delivery.as_str(),
-            mode: mode.as_str(),
+            mode: effective_mode.as_str(),
             effort: launch.effort.as_deref(),
             model: launch.model.as_deref(),
             terminal: &outcome.target,
@@ -173,13 +171,25 @@ pub async fn run_with(
         out!(
             "Launched {} ({}) for {} in {}",
             outcome.launcher,
-            mode.as_str(),
+            effective_mode.as_str(),
             task.slug,
             outcome.target
         );
         out!("  worktree: {}", task.worktree);
     }
     Ok(())
+}
+
+/// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
+pub(super) async fn execute_prepared(
+    ctx: &Ctx,
+    prepared: PreparedLaunch,
+) -> Result<LaunchOutcome, ErrorBody> {
+    let dir = ctx.paths.launchers();
+    tokio::task::spawn_blocking(move || prepared.execute(&dir))
+        .await
+        .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
+        .map_err(|e| launch_error(&e))
 }
 
 pub(super) fn resolve_launcher_id(

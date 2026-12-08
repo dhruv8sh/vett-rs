@@ -458,8 +458,8 @@ fn pr_task_action(app: &App, pr: &SelectedPr<'_>) -> (&'static str, Action) {
         prompt
     } else {
         format!(
-            "{prompt}\n\nNote: this task runs on branch vett/<slug> based on `{}`. Push fixes to the PR with `git push origin HEAD:{}`.",
-            pr.head_ref, pr.head_ref
+            "{prompt}\n\nNote: this task runs on branch vett/<slug> based on `{}`. Before pushing fixes to PR #{}, check its head repository with `gh pr view {} -R {} --json headRepositoryOwner,headRefName` so you push HEAD to `{}` on the PR's head remote rather than creating a new branch on origin.",
+            pr.head_ref, pr.number, pr.number, pr.repo, pr.head_ref
         )
     });
     ("new task", Action::OpenNewTask(Box::new(form)))
@@ -1320,11 +1320,12 @@ mod tests {
         assert_eq!(form.base, "add-thing");
         assert!(form.launch);
         assert_eq!(form.from.as_deref(), Some("o/a#1"));
+        let prompt = form.prompt.as_deref().unwrap();
         assert!(
-            form.prompt
-                .as_deref()
-                .unwrap()
-                .contains("git push origin HEAD:add-thing")
+            prompt.contains("gh pr view 1 -R o/a --json headRepositoryOwner,headRefName")
+                && prompt.contains("add-thing")
+                && !prompt.contains("git push origin HEAD:"),
+            "{prompt}"
         );
     }
 

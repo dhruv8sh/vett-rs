@@ -53,7 +53,7 @@ pub fn copy_with(text: &str, program: &Path, args: &[&str]) -> Result<(), Clipbo
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| ClipboardError::Spawn {
             program: name.clone(),
@@ -67,21 +67,14 @@ pub fn copy_with(text: &str, program: &Path, args: &[&str]) -> Result<(), Clipbo
                 message: e.to_string(),
             })?;
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| ClipboardError::Failed {
-            program: name.clone(),
-            message: e.to_string(),
-        })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let status = child.wait().map_err(|e| ClipboardError::Failed {
+        program: name.clone(),
+        message: e.to_string(),
+    })?;
+    if !status.success() {
         return Err(ClipboardError::Failed {
             program: name,
-            message: if stderr.is_empty() {
-                format!("exit status {}", out.status)
-            } else {
-                stderr
-            },
+            message: format!("exit status {status}"),
         });
     }
     Ok(())
@@ -175,5 +168,39 @@ mod tests {
         let fallback = write_prompt_fallback(&dir.path().join("launchers"), "fix/a", "p").unwrap();
         assert!(fallback.ends_with("prompt-fix-a.md"));
         assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "p");
+    }
+
+    #[test]
+    fn returns_without_waiting_on_forked_clipboard_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("copied");
+        let pidfile = dir.path().join("daemon.pid");
+        let tool = dir.path().join("fake-wl-copy");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\ncat > '{}'\nsleep 30 &\necho $! > '{}'\n",
+                out.display().to_string().replace('\'', "'\\''"),
+                pidfile.display().to_string().replace('\'', "'\\''"),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        copy_with("hello wayland", &tool, &[]).unwrap();
+        let elapsed = start.elapsed();
+
+        if let Ok(pid) = std::fs::read_to_string(&pidfile)
+            && !pid.trim().is_empty()
+        {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "copy_with blocked on background child for {elapsed:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello wayland");
     }
 }

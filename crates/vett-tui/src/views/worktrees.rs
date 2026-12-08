@@ -41,11 +41,15 @@ pub struct WorktreesState {
 }
 
 fn is_idle(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(Vec::is_empty)
+    row.agents
+        .as_ref()
+        .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
 fn is_busy(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(|a| !a.is_empty())
+    row.agents
+        .as_ref()
+        .is_some_and(|a| a.iter().any(AgentDto::is_active_agent))
 }
 
 /// The texts `/` matches.
@@ -232,7 +236,7 @@ fn inspect_selected(app: &mut App) {
         format!("state    {dirty}"),
         format!("agents   {agents}"),
     ];
-    let removable = row.kind != "main" && row.agents.as_ref().is_some_and(Vec::is_empty);
+    let removable = row.kind != "main" && is_idle(&row);
     if !removable {
         lines.push(String::new());
         if row.kind == "main" {
@@ -846,5 +850,29 @@ mod tests {
         update(&mut app, key('i'));
         let screen = render(&app, 150, 12);
         assert!(screen.contains("Worktrees (2/4)"), "{screen}");
+    }
+
+    #[test]
+    fn plain_vscode_window_shows_in_map_but_counts_as_idle() {
+        let mut app = open();
+        let mut map = worktree_map();
+        map.items[2].agents = Some(vec![vett_api::AgentDto {
+            pid: 99,
+            started: "2026-12-08T09:00:00Z".into(),
+            vett_task: None,
+            launcher: "vscode".into(),
+            status: Some("open".into()),
+        }]);
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+        update(&mut app, key('i'));
+        let screen = render(&app, 150, 12);
+        assert!(screen.contains("Worktrees (2/4)"), "{screen}");
+        assert!(screen.contains("vscode"), "{screen}");
+
+        // `/wt/docs` has only a plain `vscode` window, so `x` still allows removing it.
+        update(&mut app, key('j'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Remove idle worktree?"), "{screen}");
     }
 }

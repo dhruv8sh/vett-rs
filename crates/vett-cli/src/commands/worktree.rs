@@ -6,8 +6,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use vett_api::{
-    ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto, TaskQuery,
-    WorktreeMapDto, WorktreeRowDto, routes,
+    AgentDto, ErrorBody, ErrorCode, PruneReportDto, PruneReq, ScopeParam, ScopeParams, TaskDto,
+    TaskQuery, WorktreeMapDto, WorktreeRowDto, routes,
 };
 use vett_daemon::config::Config;
 use vett_launch::Mode;
@@ -44,7 +44,9 @@ fn scope(current: bool) -> Result<ScopeParams, ErrorBody> {
 }
 
 fn is_idle(row: &WorktreeRowDto) -> bool {
-    row.agents.as_ref().is_some_and(Vec::is_empty)
+    row.agents
+        .as_ref()
+        .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
 async fn list(ctx: &Ctx, idle: bool, current: bool) -> CmdResult {
@@ -156,7 +158,10 @@ fn has_tty() -> bool {
 
 async fn launch(ctx: &Ctx, target: &str, via: Option<String>, yes: bool) -> CmdResult {
     let row = target_row(ctx, target).await?;
-    let busy = row.agents.as_ref().is_some_and(|a| !a.is_empty());
+    let busy = row
+        .agents
+        .as_ref()
+        .is_some_and(|a| a.iter().any(AgentDto::is_active_agent));
     if busy {
         if yes || !has_tty() {
             return Err(ErrorBody::new(
@@ -245,9 +250,7 @@ async fn launch_plain(
             }
         })?;
 
-    let outcome = prepared
-        .execute(&ctx.paths.launchers())
-        .map_err(|e| super::launch::launch_error(&e))?;
+    let outcome = super::launch::execute_prepared(ctx, prepared).await?;
     if ctx.json {
         output::print_json(&serde_json::json!({
             "path": row.path,

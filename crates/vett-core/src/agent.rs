@@ -28,3 +28,13 @@ pub struct AgentProcess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
+
+impl AgentProcess {
+    /// Returns `true` when this entry represents a live AI agent session rather than a
+    /// passive open IDE window (`vscode`), which is shown in the map without blocking
+    /// idle/prune/launch checks.
+    #[must_use]
+    pub fn is_active_agent(&self) -> bool {
+        self.launcher != "vscode"
+    }
+}

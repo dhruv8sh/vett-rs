@@ -58,8 +58,41 @@ fn is_vscode_proc(p: &ProcInfo) -> bool {
         || p.cmd.iter().any(|a| a == "--type=extensionHost")
 }
 
-fn has_vscode_ancestor(ancestors: &[&ProcInfo]) -> bool {
-    ancestors.iter().any(|a| is_vscode_proc(a))
+fn is_shell(p: &ProcInfo) -> bool {
+    let base = p.name.strip_prefix('-').unwrap_or(&p.name);
+    let base = Path::new(base)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(base);
+    matches!(
+        base,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh"
+    )
+}
+
+fn is_vscode_extension_host(p: &ProcInfo) -> bool {
+    p.cmd.iter().any(|a| a == "--type=extensionHost")
+}
+
+fn is_vscode_pty_host(p: &ProcInfo) -> bool {
+    p.cmd.iter().any(|a| a == "--type=ptyHost")
+}
+
+/// Returns `true` only when the nearest VS Code ancestor is the extension host with no
+/// shell or PTY host between it and the agent process (excludes integrated terminals).
+fn is_vscode_extension_spawned(ancestors: &[&ProcInfo]) -> bool {
+    for a in ancestors {
+        if is_shell(a) || is_vscode_pty_host(a) {
+            return false;
+        }
+        if is_vscode_extension_host(a) {
+            return true;
+        }
+        if is_vscode_proc(a) {
+            return false;
+        }
+    }
+    false
 }
 
 fn is_claude(p: &ProcInfo) -> bool {
@@ -92,7 +125,7 @@ impl ProcessMatcher for ClaudeMatcher {
             return None;
         }
         let cwd = proc.cwd.clone()?;
-        let launcher = if has_vscode_ancestor(ancestors) {
+        let launcher = if is_vscode_extension_spawned(ancestors) {
             "vscode-claude"
         } else {
             "claude"
@@ -113,7 +146,7 @@ impl ProcessMatcher for CodexMatcher {
             return None;
         }
         let cwd = proc.cwd.clone()?;
-        let launcher = if has_vscode_ancestor(ancestors) {
+        let launcher = if is_vscode_extension_spawned(ancestors) {
             "vscode-codex"
         } else {
             "codex"
@@ -385,10 +418,40 @@ mod tests {
     }
 
     #[test]
+    fn integrated_terminal_agent_is_not_tagged_as_vscode_extension() {
+        let mut code = proc(2, Some(1), "Code", &["Code", "--folder-uri=file:///other"]);
+        code.cwd = None;
+        let mut pty = proc(3, Some(2), "Code", &["Code", "--type=ptyHost"]);
+        pty.cwd = None;
+        let mut ext = proc(4, Some(2), "Code", &["Code", "--type=extensionHost"]);
+        ext.cwd = None;
+        let bash_from_code = proc(5, Some(2), "bash", &["bash"]);
+        let zsh_from_pty = proc(6, Some(3), "zsh", &["-zsh"]);
+        let bash_from_ext = proc(7, Some(4), "bash", &["bash"]);
+        let procs = [
+            code,
+            pty,
+            ext,
+            bash_from_code,
+            zsh_from_pty,
+            bash_from_ext,
+            proc(10, Some(5), "claude", &["claude"]),
+            proc(11, Some(6), "codex", &["codex"]),
+            proc(12, Some(7), "claude", &["claude"]),
+        ];
+        let found = sessions(&procs);
+        assert_eq!(found[0].launcher, "claude");
+        assert_eq!(found[1].launcher, "codex");
+        assert_eq!(found[2].launcher, "claude");
+    }
+
+    #[test]
     fn vscode_window_is_suppressed_when_agent_child_is_running_in_folder() {
         let mut win = proc(2, Some(1), "Code", &["Code", "--folder-uri=file:///work"]);
         win.cwd = None;
-        let procs = [win, proc(10, Some(2), "codex", &["codex"])];
+        let mut ext = proc(3, Some(2), "Code", &["Code", "--type=extensionHost"]);
+        ext.cwd = None;
+        let procs = [win, ext, proc(10, Some(3), "codex", &["codex"])];
         let found = sessions(&procs);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].pid, 10);
