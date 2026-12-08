@@ -402,6 +402,18 @@ pub trait Vcs: Send + Sync {
         branch: &str,
         max_diff: usize,
     ) -> Result<Comparison, PortError>;
+    /// Whether local branch `branch` was committed to after `since` (in a later second) and its tip is
+    /// contained in `base` (resolved like `compare`'s base): work that landed without a
+    /// pull request vett saw. A branch whose tip is older than `since` (nothing committed
+    /// since the task began) is never merged. `false` when either branch is missing.
+    async fn merged_since(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        base: &str,
+        branch: &str,
+        since: Timestamp,
+    ) -> Result<bool, PortError>;
     /// Pushes local branch `branch` to the branch of the same name on the remote whose URL
     /// names `repo` (`origin` when none does), setting it as upstream. Never forces:
     /// `Conflict` when the remote rejects it. Returns the remote's name.

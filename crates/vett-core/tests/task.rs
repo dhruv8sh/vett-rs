@@ -84,6 +84,8 @@ fn status_transitions_follow_the_state_machine() {
         (Claimed, Done),
         (InProgress, Done),
         (Blocked, Done),
+        // Its work merged after all.
+        (Abandoned, Done),
     ];
     for (from, to) in allowed {
         assert!(from.can_move_to(to), "{from} -> {to} should be allowed");
@@ -91,6 +93,8 @@ fn status_transitions_follow_the_state_machine() {
     let refused = [
         (Done, Blocked),
         (Abandoned, Planned),
+        (Abandoned, InReview),
+        (Done, Abandoned),
         (InReview, Planned),
         (InReview, InProgress),
         (Done, InReview),

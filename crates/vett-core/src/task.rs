@@ -190,9 +190,12 @@ impl TaskStatus {
     /// Forward along `Planned` → `Claimed` → `InProgress` → `InReview` → `Done`, skipping
     /// steps when the work got ahead (a pull request opened or merged); `Blocked` and
     /// `Abandoned` from any non-terminal state; from `Blocked` to any state past `Planned`.
-    /// Terminal states never move, nothing moves back to `Planned`, and a state never "moves"
-    /// to itself.
+    /// `Abandoned` moves to `Done` only (its work merged anyway); otherwise terminal states
+    /// never move, nothing moves back to `Planned`, and a state never "moves" to itself.
     pub fn can_move_to(self, to: Self) -> bool {
+        if self == Self::Abandoned && to == Self::Done {
+            return true;
+        }
         if self.is_terminal() || self == to {
             return false;
         }

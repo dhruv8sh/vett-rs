@@ -637,8 +637,9 @@ pub struct TaskMovedDto {
     pub task: TaskDto,
     /// Its status before; [`TaskDto::status`] is the new one.
     pub from: String,
-    /// The pull request that moved it.
-    pub pr: u64,
+    /// The pull request that moved it; absent when its branch merged without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
 }
 
 /// `POST /v1/tasks/sync-prs` (the project is in the query, as for listing tasks).

@@ -1388,9 +1388,18 @@ pub struct FakeVcs {
     pushes: Mutex<Vec<(PathBuf, String)>>,
     fail_next_push: Mutex<Option<PortError>>,
     files: Mutex<HashMap<(PathBuf, String), Vec<RepoFile>>>,
+    merged: Mutex<Vec<(PathBuf, String)>>,
 }
 
 impl FakeVcs {
+    /// Makes `merged_since` report `branch` of `root` as merged (whatever the base and time).
+    pub fn set_merged(&self, root: &str, branch: &str) {
+        self.merged
+            .lock()
+            .unwrap()
+            .push((PathBuf::from(root), branch.to_string()));
+    }
+
     /// What `compare` reports for `branch` of `root` (whatever the base). Without one, an
     /// existing branch is 0 commits ahead and a missing one is `NotFound`.
     pub fn set_comparison(&self, root: &str, branch: &str, cmp: Comparison) {
@@ -1722,6 +1731,22 @@ impl Vcs for FakeVcs {
     async fn remove_empty_dir(&self, path: &Path) -> Result<(), PortError> {
         self.removed_dirs.lock().unwrap().push(path.to_path_buf());
         Ok(())
+    }
+
+    async fn merged_since(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        _base: &str,
+        branch: &str,
+        _since: vett_core::Timestamp,
+    ) -> Result<bool, PortError> {
+        Ok(self
+            .merged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(r, b)| r == root && b == branch))
     }
 
     async fn compare(

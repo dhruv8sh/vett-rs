@@ -53,8 +53,8 @@ pub const SYNC_PR_LIMIT: u32 = 200;
 pub struct Synced {
     pub task: Task,
     pub from: TaskStatus,
-    /// The pull request that moved it.
-    pub pr: u64,
+    /// The pull request that moved it; `None` when its branch merged without one.
+    pub pr: Option<u64>,
 }
 
 /// What [`TaskService::sync_prs`] did.
@@ -242,8 +242,9 @@ impl TaskService {
 
     /// Marks the task abandoned. With `remove_worktree`, removes its worktree first (refused
     /// with `Conflict` if it has local changes, unless `force`). The branch is always kept.
-    /// An already abandoned task with `remove_worktree` only has its worktree removed (no
-    /// `task.updated`), so a worktree left behind can be cleaned up later.
+    /// An already abandoned or done task with `remove_worktree` only has its worktree
+    /// removed (no `task.updated`, its status kept), so a worktree left behind can be
+    /// cleaned up later.
     pub async fn abandon(
         &self,
         id: TaskId,
@@ -253,7 +254,7 @@ impl TaskService {
         let _guard = self.write_lock.lock().await;
         let mut task = self.get(id).await?;
         let from = task.status;
-        let already = from == TaskStatus::Abandoned && remove_worktree;
+        let already = from.is_terminal() && remove_worktree;
         if !already {
             task.move_to(TaskStatus::Abandoned, self.clock.now())?;
         }
@@ -333,8 +334,11 @@ impl TaskService {
     /// Moves tasks along from their pull requests: to `in_review` while one is open and to
     /// `done` once it merged. A task's pull request is the one it recorded (`vett pr
     /// create`), or else one whose head is the task's branch, which is then recorded. A
-    /// closed, unmerged pull request moves nothing. Only projects with unfinished tasks are
-    /// read, `project` alone when given; one that fails is skipped with a warning.
+    /// closed, unmerged pull request moves nothing. A task without a pull request moves to
+    /// `done` when its branch, committed to since the task began, is contained in the
+    /// project's default branch (merged without a pull request). Abandoned tasks are read
+    /// too, but only ever move to `done`. Only projects with unfinished or abandoned tasks
+    /// are read, `project` alone when given; one that fails is skipped with a warning.
     pub async fn sync_prs(&self, project: Option<ProjectId>) -> CoreResult<SyncReport> {
         let mut report = SyncReport::default();
         let open: Vec<Task> = self
@@ -342,7 +346,7 @@ impl TaskService {
             .list_tasks(project)
             .await?
             .into_iter()
-            .filter(|t| !t.status.is_terminal())
+            .filter(|t| t.status != TaskStatus::Done)
             .collect();
         let mut projects: Vec<ProjectId> = open.iter().map(|t| t.project).collect();
         projects.sort_unstable_by_key(|p| p.0);
@@ -364,6 +368,9 @@ impl TaskService {
             };
             for task in open.iter().filter(|t| t.project == id) {
                 let Some(pr) = task_pr(task, &prs) else {
+                    if let Some(synced) = self.sync_merged_branch(&project, task).await? {
+                        report.moved.push(synced);
+                    }
                     continue;
                 };
                 let to = match pr.state {
@@ -386,12 +393,53 @@ impl TaskService {
                     report.moved.push(Synced {
                         task,
                         from,
-                        pr: pr.number,
+                        pr: Some(pr.number),
                     });
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Moves `task` (without a pull request) to `done` when its branch merged into the
+    /// project's default branch. A branch that cannot be read is left alone.
+    async fn sync_merged_branch(
+        &self,
+        project: &Project,
+        task: &Task,
+    ) -> CoreResult<Option<Synced>> {
+        let Some(repo) = &project.repo else {
+            return Ok(None);
+        };
+        if task.pr_number.is_some() || !task.status.can_move_to(TaskStatus::Done) {
+            return Ok(None);
+        }
+        let merged = self
+            .vcs
+            .merged_since(
+                &project.root,
+                repo,
+                &project.default_branch,
+                &task.branch,
+                task.created_at,
+            )
+            .await
+            .unwrap_or(false);
+        if !merged {
+            return Ok(None);
+        }
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(task.id).await?;
+        let from = task.status;
+        if task.pr_number.is_some() || !from.can_move_to(TaskStatus::Done) {
+            return Ok(None);
+        }
+        let task = self.move_task(task, TaskStatus::Done, None).await?;
+        Ok(Some(Synced {
+            task,
+            from,
+            pr: None,
+        }))
     }
 
     /// Open pull requests first, then closed ones, each newest first.

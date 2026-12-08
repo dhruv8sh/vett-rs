@@ -482,7 +482,7 @@ async fn sync_prs_follows_pull_requests_to_review_and_done() {
     let mut moved: Vec<(String, TaskStatus, TaskStatus, u64)> = report
         .moved
         .iter()
-        .map(|m| (m.task.slug.clone(), m.from, m.task.status, m.pr))
+        .map(|m| (m.task.slug.clone(), m.from, m.task.status, m.pr.unwrap()))
         .collect();
     moved.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
@@ -679,4 +679,65 @@ async fn a_task_from_pr_fetches_pr_head_cleans_ref_and_keeps_branch_base() {
         h.vcs.deleted_refs(),
         vec![(PathBuf::from("/src/widget"), "refs/vett/pr/7/".into())]
     );
+}
+
+#[tokio::test]
+async fn sync_prs_marks_a_task_done_when_its_branch_merged_without_a_pr() {
+    let h = harness().await;
+    let merged = h.tasks.create(new(h.widget, "Landed")).await.unwrap();
+    let abandoned = h.tasks.create(new(h.widget, "Gave up")).await.unwrap();
+    let unmerged = h.tasks.create(new(h.widget, "Pending")).await.unwrap();
+    h.tasks.abandon(abandoned.id, true, false).await.unwrap();
+    h.vcs.set_merged("/src/widget", "vett/landed");
+    h.vcs.set_merged("/src/widget", "vett/gave-up");
+
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    let mut moved: Vec<(String, TaskStatus, Option<u64>)> = report
+        .moved
+        .iter()
+        .map(|m| (m.task.slug.clone(), m.from, m.pr))
+        .collect();
+    moved.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        moved,
+        vec![
+            ("gave-up".into(), TaskStatus::Abandoned, None),
+            ("landed".into(), TaskStatus::Planned, None),
+        ]
+    );
+    let get = |id| {
+        let store = h.store.clone();
+        async move { store.get_task(id).await.unwrap().unwrap() }
+    };
+    assert_eq!(get(merged.id).await.status, TaskStatus::Done);
+    assert_eq!(get(abandoned.id).await.status, TaskStatus::Done);
+    assert_eq!(get(unmerged.id).await.status, TaskStatus::Planned);
+    assert_eq!(h.tasks.sync_prs(None).await.unwrap().moved, Vec::new());
+}
+
+#[tokio::test]
+async fn sync_prs_never_reopens_an_abandoned_task_for_an_open_pr() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    h.tasks.abandon(task.id, false, false).await.unwrap();
+    h.forge
+        .add_pr(task_pr(7, ItemState::Open, "vett/fix-login"));
+    assert_eq!(h.tasks.sync_prs(None).await.unwrap().moved, Vec::new());
+    let task = h.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Abandoned);
+    assert_eq!(task.pr_number, None);
+}
+
+#[tokio::test]
+async fn an_abandoned_task_can_be_marked_done_and_a_done_task_pruned() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    h.tasks.abandon(task.id, false, false).await.unwrap();
+    let done = h.tasks.set_status(task.id, TaskStatus::Done).await.unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+
+    let pruned = h.tasks.abandon(task.id, true, false).await.unwrap();
+    assert_eq!(pruned.status, TaskStatus::Done, "pruning keeps it done");
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
 }
