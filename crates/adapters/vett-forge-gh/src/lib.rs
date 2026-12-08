@@ -445,6 +445,34 @@ impl Forge for GhForge {
         parse::parse_milestone_items(repo, &json)
     }
 
+    async fn milestone_pull_requests(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError> {
+        let json = self.gh(args::milestone_items_args(repo, number)).await?;
+        parse::parse_milestone_pull_requests(repo, &json)
+    }
+
+    async fn create_draft_release(
+        &self,
+        repo: &RepoSlug,
+        release: &vett_core::forge::NewRelease,
+    ) -> Result<vett_core::forge::Release, PortError> {
+        let out = self
+            .create(
+                args::release_create_args(repo),
+                &args::new_release_body(release),
+                repo,
+                "release",
+            )
+            .await?;
+        if !out.success() {
+            return Err(Self::create_failure(&out, repo, "release"));
+        }
+        parse::parse_release(&out.stdout)
+    }
+
     async fn milestone_linked_prs(
         &self,
         repo: &RepoSlug,

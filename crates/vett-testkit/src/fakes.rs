@@ -330,6 +330,7 @@ struct ForgeData {
     posted: Vec<(RepoSlug, u64, PostReview)>,
     fail_next_post: Option<PortError>,
     milestones: Vec<Milestone>,
+    releases: Vec<(RepoSlug, vett_core::forge::NewRelease)>,
     labels: Vec<Label>,
     items: Vec<ForgeItem>,
     issue_comments: HashMap<(RepoSlug, u64), Vec<IssueComment>>,
@@ -451,6 +452,34 @@ impl FakeForge {
         self.0.lock().unwrap().milestones.push(milestone);
     }
     /// Milestones as they are now (after creates, updates and deletes).
+    /// Issues and pull requests in milestone `number` (the port splits them).
+    fn milestone_all(&self, repo: &RepoSlug, number: u64) -> Result<Vec<ForgeItem>, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(title) = data
+            .milestones
+            .iter()
+            .find(|m| &m.repo == repo && m.number == number)
+            .map(|m| m.title.clone())
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("milestone {number} of {repo} not found"),
+            ));
+        };
+        Ok(data
+            .items
+            .iter()
+            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
+            .cloned()
+            .collect())
+    }
+    /// The draft releases created, in order.
+    pub fn releases(&self) -> Vec<(RepoSlug, vett_core::forge::NewRelease)> {
+        self.0.lock().unwrap().releases.clone()
+    }
     pub fn milestones(&self) -> Vec<Milestone> {
         self.0.lock().unwrap().milestones.clone()
     }
@@ -845,27 +874,39 @@ impl Forge for FakeForge {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<Vec<ForgeItem>, PortError> {
-        let data = self.0.lock().unwrap();
+        let mut items = self.milestone_all(repo, number)?;
+        items.retain(|i| i.kind == ItemKind::Issue);
+        Ok(items)
+    }
+
+    async fn milestone_pull_requests(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<ForgeItem>, PortError> {
+        let mut items = self.milestone_all(repo, number)?;
+        items.retain(|i| i.kind == ItemKind::Pr);
+        Ok(items)
+    }
+
+    async fn create_draft_release(
+        &self,
+        repo: &RepoSlug,
+        release: &vett_core::forge::NewRelease,
+    ) -> Result<vett_core::forge::Release, PortError> {
+        let mut data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
-        let Some(title) = data
-            .milestones
-            .iter()
-            .find(|m| &m.repo == repo && m.number == number)
-            .map(|m| m.title.clone())
-        else {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("milestone {number} of {repo} not found"),
-            ));
-        };
-        Ok(data
-            .items
-            .iter()
-            .filter(|i| &i.repo == repo && i.milestone.as_deref() == Some(title.as_str()))
-            .cloned()
-            .collect())
+        data.releases.push((repo.clone(), release.clone()));
+        Ok(vett_core::forge::Release {
+            tag: release.tag.clone(),
+            url: format!(
+                "https://github.com/{repo}/releases/tag/untagged-{}",
+                data.releases.len()
+            ),
+            draft: true,
+        })
     }
 
     async fn issue_comments(

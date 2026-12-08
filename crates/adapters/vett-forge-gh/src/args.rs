@@ -215,6 +215,29 @@ pub fn milestone_items_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// `POST repos/{o}/{r}/releases`, the body on stdin.
+pub fn release_create_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{}/{}/releases", repo.owner, repo.name),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ]
+}
+
+/// The JSON body creating a draft release.
+pub fn new_release_body(r: &vett_core::forge::NewRelease) -> String {
+    serde_json::json!({
+        "tag_name": r.tag,
+        "name": r.name,
+        "body": r.body,
+        "draft": true,
+    })
+    .to_string()
+}
+
 pub fn issue_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     vec![
         "api".into(),

@@ -151,6 +151,8 @@ vett milestone next minor             # create the version after the latest one 
 vett milestone roll v0.4.0 v0.5.0     # move the open items (lists them and asks first)
 vett milestone notes v0.4.0 -o NOTES.md  # agent drafts release notes from closed issues and
                                       # merged PRs; edit them in $EDITOR; nothing is posted
+vett milestone notes v0.4.0 --release # ...then, once confirmed, a *draft* GitHub release
+                                      # tagged v0.4.0 with the edited notes (not published)
 vett milestone close v0.4.0           # refused with open items: --roll-to v0.5.0 or --force
 # In the TUI's Milestones screen: `n` creates the next version (or a typed title, due date and
 # description), `e` edits, `R` rolls, `x` closes

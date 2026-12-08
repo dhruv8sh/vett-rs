@@ -73,6 +73,14 @@ impl Client {
         self.post(routes::FORGE_MILESTONE_ROLL, req).await
     }
 
+    /// `POST /v1/forge/milestones/release`: a draft release with the given notes.
+    pub async fn draft_release(
+        &self,
+        req: &vett_api::DraftReleaseReq,
+    ) -> Result<vett_api::ReleaseDto, ClientError> {
+        self.post(routes::FORGE_MILESTONE_RELEASE, req).await
+    }
+
     /// `POST /v1/forge/milestones/notes`: an agent's draft of the release notes.
     pub async fn release_notes(
         &self,

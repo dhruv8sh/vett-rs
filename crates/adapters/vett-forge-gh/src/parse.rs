@@ -477,7 +477,53 @@ struct GhRestIssue {
     body: Option<String>,
     /// Present on pull requests only.
     #[serde(default)]
-    pull_request: Option<serde::de::IgnoredAny>,
+    pull_request: Option<GhPrLink>,
+}
+
+#[derive(Deserialize)]
+struct GhPrLink {
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+/// Output of the same listing as [`parse_milestone_items`], keeping only the pull
+/// requests (merged ones `Merged`).
+pub fn parse_milestone_pull_requests(
+    repo: &RepoSlug,
+    json: &str,
+) -> Result<Vec<ForgeItem>, PortError> {
+    let pages: Vec<Vec<GhRestIssue>> = decode(json)?;
+    Ok(pages
+        .into_iter()
+        .flatten()
+        .filter_map(|mut i| {
+            let merged = i.pull_request.take()?.merged_at.is_some();
+            let mut item = rest_issue(repo, i);
+            item.kind = ItemKind::Pr;
+            if merged {
+                item.state = ItemState::Merged;
+            }
+            Some(item)
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// Output of `POST repos/{o}/{r}/releases`.
+pub fn parse_release(json: &str) -> Result<vett_core::forge::Release, PortError> {
+    let r: GhRelease = decode(json)?;
+    Ok(vett_core::forge::Release {
+        tag: r.tag_name,
+        url: r.html_url,
+        draft: r.draft,
+    })
 }
 
 /// Output of `gh api repos/{o}/{r}/issues?milestone=N --paginate --slurp`: an array of
