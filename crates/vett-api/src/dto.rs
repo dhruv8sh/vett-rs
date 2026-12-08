@@ -592,8 +592,8 @@ pub struct CreateTaskReq {
     /// sessions start with the issue's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
-    /// Pull request number (of the project's repository) to base the task on when `base` is
-    /// unset: fetches `refs/pull/<pr>/head` and creates the task branch from that commit.
+    /// Pull request number (of the project's repository) whose `refs/pull/<pr>/head` commit
+    /// seeds the worktree branch while keeping `base` (or the default branch) for PRs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
 }

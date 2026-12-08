@@ -126,14 +126,14 @@ impl TaskService {
             });
         }
         let now = self.clock.now();
-        let base = match (new.base, new.pr) {
-            (Some(b), _) => b,
-            (None, Some(number)) => {
+        let base = new.base.unwrap_or_else(|| project.default_branch.clone());
+        let start_point = match new.pr {
+            Some(number) => Some(
                 self.vcs
                     .fetch_pr_head(&project.root, project.require_repo()?, number)
-                    .await?
-            }
-            (None, None) => project.default_branch.clone(),
+                    .await?,
+            ),
+            None => None,
         };
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
@@ -147,15 +147,24 @@ impl TaskService {
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: new.pr,
+            pr_number: None,
             issue: new.issue,
             priority: new.priority,
             created_at: now,
             updated_at: now,
         };
-        self.vcs
-            .create_worktree(&project.root, &task.worktree, &task.branch, &task.base)
-            .await?;
+        let worktree_base = start_point.as_deref().unwrap_or(&task.base);
+        let created_wt = self
+            .vcs
+            .create_worktree(&project.root, &task.worktree, &task.branch, worktree_base)
+            .await;
+        if let Some(number) = new.pr {
+            let _ = self
+                .vcs
+                .delete_refs(&project.root, &format!("refs/vett/pr/{number}/"))
+                .await;
+        }
+        created_wt?;
         if let Err(e) = self.tasks.insert_task(&task).await {
             // Best effort: the original error is what the caller needs to see.
             let _ = self

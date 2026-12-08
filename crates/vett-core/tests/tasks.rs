@@ -658,7 +658,7 @@ async fn the_issue_context_has_its_title_labels_body_and_comments() {
 }
 
 #[tokio::test]
-async fn a_task_from_pr_fetches_pr_head_and_records_pr_number() {
+async fn a_task_from_pr_fetches_pr_head_cleans_ref_and_keeps_branch_base() {
     let h = harness().await;
     h.vcs.set_pr_head("/src/widget", 7, "fork-pr-head-sha");
     let task = h
@@ -669,6 +669,14 @@ async fn a_task_from_pr_fetches_pr_head_and_records_pr_number() {
         })
         .await
         .unwrap();
-    assert_eq!(task.base, "fork-pr-head-sha");
-    assert_eq!(task.pr_number, Some(7));
+    assert_eq!(task.base, "main");
+    assert_eq!(task.pr_number, None);
+    assert_eq!(
+        h.vcs.fetches(),
+        vec![(PathBuf::from("/src/widget"), 7, "HEAD".into())]
+    );
+    assert_eq!(
+        h.vcs.deleted_refs(),
+        vec![(PathBuf::from("/src/widget"), "refs/vett/pr/7/".into())]
+    );
 }

@@ -369,6 +369,9 @@ fn pr_task_action(app: &App, pr: &SelectedPr<'_>) -> (&'static str, Action) {
     );
     form.pr = Some(pr.number);
     form.base_mode = BaseMode::PullRequest;
+    if !pr.base_ref.is_empty() {
+        form.base = pr.base_ref.to_string();
+    }
     form.from = Some(format!("{}#{}", pr.repo, pr.number));
     form.prompt = Some(format!(
         "{prompt}\n\nNote: this task starts from the fetched head of PR #{} on branch vett/<slug>. Before pushing fixes, verify the PR head remote/branch with `gh pr view {} -R {} --json headRepositoryOwner,headRefName` rather than assuming `origin`.",
@@ -1119,10 +1122,10 @@ mod tests {
             fx.iter().any(|e| matches!(
                 e,
                 crate::effect::Effect::CreateTask {
-                    base: None,
+                    base: Some(b),
                     pr: Some(1),
                     ..
-                }
+                } if b == "main"
             )),
             "{fx:?}"
         );

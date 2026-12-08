@@ -2587,6 +2587,11 @@ fn launcher_list_and_unknown_via() {
     );
 }
 
+fn write_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn task_launch_via_codex_and_vscode_codex() {
     use std::fmt::Write as _;
@@ -2599,32 +2604,27 @@ fn task_launch_via_codex_and_vscode_codex() {
 
     let term_dir = env.home.path().join("term");
     let fake_codex = term_dir.join("codex");
-    std::fs::write(&fake_codex, "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&fake_codex, "#!/bin/sh\n");
 
     let code_record = term_dir.join("code_argv");
     let fake_code = term_dir.join("code");
-    std::fs::write(
+    write_executable(
         &fake_code,
-        format!(
-            "#!/bin/sh\n{{ printf '%s\\0' \"$VETT_TASK\" \"$@\"; }} > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+        &format!(
+            "#!/bin/sh\n{{ printf '%s\\0' \"$VETT_TASK\" \"$@\"; }} >> '{}'\n",
             code_record.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let url_record = term_dir.join("url_argv");
     let fake_open = term_dir.join("open-url");
-    std::fs::write(
+    write_executable(
         &fake_open,
-        format!(
+        &format!(
             "#!/bin/sh\n{{ printf '%s\\0' \"$@\"; }} > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
             url_record.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let cfg_path = env.home.path().join("config/config.toml");
     let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
@@ -2686,10 +2686,21 @@ fn task_launch_via_codex_and_vscode_codex() {
     assert_eq!(launched["mode"], "default");
     assert_eq!(launched["pid"], serde_json::Value::Null);
     assert_eq!(launched["target"], "vscode (openai.chatgpt)");
-    assert_eq!(recorded_argv(&code_record), ["add-codex", &worktree]);
-    assert_eq!(recorded_argv(&url_record), ["vscode://openai.chatgpt/open"]);
+    assert_eq!(
+        recorded_argv(&code_record),
+        [
+            "add-codex",
+            &worktree,
+            "--open-url",
+            "vscode://openai.chatgpt/open"
+        ]
+    );
+    assert!(
+        !url_record.exists(),
+        "apps.browser must not receive vscode:// URIs"
+    );
     let warnings = launched["warnings"].to_string();
-    assert!(warnings.contains("--mode plan"), "{warnings}");
+    assert!(warnings.contains("mode=plan"), "{warnings}");
 }
 
 #[test]

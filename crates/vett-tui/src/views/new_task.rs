@@ -173,7 +173,7 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
             }
             let (base, pr) = match form.base_mode {
                 BaseMode::Default => (None, None),
-                BaseMode::PullRequest => (None, form.pr),
+                BaseMode::PullRequest => (some(&form.base), form.pr),
                 BaseMode::Auto | BaseMode::Typed => (some(&form.base), None),
             };
             return vec![Effect::CreateTask {
@@ -203,10 +203,13 @@ pub fn key(app: &mut App, mut form: NewTaskForm, key: KeyEvent) -> Vec<Effect> {
             }
         }
         KeyCode::Char(c) if plain => {
-            if form.focus == 2
-                && matches!(form.base_mode, BaseMode::Default | BaseMode::PullRequest)
-            {
-                form.base_mode = BaseMode::Typed;
+            if form.focus == 2 {
+                if form.base_mode == BaseMode::PullRequest {
+                    form.base.clear();
+                    form.base_mode = BaseMode::Typed;
+                } else if form.base_mode == BaseMode::Default {
+                    form.base_mode = BaseMode::Typed;
+                }
             }
             if let Some(text) = text_mut(&mut form) {
                 text.push(c);

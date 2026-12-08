@@ -5,7 +5,6 @@ use std::path::Path;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::apps;
 use crate::launcher::{
     LaunchEnv, LaunchError, LaunchInput, LaunchStep, Launcher, LauncherCapabilities,
     LauncherSource, PreparedLaunch, PromptDelivery,
@@ -122,19 +121,19 @@ impl VscodeLauncher {
     fn ignored_flag_warnings(&self, input: &LaunchInput) -> Vec<String> {
         let mut ignored = Vec::new();
         if input.mode != Mode::Default {
-            ignored.push(format!("--mode {}", input.mode.as_str()));
+            ignored.push(format!("mode={}", input.mode.as_str()));
         }
         if let Some(effort) = &input.effort {
-            ignored.push(format!("--effort {effort}"));
+            ignored.push(format!("effort={effort}"));
         }
         if let Some(model) = &input.model {
-            ignored.push(format!("--model {model}"));
+            ignored.push(format!("model={model}"));
         }
         if ignored.is_empty() {
             Vec::new()
         } else {
             vec![format!(
-                "{} ignores CLI flags ({}); configure them inside the {} extension",
+                "{} ignores mode/effort/model settings ({}); configure them inside the {} extension",
                 self.id,
                 ignored.join(", "),
                 self.display_name
@@ -186,7 +185,7 @@ impl Launcher for VscodeLauncher {
         }
 
         let warnings = self.ignored_flag_warnings(input);
-        let mut code_args: Vec<OsString> = extra.into_iter().map(OsString::from).collect();
+        let mut code_args: Vec<OsString> = extra.iter().map(OsString::from).collect();
         code_args.push(input.worktree.as_os_str().to_owned());
 
         let mut code_cmd = vec![prog.clone()];
@@ -205,28 +204,21 @@ impl Launcher for VscodeLauncher {
             LaunchStep::DelayMs(input.env.uri_delay_ms),
         ];
 
-        let url_cmd = if input.env.browser_cmd.is_some() {
-            steps.push(LaunchStep::OpenUrl {
-                url: uri.clone(),
-                browser: input.env.browser_cmd.clone(),
-            });
-            apps::browser_argv(input.env.browser_cmd.as_deref(), &uri).map_or_else(
-                |_| vec![apps::default_browser().to_string(), uri.clone()],
-                |argv| {
-                    argv.into_iter()
-                        .map(|a| a.to_string_lossy().into_owned())
-                        .collect()
-                },
-            )
-        } else {
-            steps.push(LaunchStep::RunCommand {
-                program: prog.clone().into(),
-                args: vec![OsString::from("--open-url"), OsString::from(&uri)],
-                cwd: input.worktree.clone(),
-                env: Vec::new(),
-            });
-            vec![prog.clone(), "--open-url".to_string(), uri]
-        };
+        let mut open_url_args: Vec<OsString> = extra.into_iter().map(OsString::from).collect();
+        open_url_args.push(OsString::from("--open-url"));
+        open_url_args.push(OsString::from(&uri));
+        let mut url_cmd = vec![prog.clone()];
+        url_cmd.extend(
+            open_url_args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
+        steps.push(LaunchStep::RunCommand {
+            program: prog.clone().into(),
+            args: open_url_args,
+            cwd: input.worktree.clone(),
+            env: Vec::new(),
+        });
 
         let prompt_delivery = if prompt.is_empty() {
             PromptDelivery::None
@@ -280,6 +272,7 @@ mod tests {
             env: LaunchEnv {
                 vscode_cmd: fake_code.display().to_string(),
                 uri_delay_ms: 0,
+                browser_cmd: Some("firefox".into()),
                 ..LaunchEnv::default()
             },
         };
@@ -297,8 +290,8 @@ mod tests {
             &prepared.steps[3],
             LaunchStep::CopyClipboard { text, .. } if text == "implement login"
         ));
-        assert!(prepared.warnings[0].contains("--mode plan"));
-        assert!(prepared.warnings[0].contains("--effort high"));
+        assert!(prepared.warnings[0].contains("mode=plan"));
+        assert!(prepared.warnings[0].contains("effort=high"));
     }
 
     #[test]
@@ -319,6 +312,7 @@ mod tests {
             env: LaunchEnv {
                 vscode_cmd: fake_cursor.display().to_string(),
                 uri_delay_ms: 0,
+                browser_cmd: Some("firefox".into()),
                 ..LaunchEnv::default()
             },
         };
