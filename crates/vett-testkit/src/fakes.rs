@@ -1349,6 +1349,7 @@ pub struct FakeVcs {
     branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
+    unpushed: Mutex<HashMap<PathBuf, u64>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
@@ -1450,6 +1451,13 @@ impl FakeVcs {
     pub fn set_dirty(&self, path: &str) {
         self.dirty.lock().unwrap().push(PathBuf::from(path));
     }
+    /// What `unpushed_commits(path)` reports (0 when unset).
+    pub fn set_unpushed(&self, path: &str, commits: u64) {
+        self.unpushed
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(path), commits);
+    }
     /// What `fetch_pr(root, number, _)` returns. Unset PRs fail with `NotFound`.
     pub fn set_pr_head(&self, root: &str, number: u64, sha: &str) {
         self.pr_heads
@@ -1527,6 +1535,16 @@ impl Vcs for FakeVcs {
 
     async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
         Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
+    }
+
+    async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
+        Ok(self
+            .unpushed
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0))
     }
 
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError> {

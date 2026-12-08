@@ -12,7 +12,7 @@ use vett_core::project::Project;
 use vett_core::services::forge_meta::{ItemChange, ItemUpdate};
 use vett_core::services::forge_query::{Listing, RepoWarning};
 use vett_core::services::worktrees::{
-    PruneReport, WorktreeKind, WorktreeMap, WorktreeRow, WorktreeView,
+    DiskUsageRow, GcReport, PruneReport, WorktreeKind, WorktreeMap, WorktreeRow, WorktreeView,
 };
 
 use crate::error::port_code;
@@ -216,13 +216,64 @@ pub fn worktree_map(m: WorktreeMap) -> WorktreeMapDto {
     }
 }
 
-fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
-    let (kind, task) = match r.kind {
+fn kind(k: WorktreeKind) -> (&'static str, Option<String>) {
+    match k {
         WorktreeKind::Main => ("main", None),
         WorktreeKind::Task(slug) => ("task", Some(slug)),
         WorktreeKind::Review => ("review", None),
         WorktreeKind::Other => ("other", None),
-    };
+    }
+}
+
+pub fn disk_usage(r: DiskUsageRow) -> vett_api::DiskUsageDto {
+    let (kind, task) = kind(r.kind);
+    vett_api::DiskUsageDto {
+        project: r.project,
+        path: r.path.display().to_string(),
+        kind: kind.to_string(),
+        task,
+        missing: r.missing,
+        total_bytes: r.sizes.total,
+        build_bytes: r.sizes.build,
+    }
+}
+
+pub fn gc_report(r: GcReport) -> vett_api::GcReportDto {
+    let path = |p: std::path::PathBuf| p.display().to_string();
+    vett_api::GcReportDto {
+        actions: r
+            .actions
+            .into_iter()
+            .map(|a| vett_api::GcActionDto {
+                project: a.project,
+                path: path(a.path),
+                task: a.task,
+                action: a.action.as_str().to_string(),
+                reason: a.reason,
+                bytes: a.bytes,
+            })
+            .collect(),
+        kept: r
+            .kept
+            .into_iter()
+            .map(|k| SkippedDto {
+                path: path(k.path),
+                reason: k.reason,
+            })
+            .collect(),
+        failed: r
+            .failed
+            .into_iter()
+            .map(|(p, e)| FailedDto {
+                path: path(p),
+                error: crate::error::port_body(e),
+            })
+            .collect(),
+    }
+}
+
+fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
+    let (kind, task) = kind(r.kind);
     WorktreeRowDto {
         project: r.project,
         path: r.entry.path.display().to_string(),

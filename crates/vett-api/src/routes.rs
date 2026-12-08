@@ -76,6 +76,8 @@ pub fn forge_pr_draft(repo: &str, number: u64) -> String {
 pub const WORKTREES: &str = "/v1/worktrees";
 pub const WORKTREES_MAP: &str = "/v1/worktrees/map";
 pub const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
+pub const WORKTREES_GC: &str = "/v1/worktrees/gc";
+pub const WORKTREES_DU: &str = "/v1/worktrees/du";
 pub const EVENTS: &str = "/v1/events";
 /// SSE event name of the frame the daemon sends just before it ends event streams on
 /// shutdown. A stream that ends without it should be resumed.

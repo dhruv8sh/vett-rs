@@ -365,6 +365,29 @@ pub enum WorktreeCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Show the disk each worktree uses, build output (`target/`) included
+    Du {
+        /// Only the project containing the current directory
+        #[arg(long, conflicts_with = "project")]
+        current: bool,
+        /// Only this project (name, id, root or owner/name); repeatable
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
+    },
+    /// Apply the cleanup policy (`worktree.gc.*` settings): remove worktrees of old done or
+    /// abandoned tasks and delete old build output. Worktrees with local changes, unpushed
+    /// commits or a running agent are never removed
+    Gc {
+        /// Only list what would be done and why
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask first
+        #[arg(long)]
+        yes: bool,
+        /// Only the project containing the current directory
+        #[arg(long)]
+        current: bool,
+    },
     /// Remove the worktrees without an agent (branches are kept)
     Prune {
         /// Also remove worktrees with uncommitted changes

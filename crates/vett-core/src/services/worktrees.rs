@@ -3,12 +3,22 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 
+use crate::Timestamp;
 use crate::agent::AgentProcess;
 use crate::error::{CoreResult, PortError};
-use crate::ports::{Processes, Store, TaskStore, Vcs};
+use crate::ids::ProjectId;
+use crate::ports::{Disk, Processes, Store, TaskStore, Vcs};
 use crate::project::RepoSlug;
+use crate::services::disk::{self, Sizes};
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
+use crate::services::settings::SettingsService;
+use crate::task::Task;
 use crate::vcs::WorktreeEntry;
+
+/// Setting: remove worktrees of done or abandoned tasks after this many days (0: never).
+pub const GC_REMOVE_AFTER_DAYS: &str = "worktree.gc.remove_after_days";
+/// Setting: delete the build output of idle task worktrees after this many days (0: never).
+pub const GC_CLEAN_BUILD_AFTER_DAYS: &str = "worktree.gc.clean_build_after_days";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeView {
@@ -59,11 +69,81 @@ pub struct PruneReport {
     pub failed: Vec<(PathBuf, PortError)>,
 }
 
+/// A project's cleanup policy; 0 turns a rule off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcPolicy {
+    pub remove_after_days: u32,
+    pub clean_build_after_days: u32,
+}
+
+impl GcPolicy {
+    pub fn is_off(self) -> bool {
+        self.remove_after_days == 0 && self.clean_build_after_days == 0
+    }
+}
+
+/// What garbage collection does to a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcAction {
+    /// Remove the worktree (the branch is kept).
+    Remove,
+    /// Delete only its build output and keep the checkout.
+    CleanBuild,
+}
+
+impl GcAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::CleanBuild => "clean_build",
+        }
+    }
+}
+
+/// One worktree garbage collection acted on (or, in a dry run, would).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcItem {
+    pub project: String,
+    pub path: PathBuf,
+    pub task: Option<String>,
+    pub action: GcAction,
+    pub reason: String,
+    /// The bytes freed (or that would be): the build output for `CleanBuild`, the whole
+    /// directory for `Remove`.
+    pub bytes: u64,
+}
+
+/// A worktree a rule matched but that was kept, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcKept {
+    pub path: PathBuf,
+    pub task: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GcReport {
+    pub actions: Vec<GcItem>,
+    pub kept: Vec<GcKept>,
+    pub failed: Vec<(PathBuf, PortError)>,
+}
+
+/// The disk a worktree uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskUsageRow {
+    pub project: String,
+    pub path: PathBuf,
+    pub kind: WorktreeKind,
+    pub missing: bool,
+    pub sizes: Sizes,
+}
+
 pub struct WorktreeService {
     store: Arc<dyn Store>,
     tasks: Arc<dyn TaskStore>,
     vcs: Arc<dyn Vcs>,
     processes: Arc<dyn Processes>,
+    disk: Arc<dyn Disk>,
     managed_root: PathBuf,
     review_root: PathBuf,
 }
@@ -76,6 +156,11 @@ fn owner(paths: &[PathBuf], cwd: &Path) -> Option<usize> {
         .filter(|(_, p)| cwd.starts_with(p))
         .max_by_key(|(_, p)| p.components().count())
         .map(|(i, _)| i)
+}
+
+/// Whole days from `then` to `now` (0 when `then` is later).
+fn age_days(then: Timestamp, now: Timestamp) -> u64 {
+    u64::try_from(now.as_second().saturating_sub(then.as_second())).map_or(0, |s| s / 86_400)
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -99,9 +184,17 @@ impl WorktreeService {
             tasks,
             vcs,
             processes,
+            disk: Arc::new(disk::InlineDisk),
             managed_root,
             review_root,
         }
+    }
+
+    /// Measures and cleans disk through `disk` instead of blocking in place.
+    #[must_use]
+    pub fn with_disk(mut self, disk: Arc<dyn Disk>) -> Self {
+        self.disk = disk;
+        self
     }
 
     /// Bare entries are hidden. A failing project becomes a warning.
@@ -207,20 +300,266 @@ impl WorktreeService {
             }
             // A missing directory has nothing to lose; a dirty one was allowed by `force`.
             let force = force || row.missing;
-            match self.vcs.remove_worktree(&scan.roots[i], &path, force).await {
-                Ok(()) => {
-                    if let Some(parent) = path.parent()
-                        && parent != self.managed_root
-                        && parent.starts_with(&self.managed_root)
-                    {
-                        let _ = self.vcs.remove_empty_dir(parent).await;
-                    }
-                    report.removed.push(path);
-                }
+            match self.remove(&scan.roots[i], &path, force).await {
+                Ok(()) => report.removed.push(path),
                 Err(e) => report.failed.push((path, e)),
             }
         }
         Ok(report)
+    }
+
+    /// Removes the worktree and its parent directory under the managed root when left empty.
+    async fn remove(&self, root: &Path, path: &Path, force: bool) -> Result<(), PortError> {
+        self.vcs.remove_worktree(root, path, force).await?;
+        if let Some(parent) = path.parent()
+            && parent != self.managed_root
+            && parent.starts_with(&self.managed_root)
+        {
+            let _ = self.vcs.remove_empty_dir(parent).await;
+        }
+        Ok(())
+    }
+
+    /// Each project's cleanup policy from its settings.
+    async fn policies(
+        &self,
+        settings: &SettingsService,
+        projects: &[ProjectId],
+    ) -> CoreResult<Vec<GcPolicy>> {
+        let mut cache: Vec<(ProjectId, GcPolicy)> = Vec::new();
+        let mut out = Vec::with_capacity(projects.len());
+        for id in projects {
+            if let Some((_, p)) = cache.iter().find(|(c, _)| c == id) {
+                out.push(*p);
+                continue;
+            }
+            let days = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
+            let policy = GcPolicy {
+                remove_after_days: days(settings.int(Some(*id), GC_REMOVE_AFTER_DAYS).await?),
+                clean_build_after_days: days(
+                    settings.int(Some(*id), GC_CLEAN_BUILD_AFTER_DAYS).await?,
+                ),
+            };
+            cache.push((*id, policy));
+            out.push(policy);
+        }
+        Ok(out)
+    }
+
+    /// Applies each project's cleanup policy (`worktree.gc.*` settings) to the task
+    /// worktrees in scope, judging age from the task's last change against `now`:
+    ///
+    /// - a done or abandoned task's worktree is removed after `remove_after_days`, unless it
+    ///   has local changes or commits no remote has (or either cannot be checked);
+    /// - otherwise an idle task worktree's build output (`target/` with cargo's
+    ///   `CACHEDIR.TAG`) is deleted after `clean_build_after_days`, keeping the checkout.
+    ///
+    /// A worktree with a running agent is never touched. With `dry_run` nothing changes and
+    /// `actions` lists what would. With `only`, worktrees outside it are left alone.
+    pub async fn gc(
+        &self,
+        scope: Scope,
+        settings: &SettingsService,
+        now: Timestamp,
+        dry_run: bool,
+        only: Option<&[PathBuf]>,
+    ) -> CoreResult<GcReport> {
+        let only: Option<Vec<PathBuf>> = only.map(|o| o.iter().map(|p| canonical(p)).collect());
+        let scan = self.scan(scope).await?;
+        let policies = self.policies(settings, &scan.projects).await?;
+        let paths: Vec<PathBuf> = scan
+            .rows
+            .items
+            .iter()
+            .map(|r| canonical(&r.entry.path))
+            .collect();
+        let mut report = GcReport::default();
+        for (i, row) in scan.rows.items.iter().enumerate() {
+            let (Some(task), policy) = (&scan.tasks[i], policies[i]) else {
+                continue;
+            };
+            if policy.is_off() {
+                continue;
+            }
+            if let Some(only) = &only
+                && !only.contains(&paths[i])
+            {
+                continue;
+            }
+            let target = GcTarget {
+                row,
+                task,
+                policy,
+                root: &scan.roots[i],
+                paths: &paths,
+                index: i,
+            };
+            let path = row.entry.path.clone();
+            match self.gc_one(&target, now, dry_run).await {
+                GcOutcome::Untouched => {}
+                GcOutcome::Acted(item) => report.actions.push(item),
+                GcOutcome::Kept(reason) => report.kept.push(GcKept {
+                    path,
+                    task: Some(task.slug.clone()),
+                    reason,
+                }),
+                GcOutcome::Failed(e) => report.failed.push((path, e)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Applies the policy to one task worktree.
+    async fn gc_one(&self, t: &GcTarget<'_>, now: Timestamp, dry_run: bool) -> GcOutcome {
+        let (row, task, policy) = (t.row, t.task, t.policy);
+        let age = age_days(task.updated_at, now);
+        let remove_due = policy.remove_after_days > 0
+            && task.status.is_terminal()
+            && age >= u64::from(policy.remove_after_days);
+        let build_dir = if row.missing || remove_due {
+            None
+        } else {
+            self.disk.build_dir(&row.entry.path).await
+        };
+        let clean_due = policy.clean_build_after_days > 0
+            && age >= u64::from(policy.clean_build_after_days)
+            && build_dir.is_some();
+        if !remove_due && !clean_due {
+            return GcOutcome::Untouched;
+        }
+        match &row.agents {
+            None => return GcOutcome::Kept("agent scan failed".into()),
+            Some(agents) if agents.iter().any(AgentProcess::is_active_agent) => {
+                return GcOutcome::Kept("agent running".into());
+            }
+            Some(_) => {}
+        }
+        let path = &row.entry.path;
+        let item = |action, reason, bytes| GcItem {
+            project: row.project.clone(),
+            path: path.clone(),
+            task: Some(task.slug.clone()),
+            action,
+            reason,
+            bytes,
+        };
+        if remove_due {
+            let why = format!(
+                "task {} {age} day(s) ago (policy: remove after {} days)",
+                task.status, policy.remove_after_days
+            );
+            if let Err(reason) = self.safe_to_remove(row).await {
+                return GcOutcome::Kept(format!("{why}; kept: {reason}"));
+            }
+            let bytes = if row.missing {
+                0
+            } else {
+                self.disk.dir_size(path).await
+            };
+            let item = item(GcAction::Remove, why, bytes);
+            if dry_run {
+                return GcOutcome::Acted(item);
+            }
+            // Check again just before: work may have happened since the scan.
+            if let Err(reason) = self.still_idle(t.paths, t.index).await {
+                return GcOutcome::Kept(reason);
+            }
+            if let Err(reason) = self.safe_to_remove(row).await {
+                return GcOutcome::Kept(reason);
+            }
+            return match self.remove(t.root, path, row.missing).await {
+                Ok(()) => GcOutcome::Acted(item),
+                Err(e) => GcOutcome::Failed(e),
+            };
+        }
+        let Some(build) = build_dir else {
+            return GcOutcome::Untouched;
+        };
+        let bytes = self.disk.dir_size(&build).await;
+        let item = item(
+            GcAction::CleanBuild,
+            format!(
+                "idle {age} day(s) (policy: clean build output after {} days)",
+                policy.clean_build_after_days
+            ),
+            bytes,
+        );
+        if dry_run {
+            return GcOutcome::Acted(item);
+        }
+        if let Err(reason) = self.still_idle(t.paths, t.index).await {
+            return GcOutcome::Kept(reason);
+        }
+        match self.disk.remove_dir_all(&build).await {
+            Ok(()) => GcOutcome::Acted(item),
+            Err(e) => GcOutcome::Failed(e),
+        }
+    }
+
+    /// `Err(reason)` when the worktree may hold work: local changes or unpushed commits, or
+    /// either cannot be checked. A missing directory holds nothing.
+    async fn safe_to_remove(&self, row: &WorktreeRow) -> Result<(), String> {
+        if row.missing {
+            return Ok(());
+        }
+        match self.vcs.is_dirty(&row.entry.path).await {
+            Ok(false) => {}
+            Ok(true) => return Err("local changes".into()),
+            Err(_) => return Err("cannot check for local changes".into()),
+        }
+        match self.vcs.unpushed_commits(&row.entry.path).await {
+            Ok(0) => Ok(()),
+            Ok(n) => Err(format!("{n} unpushed commit(s)")),
+            Err(_) => Err("cannot check for unpushed commits".into()),
+        }
+    }
+
+    /// `Err(reason)` when an agent started in row `i` since the scan (or the scan fails).
+    async fn still_idle(&self, paths: &[PathBuf], i: usize) -> Result<(), String> {
+        let agents = self
+            .processes
+            .agents()
+            .await
+            .map_err(|_| "agent scan failed".to_string())?;
+        let busy = agents
+            .iter()
+            .filter(|a| a.is_active_agent())
+            .any(|a| owner(paths, &canonical(&a.cwd)) == Some(i));
+        if busy {
+            Err("agent running".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// How much disk each worktree in scope uses, with its build output. Missing ones are 0.
+    pub async fn disk_usage(&self, scope: Scope) -> CoreResult<Listing<DiskUsageRow>> {
+        let scan = self.scan(scope).await?;
+        let sizes = join_all(scan.rows.items.iter().map(|r| async {
+            if r.missing {
+                Sizes::default()
+            } else {
+                self.disk.sizes(&r.entry.path).await
+            }
+        }))
+        .await;
+        let items = scan
+            .rows
+            .items
+            .into_iter()
+            .zip(sizes)
+            .map(|(r, sizes)| DiskUsageRow {
+                project: r.project,
+                path: r.entry.path,
+                kind: r.kind,
+                missing: r.missing,
+                sizes,
+            })
+            .collect();
+        Ok(Listing {
+            items,
+            warnings: scan.rows.warnings,
+        })
     }
 
     async fn scan(&self, scope: Scope) -> CoreResult<Scan> {
@@ -228,6 +567,8 @@ impl WorktreeService {
         let results = join_all(projects.iter().map(|p| self.vcs.list_worktrees(&p.root))).await;
         let mut rows = Vec::new();
         let mut roots = Vec::new();
+        let mut owners = Vec::new();
+        let mut row_tasks = Vec::new();
         let mut warnings = Vec::new();
         for (project, result) in projects.iter().zip(results) {
             let entries = match result {
@@ -246,9 +587,10 @@ impl WorktreeService {
             };
             let tasks = self.tasks.list_tasks(Some(project.id)).await?;
             for entry in entries.into_iter().filter(|e| !e.bare) {
+                let task = tasks.iter().find(|t| t.worktree == entry.path);
                 let kind = if entry.path == project.root {
                     WorktreeKind::Main
-                } else if let Some(t) = tasks.iter().find(|t| t.worktree == entry.path) {
+                } else if let Some(t) = task {
                     WorktreeKind::Task(t.slug.clone())
                 } else if entry.path.starts_with(&self.review_root) {
                     WorktreeKind::Review
@@ -256,6 +598,12 @@ impl WorktreeService {
                     WorktreeKind::Other
                 };
                 roots.push(project.root.clone());
+                owners.push(project.id);
+                row_tasks.push(if kind == WorktreeKind::Main {
+                    None
+                } else {
+                    task.cloned()
+                });
                 rows.push(WorktreeRow {
                     project: project.name.clone(),
                     repo: project.repo.clone(),
@@ -303,14 +651,40 @@ impl WorktreeService {
         Ok(Scan {
             rows: listing,
             roots,
+            projects: owners,
+            tasks: row_tasks,
             agents_error,
         })
     }
+}
+
+/// One task worktree garbage collection looks at.
+struct GcTarget<'a> {
+    row: &'a WorktreeRow,
+    task: &'a Task,
+    policy: GcPolicy,
+    /// The project root.
+    root: &'a Path,
+    /// The canonical paths of every scanned row, and this row's index among them.
+    paths: &'a [PathBuf],
+    index: usize,
+}
+
+enum GcOutcome {
+    /// No rule applies.
+    Untouched,
+    Acted(GcItem),
+    Kept(String),
+    Failed(PortError),
 }
 
 struct Scan {
     rows: Listing<WorktreeRow>,
     /// The project root of each row.
     roots: Vec<PathBuf>,
+    /// The project of each row.
+    projects: Vec<ProjectId>,
+    /// The task each row belongs to.
+    tasks: Vec<Option<Task>>,
     agents_error: Option<PortError>,
 }

@@ -356,6 +356,47 @@ pub fn worktree_map(json: bool, map: &vett_api::WorktreeMapDto) {
     out!("{t}");
 }
 
+pub fn worktree_du(json: bool, list: &vett_api::ListDto<vett_api::DiskUsageDto>) {
+    use vett_api::units::human_bytes;
+    if json {
+        return print_json(list);
+    }
+    warnings(&list.warnings);
+    if list.items.is_empty() {
+        return out!("No worktrees.");
+    }
+    let mut rows: Vec<&vett_api::DiskUsageDto> = list.items.iter().collect();
+    rows.sort_by_key(|d| std::cmp::Reverse(d.total_bytes));
+    let mut t = table(&["PROJECT", "PATH", "KIND", "SIZE", "BUILD"]);
+    let (mut total, mut build) = (0u64, 0u64);
+    for d in rows {
+        total = total.saturating_add(d.total_bytes);
+        build = build.saturating_add(d.build_bytes);
+        let kind = match (&d.task, d.missing) {
+            (_, true) => format!("{} (missing)", d.kind),
+            (Some(task), false) => format!("task {task}"),
+            (None, false) => d.kind.clone(),
+        };
+        t.add_row(vec![
+            d.project.clone(),
+            d.path.clone(),
+            kind,
+            human_bytes(d.total_bytes),
+            if d.build_bytes == 0 {
+                String::new()
+            } else {
+                human_bytes(d.build_bytes)
+            },
+        ]);
+    }
+    out!("{t}");
+    out!(
+        "Total {} ({} build output).",
+        human_bytes(total),
+        human_bytes(build)
+    );
+}
+
 pub fn projects(json: bool, projects: &[ProjectDto]) {
     if json {
         return print_json(projects);

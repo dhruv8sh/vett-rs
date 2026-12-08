@@ -534,6 +534,20 @@ pub const SETTINGS: &[SettingDef] = &[
         "Keep the machine awake: off, while_busy (reviews, builds, agent calls) or always"
     ),
     def!(
+        "worktree.gc.remove_after_days",
+        Toggles,
+        Kind::Int { min: 0, max: 3650 },
+        DefaultValue::Int(0),
+        "Remove worktrees of done or abandoned tasks untouched this many days (never ones with local changes or unpushed commits); 0: never"
+    ),
+    def!(
+        "worktree.gc.clean_build_after_days",
+        Toggles,
+        Kind::Int { min: 0, max: 3650 },
+        DefaultValue::Int(0),
+        "Delete the build output (target/) of idle task worktrees untouched this many days, keeping the checkout; 0: never"
+    ),
+    def!(
         "review.allow_stale_post",
         Reviews,
         Kind::Bool,

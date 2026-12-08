@@ -342,6 +342,61 @@ pub struct PruneReq {
     pub only: Option<Vec<String>>,
 }
 
+/// `POST /v1/worktrees/gc`: applies each project's `worktree.gc.*` policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GcReq {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Report what would be done, change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Act on at most these worktrees (the confirmed dry run's `actions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+}
+
+/// One thing garbage collection did (or, in a dry run, would do).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcActionDto {
+    pub project: String,
+    pub path: String,
+    #[serde(default)]
+    pub task: Option<String>,
+    /// `remove` (the worktree; its branch is kept) or `clean_build` (only `target/`).
+    pub action: String,
+    pub reason: String,
+    /// Bytes freed (or that would be).
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GcReportDto {
+    pub actions: Vec<GcActionDto>,
+    /// Worktrees a rule matched but that were kept (local changes, unpushed commits, a
+    /// running agent).
+    pub kept: Vec<SkippedDto>,
+    pub failed: Vec<FailedDto>,
+}
+
+/// `GET /v1/worktrees/du`: the disk each worktree uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsageDto {
+    pub project: String,
+    pub path: String,
+    /// `main`, `task`, `review` or `other`.
+    pub kind: String,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub missing: bool,
+    /// Everything in the directory, build output included.
+    pub total_bytes: u64,
+    /// The build output (`target/`).
+    pub build_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedDto {
     pub path: String,

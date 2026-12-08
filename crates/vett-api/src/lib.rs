@@ -7,6 +7,7 @@ mod milestones;
 pub mod posting;
 pub mod routes;
 pub mod text;
+pub mod units;
 
 pub use dto::*;
 pub use error::*;

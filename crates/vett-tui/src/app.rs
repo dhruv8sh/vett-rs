@@ -110,6 +110,8 @@ pub struct Data {
     pub costs: Option<vett_api::CostSummaryDto>,
     /// Every worktree and its agents.
     pub worktrees: Option<vett_api::WorktreeMapDto>,
+    /// The disk each worktree uses.
+    pub worktree_sizes: Option<ListDto<vett_api::DiskUsageDto>>,
 }
 
 impl Data {
@@ -126,6 +128,7 @@ impl Data {
             Loaded::Milestones(v) => self.milestones = Some(v),
             Loaded::ProjectViews(v) => self.project_views = Some(v),
             Loaded::Worktrees(v) => self.worktrees = Some(v),
+            Loaded::WorktreeSizes(v) => self.worktree_sizes = Some(v),
         }
     }
 }

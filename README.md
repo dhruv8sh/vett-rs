@@ -277,13 +277,15 @@ vett worktree list [--idle] [--current]     # table: project path branch kind di
 vett worktree open <path|task>              # a terminal with $SHELL in the worktree
 vett worktree launch <path|task> [--yes]    # claude in the worktree
 vett worktree prune [--force] [--yes] [--dry-run]
+vett worktree du [--current]                # disk per worktree, build output (target/) too
+vett worktree gc [--dry-run] [--yes]        # apply the cleanup policy (see below)
 ```
 
 - `launch` on a task's worktree goes through `vett task launch`; on any other worktree it opens
   claude with no prompt. When a session already runs there it asks first; with `--yes` it
   refuses instead, so two sessions are never started unasked.
 - In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
-  open. Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
+  open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
   `i` idle only, `/` filter, `r` refresh.
 - Sessions launched by vett run as `env VETT_TASK=<slug> claude ...`, so the table shows the
   task a session belongs to (`claude 12345 (2h, task fix-login)`).
@@ -298,6 +300,29 @@ Prune removes idle worktrees and is careful:
 - Branches are kept, and a task keeps its record.
 - It lists what it would remove and asks first (`--yes` skips the question, `--dry-run` only
   lists).
+
+### Cleanup policy
+
+Worktrees and their build output pile up. Two settings (global or per project, both `0`,
+off, by default) clean them up:
+
+```sh
+vett config set worktree.gc.remove_after_days 14       # done/abandoned tasks' worktrees
+vett config set worktree.gc.clean_build_after_days 7   # only target/, the checkout stays
+vett worktree gc --dry-run                             # what would go, and why
+```
+
+- A worktree of a `done` (merged) or `abandoned` task is removed once the task has not changed
+  for `remove_after_days`. The branch is kept.
+- A worktree with uncommitted changes or commits no remote has is **never** removed, and
+  neither is one where either cannot be checked. A branch deleted on the remote after its
+  merge counts as unpushed, so its worktree stays until you remove it.
+- Any other task worktree untouched for `clean_build_after_days` loses only its build output:
+  a `target/` directory holding cargo's `CACHEDIR.TAG` (a tracked or hand-made `target/` is
+  never touched).
+- A worktree with a running session is left alone, checked again right before acting.
+- The daemon applies the policy hourly (first 5 minutes after it starts) and logs what it did.
+  `vett worktree gc` applies it now: it lists what it would do and asks first.
 
 ## Settings
 

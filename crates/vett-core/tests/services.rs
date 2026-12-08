@@ -1136,3 +1136,202 @@ async fn streamed_my_prs_carry_their_unresolved_review_threads() {
         .await;
     assert_eq!(batches[0].items[0].unresolved_threads, Some(3));
 }
+
+mod gc {
+    use super::*;
+    use serde_json::json;
+    use vett_core::services::settings::SettingsService;
+    use vett_core::services::worktrees::{
+        GC_CLEAN_BUILD_AFTER_DAYS, GC_REMOVE_AFTER_DAYS, GcAction, GcReport,
+    };
+    use vett_core::settings::Scope as SettingScope;
+    use vett_core::task::TaskStatus;
+    use vett_testkit::fakes::FakeSelectionFiles;
+
+    const FIX: &str = "data/worktrees/widget/fix";
+
+    /// The task `fix` was last changed 2026-11-26; this is 20 days later.
+    fn now() -> Timestamp {
+        "2026-12-16T12:00:00Z".parse().unwrap()
+    }
+
+    async fn world(status: TaskStatus, remove: i64, clean: i64) -> (MapWorld, SettingsService) {
+        let m = MapWorld::new().await;
+        let mut task =
+            m.w.store
+                .list_tasks(None)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.slug == "fix")
+                .unwrap();
+        task.status = status;
+        m.w.store.update_task(&task).await.unwrap();
+        let settings =
+            SettingsService::new(m.w.store.clone(), Arc::new(FakeSelectionFiles::default()));
+        settings
+            .set(SettingScope::Global, GC_REMOVE_AFTER_DAYS, json!(remove))
+            .await
+            .unwrap();
+        settings
+            .set(
+                SettingScope::Global,
+                GC_CLEAN_BUILD_AFTER_DAYS,
+                json!(clean),
+            )
+            .await
+            .unwrap();
+        (m, settings)
+    }
+
+    async fn run(m: &MapWorld, settings: &SettingsService, dry_run: bool) -> GcReport {
+        m.worktrees()
+            .gc(Scope::All, settings, now(), dry_run, None)
+            .await
+            .unwrap()
+    }
+
+    fn cargo_target(m: &MapWorld) -> PathBuf {
+        let target = m.p(FIX).join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        std::fs::write(target.join("debug/big"), vec![0u8; 64 * 1024]).unwrap();
+        target
+    }
+
+    fn left(m: &MapWorld, map: &WorktreeMap) -> bool {
+        map.rows.items.iter().any(|r| r.entry.path == m.p(FIX))
+    }
+
+    #[tokio::test]
+    async fn off_by_default_does_nothing() {
+        let (m, settings) = world(TaskStatus::Done, 0, 0).await;
+        cargo_target(&m);
+        let report = run(&m, &settings, true).await;
+        assert_eq!(report, GcReport::default());
+    }
+
+    #[tokio::test]
+    async fn dry_run_lists_the_removal_and_why_and_removes_nothing() {
+        let (m, settings) = world(TaskStatus::Done, 14, 0).await;
+        let report = run(&m, &settings, true).await;
+        assert_eq!(report.actions.len(), 1, "{report:?}");
+        let item = &report.actions[0];
+        assert_eq!(item.path, m.p(FIX));
+        assert_eq!(item.action, GcAction::Remove);
+        assert_eq!(item.task.as_deref(), Some("fix"));
+        assert_eq!(
+            item.reason,
+            "task done 20 day(s) ago (policy: remove after 14 days)"
+        );
+        assert_eq!(report.kept, vec![]);
+        assert_eq!(report.failed, vec![]);
+        let map = m.worktrees().map(Scope::All).await.unwrap();
+        assert!(left(&m, &map), "a dry run removes nothing");
+    }
+
+    #[tokio::test]
+    async fn removes_an_old_done_worktree() {
+        let (m, settings) = world(TaskStatus::Abandoned, 14, 0).await;
+        let report = run(&m, &settings, false).await;
+        assert_eq!(report.actions.len(), 1, "{report:?}");
+        let map = m.worktrees().map(Scope::All).await.unwrap();
+        assert!(!left(&m, &map));
+        // Only the task worktree: no other row is a task's.
+        assert_eq!(map.rows.items.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn too_recent_or_open_tasks_are_not_removed() {
+        let (m, settings) = world(TaskStatus::Done, 30, 0).await;
+        assert_eq!(run(&m, &settings, false).await, GcReport::default());
+        let (m, settings) = world(TaskStatus::InProgress, 14, 0).await;
+        assert_eq!(run(&m, &settings, false).await, GcReport::default());
+    }
+
+    #[tokio::test]
+    async fn dirty_or_unpushed_worktrees_are_never_removed() {
+        let (m, settings) = world(TaskStatus::Done, 14, 0).await;
+        m.dirty(FIX);
+        for dry_run in [true, false] {
+            let report = run(&m, &settings, dry_run).await;
+            assert_eq!(report.actions, vec![], "{report:?}");
+            assert_eq!(report.kept.len(), 1);
+            assert!(
+                report.kept[0].reason.ends_with("kept: local changes"),
+                "{report:?}"
+            );
+        }
+
+        let (m, settings) = world(TaskStatus::Done, 14, 0).await;
+        m.w.vcs.set_unpushed(&m.p(FIX).display().to_string(), 2);
+        for dry_run in [true, false] {
+            let report = run(&m, &settings, dry_run).await;
+            assert_eq!(report.actions, vec![], "{report:?}");
+            assert!(
+                report.kept[0]
+                    .reason
+                    .ends_with("kept: 2 unpushed commit(s)"),
+                "{report:?}"
+            );
+        }
+        let map = m.worktrees().map(Scope::All).await.unwrap();
+        assert!(left(&m, &map));
+    }
+
+    #[tokio::test]
+    async fn a_running_agent_keeps_the_worktree() {
+        let (m, settings) = world(TaskStatus::Done, 14, 0).await;
+        m.w.processes.set_agents(vec![agent(1, &m.p(FIX))]);
+        let report = run(&m, &settings, false).await;
+        assert_eq!(report.actions, vec![]);
+        assert_eq!(report.kept[0].reason, "agent running");
+    }
+
+    #[tokio::test]
+    async fn cleans_only_build_output_of_an_idle_worktree() {
+        let (m, settings) = world(TaskStatus::InProgress, 0, 7).await;
+        let target = cargo_target(&m);
+        let dry = run(&m, &settings, true).await;
+        assert_eq!(dry.actions.len(), 1, "{dry:?}");
+        assert_eq!(dry.actions[0].action, GcAction::CleanBuild);
+        assert!(dry.actions[0].bytes >= 64 * 1024);
+        assert!(target.exists(), "a dry run deletes nothing");
+
+        let done = run(&m, &settings, false).await;
+        assert_eq!(done.actions.len(), 1, "{done:?}");
+        assert!(!target.exists());
+        assert!(m.p(FIX).exists(), "the checkout stays");
+        // Nothing left to clean.
+        assert_eq!(run(&m, &settings, true).await, GcReport::default());
+    }
+
+    #[tokio::test]
+    async fn an_untagged_target_dir_is_not_build_output() {
+        let (m, settings) = world(TaskStatus::InProgress, 0, 7).await;
+        std::fs::create_dir_all(m.p(FIX).join("target")).unwrap();
+        assert_eq!(run(&m, &settings, false).await, GcReport::default());
+        assert!(m.p(FIX).join("target").exists());
+    }
+
+    #[tokio::test]
+    async fn disk_usage_reports_total_and_build_sizes() {
+        let (m, _) = world(TaskStatus::InProgress, 0, 0).await;
+        cargo_target(&m);
+        let du = m.worktrees().disk_usage(Scope::All).await.unwrap();
+        let row = du.items.iter().find(|r| r.path == m.p(FIX)).unwrap();
+        assert!(row.sizes.build >= 64 * 1024);
+        assert!(row.sizes.total >= row.sizes.build);
+        let stray = du
+            .items
+            .iter()
+            .find(|r| r.path == m.p("gone/stray"))
+            .unwrap();
+        assert!(stray.missing);
+        assert_eq!(stray.sizes.total, 0);
+    }
+}
