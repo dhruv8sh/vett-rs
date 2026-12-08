@@ -155,6 +155,16 @@ pub async fn check(ctx: &Ctx) {
         VersionAction::Nothing => {}
         VersionAction::Warn(reason) => warn(&theirs, reason),
         VersionAction::Restart => {
+            // A daemon this build could not replace is left running (#17).
+            if let Err(e) = vett_daemon::preflight(&ctx.paths) {
+                let hint = e.hint.map(|h| format!("; {h}")).unwrap_or_default();
+                eprintln!(
+                    "vett: left the daemon from {theirs} running: this vett ({VERSION}) could not \
+                     start one: {}{hint}",
+                    e.message
+                );
+                return;
+            }
             // The daemon re-checks that it is idle: a build may have been submitted since.
             match client
                 .post_empty::<serde_json::Value>(routes::SHUTDOWN_IF_IDLE)

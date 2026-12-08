@@ -209,7 +209,12 @@ pub enum DaemonCommand {
     /// Stop the running daemon
     Stop,
     /// Stop the running daemon and start a new one (e.g. after installing a new vett)
-    Restart,
+    Restart {
+        /// Stop the running daemon even when this vett could not start a new one (e.g. the
+        /// database is from a newer vett)
+        #[arg(long)]
+        force: bool,
+    },
     /// Print the end of the daemon's log
     Logs {
         /// How many lines from the end

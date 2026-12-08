@@ -45,6 +45,7 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
             reason: awake.reason,
         },
         remotes: remote_status(&s).await?,
+        recovered: s.recovered(),
     }))
 }
 

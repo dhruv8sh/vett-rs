@@ -1936,24 +1936,24 @@ async fn ended_reviews_are_deleted_with_their_log() {
 }
 
 #[tokio::test]
-async fn reviews_left_running_fail_on_startup_and_queued_ones_start() {
+async fn reviews_left_running_are_requeued_on_startup_and_run_again() {
     use vett_core::ports::ReviewStore;
     use vett_core::review::ReviewState;
     let h = harness();
     h.with_review_request().await;
     let project = h.state.projects.list().await.unwrap()[0].id;
-    let mut left = vett_testkit::builders::review_run(500, 6, "2026-11-25T10:00:00Z");
+    // The pull request the harness can fetch.
+    let mut left = vett_testkit::builders::review_run(500, 7, "2026-11-25T10:00:00Z");
     left.project = project;
     left.state = ReviewState::Running;
     h.store.insert_review(&left).await.unwrap();
-    let mut queued = vett_testkit::builders::review_run(501, 7, "2026-11-25T11:00:00Z");
-    queued.project = project;
-    h.store.insert_review(&queued).await.unwrap();
 
-    assert_eq!(h.state.start_reviews().await.unwrap(), 1);
-    let failed = wait_for_review(&h.app, &left.id.to_string(), "failed").await;
-    assert_eq!(failed["reason"], "daemon restarted");
-    wait_for_review(&h.app, &queued.id.to_string(), "running").await;
+    assert_eq!(h.state.start_reviews().await.unwrap().requeued, 1);
+    let again = wait_for_review(&h.app, &left.id.to_string(), "running").await;
+    assert_eq!(again["interruptions"], 1, "{again}");
+    let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+    assert_eq!(status["recovered"]["reviews_requeued"], 1, "{status}");
+    assert_eq!(status["recovered"]["reviews_failed"], 0, "{status}");
 }
 
 #[tokio::test]

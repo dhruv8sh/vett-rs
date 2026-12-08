@@ -487,6 +487,14 @@ pub trait ReviewAgent: Send + Sync {
     /// Starts reviewing `spec.base_rev...spec.head_rev` in `spec.cwd`, appending its output
     /// stream to `spec.log`. `cancel` stops it; `done` then resolves to `Cancelled`.
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError>;
+
+    /// Stops what a previous daemon started for the review whose output went to `log` and
+    /// left running when it died. Returns how many processes it stopped. Agents that leave
+    /// nothing running need not implement it.
+    async fn reap(&self, log: &std::path::Path) -> Result<usize, PortError> {
+        let _ = log;
+        Ok(0)
+    }
 }
 
 #[async_trait]
@@ -494,8 +502,8 @@ pub trait ReviewStore: Send + Sync {
     /// `Conflict` when the id is already used.
     async fn insert_review(&self, run: &ReviewRun) -> Result<(), PortError>;
     /// Updates only the changeable fields of the row with `run.id`: `state`, `draft`,
-    /// `reason`, `started_at`, `finished_at`, `posted_at`, `head_sha` and `cost_micros`. The rest is
-    /// immutable and ignored. Returns whether the row existed.
+    /// `reason`, `started_at`, `finished_at`, `posted_at`, `head_sha`, `cost_micros`,
+    /// `too_large` and `interruptions`. The rest is immutable and ignored. Returns whether the row existed.
     async fn update_review(&self, run: &ReviewRun) -> Result<bool, PortError>;
     async fn get_review(&self, id: ReviewId) -> Result<Option<ReviewRun>, PortError>;
     /// Removes the row with `id`. Returns whether it existed.

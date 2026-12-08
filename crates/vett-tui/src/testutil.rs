@@ -180,6 +180,7 @@ pub fn status() -> StatusDto {
         reviews_drafted: 1,
         keep_awake: vett_api::KeepAwakeDto::default(),
         remotes: Vec::new(),
+        recovered: vett_api::RecoveredDto::default(),
     }
 }
 
@@ -256,6 +257,7 @@ pub fn review(short: &str, state: &str, repo: &str, number: u64) -> ReviewDto {
         cost_usd: None,
         agents: 1,
         too_large: None,
+        interruptions: 0,
     }
 }
 

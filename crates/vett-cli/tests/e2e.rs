@@ -834,6 +834,66 @@ fn newer_database_schema_fails_fast_with_upgrade_hint() {
     );
 }
 
+/// Sets the database's schema version to `version` through SQLite, as a newer vett's
+/// migration would, while a daemon may hold the database open.
+fn set_schema_version(env: &Env, version: u32) {
+    let conn = rusqlite::Connection::open(env.home.path().join("data/vett.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+#[test]
+fn restart_leaves_the_daemon_running_when_this_build_cannot_open_the_database() {
+    let env = Env::new();
+    let (_, first) = env.json(&["status"]);
+    set_schema_version(&env, 999);
+
+    let (code, body) = env.json(&["daemon", "restart"]);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["error"]["code"], "invalid", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("schema version 999"), "{body}");
+    let hint = body["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("upgrade vett"), "{body}");
+    assert!(hint.contains("--force"), "{body}");
+    let pid = first["pid"].to_string();
+    assert!(alive(&pid), "the running daemon was stopped");
+    let _guard = KillOnDrop(pid.clone());
+
+    // `--force` stops it anyway; this build then cannot start one.
+    let (code, body) = env.json(&["daemon", "restart", "--force"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(env.daemon_pids().is_empty(), "{:?}", env.daemon_pids());
+}
+
+#[test]
+fn a_different_build_is_not_replaced_when_this_build_cannot_open_the_database() {
+    let env = Env::new();
+    // Another build of the same version: the same binary with a byte appended.
+    let other = env.home.path().join("other-vett");
+    let mut bytes = std::fs::read(assert_cmd::cargo::cargo_bin("vett")).unwrap();
+    bytes.push(0);
+    std::fs::write(&other, bytes).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = StdCommand::new(&other)
+        .args(["daemon", "--detach"])
+        .envs(env.std_trd().get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .current_dir(&env.repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pids = env.daemon_pids();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    let _guard = KillOnDrop(pids[0].to_string());
+    set_schema_version(&env, 999);
+
+    let out = env.vett().args(["project", "list"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("stopped the daemon"), "{stderr}");
+    assert!(stderr.contains("upgrade vett"), "{stderr}");
+    assert_eq!(env.daemon_pids(), pids);
+}
+
 fn alive(pid: &str) -> bool {
     StdCommand::new("kill")
         .args(["-0", pid])
