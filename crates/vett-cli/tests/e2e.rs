@@ -280,9 +280,123 @@ fn list_milestones_and_labels_as_json_and_tables() {
 
     let (code, body) = env.json(&["list", "labels", "--project", "nope"]);
     assert_eq!(code, 3, "{body}");
-    let (code, body) = env.json(&["list", "prs", "--project", "widget"]);
+}
+
+/// The `repo` of every item, sorted and deduplicated.
+fn repos_of(body: &Value) -> Vec<String> {
+    let mut repos: Vec<String> = body["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .map(|i| i["repo"].as_str().unwrap_or_default().to_string())
+        .collect();
+    repos.sort();
+    repos.dedup();
+    repos
+}
+
+#[test]
+fn listings_take_one_or_several_projects() {
+    let env = Env::new();
+    let gadget = env.add_repo("gadget", Some("acme/gadget"));
+    let extra = env.add_repo("extra", Some("acme/extra"));
+    env.vett().args(["project", "add"]).assert().success();
+    for dir in [&gadget, &extra] {
+        env.vett()
+            .current_dir(dir)
+            .args(["project", "add"])
+            .assert()
+            .success();
+    }
+    for what in [
+        "prs",
+        "issues",
+        "my-prs",
+        "my-issues",
+        "milestones",
+        "labels",
+    ] {
+        let (code, body) = env.json(&["list", what, "--project", "widget"]);
+        assert_eq!(code, 0, "{what}: {body}");
+        assert_eq!(repos_of(&body), ["acme/widget"], "{what}: {body}");
+        // By name, root path (`.` is the widget clone) or `owner/name`.
+        let (code, body) = env.json(&["list", what, "--project", ".", "--project", "acme/gadget"]);
+        assert_eq!(code, 0, "{what}: {body}");
+        assert_eq!(
+            repos_of(&body),
+            ["acme/gadget", "acme/widget"],
+            "{what}: {body}"
+        );
+        let (code, body) = env.json(&["list", what, "--project", "widget", "--project", "nope"]);
+        assert_eq!(code, 3, "{what}: {body}");
+        assert_eq!(body["error"]["code"], "not_found", "{what}: {body}");
+    }
+    let (code, body) = env.json(&[
+        "list",
+        "worktrees",
+        "--project",
+        "widget",
+        "--project",
+        "gadget",
+    ]);
+    assert_eq!(code, 0, "{body}");
+    let mut projects: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["project"].as_str().unwrap())
+        .collect();
+    projects.sort_unstable();
+    assert_eq!(projects, ["gadget", "widget"], "{body}");
+    let (code, body) = env.json(&["worktree", "list", "--project", "extra"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+
+    // `--current` and `--project` exclude each other.
+    let (code, body) = env.json(&["list", "prs", "--current", "--project", "widget"]);
     assert_eq!(code, 2, "{body}");
-    assert_eq!(body["error"]["code"], "usage");
+
+    for name in ["one", "two"] {
+        env.json(&["task", "new", name, "--project", "widget"]);
+    }
+    env.json(&["task", "new", "three", "--project", "gadget"]);
+    env.json(&["task", "new", "four", "--project", "extra"]);
+    let names = |body: &Value| -> Vec<String> {
+        let mut names: Vec<String> = body
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let (code, body) = env.json(&["task", "list", "--project", "widget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(names(&body), ["one", "two"]);
+    let (code, body) = env.json(&["task", "list", "--project", "widget", "--project", "gadget"]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(names(&body), ["one", "three", "two"]);
+    let (code, _) = env.json(&["task", "list", "--project", "nope"]);
+    assert_eq!(code, 3);
+
+    // (This fake `gh` has no review requests: only the unknown project is checked there.)
+    for args in [
+        &["review", "list"][..],
+        &["review", "requests"][..],
+        &["cost"][..],
+    ] {
+        if args[1..] != ["requests"] {
+            let mut many = args.to_vec();
+            many.extend(["--project", "widget", "--project", "gadget"]);
+            let (code, body) = env.json(&many);
+            assert_eq!(code, 0, "{args:?}: {body}");
+        }
+        let mut unknown = args.to_vec();
+        unknown.extend(["--project", "widget", "--project", "nope"]);
+        let (code, body) = env.json(&unknown);
+        assert_eq!(code, 3, "{args:?}: {body}");
+    }
 }
 
 #[test]

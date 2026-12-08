@@ -67,10 +67,18 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
         }
         TaskCommand::New(args) => new(ctx, args).await?,
         TaskCommand::List { project, sort } => {
+            let projects = super::find_projects(ctx, &project).await?;
+            let project = match projects.as_slice() {
+                [one] => Some(one.id.clone()),
+                _ => None,
+            };
             let mut tasks: Vec<TaskDto> = ctx
                 .client
                 .get_query(routes::TASKS, &TaskQuery { project })
                 .await?;
+            if !projects.is_empty() {
+                tasks.retain(|t| projects.iter().any(|p| p.id == t.project_id));
+            }
             if sort == TaskSortArg::Priority {
                 output::sort_tasks_by_priority(&mut tasks);
             }

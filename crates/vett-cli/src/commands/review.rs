@@ -8,7 +8,7 @@ use vett_api::posting::{self, PostOutcome};
 use vett_api::{
     ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto, RegisterProjectReq,
     ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef,
-    ReviewRequestDto, SettingsDto, StartReviewsRequest, routes,
+    ReviewRequestDto, ReviewRequestsParams, SettingsDto, StartReviewsRequest, routes,
 };
 
 use super::apps;
@@ -27,8 +27,14 @@ const POLL: Duration = Duration::from_millis(200);
 pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
     match command {
         ReviewCommand::Requests { project } => {
-            let list: ListDto<ReviewRequestDto> =
-                ctx.client.review_requests(project.as_deref()).await?;
+            let projects = super::find_projects(ctx, &project).await?;
+            let list: ListDto<ReviewRequestDto> = ctx
+                .client
+                .review_requests_query(&ReviewRequestsParams {
+                    projects: super::project_ids(&projects),
+                    ..Default::default()
+                })
+                .await?;
             output::review_requests(ctx.json, &list);
         }
         ReviewCommand::Start(args) => start(ctx, args).await?,
@@ -39,21 +45,22 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
         } => {
             // Resolved here: a path like `.` works, and an older daemon that ignores the
             // filter is filtered after it.
-            let project = match project {
-                Some(selector) => Some(find_project(ctx, &selector).await?.id),
-                None => None,
-            };
+            let projects = super::find_projects(ctx, &project).await?;
             let mut runs = ctx
                 .client
                 .reviews(&ReviewListParams {
                     state: (!state.is_empty()).then(|| state.join(",")),
                     limit,
-                    project: project.clone(),
+                    project: match projects.as_slice() {
+                        [one] => Some(one.id.clone()),
+                        _ => None,
+                    },
+                    projects: super::project_ids(&projects),
                     ..Default::default()
                 })
                 .await?;
-            if let Some(id) = &project {
-                runs.retain(|r| &r.project_id == id);
+            if !projects.is_empty() {
+                runs.retain(|r| projects.iter().any(|p| p.id == r.project_id));
             }
             output::reviews(ctx.json, &runs, |_| false);
         }
