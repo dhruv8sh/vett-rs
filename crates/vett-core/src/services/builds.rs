@@ -477,8 +477,8 @@ impl BuildService {
     }
 
     /// Marks every `queued` or `running` row `cancelled` with reason `daemon restarted`,
-    /// first stopping the process group a `running` one left behind (it outlives a daemon
-    /// killed with SIGKILL). Builds are not idempotent: they are not run again on their own.
+    /// first stopping the process groups a `running` one left behind (they outlive a daemon
+    /// killed with SIGKILL): on its remote host, if any, and locally. Builds are not idempotent: they are not run again on their own.
     /// Call once at startup, before `pump`.
     pub async fn recover(&self) -> CoreResult<RecoveredBuilds> {
         let running = self.running.lock().await;
@@ -497,7 +497,13 @@ impl BuildService {
             }
             for mut job in leftover {
                 if job.state == BuildState::Running {
-                    // Best effort: the row is cancelled either way.
+                    // Best effort: the row is cancelled either way. A remote build's group on
+                    // its host first, then the local processes (a remote build's `ssh`).
+                    if let BuildTarget::Remote { host } = job.ran_on()
+                        && let Some(remote) = self.remotes.get(&host)
+                    {
+                        recovered.stopped += remote.runner.reap(&job.log).await.unwrap_or(0);
+                    }
                     recovered.stopped += self.runner.reap(&job.log).await.unwrap_or(0);
                 }
                 job.cancel(now, Some("daemon restarted".to_string()))?;
