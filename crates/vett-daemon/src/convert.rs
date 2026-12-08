@@ -322,6 +322,46 @@ pub fn prune_report(r: PruneReport) -> PruneReportDto {
     }
 }
 
+pub fn branch_prune_report(
+    r: vett_core::services::branches::BranchPruneReport,
+) -> vett_api::BranchPruneReportDto {
+    use vett_api::{FailedBranchDto, PrunedBranchDto, SkippedBranchDto};
+    vett_api::BranchPruneReportDto {
+        deleted: r
+            .deleted
+            .into_iter()
+            .map(|d| PrunedBranchDto {
+                project: d.project,
+                branch: d.branch,
+                reason: d.reason,
+                worktree: d.worktree.map(|p| p.display().to_string()),
+                task_status: d.task.as_ref().map(|(_, s)| s.to_string()),
+                task: d.task.map(|(t, _)| t),
+            })
+            .collect(),
+        skipped: r
+            .skipped
+            .into_iter()
+            .map(|s| SkippedBranchDto {
+                project: s.project,
+                branch: s.branch,
+                reason: s.reason,
+                forcible: s.forcible,
+            })
+            .collect(),
+        failed: r
+            .failed
+            .into_iter()
+            .map(|f| FailedBranchDto {
+                project: f.project,
+                branch: f.branch,
+                error: crate::error::port_body(f.error),
+            })
+            .collect(),
+        warnings: r.warnings,
+    }
+}
+
 pub fn warning(w: RepoWarning) -> WarningDto {
     WarningDto {
         repo: w.repo.to_string(),

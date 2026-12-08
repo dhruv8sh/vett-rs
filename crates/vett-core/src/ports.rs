@@ -30,7 +30,7 @@ use crate::review::{
 use crate::selection::{Origin, PersonaRef, Profile, ProfileName};
 use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
-use crate::vcs::{RepoInfo, WorktreeEntry};
+use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -354,6 +354,13 @@ pub trait Vcs: Send + Sync {
     /// false. Succeeds when `path` is not a worktree (any more).
     async fn remove_worktree(&self, root: &Path, path: &Path, force: bool)
     -> Result<(), PortError>;
+    /// Every local branch with its commits no remote has and its commits beyond `default`
+    /// (the remote-tracking `origin/<default>` when it exists, else the local `default`).
+    async fn local_branches(
+        &self,
+        root: &Path,
+        default: &str,
+    ) -> Result<Vec<LocalBranch>, PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
     /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the

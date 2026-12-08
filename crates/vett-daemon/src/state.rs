@@ -101,6 +101,8 @@ pub struct Inner {
     last_seq: Arc<AtomicU64>,
     pub forge: Arc<dyn Forge>,
     pub clock: Arc<dyn Clock>,
+    /// The agent sessions running on the machine.
+    pub processes: Arc<dyn Processes>,
     pub config: RwLock<Config>,
     pub paths: Paths,
     pub started_at: Timestamp,
@@ -418,6 +420,7 @@ impl AppState {
             forge: ports.forge,
             started_at: ports.clock.now(),
             clock: ports.clock,
+            processes: ports.processes,
             config: RwLock::new(config),
             paths,
             shutdown,

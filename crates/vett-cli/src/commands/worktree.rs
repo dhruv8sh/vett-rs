@@ -154,7 +154,7 @@ fn spawn(plan: &vett_launch::Plan) -> Result<u32, ErrorBody> {
     })
 }
 
-fn confirm(question: &str, default: bool) -> bool {
+pub(super) fn confirm(question: &str, default: bool) -> bool {
     dialoguer::Confirm::new()
         .with_prompt(question)
         .default(default)
@@ -164,7 +164,7 @@ fn confirm(question: &str, default: bool) -> bool {
         .unwrap_or(false)
 }
 
-fn has_tty() -> bool {
+pub(super) fn has_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 

@@ -34,7 +34,7 @@ use vett_core::review::{
 use vett_core::selection::{PersonaRef, Profile, ProfileName};
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
-use vett_core::vcs::{RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
 
 use crate::builders::{slug, ts};
 
@@ -1375,6 +1375,7 @@ pub struct FakeVcs {
     remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
     unpushed: Mutex<HashMap<PathBuf, u64>>,
+    branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
@@ -1491,6 +1492,23 @@ impl FakeVcs {
             .lock()
             .unwrap()
             .insert(PathBuf::from(path), commits);
+    }
+    /// Adds local branch `branch` with `unpushed` commits no remote has and `ahead` commits
+    /// beyond the default branch (both 0 for a branch added with `add_branch`).
+    pub fn set_branch_stats(&self, root: &str, branch: &str, unpushed: u64, ahead: u64) {
+        self.add_branch(root, branch);
+        self.branch_stats
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), (unpushed, ahead));
+    }
+    /// Whether local branch `branch` exists.
+    pub fn has_branch(&self, root: &str, branch: &str) -> bool {
+        self.branches
+            .lock()
+            .unwrap()
+            .get(Path::new(root))
+            .is_some_and(|l| l.iter().any(|b| b == branch))
     }
     /// What `fetch_pr(root, number, _)` returns. Unset PRs fail with `NotFound`.
     pub fn set_pr_head(&self, root: &str, number: u64, sha: &str) {
@@ -1669,6 +1687,35 @@ impl Vcs for FakeVcs {
             entries.retain(|e| e.path != path);
         }
         Ok(())
+    }
+
+    async fn local_branches(
+        &self,
+        root: &Path,
+        _default: &str,
+    ) -> Result<Vec<LocalBranch>, PortError> {
+        let names = self
+            .branches
+            .lock()
+            .unwrap()
+            .get(root)
+            .cloned()
+            .unwrap_or_default();
+        let stats = self.branch_stats.lock().unwrap();
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                let (unpushed, ahead) = stats
+                    .get(&(root.to_path_buf(), name.clone()))
+                    .copied()
+                    .unwrap_or((0, 0));
+                LocalBranch {
+                    name,
+                    unpushed,
+                    ahead,
+                }
+            })
+            .collect())
     }
 
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {

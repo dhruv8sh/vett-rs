@@ -55,6 +55,11 @@ pub enum Command {
         #[command(subcommand)]
         command: WorktreeCommand,
     },
+    /// Clean up local branches safely
+    Branch {
+        #[command(subcommand)]
+        command: BranchCommand,
+    },
     /// Run builds through the machine-wide build queue
     Build {
         #[command(subcommand)]
@@ -397,6 +402,31 @@ pub enum WorktreeCommand {
         #[arg(long)]
         yes: bool,
         /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+        /// Only the project containing the current directory
+        #[arg(long)]
+        current: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchCommand {
+    /// Delete local `vett/*` branches that are safe to delete: their pull request merged or
+    /// closed, no commits beyond the default branch, or every commit on a remote. Linked
+    /// tasks move to `done` (merged) or `abandoned`
+    Prune {
+        /// Consider every local branch, not only `vett/*` ones (never the default one)
+        #[arg(long)]
+        all: bool,
+        /// Also delete branches with unpushed commits and no pull request, and branches
+        /// checked out in a worktree without an agent (removing that worktree)
+        #[arg(long)]
+        force: bool,
+        /// Do not ask before deleting
+        #[arg(long)]
+        yes: bool,
+        /// Only list what would be deleted and what is kept
         #[arg(long)]
         dry_run: bool,
         /// Only the project containing the current directory

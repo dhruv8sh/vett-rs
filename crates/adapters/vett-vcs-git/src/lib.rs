@@ -12,7 +12,7 @@ use vett_core::ids::ReviewId;
 use vett_core::ports::Vcs;
 use vett_core::project::RepoSlug;
 use vett_core::review::FetchedPr;
-use vett_core::vcs::{RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
 use vett_proc::{Cmd, ProcOutput};
 
 /// Fetching talks to the network.
@@ -46,6 +46,27 @@ pub struct GitVcs {
 impl GitVcs {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
         Self { bin: bin.into() }
+    }
+
+    /// `git rev-list --count <args>` in `root`.
+    async fn count(&self, root: &Path, args: &[&str]) -> Result<u64, PortError> {
+        let mut full = vec!["rev-list", "--count"];
+        full.extend_from_slice(args);
+        let out = self.git(root, &full).await?;
+        if !out.success() {
+            return Err(PortError::internal(format!(
+                "git rev-list failed in {}: {}",
+                root.display(),
+                out.stderr.trim()
+            )));
+        }
+        out.stdout.trim().parse().map_err(|_| {
+            PortError::internal(format!(
+                "git rev-list printed no count in {}: {}",
+                root.display(),
+                out.stdout.trim()
+            ))
+        })
     }
 
     /// Whether `rev` names a commit in the repository at `root`.
@@ -519,6 +540,47 @@ impl Vcs for GitVcs {
         Err(PortError::internal(format!(
             "git worktree remove failed: {stderr}"
         )))
+    }
+
+    async fn local_branches(
+        &self,
+        root: &Path,
+        default: &str,
+    ) -> Result<Vec<LocalBranch>, PortError> {
+        let out = self
+            .git(
+                root,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            )
+            .await?;
+        if !out.success() {
+            return Err(PortError::internal(format!(
+                "git for-each-ref failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        let remote = format!("refs/remotes/origin/{default}");
+        let base = if self
+            .git(root, &["rev-parse", "--verify", "--quiet", &remote])
+            .await?
+            .success()
+        {
+            remote
+        } else {
+            format!("refs/heads/{default}")
+        };
+        let mut branches = Vec::new();
+        for name in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let tip = format!("refs/heads/{name}");
+            let unpushed = self.count(root, &[&tip, "--not", "--remotes"]).await?;
+            let ahead = self.count(root, &[&tip, "--not", &base]).await?;
+            branches.push(LocalBranch {
+                name: name.to_string(),
+                unpushed,
+                ahead,
+            });
+        }
+        Ok(branches)
     }
 
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
