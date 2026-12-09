@@ -42,7 +42,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "enter",
-        "open the draft of a drafted run (or inspect a request)",
+        "open the draft of a drafted run, or inspect a request / run",
     ),
     (
         "v",
@@ -55,7 +55,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("c", "cancel the highlighted run (asks first)"),
     (
-        "D",
+        "D / x",
         "delete the highlighted ended run from the list, or all of its PR's (asks first)",
     ),
     (
@@ -435,6 +435,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Enter => {
             if app.reviews.focus == Pane::Requests && !has_drafted_run(app) {
                 inspect_request(app);
+            } else if app.reviews.focus == Pane::Runs
+                && highlighted_run(app).is_some_and(|r| r.state != "drafted")
+            {
+                inspect_run(app);
             } else {
                 open_editor(app);
             }
@@ -448,15 +452,16 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             delete(app);
             Vec::new()
         }
+        KeyCode::Char('x') if app.reviews.focus == Pane::Runs => {
+            delete(app);
+            Vec::new()
+        }
         KeyCode::Char('R') => {
             retry(app);
             Vec::new()
         }
         KeyCode::Char('l') => {
-            app.reviews.log_open = !app.reviews.log_open;
-            if !app.reviews.log_open {
-                app.reviews.log = None;
-            }
+            toggle_log(app);
             Vec::new()
         }
         KeyCode::Char('o') => open_selected(app),
@@ -739,6 +744,7 @@ fn inspect_request(app: &mut App) {
         app.info("no review request selected");
         return;
     };
+    let url = r.url.clone();
     let dialog = fmt::inspect_pr_dialog(
         &r.repo,
         r.number,
@@ -754,8 +760,81 @@ fn inspect_request(app: &mut App) {
         r.review_status.as_ref(),
         r.board_status.as_ref(),
         &r.url,
-    );
-    app.confirm(dialog, Action::OpenUrls(vec![r.url]));
+    )
+    .with_extra('s', "review");
+    let extras = vec![('s', Action::StartPrReview(None, r.repo, r.number))];
+    app.confirm_with(dialog, Action::OpenUrls(vec![url]), extras);
+}
+
+fn find_run<'a>(app: &'a App, id: &str) -> Option<&'a ReviewDto> {
+    runs(&app.data).iter().find(|r| r.id == id)
+}
+
+pub(crate) fn toggle_log(app: &mut App) {
+    app.reviews.log_open = !app.reviews.log_open;
+    if !app.reviews.log_open {
+        app.reviews.log = None;
+    }
+}
+
+fn inspect_run(app: &mut App) {
+    let Some(run) = highlighted_run(app).cloned() else {
+        app.info("no review run selected");
+        return;
+    };
+    let sha = &run.head_sha[..run.head_sha.len().min(7)];
+    let mut lines = vec![
+        format!(
+            "PR       {}#{}  {}",
+            run.repo,
+            run.number,
+            one_line(&run.title)
+        ),
+        format!("author   @{}", run.author),
+        format!("branch   {} @ {sha}", run.base_ref),
+        format!("state    {}", run.state),
+        format!("effort   {}", run.effort),
+    ];
+    if let Some(reason) = &run.reason {
+        lines.push(format!("reason   {}", one_line(reason)));
+    }
+    if let Some(model) = &run.model {
+        lines.push(format!("model    {model}"));
+    }
+    if run.priority != "normal" {
+        lines.push(format!("priority {}", run.priority));
+    }
+    if run.agents > 1 {
+        lines.push(format!("agents   {}", run.agents));
+    }
+    if let Some(cost) = run.cost_usd {
+        lines.push(format!("cost     ${cost:.2}"));
+    }
+    lines.push(format!("URL      {}", run.url));
+    let mut dialog = ConfirmDialog::new(format!("Review {} ({})", run.short_id, run.state), lines)
+        .with_key('o', "open PR")
+        .with_esc("close");
+    let mut extras = Vec::new();
+    if matches!(run.state.as_str(), "failed" | "cancelled") {
+        dialog = dialog.with_extra('R', "retry");
+        extras.push(('R', Action::ConfirmRetryReview(run.id.clone())));
+    }
+    if is_cancellable(&run.state) {
+        dialog = dialog.with_extra('c', "cancel run");
+        extras.push(('c', Action::ConfirmCancelReview(run.id.clone())));
+    }
+    if is_ended(&run.state) {
+        dialog = dialog.with_extra('x', "delete");
+        extras.push(('x', Action::ConfirmDeleteReview(run.id.clone())));
+    }
+    let log_label = if app.reviews.log_open {
+        "hide log"
+    } else {
+        "show log"
+    };
+    dialog = dialog.with_extra('l', log_label);
+    extras.push(('l', Action::ToggleReviewLog));
+    app.confirm_with(dialog, Action::OpenUrls(vec![run.url]), extras);
 }
 
 fn open_editor(app: &mut App) {
@@ -861,15 +940,27 @@ fn start_again(run: &ReviewDto, agents: Option<u32>) -> Action {
     }
 }
 
+pub(crate) fn confirm_cancel_by_id(app: &mut App, id: &str) {
+    let Some(run) = find_run(app, id).cloned() else {
+        app.info("no review run selected");
+        return;
+    };
+    confirm_cancel_run(app, &run);
+}
+
 fn cancel(app: &mut App) {
     if app.reviews.focus != Pane::Runs {
         app.info("c cancels a review run (J focuses the runs)");
         return;
     }
-    let Some(run) = highlighted_run(app) else {
+    let Some(run) = highlighted_run(app).cloned() else {
         app.info("no review run selected");
         return;
     };
+    confirm_cancel_run(app, &run);
+}
+
+fn confirm_cancel_run(app: &mut App, run: &ReviewDto) {
     if !is_cancellable(&run.state) {
         let text = format!("review {} already {}", run.short_id, run.state);
         app.info(text);
@@ -904,17 +995,29 @@ fn is_ended(state: &str) -> bool {
     matches!(state, "drafted" | "posted" | "failed" | "cancelled")
 }
 
-/// `D`: removes the highlighted ended run from the list, after asking; the dialog's `a`
+pub(crate) fn confirm_delete_by_id(app: &mut App, id: &str) {
+    let Some(run) = find_run(app, id).cloned() else {
+        app.info("no review run selected");
+        return;
+    };
+    confirm_delete_run(app, &run);
+}
+
+/// `D` / `x`: removes the highlighted ended run from the list, after asking; the dialog's `a`
 /// removes every ended run of the same pull request.
 fn delete(app: &mut App) {
     if app.reviews.focus != Pane::Runs {
         app.info("D deletes a review run (J focuses the runs)");
         return;
     }
-    let Some(run) = highlighted_run(app) else {
+    let Some(run) = highlighted_run(app).cloned() else {
         app.info("no review run selected");
         return;
     };
+    confirm_delete_run(app, &run);
+}
+
+fn confirm_delete_run(app: &mut App, run: &ReviewDto) {
     if !is_ended(&run.state) {
         let text = format!(
             "review {} is {}; cancel it (c) before deleting it",
@@ -1019,6 +1122,14 @@ fn confirm_discard(app: &mut App) {
     );
 }
 
+pub(crate) fn confirm_retry_by_id(app: &mut App, id: &str) {
+    let Some(run) = find_run(app, id).cloned() else {
+        app.info("no review run selected");
+        return;
+    };
+    confirm_retry_run(app, &run);
+}
+
 /// Starts the highlighted failed or cancelled run's PR again at its effort, after asking.
 fn retry(app: &mut App) {
     if app.reviews.focus != Pane::Runs {
@@ -1029,6 +1140,10 @@ fn retry(app: &mut App) {
         app.info("no review run selected");
         return;
     };
+    confirm_retry_run(app, &run);
+}
+
+fn confirm_retry_run(app: &mut App, run: &ReviewDto) {
     if !matches!(run.state.as_str(), "failed" | "cancelled") {
         let text = format!(
             "review {} is {}; only failed or cancelled runs are retried",
@@ -1056,7 +1171,7 @@ fn retry(app: &mut App) {
         lines.push(format!("was     {}: {}", run.state, one_line(reason)));
     }
     if run.too_large.is_some() {
-        ask_agents(app, &run);
+        ask_agents(app, run);
         return;
     }
     if run.agents > 1 {
@@ -1064,7 +1179,7 @@ fn retry(app: &mut App) {
     }
     let dialog = ConfirmDialog::new(format!("Retry review {}?", run.short_id), lines);
     let agents = (run.agents > 1).then_some(run.agents);
-    app.confirm(dialog, start_again(&run, agents));
+    app.confirm(dialog, start_again(run, agents));
 }
 
 fn editor_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
@@ -1697,8 +1812,11 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
         | Done::MilestoneChanged(_)
         | Done::Launched { .. }
         | Done::ShellOpened { .. }
+        | Done::VscodeOpened { .. }
         | Done::TaskCreated { .. }
-        | Done::TaskUpdated(_) => Vec::new(),
+        | Done::TaskUpdated(_)
+        | Done::TaskAbandoned { .. }
+        | Done::TaskDeleted { .. } => Vec::new(),
         Done::ReviewsStarted { runs, requested_at } => {
             app.reviews.starting = false;
             let existing = runs
@@ -2947,7 +3065,10 @@ mod tests {
         update(&mut app, key('j'));
         update(&mut app, code(KeyCode::Enter));
         assert!(app.reviews.editor.is_none());
-        assert!(app.status.as_ref().unwrap().text.contains("running"));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Review rev00002 (running)");
+        update(&mut app, code(KeyCode::Esc));
+        assert!(app.modal.is_none());
         // From the requests pane, enter opens the request's drafted run.
         update(&mut app, shift('K'));
         update(&mut app, code(KeyCode::Enter));
@@ -4546,5 +4667,39 @@ mod tests {
             }),
         );
         assert_eq!(app.status.as_ref().unwrap().text, "deleted 2 reviews");
+    }
+
+    #[test]
+    fn enter_on_failed_run_opens_inspect_popup_and_x_deletes() {
+        let mut failed = review("fail0001", "failed", "o/a", 42);
+        failed.reason = Some("exit status 1".into());
+        let mut app = on_reviews();
+        update(&mut app, Msg::Loaded(Loaded::Reviews(vec![failed])));
+        update(&mut app, shift('J'));
+
+        update(&mut app, code(KeyCode::Enter));
+        let (dialog, _) = confirm_dialog(&app);
+        assert_eq!(dialog.title, "Review fail0001 (failed)");
+        assert!(dialog.lines.iter().any(|l| l.contains("exit status 1")));
+        assert!(dialog.extras.iter().any(|(k, l)| *k == 'R' && l == "retry"));
+        assert!(
+            dialog
+                .extras
+                .iter()
+                .any(|(k, l)| *k == 'x' && l == "delete")
+        );
+
+        update(&mut app, key('x'));
+        let (confirm, _) = confirm_dialog(&app);
+        assert_eq!(confirm.title, "Delete review fail0001?");
+        let fx = update(&mut app, key('y'));
+        assert!(fx.contains(&Effect::DeleteReviews {
+            ids: vec!["review-fail0001".into()]
+        }));
+
+        // Pressing x directly on the runs pane also asks before deleting.
+        update(&mut app, key('x'));
+        let (confirm, _) = confirm_dialog(&app);
+        assert_eq!(confirm.title, "Delete review fail0001?");
     }
 }

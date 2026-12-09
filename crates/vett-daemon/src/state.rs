@@ -334,6 +334,11 @@ impl AppState {
         let boards = config.board_prefs()?;
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
+        let guides = Arc::new(crate::selection_fs::FsSelection::new(
+            [paths.data_dir.clone()],
+            vett_paths::user_selection_dirs(&paths)?,
+        ));
+        let settings = settings_service(&ports, guides.clone(), &config)?;
         let worktree_root = worktree_root(&paths);
         let worktrees = worktree_service(&ports, &paths, worktree_root.clone());
         let tasks = TaskService::new(
@@ -345,7 +350,8 @@ impl AppState {
             ports.ids.clone(),
             events.clone(),
             worktree_root,
-        );
+        )
+        .with_settings(settings.clone());
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
@@ -364,12 +370,6 @@ impl AppState {
             )
             .with_remotes(remotes),
         );
-
-        let guides = Arc::new(crate::selection_fs::FsSelection::new(
-            [paths.data_dir.clone()],
-            vett_paths::user_selection_dirs(&paths)?,
-        ));
-        let settings = settings_service(&ports, guides.clone(), &config)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let selection = selection_service(&ports, &guides, &settings);

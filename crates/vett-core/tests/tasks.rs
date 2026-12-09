@@ -164,6 +164,9 @@ impl TaskStore for FailingTasks {
     ) -> Result<Vec<vett_core::task::Task>, PortError> {
         self.0.list_tasks(p).await
     }
+    async fn delete_task(&self, id: vett_core::ids::TaskId) -> Result<bool, PortError> {
+        self.0.delete_task(id).await
+    }
 }
 
 #[tokio::test]
@@ -308,6 +311,9 @@ impl TaskStore for VanishingTasks {
         p: Option<ProjectId>,
     ) -> Result<Vec<vett_core::task::Task>, PortError> {
         self.0.list_tasks(p).await
+    }
+    async fn delete_task(&self, _: vett_core::ids::TaskId) -> Result<bool, PortError> {
+        Ok(false)
     }
 }
 
@@ -740,4 +746,100 @@ async fn an_abandoned_task_can_be_marked_done_and_a_done_task_pruned() {
     let pruned = h.tasks.abandon(task.id, true, false).await.unwrap();
     assert_eq!(pruned.status, TaskStatus::Done, "pruning keeps it done");
     assert!(!h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+}
+
+#[tokio::test]
+async fn delete_removes_task_worktree_and_optionally_branch() {
+    let h = harness().await;
+    let keep_wt = h.tasks.create(new(h.widget, "keep wt")).await.unwrap();
+    let drop = h.tasks.create(new(h.widget, "drop all")).await.unwrap();
+
+    // Deleting without remove_worktree keeps both worktree and branch.
+    let gone = h
+        .tasks
+        .delete(keep_wt.id, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(gone.id, keep_wt.id);
+    assert!(h.store.get_task(keep_wt.id).await.unwrap().is_none());
+    assert!(
+        h.vcs
+            .worktree_paths("/src/widget")
+            .contains(&keep_wt.worktree)
+    );
+    assert!(h.vcs.branches("/src/widget").contains(&keep_wt.branch));
+
+    // Dirty worktree refuses non-forced delete without deleting the task row.
+    h.vcs.set_dirty(drop.worktree.to_str().unwrap());
+    let refused = h
+        .tasks
+        .delete(drop.id, true, false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(&refused, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(drop.id).await.unwrap().is_some());
+
+    // Forced delete with delete_branch cleans up worktree, branch, and row.
+    h.tasks.delete(drop.id, true, true, true).await.unwrap();
+    assert!(h.store.get_task(drop.id).await.unwrap().is_none());
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&drop.worktree));
+    assert!(!h.vcs.branches("/src/widget").contains(&drop.branch));
+
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&EventKind::TaskDeleted));
+    assert!(kinds.contains(&EventKind::WorktreeRemoved));
+}
+
+#[tokio::test]
+async fn worktree_dir_setting_controls_where_new_task_worktrees_live() {
+    use vett_core::services::settings::SettingsService;
+    use vett_core::settings::Scope;
+
+    let h = harness().await;
+    let settings = Arc::new(SettingsService::new(
+        h.store.clone(),
+        Arc::new(vett_testkit::fakes::FakeSelectionFiles::default()),
+    ));
+    let tasks = TaskService::new(
+        h.store.clone(),
+        h.store.clone(),
+        h.vcs.clone(),
+        h.forge.clone(),
+        Arc::new(FixedClock::default()),
+        Arc::new(SeqIds::default()),
+        Arc::new(EventLog::new(
+            h.store.clone(),
+            Arc::new(FixedClock::default()),
+            h.publisher.clone(),
+        )),
+        PathBuf::from("/data/worktrees"),
+    )
+    .with_settings(settings.clone());
+
+    // Global external path puts worktrees under <dir>/<project>/<slug>.
+    settings
+        .set(
+            Scope::Global,
+            "worktree.dir",
+            serde_json::json!("/custom/wt"),
+        )
+        .await
+        .unwrap();
+    let ext = tasks.create(new(h.widget, "external wt")).await.unwrap();
+    assert_eq!(ext.worktree, PathBuf::from("/custom/wt/widget/external-wt"));
+
+    // Per-project relative path puts worktrees directly under <project.root>/<dir>/<slug>.
+    settings
+        .set(
+            Scope::Project(h.widget),
+            "worktree.dir",
+            serde_json::json!(".worktrees"),
+        )
+        .await
+        .unwrap();
+    let rel = tasks.create(new(h.widget, "local wt")).await.unwrap();
+    assert_eq!(
+        rel.worktree,
+        PathBuf::from("/src/widget/.worktrees/local-wt")
+    );
 }

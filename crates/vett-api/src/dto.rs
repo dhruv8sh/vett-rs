@@ -816,6 +816,19 @@ pub struct AbandonTaskReq {
     pub force: bool,
 }
 
+/// Query parameters for `DELETE /v1/tasks/{key}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeleteTaskQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub remove_worktree: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
 /// An interactive session the client launched for a task. The prompt is never sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunchedReq {
@@ -873,6 +886,9 @@ pub struct TaskLaunchPlanDto {
     /// What the plan had to leave out, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The project's main checkout path (used when opening VS Code at the project root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

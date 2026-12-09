@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SetPriorityReq,
+    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, ErrorBody, ErrorCode, IssueRef, SetPriorityReq,
     SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery, TaskSyncDto, routes,
 };
 
@@ -163,6 +163,54 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
             remove_worktree,
             force,
         } => abandon(ctx, &task, project, remove_worktree, force).await?,
+        TaskCommand::Delete {
+            task,
+            project,
+            keep_worktree,
+            delete_branch,
+            force,
+        } => {
+            delete(ctx, &task, project, !keep_worktree, delete_branch, force).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete(
+    ctx: &Ctx,
+    task: &str,
+    project: Option<String>,
+    remove_worktree: bool,
+    delete_branch: bool,
+    force: bool,
+) -> CmdResult {
+    let task: TaskDto = ctx
+        .client
+        .delete_query(
+            &routes::task(task),
+            &DeleteTaskQuery {
+                project,
+                remove_worktree,
+                force,
+                delete_branch,
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&task);
+    } else {
+        let mut details = Vec::new();
+        if remove_worktree {
+            details.push(format!("removed {}", task.worktree));
+        } else {
+            details.push("worktree kept".to_string());
+        }
+        if delete_branch {
+            details.push(format!("deleted branch {}", task.branch));
+        } else {
+            details.push(format!("branch {} kept", task.branch));
+        }
+        out!("Deleted {} ({})", task.slug, details.join(", "));
     }
     Ok(())
 }

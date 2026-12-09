@@ -191,8 +191,9 @@ impl Launcher for VscodeLauncher {
             "{} opens its deep link in the last focused VS Code window; check it is {}'s",
             self.id, input.task
         ));
+        let open_dir = input.workspace.as_deref().unwrap_or(&input.worktree);
         let mut code_args: Vec<OsString> = extra.iter().map(OsString::from).collect();
-        code_args.push(input.worktree.as_os_str().to_owned());
+        code_args.push(open_dir.as_os_str().to_owned());
 
         let mut code_cmd = vec![prog.clone()];
         code_cmd.extend(code_args.iter().map(|a| a.to_string_lossy().into_owned()));
@@ -204,7 +205,7 @@ impl Launcher for VscodeLauncher {
             LaunchStep::RunCommand {
                 program: prog.clone().into(),
                 args: code_args,
-                cwd: input.worktree.clone(),
+                cwd: open_dir.to_path_buf(),
                 env: vec![(TASK_VAR.to_string(), input.task.clone())],
             },
             LaunchStep::DelayMs(input.env.uri_delay_ms),
@@ -222,7 +223,7 @@ impl Launcher for VscodeLauncher {
         steps.push(LaunchStep::RunCommand {
             program: prog.clone().into(),
             args: open_url_args,
-            cwd: input.worktree.clone(),
+            cwd: open_dir.to_path_buf(),
             env: Vec::new(),
         });
 
@@ -269,6 +270,7 @@ mod tests {
         let input = LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix-login"),
+            workspace: None,
             prompt: "implement login".into(),
             attached: Vec::new(),
             mode: Mode::Plan,
@@ -309,6 +311,7 @@ mod tests {
         let input = LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix-login"),
+            workspace: None,
             prompt: "fix login".into(),
             attached: Vec::new(),
             mode: Mode::Default,
@@ -341,6 +344,7 @@ mod tests {
         let input = LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix-login"),
+            workspace: None,
             prompt: "hi".into(),
             attached: Vec::new(),
             mode: Mode::Default,
@@ -355,5 +359,42 @@ mod tests {
         let err = vscode_codex().prepare(&input).unwrap_err();
         assert!(matches!(err, LaunchError::DependencyMissing { .. }));
         assert!(err.hint().unwrap().contains("apps.vscode"));
+    }
+
+    #[test]
+    fn vscode_opened_at_project_root_points_prompt_to_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_code = dir.path().join("code");
+        std::fs::write(&fake_code, "#!/bin/sh\n").unwrap();
+
+        let input = LaunchInput {
+            task: "fix-login".into(),
+            worktree: PathBuf::from("/wt/fix-login"),
+            workspace: Some(PathBuf::from("/src/project")),
+            prompt: String::new(),
+            attached: Vec::new(),
+            mode: Mode::Default,
+            effort: None,
+            model: None,
+            persona: None,
+            env: LaunchEnv {
+                vscode_cmd: fake_code.display().to_string(),
+                uri_delay_ms: 0,
+                ..LaunchEnv::default()
+            },
+        };
+        let prepared = vscode_codex().prepare(&input).unwrap();
+        assert_eq!(prepared.commands[0][1], "/src/project");
+        assert_eq!(prepared.prompt_delivery, PromptDelivery::Clipboard);
+        assert!(matches!(
+            &prepared.steps[3],
+            LaunchStep::CopyClipboard { text, .. }
+                if text.contains("/wt/fix-login") && text.contains("/src/project")
+        ));
+
+        let prepared_claude = vscode_claude().prepare(&input).unwrap();
+        assert_eq!(prepared_claude.commands[0][1], "/src/project");
+        assert_eq!(prepared_claude.prompt_delivery, PromptDelivery::DeepLink);
+        assert!(prepared_claude.commands[1][2].contains("%2Fwt%2Ffix%2Dlogin"));
     }
 }

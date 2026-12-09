@@ -210,10 +210,25 @@ pub enum Done {
     },
     /// A task's priority was changed.
     TaskUpdated(Box<TaskDto>),
+    /// A task was abandoned.
+    TaskAbandoned {
+        slug: String,
+        worktree_removed: bool,
+    },
+    /// A task was deleted.
+    TaskDeleted {
+        slug: String,
+        worktree_removed: bool,
+        branch_deleted: bool,
+    },
     /// A terminal with a shell was opened in the worktree `path`.
     ShellOpened {
         path: String,
         terminal: String,
+    },
+    /// VS Code was opened at `path`.
+    VscodeOpened {
+        path: String,
     },
 }
 
@@ -375,6 +390,13 @@ pub enum Msg {
     /// A mutating effect, or opening a URL, failed. `what` says what was attempted.
     Failed {
         what: String,
+        error: ErrorBody,
+    },
+    /// Deleting task `id` failed (e.g. `Conflict` when the worktree has local changes).
+    TaskDeleteFailed {
+        id: String,
+        slug: String,
+        delete_branch: bool,
         error: ErrorBody,
     },
     /// An [`Effect::Suspend`](crate::effect::Effect::Suspend) command finished.

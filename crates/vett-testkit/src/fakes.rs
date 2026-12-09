@@ -198,6 +198,13 @@ impl TaskStore for MemStore {
         tasks.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
         Ok(tasks)
     }
+
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let before = tasks.len();
+        tasks.retain(|t| t.id != id);
+        Ok(tasks.len() < before)
+    }
 }
 
 #[async_trait]

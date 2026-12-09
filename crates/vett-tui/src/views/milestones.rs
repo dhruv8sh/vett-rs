@@ -21,8 +21,8 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph};
 use vett_api::{
-    BoardViewsDto, ErrorBody, ForgeItemDto, ItemStateDto, LinkedPrDto, ListDto, MilestoneDto,
-    MilestoneRollDto, MilestoneStateDto, ProjectViewDto, TaskDto,
+    BoardViewsDto, ErrorBody, ForgeItemDto, ItemKindDto, ItemStateDto, LinkedPrDto, ListDto,
+    MilestoneDto, MilestoneRollDto, MilestoneStateDto, ProjectViewDto, TaskDto,
 };
 
 use crate::app::{Action, App};
@@ -44,7 +44,7 @@ pub const SHOWN: &[Resource] = &[Resource::Milestones, Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[
     (
         "enter",
-        "list the milestone's issues (↳: PRs closing an issue)",
+        "list the milestone's issues, or inspect a selected item (↳: PRs closing an issue)",
     ),
     ("o", "open the milestone (or item, or ↳ PR) in the browser"),
     (
@@ -916,9 +916,13 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             let (repo, title) = (open.repo.clone(), open.title.clone());
             Some(super::author::open_issue(app, &repo, Some(title), None))
         }
-        KeyCode::Char('o') | KeyCode::Enter => {
+        KeyCode::Char('o') => {
             let url = open.selected().map(|r| r.url().to_string());
             Some(open_url(app, url))
+        }
+        KeyCode::Enter => {
+            inspect_open_row(app);
+            Some(Vec::new())
         }
         KeyCode::Char('l') => {
             let repo = open.repo.clone();
@@ -1075,6 +1079,90 @@ pub fn launch_issue(app: &mut App, repo: &str, issue: &ForgeItemDto) -> Vec<Effe
         Action::OpenNewTask(Box::new(form)),
     );
     Vec::new()
+}
+
+pub(crate) fn inspect_forge_item(
+    app: &mut App,
+    repo: &str,
+    item: &ForgeItemDto,
+    priority: Option<&str>,
+) {
+    let kind = match item.kind {
+        ItemKindDto::Issue => "Issue",
+        ItemKindDto::Pr => "PR",
+    };
+    let mut lines = vec![
+        format!("title     {}", item.title),
+        format!("state     {}", item_state_text(item.state)),
+    ];
+    if let Some(p) = priority.filter(|p| !p.is_empty() && *p != "-") {
+        lines.push(format!("priority  {p}"));
+    }
+    if !item.author.is_empty() {
+        lines.push(format!("author    @{}", item.author));
+    }
+    if let Some(m) = &item.milestone {
+        lines.push(format!("milestone {m}"));
+    }
+    if !item.labels.is_empty() {
+        lines.push(format!("labels    {}", item.labels.join(", ")));
+    }
+    if let Some(b) = &item.board_status {
+        lines.push(format!("board     {}", fmt::board_text(Some(b))));
+    }
+    lines.push(format!("URL       {}", item.url));
+    let mut dialog = ConfirmDialog::new(format!("{kind} {repo}#{}", item.number), lines)
+        .with_key('o', "open")
+        .with_esc("close");
+    let mut extras = Vec::new();
+    if item.kind == ItemKindDto::Issue {
+        dialog = dialog.with_extra('l', "launch");
+        extras.push((
+            'l',
+            Action::LaunchIssue {
+                repo: repo.to_string(),
+                issue: Box::new(item.clone()),
+            },
+        ));
+    }
+    let item_ref = item_ref(item);
+    dialog = dialog
+        .with_extra('m', "milestone")
+        .with_extra('L', "labels");
+    extras.push(('m', Action::PickMilestone(item_ref.clone())));
+    extras.push(('L', Action::PickLabels(item_ref)));
+    app.confirm_with(dialog, Action::OpenUrls(vec![item.url.clone()]), extras);
+}
+
+fn inspect_open_row(app: &mut App) {
+    let Some(open) = app.milestones.open.as_ref() else {
+        return;
+    };
+    let repo = open.repo.clone();
+    match open.selected() {
+        Some(Row::Item(item)) => {
+            let item = item.clone();
+            inspect_forge_item(app, &repo, &item, None);
+        }
+        Some(Row::Linked { issue, pr }) => {
+            let mut lines = vec![
+                format!("title     {}", pr.title),
+                format!("closes    {repo}#{}  {}", issue.number, issue.title),
+                format!("author    @{}", pr.author),
+                format!("state     {}", item_state_text(pr.state)),
+            ];
+            if let Some(b) = &pr.board_status {
+                lines.push(format!("board     {}", fmt::board_text(Some(b))));
+            }
+            lines.push(format!("URL       {}", pr.url));
+            let dialog = ConfirmDialog::new(format!("PR {repo}#{}", pr.number), lines)
+                .with_key('o', "open")
+                .with_esc("close");
+            let url = pr.url.clone();
+            app.confirm(dialog, Action::OpenUrls(vec![url]));
+        }
+        None => app.info("nothing selected"),
+    }
 }
 
 fn open_url(app: &mut App, url: Option<String>) -> Vec<Effect> {
@@ -1436,7 +1524,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
     .render(frame, table);
     frame.render_widget(
         Paragraph::new(
-            " esc back · enter/o open · l launch issue · m milestone · L labels · / filter · r refresh"
+            " esc back · enter inspect · o open · l launch issue · m milestone · L labels · / filter · r refresh"
                 .dim(),
         ),
         foot,
@@ -1723,8 +1811,11 @@ mod tests {
         let fx = update(&mut app, key('o'));
         assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/20".into())));
         update(&mut app, key('j'));
-        let fx = update(&mut app, code(KeyCode::Enter));
+        assert_eq!(update(&mut app, code(KeyCode::Enter)), []);
+        assert!(app.modal.is_some());
+        let fx = update(&mut app, key('o'));
         assert!(fx.contains(&Effect::OpenUrl("https://github.com/o/a/pull/21".into())));
+        assert!(app.modal.is_none());
         let fx = update(&mut app, key('L'));
         assert!(fx.is_empty(), "{fx:?}");
         assert_eq!(app.modal, None);
@@ -2407,5 +2498,26 @@ mod tests {
         );
         assert!(fx.contains(&Effect::Fetch(Resource::Milestones)), "{fx:?}");
         assert_eq!(app.status.as_ref().unwrap().text, "closed v2.1");
+    }
+
+    #[test]
+    fn enter_on_milestone_item_opens_inspect_popup_with_actions() {
+        let mut app = with_items();
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 120, 24);
+        assert!(screen.contains("Issue o/a#1613"), "{screen}");
+        assert!(screen.contains("launch"), "{screen}");
+        assert!(screen.contains("milestone"), "{screen}");
+        assert!(screen.contains("labels"), "{screen}");
+
+        let fx = update(&mut app, key('o'));
+        assert!(fx.contains(&Effect::OpenUrl(
+            "https://github.com/o/a/issues/1613".into()
+        )));
+        assert!(app.modal.is_none());
+
+        update(&mut app, code(KeyCode::Enter));
+        update(&mut app, key('l'));
+        assert!(matches!(app.modal, Some(crate::app::Modal::NewTask(_))));
     }
 }

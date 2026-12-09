@@ -9,16 +9,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Wrap};
 use vett_api::{EventDto, ProjectDto, ReviewDto};
 
-use crate::app::App;
+use crate::app::{Action, App};
 use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::builds;
-use crate::widgets::{ListSelection, Nav, PaneId, SelectableTable, TableRow};
+use crate::views::new_task::NewTaskForm;
+use crate::widgets::{ConfirmDialog, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const SHOWN: &[Resource] = &[Resource::Status, Resource::Builds, Resource::Reviews];
 pub const KEYS: &[(&str, &str)] = &[
     ("j/k ↑/↓", "move in the Projects list"),
+    ("enter", "inspect the highlighted repo and its actions"),
     ("space", "focus / unfocus the highlighted repo"),
     ("a", "toggle all repos"),
     ("c", "clear focus (show all repos)"),
@@ -66,7 +68,73 @@ pub fn nav(app: &mut App, nav: Nav) {
     app.dashboard.sel.nav(nav, len);
 }
 
+pub(crate) fn toggle_project_focus(app: &mut App, id: &str) -> Vec<Effect> {
+    let mut next = app.focused_projects.clone();
+    if let Some(pos) = next.iter().position(|x| x == id) {
+        next.remove(pos);
+    } else {
+        next.push(id.to_string());
+    }
+    app.set_focused_projects(next)
+}
+
+fn inspect_project(app: &mut App) {
+    let projects = sorted_projects(app);
+    let Some(i) = app.dashboard.sel.selected(projects.len()) else {
+        app.info("no projects registered");
+        return;
+    };
+    let p = projects[i].clone();
+    let focused = app.focused_projects.iter().any(|id| id == &p.id);
+    let focus_state = if focused {
+        "focused"
+    } else if app.focused_projects.is_empty() {
+        "all shown"
+    } else {
+        "hidden by focus"
+    };
+    let dialog = ConfirmDialog::new(
+        format!("Project: {}", p.name),
+        vec![
+            format!("repo     {}", p.repo),
+            format!("root     {}", p.root),
+            format!("branch   {}", p.default_branch),
+            format!("focus    {focus_state}"),
+        ],
+    )
+    .with_key('f', if focused { "unfocus" } else { "focus" })
+    .with_extra('t', "terminal")
+    .with_extra('c', "vscode")
+    .with_extra('n', "new task")
+    .with_esc("close");
+    let extras = vec![
+        (
+            't',
+            Action::OpenShell {
+                path: p.root.clone(),
+                project: p.name.clone(),
+            },
+        ),
+        (
+            'c',
+            Action::OpenVscode {
+                path: p.root.clone(),
+                project: p.name.clone(),
+            },
+        ),
+        (
+            'n',
+            Action::OpenNewTask(Box::new(NewTaskForm::new(String::new(), p.name.clone()))),
+        ),
+    ];
+    app.confirm_with(dialog, Action::ToggleProjectFocus(p.id.clone()), extras);
+}
+
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if key.code == KeyCode::Enter {
+        inspect_project(app);
+        return Some(Vec::new());
+    }
     let projects = sorted_projects(app);
     match key.code {
         KeyCode::Char(' ') => {
@@ -75,13 +143,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 return Some(Vec::new());
             };
             let id = projects[i].id.clone();
-            let mut next = app.focused_projects.clone();
-            if let Some(pos) = next.iter().position(|x| x == &id) {
-                next.remove(pos);
-            } else {
-                next.push(id);
-            }
-            Some(app.set_focused_projects(next))
+            Some(toggle_project_focus(app, &id))
         }
         KeyCode::Char('c') if !app.focused_projects.is_empty() => {
             Some(app.set_focused_projects(Vec::new()))
@@ -440,7 +502,10 @@ fn draw_events(app: &App, frame: &mut Frame, area: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::KeyCode;
+
     use crate::app::update;
+    use crate::effect::Effect;
     use crate::msg::Msg;
     use crate::testutil::*;
 
@@ -582,5 +647,60 @@ mod tests {
         assert_eq!(app.focused_projects, Vec::<String>::new());
         let cleared = render(&app, 140, 30);
         assert!(!cleared.contains("Focus:"), "{cleared}");
+    }
+
+    #[test]
+    fn enter_opens_project_inspect_popup_and_actions() {
+        let mut app = app();
+        update(
+            &mut app,
+            Msg::Loaded(crate::msg::Loaded::Projects(vec![
+                vett_api::ProjectDto {
+                    id: "p1".into(),
+                    name: "alpha".into(),
+                    root: "/tmp/alpha".into(),
+                    repo: "o/alpha".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+                vett_api::ProjectDto {
+                    id: "p2".into(),
+                    name: "beta".into(),
+                    root: "/tmp/beta".into(),
+                    repo: "o/beta".into(),
+                    default_branch: "main".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                },
+            ])),
+        );
+
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Project: alpha"), "{screen}");
+        assert!(screen.contains("/tmp/alpha"), "{screen}");
+        assert!(screen.contains("terminal"), "{screen}");
+        assert!(screen.contains("vscode"), "{screen}");
+        assert!(screen.contains("new task"), "{screen}");
+
+        update(&mut app, key('f'));
+        assert_eq!(app.focused_projects, vec!["p1".to_string()]);
+        assert!(app.modal.is_none());
+
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, key('t'));
+        assert_eq!(
+            fx,
+            vec![Effect::OpenShell {
+                path: "/tmp/alpha".into(),
+                project: "alpha".into(),
+            }]
+        );
+
+        update(&mut app, code(KeyCode::Enter));
+        update(&mut app, key('n'));
+        assert!(matches!(
+            app.modal,
+            Some(crate::app::Modal::NewTask(ref f)) if f.project == "alpha"
+        ));
     }
 }

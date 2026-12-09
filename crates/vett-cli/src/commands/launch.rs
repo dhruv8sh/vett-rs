@@ -115,9 +115,21 @@ pub async fn start(
     let asks = vett_launch::confirmations(effective_mode, tty, opts.yes, opts.i_understand_bypass)
         .map_err(usage)?;
 
+    let vscode_at_root = settings
+        .as_ref()
+        .and_then(|s| s.get("agent.launch.vscode_at_root"))
+        .and_then(|s| s.value.as_bool())
+        .unwrap_or(false);
+    let workspace = if launcher.id().starts_with("vscode") && (opts.at_root || vscode_at_root) {
+        launch.project_root.clone().map(PathBuf::from)
+    } else {
+        None
+    };
+
     let input = LaunchInput {
         task: task.slug.clone(),
         worktree: worktree.clone(),
+        workspace,
         prompt,
         attached: attached.clone(),
         mode,

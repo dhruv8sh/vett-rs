@@ -277,6 +277,14 @@ impl WorktreeService {
                 Some(agents) if agents.iter().any(AgentProcess::is_active_agent) => continue,
                 Some(_) => {}
             }
+            if let Some(task) = &scan.tasks[i]
+                && !task.status.is_terminal()
+            {
+                report
+                    .skipped
+                    .push((path, format!("active task {}", task.slug)));
+                continue;
+            }
             if row.dirty == Some(true) && !force {
                 report.skipped.push((path, "local changes".to_string()));
                 continue;
@@ -310,14 +318,7 @@ impl WorktreeService {
 
     /// Removes the worktree and its parent directory under the managed root when left empty.
     async fn remove(&self, root: &Path, path: &Path, force: bool) -> Result<(), PortError> {
-        self.vcs.remove_worktree(root, path, force).await?;
-        if let Some(parent) = path.parent()
-            && parent != self.managed_root
-            && parent.starts_with(&self.managed_root)
-        {
-            let _ = self.vcs.remove_empty_dir(parent).await;
-        }
-        Ok(())
+        remove_worktree_and_empty_parent(&*self.vcs, &self.managed_root, root, path, force).await
     }
 
     /// Each project's cleanup policy from its settings.
@@ -586,13 +587,17 @@ impl WorktreeService {
                 }
             };
             let tasks = self.tasks.list_tasks(Some(project.id)).await?;
+            let root_canon = canonical(&project.root);
+            let mut seen_paths = Vec::new();
             for entry in entries.into_iter().filter(|e| !e.bare) {
-                let task = tasks.iter().find(|t| t.worktree == entry.path);
-                let kind = if entry.path == project.root {
+                let entry_canon = canonical(&entry.path);
+                seen_paths.push(entry_canon.clone());
+                let task = tasks.iter().find(|t| canonical(&t.worktree) == entry_canon);
+                let kind = if entry_canon == root_canon {
                     WorktreeKind::Main
                 } else if let Some(t) = task {
                     WorktreeKind::Task(t.slug.clone())
-                } else if entry.path.starts_with(&self.review_root) {
+                } else if entry_canon.starts_with(&self.review_root) {
                     WorktreeKind::Review
                 } else {
                     WorktreeKind::Other
@@ -614,35 +619,33 @@ impl WorktreeService {
                     agents: None,
                 });
             }
-        }
-        let dirty = join_all(rows.iter().map(|r| async {
-            if r.missing {
-                None
-            } else {
-                self.vcs.is_dirty(&r.entry.path).await.ok()
-            }
-        }))
-        .await;
-        for (row, dirty) in rows.iter_mut().zip(dirty) {
-            row.dirty = dirty;
-        }
-        let agents_error = match self.processes.agents().await {
-            Ok(agents) => {
-                let paths: Vec<PathBuf> = rows.iter().map(|r| canonical(&r.entry.path)).collect();
-                for row in &mut rows {
-                    row.agents = Some(Vec::new());
+            for task in tasks.iter().filter(|t| !t.status.is_terminal()) {
+                let wt_canon = canonical(&task.worktree);
+                if !seen_paths.contains(&wt_canon) {
+                    seen_paths.push(wt_canon);
+                    roots.push(project.root.clone());
+                    owners.push(project.id);
+                    row_tasks.push(Some(task.clone()));
+                    rows.push(WorktreeRow {
+                        project: project.name.clone(),
+                        repo: project.repo.clone(),
+                        missing: !task.worktree.exists(),
+                        entry: WorktreeEntry {
+                            path: task.worktree.clone(),
+                            branch: Some(task.branch.clone()),
+                            head: String::new(),
+                            detached: false,
+                            bare: false,
+                        },
+                        kind: WorktreeKind::Task(task.slug.clone()),
+                        dirty: None,
+                        agents: None,
+                    });
                 }
-                for agent in agents {
-                    if let Some(i) = owner(&paths, &canonical(&agent.cwd))
-                        && let Some(list) = rows[i].agents.as_mut()
-                    {
-                        list.push(agent);
-                    }
-                }
-                None
             }
-            Err(e) => Some(e),
-        };
+        }
+        populate_dirty(&*self.vcs, &mut rows).await;
+        let agents_error = populate_agents(&*self.processes, &mut rows).await;
         let listing = Listing {
             items: rows,
             warnings,
@@ -655,6 +658,40 @@ impl WorktreeService {
             tasks: row_tasks,
             agents_error,
         })
+    }
+}
+
+async fn populate_dirty(vcs: &dyn Vcs, rows: &mut [WorktreeRow]) {
+    let dirty = join_all(rows.iter().map(|r| async {
+        if r.missing {
+            None
+        } else {
+            vcs.is_dirty(&r.entry.path).await.ok()
+        }
+    }))
+    .await;
+    for (row, d) in rows.iter_mut().zip(dirty) {
+        row.dirty = d;
+    }
+}
+
+async fn populate_agents(processes: &dyn Processes, rows: &mut [WorktreeRow]) -> Option<PortError> {
+    match processes.agents().await {
+        Ok(agents) => {
+            let paths: Vec<PathBuf> = rows.iter().map(|r| canonical(&r.entry.path)).collect();
+            for row in &mut *rows {
+                row.agents = Some(Vec::new());
+            }
+            for agent in agents {
+                if let Some(i) = owner(&paths, &canonical(&agent.cwd))
+                    && let Some(list) = rows[i].agents.as_mut()
+                {
+                    list.push(agent);
+                }
+            }
+            None
+        }
+        Err(e) => Some(e),
     }
 }
 
@@ -687,4 +724,25 @@ struct Scan {
     /// The task each row belongs to.
     tasks: Vec<Option<Task>>,
     agents_error: Option<PortError>,
+}
+
+/// Removes `worktree` via `vcs` and cleans up any empty `worktree` directory or empty
+/// project subdirectory under `managed_root` (never removing `managed_root` or `project_root`).
+pub(crate) async fn remove_worktree_and_empty_parent(
+    vcs: &dyn Vcs,
+    managed_root: &Path,
+    project_root: &Path,
+    worktree: &Path,
+    force: bool,
+) -> Result<(), PortError> {
+    vcs.remove_worktree(project_root, worktree, force).await?;
+    let _ = vcs.remove_empty_dir(worktree).await;
+    if let Some(parent) = worktree.parent()
+        && parent != managed_root
+        && parent != project_root
+        && parent.starts_with(managed_root)
+    {
+        let _ = vcs.remove_empty_dir(parent).await;
+    }
+    Ok(())
 }

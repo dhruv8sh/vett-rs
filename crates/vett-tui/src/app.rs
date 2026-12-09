@@ -264,6 +264,28 @@ pub enum Action {
         path: String,
         project: String,
     },
+    /// Open VS Code at `path` of `project`.
+    OpenVscode {
+        path: String,
+        project: String,
+    },
+    /// Ask to delete a task and remove its worktree (`x` in Tasks).
+    ConfirmDeleteTask(Box<TaskDto>),
+    /// Delete a task (confirmed).
+    DeleteTask {
+        id: String,
+        slug: String,
+        remove_worktree: bool,
+        force: bool,
+        delete_branch: bool,
+    },
+    /// Abandon a task and optionally remove its worktree (confirmed).
+    AbandonTask {
+        id: String,
+        slug: String,
+        remove_worktree: bool,
+        force: bool,
+    },
     /// Launch a worktree row (asking if an agent already runs).
     LaunchWorktree(Box<vett_api::WorktreeRowDto>),
     /// Ask to remove one specific worktree (`x` in Worktrees).
@@ -276,6 +298,29 @@ pub enum Action {
     /// Remove the idle worktrees the dry run listed.
     /// The worktrees the user confirmed removing.
     PruneWorktrees(Vec<String>),
+    /// Ask to cancel review run `id` (from inspect popup).
+    ConfirmCancelReview(String),
+    /// Ask to delete ended review run `id` (from inspect popup).
+    ConfirmDeleteReview(String),
+    /// Ask to retry failed/cancelled review run `id` (from inspect popup).
+    ConfirmRetryReview(String),
+    /// Toggle the review run log pane (from inspect popup).
+    ToggleReviewLog,
+    /// Ask to cancel active build `id` (from inspect popup).
+    ConfirmCancelBuild(String),
+    /// Ask to run build `id` again (from inspect popup).
+    ConfirmRerunBuild(String),
+    /// Focus or unfocus project `id` (from Dashboard inspect popup).
+    ToggleProjectFocus(String),
+    /// Launch or create a task for an issue (from Milestone / View inspect popup).
+    LaunchIssue {
+        repo: String,
+        issue: Box<vett_api::ForgeItemDto>,
+    },
+    /// Open the milestone picker for `item` (from Milestone / View inspect popup).
+    PickMilestone(ItemRef),
+    /// Open the label picker for `item` (from Milestone / View inspect popup).
+    PickLabels(ItemRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -849,14 +894,7 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
         Msg::PrsStream { seq, result } => on_prs_stream(app, seq, result),
         Msg::RequestsStream { seq, result } => on_requests_stream(app, seq, result),
         Msg::FetchFailed { resource, error } => on_fetch_failed(app, resource, &error),
-        Msg::BuildLog { id, chunk } => {
-            builds::on_log(app, &id, &chunk);
-            Vec::new()
-        }
-        Msg::BuildLogFailed { id, error } => {
-            builds::on_log_failed(app, &id, error);
-            Vec::new()
-        }
+        msg @ (Msg::BuildLog { .. } | Msg::BuildLogFailed { .. }) => handle_build_log(app, msg),
         Msg::Done(done) => on_done(app, done),
         msg @ (Msg::MilestoneItems { .. }
         | Msg::ViewItems { .. }
@@ -906,6 +944,12 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
             app.error(format!("{what}: {}", crate::msg::describe(&error)));
             Vec::new()
         }
+        Msg::TaskDeleteFailed {
+            id,
+            slug,
+            delete_branch,
+            error,
+        } => tasks::on_delete_failed(app, id, slug, delete_branch, &error),
         Msg::Resumed { tag, result } => match result {
             Ok(()) => views::on_resumed(app, &tag),
             Err(e) => {
@@ -1062,9 +1106,46 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             app.info(format!("opened a {terminal} window in {path}"));
             Vec::new()
         }
+        Done::VscodeOpened { path } => {
+            app.info(format!("opened VS Code in {path}"));
+            Vec::new()
+        }
         Done::TaskUpdated(task) => {
             app.info(format!("{} is now {}", task.slug, task.priority));
             app.request(&[Resource::Tasks])
+        }
+        Done::TaskAbandoned {
+            slug,
+            worktree_removed,
+        } => {
+            if worktree_removed {
+                app.info(format!("abandoned {slug} and removed its worktree"));
+            } else {
+                app.info(format!("abandoned {slug}"));
+            }
+            app.request(&[
+                Resource::Tasks,
+                Resource::Worktrees,
+                Resource::WorktreeSizes,
+            ])
+        }
+        Done::TaskDeleted {
+            slug,
+            worktree_removed,
+            branch_deleted,
+        } => {
+            let extra = match (worktree_removed, branch_deleted) {
+                (true, true) => " (worktree and branch removed)",
+                (true, false) => " (worktree removed)",
+                (false, true) => " (branch deleted)",
+                (false, false) => "",
+            };
+            app.info(format!("deleted {slug}{extra}"));
+            app.request(&[
+                Resource::Tasks,
+                Resource::Worktrees,
+                Resource::WorktreeSizes,
+            ])
         }
         other => reviews::on_done(app, other),
     }
@@ -1807,6 +1888,52 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             vec![Effect::LaunchPlain { path, project }]
         }
         Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
+        Action::OpenVscode { path, project } => vec![Effect::OpenVscode { path, project }],
+        action @ (Action::ConfirmDeleteTask(_)
+        | Action::DeleteTask { .. }
+        | Action::AbandonTask { .. }
+        | Action::LaunchWorktree(_)
+        | Action::ConfirmRemoveWorktree(_)
+        | Action::RemoveWorktree { .. }
+        | Action::PruneWorktrees(_)) => perform_task_worktree_action(app, action),
+        action @ (Action::ConfirmCancelReview(_)
+        | Action::ConfirmDeleteReview(_)
+        | Action::ConfirmRetryReview(_)
+        | Action::ToggleReviewLog
+        | Action::ConfirmCancelBuild(_)
+        | Action::ConfirmRerunBuild(_)
+        | Action::ToggleProjectFocus(_)
+        | Action::LaunchIssue { .. }
+        | Action::PickMilestone(_)
+        | Action::PickLabels(_)) => perform_inspect_action(app, action),
+    }
+}
+
+fn handle_build_log(app: &mut App, msg: Msg) -> Vec<Effect> {
+    match msg {
+        Msg::BuildLog { id, chunk } => builds::on_log(app, &id, &chunk),
+        Msg::BuildLogFailed { id, error } => builds::on_log_failed(app, &id, error),
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn perform_task_worktree_action(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::ConfirmDeleteTask(task) => tasks::confirm_delete(app, &task),
+        Action::DeleteTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+            delete_branch,
+        } => tasks::execute_delete(app, id, slug, remove_worktree, force, delete_branch),
+        Action::AbandonTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+        } => tasks::execute_abandon(app, id, slug, remove_worktree, force),
         Action::LaunchWorktree(row) => worktrees::launch_from_popup(app, &row),
         Action::ConfirmRemoveWorktree(row) => worktrees::confirm_remove(app, &row),
         Action::RemoveWorktree { path, force } => worktrees::execute_remove(app, path, force),
@@ -1818,7 +1945,25 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
                 only: Some(paths),
             }]
         }
+        _ => Vec::new(),
     }
+}
+
+fn perform_inspect_action(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::ConfirmCancelReview(id) => reviews::confirm_cancel_by_id(app, &id),
+        Action::ConfirmDeleteReview(id) => reviews::confirm_delete_by_id(app, &id),
+        Action::ConfirmRetryReview(id) => reviews::confirm_retry_by_id(app, &id),
+        Action::ToggleReviewLog => reviews::toggle_log(app),
+        Action::ConfirmCancelBuild(id) => builds::confirm_cancel_by_id(app, &id),
+        Action::ConfirmRerunBuild(id) => builds::confirm_rerun_by_id(app, &id),
+        Action::ToggleProjectFocus(id) => return dashboard::toggle_project_focus(app, &id),
+        Action::LaunchIssue { repo, issue } => return milestones::launch_issue(app, &repo, &issue),
+        Action::PickMilestone(item) => return item_edit::pick_milestone(app, Some(item)),
+        Action::PickLabels(item) => return item_edit::pick_labels(app, Some(item)),
+        _ => {}
+    }
+    Vec::new()
 }
 
 fn discard_review_draft(app: &mut App, id: String, delete: bool) -> Vec<Effect> {

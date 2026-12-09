@@ -483,6 +483,8 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+    /// Deletes the task with `id`, returning whether a row existed.
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError>;
 }
 
 /// The Claude Code sessions running on this machine.

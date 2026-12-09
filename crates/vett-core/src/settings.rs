@@ -434,6 +434,13 @@ pub const SETTINGS: &[SettingDef] = &[
         DefaultValue::Str("claude"),
         "Default launcher for `vett task launch` and `vett worktree launch` (e.g. claude, codex, vscode-claude, vscode-codex)"
     ),
+    def!(
+        "agent.launch.vscode_at_root",
+        Agents,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Open VS Code at the project root instead of the task worktree (the prompt directs Claude/Codex to the worktree)"
+    ),
     HELPER_PROFILE[0],
     HELPER_PROFILE[1],
     HELPER_PROFILE[2],
@@ -532,6 +539,13 @@ pub const SETTINGS: &[SettingDef] = &[
         Kind::Enum(crate::power::KEEP_AWAKE_MODES),
         DefaultValue::Str("while_busy"),
         "Keep the machine awake: off, while_busy (reviews, builds, agent calls) or always"
+    ),
+    def!(
+        "worktree.dir",
+        Toggles,
+        Kind::Text,
+        DefaultValue::Str(""),
+        "Base directory for new task worktrees (relative to the project root, or an absolute/~/ path; empty: vett's data directory)"
     ),
     def!(
         "worktree.gc.remove_after_days",

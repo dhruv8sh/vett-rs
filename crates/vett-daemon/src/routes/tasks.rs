@@ -4,9 +4,9 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, SetPriorityReq, SetTaskStatusReq, SuggestBaseDto,
-    SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq, TaskMovedDto,
-    TaskQuery, TaskSyncDto,
+    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, SetPriorityReq, SetTaskStatusReq,
+    SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq,
+    TaskMovedDto, TaskQuery, TaskSyncDto,
 };
 use vett_core::ids::ProjectId;
 use vett_core::project::{ParseSlugError, Project, RepoSlug};
@@ -161,6 +161,21 @@ pub async fn abandon(
     one(&s, &task).await.map(Json)
 }
 
+/// `DELETE /v1/tasks/{key}`.
+pub async fn delete(
+    State(s): State<AppState>,
+    UrlPath(key): UrlPath<String>,
+    ApiQuery(q): ApiQuery<DeleteTaskQuery>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let project = project_filter(&s, q.project.as_deref()).await?;
+    let task = s.tasks.resolve(project, &key).await?;
+    let gone = s
+        .tasks
+        .delete(task.id, q.remove_worktree, q.force, q.delete_branch)
+        .await?;
+    one(&s, &gone).await.map(Json)
+}
+
 /// `PUT /v1/tasks/{key}/priority`.
 pub async fn set_priority(
     State(s): State<AppState>,
@@ -281,6 +296,12 @@ pub async fn launch_plan(
             None
         }
     };
+    let project_root = s
+        .projects
+        .find(&task.project.to_string())
+        .await
+        .ok()
+        .map(|p| p.root.display().to_string());
     Ok(Json(TaskLaunchPlanDto {
         profile: selection.profile.map(|(name, _)| name.to_string()),
         mode: selection
@@ -292,6 +313,7 @@ pub async fn launch_plan(
         context: prepared.context_files.into_iter().map(|g| g.path).collect(),
         issue,
         warnings,
+        project_root,
     }))
 }
 
