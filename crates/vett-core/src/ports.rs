@@ -210,6 +210,20 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
+    /// Comments `body` on issue or pull request `number` of `repo`; the comment's URL.
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError>;
+    /// Adds `logins` to the assignees of issue `number` of `repo` (keeping the others).
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError>;
     /// Every open issue of `repo` (all issues with `closed`) with its parent, blockers and
     /// closing pull requests, plus a stub ([`GraphIssue::stub`]) of each parent and blocker
     /// it names, which may be closed or in another repository.

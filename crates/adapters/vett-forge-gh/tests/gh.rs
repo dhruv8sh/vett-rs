@@ -628,6 +628,38 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn comment_and_assignee_args() {
+        use vett_forge_gh::args::{add_assignees_args, add_comment_args, comment_body};
+        assert_eq!(
+            add_comment_args(&repo(), 4),
+            [
+                "api",
+                "repos/acme/widget/issues/4/comments",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "--jq",
+                ".html_url"
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&comment_body("a \"b\"\n")).unwrap();
+        assert_eq!(body["body"], "a \"b\"\n");
+        assert_eq!(
+            add_assignees_args(&repo(), 4, &["al".into(), "bo".into()]),
+            [
+                "issue",
+                "edit",
+                "4",
+                "--repo",
+                "acme/widget",
+                "--add-assignee",
+                "al,bo"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_the_issue_graph_with_stubs_for_links() {
         use vett_core::issue_graph::IssueKey;
         use vett_forge_gh::parse::parse_issue_graph;

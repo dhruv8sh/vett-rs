@@ -324,6 +324,10 @@ struct ForgeData {
     issues: Vec<Issue>,
     graph: Vec<vett_core::issue_graph::GraphIssue>,
     graph_calls: u32,
+    /// Comments posted: repo, number, body.
+    comments: Vec<(RepoSlug, u64, String)>,
+    /// Assignees added: repo, number, logins.
+    assigned: Vec<(RepoSlug, u64, Vec<String>)>,
     failures: HashMap<RepoSlug, PortError>,
     user: Option<String>,
     review_requests: Vec<ReviewRequest>,
@@ -416,6 +420,14 @@ impl FakeForge {
     /// only when asked for closed ones.
     pub fn add_graph_issue(&self, issue: vett_core::issue_graph::GraphIssue) {
         self.0.lock().unwrap().graph.push(issue);
+    }
+    /// Comments posted so far.
+    pub fn comments(&self) -> Vec<(RepoSlug, u64, String)> {
+        self.0.lock().unwrap().comments.clone()
+    }
+    /// Assignees added so far.
+    pub fn assigned(&self) -> Vec<(RepoSlug, u64, Vec<String>)> {
+        self.0.lock().unwrap().assigned.clone()
     }
     /// How many times `issue_graph` was called.
     pub fn graph_calls(&self) -> u32 {
@@ -1244,6 +1256,37 @@ impl Forge for FakeForge {
         data.created_labels.push(label.clone());
         data.labels.push(created.clone());
         Ok(created)
+    }
+
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.comments.push((repo.clone(), number, body.to_string()));
+        Ok(format!(
+            "https://github.com/{repo}/issues/{number}#issuecomment-{}",
+            data.comments.len()
+        ))
+    }
+
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.assigned.push((repo.clone(), number, logins.to_vec()));
+        Ok(())
     }
 
     async fn issue_graph(

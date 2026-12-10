@@ -402,6 +402,36 @@ fn edit_base(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
     ]
 }
 
+/// `POST` a comment on issue or pull request `number` (pull requests are issues to this
+/// endpoint); the body is sent on stdin (see [`comment_body`]) and the comment's URL printed.
+pub fn add_comment_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/issues/{number}/comments",
+            repo.owner, repo.name
+        ),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+        "--jq".into(),
+        ".html_url".into(),
+    ]
+}
+
+/// The JSON request body of [`add_comment_args`].
+pub fn comment_body(body: &str) -> String {
+    serde_json::json!({ "body": body }).to_string()
+}
+
+/// `gh issue edit N --add-assignee a,b`.
+pub fn add_assignees_args(repo: &RepoSlug, number: u64, logins: &[String]) -> Vec<String> {
+    let mut args = edit_base(repo, ItemKind::Issue, number);
+    args.extend(["--add-assignee".into(), logins.join(",")]);
+    args
+}
+
 /// `gh issue|pr edit N --milestone T`, or `--remove-milestone` for `None`.
 pub fn set_milestone_args(
     repo: &RepoSlug,

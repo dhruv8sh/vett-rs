@@ -192,6 +192,7 @@ pub fn item_update(u: ItemUpdate) -> ItemUpdateDto {
             },
             ItemChange::Parent(parent) => ItemChangeDto::Parent { parent },
             ItemChange::BlockedBy { by, blocked } => ItemChangeDto::BlockedBy { by, blocked },
+            ItemChange::Assignees(add) => ItemChangeDto::Assignees { add },
             ItemChange::Status { board, status } => ItemChangeDto::Status { board, status },
         },
     }

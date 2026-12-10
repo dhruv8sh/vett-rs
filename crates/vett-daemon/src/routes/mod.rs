@@ -79,6 +79,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
         .route(routes::FORGE_ITEM_PARENT, post(forge::set_parent))
         .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))
+        .route(routes::FORGE_ITEM_COMMENT, post(forge::comment))
+        .route(routes::FORGE_ITEM_ASSIGNEES, post(forge::add_assignees))
         .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .merge(worktrees::routes())
         .merge(milestones::routes())

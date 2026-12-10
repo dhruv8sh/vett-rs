@@ -295,6 +295,29 @@ pub async fn set_blocked_by(
     Ok(Json(convert::item_update(update)))
 }
 
+/// `POST /v1/forge/items/{owner}/{name}/{number}/assignees`.
+pub async fn add_assignees(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::AddAssigneesReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s.forge_meta.add_assignees(&repo, number, req.add).await?;
+    s.forge_query.invalidate_graph(&repo);
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/comment`.
+pub async fn comment(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::CommentReq>,
+) -> Result<Json<vett_api::CommentDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let url = s.forge_meta.comment(&repo, number, &req.body).await?;
+    Ok(Json(vett_api::CommentDto { url }))
+}
+
 /// `POST /v1/forge/items/{owner}/{name}/{number}/status`.
 pub async fn set_status(
     State(s): State<AppState>,

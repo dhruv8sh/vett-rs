@@ -59,6 +59,19 @@ pub fn forge_item_labels(repo: &str, number: u64) -> String {
 pub const FORGE_ITEM_PARENT: &str = "/v1/forge/items/{owner}/{name}/{number}/parent";
 /// axum route pattern; build concrete paths with [`forge_item_blocked_by`].
 pub const FORGE_ITEM_BLOCKED_BY: &str = "/v1/forge/items/{owner}/{name}/{number}/blocked-by";
+/// axum route pattern; build concrete paths with [`forge_item_comment`].
+pub const FORGE_ITEM_COMMENT: &str = "/v1/forge/items/{owner}/{name}/{number}/comment";
+/// axum route pattern; build concrete paths with [`forge_item_assignees`].
+pub const FORGE_ITEM_ASSIGNEES: &str = "/v1/forge/items/{owner}/{name}/{number}/assignees";
+
+pub fn forge_item_comment(repo: &str, number: u64) -> String {
+    format!("{}/comment", forge_item(repo, number))
+}
+
+pub fn forge_item_assignees(repo: &str, number: u64) -> String {
+    format!("{}/assignees", forge_item(repo, number))
+}
+
 /// axum route pattern; build concrete paths with [`forge_item_status`].
 pub const FORGE_ITEM_STATUS: &str = "/v1/forge/items/{owner}/{name}/{number}/status";
 

@@ -1327,6 +1327,13 @@ pub struct IssueGraphArgs {
     /// `.md` (Mermaid in Markdown)
     #[arg(long, value_name = "FILE")]
     pub diagram: Option<PathBuf>,
+    /// Comment the graph (Mermaid) on this issue or pull request (`N` or `owner/name#N`),
+    /// after showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Do not ask before posting
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1348,6 +1355,17 @@ pub struct IssuePlanArgs {
     /// Draw the swimlanes to FILE (as for `vett issue graph --diagram`)
     #[arg(long, value_name = "FILE")]
     pub diagram: Option<PathBuf>,
+    /// Comment the plan on this issue or pull request (`N` or `owner/name#N`), after
+    /// showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Assign each unassigned issue on GitHub to its lane's developer (needs --devs with
+    /// logins), after listing them and asking
+    #[arg(long)]
+    pub assign: bool,
+    /// Do not ask before posting or assigning
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]

@@ -5154,6 +5154,62 @@ mod issue_graph {
     }
 
     #[tokio::test]
+    async fn comments_and_assignees_go_to_registered_repositories_only() {
+        let h = seeded().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/5/comment",
+            Some(json!({"body": "graph"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["url"].as_str().unwrap().contains("issuecomment"),
+            "{body}"
+        );
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/5/comment",
+            Some(json!({"body": "  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/other/5/comment",
+            Some(json!({"body": "x"})),
+        )
+        .await;
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(h.forge.comments().len(), 1);
+
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/2/assignees",
+            Some(json!({"add": ["bob"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["change"].as_str(), &body["add"]),
+            (Some("assignees"), &json!(["bob"])),
+            "{body}"
+        );
+        assert_eq!(h.forge.assigned()[0].2, ["bob"]);
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        assert_eq!(
+            h.forge.graph_calls(),
+            2,
+            "assigning clears the cached graph"
+        );
+    }
+
+    #[tokio::test]
     async fn the_plan_splits_open_work_into_lanes() {
         let h = seeded().await;
         let (status, body) = call(&h.app, "GET", "/v1/forge/issues/plan?devs=2", None).await;

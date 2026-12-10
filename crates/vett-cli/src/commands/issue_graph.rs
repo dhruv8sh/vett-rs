@@ -86,10 +86,16 @@ pub async fn graph(ctx: &Ctx, args: IssueGraphArgs) -> CmdResult {
         )
         .await?;
         if !ctx.json {
-            warnings(&graph.warnings);
             out!("Wrote {} issues to {}", graph.nodes.len(), path.display());
-            return Ok(());
         }
+    }
+    if let Some(target) = &args.post {
+        let body = graph_comment(&graph, &filters_text(&p));
+        post(ctx, &args.filter, target, &body, args.yes).await?;
+    }
+    if (args.diagram.is_some() || args.post.is_some()) && !ctx.json {
+        warnings(&graph.warnings);
+        return Ok(());
     }
     if ctx.json || args.format == GraphFormat::Json {
         output::print_json(&graph);
@@ -185,15 +191,30 @@ pub async fn plan(ctx: &Ctx, args: IssuePlanArgs) -> CmdResult {
         )
         .await?;
         if !ctx.json {
-            warnings(&plan.warnings);
             out!(
                 "Wrote {} issues in {} lanes to {}",
                 plan.items.len(),
                 plan.lanes.len(),
                 path.display()
             );
-            return Ok(());
         }
+    }
+    if let Some(target) = &args.post {
+        let body = plan_comment(&plan, &filters_text(&p));
+        post(ctx, &args.filter, target, &body, args.yes).await?;
+    }
+    if args.assign {
+        if args.devs.trim().parse::<usize>().is_ok() {
+            return Err(ErrorBody::new(
+                ErrorCode::Usage,
+                "--assign needs the developers' logins: --devs alice,bob",
+            ));
+        }
+        assign(ctx, &plan, args.yes).await?;
+    }
+    if (args.diagram.is_some() || args.post.is_some() || args.assign) && !ctx.json {
+        warnings(&plan.warnings);
+        return Ok(());
     }
     if ctx.json || args.format == GraphFormat::Json {
         output::print_json(&plan);
@@ -222,6 +243,200 @@ fn print_plan(plan: &IssuePlanDto) {
     }
     let short = shortener(plan.items.iter().map(|i| i.key.as_str()));
     cycles_report(&plan.cycles, &short);
+}
+
+/// The filters of `p` as `--flag value` words; empty for none.
+fn filters_text(p: &IssueGraphParams) -> String {
+    let mut parts = Vec::new();
+    let mut add = |flag: &str, v: &Option<String>| {
+        if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+            parts.push(format!("--{flag} {v}"));
+        }
+    };
+    add("milestone", &p.milestone);
+    add("label", &p.labels);
+    add("assignee", &p.assignee);
+    add("author", &p.author);
+    add("status", &p.status);
+    add("root", &p.root);
+    add("query", &p.query);
+    if let Some(state) = p.state {
+        let state = match state {
+            GraphStateParam::Open => "open",
+            GraphStateParam::Closed => "closed",
+            GraphStateParam::All => "all",
+        };
+        parts.push(format!("--state {state}"));
+    }
+    parts.join(" ")
+}
+
+/// Marks vett's diagram comments.
+const COMMENT_MARK: &str = "<!-- vett: issue graph -->";
+
+/// The comment `--post` puts on an issue or pull request for the graph.
+fn graph_comment(graph: &IssueGraphDto, filters: &str) -> String {
+    let short = shortener(graph.nodes.iter().map(|n| n.key.as_str()));
+    let mut body = format!(
+        "{COMMENT_MARK}\n**Issue graph**{}: {} issues, {} ready, {} blocked\n",
+        if filters.is_empty() {
+            String::new()
+        } else {
+            format!(" (`{filters}`)")
+        },
+        graph.nodes.iter().filter(|n| !n.context).count(),
+        graph.ready.len(),
+        graph.blocked.len()
+    );
+    for c in &graph.critical_paths {
+        let path: Vec<String> = c.path.iter().map(|k| short(k)).collect();
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "\nCritical path ({}): {}",
+                c.milestone.as_deref().unwrap_or("no milestone"),
+                path.join(" → ")
+            ),
+        );
+    }
+    body.push_str("\n\n```mermaid\n");
+    body.push_str(&vett_api::graph_mermaid(graph));
+    body.push_str("```\n\n<sub>Drawn by `vett issue graph`. Green: ready, red: blocked, yellow: in progress, blue: epic, grey: done.</sub>\n");
+    body
+}
+
+/// The comment `--post` puts on an issue or pull request for the plan.
+fn plan_comment(plan: &IssuePlanDto, filters: &str) -> String {
+    format!(
+        "{COMMENT_MARK}\n**Work plan**{}: {} issues in {} waves across {} lanes\n\n```mermaid\n{}```\n\n<details><summary>Lanes</summary>\n\n```text\n{}```\n</details>\n\n<sub>Drawn by `vett issue plan`. Thick red arrows are hand-offs between lanes.</sub>\n",
+        if filters.is_empty() {
+            String::new()
+        } else {
+            format!(" (`{filters}`)")
+        },
+        plan.items.len(),
+        plan.waves,
+        plan.lanes.len(),
+        vett_api::plan_mermaid(plan),
+        vett_api::plan_tree(plan),
+    )
+}
+
+/// Comments `body` on `target`, after showing it and asking (unless `yes`).
+async fn post(
+    ctx: &Ctx,
+    filter: &IssueGraphFilterArgs,
+    target: &str,
+    body: &str,
+    yes: bool,
+) -> Result<(), ErrorBody> {
+    let item = crate::cli::ItemRefArgs {
+        item: target.to_string(),
+        project: filter.project.first().cloned(),
+    };
+    let (repo, number) = super::item::resolve(ctx, &item, vett_api::ItemKindDto::Issue).await?;
+    if !yes {
+        ask(&format!("{body}\nComment this on {repo}#{number}?"))?;
+    }
+    let posted = ctx.client.comment(&repo, number, body).await?;
+    if !ctx.json {
+        out!("Posted {}", posted.url);
+    }
+    Ok(())
+}
+
+/// Each unassigned planned issue with the login of its lane.
+fn assignments(plan: &IssuePlanDto) -> Vec<(String, String)> {
+    plan.items
+        .iter()
+        .filter(|i| !i.pinned)
+        .filter_map(|i| {
+            let lane = &plan.lanes.get(i.lane)?.name;
+            Some((i.key.clone(), lane.clone()))
+        })
+        .collect()
+}
+
+/// `--assign`: sets each unassigned issue's assignee to its lane's developer, after asking.
+async fn assign(ctx: &Ctx, plan: &IssuePlanDto, yes: bool) -> Result<(), ErrorBody> {
+    let todo = assignments(plan);
+    if todo.is_empty() {
+        if !ctx.json {
+            out!("Every planned issue is already assigned.");
+        }
+        return Ok(());
+    }
+    let short = shortener(todo.iter().map(|(k, _)| k.as_str()));
+    if !yes {
+        let lines: Vec<String> = todo
+            .iter()
+            .map(|(k, login)| format!("  {} → {login}", short(k)))
+            .collect();
+        ask(&format!(
+            "{}\nAssign these {} issues on GitHub?",
+            lines.join("\n"),
+            todo.len()
+        ))?;
+    }
+    let mut failed = 0;
+    for (key, login) in &todo {
+        let Some((repo, number)) = key
+            .rsplit_once('#')
+            .and_then(|(r, n)| Some((r, n.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        match ctx
+            .client
+            .add_assignees(repo, number, std::slice::from_ref(login))
+            .await
+        {
+            Ok(_) => {
+                if !ctx.json {
+                    out!("{} → {login}", short(key));
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                let body = e.body();
+                eprintln!("error: cannot assign {key} to {login}: {}", body.message);
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(ErrorBody::new(
+            ErrorCode::Internal,
+            format!("{failed} of {} assignments failed", todo.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// Shows `question` and asks on a terminal; fails off one.
+fn ask(question: &str) -> Result<(), ErrorBody> {
+    use std::io::IsTerminal;
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "not on a terminal: pass --yes to post or assign without asking",
+        ));
+    }
+    eprintln!("{question}");
+    let yes = dialoguer::Confirm::new()
+        .with_prompt("Go ahead?")
+        .default(false)
+        .interact_opt()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if yes {
+        Ok(())
+    } else {
+        Err(ErrorBody::new(
+            ErrorCode::Usage,
+            "cancelled; nothing was changed",
+        ))
+    }
 }
 
 /// What `--diagram FILE` writes, by FILE's extension.
@@ -332,6 +547,68 @@ mod tests {
         );
         assert!(diagram_kind(Path::new("a.txt")).is_err());
         assert!(diagram_kind(Path::new("a")).is_err());
+    }
+
+    #[test]
+    fn comments_carry_the_filters_and_the_diagram() {
+        let p = IssueGraphParams {
+            milestone: Some("v1".into()),
+            state: Some(GraphStateParam::All),
+            ..IssueGraphParams::default()
+        };
+        assert_eq!(filters_text(&p), "--milestone v1 --state all");
+        let graph = IssueGraphDto {
+            nodes: Vec::new(),
+            ready: Vec::new(),
+            blocked: Vec::new(),
+            critical_paths: vec![vett_api::CriticalPathDto {
+                milestone: Some("v1".into()),
+                path: vec!["o/r#1".into(), "o/r#2".into()],
+            }],
+            cycles: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let body = graph_comment(&graph, &filters_text(&p));
+        assert!(body.starts_with(COMMENT_MARK), "{body}");
+        assert!(body.contains("(`--milestone v1 --state all`)"), "{body}");
+        assert!(body.contains("Critical path (v1): #1 → #2"), "{body}");
+        assert!(body.contains("```mermaid\nflowchart LR\n"), "{body}");
+    }
+
+    #[test]
+    fn only_unassigned_issues_are_assigned_to_their_lane() {
+        let item = |n: u64, lane, pinned| vett_api::PlanItemDto {
+            key: format!("o/r#{n}"),
+            title: String::new(),
+            url: String::new(),
+            status: vett_api::NodeStatusDto::Ready,
+            wave: 0,
+            lane,
+            size: 1,
+            pinned,
+            blocked_by: Vec::new(),
+            waiting_on: Vec::new(),
+        };
+        let lane = |name: &str| vett_api::LaneDto {
+            name: name.into(),
+            load: 1,
+        };
+        let plan = IssuePlanDto {
+            lanes: vec![lane("alice"), lane("bob")],
+            waves: 1,
+            items: vec![item(1, 0, false), item(2, 1, true), item(3, 1, false)],
+            handoffs: Vec::new(),
+            cycles: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            assignments(&plan),
+            [
+                ("o/r#1".to_string(), "alice".to_string()),
+                ("o/r#3".to_string(), "bob".to_string())
+            ]
+        );
+        assert!(plan_comment(&plan, "").contains("2 lanes"));
     }
 
     #[test]
