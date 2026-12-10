@@ -17,8 +17,8 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
-    self, author, builds, dashboard, item_edit, launch, milestones, new_task, prs, review_start,
-    reviews, settings, tasks, worktrees,
+    self, author, builds, dashboard, graph, item_edit, launch, milestones, new_task, prs,
+    review_start, reviews, settings, tasks, worktrees,
 };
 use crate::widgets::{
     ChecklistItem, ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, Hover, LogPane, Nav,
@@ -213,18 +213,8 @@ pub enum Action {
         item: ItemRef,
         milestone: Option<String>,
     },
-    /// Ask before `item` becomes blocked by `by` (`blocked`), or no longer.
-    ConfirmBlockedBy {
-        item: ItemRef,
-        by: u64,
-        blocked: bool,
-    },
-    /// Make `item` blocked by `by`, or no longer (confirmed).
-    SetBlockedBy {
-        item: ItemRef,
-        by: u64,
-        blocked: bool,
-    },
+    /// A Graph tab action (its blockers).
+    Graph(graph::GraphAction),
     /// Add and remove labels of `item` on GitHub (confirmed).
     EditLabels {
         item: ItemRef,
@@ -1821,13 +1811,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info(format!("setting the milestone of {}…", item.label()));
             vec![Effect::SetMilestone { item, milestone }]
         }
-        Action::ConfirmBlockedBy { item, by, blocked } => {
-            views::graph::confirm_blocked_by(app, item, by, blocked)
-        }
-        Action::SetBlockedBy { item, by, blocked } => {
-            app.info(format!("changing the blockers of {}…", item.label()));
-            vec![Effect::SetBlockedBy { item, by, blocked }]
-        }
+        Action::Graph(action) => graph::perform(app, action),
         Action::EditLabels { item, add, remove } => {
             app.info(format!("changing the labels of {}…", item.label()));
             vec![Effect::EditLabels { item, add, remove }]

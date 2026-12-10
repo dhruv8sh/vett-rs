@@ -331,10 +331,12 @@ fn pick_unblock(app: &mut App, n: &GraphNodeDto) -> Vec<Effect> {
         .blocked_by
         .iter()
         .filter_map(|b| b.rsplit_once('#').and_then(|(_, num)| num.parse().ok()))
-        .map(|by| Action::ConfirmBlockedBy {
-            item: item_ref(n),
-            by,
-            blocked: false,
+        .map(|by| {
+            Action::Graph(GraphAction::ConfirmBlockedBy {
+                item: item_ref(n),
+                by,
+                blocked: false,
+            })
         })
         .collect();
     if actions.len() != options.len() {
@@ -346,6 +348,35 @@ fn pick_unblock(app: &mut App, n: &GraphNodeDto) -> Vec<Effect> {
         actions,
     );
     Vec::new()
+}
+
+/// What a Graph tab dialog or picker does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphAction {
+    /// Ask before `item` becomes blocked by `by` (`blocked`), or no longer.
+    ConfirmBlockedBy {
+        item: ItemRef,
+        by: u64,
+        blocked: bool,
+    },
+    /// Make `item` blocked by `by`, or no longer (confirmed).
+    SetBlockedBy {
+        item: ItemRef,
+        by: u64,
+        blocked: bool,
+    },
+}
+
+pub fn perform(app: &mut App, action: GraphAction) -> Vec<Effect> {
+    match action {
+        GraphAction::ConfirmBlockedBy { item, by, blocked } => {
+            confirm_blocked_by(app, item, by, blocked)
+        }
+        GraphAction::SetBlockedBy { item, by, blocked } => {
+            app.info(format!("changing the blockers of {}…", item.label()));
+            vec![Effect::SetBlockedBy { item, by, blocked }]
+        }
+    }
 }
 
 /// A blocker was given or picked: ask before changing it on GitHub.
@@ -361,7 +392,7 @@ pub fn confirm_blocked_by(app: &mut App, item: ItemRef, by: u64, blocked: bool) 
     };
     app.confirm(
         ConfirmDialog::new("Change the dependency on GitHub?", vec![line]),
-        Action::SetBlockedBy { item, by, blocked },
+        Action::Graph(GraphAction::SetBlockedBy { item, by, blocked }),
     );
     Vec::new()
 }
