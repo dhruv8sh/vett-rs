@@ -10,12 +10,15 @@ use vett_core::services::events::EventLog;
 use vett_core::services::tasks::{NewTask, TaskService};
 use vett_core::task::{TaskKind, TaskStatus};
 use vett_testkit::builders::{pr, project, repo_info};
-use vett_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_testkit::fakes::{
+    FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
+};
 
 struct Harness {
     store: Arc<MemStore>,
     vcs: Arc<FakeVcs>,
     forge: Arc<FakeForge>,
+    processes: Arc<FakeProcesses>,
     publisher: Arc<RecordingPublisher>,
     tasks: TaskService,
     widget: ProjectId,
@@ -35,6 +38,7 @@ async fn harness() -> Harness {
         publisher.clone(),
     ));
     let forge = Arc::new(FakeForge::default());
+    let processes = Arc::new(FakeProcesses::default());
     let tasks = TaskService::new(
         store.clone(),
         store.clone(),
@@ -44,11 +48,13 @@ async fn harness() -> Harness {
         Arc::new(SeqIds::default()),
         events,
         PathBuf::from("/data/worktrees"),
-    );
+    )
+    .with_processes(processes.clone());
     Harness {
         store,
         vcs,
         forge,
+        processes,
         publisher,
         tasks,
         widget: widget.id,
@@ -163,6 +169,9 @@ impl TaskStore for FailingTasks {
         p: Option<ProjectId>,
     ) -> Result<Vec<vett_core::task::Task>, PortError> {
         self.0.list_tasks(p).await
+    }
+    async fn delete_task(&self, id: vett_core::ids::TaskId) -> Result<bool, PortError> {
+        self.0.delete_task(id).await
     }
 }
 
@@ -308,6 +317,9 @@ impl TaskStore for VanishingTasks {
         p: Option<ProjectId>,
     ) -> Result<Vec<vett_core::task::Task>, PortError> {
         self.0.list_tasks(p).await
+    }
+    async fn delete_task(&self, _: vett_core::ids::TaskId) -> Result<bool, PortError> {
+        Ok(false)
     }
 }
 
@@ -740,4 +752,233 @@ async fn an_abandoned_task_can_be_marked_done_and_a_done_task_pruned() {
     let pruned = h.tasks.abandon(task.id, true, false).await.unwrap();
     assert_eq!(pruned.status, TaskStatus::Done, "pruning keeps it done");
     assert!(!h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+}
+
+#[tokio::test]
+async fn delete_removes_task_worktree_and_optionally_branch() {
+    let h = harness().await;
+    let keep_wt = h.tasks.create(new(h.widget, "keep wt")).await.unwrap();
+    let drop = h.tasks.create(new(h.widget, "drop all")).await.unwrap();
+
+    // Deleting without remove_worktree keeps both worktree and branch.
+    let gone = h
+        .tasks
+        .delete(keep_wt.id, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(gone.task.id, keep_wt.id);
+    assert!(!gone.branch_deleted);
+    assert_eq!(gone.branch_error, None);
+    assert!(h.store.get_task(keep_wt.id).await.unwrap().is_none());
+    assert!(
+        h.vcs
+            .worktree_paths("/src/widget")
+            .contains(&keep_wt.worktree)
+    );
+    assert!(h.vcs.branches("/src/widget").contains(&keep_wt.branch));
+
+    // Dirty worktree refuses non-forced delete without deleting the task row.
+    h.vcs.set_dirty(drop.worktree.to_str().unwrap());
+    let refused = h
+        .tasks
+        .delete(drop.id, true, false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(&refused, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(drop.id).await.unwrap().is_some());
+
+    // Forced delete with delete_branch cleans up worktree, branch, and row.
+    h.tasks.delete(drop.id, true, true, true).await.unwrap();
+    assert!(h.store.get_task(drop.id).await.unwrap().is_none());
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&drop.worktree));
+    assert!(!h.vcs.branches("/src/widget").contains(&drop.branch));
+
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&EventKind::TaskDeleted));
+    assert!(kinds.contains(&EventKind::WorktreeRemoved));
+}
+
+#[tokio::test]
+async fn worktree_dir_setting_controls_where_new_task_worktrees_live() {
+    use vett_core::services::settings::SettingsService;
+    use vett_core::settings::Scope;
+
+    let h = harness().await;
+    let settings = Arc::new(SettingsService::new(
+        h.store.clone(),
+        Arc::new(vett_testkit::fakes::FakeSelectionFiles::default()),
+    ));
+    let tasks = TaskService::new(
+        h.store.clone(),
+        h.store.clone(),
+        h.vcs.clone(),
+        h.forge.clone(),
+        Arc::new(FixedClock::default()),
+        Arc::new(SeqIds::default()),
+        Arc::new(EventLog::new(
+            h.store.clone(),
+            Arc::new(FixedClock::default()),
+            h.publisher.clone(),
+        )),
+        PathBuf::from("/data/worktrees"),
+    )
+    .with_settings(settings.clone());
+
+    // Global external path puts worktrees under <dir>/<project>/<slug>.
+    settings
+        .set(
+            Scope::Global,
+            "worktree.dir",
+            serde_json::json!("/custom/wt"),
+        )
+        .await
+        .unwrap();
+    let ext = tasks.create(new(h.widget, "external wt")).await.unwrap();
+    assert_eq!(ext.worktree, PathBuf::from("/custom/wt/widget/external-wt"));
+
+    // Per-project relative path puts worktrees directly under <project.root>/<dir>/<slug>.
+    settings
+        .set(
+            Scope::Project(h.widget),
+            "worktree.dir",
+            serde_json::json!(".worktrees"),
+        )
+        .await
+        .unwrap();
+    let rel = tasks.create(new(h.widget, "local wt")).await.unwrap();
+    assert_eq!(
+        rel.worktree,
+        PathBuf::from("/src/widget/.worktrees/local-wt")
+    );
+}
+
+#[tokio::test]
+async fn delete_and_abandon_force_remove_when_worktree_dir_is_missing_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("widget");
+    let wt_root = tmp.path().join("worktrees");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Arc::new(MemStore::default());
+    let vcs = Arc::new(FakeVcs::default());
+    vcs.add_repo(
+        root.to_str().unwrap(),
+        repo_info(root.to_str().unwrap(), Some("acme/widget")),
+    );
+    let p = project(1, "widget", root.to_str().unwrap(), "acme/widget");
+    store.insert_project(&p).await.unwrap();
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(store.clone(), clock.clone(), publisher));
+    let tasks = TaskService::new(
+        store.clone(),
+        store.clone(),
+        vcs.clone(),
+        Arc::new(FakeForge::default()),
+        clock,
+        Arc::new(SeqIds::default()),
+        events,
+        wt_root,
+    );
+
+    let to_delete = tasks.create(new(p.id, "gone delete")).await.unwrap();
+    let to_abandon = tasks.create(new(p.id, "gone abandon")).await.unwrap();
+    let intact = tasks.create(new(p.id, "still here")).await.unwrap();
+    std::fs::create_dir_all(&intact.worktree).unwrap();
+    // Missing dirs still registered in fake VCS must trigger `force = true` so real git removes them.
+    assert!(!to_delete.worktree.exists());
+    assert!(!to_abandon.worktree.exists());
+
+    tasks.delete(to_delete.id, true, false, true).await.unwrap();
+    tasks.abandon(to_abandon.id, true, false).await.unwrap();
+    tasks.delete(intact.id, true, false, true).await.unwrap();
+
+    let calls = vcs.remove_calls();
+    assert_eq!(
+        calls,
+        vec![
+            (to_delete.worktree, true),
+            (to_abandon.worktree, true),
+            (intact.worktree, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delete_and_abandon_refuse_while_active_agent_runs_unless_forced() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "busy task")).await.unwrap();
+    h.processes.set_agents(vec![vett_core::agent::AgentProcess {
+        pid: 77,
+        parent: None,
+        started: "2026-12-10T10:00:00Z".parse().unwrap(),
+        cwd: t.worktree.join("src"),
+        vett_task: Some(t.slug.clone()),
+        launcher: "claude".into(),
+        status: None,
+    }]);
+
+    let del_err = h.tasks.delete(t.id, true, false, false).await.unwrap_err();
+    assert!(matches!(&del_err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(t.id).await.unwrap().is_some());
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+
+    let ab_err = h.tasks.abandon(t.id, true, false).await.unwrap_err();
+    assert!(matches!(&ab_err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+
+    // Forced deletion proceeds even with the active agent check.
+    h.tasks.delete(t.id, true, true, true).await.unwrap();
+    assert!(h.store.get_task(t.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delete_refuses_checked_out_branch_before_mutating() {
+    let h = harness().await;
+    let keep = h.tasks.create(new(h.widget, "keep wt")).await.unwrap();
+    let err = h
+        .tasks
+        .delete(keep.id, false, false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(keep.id).await.unwrap().is_some());
+    assert!(h.vcs.branches("/src/widget").contains(&keep.branch));
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&keep.worktree));
+}
+
+#[tokio::test]
+async fn delete_refuses_unmerged_branch_unless_forced() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "unmerged")).await.unwrap();
+    h.vcs.set_branch_unmerged("/src/widget", &t.branch);
+
+    let err = h.tasks.delete(t.id, true, false, true).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict && p.hint.as_deref().is_some_and(|h| h.contains("--force"))),
+        "{err:?}"
+    );
+    assert!(h.store.get_task(t.id).await.unwrap().is_some());
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+    assert!(h.vcs.branches("/src/widget").contains(&t.branch));
+
+    let gone = h.tasks.delete(t.id, true, true, true).await.unwrap();
+    assert!(gone.branch_deleted);
+    assert_eq!(gone.branch_error, None);
+    assert!(!h.vcs.branches("/src/widget").contains(&t.branch));
+}
+
+#[tokio::test]
+async fn delete_reports_branch_error_when_branch_deletion_fails_after_row_delete() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "branch lock")).await.unwrap();
+    h.vcs
+        .fail_next_branch_delete(PortError::internal("ref lock"));
+
+    let gone = h.tasks.delete(t.id, true, false, true).await.unwrap();
+    assert!(!gone.branch_deleted);
+    assert_eq!(gone.branch_error.as_deref(), Some("ref lock"));
+    assert!(h.store.get_task(t.id).await.unwrap().is_none());
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&EventKind::WorktreeRemoved));
+    assert!(kinds.contains(&EventKind::TaskDeleted));
 }

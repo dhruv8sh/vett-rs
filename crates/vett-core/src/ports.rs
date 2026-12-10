@@ -377,6 +377,16 @@ pub trait Vcs: Send + Sync {
     ) -> Result<Vec<LocalBranch>, PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+    /// Whether local branch `branch` is fully merged into `HEAD` (or does not exist).
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// Deletes the local branch with `-d` unless `force` (`-D`). Returns `Conflict` when
+    /// `!force` and the branch has unmerged commits. Succeeds when it does not exist.
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError>;
     /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the
     /// remote `origin` when none does) into `refs/vett/review/<id>/head` and its
     /// base branch into `refs/vett/review/<id>/base` (refs private to review `id`, so
@@ -483,6 +493,8 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+    /// Deletes the task with `id`, returning whether a row existed.
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError>;
 }
 
 /// The Claude Code sessions running on this machine.

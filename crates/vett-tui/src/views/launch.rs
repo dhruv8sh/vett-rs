@@ -38,22 +38,31 @@ pub enum Field {
     Mode,
     Effort,
     Launcher,
+    Workspace,
 }
 
 impl Field {
-    const ALL: [Field; 6] = [
+    const ALL: [Field; 7] = [
         Self::Prompt,
         Self::Who,
         Self::Files,
         Self::Mode,
         Self::Effort,
         Self::Launcher,
+        Self::Workspace,
     ];
 
-    fn step(self, by: isize) -> Self {
-        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
-        let n = Self::ALL.len().cast_signed();
-        Self::ALL[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()]
+    fn step(self, by: isize, has_workspace: bool) -> Self {
+        let mut cur = self;
+        for _ in 0..Self::ALL.len() {
+            let i = Self::ALL.iter().position(|f| *f == cur).unwrap_or(0);
+            let n = Self::ALL.len().cast_signed();
+            cur = Self::ALL[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()];
+            if has_workspace || cur != Self::Workspace {
+                return cur;
+            }
+        }
+        cur
     }
 }
 
@@ -88,6 +97,7 @@ pub struct Touched {
     pub effort: bool,
     pub model: bool,
     pub launcher: bool,
+    pub open_at_root: bool,
 }
 
 /// `ctrl-f`: check several of the worktree's files at once.
@@ -145,11 +155,13 @@ impl FilePicker {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LaunchForm {
     pub task_id: String,
     pub slug: String,
     pub project: String,
     pub project_id: String,
+    pub project_root: Option<String>,
     pub worktree: String,
     pub prompt: String,
     /// `None`: claude's default.
@@ -175,6 +187,11 @@ pub struct LaunchForm {
     pub effort: Option<&'static str>,
     /// Selected launcher id (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...).
     pub launcher: String,
+    /// When `true` and using a VS Code launcher, opens VS Code at `project_root` instead of
+    /// `worktree` and directs the agent prompt to `worktree`.
+    pub open_at_root: bool,
+    /// Project/global setting `agent.launch.vscode_at_root`, applied when switching to `vscode-*`.
+    pub default_vscode_at_root: bool,
     pub touched: Touched,
     pub plan: Plan,
     /// The number of the latest `launch-plan` request.
@@ -197,6 +214,7 @@ impl LaunchForm {
             slug: task.slug.clone(),
             project: task.project.clone(),
             project_id: task.project_id.clone(),
+            project_root: None,
             worktree: task.worktree.clone(),
             prompt: String::new(),
             model: None,
@@ -210,6 +228,8 @@ impl LaunchForm {
             mode: Mode::Default,
             effort: None,
             launcher: "claude".to_string(),
+            open_at_root: false,
+            default_vscode_at_root: false,
             touched: Touched::default(),
             plan: Plan::Pending,
             plan_seq: 0,
@@ -336,6 +356,10 @@ impl LaunchForm {
         self.touched.effort = true;
     }
 
+    fn is_vscode(&self) -> bool {
+        self.launcher.starts_with("vscode")
+    }
+
     fn cycle_launcher(&mut self, by: isize) {
         let reg = vett_launch::launchers::default_registry();
         let ids: Vec<String> = reg.list().iter().map(|l| l.id().to_string()).collect();
@@ -347,6 +371,14 @@ impl LaunchForm {
         self.launcher
             .clone_from(&ids[(i.cast_signed() + by).rem_euclid(n).cast_unsigned()]);
         self.touched.launcher = true;
+        if !self.touched.open_at_root {
+            self.open_at_root = self.is_vscode() && self.default_vscode_at_root;
+        }
+    }
+
+    fn toggle_workspace(&mut self) {
+        self.open_at_root = !self.open_at_root;
+        self.touched.open_at_root = true;
     }
 
     fn spec(&self) -> LaunchSpec {
@@ -356,11 +388,15 @@ impl LaunchForm {
                 files.push(f.clone());
             }
         }
+        let workspace = (self.is_vscode() && self.open_at_root)
+            .then(|| self.project_root.clone())
+            .flatten();
         LaunchSpec {
             task_id: self.task_id.clone(),
             slug: self.slug.clone(),
             project: self.project.clone(),
             worktree: self.worktree.clone(),
+            workspace,
             launcher: self.launcher.clone(),
             prompt: self.prompt.trim_end().to_string(),
             files,
@@ -391,6 +427,9 @@ impl LaunchForm {
         }
         self.persona = plan.persona;
         self.context = plan.context;
+        if self.project_root.is_none() {
+            self.project_root = plan.project_root;
+        }
         // The task's issue starts an empty prompt; a prompt already there is left alone.
         if self.prompt.trim().is_empty()
             && let Some(issue) = plan.issue
@@ -429,6 +468,11 @@ impl LaunchForm {
             && let Some(launcher) = text(app, project, "agent.launch.launcher")
         {
             self.launcher = launcher;
+        }
+        self.default_vscode_at_root =
+            super::settings::flag(app, project, "agent.launch.vscode_at_root", false);
+        if !self.touched.open_at_root {
+            self.open_at_root = self.is_vscode() && self.default_vscode_at_root;
         }
         self.context = setting(app, project, "context.launch")
             .map(vett_api::SettingDto::files)
@@ -524,6 +568,12 @@ pub fn open_with_prompt(app: &mut App, task: &TaskDto, prompt: String) -> Vec<Ef
     }
     let mut form = LaunchForm::new(task);
     form.prompt = prompt;
+    form.project_root = app
+        .data
+        .projects
+        .as_deref()
+        .and_then(|ps| ps.iter().find(|p| p.id == task.project_id))
+        .map(|p| p.root.clone());
     let worktree = form.worktree.clone();
     let mut effects = vec![
         Effect::ListFiles { worktree },
@@ -676,8 +726,8 @@ fn edit_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> Option<Vec<E
             Plan::Pending => app.info("wait: the launch profile is being resolved…"),
             Plan::Ready { .. } | Plan::Failed(_) => form.stage = Stage::Confirm,
         },
-        KeyCode::Tab => form.focus = form.focus.step(1),
-        KeyCode::BackTab => form.focus = form.focus.step(-1),
+        KeyCode::Tab => form.focus = form.focus.step(1, form.is_vscode()),
+        KeyCode::BackTab => form.focus = form.focus.step(-1, form.is_vscode()),
         _ => return Some(field_key(app, form, key)),
     }
     Some(Vec::new())
@@ -730,6 +780,16 @@ fn field_key(app: &mut App, form: &mut LaunchForm, key: KeyEvent) -> Vec<Effect>
         }
         (Field::Launcher, KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k')) => {
             form.cycle_launcher(-1);
+        }
+        (
+            Field::Workspace,
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('h' | 'j' | 'k' | 'l' | ' '),
+        ) => {
+            form.toggle_workspace();
         }
         _ => {}
     }
@@ -915,6 +975,7 @@ fn prompt_lines(prompt: &str, width: usize, focused: bool) -> Vec<String> {
 }
 
 fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect, usize)> {
+    let show_workspace = form.is_vscode();
     let [
         help,
         prompt_area,
@@ -923,6 +984,7 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         mode_area,
         effort_area,
         launcher_area,
+        workspace_area,
         preview_area,
     ] = Layout::vertical([
         Constraint::Length(1),
@@ -932,6 +994,7 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(u16::from(show_workspace)),
         Constraint::Length(1),
     ])
     .areas(inner);
@@ -941,19 +1004,7 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         ),
         help,
     );
-    let focused = form.focus == Field::Prompt;
-    let box_style = if focused {
-        Style::new().yellow()
-    } else {
-        Style::new().dim()
-    };
-    let pblock = Block::bordered().title(" prompt ").border_style(box_style);
-    let pinner = pblock.inner(prompt_area);
-    let lines = prompt_lines(&form.prompt, usize::from(pinner.width), focused);
-    let skip = lines.len().saturating_sub(usize::from(pinner.height));
-    let shown: Vec<Line> = lines.into_iter().skip(skip).map(Line::from).collect();
-    let last_y = pinner.y + u16::try_from(shown.len()).unwrap_or(0);
-    frame.render_widget(Paragraph::new(shown).block(pblock), prompt_area);
+    let (pinner, last_y) = render_prompt_area(form, frame, prompt_area);
 
     let who_focused = form.focus == Field::Who;
     let mut spans = vec![label("who", who_focused)];
@@ -1009,8 +1060,47 @@ fn render_fields(form: &LaunchForm, frame: &mut Frame, inner: Rect) -> Vec<(Rect
         ])),
         launcher_area,
     );
+    if show_workspace {
+        render_workspace_row(form, frame, workspace_area);
+    }
     frame.render_widget(Paragraph::new(preview(form)), preview_area);
     render_popup(form, frame, pinner, last_y)
+}
+
+fn render_prompt_area(form: &LaunchForm, frame: &mut Frame, area: Rect) -> (Rect, u16) {
+    let focused = form.focus == Field::Prompt;
+    let box_style = if focused {
+        Style::new().yellow()
+    } else {
+        Style::new().dim()
+    };
+    let pblock = Block::bordered().title(" prompt ").border_style(box_style);
+    let pinner = pblock.inner(area);
+    let lines = prompt_lines(&form.prompt, usize::from(pinner.width), focused);
+    let skip = lines.len().saturating_sub(usize::from(pinner.height));
+    let shown: Vec<Line> = lines.into_iter().skip(skip).map(Line::from).collect();
+    let last_y = pinner.y + u16::try_from(shown.len()).unwrap_or(0);
+    frame.render_widget(Paragraph::new(shown).block(pblock), area);
+    (pinner, last_y)
+}
+
+fn render_workspace_row(form: &LaunchForm, frame: &mut Frame, area: Rect) {
+    let (choice, note) = if form.open_at_root {
+        (
+            "project root",
+            "opens main checkout; prompt points agent to worktree",
+        )
+    } else {
+        ("task worktree", "opens VS Code directly at the worktree")
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            label("open", form.focus == Field::Workspace),
+            Span::from(format!("‹ {choice} ›")).cyan(),
+            Span::from(format!("  {note}")).dim(),
+        ])),
+        area,
+    );
 }
 
 /// The preview line: what the daemon resolved, or that it is resolving, or why it failed.
@@ -1135,9 +1225,13 @@ fn render_confirm(form: &LaunchForm, frame: &mut Frame, outer: Rect) -> ModalHit
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let in_line = match &spec.workspace {
+        Some(root) => format!("  in    {root} (task worktree: {})", form.worktree),
+        None => format!("  in    {}", form.worktree),
+    };
     let lines = vec![
         Line::from(format!("Open {} for {}?", form.launcher, form.slug)),
-        Line::from(format!("  in    {}", form.worktree)),
+        Line::from(in_line),
         Line::from(vec![
             Span::from("  mode  "),
             Span::styled(form.mode.as_str().to_string(), mode_style(form.mode)),
@@ -1254,6 +1348,7 @@ mod tests {
                 context: Vec::new(),
                 issue: None,
                 warnings: Vec::new(),
+                project_root: None,
             }),
         );
         app
@@ -1362,6 +1457,7 @@ mod tests {
                     context: vec!["docs/arch.md".into()],
                     issue: None,
                     warnings: Vec::new(),
+                    project_root: None,
                 }),
             },
         );
@@ -1379,6 +1475,7 @@ mod tests {
                 slug: "fix-login".into(),
                 project: "vett".into(),
                 worktree: "/wt/fix-login".into(),
+                workspace: None,
                 launcher: "claude".into(),
                 prompt: "go".into(),
                 files: vec!["docs/arch.md".into()],
@@ -1429,6 +1526,7 @@ mod tests {
                 slug: "fix-login".into(),
                 project: "vett".into(),
                 worktree: "/wt/fix-login".into(),
+                workspace: None,
                 launcher: "claude".into(),
                 prompt: "fix @README.md".into(),
                 files: vec!["docs/guide.md".into()],
@@ -1579,6 +1677,7 @@ mod tests {
                     context: Vec::new(),
                     issue: None,
                     warnings: Vec::new(),
+                    project_root: None,
                 }),
             },
         );
@@ -1630,6 +1729,7 @@ mod tests {
                 context: vec!["docs/arch.md".into()],
                 issue: None,
                 warnings: Vec::new(),
+                project_root: None,
             }),
         );
         let f = form(&app);
@@ -1658,6 +1758,7 @@ mod tests {
             context: Vec::new(),
             issue: Some("This task is for issue #42".into()),
             warnings: Vec::new(),
+            project_root: None,
         }
     }
 
@@ -1700,5 +1801,60 @@ mod tests {
         assert_eq!(form(&app).launcher, "vscode-claude");
         update(&mut app, code(KeyCode::Right));
         assert_eq!(form(&app).launcher, "vscode-codex");
+    }
+
+    #[test]
+    fn vscode_open_at_root_toggles_and_sets_workspace_on_launch_spec() {
+        let mut app = form_app_without_plan();
+        update(
+            &mut app,
+            plan(vett_api::TaskLaunchPlanDto {
+                profile: None,
+                mode: "default".into(),
+                effort: None,
+                model: None,
+                persona: None,
+                context: Vec::new(),
+                issue: None,
+                warnings: Vec::new(),
+                project_root: Some("/src/vett".into()),
+            }),
+        );
+        // Move to `via` and switch to `vscode-claude`.
+        update(&mut app, code(KeyCode::BackTab));
+        assert_eq!(form(&app).focus, Field::Launcher);
+        update(&mut app, code(KeyCode::Right));
+        update(&mut app, code(KeyCode::Right));
+        assert_eq!(form(&app).launcher, "vscode-claude");
+
+        // Tab now visits `open` (`Field::Workspace`) and toggles to `project root`.
+        update(&mut app, code(KeyCode::Tab));
+        assert_eq!(form(&app).focus, Field::Workspace);
+        assert!(!form(&app).open_at_root);
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("‹ task worktree ›"), "{screen}");
+
+        update(&mut app, key(' '));
+        assert!(form(&app).open_at_root);
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("‹ project root ›"), "{screen}");
+
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("/src/vett (task worktree: /wt/fix-login)"),
+            "{screen}"
+        );
+
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::Launch(s)
+                    if s.launcher == "vscode-claude"
+                    && s.workspace.as_deref() == Some("/src/vett")
+            )),
+            "{fx:?}"
+        );
     }
 }

@@ -240,6 +240,7 @@ async fn launch_plain(
     let input = LaunchInput {
         task: name,
         worktree: PathBuf::from(&row.path),
+        workspace: None,
         prompt: String::new(),
         attached: Vec::new(),
         mode,

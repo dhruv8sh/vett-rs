@@ -240,12 +240,15 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) | Effect::LaunchPlain { .. } => "a claude launch",
         Effect::OpenShell { .. } => "a terminal open",
+        Effect::OpenVscode { .. } => "a VS Code open",
         Effect::PruneWorktrees { .. } => "a worktree prune",
         Effect::LaunchPlan { .. } => "a launch profile lookup",
         Effect::FetchSelection { .. } => "a profile list",
         Effect::ResolveSelection { .. } => "a selection preview",
         Effect::CreateTask { .. } => "a task creation",
         Effect::SetTaskPriority { .. } => "a task priority change",
+        Effect::AbandonTask { .. } => "a task abandon",
+        Effect::DeleteTask { .. } => "a task delete",
         Effect::SuggestBase { .. } => "a base suggestion",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
         Effect::FetchViewItems { .. } => "a project view fetch",
@@ -343,6 +346,7 @@ async fn execute(
         }
         worktree @ (Effect::Launch(_)
         | Effect::OpenShell { .. }
+        | Effect::OpenVscode { .. }
         | Effect::LaunchPlain { .. }
         | Effect::PruneWorktrees { .. }) => execute_worktree(client, options, worktree).await,
         Effect::LaunchPlan {
@@ -371,6 +375,61 @@ async fn execute(
                 },
             }
         }
+        Effect::AbandonTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+        } => match client
+            .post::<_, TaskDto>(
+                &routes::task_abandon(&id),
+                &vett_api::AbandonTaskReq {
+                    remove_worktree,
+                    force,
+                },
+            )
+            .await
+        {
+            Ok(_) => Msg::Done(Done::TaskAbandoned {
+                slug,
+                worktree_removed: remove_worktree,
+            }),
+            Err(e) => Msg::Failed {
+                what: format!("cannot abandon {slug}"),
+                error: e.body(),
+            },
+        },
+        Effect::DeleteTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+            delete_branch,
+        } => match client
+            .delete_query::<_, vett_api::DeletedTaskDto>(
+                &routes::task(&id),
+                &vett_api::DeleteTaskQuery {
+                    project: None,
+                    remove_worktree,
+                    force,
+                    delete_branch,
+                },
+            )
+            .await
+        {
+            Ok(deleted) => Msg::Done(Done::TaskDeleted {
+                slug,
+                worktree_removed: remove_worktree,
+                branch_deleted: deleted.branch_deleted,
+                branch_error: deleted.branch_error,
+            }),
+            Err(e) => Msg::TaskDeleteFailed {
+                id,
+                slug,
+                delete_branch,
+                error: e.body(),
+            },
+        },
         Effect::SuggestBase { project, issue } => suggest_base(client, project, issue).await,
         settings @ (Effect::FetchSettings { .. }
         | Effect::SetSetting { .. }
@@ -399,6 +458,7 @@ async fn execute_worktree(client: &Client, options: &Options, effect: Effect) ->
     match effect {
         Effect::Launch(spec) => launch(client, options, spec).await,
         Effect::OpenShell { path, project } => open_shell(client, options, path, project).await,
+        Effect::OpenVscode { path, project } => open_vscode(client, path, project).await,
         Effect::LaunchPlain { path, project } => launch_plain(client, options, path, project).await,
         Effect::PruneWorktrees {
             dry_run,
@@ -644,6 +704,40 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
     })
 }
 
+/// Opens `apps.vscode` (default `code`) at `path`.
+async fn open_vscode(client: &Client, path: String, project: String) -> Msg {
+    let failed = |message: String| Msg::Failed {
+        what: format!("cannot open VS Code in {path}"),
+        error: ErrorBody::new(ErrorCode::DependencyMissing, message),
+    };
+    let cmd = app_setting(client, Some(&project), "apps.vscode")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "code".to_string());
+    let argv = match vett_launch::apps::editor_argv(&cmd, Path::new(&path)) {
+        Ok(a) => a,
+        Err(e) => return failed(e),
+    };
+    let program = argv[0].to_string_lossy().into_owned();
+    let mut child = match tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return failed(format!("cannot run {program}: {e}")),
+    };
+    match child.wait().await {
+        Ok(status) if status.success() => Msg::Done(Done::VscodeOpened { path }),
+        Ok(status) => failed(format!("{program} exited with {status}")),
+        Err(e) => failed(format!("{program}: {e}")),
+    }
+}
+
 async fn launch_env(
     client: &Client,
     options: &Options,
@@ -726,6 +820,12 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         what: format!("cannot launch session in {path}"),
         error,
     };
+    if !Path::new(&path).is_dir() {
+        return failed(ErrorBody::new(
+            ErrorCode::NotFound,
+            format!("worktree is missing on disk: {path}"),
+        ));
+    }
     let launcher_id = app_setting(client, Some(&project), "agent.launch.launcher")
         .await
         .map(|s| s.trim().to_string())
@@ -740,6 +840,7 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
     let input = vett_launch::launcher::LaunchInput {
         task: name.clone(),
         worktree: PathBuf::from(&path),
+        workspace: None,
         prompt: String::new(),
         attached: Vec::new(),
         mode: vett_launch::Mode::Default,
@@ -769,6 +870,18 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         what: format!("cannot launch {} for {}", spec.launcher, spec.slug),
         error,
     };
+    if !Path::new(&spec.worktree).is_dir() {
+        return failed(
+            ErrorBody::new(
+                ErrorCode::NotFound,
+                format!(
+                    "the worktree of {} is missing: {}",
+                    spec.slug, spec.worktree
+                ),
+            )
+            .with_hint("delete or abandon the task in 5 Tasks (press x)"),
+        );
+    }
     let registry = vett_launch::launchers::default_registry();
     let launcher = match registry.get(&spec.launcher) {
         Ok(l) => l,
@@ -783,6 +896,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
     let input = vett_launch::launcher::LaunchInput {
         task: spec.slug.clone(),
         worktree: PathBuf::from(&spec.worktree),
+        workspace: spec.workspace.map(PathBuf::from),
         prompt: spec.prompt.clone(),
         attached: spec
             .files

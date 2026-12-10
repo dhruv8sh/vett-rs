@@ -1,18 +1,20 @@
 //! Creating tasks (branch + worktree + row), finding them, moving them along (by hand, or
 //! from their pull requests) and abandoning them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::error::{CoreError, CoreResult, PortError};
+use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::forge::{ItemState, ListQuery, PullRequest, StateFilter};
 use crate::ids::{ProjectId, TaskId};
-use crate::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
+use crate::ports::{Clock, Forge, IdGen, Processes, Store, TaskStore, Vcs};
 use crate::project::Project;
 use crate::services::events::EventLog;
+use crate::services::settings::SettingsService;
+use crate::settings::Scope;
 use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, issue_prompt, slugify};
 
 #[derive(Debug, Clone)]
@@ -57,6 +59,14 @@ pub struct Synced {
     pub pr: Option<u64>,
 }
 
+/// What [`TaskService::delete`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTask {
+    pub task: Task,
+    pub branch_deleted: bool,
+    pub branch_error: Option<String>,
+}
+
 /// What [`TaskService::sync_prs`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -74,6 +84,8 @@ pub struct TaskService {
     ids: Arc<dyn IdGen>,
     events: Arc<EventLog>,
     worktree_root: PathBuf,
+    settings: Option<Arc<SettingsService>>,
+    processes: Option<Arc<dyn Processes>>,
     /// Serializes create/abandon so two requests cannot race for one slug.
     pub(crate) write_lock: futures::lock::Mutex<()>,
 }
@@ -99,7 +111,56 @@ impl TaskService {
             ids,
             events,
             worktree_root,
+            settings: None,
+            processes: None,
             write_lock: futures::lock::Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<SettingsService>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    #[must_use]
+    pub fn with_processes(mut self, processes: Arc<dyn Processes>) -> Self {
+        self.processes = Some(processes);
+        self
+    }
+
+    /// Resolves where a new task's worktree directory lives.
+    ///
+    /// Uses `worktree.dir` (project or global) when non-empty, otherwise
+    /// `self.worktree_root/<project>/<slug>`. Paths inside `project.root` (or relative to it)
+    /// place worktrees at `<dir>/<slug>`; external directories place them at
+    /// `<dir>/<project>/<slug>`.
+    async fn worktree_path(&self, project: &Project, slug: &str) -> CoreResult<PathBuf> {
+        let configured = match &self.settings {
+            Some(settings) => settings
+                .get(Scope::Project(project.id), "worktree.dir")
+                .await?
+                .value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            None => None,
+        };
+        let Some(raw) = configured else {
+            return Ok(self.worktree_root.join(&project.name).join(slug));
+        };
+        let expanded = expand_tilde(&raw)?;
+        let root_canon = canonical_ancestor(&project.root);
+        let base = if expanded.is_relative() {
+            canonical_ancestor(&project.root.join(expanded))
+        } else {
+            canonical_ancestor(&expanded)
+        };
+        if base.starts_with(&root_canon) {
+            Ok(base.join(slug))
+        } else {
+            Ok(base.join(&project.name).join(slug))
         }
     }
 
@@ -135,13 +196,14 @@ impl TaskService {
             ),
             None => None,
         };
+        let worktree = self.worktree_path(&project, &slug).await?;
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
             project: project.id,
             name: new.name,
             branch: branch_for(&slug),
             base,
-            worktree: self.worktree_root.join(&project.name).join(&slug),
+            worktree,
             slug,
             kind: new.kind,
             owner: None,
@@ -260,8 +322,7 @@ impl TaskService {
         }
         if remove_worktree {
             let project = self.project(task.project).await?;
-            self.vcs
-                .remove_worktree(&project.root, &task.worktree, force)
+            self.remove_worktree_dir(&project.root, &task.worktree, force)
                 .await?;
         }
         if !already {
@@ -286,6 +347,175 @@ impl TaskService {
             .await?;
         }
         Ok(task)
+    }
+
+    /// Deletes the task row. With `remove_worktree`, removes its worktree first (refused with
+    /// `Conflict` if an active agent is running or it has local changes, unless `force`);
+    /// with `delete_branch`, checks that no kept worktree has the branch checked out and
+    /// refuses unmerged branches unless `force`, then deletes the local branch after removing
+    /// the task. Reports whether the branch was deleted. Emits `worktree.removed` (if
+    /// removed) and `task.deleted`.
+    pub async fn delete(
+        &self,
+        id: TaskId,
+        remove_worktree: bool,
+        force: bool,
+        delete_branch: bool,
+    ) -> CoreResult<DeletedTask> {
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(id).await?;
+        let project = if remove_worktree || delete_branch {
+            Some(self.project(task.project).await?)
+        } else {
+            None
+        };
+        if let Some(project) = &project {
+            if delete_branch {
+                self.ensure_branch_deletable(&project.root, &task, remove_worktree, force)
+                    .await?;
+            }
+            if remove_worktree {
+                self.remove_worktree_dir(&project.root, &task.worktree, force)
+                    .await?;
+            }
+        }
+        if !self.tasks.delete_task(id).await? {
+            return Err(CoreError::NotFound {
+                what: format!("task {id}"),
+            });
+        }
+        if remove_worktree {
+            self.emit(
+                EventKind::WorktreeRemoved,
+                &task,
+                json!({ "task": task.id, "path": task.worktree }),
+            )
+            .await?;
+        }
+        self.emit(
+            EventKind::TaskDeleted,
+            &task,
+            json!({ "task": task.id, "slug": task.slug }),
+        )
+        .await?;
+        let (branch_deleted, branch_error) = match (&project, delete_branch) {
+            (Some(project), true) => match self
+                .vcs
+                .delete_branch_checked(&project.root, &task.branch, force)
+                .await
+            {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            },
+            _ => (false, None),
+        };
+        Ok(DeletedTask {
+            task,
+            branch_deleted,
+            branch_error,
+        })
+    }
+
+    async fn ensure_branch_deletable(
+        &self,
+        project_root: &Path,
+        task: &Task,
+        remove_worktree: bool,
+        force: bool,
+    ) -> CoreResult<()> {
+        let wt_canon = crate::services::worktrees::canonical(&task.worktree);
+        for entry in self.vcs.list_worktrees(project_root).await? {
+            if entry.branch.as_deref() == Some(task.branch.as_str())
+                && (!remove_worktree
+                    || crate::services::worktrees::canonical(&entry.path) != wt_canon)
+            {
+                return Err(CoreError::Port(
+                    PortError::new(
+                        PortErrorKind::Conflict,
+                        format!(
+                            "branch {} is checked out in {}",
+                            task.branch,
+                            entry.path.display()
+                        ),
+                    )
+                    .with_hint("check out another branch there, or omit --delete-branch"),
+                ));
+            }
+        }
+        if !force
+            && !self
+                .vcs
+                .is_branch_merged(project_root, &task.branch)
+                .await?
+        {
+            return Err(CoreError::Port(
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("branch {} has unmerged commits", task.branch),
+                )
+                .with_hint("merge it first, or pass --force to delete the unmerged branch"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn remove_worktree_dir(
+        &self,
+        project_root: &Path,
+        worktree: &Path,
+        force: bool,
+    ) -> CoreResult<()> {
+        if !force {
+            if let Some(processes) = &self.processes {
+                let wt_canon = crate::services::worktrees::canonical(worktree);
+                let active = processes
+                    .agents()
+                    .await?
+                    .into_iter()
+                    .filter(|a| {
+                        a.is_active_agent()
+                            && crate::services::worktrees::canonical(&a.cwd).starts_with(&wt_canon)
+                    })
+                    .count();
+                if active > 0 {
+                    let noun = if active == 1 {
+                        "agent session is"
+                    } else {
+                        "agent sessions are"
+                    };
+                    return Err(CoreError::Port(
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            format!("{active} active {noun} running in {}", worktree.display()),
+                        )
+                        .with_hint(
+                            "close the session first, or pass --force to remove the worktree anyway",
+                        ),
+                    ));
+                }
+            }
+            if self.vcs.is_dirty(worktree).await.unwrap_or(false) {
+                return Err(CoreError::Port(
+                    PortError::new(
+                        PortErrorKind::Conflict,
+                        format!("worktree {} has local changes", worktree.display()),
+                    )
+                    .with_hint("commit or stash the changes, or pass --force to discard them"),
+                ));
+            }
+        }
+        // A worktree directory that is already gone from disk has nothing to lose, and git
+        // refuses non-forced `git worktree remove` when the directory does not exist.
+        let force = force || !worktree.exists();
+        crate::services::worktrees::remove_worktree_and_empty_parent(
+            &*self.vcs,
+            &self.worktree_root,
+            project_root,
+            worktree,
+            force,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Sets the task's priority and emits `task.updated` (also for a finished task: it only
@@ -567,4 +797,44 @@ fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
         return Some(pr);
     }
     prs.iter().find(|p| p.head_ref == task.branch)
+}
+
+fn expand_tilde(raw: &str) -> CoreResult<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| CoreError::Invalid {
+                message: "cannot expand `~` in `worktree.dir`: HOME is not set".to_string(),
+                hint: Some("set an absolute path for `worktree.dir`".to_string()),
+            })?;
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        return Ok(if rest.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        });
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Canonicalizes `path`, or its deepest existing ancestor with the missing tail reattached.
+fn canonical_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }

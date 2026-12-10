@@ -1,8 +1,9 @@
 use std::io::IsTerminal;
 
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, ErrorBody, ErrorCode, IssueRef, SetPriorityReq,
-    SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery, TaskSyncDto, routes,
+    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, DeletedTaskDto, ErrorBody, ErrorCode, IssueRef,
+    SetPriorityReq, SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery,
+    TaskSyncDto, routes,
 };
 
 use super::{CmdResult, cwd};
@@ -163,6 +164,65 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
             remove_worktree,
             force,
         } => abandon(ctx, &task, project, remove_worktree, force).await?,
+        TaskCommand::Delete {
+            task,
+            project,
+            keep_worktree,
+            delete_branch,
+            force,
+        } => {
+            delete(ctx, &task, project, !keep_worktree, delete_branch, force).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete(
+    ctx: &Ctx,
+    task: &str,
+    project: Option<String>,
+    remove_worktree: bool,
+    delete_branch: bool,
+    force: bool,
+) -> CmdResult {
+    let deleted: DeletedTaskDto = ctx
+        .client
+        .delete_query(
+            &routes::task(task),
+            &DeleteTaskQuery {
+                project,
+                remove_worktree,
+                force,
+                delete_branch,
+            },
+        )
+        .await?;
+    if ctx.json {
+        output::print_json(&deleted);
+    } else {
+        if let Some(err) = &deleted.branch_error {
+            eprintln!(
+                "warning: could not delete branch {}: {err}",
+                deleted.task.branch
+            );
+        }
+        let mut details = Vec::new();
+        if remove_worktree {
+            details.push(format!("removed {}", deleted.task.worktree));
+        } else {
+            details.push("worktree kept".to_string());
+        }
+        if deleted.branch_deleted {
+            details.push(format!("deleted branch {}", deleted.task.branch));
+        } else if deleted.branch_error.is_some() {
+            details.push(format!(
+                "branch {} kept (delete failed)",
+                deleted.task.branch
+            ));
+        } else {
+            details.push(format!("branch {} kept", deleted.task.branch));
+        }
+        out!("Deleted {} ({})", deleted.task.slug, details.join(", "));
     }
     Ok(())
 }
