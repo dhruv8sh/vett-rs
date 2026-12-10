@@ -829,6 +829,17 @@ pub struct DeleteTaskQuery {
     pub delete_branch: bool,
 }
 
+/// Outcome of `DELETE /v1/tasks/{key}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedTaskDto {
+    #[serde(flatten)]
+    pub task: TaskDto,
+    #[serde(default)]
+    pub branch_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_error: Option<String>,
+}
+
 /// An interactive session the client launched for a task. The prompt is never sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunchedReq {

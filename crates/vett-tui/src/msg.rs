@@ -220,6 +220,7 @@ pub enum Done {
         slug: String,
         worktree_removed: bool,
         branch_deleted: bool,
+        branch_error: Option<String>,
     },
     /// A terminal with a shell was opened in the worktree `path`.
     ShellOpened {

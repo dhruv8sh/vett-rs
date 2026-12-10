@@ -59,6 +59,14 @@ pub struct Synced {
     pub pr: Option<u64>,
 }
 
+/// What [`TaskService::delete`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTask {
+    pub task: Task,
+    pub branch_deleted: bool,
+    pub branch_error: Option<String>,
+}
+
 /// What [`TaskService::sync_prs`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -344,7 +352,8 @@ impl TaskService {
     /// Deletes the task row. With `remove_worktree`, removes its worktree first (refused with
     /// `Conflict` if an active agent is running or it has local changes, unless `force`);
     /// with `delete_branch`, checks that no kept worktree has the branch checked out and
-    /// deletes the local branch after removing the task. Emits `worktree.removed` (if
+    /// refuses unmerged branches unless `force`, then deletes the local branch after removing
+    /// the task. Reports whether the branch was deleted. Emits `worktree.removed` (if
     /// removed) and `task.deleted`.
     pub async fn delete(
         &self,
@@ -352,7 +361,7 @@ impl TaskService {
         remove_worktree: bool,
         force: bool,
         delete_branch: bool,
-    ) -> CoreResult<Task> {
+    ) -> CoreResult<DeletedTask> {
         let _guard = self.write_lock.lock().await;
         let task = self.get(id).await?;
         let project = if remove_worktree || delete_branch {
@@ -362,7 +371,7 @@ impl TaskService {
         };
         if let Some(project) = &project {
             if delete_branch {
-                self.ensure_branch_deletable(&project.root, &task, remove_worktree)
+                self.ensure_branch_deletable(&project.root, &task, remove_worktree, force)
                     .await?;
             }
             if remove_worktree {
@@ -389,12 +398,22 @@ impl TaskService {
             json!({ "task": task.id, "slug": task.slug }),
         )
         .await?;
-        if let Some(project) = &project
-            && delete_branch
-        {
-            let _ = self.vcs.delete_branch(&project.root, &task.branch).await;
-        }
-        Ok(task)
+        let (branch_deleted, branch_error) = match (&project, delete_branch) {
+            (Some(project), true) => match self
+                .vcs
+                .delete_branch_checked(&project.root, &task.branch, force)
+                .await
+            {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            },
+            _ => (false, None),
+        };
+        Ok(DeletedTask {
+            task,
+            branch_deleted,
+            branch_error,
+        })
     }
 
     async fn ensure_branch_deletable(
@@ -402,6 +421,7 @@ impl TaskService {
         project_root: &Path,
         task: &Task,
         remove_worktree: bool,
+        force: bool,
     ) -> CoreResult<()> {
         let wt_canon = crate::services::worktrees::canonical(&task.worktree);
         for entry in self.vcs.list_worktrees(project_root).await? {
@@ -421,6 +441,20 @@ impl TaskService {
                     .with_hint("check out another branch there, or omit --delete-branch"),
                 ));
             }
+        }
+        if !force
+            && !self
+                .vcs
+                .is_branch_merged(project_root, &task.branch)
+                .await?
+        {
+            return Err(CoreError::Port(
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("branch {} has unmerged commits", task.branch),
+                )
+                .with_hint("merge it first, or pass --force to delete the unmerged branch"),
+            ));
         }
         Ok(())
     }

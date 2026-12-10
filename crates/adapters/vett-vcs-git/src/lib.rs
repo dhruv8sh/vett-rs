@@ -235,6 +235,75 @@ impl GitVcs {
         }
     }
 
+    /// When a worktree directory sits inside `root` (e.g. `worktree.dir = ".worktrees"`),
+    /// record it in `info/exclude` if not already ignored so the main checkout does not report
+    /// `?? <dir>/` as dirty.
+    async fn exclude_internal_worktree_dir(
+        &self,
+        root: &Path,
+        parent: &Path,
+    ) -> Result<(), PortError> {
+        let root_canon = canonical_or_self(root);
+        let parent_canon = canonical_or_self(parent);
+        let Ok(rel) = parent_canon.strip_prefix(&root_canon) else {
+            return Ok(());
+        };
+        if rel.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_slash = format!("{rel_str}/");
+        if self
+            .git(root, &["check-ignore", "-q", &rel_slash])
+            .await?
+            .success()
+        {
+            return Ok(());
+        }
+        let out = self
+            .git(root, &["rev-parse", "--git-path", "info/exclude"])
+            .await?;
+        if !out.success() {
+            return Ok(());
+        }
+        let rel_exclude = PathBuf::from(out.stdout.trim());
+        let exclude_path = if rel_exclude.is_absolute() {
+            rel_exclude
+        } else {
+            root.join(rel_exclude)
+        };
+        if let Some(dir) = exclude_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", dir.display()))
+            })?;
+        }
+        let mut content = match std::fs::read_to_string(&exclude_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(PortError::internal(format!(
+                    "cannot read {}: {e}",
+                    exclude_path.display()
+                )));
+            }
+        };
+        let entry = format!("/{rel_str}/");
+        if !content
+            .lines()
+            .any(|l| matches!(l.trim(), l if l == entry || l == rel_str || l == rel_slash))
+        {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&entry);
+            content.push('\n');
+            std::fs::write(&exclude_path, content).map_err(|e| {
+                PortError::internal(format!("cannot write {}: {e}", exclude_path.display()))
+            })?;
+        }
+        Ok(())
+    }
+
     async fn default_branch(&self, root: &Path) -> Result<String, PortError> {
         let origin_head = self
             .git(
@@ -483,6 +552,7 @@ impl Vcs for GitVcs {
             std::fs::create_dir_all(parent).map_err(|e| {
                 PortError::internal(format!("cannot create {}: {e}", parent.display()))
             })?;
+            self.exclude_internal_worktree_dir(root, parent).await?;
         }
         let path_str = path_arg(path)?;
         let out = self
@@ -598,6 +668,46 @@ impl Vcs for GitVcs {
                 out.stderr.trim()
             )))
         }
+    }
+
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        if !self.branch_exists(root, branch).await? {
+            return Ok(true);
+        }
+        let branch_ref = format!("refs/heads/{branch}");
+        let out = self
+            .git(root, &["merge-base", "--is-ancestor", &branch_ref, "HEAD"])
+            .await?;
+        Ok(out.success())
+    }
+
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if force {
+            return self.delete_branch(root, branch).await;
+        }
+        if !self.branch_exists(root, branch).await? {
+            return Ok(());
+        }
+        let out = self.git(root, &["branch", "-d", branch]).await?;
+        if out.success() {
+            return Ok(());
+        }
+        let stderr = out.stderr.trim();
+        if stderr.contains("not fully merged") {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch {branch} has unmerged commits"),
+            )
+            .with_hint("merge it first, or pass --force to delete the unmerged branch"));
+        }
+        Err(PortError::internal(format!(
+            "git branch -d {branch} failed: {stderr}"
+        )))
     }
 
     async fn fetch_pr(
@@ -925,6 +1035,7 @@ impl Vcs for GitVcs {
             std::fs::create_dir_all(parent).map_err(|e| {
                 PortError::internal(format!("cannot create {}: {e}", parent.display()))
             })?;
+            self.exclude_internal_worktree_dir(root, parent).await?;
         }
         let path = canonical_or_self(path);
         let path_str = path_arg(&path)?;

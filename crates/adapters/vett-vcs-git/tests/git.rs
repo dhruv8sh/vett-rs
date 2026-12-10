@@ -395,6 +395,45 @@ async fn removing_missing_worktree_directory_unregisters_it_without_force() {
 }
 
 #[tokio::test]
+async fn internal_worktree_dir_is_excluded_without_dirtying_main_checkout() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = root.join(".worktrees").join("fix-login");
+    vcs.create_worktree(&root, &wt, "vett/fix-login", "main")
+        .await
+        .unwrap();
+    assert!(!vcs.is_dirty(&root).await.unwrap());
+    let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("/.worktrees/"), "{exclude}");
+}
+
+#[tokio::test]
+async fn delete_branch_checked_refuses_unmerged_commits_unless_forced() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt-branch");
+    vcs.create_worktree(&root, &wt, "vett/unmerged", "main")
+        .await
+        .unwrap();
+    commit_file(&wt, "work.txt", "wip\n", "Unmerged commit");
+    vcs.remove_worktree(&root, &wt, false).await.unwrap();
+
+    assert!(!vcs.is_branch_merged(&root, "vett/unmerged").await.unwrap());
+    let err = vcs
+        .delete_branch_checked(&root, "vett/unmerged", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Conflict, "{err:?}");
+    assert!(err.hint.as_deref().unwrap().contains("--force"));
+    assert!(vcs.branch_exists(&root, "vett/unmerged").await.unwrap());
+
+    vcs.delete_branch_checked(&root, "vett/unmerged", true)
+        .await
+        .unwrap();
+    assert!(!vcs.branch_exists(&root, "vett/unmerged").await.unwrap());
+}
+
+#[tokio::test]
 async fn removal_works_through_a_symlink_or_non_canonical_path() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");

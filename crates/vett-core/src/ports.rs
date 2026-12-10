@@ -377,6 +377,16 @@ pub trait Vcs: Send + Sync {
     ) -> Result<Vec<LocalBranch>, PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+    /// Whether local branch `branch` is fully merged into `HEAD` (or does not exist).
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// Deletes the local branch with `-d` unless `force` (`-D`). Returns `Conflict` when
+    /// `!force` and the branch has unmerged commits. Succeeds when it does not exist.
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError>;
     /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the
     /// remote `origin` when none does) into `refs/vett/review/<id>/head` and its
     /// base branch into `refs/vett/review/<id>/base` (refs private to review `id`, so

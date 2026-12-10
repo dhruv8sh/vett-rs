@@ -766,7 +766,9 @@ async fn delete_removes_task_worktree_and_optionally_branch() {
         .delete(keep_wt.id, false, false, false)
         .await
         .unwrap();
-    assert_eq!(gone.id, keep_wt.id);
+    assert_eq!(gone.task.id, keep_wt.id);
+    assert!(!gone.branch_deleted);
+    assert_eq!(gone.branch_error, None);
     assert!(h.store.get_task(keep_wt.id).await.unwrap().is_none());
     assert!(
         h.vcs
@@ -941,4 +943,42 @@ async fn delete_refuses_checked_out_branch_before_mutating() {
     assert!(h.store.get_task(keep.id).await.unwrap().is_some());
     assert!(h.vcs.branches("/src/widget").contains(&keep.branch));
     assert!(h.vcs.worktree_paths("/src/widget").contains(&keep.worktree));
+}
+
+#[tokio::test]
+async fn delete_refuses_unmerged_branch_unless_forced() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "unmerged")).await.unwrap();
+    h.vcs.set_branch_unmerged("/src/widget", &t.branch);
+
+    let err = h.tasks.delete(t.id, true, false, true).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict && p.hint.as_deref().is_some_and(|h| h.contains("--force"))),
+        "{err:?}"
+    );
+    assert!(h.store.get_task(t.id).await.unwrap().is_some());
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+    assert!(h.vcs.branches("/src/widget").contains(&t.branch));
+
+    let gone = h.tasks.delete(t.id, true, true, true).await.unwrap();
+    assert!(gone.branch_deleted);
+    assert_eq!(gone.branch_error, None);
+    assert!(!h.vcs.branches("/src/widget").contains(&t.branch));
+}
+
+#[tokio::test]
+async fn delete_reports_branch_error_when_branch_deletion_fails_after_row_delete() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "branch lock")).await.unwrap();
+    h.vcs
+        .fail_next_branch_delete(PortError::internal("ref lock"));
+
+    let gone = h.tasks.delete(t.id, true, false, true).await.unwrap();
+    assert!(!gone.branch_deleted);
+    assert_eq!(gone.branch_error.as_deref(), Some("ref lock"));
+    assert!(h.store.get_task(t.id).await.unwrap().is_none());
+    assert!(!h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+    let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&EventKind::WorktreeRemoved));
+    assert!(kinds.contains(&EventKind::TaskDeleted));
 }

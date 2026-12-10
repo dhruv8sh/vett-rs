@@ -4,9 +4,9 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, SetPriorityReq, SetTaskStatusReq,
-    SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq, TaskLaunchedReq,
-    TaskMovedDto, TaskQuery, TaskSyncDto,
+    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, DeletedTaskDto, SetPriorityReq,
+    SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq,
+    TaskLaunchedReq, TaskMovedDto, TaskQuery, TaskSyncDto,
 };
 use vett_core::ids::ProjectId;
 use vett_core::project::{ParseSlugError, Project, RepoSlug};
@@ -166,14 +166,19 @@ pub async fn delete(
     State(s): State<AppState>,
     UrlPath(key): UrlPath<String>,
     ApiQuery(q): ApiQuery<DeleteTaskQuery>,
-) -> Result<Json<TaskDto>, ApiError> {
+) -> Result<Json<DeletedTaskDto>, ApiError> {
     let project = project_filter(&s, q.project.as_deref()).await?;
     let task = s.tasks.resolve(project, &key).await?;
     let gone = s
         .tasks
         .delete(task.id, q.remove_worktree, q.force, q.delete_branch)
         .await?;
-    one(&s, &gone).await.map(Json)
+    let dto = one(&s, &gone.task).await?;
+    Ok(Json(DeletedTaskDto {
+        task: dto,
+        branch_deleted: gone.branch_deleted,
+        branch_error: gone.branch_error,
+    }))
 }
 
 /// `PUT /v1/tasks/{key}/priority`.

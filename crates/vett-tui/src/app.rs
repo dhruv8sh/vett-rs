@@ -1133,14 +1133,24 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             slug,
             worktree_removed,
             branch_deleted,
+            branch_error,
         } => {
-            let extra = match (worktree_removed, branch_deleted) {
-                (true, true) => " (worktree and branch removed)",
-                (true, false) => " (worktree removed)",
-                (false, true) => " (branch deleted)",
-                (false, false) => "",
-            };
-            app.info(format!("deleted {slug}{extra}"));
+            if let Some(err) = branch_error {
+                let wt = if worktree_removed {
+                    " (worktree removed)"
+                } else {
+                    ""
+                };
+                app.error(format!("deleted {slug}{wt}; branch kept: {err}"));
+            } else {
+                let extra = match (worktree_removed, branch_deleted) {
+                    (true, true) => " (worktree and branch removed)",
+                    (true, false) => " (worktree removed)",
+                    (false, true) => " (branch deleted)",
+                    (false, false) => "",
+                };
+                app.info(format!("deleted {slug}{extra}"));
+            }
             app.request(&[
                 Resource::Tasks,
                 Resource::Worktrees,

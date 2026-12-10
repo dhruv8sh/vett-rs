@@ -1,8 +1,9 @@
 use std::io::IsTerminal;
 
 use vett_api::{
-    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, ErrorBody, ErrorCode, IssueRef, SetPriorityReq,
-    SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery, TaskSyncDto, routes,
+    AbandonTaskReq, CreateTaskReq, DeleteTaskQuery, DeletedTaskDto, ErrorBody, ErrorCode, IssueRef,
+    SetPriorityReq, SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskQuery,
+    TaskSyncDto, routes,
 };
 
 use super::{CmdResult, cwd};
@@ -184,7 +185,7 @@ async fn delete(
     delete_branch: bool,
     force: bool,
 ) -> CmdResult {
-    let task: TaskDto = ctx
+    let deleted: DeletedTaskDto = ctx
         .client
         .delete_query(
             &routes::task(task),
@@ -197,20 +198,31 @@ async fn delete(
         )
         .await?;
     if ctx.json {
-        output::print_json(&task);
+        output::print_json(&deleted);
     } else {
+        if let Some(err) = &deleted.branch_error {
+            eprintln!(
+                "warning: could not delete branch {}: {err}",
+                deleted.task.branch
+            );
+        }
         let mut details = Vec::new();
         if remove_worktree {
-            details.push(format!("removed {}", task.worktree));
+            details.push(format!("removed {}", deleted.task.worktree));
         } else {
             details.push("worktree kept".to_string());
         }
-        if delete_branch {
-            details.push(format!("deleted branch {}", task.branch));
+        if deleted.branch_deleted {
+            details.push(format!("deleted branch {}", deleted.task.branch));
+        } else if deleted.branch_error.is_some() {
+            details.push(format!(
+                "branch {} kept (delete failed)",
+                deleted.task.branch
+            ));
         } else {
-            details.push(format!("branch {} kept", task.branch));
+            details.push(format!("branch {} kept", deleted.task.branch));
         }
-        out!("Deleted {} ({})", task.slug, details.join(", "));
+        out!("Deleted {} ({})", deleted.task.slug, details.join(", "));
     }
     Ok(())
 }

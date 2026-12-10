@@ -335,7 +335,9 @@ pub(crate) fn on_delete_failed(
     delete_branch: bool,
     error: &ErrorBody,
 ) -> Vec<Effect> {
-    if error.code == ErrorCode::Conflict {
+    let forceable = error.code == ErrorCode::Conflict
+        && error.hint.as_deref().is_some_and(|h| h.contains("--force"));
+    if forceable {
         app.confirm(
             ConfirmDialog::new(
                 "Force delete task?",
@@ -343,7 +345,8 @@ pub(crate) fn on_delete_failed(
                     format!("task  {slug}"),
                     String::new(),
                     format!("✘ {}", crate::msg::describe(error)),
-                    "Force deleting removes the worktree despite the conflict and discards uncommitted changes.".to_string(),
+                    "Force deleting discards any uncommitted changes or unmerged commits."
+                        .to_string(),
                 ],
             )
             .with_marks()
@@ -744,7 +747,7 @@ mod tests {
             }]
         );
 
-        // A dirty worktree returns Conflict -> opens Force delete prompt.
+        // A dirty worktree returns Conflict with `--force` hint -> opens Force delete prompt.
         update(
             &mut app,
             Msg::TaskDeleteFailed {
@@ -754,7 +757,8 @@ mod tests {
                 error: vett_api::ErrorBody::new(
                     vett_api::ErrorCode::Conflict,
                     "worktree has local changes",
-                ),
+                )
+                .with_hint("commit or stash the changes, or pass --force to discard them"),
             },
         );
         assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
@@ -770,6 +774,48 @@ mod tests {
                 force: true,
                 delete_branch: true,
             }]
+        );
+
+        // A non-forceable conflict (e.g. branch checked out in another worktree) shows an error
+        // instead of looping back into Force delete.
+        update(
+            &mut app,
+            Msg::TaskDeleteFailed {
+                id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                delete_branch: true,
+                error: vett_api::ErrorBody::new(
+                    vett_api::ErrorCode::Conflict,
+                    "branch vett/fix-login is checked out in /other",
+                )
+                .with_hint("check out another branch there, or omit --delete-branch"),
+            },
+        );
+        assert_eq!(app.modal, None);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error);
+        assert!(
+            status.text.contains("checked out in /other"),
+            "{}",
+            status.text
+        );
+
+        // If branch deletion failed after task removal, report it rather than claiming removal.
+        update(
+            &mut app,
+            Msg::Done(crate::msg::Done::TaskDeleted {
+                slug: "fix-login".into(),
+                worktree_removed: true,
+                branch_deleted: false,
+                branch_error: Some("ref lock".into()),
+            }),
+        );
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error);
+        assert!(
+            status.text.contains("branch kept: ref lock"),
+            "{}",
+            status.text
         );
     }
 

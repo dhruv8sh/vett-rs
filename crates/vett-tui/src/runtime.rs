@@ -406,7 +406,7 @@ async fn execute(
             force,
             delete_branch,
         } => match client
-            .delete_query::<_, TaskDto>(
+            .delete_query::<_, vett_api::DeletedTaskDto>(
                 &routes::task(&id),
                 &vett_api::DeleteTaskQuery {
                     project: None,
@@ -417,10 +417,11 @@ async fn execute(
             )
             .await
         {
-            Ok(_) => Msg::Done(Done::TaskDeleted {
+            Ok(deleted) => Msg::Done(Done::TaskDeleted {
                 slug,
                 worktree_removed: remove_worktree,
-                branch_deleted: delete_branch,
+                branch_deleted: deleted.branch_deleted,
+                branch_error: deleted.branch_error,
             }),
             Err(e) => Msg::TaskDeleteFailed {
                 id,
