@@ -1359,6 +1359,13 @@ pub struct IssuePlanArgs {
     /// showing it and asking
     #[arg(long, value_name = "ISSUE")]
     pub post: Option<String>,
+    /// Re-plan from a previous plan (`--format json` output, or `--save`'s file): its issues
+    /// stay in their lanes where balance allows, and what changed is listed
+    #[arg(long, value_name = "PLAN.json")]
+    pub since: Option<PathBuf>,
+    /// Also write the plan as JSON to FILE, for a later `--since`
+    #[arg(long, value_name = "PLAN.json")]
+    pub save: Option<PathBuf>,
     /// Assign each unassigned issue on GitHub to its lane's developer (needs --devs with
     /// logins), after listing them and asking
     #[arg(long)]

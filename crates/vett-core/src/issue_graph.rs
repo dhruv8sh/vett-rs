@@ -281,6 +281,9 @@ pub struct PlanItem {
     pub size: u32,
     /// Kept in its lane because of an existing assignee.
     pub pinned: bool,
+    /// In the lane a previous plan gave it ([`IssueGraph::plan_keeping`]).
+    #[serde(default)]
+    pub kept: bool,
     /// Its blockers in the plan.
     pub blocked_by: Vec<IssueKey>,
     /// Open blockers outside the plan (filtered out): it waits on them too.
@@ -647,6 +650,18 @@ impl IssueGraph {
     /// Splits the selected open work among `devs`. Epics (issues with open sub-issues) are
     /// left out, as are issues in cycles.
     pub fn plan(&self, filter: &GraphFilter, devs: &Devs) -> Plan {
+        self.plan_keeping(filter, devs, &BTreeMap::new())
+    }
+
+    /// [`Self::plan`], keeping each issue of `keep` in the lane it names (a previous plan's)
+    /// unless evening out the lanes needs it moved: re-planning shows what changed instead
+    /// of reshuffling everyone.
+    pub fn plan_keeping(
+        &self,
+        filter: &GraphFilter,
+        devs: &Devs,
+        keep: &BTreeMap<IssueKey, String>,
+    ) -> Plan {
         let selected = self.select(filter);
         let all_cycles = self.cycles();
         let in_cycle: BTreeSet<&IssueKey> = all_cycles.iter().flatten().collect();
@@ -665,11 +680,22 @@ impl IssueGraph {
         let wave = self.waves(&keys);
         let waves = wave.values().max().map_or(0, |w| w + 1);
         let (mut lanes, pins) = self.lanes_and_pins(&keys, devs);
-        let mut packing = Packing::new(self, &keys, pins, lanes.len());
+        let kept: HashMap<IssueKey, usize> = keep
+            .iter()
+            .filter(|(k, _)| keys.contains(*k) && !pins.contains_key(*k))
+            .filter_map(|(k, name)| {
+                let lane = lanes
+                    .iter()
+                    .position(|l| l.name.eq_ignore_ascii_case(name))?;
+                Some((k.clone(), lane))
+            })
+            .collect();
+        let mut packing = Packing::new(self, &keys, pins, kept, lanes.len());
         packing.place_components(&wave);
         packing.rebalance();
         let Packing {
             pins,
+            kept,
             lane_of,
             loads,
             ..
@@ -690,6 +716,7 @@ impl IssueGraph {
                     lane: lane_of[k],
                     size: size(k),
                     pinned: pins.contains_key(k),
+                    kept: kept.get(k) == Some(&lane_of[k]),
                     blocked_by: issue
                         .blocked_by
                         .iter()
@@ -850,6 +877,8 @@ struct Packing<'g> {
     keys: &'g BTreeSet<IssueKey>,
     /// Issues kept in their lane by an existing assignee.
     pins: HashMap<IssueKey, usize>,
+    /// Issues placed first in a previous plan's lane; only evening out the lanes moves them.
+    kept: HashMap<IssueKey, usize>,
     lane_of: HashMap<IssueKey, usize>,
     loads: Vec<u32>,
     /// A balanced lane's load: the total split evenly, rounded up.
@@ -861,6 +890,7 @@ impl<'g> Packing<'g> {
         graph: &'g IssueGraph,
         keys: &'g BTreeSet<IssueKey>,
         pins: HashMap<IssueKey, usize>,
+        kept: HashMap<IssueKey, usize>,
         lanes: usize,
     ) -> Self {
         let mut packing = Self {
@@ -870,11 +900,13 @@ impl<'g> Packing<'g> {
             loads: vec![0; lanes],
             cap: 0,
             pins: HashMap::new(),
+            kept: HashMap::new(),
         };
-        for (k, l) in &pins {
+        for (k, l) in pins.iter().chain(&kept) {
             packing.put(k, *l);
         }
         packing.pins = pins;
+        packing.kept = kept;
         let total: u32 = keys.iter().map(|k| packing.size(k)).sum();
         packing.cap = total.div_ceil(u32::try_from(lanes).unwrap_or(u32::MAX).max(1));
         packing
@@ -882,6 +914,15 @@ impl<'g> Packing<'g> {
 
     fn size(&self, key: &IssueKey) -> u32 {
         self.graph.nodes[key].size()
+    }
+
+    /// Placed before the components: by an assignee or a previous plan.
+    fn placed_first(&self, key: &IssueKey) -> bool {
+        self.pins.contains_key(key) || self.kept.contains_key(key)
+    }
+
+    fn lane_first(&self, key: &IssueKey) -> Option<usize> {
+        self.pins.get(key).or_else(|| self.kept.get(key)).copied()
     }
 
     fn lanes(&self) -> std::ops::Range<usize> {
@@ -911,7 +952,7 @@ impl<'g> Packing<'g> {
         let mut components = self.graph.components(self.keys);
         let free_weight = |p: &Self, c: &[IssueKey]| -> u32 {
             c.iter()
-                .filter(|k| !p.pins.contains_key(*k))
+                .filter(|k| !p.placed_first(k))
                 .map(|k| p.size(k))
                 .sum()
         };
@@ -922,8 +963,10 @@ impl<'g> Packing<'g> {
                 continue;
             }
             let mut pinned = vec![0u32; self.loads.len()];
-            for k in comp.iter().filter(|k| self.pins.contains_key(*k)) {
-                pinned[self.pins[k]] += self.size(k);
+            for k in comp {
+                if let Some(l) = self.lane_first(k) {
+                    pinned[l] += self.size(k);
+                }
             }
             let preferred = self
                 .lanes()
@@ -932,10 +975,7 @@ impl<'g> Packing<'g> {
             let whole = preferred
                 .filter(|&l| self.fits(l, weight))
                 .or_else(|| Some(self.least()).filter(|&l| self.fits(l, weight)));
-            let mut free: Vec<&IssueKey> = comp
-                .iter()
-                .filter(|k| !self.pins.contains_key(*k))
-                .collect();
+            let mut free: Vec<&IssueKey> = comp.iter().filter(|k| !self.placed_first(k)).collect();
             if let Some(l) = whole {
                 for k in free {
                     self.put(k, l);
@@ -985,7 +1025,10 @@ impl<'g> Packing<'g> {
                 })
                 .min_by_key(|k| {
                     (
+                        self.kept.contains_key(*k),
                         self.graph.handoff_delta(k, lo, &self.lane_of, self.keys),
+                        // A leaf moves more cheaply than an issue others wait on.
+                        self.graph.dependents(k).len(),
                         (*k).clone(),
                     )
                 });

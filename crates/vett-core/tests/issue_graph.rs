@@ -426,3 +426,40 @@ fn stubs_give_way_to_full_issues_and_unknown_edges_are_dropped() {
     assert!(!g.get(&key(1)).unwrap().stub);
     assert_eq!(g.get(&key(2)).unwrap().blocked_by, Vec::<IssueKey>::new());
 }
+
+#[test]
+fn replanning_keeps_previous_lanes_and_places_new_issues() {
+    use std::collections::BTreeMap;
+    let g = IssueGraph::new((1..=6).map(issue));
+    let devs = Devs::Named(vec!["alice".into(), "bob".into()]);
+    let first = g.plan(&GraphFilter::default(), &devs);
+    let lane_name = |p: &Plan, n: u64| {
+        let item = p.items.iter().find(|i| i.key == key(n)).unwrap();
+        p.lanes[item.lane].name.clone()
+    };
+    // Swap the lanes of the first plan: the new plan keeps them as given.
+    let keep: BTreeMap<IssueKey, String> = (1..=6)
+        .map(|n| {
+            let other = if lane_name(&first, n) == "alice" {
+                "bob"
+            } else {
+                "alice"
+            };
+            (key(n), other.to_string())
+        })
+        .collect();
+    let g2 = IssueGraph::new((1..=8).map(issue));
+    let second = g2.plan_keeping(&GraphFilter::default(), &devs, &keep);
+    for n in 1..=6 {
+        assert_eq!(lane_name(&second, n), keep[&key(n)], "#{n} kept");
+        assert!(second.items.iter().find(|i| i.key == key(n)).unwrap().kept);
+    }
+    assert!(spread(&second) <= 1);
+    // Unbalanced: everything was alice's; rebalancing moves some, new ones go to bob.
+    let all_alice: BTreeMap<IssueKey, String> =
+        (1..=6).map(|n| (key(n), "alice".to_string())).collect();
+    let third = g2.plan_keeping(&GraphFilter::default(), &devs, &all_alice);
+    assert!(spread(&third) <= 1);
+    let kept = third.items.iter().filter(|i| i.kept).count();
+    assert_eq!(kept, 4, "only what balance needs moves");
+}

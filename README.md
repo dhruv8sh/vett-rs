@@ -150,6 +150,11 @@ vett issue graph --label bug --diagram graph.md # Mermaid in Markdown; .svg/.png
 vett issue ready --assignee @me                 # open issues nothing open blocks
 vett issue plan --milestone v0.5.0 --devs 3     # waves and one lane per developer, few hand-offs
 vett issue plan --devs alice,bob --diagram plan.md   # assigned issues stay with their assignee
+vett issue plan --devs alice,bob --save plan.json    # later: --since plan.json keeps lanes, lists changes
+vett issue plan --devs alice,bob --assign       # assign unassigned issues to their lane (asks first)
+vett issue graph --milestone v0.5.0 --post 120  # comment the diagram on #120 (shows it, asks first)
+# TUI: tab 9 (Graph) shows the same graph; f filters, o opens, l starts a task, b/u set blockers,
+# x exports Mermaid or dot.
 # Filters combine: --project, --milestone, --label, --state, --assignee, --author, --status,
 # --root, -q TEXT. Closed issues show only while they block an open one (--state all: all).
 

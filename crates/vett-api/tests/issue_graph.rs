@@ -110,6 +110,7 @@ fn plan() -> IssuePlanDto {
         lane,
         size: 1,
         pinned: false,
+        kept: false,
         blocked_by,
         waiting_on: Vec::new(),
     };

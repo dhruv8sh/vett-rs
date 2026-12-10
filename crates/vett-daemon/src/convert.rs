@@ -872,6 +872,7 @@ pub fn issue_plan(
                 lane: i.lane,
                 size: i.size,
                 pinned: i.pinned,
+                kept: i.kept,
                 blocked_by: keys(i.blocked_by),
                 waiting_on: keys(i.waiting_on),
             })

@@ -105,6 +105,26 @@ fn parse_root(raw: &str, only_repo: Option<&RepoSlug>) -> Result<IssueKey, ApiEr
     Ok(IssueKey::new(repo, number))
 }
 
+/// `owner/name#N=lane,…` into issue keys and lane names.
+fn parse_keep(raw: Option<&str>) -> Result<std::collections::BTreeMap<IssueKey, String>, ApiError> {
+    let mut keep = std::collections::BTreeMap::new();
+    for part in raw
+        .unwrap_or_default()
+        .split(',')
+        .filter(|p| !p.trim().is_empty())
+    {
+        let bad = || ApiError::usage(format!("`{part}` is not `owner/name#N=lane`"));
+        let (key, lane) = part.split_once('=').ok_or_else(bad)?;
+        let (repo, number) = key.trim().rsplit_once('#').ok_or_else(bad)?;
+        let key = IssueKey::new(
+            repo.parse().map_err(|_| bad())?,
+            number.parse().map_err(|_| bad())?,
+        );
+        keep.insert(key, lane.trim().to_string());
+    }
+    Ok(keep)
+}
+
 fn parse_devs(raw: Option<&str>) -> Result<Devs, ApiError> {
     let raw = raw.map_or("1", str::trim);
     if let Ok(n) = raw.parse::<usize>() {
@@ -140,7 +160,8 @@ pub async fn plan(
 ) -> Result<Json<IssuePlanDto>, ApiError> {
     let devs = parse_devs(p.devs.as_deref())?;
     let (graph, filter, warnings) = load(&s, &p).await?;
-    let plan = graph.plan(&filter, &devs);
+    let keep = parse_keep(p.keep.as_deref())?;
+    let plan = graph.plan_keeping(&filter, &devs, &keep);
     Ok(Json(convert::issue_plan(&graph, plan, warnings)))
 }
 
@@ -168,5 +189,9 @@ mod tests {
             Devs::Named(vec!["alice".into(), "bob".into()])
         );
         assert!(parse_devs(Some("0")).is_err());
+        let keep = parse_keep(Some("o/r#1=alice, o/r#2=lane 2")).unwrap();
+        assert_eq!(keep[&IssueKey::new(repo.clone(), 2)], "lane 2");
+        assert!(parse_keep(Some("o/r#x=a")).is_err());
+        assert!(parse_keep(None).unwrap().is_empty());
     }
 }

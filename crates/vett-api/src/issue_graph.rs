@@ -55,6 +55,9 @@ pub struct IssueGraphParams {
     /// Plan only: a number of developers, or comma-separated logins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devs: Option<String>,
+    /// Plan only: a previous plan's lanes to keep, as comma-separated `owner/name#N=lane`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -193,6 +196,9 @@ pub struct PlanItemDto {
     pub size: u32,
     /// Kept in its lane by an existing assignee.
     pub pinned: bool,
+    /// In the lane the previous plan (`keep`) gave it.
+    #[serde(default)]
+    pub kept: bool,
     pub blocked_by: Vec<String>,
     /// Open blockers outside the plan.
     pub waiting_on: Vec<String>,

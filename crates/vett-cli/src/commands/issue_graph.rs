@@ -39,6 +39,7 @@ async fn params(ctx: &Ctx, f: &IssueGraphFilterArgs) -> Result<IssueGraphParams,
         query: f.query.clone(),
         refresh: f.refresh,
         devs: None,
+        keep: None,
     })
 }
 
@@ -182,7 +183,22 @@ pub async fn ready(ctx: &Ctx, args: IssueReadyArgs) -> CmdResult {
 pub async fn plan(ctx: &Ctx, args: IssuePlanArgs) -> CmdResult {
     let mut p = params(ctx, &args.filter).await?;
     p.devs = Some(args.devs.clone());
+    let previous = args.since.as_deref().map(read_plan).transpose()?;
+    p.keep = previous.as_ref().map(keep_param).filter(|k| !k.is_empty());
     let plan = ctx.client.issue_plan(&p).await?;
+    if let Some(path) = &args.save {
+        let json = serde_json::to_string_pretty(&plan).expect("plan serializes");
+        std::fs::write(path, json + "\n")
+            .map_err(|e| ErrorBody::internal(format!("cannot write {}: {e}", path.display())))?;
+    }
+    if let Some(previous) = &previous
+        && !ctx.json
+    {
+        for line in plan_changes(previous, &plan) {
+            out!("{line}");
+        }
+        out!("");
+    }
     if let Some(path) = &args.diagram {
         write_diagram(
             path,
@@ -343,6 +359,87 @@ async fn post(
         out!("Posted {}", posted.url);
     }
     Ok(())
+}
+
+fn read_plan(path: &Path) -> Result<IssuePlanDto, ErrorBody> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        ErrorBody::new(
+            ErrorCode::Usage,
+            format!("cannot read {}: {e}", path.display()),
+        )
+    })?;
+    serde_json::from_str(&text).map_err(|e| {
+        ErrorBody::new(
+            ErrorCode::Usage,
+            format!(
+                "{} is not a plan (`vett issue plan --format json`): {e}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// The `keep` parameter: each issue of `plan` with its lane's name.
+fn keep_param(plan: &IssuePlanDto) -> String {
+    plan.items
+        .iter()
+        .filter_map(|i| Some(format!("{}={}", i.key, plan.lanes.get(i.lane)?.name)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// What changed from `old` to `new`: issues added, gone (closed or filtered out) and moved
+/// between lanes.
+fn plan_changes(old: &IssuePlanDto, new: &IssuePlanDto) -> Vec<String> {
+    let lane = |p: &IssuePlanDto, k: &str| {
+        p.items
+            .iter()
+            .find(|i| i.key == k)
+            .and_then(|i| p.lanes.get(i.lane))
+            .map(|l| l.name.clone())
+    };
+    let short = shortener(old.items.iter().chain(&new.items).map(|i| i.key.as_str()));
+    let mut out = Vec::new();
+    let added: Vec<String> = new
+        .items
+        .iter()
+        .filter(|i| lane(old, &i.key).is_none())
+        .map(|i| {
+            format!(
+                "{} → {}",
+                short(&i.key),
+                lane(new, &i.key).unwrap_or_default()
+            )
+        })
+        .collect();
+    let gone: Vec<String> = old
+        .items
+        .iter()
+        .filter(|i| lane(new, &i.key).is_none())
+        .map(|i| short(&i.key))
+        .collect();
+    let moved: Vec<String> = new
+        .items
+        .iter()
+        .filter_map(|i| {
+            let (was, now) = (lane(old, &i.key)?, lane(new, &i.key)?);
+            (was != now).then(|| format!("{} {was} → {now}", short(&i.key)))
+        })
+        .collect();
+    if added.is_empty() && gone.is_empty() && moved.is_empty() {
+        out.push("No changes since the previous plan.".to_string());
+        return out;
+    }
+    if !added.is_empty() {
+        out.push(format!("New: {}", added.join(", ")));
+    }
+    if !gone.is_empty() {
+        out.push(format!("Done or gone: {}", gone.join(", ")));
+    }
+    if !moved.is_empty() {
+        out.push(format!("Moved: {}", moved.join(", ")));
+    }
+    out
 }
 
 /// Each unassigned planned issue with the login of its lane.
@@ -586,6 +683,7 @@ mod tests {
             lane,
             size: 1,
             pinned,
+            kept: false,
             blocked_by: Vec::new(),
             waiting_on: Vec::new(),
         };
@@ -609,6 +707,20 @@ mod tests {
             ]
         );
         assert!(plan_comment(&plan, "").contains("2 lanes"));
+        assert_eq!(keep_param(&plan), "o/r#1=alice,o/r#2=bob,o/r#3=bob");
+
+        let mut next = plan.clone();
+        assert_eq!(
+            plan_changes(&plan, &next),
+            ["No changes since the previous plan."]
+        );
+        next.items.remove(0);
+        next.items[1].lane = 0;
+        next.items.push(item(4, 1, false));
+        assert_eq!(
+            plan_changes(&plan, &next),
+            ["New: #4 → bob", "Done or gone: #1", "Moved: #3 bob → alice"]
+        );
     }
 
     #[test]
