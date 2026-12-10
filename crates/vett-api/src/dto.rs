@@ -318,6 +318,15 @@ pub struct WorktreeRowDto {
     /// `null` when the process scan failed (see `agents_error`).
     #[serde(default)]
     pub agents: Option<Vec<AgentDto>>,
+    /// `"removable"`, `"probably_done"`, or `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    /// Why this worktree is suggested (`removable`/`probably_done`), or why it is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_reason: Option<String>,
+    /// Linked PR number when known locally (cached or recorded on the task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
 }
 
 /// `GET /v1/worktrees/map`.
@@ -332,6 +341,7 @@ pub struct WorktreeMapDto {
 
 /// `POST /v1/worktrees/prune`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PruneReq {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -346,6 +356,12 @@ pub struct PruneReq {
     /// Remove at most these worktrees (the confirmed dry run's `removed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Vec<String>>,
+    /// Only remove worktrees suggested as removable (clean, pushed/up-to-date, merged/done, idle).
+    #[serde(default)]
+    pub suggested: bool,
+    /// Also delete each removed worktree's local branch (when safe).
+    #[serde(default)]
+    pub delete_branch: bool,
 }
 
 /// `POST /v1/branches/prune`.
@@ -487,12 +503,29 @@ pub struct FailedDto {
     pub error: ErrorBody,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedItemDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PruneReportDto {
     /// With `dry_run`: what would be removed.
     pub removed: Vec<String>,
     pub skipped: Vec<SkippedDto>,
     pub failed: Vec<FailedDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<PrunedItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches_deleted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks_done: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

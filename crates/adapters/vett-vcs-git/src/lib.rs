@@ -12,7 +12,7 @@ use vett_core::ids::ReviewId;
 use vett_core::ports::Vcs;
 use vett_core::project::RepoSlug;
 use vett_core::review::FetchedPr;
-use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 use vett_proc::{Cmd, ProcOutput};
 
 /// Fetching talks to the network.
@@ -965,6 +965,147 @@ impl Vcs for GitVcs {
                 out.stderr.trim()
             )))
         }
+    }
+
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        default_branch: &str,
+        since: Option<vett_core::Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError> {
+        let remotes_out = self.git(root, &["remote"]).await?;
+        let has_configured_remote = remotes_out.success() && !remotes_out.stdout.trim().is_empty();
+        let remote_refs_out = self
+            .git(
+                root,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/remotes/",
+                ],
+            )
+            .await?;
+        let has_remotes = has_configured_remote
+            || (remote_refs_out.success() && !remote_refs_out.stdout.trim().is_empty());
+
+        let unpushed = if has_remotes {
+            self.unpushed_commits(path).await?
+        } else {
+            0
+        };
+
+        let head_out = self
+            .git(path, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .await?;
+        if !head_out.success() {
+            return Ok(WorktreeGitStatus {
+                has_remotes,
+                unpushed,
+                merged_into_default: false,
+            });
+        }
+        let head_sha = head_out.stdout.trim();
+
+        let mut base_shas = Vec::new();
+        for candidate in [
+            format!("refs/remotes/origin/{default_branch}"),
+            format!("refs/heads/{default_branch}"),
+        ] {
+            if self.resolves(root, &candidate).await?
+                && let Ok(sha) = self.resolve_commit(root, &candidate).await
+                && !base_shas.contains(&sha)
+            {
+                base_shas.push(sha);
+            }
+        }
+
+        let mut merged_into_default = false;
+        for base_sha in &base_shas {
+            if self
+                .is_merged_into_base(root, base_sha, head_sha, since)
+                .await?
+            {
+                merged_into_default = true;
+                break;
+            }
+        }
+
+        Ok(WorktreeGitStatus {
+            has_remotes,
+            unpushed,
+            merged_into_default,
+        })
+    }
+}
+
+impl GitVcs {
+    async fn is_merged_into_base(
+        &self,
+        root: &Path,
+        base_sha: &str,
+        head_sha: &str,
+        since: Option<vett_core::Timestamp>,
+    ) -> Result<bool, PortError> {
+        let ahead = self.count(root, &[head_sha, "--not", base_sha]).await?;
+        if ahead == 0 {
+            if let Some(ts) = since {
+                let time = self
+                    .git(root, &["log", "-1", "--format=%ct", head_sha])
+                    .await?;
+                let committed: i64 = time.stdout.trim().parse().unwrap_or(i64::MIN);
+                if committed > ts.as_second() {
+                    return Ok(true);
+                }
+            }
+            if head_sha != base_sha {
+                let range = format!("{head_sha}..{base_sha}");
+                let merges = self
+                    .git(root, &["rev-list", "--merges", "--ancestry-path", &range])
+                    .await?;
+                if merges.success() && !merges.stdout.trim().is_empty() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
+        // Rebase / cherry-pick equivalence: all commits on `head_sha` have equivalent patches in `base_sha`.
+        let cherry = self.git(root, &["cherry", base_sha, head_sha]).await?;
+        if cherry.success()
+            && !cherry.stdout.trim().is_empty()
+            && !cherry.stdout.lines().any(|l| l.starts_with('+'))
+        {
+            return Ok(true);
+        }
+
+        // Squash-merge equivalence: `head_sha` introduced real changes relative to its merge-base
+        // with `base_sha`, and merging `head_sha` into `base_sha` leaves `base_sha^{tree}` unchanged.
+        let mb_out = self.git(root, &["merge-base", base_sha, head_sha]).await?;
+        if !mb_out.success() {
+            return Ok(false);
+        }
+        let merge_base = mb_out.stdout.trim();
+        let diff = self
+            .git(root, &["diff", "--quiet", merge_base, head_sha])
+            .await?;
+        if diff.success() {
+            return Ok(false);
+        }
+        let merge_tree = self
+            .git(root, &["merge-tree", "--write-tree", base_sha, head_sha])
+            .await?;
+        if !merge_tree.success() {
+            return Ok(false);
+        }
+        let base_tree = self
+            .git(
+                root,
+                &["rev-parse", "--verify", &format!("{base_sha}^{{tree}}")],
+            )
+            .await?;
+        Ok(base_tree.success() && merge_tree.stdout.trim() == base_tree.stdout.trim())
     }
 }
 

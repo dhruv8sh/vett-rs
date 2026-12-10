@@ -347,6 +347,9 @@ pub enum WorktreeCommand {
         /// Only worktrees without an agent
         #[arg(long)]
         idle: bool,
+        /// Only worktrees suggested for removal (clean, pushed/up-to-date, merged/done, idle)
+        #[arg(long)]
+        suggested: bool,
         /// Only the project containing the current directory
         #[arg(long, conflicts_with = "project")]
         current: bool,
@@ -393,11 +396,17 @@ pub enum WorktreeCommand {
         #[arg(long)]
         current: bool,
     },
-    /// Remove the worktrees without an agent (branches are kept)
+    /// Remove the worktrees without an agent (branches are kept unless --delete-branch)
     Prune {
         /// Also remove worktrees with uncommitted changes
         #[arg(long)]
         force: bool,
+        /// Only remove worktrees suggested for removal (clean, pushed/up-to-date, merged/done, idle)
+        #[arg(long, conflicts_with = "force")]
+        suggested: bool,
+        /// Also delete each removed worktree's local branch (when safe)
+        #[arg(long)]
+        delete_branch: bool,
         /// Do not ask before removing
         #[arg(long)]
         yes: bool,

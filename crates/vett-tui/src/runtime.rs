@@ -403,16 +403,21 @@ async fn execute_worktree(client: &Client, options: &Options, effect: Effect) ->
         Effect::PruneWorktrees {
             dry_run,
             force,
+            suggested,
+            delete_branch,
             only,
         } => {
             let req = vett_api::PruneReq {
                 dry_run,
                 force,
+                suggested,
+                delete_branch,
                 only,
                 ..vett_api::PruneReq::default()
             };
             Msg::WorktreesPruned {
                 dry_run,
+                suggested,
                 result: client.worktree_prune(&req).await.map_err(|e| e.body()),
             }
         }

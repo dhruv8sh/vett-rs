@@ -14,8 +14,10 @@ use crate::ids::ProjectId;
 use crate::notify::{self, Notification, Throttle, Urgency};
 use crate::ports::{Clock, Notifier, StateStore};
 use crate::services::events::EventLog;
+use crate::services::forge_query::Scope;
 use crate::services::reviews::ReviewService;
 use crate::services::settings::SettingsService;
+use crate::services::worktrees::{RemovalSuggestion, WorktreeService};
 use crate::settings;
 
 pub struct NotifyService {
@@ -227,5 +229,73 @@ impl NotifyService {
             None => Polled::Seeded(current.len()),
             Some(_) => Polled::New(fresh.len()),
         })
+    }
+
+    /// Evaluates worktrees offline and emits `worktree.removable` for newly removable ones
+    /// when `notifications.enabled` and `notifications.worktree_removable` are on.
+    pub async fn poll_removable_worktrees(
+        &self,
+        worktrees: &WorktreeService,
+    ) -> CoreResult<Polled> {
+        if !self.allowed(None, &[notify::WORKTREE_REMOVABLE_KEY]).await {
+            if self
+                .state
+                .get_state(notify::SEEN_REMOVABLE_STATE)
+                .await?
+                .is_some()
+            {
+                self.state
+                    .put_state(notify::SEEN_REMOVABLE_STATE, None)
+                    .await?;
+            }
+            return Ok(Polled::Off);
+        }
+        let map = worktrees.map(Scope::All).await?;
+        let seen: BTreeSet<String> = self
+            .state
+            .get_state(notify::SEEN_REMOVABLE_STATE)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let mut current = BTreeSet::new();
+        let mut fresh = 0usize;
+        for row in &map.rows.items {
+            let Some(RemovalSuggestion::Removable { reason, .. }) = &row.suggestion else {
+                continue;
+            };
+            if !self
+                .allowed(Some(row.project_id), &[notify::WORKTREE_REMOVABLE_KEY])
+                .await
+            {
+                continue;
+            }
+            let path = row.entry.path.display().to_string();
+            current.insert(path.clone());
+            if seen.contains(&path) {
+                continue;
+            }
+            fresh += 1;
+            self.events
+                .emit(NewEvent {
+                    kind: EventKind::WorktreeRemovable,
+                    project: Some(row.project_id),
+                    payload: json!({
+                        "project": row.project,
+                        "path": path,
+                        "branch": row.entry.branch,
+                        "reason": reason,
+                    }),
+                })
+                .await?;
+        }
+        self.state
+            .put_state(
+                notify::SEEN_REMOVABLE_STATE,
+                Some(&Value::from(
+                    current.into_iter().map(Value::from).collect::<Vec<_>>(),
+                )),
+            )
+            .await?;
+        Ok(Polled::New(fresh))
     }
 }

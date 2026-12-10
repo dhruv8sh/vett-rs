@@ -26,6 +26,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("l", "launch an agent/IDE there (asks if one already runs)"),
     ("x", "remove this worktree (asks first; branches kept)"),
     ("P", "remove the worktrees without an agent (asks first)"),
+    (
+        "S",
+        "remove suggested worktrees (clean, pushed, merged, idle; asks first)",
+    ),
     ("i", "show only the worktrees without an agent"),
 ];
 
@@ -121,6 +125,18 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Some(vec![Effect::PruneWorktrees {
                 dry_run: true,
                 force: false,
+                suggested: false,
+                delete_branch: false,
+                only: None,
+            }])
+        }
+        KeyCode::Char('S') => {
+            app.info("looking for suggested worktrees…");
+            Some(vec![Effect::PruneWorktrees {
+                dry_run: true,
+                force: false,
+                suggested: true,
+                delete_branch: false,
                 only: None,
             }])
         }
@@ -150,6 +166,7 @@ pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect>
         return Vec::new();
     }
     let dirty = !row.missing && row.dirty == Some(true);
+    let suggested = row.suggestion.as_deref() == Some("removable");
     let mut lines = vec![
         format!("project  {}", row.project),
         format!("path     {}", row.path),
@@ -163,28 +180,87 @@ pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect>
         lines.push("✘ Worktree has uncommitted changes — removing will discard them!".to_string());
         lines.push("Branch is kept.".to_string());
         ("Force remove dirty worktree?", "force remove")
+    } else if suggested {
+        if let Some(reason) = &row.suggestion_reason {
+            lines.push(format!("✓ Suggested for removal: {reason}"));
+        }
+        if row.task.is_some() {
+            lines.push("Linked task will move to done.".to_string());
+        }
+        ("Remove suggested worktree?", "remove")
     } else {
         lines.push("Branch is kept.".to_string());
         ("Remove idle worktree?", "remove")
     };
-    app.confirm(
-        ConfirmDialog::new(title, lines)
-            .with_marks()
-            .with_key('y', button),
+    let mut dialog = ConfirmDialog::new(title, lines)
+        .with_marks()
+        .with_key('y', button);
+    let mut extras = Vec::new();
+    if suggested && row.branch.is_some() {
+        dialog = dialog.with_extra('b', "remove + delete branch");
+        extras.push((
+            'b',
+            Action::RemoveWorktree {
+                path: row.path.clone(),
+                force: false,
+                suggested: true,
+                delete_branch: true,
+            },
+        ));
+    }
+    app.confirm_with(
+        dialog,
         Action::RemoveWorktree {
             path: row.path.clone(),
             force: dirty,
+            suggested,
+            delete_branch: false,
         },
+        extras,
     );
     Vec::new()
 }
 
-pub(crate) fn execute_remove(app: &mut App, path: String, force: bool) -> Vec<Effect> {
+pub(crate) fn execute_remove(
+    app: &mut App,
+    path: String,
+    force: bool,
+    suggested: bool,
+    delete_branch: bool,
+) -> Vec<Effect> {
     app.info(format!("removing worktree {path}…"));
     vec![Effect::PruneWorktrees {
         dry_run: false,
         force,
+        suggested,
+        delete_branch,
         only: Some(vec![path]),
+    }]
+}
+
+pub(crate) fn execute_prune_idle(app: &mut App, paths: Vec<String>) -> Vec<Effect> {
+    app.info("removing the idle worktrees…");
+    vec![Effect::PruneWorktrees {
+        dry_run: false,
+        force: false,
+        suggested: false,
+        delete_branch: false,
+        only: Some(paths),
+    }]
+}
+
+pub(crate) fn execute_prune_suggested(
+    app: &mut App,
+    paths: Vec<String>,
+    delete_branch: bool,
+) -> Vec<Effect> {
+    app.info("removing the suggested worktrees…");
+    vec![Effect::PruneWorktrees {
+        dry_run: false,
+        force: false,
+        suggested: true,
+        delete_branch,
+        only: Some(paths),
     }]
 }
 
@@ -236,6 +312,18 @@ fn inspect_selected(app: &mut App) {
         format!("state    {dirty}"),
         format!("agents   {agents}"),
     ];
+    match (row.suggestion.as_deref(), row.suggestion_reason.as_deref()) {
+        (Some("removable"), Some(reason)) => {
+            lines.push(format!("status   ✓ removable ({reason})"));
+        }
+        (Some("probably_done"), Some(reason)) => {
+            lines.push(format!("status   ~ probably done ({reason})"));
+        }
+        (_, Some(reason)) => {
+            lines.push(format!("status   keep ({reason})"));
+        }
+        _ => {}
+    }
     let removable = row.kind != "main" && is_idle(&row);
     if !removable {
         lines.push(String::new());
@@ -349,6 +437,7 @@ fn launch(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect> {
 pub fn on_pruned(
     app: &mut App,
     dry_run: bool,
+    suggested: bool,
     result: Result<PruneReportDto, vett_api::ErrorBody>,
 ) -> Vec<Effect> {
     let report = match result {
@@ -363,17 +452,33 @@ pub fn on_pruned(
     };
     if dry_run {
         if report.removed.is_empty() {
+            let what = if suggested {
+                "suggested worktree"
+            } else {
+                "idle worktree"
+            };
             app.info(format!(
-                "no idle worktree to remove ({} kept)",
+                "no {what} to remove ({} kept)",
                 report.skipped.len()
             ));
             return Vec::new();
         }
-        let mut lines: Vec<String> = report
-            .removed
-            .iter()
-            .map(|p| format!("remove  {p}"))
-            .collect();
+        let mut lines: Vec<String> = if report.items.is_empty() {
+            report
+                .removed
+                .iter()
+                .map(|p| format!("remove  {p}"))
+                .collect()
+        } else {
+            report
+                .items
+                .iter()
+                .map(|item| match &item.reason {
+                    Some(r) => format!("remove  {} ({r})", item.path),
+                    None => format!("remove  {}", item.path),
+                })
+                .collect()
+        };
         lines.extend(
             report
                 .skipped
@@ -381,23 +486,59 @@ pub fn on_pruned(
                 .map(|s| format!("keep    {} ({})", s.path, s.reason)),
         );
         lines.push(String::new());
-        lines.push("Branches are kept.".to_string());
-        app.confirm(
-            ConfirmDialog::new(
-                format!("Remove {} idle worktree(s)?", report.removed.len()),
+        if suggested {
+            lines.push("Linked tasks move to done.".to_string());
+            let mut dialog = ConfirmDialog::new(
+                format!("Remove {} suggested worktree(s)?", report.removed.len()),
                 lines,
             )
-            .with_key('y', "remove"),
-            Action::PruneWorktrees(report.removed.clone()),
-        );
+            .with_key('y', "remove (keep branches)");
+            let mut extras = Vec::new();
+            if report.items.iter().any(|i| i.branch.is_some()) {
+                dialog = dialog.with_extra('b', "remove + delete branches");
+                extras.push((
+                    'b',
+                    Action::PruneSuggested {
+                        paths: report.removed.clone(),
+                        delete_branch: true,
+                    },
+                ));
+            }
+            app.confirm_with(
+                dialog,
+                Action::PruneSuggested {
+                    paths: report.removed.clone(),
+                    delete_branch: false,
+                },
+                extras,
+            );
+        } else {
+            lines.push("Branches are kept.".to_string());
+            app.confirm(
+                ConfirmDialog::new(
+                    format!("Remove {} idle worktree(s)?", report.removed.len()),
+                    lines,
+                )
+                .with_key('y', "remove"),
+                Action::PruneWorktrees(report.removed.clone()),
+            );
+        }
         return Vec::new();
     }
-    let text = format!(
+    let mut text = format!(
         "removed {}, kept {}, failed {}",
         report.removed.len(),
         report.skipped.len(),
         report.failed.len()
     );
+    if !report.branches_deleted.is_empty() {
+        use std::fmt::Write as _;
+        let _ = write!(
+            text,
+            ", deleted {} branch(es)",
+            report.branches_deleted.len()
+        );
+    }
     if let Some(f) = report.failed.first() {
         app.error(format!("{text}: {}: {}", f.path, f.error.message));
     } else {
@@ -429,6 +570,20 @@ pub fn on_loaded(app: &mut App) {
         }
         None if app.data.worktrees.is_some() => app.worktrees.scan_warned = false,
         _ => {}
+    }
+    if app.view == crate::app::ViewId::Worktrees && app.status.is_none() {
+        let removable = visible(app)
+            .iter()
+            .filter(|r| r.suggestion.as_deref() == Some("removable"))
+            .count();
+        if removable > 0 {
+            let noun = if removable == 1 {
+                "worktree"
+            } else {
+                "worktrees"
+            };
+            app.info(format!("{removable} {noun} can be removed (S to remove)"));
+        }
     }
 }
 
@@ -512,6 +667,13 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                 _ if r.missing => format!("{} (gone)", r.kind),
                 _ => r.kind.clone(),
             };
+            let status = match (r.suggestion.as_deref(), r.suggestion_reason.as_deref()) {
+                (Some("removable"), Some(reason)) => Cell::from(format!("✓ {reason}")).green(),
+                (Some("removable"), None) => Cell::from("✓ removable").green(),
+                (Some("probably_done"), Some(reason)) => Cell::from(format!("~ {reason}")).yellow(),
+                (Some("probably_done"), None) => Cell::from("~ probably done").yellow(),
+                _ => Cell::from(""),
+            };
             TableRow::new(
                 r.path.clone(),
                 [
@@ -526,11 +688,16 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                     },
                     size_cell(app, r),
                     agents_cell(r.agents.as_deref(), app.wall),
+                    status,
                 ],
             )
             .checkable(false)
         })
         .collect();
+    let removable_count = rows
+        .iter()
+        .filter(|r| r.suggestion.as_deref() == Some("removable"))
+        .count();
     let count = if rows.len() != total || filter.is_active() {
         format!("{}/{total}", rows.len())
     } else {
@@ -540,6 +707,10 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     if app.worktrees.idle_only {
         title.push_str(" idle only");
     }
+    if removable_count > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(title, " · {removable_count} removable");
+    }
     if all.is_some_and(|m| !m.warnings.is_empty()) {
         title.push_str(" ⚠ some projects failed");
     }
@@ -547,16 +718,17 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     SelectableTable::new(
         title,
         &[
-            "project", "path", "branch", "kind", "dirty", "size", "agents",
+            "project", "path", "branch", "kind", "dirty", "size", "agents", "status",
         ],
         vec![
             Constraint::Fill(1),
-            Constraint::Fill(4),
+            Constraint::Fill(3),
             Constraint::Fill(2),
             Constraint::Length(11),
             Constraint::Length(5),
             Constraint::Length(10),
             Constraint::Length(16),
+            Constraint::Fill(2),
         ],
         table_rows,
     )
@@ -772,6 +944,8 @@ mod tests {
             [Effect::PruneWorktrees {
                 dry_run: true,
                 force: false,
+                suggested: false,
+                delete_branch: false,
                 only: None
             }]
         );
@@ -781,12 +955,13 @@ mod tests {
                 path: "/wt/dirty".into(),
                 reason: "local changes".into(),
             }],
-            failed: vec![],
+            ..Default::default()
         };
         update(
             &mut app,
             Msg::WorktreesPruned {
                 dry_run: true,
+                suggested: false,
                 result: Ok(report.clone()),
             },
         );
@@ -803,6 +978,8 @@ mod tests {
             [Effect::PruneWorktrees {
                 dry_run: false,
                 force: false,
+                suggested: false,
+                delete_branch: false,
                 only: Some(vec!["/wt/docs".into(), "/wt/scratch".into()])
             }]
         );
@@ -810,6 +987,7 @@ mod tests {
             &mut app,
             Msg::WorktreesPruned {
                 dry_run: false,
+                suggested: false,
                 result: Ok(report),
             },
         );
@@ -827,6 +1005,7 @@ mod tests {
             &mut app,
             Msg::WorktreesPruned {
                 dry_run: true,
+                suggested: false,
                 result: Ok(vett_api::PruneReportDto::default()),
             },
         );
@@ -884,6 +1063,8 @@ mod tests {
             [Effect::PruneWorktrees {
                 dry_run: false,
                 force: false,
+                suggested: false,
+                delete_branch: false,
                 only: Some(vec!["/wt/docs".into()])
             }]
         );
@@ -919,5 +1100,75 @@ mod tests {
         update(&mut app, key('x'));
         let screen = render(&app, 120, 30);
         assert!(screen.contains("Remove idle worktree?"), "{screen}");
+    }
+
+    #[test]
+    fn highlights_suggested_worktrees_and_s_removes_with_branch_option() {
+        let mut app = app();
+        update(&mut app, key('7'));
+        let mut map = worktree_map();
+        map.items[2].suggestion = Some("removable".into());
+        map.items[2].suggestion_reason = Some("merged into main".into());
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "1 worktree can be removed (S to remove)"
+        );
+        let screen = render(&app, 170, 12);
+        assert!(screen.contains("1 removable"), "{screen}");
+        assert!(screen.contains("merged into main"), "{screen}");
+
+        let fx = update(&mut app, key('S'));
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: true,
+                force: false,
+                suggested: true,
+                delete_branch: false,
+                only: None,
+            }]
+        );
+        let preview = vett_api::PruneReportDto {
+            removed: vec!["/wt/docs".into()],
+            items: vec![vett_api::PrunedItemDto {
+                path: "/wt/docs".into(),
+                branch: Some("vett/docs".into()),
+                task: Some("docs".into()),
+                reason: Some("merged into main".into()),
+            }],
+            skipped: vec![vett_api::SkippedDto {
+                path: "/wt/scratch".into(),
+                reason: "not merged".into(),
+            }],
+            ..Default::default()
+        };
+        update(
+            &mut app,
+            Msg::WorktreesPruned {
+                dry_run: true,
+                suggested: true,
+                result: Ok(preview),
+            },
+        );
+        let screen = render(&app, 120, 30);
+        assert!(
+            screen.contains("Remove 1 suggested worktree(s)?"),
+            "{screen}"
+        );
+        assert!(screen.contains("remove + delete branches"), "{screen}");
+
+        let fx = update(&mut app, key('b'));
+        assert_eq!(
+            fx,
+            [Effect::PruneWorktrees {
+                dry_run: false,
+                force: false,
+                suggested: true,
+                delete_branch: true,
+                only: Some(vec!["/wt/docs".into()]),
+            }]
+        );
     }
 }

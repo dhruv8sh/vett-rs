@@ -84,7 +84,16 @@ pub async fn prune(
         .map(|o| o.into_iter().map(std::path::PathBuf::from).collect());
     let report = s
         .worktrees
-        .prune(scope, req.force, req.dry_run, only.as_deref())
+        .prune_with(
+            scope,
+            vett_core::services::worktrees::PruneOpts {
+                force: req.force,
+                dry_run: req.dry_run,
+                suggested: req.suggested,
+                delete_branch: req.delete_branch,
+                only: only.as_deref(),
+            },
+        )
         .await?;
     Ok(Json(convert::prune_report(report)))
 }

@@ -3,22 +3,29 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 
+use serde_json::json;
+
 use crate::Timestamp;
 use crate::agent::AgentProcess;
 use crate::error::{CoreResult, PortError};
+use crate::event::{EventKind, NewEvent};
+use crate::forge::{CachedPr, ItemState};
 use crate::ids::ProjectId;
-use crate::ports::{Disk, Processes, Store, TaskStore, Vcs};
+use crate::ports::{Clock, Disk, Processes, Store, TaskStore, Vcs};
 use crate::project::RepoSlug;
 use crate::services::disk::{self, Sizes};
+use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 use crate::services::settings::SettingsService;
-use crate::task::Task;
-use crate::vcs::WorktreeEntry;
+use crate::task::{Task, TaskStatus};
+use crate::vcs::{WorktreeEntry, WorktreeGitStatus};
 
 /// Setting: remove worktrees of done or abandoned tasks after this many days (0: never).
 pub const GC_REMOVE_AFTER_DAYS: &str = "worktree.gc.remove_after_days";
 /// Setting: delete the build output of idle task worktrees after this many days (0: never).
 pub const GC_CLEAN_BUILD_AFTER_DAYS: &str = "worktree.gc.clean_build_after_days";
+/// Setting: automatically remove clean, pushed, idle worktrees whose branch or PR is merged.
+pub const AUTO_REMOVE_MERGED: &str = "worktree.auto_remove_merged";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeView {
@@ -40,9 +47,44 @@ pub enum WorktreeKind {
     Other,
 }
 
+/// Offline removal suggestion for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalSuggestion {
+    /// Clean, up to date, merged/done, and idle: safe to remove.
+    Removable { reason: String, pr: Option<u64> },
+    /// Closed unmerged PR or abandoned task (listed separately; not removed by `--suggested`).
+    ProbablyDone { reason: String, pr: Option<u64> },
+}
+
+impl RemovalSuggestion {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Removable { .. } => "removable",
+            Self::ProbablyDone { .. } => "probably_done",
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Removable { reason, .. } | Self::ProbablyDone { reason, .. } => reason,
+        }
+    }
+
+    pub fn pr(&self) -> Option<u64> {
+        match self {
+            Self::Removable { pr, .. } | Self::ProbablyDone { pr, .. } => *pr,
+        }
+    }
+
+    pub fn is_removable(&self) -> bool {
+        matches!(self, Self::Removable { .. })
+    }
+}
+
 /// A worktree of a registered project with its state and the sessions running in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeRow {
+    pub project_id: ProjectId,
     pub project: String,
     pub repo: Option<RepoSlug>,
     pub entry: WorktreeEntry,
@@ -53,6 +95,12 @@ pub struct WorktreeRow {
     pub missing: bool,
     /// `None` when the process scan failed.
     pub agents: Option<Vec<AgentProcess>>,
+    /// Offline git status (unpushed commits and whether merged into default branch).
+    pub git_status: Option<WorktreeGitStatus>,
+    /// Removal suggestion (`Removable` or `ProbablyDone`).
+    pub suggestion: Option<RemovalSuggestion>,
+    /// Why the worktree is not suggested as `Removable`.
+    pub keep_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,11 +110,36 @@ pub struct WorktreeMap {
     pub agents_error: Option<PortError>,
 }
 
+/// Options for [`WorktreeService::prune_with`].
+#[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PruneOpts<'a> {
+    pub force: bool,
+    pub dry_run: bool,
+    /// Only remove worktrees suggested as `Removable`.
+    pub suggested: bool,
+    /// Also delete the local branch of each removed worktree.
+    pub delete_branch: bool,
+    pub only: Option<&'a [PathBuf]>,
+}
+
+/// Details of one removed (or dry-run would-remove) worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedWorktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub task: Option<String>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PruneReport {
     pub removed: Vec<PathBuf>,
     pub skipped: Vec<(PathBuf, String)>,
     pub failed: Vec<(PathBuf, PortError)>,
+    pub items: Vec<PrunedWorktree>,
+    pub branches_deleted: Vec<String>,
+    pub tasks_done: Vec<String>,
 }
 
 /// A project's cleanup policy; 0 turns a rule off.
@@ -144,6 +217,8 @@ pub struct WorktreeService {
     vcs: Arc<dyn Vcs>,
     processes: Arc<dyn Processes>,
     disk: Arc<dyn Disk>,
+    clock: Option<Arc<dyn Clock>>,
+    events: Option<Arc<EventLog>>,
     managed_root: PathBuf,
     review_root: PathBuf,
 }
@@ -185,6 +260,8 @@ impl WorktreeService {
             vcs,
             processes,
             disk: Arc::new(disk::InlineDisk),
+            clock: None,
+            events: None,
             managed_root,
             review_root,
         }
@@ -194,6 +271,14 @@ impl WorktreeService {
     #[must_use]
     pub fn with_disk(mut self, disk: Arc<dyn Disk>) -> Self {
         self.disk = disk;
+        self
+    }
+
+    /// Emits `worktree.removed` / `task.updated` events and uses `clock` for task timestamps.
+    #[must_use]
+    pub fn with_events(mut self, clock: Arc<dyn Clock>, events: Arc<EventLog>) -> Self {
+        self.clock = Some(clock);
+        self.events = Some(events);
         self
     }
 
@@ -250,7 +335,26 @@ impl WorktreeService {
         dry_run: bool,
         only: Option<&[PathBuf]>,
     ) -> CoreResult<PruneReport> {
-        let only: Option<Vec<PathBuf>> = only.map(|o| o.iter().map(|p| canonical(p)).collect());
+        self.prune_with(
+            scope,
+            PruneOpts {
+                force,
+                dry_run,
+                suggested: false,
+                delete_branch: false,
+                only,
+            },
+        )
+        .await
+    }
+
+    /// Removes worktrees according to `opts`. When `opts.suggested` is true, only clean,
+    /// up-to-date, merged/done, idle worktrees are removed (or listed with `dry_run`),
+    /// optionally deleting their local branch (`opts.delete_branch`) and moving any linked
+    /// task to `done`.
+    pub async fn prune_with(&self, scope: Scope, opts: PruneOpts<'_>) -> CoreResult<PruneReport> {
+        let only: Option<Vec<PathBuf>> =
+            opts.only.map(|o| o.iter().map(|p| canonical(p)).collect());
         let scan = self.scan(scope).await?;
         let paths: Vec<PathBuf> = scan
             .rows
@@ -260,7 +364,6 @@ impl WorktreeService {
             .collect();
         let mut report = PruneReport::default();
         for (i, row) in scan.rows.items.iter().enumerate() {
-            let path = row.entry.path.clone();
             if row.kind == WorktreeKind::Main {
                 continue;
             }
@@ -269,43 +372,278 @@ impl WorktreeService {
             {
                 continue;
             }
-            match &row.agents {
-                None => {
-                    report.skipped.push((path, "agent scan failed".to_string()));
-                    continue;
-                }
-                Some(agents) if agents.iter().any(AgentProcess::is_active_agent) => continue,
-                Some(_) => {}
-            }
-            if row.dirty == Some(true) && !force {
-                report.skipped.push((path, "local changes".to_string()));
-                continue;
-            }
-            if dry_run {
-                report.removed.push(path);
-                continue;
-            }
-            // Just before removing: a session may have started since the scan.
-            let Ok(agents) = self.processes.agents().await else {
-                report.skipped.push((path, "agent scan failed".to_string()));
-                continue;
-            };
-            let busy = agents
-                .iter()
-                .filter(|a| a.is_active_agent())
-                .any(|a| owner(&paths, &canonical(&a.cwd)) == Some(i));
-            if busy {
-                report.skipped.push((path, "agent running".to_string()));
-                continue;
-            }
-            // A missing directory has nothing to lose; a dirty one was allowed by `force`.
-            let force = force || row.missing;
-            match self.remove(&scan.roots[i], &path, force).await {
-                Ok(()) => report.removed.push(path),
-                Err(e) => report.failed.push((path, e)),
+            if opts.suggested {
+                self.prune_suggested_one(&scan, &paths, i, row, &opts, &mut report)
+                    .await?;
+            } else {
+                self.prune_idle_one(&scan, &paths, i, row, &opts, &mut report)
+                    .await;
             }
         }
         Ok(report)
+    }
+
+    async fn prune_suggested_one(
+        &self,
+        scan: &Scan,
+        paths: &[PathBuf],
+        i: usize,
+        row: &WorktreeRow,
+        opts: &PruneOpts<'_>,
+        report: &mut PruneReport,
+    ) -> CoreResult<()> {
+        let path = row.entry.path.clone();
+        let Some(RemovalSuggestion::Removable { reason, pr: _ }) = &row.suggestion else {
+            report.skipped.push((
+                path,
+                row.keep_reason
+                    .clone()
+                    .unwrap_or_else(|| "not removable".to_string()),
+            ));
+            return Ok(());
+        };
+        if opts.dry_run {
+            report.removed.push(path.clone());
+            report.items.push(PrunedWorktree {
+                path,
+                branch: row.entry.branch.clone(),
+                task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
+                reason: Some(reason.clone()),
+            });
+            return Ok(());
+        }
+        if let Err(why) = self.still_idle(paths, i).await {
+            report.skipped.push((path, why));
+            return Ok(());
+        }
+        let Ok(dirty) = self.vcs.is_dirty(&path).await else {
+            report
+                .skipped
+                .push((path, "cannot check for local changes".to_string()));
+            return Ok(());
+        };
+        if dirty {
+            report.skipped.push((path, "local changes".to_string()));
+            return Ok(());
+        }
+        let since = scan.tasks[i].as_ref().map(|t| t.created_at);
+        let Ok(fresh_git) = self
+            .vcs
+            .worktree_git_status(&scan.roots[i], &path, &scan.default_branches[i], since)
+            .await
+        else {
+            report
+                .skipped
+                .push((path, "cannot check git status".to_string()));
+            return Ok(());
+        };
+        let (fresh_sug, fresh_keep) = evaluate_row(
+            row.missing,
+            &row.kind,
+            &row.entry,
+            Some(false),
+            Some(&[]),
+            Some(&fresh_git),
+            &scan.default_branches[i],
+            scan.tasks[i].as_ref(),
+            scan.prs[i].as_ref(),
+        );
+        let Some(RemovalSuggestion::Removable { reason, pr }) = fresh_sug else {
+            report
+                .skipped
+                .push((path, fresh_keep.unwrap_or_else(|| reason.clone())));
+            return Ok(());
+        };
+        if let Err(e) = self.remove(&scan.roots[i], &path, false).await {
+            report.failed.push((path, e));
+            return Ok(());
+        }
+        self.emit_worktree_removed(
+            scan.projects[i],
+            scan.tasks[i].as_ref().map(|t| t.id),
+            &path,
+        )
+        .await;
+        report.removed.push(path.clone());
+        report.items.push(PrunedWorktree {
+            path: path.clone(),
+            branch: row.entry.branch.clone(),
+            task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
+            reason: Some(reason),
+        });
+        if opts.delete_branch
+            && let Some(branch) = &row.entry.branch
+            && branch != &scan.default_branches[i]
+            && !branch_checked_out_elsewhere(scan, i, branch)
+        {
+            match self.vcs.delete_branch(&scan.roots[i], branch).await {
+                Ok(()) => report.branches_deleted.push(branch.clone()),
+                Err(e) => report.failed.push((path.clone(), e)),
+            }
+        }
+        if let Some(task) = &scan.tasks[i]
+            && let Some(done) = self.settle_task_done(task, pr).await?
+        {
+            report.tasks_done.push(done.slug);
+        }
+        Ok(())
+    }
+
+    async fn prune_idle_one(
+        &self,
+        scan: &Scan,
+        paths: &[PathBuf],
+        i: usize,
+        row: &WorktreeRow,
+        opts: &PruneOpts<'_>,
+        report: &mut PruneReport,
+    ) {
+        let path = row.entry.path.clone();
+        match &row.agents {
+            None => {
+                report.skipped.push((path, "agent scan failed".to_string()));
+                return;
+            }
+            Some(agents) if agents.iter().any(AgentProcess::is_active_agent) => return,
+            Some(_) => {}
+        }
+        if row.dirty == Some(true) && !opts.force {
+            report.skipped.push((path, "local changes".to_string()));
+            return;
+        }
+        if opts.dry_run {
+            report.removed.push(path.clone());
+            report.items.push(PrunedWorktree {
+                path,
+                branch: row.entry.branch.clone(),
+                task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
+                reason: None,
+            });
+            return;
+        }
+        if let Err(why) = self.still_idle(paths, i).await {
+            report.skipped.push((path, why));
+            return;
+        }
+        // A missing directory has nothing to lose; a dirty one was allowed by `force`.
+        let force = opts.force || row.missing;
+        match self.remove(&scan.roots[i], &path, force).await {
+            Ok(()) => {
+                self.emit_worktree_removed(
+                    scan.projects[i],
+                    scan.tasks[i].as_ref().map(|t| t.id),
+                    &path,
+                )
+                .await;
+                report.removed.push(path.clone());
+                report.items.push(PrunedWorktree {
+                    path,
+                    branch: row.entry.branch.clone(),
+                    task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
+                    reason: None,
+                });
+            }
+            Err(e) => report.failed.push((path, e)),
+        }
+    }
+
+    /// Removes suggested (`Removable`) worktrees for projects where `worktree.auto_remove_merged`
+    /// is enabled. Branches are kept; linked tasks move to `done`.
+    pub async fn auto_remove_merged(&self, settings: &SettingsService) -> CoreResult<PruneReport> {
+        let scan = self.scan(Scope::All).await?;
+        let mut eligible = Vec::new();
+        let mut cache: Vec<(ProjectId, bool)> = Vec::new();
+        for (i, row) in scan.rows.items.iter().enumerate() {
+            if !row
+                .suggestion
+                .as_ref()
+                .is_some_and(RemovalSuggestion::is_removable)
+            {
+                continue;
+            }
+            let pid = scan.projects[i];
+            let enabled = if let Some((_, v)) = cache.iter().find(|(id, _)| *id == pid) {
+                *v
+            } else {
+                let v = settings
+                    .flag(Some(pid), AUTO_REMOVE_MERGED)
+                    .await
+                    .unwrap_or(false);
+                cache.push((pid, v));
+                v
+            };
+            if enabled {
+                eligible.push(row.entry.path.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(PruneReport::default());
+        }
+        self.prune_with(
+            Scope::All,
+            PruneOpts {
+                force: false,
+                dry_run: false,
+                suggested: true,
+                delete_branch: false,
+                only: Some(&eligible),
+            },
+        )
+        .await
+    }
+
+    async fn emit_worktree_removed(
+        &self,
+        project: ProjectId,
+        task: Option<crate::ids::TaskId>,
+        path: &Path,
+    ) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let mut payload = json!({ "path": path });
+        if let Some(id) = task {
+            payload["task"] = json!(id);
+        }
+        let _ = events
+            .emit(NewEvent {
+                kind: EventKind::WorktreeRemoved,
+                project: Some(project),
+                payload,
+            })
+            .await;
+    }
+
+    async fn settle_task_done(&self, task: &Task, pr: Option<u64>) -> CoreResult<Option<Task>> {
+        let Some(mut latest) = self.tasks.get_task(task.id).await? else {
+            return Ok(None);
+        };
+        if !latest.status.can_move_to(TaskStatus::Done) {
+            return Ok(None);
+        }
+        let from = latest.status;
+        let now = self.clock.as_ref().map_or_else(Timestamp::now, |c| c.now());
+        latest.move_to(TaskStatus::Done, now)?;
+        if let Some(n) = pr {
+            latest.pr_number = Some(n);
+        }
+        if !self.tasks.update_task(&latest).await? {
+            return Ok(None);
+        }
+        if let Some(events) = &self.events {
+            let mut payload = json!({ "task": latest.id, "from": from, "to": TaskStatus::Done });
+            if let Some(n) = pr {
+                payload["pr"] = json!(n);
+            }
+            events
+                .emit(NewEvent {
+                    kind: EventKind::TaskUpdated,
+                    project: Some(latest.project),
+                    payload,
+                })
+                .await?;
+        }
+        Ok(Some(latest))
     }
 
     /// Removes the worktree and its parent directory under the managed root when left empty.
@@ -565,56 +903,119 @@ impl WorktreeService {
     async fn scan(&self, scope: Scope) -> CoreResult<Scan> {
         let projects = scope_projects(&*self.store, scope).await?;
         let results = join_all(projects.iter().map(|p| self.vcs.list_worktrees(&p.root))).await;
-        let mut rows = Vec::new();
-        let mut roots = Vec::new();
-        let mut owners = Vec::new();
-        let mut row_tasks = Vec::new();
-        let mut warnings = Vec::new();
+        let mut raw = RawScan::default();
         for (project, result) in projects.iter().zip(results) {
-            let entries = match result {
-                Ok(entries) => entries,
-                Err(error) => {
-                    warnings.push(RepoWarning {
-                        repo: project
-                            .repo
-                            .clone()
-                            .unwrap_or_else(|| RepoSlug::local(&project.name)),
-                        error,
-                        board: false,
-                    });
-                    continue;
-                }
-            };
-            let tasks = self.tasks.list_tasks(Some(project.id)).await?;
-            for entry in entries.into_iter().filter(|e| !e.bare) {
-                let task = tasks.iter().find(|t| t.worktree == entry.path);
-                let kind = if entry.path == project.root {
-                    WorktreeKind::Main
-                } else if let Some(t) = task {
-                    WorktreeKind::Task(t.slug.clone())
-                } else if entry.path.starts_with(&self.review_root) {
-                    WorktreeKind::Review
-                } else {
-                    WorktreeKind::Other
-                };
-                roots.push(project.root.clone());
-                owners.push(project.id);
-                row_tasks.push(if kind == WorktreeKind::Main {
-                    None
-                } else {
-                    task.cloned()
-                });
-                rows.push(WorktreeRow {
-                    project: project.name.clone(),
-                    repo: project.repo.clone(),
-                    missing: !entry.path.exists(),
-                    entry,
-                    kind,
-                    dirty: None,
-                    agents: None,
-                });
-            }
+            self.collect_project_rows(project, result, &mut raw).await?;
         }
+        self.populate_row_states(
+            &mut raw.rows,
+            &raw.roots,
+            &raw.default_branches,
+            &raw.tasks,
+            &raw.prs,
+        )
+        .await;
+        let agents_error = self.attach_agents(&mut raw.rows).await;
+        for (i, row) in raw.rows.iter_mut().enumerate() {
+            let (suggestion, keep_reason) = evaluate_row(
+                row.missing,
+                &row.kind,
+                &row.entry,
+                row.dirty,
+                row.agents.as_deref(),
+                row.git_status.as_ref(),
+                &raw.default_branches[i],
+                raw.tasks[i].as_ref(),
+                raw.prs[i].as_ref(),
+            );
+            row.suggestion = suggestion;
+            row.keep_reason = keep_reason;
+        }
+        let listing = Listing {
+            items: raw.rows,
+            warnings: raw.warnings,
+        }
+        .fail_if_all_failed(projects.len())?;
+        Ok(Scan {
+            rows: listing,
+            roots: raw.roots,
+            projects: raw.owners,
+            default_branches: raw.default_branches,
+            tasks: raw.tasks,
+            prs: raw.prs,
+            agents_error,
+        })
+    }
+
+    async fn collect_project_rows(
+        &self,
+        project: &crate::project::Project,
+        result: Result<Vec<WorktreeEntry>, PortError>,
+        raw: &mut RawScan,
+    ) -> CoreResult<()> {
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(error) => {
+                raw.warnings.push(RepoWarning {
+                    repo: project
+                        .repo
+                        .clone()
+                        .unwrap_or_else(|| RepoSlug::local(&project.name)),
+                    error,
+                    board: false,
+                });
+                return Ok(());
+            }
+        };
+        let tasks = self.tasks.list_tasks(Some(project.id)).await?;
+        let cached_prs = self.tasks.list_cached_prs(Some(project.id)).await?;
+        for entry in entries.into_iter().filter(|e| !e.bare) {
+            let task = tasks.iter().find(|t| t.worktree == entry.path);
+            let kind = if entry.path == project.root {
+                WorktreeKind::Main
+            } else if let Some(t) = task {
+                WorktreeKind::Task(t.slug.clone())
+            } else if entry.path.starts_with(&self.review_root) {
+                WorktreeKind::Review
+            } else {
+                WorktreeKind::Other
+            };
+            let pr = find_cached_pr(&cached_prs, task, entry.branch.as_deref());
+            raw.roots.push(project.root.clone());
+            raw.owners.push(project.id);
+            raw.default_branches.push(project.default_branch.clone());
+            raw.tasks.push(if kind == WorktreeKind::Main {
+                None
+            } else {
+                task.cloned()
+            });
+            raw.prs
+                .push(if kind == WorktreeKind::Main { None } else { pr });
+            raw.rows.push(WorktreeRow {
+                project_id: project.id,
+                project: project.name.clone(),
+                repo: project.repo.clone(),
+                missing: !entry.path.exists(),
+                entry,
+                kind,
+                dirty: None,
+                agents: None,
+                git_status: None,
+                suggestion: None,
+                keep_reason: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn populate_row_states(
+        &self,
+        rows: &mut [WorktreeRow],
+        roots: &[PathBuf],
+        default_branches: &[String],
+        row_tasks: &[Option<Task>],
+        _row_prs: &[Option<CachedPr>],
+    ) {
         let dirty = join_all(rows.iter().map(|r| async {
             if r.missing {
                 None
@@ -626,10 +1027,36 @@ impl WorktreeService {
         for (row, dirty) in rows.iter_mut().zip(dirty) {
             row.dirty = dirty;
         }
-        let agents_error = match self.processes.agents().await {
+        let git_statuses = join_all(rows.iter().enumerate().map(|(i, r)| {
+            let root = &roots[i];
+            let default_branch = &default_branches[i];
+            let since = row_tasks[i].as_ref().map(|t| t.created_at);
+            async move {
+                if r.missing
+                    || r.kind == WorktreeKind::Main
+                    || r.kind == WorktreeKind::Review
+                    || r.entry.detached
+                {
+                    None
+                } else {
+                    self.vcs
+                        .worktree_git_status(root, &r.entry.path, default_branch, since)
+                        .await
+                        .ok()
+                }
+            }
+        }))
+        .await;
+        for (row, gs) in rows.iter_mut().zip(git_statuses) {
+            row.git_status = gs;
+        }
+    }
+
+    async fn attach_agents(&self, rows: &mut [WorktreeRow]) -> Option<PortError> {
+        match self.processes.agents().await {
             Ok(agents) => {
                 let paths: Vec<PathBuf> = rows.iter().map(|r| canonical(&r.entry.path)).collect();
-                for row in &mut rows {
+                for row in rows.iter_mut() {
                     row.agents = Some(Vec::new());
                 }
                 for agent in agents {
@@ -642,20 +1069,167 @@ impl WorktreeService {
                 None
             }
             Err(e) => Some(e),
-        };
-        let listing = Listing {
-            items: rows,
-            warnings,
         }
-        .fail_if_all_failed(projects.len())?;
-        Ok(Scan {
-            rows: listing,
-            roots,
-            projects: owners,
-            tasks: row_tasks,
-            agents_error,
-        })
     }
+}
+
+fn find_cached_pr(prs: &[CachedPr], task: Option<&Task>, branch: Option<&str>) -> Option<CachedPr> {
+    if let Some(number) = task.and_then(|t| t.pr_number)
+        && let Some(pr) = prs.iter().find(|p| p.number == number)
+    {
+        return Some(pr.clone());
+    }
+    let branch = branch?;
+    prs.iter().find(|p| p.head_ref == branch).cloned()
+}
+
+fn branch_checked_out_elsewhere(scan: &Scan, idx: usize, branch: &str) -> bool {
+    let pid = scan.projects[idx];
+    scan.rows.items.iter().enumerate().any(|(j, other)| {
+        j != idx && scan.projects[j] == pid && other.entry.branch.as_deref() == Some(branch)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_row(
+    missing: bool,
+    kind: &WorktreeKind,
+    entry: &WorktreeEntry,
+    dirty: Option<bool>,
+    agents: Option<&[AgentProcess]>,
+    git_status: Option<&WorktreeGitStatus>,
+    default_branch: &str,
+    task: Option<&Task>,
+    cached_pr: Option<&CachedPr>,
+) -> (Option<RemovalSuggestion>, Option<String>) {
+    if *kind == WorktreeKind::Main {
+        return (None, Some("main checkout".to_string()));
+    }
+    if missing {
+        return (None, Some("directory missing".to_string()));
+    }
+    if *kind == WorktreeKind::Review {
+        return (None, Some("review checkout".to_string()));
+    }
+    if entry.detached {
+        return (None, Some("detached HEAD".to_string()));
+    }
+    if entry.branch.as_deref() == Some(default_branch) {
+        return (None, Some(format!("on default branch {default_branch}")));
+    }
+    match agents {
+        None => return (None, Some("agent scan failed".to_string())),
+        Some(list) if list.iter().any(AgentProcess::is_active_agent) => {
+            return (None, Some("agent running".to_string()));
+        }
+        Some(_) => {}
+    }
+    match dirty {
+        None => return (None, Some("cannot check for local changes".to_string())),
+        Some(true) => return (None, Some("local changes".to_string())),
+        Some(false) => {}
+    }
+    let Some(gs) = git_status else {
+        return (None, Some("cannot check git status".to_string()));
+    };
+    if gs.has_remotes && gs.unpushed > 0 && !gs.merged_into_default {
+        return (None, Some(format!("{} unpushed commit(s)", gs.unpushed)));
+    }
+    if !gs.has_remotes && !gs.merged_into_default {
+        if let Some(t) = task
+            && t.status == TaskStatus::Abandoned
+        {
+            let reason = "task abandoned".to_string();
+            return (
+                Some(RemovalSuggestion::ProbablyDone {
+                    reason: reason.clone(),
+                    pr: t.pr_number,
+                }),
+                Some(reason),
+            );
+        }
+        return (None, Some(format!("not merged into {default_branch}")));
+    }
+
+    evaluate_merged_or_done(gs, default_branch, task, cached_pr)
+}
+
+fn evaluate_merged_or_done(
+    gs: &WorktreeGitStatus,
+    default_branch: &str,
+    task: Option<&Task>,
+    cached_pr: Option<&CachedPr>,
+) -> (Option<RemovalSuggestion>, Option<String>) {
+    let pr_num = cached_pr
+        .map(|p| p.number)
+        .or_else(|| task.and_then(|t| t.pr_number));
+    if let Some(pr) = cached_pr
+        && pr.state == ItemState::Merged
+    {
+        return (
+            Some(RemovalSuggestion::Removable {
+                reason: format!("PR #{} merged", pr.number),
+                pr: Some(pr.number),
+            }),
+            None,
+        );
+    }
+    if let Some(t) = task
+        && t.status == TaskStatus::Done
+    {
+        let reason = match pr_num {
+            Some(n) => format!("PR #{n} merged"),
+            None if gs.merged_into_default => format!("merged into {default_branch}"),
+            None => "task done".to_string(),
+        };
+        return (
+            Some(RemovalSuggestion::Removable { reason, pr: pr_num }),
+            None,
+        );
+    }
+    if gs.merged_into_default {
+        return (
+            Some(RemovalSuggestion::Removable {
+                reason: format!("merged into {default_branch}"),
+                pr: pr_num,
+            }),
+            None,
+        );
+    }
+    if let Some(pr) = cached_pr
+        && pr.state == ItemState::Closed
+    {
+        let reason = format!("PR #{} closed (not merged)", pr.number);
+        return (
+            Some(RemovalSuggestion::ProbablyDone {
+                reason: reason.clone(),
+                pr: Some(pr.number),
+            }),
+            Some(reason),
+        );
+    }
+    if let Some(t) = task
+        && t.status == TaskStatus::Abandoned
+    {
+        let reason = "task abandoned".to_string();
+        return (
+            Some(RemovalSuggestion::ProbablyDone {
+                reason: reason.clone(),
+                pr: pr_num,
+            }),
+            Some(reason),
+        );
+    }
+    if let Some(pr) = cached_pr
+        && pr.state == ItemState::Open
+    {
+        return (None, Some(format!("PR #{} open", pr.number)));
+    }
+    let keep = match task {
+        Some(t) => format!("not merged (task {})", t.status),
+        None => "not merged".to_string(),
+    };
+    (None, Some(keep))
 }
 
 /// One task worktree garbage collection looks at.
@@ -678,13 +1252,28 @@ enum GcOutcome {
     Failed(PortError),
 }
 
+#[derive(Default)]
+struct RawScan {
+    rows: Vec<WorktreeRow>,
+    roots: Vec<PathBuf>,
+    owners: Vec<ProjectId>,
+    default_branches: Vec<String>,
+    tasks: Vec<Option<Task>>,
+    prs: Vec<Option<CachedPr>>,
+    warnings: Vec<RepoWarning>,
+}
+
 struct Scan {
     rows: Listing<WorktreeRow>,
     /// The project root of each row.
     roots: Vec<PathBuf>,
     /// The project of each row.
     projects: Vec<ProjectId>,
+    /// The default branch of each row's project.
+    default_branches: Vec<String>,
     /// The task each row belongs to.
     tasks: Vec<Option<Task>>,
+    /// Locally cached PR for each row's branch/task, if any.
+    prs: Vec<Option<CachedPr>>,
     agents_error: Option<PortError>,
 }

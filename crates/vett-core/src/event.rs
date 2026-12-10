@@ -22,6 +22,9 @@ pub enum EventKind {
     WorktreeCreated,
     #[serde(rename = "worktree.removed")]
     WorktreeRemoved,
+    /// A worktree is clean, pushed/up-to-date, merged/done, and idle (ready to remove).
+    #[serde(rename = "worktree.removable")]
+    WorktreeRemovable,
     #[serde(rename = "build.queued")]
     BuildQueued,
     #[serde(rename = "build.started")]
@@ -70,7 +73,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 27] = [
+    pub const ALL: [EventKind; 28] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -79,6 +82,7 @@ impl EventKind {
         Self::TaskLaunched,
         Self::WorktreeCreated,
         Self::WorktreeRemoved,
+        Self::WorktreeRemovable,
         Self::BuildQueued,
         Self::BuildStarted,
         Self::BuildSucceeded,
@@ -110,6 +114,7 @@ impl EventKind {
             Self::TaskLaunched => "task.launched",
             Self::WorktreeCreated => "worktree.created",
             Self::WorktreeRemoved => "worktree.removed",
+            Self::WorktreeRemovable => "worktree.removable",
             Self::BuildQueued => "build.queued",
             Self::BuildStarted => "build.started",
             Self::BuildSucceeded => "build.succeeded",

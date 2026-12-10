@@ -277,6 +277,7 @@ fn worktree_service(
     ports: &Ports,
     paths: &Paths,
     managed_root: std::path::PathBuf,
+    events: &Arc<EventLog>,
 ) -> WorktreeService {
     WorktreeService::new(
         ports.store.clone(),
@@ -287,6 +288,7 @@ fn worktree_service(
         review_paths(paths).work_dir,
     )
     .with_disk(Arc::new(crate::disk::BlockingDisk))
+    .with_events(ports.clock.clone(), events.clone())
 }
 
 /// Costs are counted per local day, in the daemon's time zone.
@@ -335,7 +337,7 @@ impl AppState {
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
         let worktree_root = worktree_root(&paths);
-        let worktrees = worktree_service(&ports, &paths, worktree_root.clone());
+        let worktrees = worktree_service(&ports, &paths, worktree_root.clone(), &events);
         let tasks = TaskService::new(
             ports.store.clone(),
             ports.tasks.clone(),
@@ -668,6 +670,7 @@ impl AppState {
                     }
                     Err(e) => tracing::debug!(%e, "syncing tasks with pull requests failed"),
                 }
+                state.evaluate_worktrees().await;
                 let base = state
                     .settings
                     .int(None, vett_core::settings::GITHUB_TASK_SYNC_SECS)
@@ -705,6 +708,26 @@ impl AppState {
                 state.run_worktree_gc().await;
             }
         });
+    }
+
+    /// Re-evaluates offline worktree removal suggestions: auto-removes merged worktrees when
+    /// `worktree.auto_remove_merged` is enabled, and notifies for newly removable worktrees
+    /// when `notifications.worktree_removable` is enabled.
+    pub async fn evaluate_worktrees(&self) {
+        match self.worktrees.auto_remove_merged(&self.settings).await {
+            Ok(report) => {
+                for path in &report.removed {
+                    tracing::info!(path = %path.display(), "auto-removed merged worktree");
+                }
+                for (path, e) in &report.failed {
+                    tracing::warn!(path = %path.display(), %e, "auto-remove merged worktree failed");
+                }
+            }
+            Err(e) => tracing::debug!(%e, "auto-remove merged worktrees failed"),
+        }
+        if let Err(e) = self.notify.poll_removable_worktrees(&self.worktrees).await {
+            tracing::debug!(%e, "polling removable worktrees failed");
+        }
     }
 
     async fn run_worktree_gc(&self) {
@@ -764,6 +787,14 @@ impl AppState {
                     got = rx.recv() => match got {
                         Ok(event) => {
                             state.notify.on_event(&event).await;
+                            if event.kind == vett_core::event::EventKind::TaskUpdated
+                                && event.payload.get("to").and_then(|v| v.as_str()) == Some("done")
+                            {
+                                let eval_state = state.clone();
+                                tokio::spawn(async move {
+                                    eval_state.evaluate_worktrees().await;
+                                });
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(n, "notifications skipped lagging events");

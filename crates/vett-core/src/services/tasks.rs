@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::error::{CoreError, CoreResult, PortError};
 use crate::event::{EventKind, NewEvent};
-use crate::forge::{ItemState, ListQuery, PullRequest, StateFilter};
+use crate::forge::{CachedPr, ItemState, ListQuery, PullRequest, StateFilter};
 use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
 use crate::project::Project;
@@ -366,6 +366,22 @@ impl TaskService {
                     continue;
                 }
             };
+            let cached: Vec<CachedPr> = prs
+                .iter()
+                .map(|p| CachedPr {
+                    project: project.id,
+                    number: p.number,
+                    head_ref: p.head_ref.clone(),
+                    state: p.state,
+                    updated_at: p.updated_at,
+                })
+                .collect();
+            if let Err(e) = self.tasks.upsert_cached_prs(project.id, &cached).await {
+                report.warnings.push(format!(
+                    "{}: could not cache pull requests: {e}",
+                    project.name
+                ));
+            }
             for task in open.iter().filter(|t| t.project == id) {
                 let Some(pr) = task_pr(task, &prs) else {
                     if let Some(synced) = self.sync_merged_branch(&project, task).await? {
@@ -482,6 +498,18 @@ impl TaskService {
         }
         self.emit(EventKind::TaskUpdated, &task, payload).await?;
         Ok(task)
+    }
+
+    /// Moves `task` to `done` (recording `pr` if given) when it still can, returning the
+    /// updated task if it moved.
+    pub async fn settle_done(&self, id: TaskId, pr: Option<u64>) -> CoreResult<Option<Task>> {
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(id).await?;
+        if !task.status.can_move_to(TaskStatus::Done) {
+            return Ok(None);
+        }
+        let task = self.move_task(task, TaskStatus::Done, pr).await?;
+        Ok(Some(task))
     }
 
     /// Records `pr` as the task's pull request without moving it.

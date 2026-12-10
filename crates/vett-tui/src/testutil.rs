@@ -362,6 +362,9 @@ pub fn worktree_map() -> vett_api::WorktreeMapDto {
             dirty: Some(false),
             missing: false,
             agents: Some(agents),
+            suggestion: None,
+            suggestion_reason: None,
+            pr_number: None,
         }
     };
     let mut fix = row(

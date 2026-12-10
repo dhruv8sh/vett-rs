@@ -22,9 +22,10 @@ pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
     match command {
         WorktreeCommand::List {
             idle,
+            suggested,
             current,
             project,
-        } => list(ctx, idle, current, &project).await,
+        } => list(ctx, idle, suggested, current, &project).await,
         WorktreeCommand::Open { target } => open(ctx, &target).await,
         WorktreeCommand::Launch { target, via, yes } => launch(ctx, &target, via, yes).await,
         WorktreeCommand::Du { current, project } => du(ctx, current, &project).await,
@@ -35,10 +36,12 @@ pub async fn run(ctx: &Ctx, command: WorktreeCommand) -> CmdResult {
         } => gc(ctx, dry_run, yes, current).await,
         WorktreeCommand::Prune {
             force,
+            suggested,
+            delete_branch,
             yes,
             dry_run,
             current,
-        } => prune(ctx, force, yes, dry_run, current).await,
+        } => prune(ctx, force, suggested, delete_branch, yes, dry_run, current).await,
     }
 }
 
@@ -60,7 +63,13 @@ fn is_idle(row: &WorktreeRowDto) -> bool {
         .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
-async fn list(ctx: &Ctx, idle: bool, current: bool, project: &[String]) -> CmdResult {
+async fn list(
+    ctx: &Ctx,
+    idle: bool,
+    suggested: bool,
+    current: bool,
+    project: &[String],
+) -> CmdResult {
     let projects = super::find_projects(ctx, project).await?;
     let mut map = ctx
         .client
@@ -71,6 +80,10 @@ async fn list(ctx: &Ctx, idle: bool, current: bool, project: &[String]) -> CmdRe
         .await?;
     if idle {
         map.items.retain(is_idle);
+    }
+    if suggested {
+        map.items
+            .retain(|r| r.suggestion.as_deref() == Some("removable"));
     }
     output::worktree_map(ctx.json, &map);
     Ok(())
@@ -283,7 +296,15 @@ async fn launch_plain(
 }
 
 #[allow(clippy::fn_params_excessive_bools)]
-async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) -> CmdResult {
+async fn prune(
+    ctx: &Ctx,
+    force: bool,
+    suggested: bool,
+    mut delete_branch: bool,
+    yes: bool,
+    dry_run: bool,
+    current: bool,
+) -> CmdResult {
     let ScopeParams { scope, cwd, .. } = scope(current)?;
     let mut req = PruneReq {
         scope,
@@ -291,14 +312,16 @@ async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) 
         force,
         dry_run: true,
         only: None,
+        suggested,
+        delete_branch,
     };
     let preview = ctx.client.worktree_prune(&req).await?;
     if dry_run {
-        report(ctx.json, &preview, true);
+        report(ctx.json, &preview, true, suggested);
         return Ok(());
     }
     if preview.removed.is_empty() {
-        report(ctx.json, &preview, false);
+        report(ctx.json, &preview, false, suggested);
         return Ok(());
     }
     if !yes {
@@ -309,31 +332,50 @@ async fn prune(ctx: &Ctx, force: bool, yes: bool, dry_run: bool, current: bool) 
             )
             .with_hint("pass --yes, or --dry-run to only list"));
         }
-        report(false, &preview, true);
-        if !confirm(
-            &format!("Remove {} worktree(s)?", preview.removed.len()),
-            false,
-        ) {
+        report(false, &preview, true, suggested);
+        let what = if suggested {
+            "suggested worktree(s)"
+        } else {
+            "worktree(s)"
+        };
+        if !confirm(&format!("Remove {} {what}?", preview.removed.len()), false) {
             return Err(ErrorBody::new(ErrorCode::Interrupted, "nothing removed"));
+        }
+        if suggested
+            && !delete_branch
+            && preview.items.iter().any(|i| i.branch.is_some())
+            && confirm("Also delete their local branch(es)?", false)
+        {
+            delete_branch = true;
         }
     }
     req.dry_run = false;
+    req.delete_branch = delete_branch;
     req.only = Some(preview.removed.clone());
     let done = ctx.client.worktree_prune(&req).await?;
-    report(ctx.json, &done, false);
+    report(ctx.json, &done, false, suggested);
     if !done.failed.is_empty() {
         output::set_exit_code(ErrorCode::Internal.exit_code());
     }
     Ok(())
 }
 
-fn report(json: bool, r: &PruneReportDto, would: bool) {
+fn report(json: bool, r: &PruneReportDto, would: bool, suggested: bool) {
     if json {
         return output::print_json(r);
     }
     let verb = if would { "would remove" } else { "removed" };
-    for p in &r.removed {
-        out!("{verb}  {p}");
+    if r.items.is_empty() {
+        for p in &r.removed {
+            out!("{verb}  {p}");
+        }
+    } else {
+        for item in &r.items {
+            match &item.reason {
+                Some(reason) => out!("{verb}  {} ({reason})", item.path),
+                None => out!("{verb}  {}", item.path),
+            }
+        }
     }
     for s in &r.skipped {
         out!("skipped  {} ({})", s.path, s.reason);
@@ -341,9 +383,22 @@ fn report(json: bool, r: &PruneReportDto, would: bool) {
     for f in &r.failed {
         out!("failed   {}: {}", f.path, f.error.message);
     }
+    if !r.branches_deleted.is_empty() {
+        out!(
+            "Deleted local branch(es): {}",
+            r.branches_deleted.join(", ")
+        );
+    }
+    if !r.tasks_done.is_empty() {
+        out!("Marked task(s) done: {}", r.tasks_done.join(", "));
+    }
     if r.removed.is_empty() && r.skipped.is_empty() && r.failed.is_empty() {
-        out!("No idle worktrees to remove.");
-    } else if !r.skipped.is_empty() {
+        if suggested {
+            out!("No suggested worktrees to remove.");
+        } else {
+            out!("No idle worktrees to remove.");
+        }
+    } else if !suggested && !r.skipped.is_empty() {
         out!("Worktrees with local changes are kept; --force removes them too.");
     }
 }

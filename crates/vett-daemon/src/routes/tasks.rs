@@ -196,6 +196,7 @@ pub async fn sync_prs(
 ) -> Result<Json<TaskSyncDto>, ApiError> {
     let project = project_filter(&s, q.project.as_deref()).await?;
     let report = s.tasks.sync_prs(project).await?;
+    s.evaluate_worktrees().await;
     let tasks: Vec<Task> = report.moved.iter().map(|m| m.task.clone()).collect();
     let dtos = dtos(&s, &tasks).await?;
     let moved = report

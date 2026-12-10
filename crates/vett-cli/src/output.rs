@@ -333,8 +333,17 @@ pub fn worktree_map(json: bool, map: &vett_api::WorktreeMapDto) {
         return out!("No worktrees.");
     }
     let now = jiff::Timestamp::now();
-    let mut t = table(&["PROJECT", "PATH", "BRANCH", "KIND", "DIRTY", "AGENTS"]);
+    let mut t = table(&[
+        "PROJECT", "PATH", "BRANCH", "KIND", "DIRTY", "AGENTS", "STATUS",
+    ]);
     for w in &map.items {
+        let status = match (w.suggestion.as_deref(), w.suggestion_reason.as_deref()) {
+            (Some("removable"), Some(reason)) => format!("removable ({reason})"),
+            (Some("removable"), None) => "removable".to_string(),
+            (Some("probably_done"), Some(reason)) => format!("probably done ({reason})"),
+            (Some("probably_done"), None) => "probably done".to_string(),
+            _ => String::new(),
+        };
         t.add_row(vec![
             w.project.clone(),
             w.path.clone(),
@@ -353,6 +362,7 @@ pub fn worktree_map(json: bool, map: &vett_api::WorktreeMapDto) {
             }
             .to_string(),
             agents_cell(w.agents.as_deref(), now),
+            status,
         ]);
     }
     out!("{t}");

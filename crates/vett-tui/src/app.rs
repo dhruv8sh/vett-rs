@@ -272,10 +272,17 @@ pub enum Action {
     RemoveWorktree {
         path: String,
         force: bool,
+        suggested: bool,
+        delete_branch: bool,
     },
     /// Remove the idle worktrees the dry run listed.
     /// The worktrees the user confirmed removing.
     PruneWorktrees(Vec<String>),
+    /// Remove the suggested worktrees the dry run listed.
+    PruneSuggested {
+        paths: Vec<String>,
+        delete_branch: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -913,7 +920,11 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
-        Msg::WorktreesPruned { dry_run, result } => worktrees::on_pruned(app, dry_run, result),
+        Msg::WorktreesPruned {
+            dry_run,
+            suggested,
+            result,
+        } => worktrees::on_pruned(app, dry_run, suggested, result),
         Msg::Author { session, reply } => author::on_reply(app, session, reply),
         Msg::Edited { target, result } => match result {
             Ok(text) => views::on_edited(app, &target, &text),
@@ -1809,15 +1820,17 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
         Action::LaunchWorktree(row) => worktrees::launch_from_popup(app, &row),
         Action::ConfirmRemoveWorktree(row) => worktrees::confirm_remove(app, &row),
-        Action::RemoveWorktree { path, force } => worktrees::execute_remove(app, path, force),
-        Action::PruneWorktrees(paths) => {
-            app.info("removing the idle worktrees…");
-            vec![Effect::PruneWorktrees {
-                dry_run: false,
-                force: false,
-                only: Some(paths),
-            }]
-        }
+        Action::RemoveWorktree {
+            path,
+            force,
+            suggested,
+            delete_branch,
+        } => worktrees::execute_remove(app, path, force, suggested, delete_branch),
+        Action::PruneWorktrees(paths) => worktrees::execute_prune_idle(app, paths),
+        Action::PruneSuggested {
+            paths,
+            delete_branch,
+        } => worktrees::execute_prune_suggested(app, paths, delete_branch),
     }
 }
 

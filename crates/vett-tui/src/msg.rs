@@ -391,6 +391,7 @@ pub enum Msg {
     /// The answer to `Effect::PruneWorktrees`.
     WorktreesPruned {
         dry_run: bool,
+        suggested: bool,
         result: Result<vett_api::PruneReportDto, ErrorBody>,
     },
     /// The answer to an `Effect::Author` of form `session`.

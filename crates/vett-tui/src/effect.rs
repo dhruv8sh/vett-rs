@@ -241,6 +241,8 @@ pub enum Effect {
     PruneWorktrees {
         dry_run: bool,
         force: bool,
+        suggested: bool,
+        delete_branch: bool,
         only: Option<Vec<String>>,
     },
     /// A pull request or issue call of author form `session`; answered with `Msg::Author`.

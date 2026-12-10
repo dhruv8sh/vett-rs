@@ -212,7 +212,7 @@ async fn version_5_guide_choices_migrate_to_review_context_files() {
          INSERT INTO project_settings VALUES ('0192aaaa-bbbb-7ccc-8ddd-000000000002', 'never',
             NULL);
          ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
-         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 5;",
+         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 5;",
     )
     .unwrap();
     drop(conn);
@@ -279,7 +279,7 @@ async fn version_6_tasks_migrate_without_a_pull_request() {
             'fix', 'fix', 'dev', NULL, 'vett/fix', 'main', '/wt/fix', '[]', 'planned',
             '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z');
          ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
-         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 6;",
+         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 6;",
     )
     .unwrap();
     drop(conn);
@@ -328,7 +328,7 @@ async fn version_7_tasks_and_reviews_migrate_with_normal_priority() {
          ALTER TABLE tasks DROP COLUMN priority;
          ALTER TABLE reviews DROP COLUMN priority;
          ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
-         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 7;",
+         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 7;",
     )
     .unwrap();
     drop(conn);
@@ -365,7 +365,7 @@ async fn version_8_migrates_with_an_empty_daemon_state() {
         "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
          ALTER TABLE reviews DROP COLUMN force_over_cap; DROP TABLE daemon_state;
          ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
-         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 8;",
+         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 8;",
     )
     .unwrap();
     drop(conn);
@@ -402,7 +402,7 @@ async fn version_9_migrates_with_no_costs() {
     conn.execute_batch(
         "DROP TABLE cost_entries; ALTER TABLE reviews DROP COLUMN cost_micros;
          ALTER TABLE reviews DROP COLUMN force_over_cap; ALTER TABLE builds DROP COLUMN target; ALTER TABLE builds DROP COLUMN remote_source;
-         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 9;",
+         ALTER TABLE builds DROP COLUMN fallback; ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 9;",
     )
     .unwrap();
     drop(conn);
@@ -426,7 +426,7 @@ async fn version_10_builds_migrate_as_local() {
          INSERT INTO builds (id, command, cwd, priority, state, requested_by, queued_at, log)
          VALUES ('00000000-0000-0000-0000-000000000001', 'make', '/src', 'interactive',
                  'succeeded', 'octocat', '2026-11-26T12:00:00.000000000Z', '/logs/1.log');
-         ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 10;",
+         ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 10;",
     )
     .unwrap();
     drop(conn);
@@ -447,7 +447,7 @@ fn migrate_from_version_11(seed: &str) -> rusqlite::Connection {
     let path = dir.path().join("vett.db");
     drop(SqliteStore::open(&path).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(&format!("{seed} ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 11;"))
+    conn.execute_batch(&format!("{seed} ALTER TABLE reviews DROP COLUMN agents; ALTER TABLE reviews DROP COLUMN too_large; ALTER TABLE tasks DROP COLUMN issue_number; ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 11;"))
         .unwrap();
     drop(conn);
     drop(SqliteStore::open(&path).unwrap());
@@ -602,7 +602,7 @@ async fn version_14_reviews_migrate_never_interrupted() {
     store.insert_review(&run).await.unwrap();
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("ALTER TABLE reviews DROP COLUMN interruptions; PRAGMA user_version = 14;")
+    conn.execute_batch("ALTER TABLE reviews DROP COLUMN interruptions; DROP TABLE cached_prs; PRAGMA user_version = 14;")
         .unwrap();
     drop(conn);
 
@@ -610,4 +610,52 @@ async fn version_14_reviews_migrate_never_interrupted() {
     let got = reopened.get_review(run.id).await.unwrap().unwrap();
     assert_eq!(got.interruptions, 0);
     assert_eq!(got, run);
+}
+
+#[tokio::test]
+async fn version_15_migrates_with_empty_cached_prs_and_upserts_cleanly() {
+    use vett_core::forge::{CachedPr, ItemState};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let p = project(1, "widget", "/src/widget", "acme/widget");
+    store.insert_project(&p).await.unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE cached_prs; PRAGMA user_version = 15;")
+        .unwrap();
+    drop(conn);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(reopened.list_cached_prs(None).await.unwrap(), vec![]);
+    let ts: vett_core::Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+    reopened
+        .upsert_cached_prs(
+            p.id,
+            &[CachedPr {
+                project: p.id,
+                number: 10,
+                head_ref: "vett/fix".into(),
+                state: ItemState::Open,
+                updated_at: ts,
+            }],
+        )
+        .await
+        .unwrap();
+    reopened
+        .upsert_cached_prs(
+            p.id,
+            &[CachedPr {
+                project: p.id,
+                number: 10,
+                head_ref: "vett/fix".into(),
+                state: ItemState::Merged,
+                updated_at: ts,
+            }],
+        )
+        .await
+        .unwrap();
+    let cached = reopened.list_cached_prs(Some(p.id)).await.unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].state, ItemState::Merged);
 }
