@@ -999,6 +999,7 @@ async fn prune_reports_failures_and_continues() {
 #[allow(clippy::too_many_lines)]
 async fn suggests_only_clean_pushed_merged_idle_worktrees_and_reports_skip_reasons() {
     use vett_core::forge::CachedPr;
+    use vett_core::ports::Vcs as _;
     use vett_core::services::worktrees::{PruneOpts, RemovalSuggestion};
     use vett_core::task::TaskStatus;
     use vett_core::vcs::WorktreeGitStatus;
@@ -1192,6 +1193,45 @@ async fn suggests_only_clean_pushed_merged_idle_worktrees_and_reports_skip_reaso
             pr: None,
         })
     );
+
+    // Even if a task is marked done locally, a cached open PR blocks suggesting it unless
+    // local git sees it merged into the default branch.
+    let mut t_done_open = vett_testkit::builders::task(9, &project, "done-open");
+    t_done_open.worktree = base.join("wt/done-open");
+    t_done_open.status = TaskStatus::Done;
+    t_done_open.pr_number = Some(16);
+    std::fs::create_dir_all(&t_done_open.worktree).unwrap();
+    w.store.insert_task(&t_done_open).await.unwrap();
+    w.store
+        .upsert_cached_prs(
+            project.id,
+            &[CachedPr {
+                project: project.id,
+                number: 16,
+                head_ref: "vett/done-open".into(),
+                state: ItemState::Open,
+                updated_at: ts,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut all_entries = w.vcs.list_worktrees(&root).await.unwrap();
+    all_entries.push(worktree(
+        &t_done_open.worktree.display().to_string(),
+        Some("vett/done-open"),
+    ));
+    w.vcs
+        .set_worktrees(&root.display().to_string(), all_entries);
+    let map_open = wt_svc.map(Scope::All).await.unwrap();
+    assert_eq!(row(&map_open, &t_done_open.worktree).suggestion, None);
+    assert_eq!(
+        row(&map_open, &t_done_open.worktree).keep_reason.as_deref(),
+        Some("PR #16 open")
+    );
+    // Restore original worktree list for subsequent assertions.
+    let mut restored = w.vcs.list_worktrees(&root).await.unwrap();
+    restored.pop();
+    w.vcs.set_worktrees(&root.display().to_string(), restored);
 
     // Dry run matches suggested rows and skips all non-removable ones with reasons.
     let dry = wt_svc

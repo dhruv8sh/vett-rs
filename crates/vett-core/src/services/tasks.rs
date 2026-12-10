@@ -74,8 +74,8 @@ pub struct TaskService {
     ids: Arc<dyn IdGen>,
     events: Arc<EventLog>,
     worktree_root: PathBuf,
-    /// Serializes create/abandon so two requests cannot race for one slug.
-    pub(crate) write_lock: futures::lock::Mutex<()>,
+    /// Serializes create/abandon/settle so two requests cannot race for one task.
+    pub(crate) write_lock: Arc<futures::lock::Mutex<()>>,
 }
 
 impl TaskService {
@@ -99,8 +99,14 @@ impl TaskService {
             ids,
             events,
             worktree_root,
-            write_lock: futures::lock::Mutex::new(()),
+            write_lock: Arc::new(futures::lock::Mutex::new(())),
         }
+    }
+
+    /// Shared lock serializing task writes across services.
+    #[must_use]
+    pub fn write_lock(&self) -> Arc<futures::lock::Mutex<()>> {
+        Arc::clone(&self.write_lock)
     }
 
     /// Creates the branch, worktree and row, then emits `worktree.created` and `task.created`.

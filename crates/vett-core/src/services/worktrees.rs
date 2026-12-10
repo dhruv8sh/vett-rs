@@ -219,6 +219,7 @@ pub struct WorktreeService {
     disk: Arc<dyn Disk>,
     clock: Option<Arc<dyn Clock>>,
     events: Option<Arc<EventLog>>,
+    task_write_lock: Arc<futures::lock::Mutex<()>>,
     managed_root: PathBuf,
     review_root: PathBuf,
 }
@@ -262,6 +263,7 @@ impl WorktreeService {
             disk: Arc::new(disk::InlineDisk),
             clock: None,
             events: None,
+            task_write_lock: Arc::new(futures::lock::Mutex::new(())),
             managed_root,
             review_root,
         }
@@ -279,6 +281,13 @@ impl WorktreeService {
     pub fn with_events(mut self, clock: Arc<dyn Clock>, events: Arc<EventLog>) -> Self {
         self.clock = Some(clock);
         self.events = Some(events);
+        self
+    }
+
+    /// Shares the task write lock with [`crate::services::tasks::TaskService`].
+    #[must_use]
+    pub fn with_task_lock(mut self, lock: Arc<futures::lock::Mutex<()>>) -> Self {
+        self.task_write_lock = lock;
         self
     }
 
@@ -412,63 +421,23 @@ impl WorktreeService {
             });
             return Ok(());
         }
-        if let Err(why) = self.still_idle(paths, i).await {
-            report.skipped.push((path, why));
-            return Ok(());
-        }
-        let Ok(dirty) = self.vcs.is_dirty(&path).await else {
-            report
-                .skipped
-                .push((path, "cannot check for local changes".to_string()));
-            return Ok(());
-        };
-        if dirty {
-            report.skipped.push((path, "local changes".to_string()));
-            return Ok(());
-        }
-        let since = scan.tasks[i].as_ref().map(|t| t.created_at);
-        let Ok(fresh_git) = self
-            .vcs
-            .worktree_git_status(&scan.roots[i], &path, &scan.default_branches[i], since)
-            .await
+        let Some((reason, pr, fresh_task)) = self
+            .recheck_suggested(scan, paths, i, row, &path, reason, report)
+            .await?
         else {
-            report
-                .skipped
-                .push((path, "cannot check git status".to_string()));
-            return Ok(());
-        };
-        let (fresh_sug, fresh_keep) = evaluate_row(
-            row.missing,
-            &row.kind,
-            &row.entry,
-            Some(false),
-            Some(&[]),
-            Some(&fresh_git),
-            &scan.default_branches[i],
-            scan.tasks[i].as_ref(),
-            scan.prs[i].as_ref(),
-        );
-        let Some(RemovalSuggestion::Removable { reason, pr }) = fresh_sug else {
-            report
-                .skipped
-                .push((path, fresh_keep.unwrap_or_else(|| reason.clone())));
             return Ok(());
         };
         if let Err(e) = self.remove(&scan.roots[i], &path, false).await {
             report.failed.push((path, e));
             return Ok(());
         }
-        self.emit_worktree_removed(
-            scan.projects[i],
-            scan.tasks[i].as_ref().map(|t| t.id),
-            &path,
-        )
-        .await;
+        self.emit_worktree_removed(scan.projects[i], fresh_task.as_ref().map(|t| t.id), &path)
+            .await;
         report.removed.push(path.clone());
         report.items.push(PrunedWorktree {
             path: path.clone(),
             branch: row.entry.branch.clone(),
-            task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
+            task: fresh_task.as_ref().map(|t| t.slug.clone()),
             reason: Some(reason),
         });
         if opts.delete_branch
@@ -481,12 +450,82 @@ impl WorktreeService {
                 Err(e) => report.failed.push((path.clone(), e)),
             }
         }
-        if let Some(task) = &scan.tasks[i]
+        if let Some(task) = &fresh_task
             && let Some(done) = self.settle_task_done(task, pr).await?
         {
             report.tasks_done.push(done.slug);
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recheck_suggested(
+        &self,
+        scan: &Scan,
+        paths: &[PathBuf],
+        i: usize,
+        row: &WorktreeRow,
+        path: &Path,
+        fallback_reason: &str,
+        report: &mut PruneReport,
+    ) -> CoreResult<Option<(String, Option<u64>, Option<Task>)>> {
+        if let Err(why) = self.still_idle(paths, i).await {
+            report.skipped.push((path.to_path_buf(), why));
+            return Ok(None);
+        }
+        let Ok(dirty) = self.vcs.is_dirty(path).await else {
+            report.skipped.push((
+                path.to_path_buf(),
+                "cannot check for local changes".to_string(),
+            ));
+            return Ok(None);
+        };
+        if dirty {
+            report
+                .skipped
+                .push((path.to_path_buf(), "local changes".to_string()));
+            return Ok(None);
+        }
+        let fresh_task = match &scan.tasks[i] {
+            Some(t) => self.tasks.get_task(t.id).await?,
+            None => None,
+        };
+        let since = fresh_task.as_ref().map(|t| t.created_at);
+        let Ok(fresh_git) = self
+            .vcs
+            .worktree_git_status(&scan.roots[i], path, &scan.default_branches[i], since)
+            .await
+        else {
+            report
+                .skipped
+                .push((path.to_path_buf(), "cannot check git status".to_string()));
+            return Ok(None);
+        };
+        let fresh_prs = self
+            .tasks
+            .list_cached_prs(Some(scan.projects[i]))
+            .await
+            .unwrap_or_default();
+        let fresh_pr = find_cached_pr(&fresh_prs, fresh_task.as_ref(), row.entry.branch.as_deref());
+        let (fresh_sug, fresh_keep) = evaluate_row(
+            row.missing,
+            &row.kind,
+            &row.entry,
+            Some(false),
+            Some(&[]),
+            Some(&fresh_git),
+            &scan.default_branches[i],
+            fresh_task.as_ref(),
+            fresh_pr.as_ref(),
+        );
+        let Some(RemovalSuggestion::Removable { reason, pr }) = fresh_sug else {
+            report.skipped.push((
+                path.to_path_buf(),
+                fresh_keep.unwrap_or_else(|| fallback_reason.to_string()),
+            ));
+            return Ok(None);
+        };
+        Ok(Some((reason, pr, fresh_task)))
     }
 
     async fn prune_idle_one(
@@ -550,43 +589,28 @@ impl WorktreeService {
     /// Removes suggested (`Removable`) worktrees for projects where `worktree.auto_remove_merged`
     /// is enabled. Branches are kept; linked tasks move to `done`.
     pub async fn auto_remove_merged(&self, settings: &SettingsService) -> CoreResult<PruneReport> {
-        let scan = self.scan(Scope::All).await?;
-        let mut eligible = Vec::new();
-        let mut cache: Vec<(ProjectId, bool)> = Vec::new();
-        for (i, row) in scan.rows.items.iter().enumerate() {
-            if !row
-                .suggestion
-                .as_ref()
-                .is_some_and(RemovalSuggestion::is_removable)
+        let projects = self.store.list_projects().await?;
+        let mut enabled_projects = Vec::new();
+        for p in projects {
+            if settings
+                .flag(Some(p.id), AUTO_REMOVE_MERGED)
+                .await
+                .unwrap_or(false)
             {
-                continue;
-            }
-            let pid = scan.projects[i];
-            let enabled = if let Some((_, v)) = cache.iter().find(|(id, _)| *id == pid) {
-                *v
-            } else {
-                let v = settings
-                    .flag(Some(pid), AUTO_REMOVE_MERGED)
-                    .await
-                    .unwrap_or(false);
-                cache.push((pid, v));
-                v
-            };
-            if enabled {
-                eligible.push(row.entry.path.clone());
+                enabled_projects.push(p);
             }
         }
-        if eligible.is_empty() {
+        if enabled_projects.is_empty() {
             return Ok(PruneReport::default());
         }
         self.prune_with(
-            Scope::All,
+            Scope::Projects(enabled_projects),
             PruneOpts {
                 force: false,
                 dry_run: false,
                 suggested: true,
                 delete_branch: false,
-                only: Some(&eligible),
+                only: None,
             },
         )
         .await
@@ -615,6 +639,7 @@ impl WorktreeService {
     }
 
     async fn settle_task_done(&self, task: &Task, pr: Option<u64>) -> CoreResult<Option<Task>> {
+        let _guard = self.task_write_lock.lock().await;
         let Some(mut latest) = self.tasks.get_task(task.id).await? else {
             return Ok(None);
         };
@@ -942,7 +967,6 @@ impl WorktreeService {
             projects: raw.owners,
             default_branches: raw.default_branches,
             tasks: raw.tasks,
-            prs: raw.prs,
             agents_error,
         })
     }
@@ -1174,25 +1198,29 @@ fn evaluate_merged_or_done(
             None,
         );
     }
-    if let Some(t) = task
-        && t.status == TaskStatus::Done
-    {
-        let reason = match pr_num {
-            Some(n) => format!("PR #{n} merged"),
-            None if gs.merged_into_default => format!("merged into {default_branch}"),
-            None => "task done".to_string(),
-        };
-        return (
-            Some(RemovalSuggestion::Removable { reason, pr: pr_num }),
-            None,
-        );
-    }
     if gs.merged_into_default {
         return (
             Some(RemovalSuggestion::Removable {
                 reason: format!("merged into {default_branch}"),
                 pr: pr_num,
             }),
+            None,
+        );
+    }
+    if let Some(pr) = cached_pr
+        && pr.state == ItemState::Open
+    {
+        return (None, Some(format!("PR #{} open", pr.number)));
+    }
+    if let Some(t) = task
+        && t.status == TaskStatus::Done
+    {
+        let reason = match t.pr_number {
+            Some(n) => format!("task done (PR #{n})"),
+            None => "task done".to_string(),
+        };
+        return (
+            Some(RemovalSuggestion::Removable { reason, pr: pr_num }),
             None,
         );
     }
@@ -1219,11 +1247,6 @@ fn evaluate_merged_or_done(
             }),
             Some(reason),
         );
-    }
-    if let Some(pr) = cached_pr
-        && pr.state == ItemState::Open
-    {
-        return (None, Some(format!("PR #{} open", pr.number)));
     }
     let keep = match task {
         Some(t) => format!("not merged (task {})", t.status),
@@ -1273,7 +1296,5 @@ struct Scan {
     default_branches: Vec<String>,
     /// The task each row belongs to.
     tasks: Vec<Option<Task>>,
-    /// Locally cached PR for each row's branch/task, if any.
-    prs: Vec<Option<CachedPr>>,
     agents_error: Option<PortError>,
 }

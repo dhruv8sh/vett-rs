@@ -280,12 +280,12 @@ launched them or not. A worktree without a session is `idle`; `?` means the proc
 failed (the worktrees are still listed, with a warning).
 
 ```
-vett worktree list [--idle] [--current]     # table: project path branch kind dirty agents
-vett worktree open <path|task>              # a terminal with $SHELL in the worktree
-vett worktree launch <path|task> [--yes]    # claude in the worktree
-vett worktree prune [--force] [--yes] [--dry-run]
-vett worktree du [--current]                # disk per worktree, build output (target/) too
-vett worktree gc [--dry-run] [--yes]        # apply the cleanup policy (see below)
+vett worktree list [--idle] [--suggested] [--current]   # table: project path branch kind dirty agents status
+vett worktree open <path|task>                          # a terminal with $SHELL in the worktree
+vett worktree launch <path|task> [--yes]                # claude in the worktree
+vett worktree prune [--force] [--suggested [--delete-branch]] [--yes] [--dry-run]
+vett worktree du [--current]                            # disk per worktree, build output (target/) too
+vett worktree gc [--dry-run] [--yes]                    # apply the cleanup policy (see below)
 ```
 
 - `launch` on a task's worktree goes through `vett task launch`; on any other worktree it opens
@@ -293,7 +293,12 @@ vett worktree gc [--dry-run] [--yes]        # apply the cleanup policy (see belo
   refuses instead, so two sessions are never started unasked.
 - In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
   open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
-  `i` idle only, `/` filter, `r` refresh.
+  `S` remove suggested (clean, pushed/up-to-date, merged/done, idle), `i` idle only, `/` filter, `r` refresh.
+- `--suggested` works completely offline using local git state (clean tree, no unpushed commits,
+  and ancestry, cherry-pick, or squash-merge into the default branch) plus locally synced task/PR
+  state, moving linked tasks to `done` and optionally deleting their local branches (`--delete-branch`).
+  Set `worktree.auto_remove_merged = true` for automatic background removal or
+  `notifications.worktree_removable` to control desktop notifications.
 - Sessions launched by vett run as `env VETT_TASK=<slug> claude ...`, so the table shows the
   task a session belongs to (`claude 12345 (2h, task fix-login)`).
 

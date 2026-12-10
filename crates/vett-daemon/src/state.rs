@@ -41,6 +41,8 @@ use crate::config::Config;
 pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often the daemon applies the worktree cleanup policy (`worktree.gc.*`).
 pub const WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the daemon evaluates offline worktree removal suggestions.
+pub const WORKTREE_EVAL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long after starting the daemon first applies it, so startup stays quick.
 const WORKTREE_GC_FIRST: Duration = Duration::from_secs(5 * 60);
 
@@ -109,6 +111,8 @@ pub struct Inner {
     pub shutdown: watch::Sender<bool>,
     /// What `start_builds` and `start_reviews` recovered from a previous daemon.
     recovered: std::sync::Mutex<vett_api::RecoveredDto>,
+    /// Serializes offline worktree suggestion evaluation across triggers.
+    worktree_eval_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -337,7 +341,6 @@ impl AppState {
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
         let worktree_root = worktree_root(&paths);
-        let worktrees = worktree_service(&ports, &paths, worktree_root.clone(), &events);
         let tasks = TaskService::new(
             ports.store.clone(),
             ports.tasks.clone(),
@@ -346,8 +349,10 @@ impl AppState {
             ports.clock.clone(),
             ports.ids.clone(),
             events.clone(),
-            worktree_root,
+            worktree_root.clone(),
         );
+        let worktrees = worktree_service(&ports, &paths, worktree_root, &events)
+            .with_task_lock(tasks.write_lock());
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
@@ -427,6 +432,7 @@ impl AppState {
             paths,
             shutdown,
             recovered: std::sync::Mutex::default(),
+            worktree_eval_lock: tokio::sync::Mutex::new(()),
         })))
     }
 
@@ -710,10 +716,28 @@ impl AppState {
         });
     }
 
+    /// Periodically evaluates offline worktree removal suggestions independently of GitHub
+    /// rate-limit backoff.
+    pub fn start_worktree_eval(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(WORKTREE_EVAL_INTERVAL) => {}
+                }
+                state.evaluate_worktrees().await;
+            }
+        });
+    }
+
     /// Re-evaluates offline worktree removal suggestions: auto-removes merged worktrees when
     /// `worktree.auto_remove_merged` is enabled, and notifies for newly removable worktrees
     /// when `notifications.worktree_removable` is enabled.
     pub async fn evaluate_worktrees(&self) {
+        let _guard = self.worktree_eval_lock.lock().await;
         match self.worktrees.auto_remove_merged(&self.settings).await {
             Ok(report) => {
                 for path in &report.removed {

@@ -42,6 +42,8 @@ pub struct WorktreesState {
     pub idle_only: bool,
     /// The status line already said the process scan failed.
     pub scan_warned: bool,
+    /// Last removable count hinted in the status line, so refreshes do not repeat it.
+    pub removable_hinted: Option<usize>,
 }
 
 fn is_idle(row: &WorktreeRowDto) -> bool {
@@ -187,7 +189,12 @@ pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect>
         if row.task.is_some() {
             lines.push("Linked task will move to done.".to_string());
         }
-        ("Remove suggested worktree?", "remove")
+        let label = if row.branch.is_some() {
+            "remove (keep branch)"
+        } else {
+            "remove"
+        };
+        ("Remove suggested worktree?", label)
     } else {
         lines.push("Branch is kept.".to_string());
         ("Remove idle worktree?", "remove")
@@ -451,78 +458,7 @@ pub fn on_pruned(
         }
     };
     if dry_run {
-        if report.removed.is_empty() {
-            let what = if suggested {
-                "suggested worktree"
-            } else {
-                "idle worktree"
-            };
-            app.info(format!(
-                "no {what} to remove ({} kept)",
-                report.skipped.len()
-            ));
-            return Vec::new();
-        }
-        let mut lines: Vec<String> = if report.items.is_empty() {
-            report
-                .removed
-                .iter()
-                .map(|p| format!("remove  {p}"))
-                .collect()
-        } else {
-            report
-                .items
-                .iter()
-                .map(|item| match &item.reason {
-                    Some(r) => format!("remove  {} ({r})", item.path),
-                    None => format!("remove  {}", item.path),
-                })
-                .collect()
-        };
-        lines.extend(
-            report
-                .skipped
-                .iter()
-                .map(|s| format!("keep    {} ({})", s.path, s.reason)),
-        );
-        lines.push(String::new());
-        if suggested {
-            lines.push("Linked tasks move to done.".to_string());
-            let mut dialog = ConfirmDialog::new(
-                format!("Remove {} suggested worktree(s)?", report.removed.len()),
-                lines,
-            )
-            .with_key('y', "remove (keep branches)");
-            let mut extras = Vec::new();
-            if report.items.iter().any(|i| i.branch.is_some()) {
-                dialog = dialog.with_extra('b', "remove + delete branches");
-                extras.push((
-                    'b',
-                    Action::PruneSuggested {
-                        paths: report.removed.clone(),
-                        delete_branch: true,
-                    },
-                ));
-            }
-            app.confirm_with(
-                dialog,
-                Action::PruneSuggested {
-                    paths: report.removed.clone(),
-                    delete_branch: false,
-                },
-                extras,
-            );
-        } else {
-            lines.push("Branches are kept.".to_string());
-            app.confirm(
-                ConfirmDialog::new(
-                    format!("Remove {} idle worktree(s)?", report.removed.len()),
-                    lines,
-                )
-                .with_key('y', "remove"),
-                Action::PruneWorktrees(report.removed.clone()),
-            );
-        }
+        confirm_pruned_dry_run(app, suggested, &report);
         return Vec::new();
     }
     let mut text = format!(
@@ -545,6 +481,81 @@ pub fn on_pruned(
         app.info(text);
     }
     app.request(&[Resource::Worktrees, Resource::Tasks])
+}
+
+fn confirm_pruned_dry_run(app: &mut App, suggested: bool, report: &PruneReportDto) {
+    if report.removed.is_empty() {
+        let what = if suggested {
+            "suggested worktree"
+        } else {
+            "idle worktree"
+        };
+        app.info(format!(
+            "no {what} to remove ({} kept)",
+            report.skipped.len()
+        ));
+        return;
+    }
+    let mut lines: Vec<String> = if report.items.is_empty() {
+        report
+            .removed
+            .iter()
+            .map(|p| format!("remove  {p}"))
+            .collect()
+    } else {
+        report
+            .items
+            .iter()
+            .map(|item| match &item.reason {
+                Some(r) => format!("remove  {} ({r})", item.path),
+                None => format!("remove  {}", item.path),
+            })
+            .collect()
+    };
+    lines.extend(
+        report
+            .skipped
+            .iter()
+            .map(|s| format!("keep    {} ({})", s.path, s.reason)),
+    );
+    lines.push(String::new());
+    if suggested {
+        lines.push("Linked tasks move to done.".to_string());
+        let mut dialog = ConfirmDialog::new(
+            format!("Remove {} suggested worktree(s)?", report.removed.len()),
+            lines,
+        )
+        .with_key('y', "remove (keep branches)");
+        let mut extras = Vec::new();
+        if report.items.iter().any(|i| i.branch.is_some()) {
+            dialog = dialog.with_extra('b', "remove + delete branches");
+            extras.push((
+                'b',
+                Action::PruneSuggested {
+                    paths: report.removed.clone(),
+                    delete_branch: true,
+                },
+            ));
+        }
+        app.confirm_with(
+            dialog,
+            Action::PruneSuggested {
+                paths: report.removed.clone(),
+                delete_branch: false,
+            },
+            extras,
+        );
+    } else {
+        lines.push("Branches are kept.".to_string());
+        app.confirm(
+            ConfirmDialog::new(
+                format!("Remove {} idle worktree(s)?", report.removed.len()),
+                lines,
+            )
+            .with_key('y', "remove"),
+            Action::PruneWorktrees(report.removed.clone()),
+        );
+    }
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
@@ -576,7 +587,10 @@ pub fn on_loaded(app: &mut App) {
             .iter()
             .filter(|r| r.suggestion.as_deref() == Some("removable"))
             .count();
-        if removable > 0 {
+        if removable == 0 {
+            app.worktrees.removable_hinted = None;
+        } else if app.worktrees.removable_hinted != Some(removable) {
+            app.worktrees.removable_hinted = Some(removable);
             let noun = if removable == 1 {
                 "worktree"
             } else {

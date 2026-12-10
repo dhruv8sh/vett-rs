@@ -405,7 +405,7 @@ pub enum WorktreeCommand {
         #[arg(long, conflicts_with = "force")]
         suggested: bool,
         /// Also delete each removed worktree's local branch (when safe)
-        #[arg(long)]
+        #[arg(long, requires = "suggested")]
         delete_branch: bool,
         /// Do not ask before removing
         #[arg(long)]

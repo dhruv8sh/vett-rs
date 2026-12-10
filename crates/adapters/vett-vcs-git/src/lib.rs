@@ -1090,7 +1090,7 @@ impl GitVcs {
         let diff = self
             .git(root, &["diff", "--quiet", merge_base, head_sha])
             .await?;
-        if diff.success() {
+        if diff.code != Some(1) {
             return Ok(false);
         }
         let merge_tree = self
