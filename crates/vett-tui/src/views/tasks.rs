@@ -241,6 +241,19 @@ pub(crate) fn confirm_delete(app: &mut App, task: &TaskDto) -> Vec<Effect> {
     } else {
         lines.push("Worktree directory is already gone; cleans up git & task entry.".to_string());
     }
+    let active_agent = app
+        .data
+        .worktrees
+        .as_ref()
+        .and_then(|map| {
+            map.items
+                .iter()
+                .find(|w| w.task.as_deref() == Some(task.slug.as_str()) || w.path == task.worktree)
+        })
+        .is_some_and(super::worktrees::is_busy);
+    if active_agent {
+        lines.push("● An active agent session is running in this worktree.".to_string());
+    }
     let mut dialog = ConfirmDialog::new("Delete task?", lines)
         .with_marks()
         .with_key('y', "delete")
@@ -330,7 +343,7 @@ pub(crate) fn on_delete_failed(
                     format!("task  {slug}"),
                     String::new(),
                     format!("✘ {}", crate::msg::describe(error)),
-                    "Force deleting will discard uncommitted changes in the worktree.".to_string(),
+                    "Force deleting removes the worktree despite the conflict and discards uncommitted changes.".to_string(),
                 ],
             )
             .with_marks()
@@ -757,6 +770,20 @@ mod tests {
                 force: true,
                 delete_branch: true,
             }]
+        );
+    }
+
+    #[test]
+    fn confirm_delete_warns_when_worktree_map_shows_active_agent() {
+        use crate::msg::{Loaded, Msg};
+        let mut app = app();
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(worktree_map())));
+        update(&mut app, key('5'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 140, 24);
+        assert!(
+            screen.contains("An active agent session is running in this worktree."),
+            "{screen}"
         );
     }
 }

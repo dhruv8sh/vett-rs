@@ -521,7 +521,9 @@ impl Vcs for GitVcs {
         }
         let path_str = path_arg(&path)?;
         let mut args = vec!["worktree", "remove"];
-        if force {
+        // A worktree whose directory is already deleted from disk has nothing to lose,
+        // and git refuses `worktree remove` on a missing directory without `--force`.
+        if force || !path.exists() {
             args.push("--force");
         }
         args.push(path_str);

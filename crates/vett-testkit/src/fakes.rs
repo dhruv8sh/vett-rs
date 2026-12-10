@@ -1430,6 +1430,7 @@ pub struct FakeVcs {
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
+    remove_calls: Mutex<Vec<(PathBuf, bool)>>,
     git_in_flight: Mutex<(usize, usize)>,
     fail_next_fetch: Mutex<Option<PortError>>,
     fail_next_detached: Mutex<Option<PortError>>,
@@ -1441,6 +1442,10 @@ pub struct FakeVcs {
 }
 
 impl FakeVcs {
+    pub fn remove_calls(&self) -> Vec<(PathBuf, bool)> {
+        self.remove_calls.lock().unwrap().clone()
+    }
+
     /// Makes `merged_since` report `branch` of `root` as merged (whatever the base and time).
     pub fn set_merged(&self, root: &str, branch: &str) {
         self.merged
@@ -1721,6 +1726,10 @@ impl Vcs for FakeVcs {
         path: &Path,
         force: bool,
     ) -> Result<(), PortError> {
+        self.remove_calls
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), force));
         if let Some(e) = self.fail_next_remove.lock().unwrap().take() {
             return Err(e);
         }

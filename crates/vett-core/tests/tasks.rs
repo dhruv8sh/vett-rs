@@ -10,12 +10,15 @@ use vett_core::services::events::EventLog;
 use vett_core::services::tasks::{NewTask, TaskService};
 use vett_core::task::{TaskKind, TaskStatus};
 use vett_testkit::builders::{pr, project, repo_info};
-use vett_testkit::fakes::{FakeForge, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds};
+use vett_testkit::fakes::{
+    FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
+};
 
 struct Harness {
     store: Arc<MemStore>,
     vcs: Arc<FakeVcs>,
     forge: Arc<FakeForge>,
+    processes: Arc<FakeProcesses>,
     publisher: Arc<RecordingPublisher>,
     tasks: TaskService,
     widget: ProjectId,
@@ -35,6 +38,7 @@ async fn harness() -> Harness {
         publisher.clone(),
     ));
     let forge = Arc::new(FakeForge::default());
+    let processes = Arc::new(FakeProcesses::default());
     let tasks = TaskService::new(
         store.clone(),
         store.clone(),
@@ -44,11 +48,13 @@ async fn harness() -> Harness {
         Arc::new(SeqIds::default()),
         events,
         PathBuf::from("/data/worktrees"),
-    );
+    )
+    .with_processes(processes.clone());
     Harness {
         store,
         vcs,
         forge,
+        processes,
         publisher,
         tasks,
         widget: widget.id,
@@ -842,4 +848,97 @@ async fn worktree_dir_setting_controls_where_new_task_worktrees_live() {
         rel.worktree,
         PathBuf::from("/src/widget/.worktrees/local-wt")
     );
+}
+
+#[tokio::test]
+async fn delete_and_abandon_force_remove_when_worktree_dir_is_missing_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("widget");
+    let wt_root = tmp.path().join("worktrees");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Arc::new(MemStore::default());
+    let vcs = Arc::new(FakeVcs::default());
+    vcs.add_repo(
+        root.to_str().unwrap(),
+        repo_info(root.to_str().unwrap(), Some("acme/widget")),
+    );
+    let p = project(1, "widget", root.to_str().unwrap(), "acme/widget");
+    store.insert_project(&p).await.unwrap();
+    let clock = Arc::new(FixedClock::default());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let events = Arc::new(EventLog::new(store.clone(), clock.clone(), publisher));
+    let tasks = TaskService::new(
+        store.clone(),
+        store.clone(),
+        vcs.clone(),
+        Arc::new(FakeForge::default()),
+        clock,
+        Arc::new(SeqIds::default()),
+        events,
+        wt_root,
+    );
+
+    let to_delete = tasks.create(new(p.id, "gone delete")).await.unwrap();
+    let to_abandon = tasks.create(new(p.id, "gone abandon")).await.unwrap();
+    let intact = tasks.create(new(p.id, "still here")).await.unwrap();
+    std::fs::create_dir_all(&intact.worktree).unwrap();
+    // Missing dirs still registered in fake VCS must trigger `force = true` so real git removes them.
+    assert!(!to_delete.worktree.exists());
+    assert!(!to_abandon.worktree.exists());
+
+    tasks.delete(to_delete.id, true, false, true).await.unwrap();
+    tasks.abandon(to_abandon.id, true, false).await.unwrap();
+    tasks.delete(intact.id, true, false, true).await.unwrap();
+
+    let calls = vcs.remove_calls();
+    assert_eq!(
+        calls,
+        vec![
+            (to_delete.worktree, true),
+            (to_abandon.worktree, true),
+            (intact.worktree, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delete_and_abandon_refuse_while_active_agent_runs_unless_forced() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "busy task")).await.unwrap();
+    h.processes.set_agents(vec![vett_core::agent::AgentProcess {
+        pid: 77,
+        parent: None,
+        started: "2026-12-10T10:00:00Z".parse().unwrap(),
+        cwd: t.worktree.join("src"),
+        vett_task: Some(t.slug.clone()),
+        launcher: "claude".into(),
+        status: None,
+    }]);
+
+    let del_err = h.tasks.delete(t.id, true, false, false).await.unwrap_err();
+    assert!(matches!(&del_err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(t.id).await.unwrap().is_some());
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&t.worktree));
+
+    let ab_err = h.tasks.abandon(t.id, true, false).await.unwrap_err();
+    assert!(matches!(&ab_err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+
+    // Forced deletion proceeds even with the active agent check.
+    h.tasks.delete(t.id, true, true, true).await.unwrap();
+    assert!(h.store.get_task(t.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delete_refuses_checked_out_branch_before_mutating() {
+    let h = harness().await;
+    let keep = h.tasks.create(new(h.widget, "keep wt")).await.unwrap();
+    let err = h
+        .tasks
+        .delete(keep.id, false, false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, CoreError::Port(p) if p.kind == PortErrorKind::Conflict));
+    assert!(h.store.get_task(keep.id).await.unwrap().is_some());
+    assert!(h.vcs.branches("/src/widget").contains(&keep.branch));
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&keep.worktree));
 }

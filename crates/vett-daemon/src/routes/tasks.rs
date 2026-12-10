@@ -296,12 +296,14 @@ pub async fn launch_plan(
             None
         }
     };
-    let project_root = s
-        .projects
-        .find(&task.project.to_string())
-        .await
-        .ok()
-        .map(|p| p.root.display().to_string());
+    let project_root = Some(
+        s.projects
+            .find(&task.project.to_string())
+            .await?
+            .root
+            .display()
+            .to_string(),
+    );
     Ok(Json(TaskLaunchPlanDto {
         profile: selection.profile.map(|(name, _)| name.to_string()),
         mode: selection

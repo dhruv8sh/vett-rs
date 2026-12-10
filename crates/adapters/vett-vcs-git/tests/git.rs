@@ -374,6 +374,27 @@ async fn dirty_worktree_needs_force() {
 }
 
 #[tokio::test]
+async fn removing_missing_worktree_directory_unregisters_it_without_force() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt-gone");
+    vcs.create_worktree(&root, &wt, "vett/gone", "main")
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert!(!wt.exists());
+
+    vcs.remove_worktree(&root, &wt, false).await.unwrap();
+    assert!(
+        !vcs.list_worktrees(&root)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.path == wt)
+    );
+}
+
+#[tokio::test]
 async fn removal_works_through_a_symlink_or_non_canonical_path() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");

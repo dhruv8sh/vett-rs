@@ -51,7 +51,7 @@ fn is_idle(row: &WorktreeRowDto) -> bool {
         .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
-fn is_busy(row: &WorktreeRowDto) -> bool {
+pub(crate) fn is_busy(row: &WorktreeRowDto) -> bool {
     row.agents
         .as_ref()
         .is_some_and(|a| a.iter().any(AgentDto::is_active_agent))
@@ -572,12 +572,12 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     if all.is_some_and(|m| !m.warnings.is_empty()) {
         title.push_str(" ⚠ some projects failed");
     }
-    if let (Some(map), Some(tasks)) = (all, app.data.tasks.as_deref()) {
-        let missing = tasks
+    if let Some(map) = all {
+        let missing = map
+            .items
             .iter()
-            .filter(|t| app.matches_project_id(&t.project_id))
-            .filter(|t| t.status != "done" && t.status != "abandoned")
-            .filter(|t| !map.items.iter().any(|w| w.path == t.worktree))
+            .filter(|r| app.matches_project_name(Some(r.project.as_str())))
+            .filter(|r| r.kind == "task" && r.missing)
             .count();
         if missing == 1 {
             title.push_str(" · 1 task missing worktree (5 Tasks)");
@@ -984,9 +984,9 @@ mod tests {
     #[test]
     fn title_notes_active_tasks_missing_from_worktree_map() {
         let mut app = open();
-        if let Some(tasks) = app.data.tasks.as_mut() {
-            tasks[1].worktree = "/wt/orphaned".into();
-        }
+        let mut map = worktree_map();
+        map.items[1].missing = true;
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
         let screen = render(&app, 160, 12);
         assert!(
             screen.contains("1 task missing worktree (5 Tasks)"),

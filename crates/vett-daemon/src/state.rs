@@ -351,7 +351,8 @@ impl AppState {
             events.clone(),
             worktree_root,
         )
-        .with_settings(settings.clone());
+        .with_settings(settings.clone())
+        .with_processes(ports.processes.clone());
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
