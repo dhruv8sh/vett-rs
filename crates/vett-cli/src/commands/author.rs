@@ -45,6 +45,9 @@ pub async fn issue(ctx: &Ctx, command: IssueCommand) -> CmdResult {
         IssueCommand::Status(args) => {
             super::item::status(ctx, vett_api::ItemKindDto::Issue, args).await
         }
+        IssueCommand::Graph(args) => super::issue_graph::graph(ctx, args).await,
+        IssueCommand::Ready(args) => super::issue_graph::ready(ctx, args).await,
+        IssueCommand::Plan(args) => super::issue_graph::plan(ctx, args).await,
     }
 }
 

@@ -1,0 +1,9 @@
+alice (load 2)
+  wave 1  #1 Issue 1
+  wave 2  #2 Issue 2
+lane 2 (load 2)
+  wave 1  #3 Issue 3
+  wave 2  #4 Issue 4  ← waits on #1 from alice  ← outside the plan: #9
+
+Hand-offs (1):
+  #1 (alice) → #4 (lane 2)

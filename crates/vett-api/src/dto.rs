@@ -1817,6 +1817,10 @@ pub enum ItemChangeDto {
         by: u64,
         blocked: bool,
     },
+    /// These logins were added to the issue's assignees.
+    Assignees {
+        add: Vec<String>,
+    },
     /// The item now has Status `status` on board `board` (its title).
     Status {
         board: String,
@@ -1843,7 +1847,25 @@ pub struct SetParentReq {
     pub parent: Option<u64>,
 }
 
-/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: marks the issue as
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/assignees`: logins to add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddAssigneesReq {
+    pub add: Vec<String>,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/comment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentReq {
+    pub body: String,
+}
+
+/// A posted comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentDto {
+    pub url: String,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: issue `number` is
 /// blocked by issue `by` (`blocked`), or no longer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetBlockedByReq {

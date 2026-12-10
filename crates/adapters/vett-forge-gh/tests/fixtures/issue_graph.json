@@ -1,0 +1,25 @@
+[
+  {"data": {"repository": {"issues": {"pageInfo": {"hasNextPage": true, "endCursor": "a"}, "nodes": [
+    {"number": 1, "title": "Epic", "state": "OPEN", "url": "https://github.com/acme/widget/issues/1",
+     "author": {"login": "octocat"}, "assignees": {"nodes": []}, "labels": {"nodes": [{"name": "epic"}]},
+     "milestone": {"title": "v1"}, "parent": null, "blockedBy": {"nodes": []},
+     "closedByPullRequestsReferences": {"nodes": []}},
+    {"number": 2, "title": "Parser", "state": "OPEN", "url": "https://github.com/acme/widget/issues/2",
+     "author": null, "assignees": {"nodes": [{"login": "bob"}]}, "labels": {"nodes": [{"name": "size:3"}]},
+     "milestone": null,
+     "parent": {"number": 1, "title": "Epic", "state": "OPEN", "url": "https://github.com/acme/widget/issues/1", "repository": {"nameWithOwner": "acme/widget"}},
+     "blockedBy": {"nodes": [
+       {"number": 9, "title": "Old fix", "state": "CLOSED", "url": "https://github.com/acme/widget/issues/9", "repository": {"nameWithOwner": "acme/widget"}},
+       {"number": 4, "title": "Lib API", "state": "OPEN", "url": "https://github.com/acme/lib/issues/4", "repository": {"nameWithOwner": "acme/lib"}}
+     ]},
+     "closedByPullRequestsReferences": {"nodes": [
+       {"number": 7, "title": "Add parser", "state": "OPEN", "url": "https://github.com/acme/widget/pull/7", "baseRefName": "main", "author": {"login": "bob"}}
+     ]}}
+  ]}}}},
+  {"data": {"repository": {"issues": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
+    {"number": 3, "title": "Docs", "state": "OPEN", "url": "https://github.com/acme/widget/issues/3",
+     "author": {"login": "ann"}, "assignees": {"nodes": []}, "labels": {"nodes": []},
+     "milestone": null, "parent": null, "blockedBy": {"nodes": []},
+     "closedByPullRequestsReferences": {"nodes": []}}
+  ]}}}}
+]

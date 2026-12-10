@@ -8,7 +8,7 @@ use crate::Timestamp;
 use crate::ids::ProjectId;
 
 /// A GitHub repository in `owner/name` form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RepoSlug {
     pub owner: String,
     pub name: String,

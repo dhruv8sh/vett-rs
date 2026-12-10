@@ -11,6 +11,7 @@
 pub mod author;
 pub mod builds;
 pub mod dashboard;
+pub mod graph;
 pub mod item_edit;
 pub mod launch;
 pub mod milestones;
@@ -43,6 +44,7 @@ pub fn shown(view: ViewId) -> &'static [Resource] {
         ViewId::Milestones => milestones::SHOWN,
         ViewId::Worktrees => worktrees::SHOWN,
         ViewId::Settings => &[],
+        ViewId::Graph => graph::SHOWN,
     }
 }
 
@@ -69,6 +71,7 @@ fn view_keys(view: ViewId) -> &'static [(&'static str, &'static str)] {
         ViewId::Milestones => milestones::KEYS,
         ViewId::Worktrees => worktrees::KEYS,
         ViewId::Settings => settings::KEYS,
+        ViewId::Graph => graph::KEYS,
     }
 }
 
@@ -83,6 +86,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         ViewId::Worktrees => worktrees::on_key(app, key),
         ViewId::Tasks => tasks::on_key(app, key),
         ViewId::Settings => settings::on_key(app, key),
+        ViewId::Graph => graph::on_key(app, key),
     }
 }
 
@@ -96,6 +100,7 @@ pub fn nav(app: &mut App, nav: Nav) {
         ViewId::Milestones => milestones::nav(app, nav),
         ViewId::Worktrees => worktrees::nav(app, nav),
         ViewId::Settings => settings::nav(app, nav),
+        ViewId::Graph => graph::nav(app, nav),
     }
 }
 
@@ -108,6 +113,7 @@ pub fn on_loaded(app: &mut App, resource: Resource) {
         Resource::MyPrs | Resource::ReviewRequests => prs::on_loaded(app),
         Resource::Milestones => milestones::on_loaded(app),
         Resource::Worktrees => worktrees::on_loaded(app),
+        Resource::IssueGraph => graph::on_loaded(app),
         Resource::Status | Resource::Reviews | Resource::Costs | Resource::WorktreeSizes => {}
     }
     reviews::on_loaded(app, resource);
@@ -135,6 +141,7 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
         ViewId::Milestones => Some(&mut app.milestones.filter),
         ViewId::Settings if app.settings.editor.is_some() => None,
         ViewId::Settings => Some(&mut app.settings.filter),
+        ViewId::Graph => Some(&mut app.graph.filter),
     }
 }
 
@@ -146,6 +153,8 @@ pub fn refollow(app: &mut App) {
     prs::on_loaded(app);
     milestones::on_loaded(app);
     worktrees::on_loaded(app);
+    let len = graph::rows(app).len();
+    app.graph.sel.clamp(len);
     project_views::follow(app);
     reviews::follow(app);
     let len = settings::rows(app).len();
@@ -159,6 +168,7 @@ fn pane_len(app: &App, pane: PaneId) -> usize {
         PaneId::Prs => prs::entries(app).len(),
         PaneId::Builds => builds::ordered(app).len(),
         PaneId::Tasks => tasks::visible(app).len(),
+        PaneId::Graph => graph::rows(app).len(),
         PaneId::Worktrees => worktrees::visible(app).len(),
         PaneId::Milestones => milestones::list_rows(app).len(),
         PaneId::ViewItems => app.milestones.view.as_ref().map_or(0, |v| v.items().len()),
@@ -180,6 +190,7 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
         PaneId::Prs => &mut app.prs.sel,
         PaneId::Builds => &mut app.builds.sel,
         PaneId::Tasks => &mut app.tasks.sel,
+        PaneId::Graph => &mut app.graph.sel,
         PaneId::Worktrees => &mut app.worktrees.sel,
         PaneId::Milestones => &mut app.milestones.sel,
         PaneId::MilestoneItems => &mut app.milestones.open.as_mut()?.sel,
@@ -239,6 +250,7 @@ pub fn remember(app: &mut App) {
     worktrees::remember(app);
     reviews::remember(app);
     milestones::remember(app);
+    graph::remember(app);
 }
 
 /// Per-view polling after every message (e.g. the selected build's log).
@@ -281,5 +293,6 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         ViewId::Milestones => milestones::draw(app, frame, area),
         ViewId::Worktrees => worktrees::draw(app, frame, area),
         ViewId::Settings => settings::draw(app, frame, area),
+        ViewId::Graph => graph::draw(app, frame, area),
     }
 }

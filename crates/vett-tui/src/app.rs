@@ -17,8 +17,8 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
 use crate::views::{
-    self, author, builds, dashboard, item_edit, launch, milestones, new_task, prs, review_start,
-    reviews, settings, tasks, worktrees,
+    self, author, builds, dashboard, graph, item_edit, launch, milestones, new_task, prs,
+    review_start, reviews, settings, tasks, worktrees,
 };
 use crate::widgets::{
     ChecklistItem, ChecklistPicker, ConfirmDialog, FilterKey, Hit, HitMap, Hover, LogPane, Nav,
@@ -42,11 +42,12 @@ pub enum ViewId {
     Milestones,
     Worktrees,
     Settings,
+    Graph,
 }
 
 impl ViewId {
     /// In tab order; tab `n` (key `n`) is `ALL[n - 1]`.
-    pub const ALL: [ViewId; 8] = [
+    pub const ALL: [ViewId; 9] = [
         Self::Dashboard,
         Self::Reviews,
         Self::Prs,
@@ -55,6 +56,7 @@ impl ViewId {
         Self::Milestones,
         Self::Worktrees,
         Self::Settings,
+        Self::Graph,
     ];
 
     pub fn title(self) -> &'static str {
@@ -67,6 +69,7 @@ impl ViewId {
             Self::Milestones => "Milestones",
             Self::Worktrees => "Worktrees",
             Self::Settings => "Settings",
+            Self::Graph => "Graph",
         }
     }
 
@@ -74,7 +77,7 @@ impl ViewId {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
 
-    /// The view of number key `c` (`'1'..='8'`).
+    /// The view of number key `c` (`'1'..='9'`).
     pub fn from_digit(c: char) -> Option<Self> {
         let n = c.to_digit(10)? as usize;
         Self::ALL.get(n.checked_sub(1)?).copied()
@@ -112,6 +115,8 @@ pub struct Data {
     pub worktrees: Option<vett_api::WorktreeMapDto>,
     /// The disk each worktree uses.
     pub worktree_sizes: Option<ListDto<vett_api::DiskUsageDto>>,
+    /// The filtered issue dependency graph (the Graph tab).
+    pub issue_graph: Option<vett_api::IssueGraphDto>,
 }
 
 impl Data {
@@ -129,6 +134,7 @@ impl Data {
             Loaded::ProjectViews(v) => self.project_views = Some(v),
             Loaded::Worktrees(v) => self.worktrees = Some(v),
             Loaded::WorktreeSizes(v) => self.worktree_sizes = Some(v),
+            Loaded::IssueGraph(v) => self.issue_graph = Some(v),
         }
     }
 }
@@ -207,6 +213,8 @@ pub enum Action {
         item: ItemRef,
         milestone: Option<String>,
     },
+    /// A Graph tab action (its blockers).
+    Graph(graph::GraphAction),
     /// Add and remove labels of `item` on GitHub (confirmed).
     EditLabels {
         item: ItemRef,
@@ -362,6 +370,11 @@ pub enum Modal {
     ReviewStart(Box<crate::views::review_start::ReviewStartForm>),
     /// The new task form (`n` in Tasks).
     NewTask(new_task::NewTaskForm),
+    /// A Graph tab question: its GitHub filter, a blocker, or an export file.
+    GraphInput {
+        dialog: crate::widgets::InputDialog,
+        purpose: views::graph::GraphInput,
+    },
     /// A pull request or issue being written (`p` in Tasks, `I`, `i` in a review draft).
     Author(Box<author::AuthorForm>),
 }
@@ -417,6 +430,8 @@ pub struct FetchOptions {
     pub reviews_limit: u32,
     pub prs_seq: u64,
     pub requests_seq: u64,
+    /// The Graph tab's query (its filter, and whether to skip the daemon's cache).
+    pub graph: vett_api::IssueGraphParams,
 }
 
 impl FetchOptions {
@@ -437,6 +452,7 @@ pub struct App {
     pub worktrees: worktrees::WorktreesState,
     pub reviews: reviews::ReviewsState,
     pub milestones: milestones::MilestonesState,
+    pub graph: views::graph::GraphState,
     pub settings: settings::SettingsState,
     pub modal: Option<Modal>,
     pub status: Option<StatusMessage>,
@@ -484,6 +500,7 @@ impl App {
             worktrees: worktrees::WorktreesState::default(),
             reviews: reviews::ReviewsState::default(),
             milestones: milestones::MilestonesState::default(),
+            graph: views::graph::GraphState::default(),
             settings: settings::SettingsState::default(),
             modal: None,
             status: None,
@@ -516,6 +533,7 @@ impl App {
             reviews_limit: self.reviews.runs_limit,
             prs_seq: self.prs_seq,
             requests_seq: self.requests_seq,
+            graph: views::graph::params(&self.graph.query, None).unwrap_or_default(),
         }
     }
 
@@ -540,6 +558,11 @@ impl App {
                         .any(|r| self.matches_project_or_repo(&r.project_id, &r.repo))
                 });
                 self.prs.requested.streaming = !has_visible;
+            }
+            Effect::Fetch(Resource::IssueGraph) => {
+                let mut opts = self.fetch_options();
+                opts.graph.refresh = std::mem::take(&mut self.graph.force);
+                return opts;
             }
             _ => {}
         }
@@ -1080,6 +1103,10 @@ fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
             app.request(&[Resource::Builds, Resource::Status])
         }
         Done::ItemUpdated(update) => item_edit::on_updated(app, &update),
+        Done::Written(path) => {
+            app.info(format!("wrote {path}"));
+            Vec::new()
+        }
         Done::MilestoneChanged(text) => milestones::on_changed(app, text),
         Done::Launched {
             slug,
@@ -1637,6 +1664,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Modal::Launch(form) => launch::key(app, form, key),
         Modal::ReviewStart(form) => review_start::key(app, form, key),
         Modal::NewTask(form) => new_task::key(app, form, key),
+        Modal::GraphInput { dialog, purpose } => views::graph::input_key(app, dialog, purpose, key),
         Modal::Author(form) => author::key(app, form, key),
         Modal::Input { dialog, form } => milestones::input_key(app, dialog, form, key),
         Modal::Notice(mut notice) => {
@@ -1795,7 +1823,13 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             }
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
             Some(Modal::ReviewStart(form)) => review_start::wheel(form, !up),
-            Some(Modal::NewTask(_) | Modal::Author(_) | Modal::Input { .. }) | None => {}
+            Some(
+                Modal::NewTask(_)
+                | Modal::Author(_)
+                | Modal::Input { .. }
+                | Modal::GraphInput { .. },
+            )
+            | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
     }
@@ -1868,6 +1902,7 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             app.info(format!("setting the milestone of {}…", item.label()));
             vec![Effect::SetMilestone { item, milestone }]
         }
+        Action::Graph(action) => graph::perform(app, action),
         Action::EditLabels { item, add, remove } => {
             app.info(format!("changing the labels of {}…", item.label()));
             vec![Effect::EditLabels { item, add, remove }]
@@ -2015,11 +2050,15 @@ mod tests {
         update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Settings);
         update(&mut app, code(KeyCode::Tab));
+        assert_eq!(app.view, ViewId::Graph);
+        update(&mut app, code(KeyCode::Tab));
         assert_eq!(app.view, ViewId::Dashboard);
         update(&mut app, code(KeyCode::BackTab));
+        assert_eq!(app.view, ViewId::Graph);
+        update(&mut app, key('8'));
         assert_eq!(app.view, ViewId::Settings);
-        update(&mut app, key('9'));
-        assert_eq!(app.view, ViewId::Settings);
+        update(&mut app, key('0'));
+        assert_eq!(app.view, ViewId::Settings, "no tab 0");
         update(&mut app, key('7'));
         assert_eq!(app.view, ViewId::Worktrees);
         update(&mut app, key('8'));

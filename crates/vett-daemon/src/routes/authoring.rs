@@ -295,6 +295,9 @@ pub async fn create_issue(
             },
         )
         .await?;
+    if let Some(repo) = &project.repo {
+        s.forge_query.invalidate_graph(repo);
+    }
     let open = s
         .settings
         .flag(Some(project.id), "open_in_browser.on_create_issue")

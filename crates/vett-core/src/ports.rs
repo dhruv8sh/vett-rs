@@ -210,6 +210,30 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
+    /// Comments `body` on issue or pull request `number` of `repo`; the comment's URL.
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError>;
+    /// Adds `logins` to the assignees of issue `number` of `repo` (keeping the others).
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError>;
+    /// Every open issue of `repo` (all issues with `closed`) with its parent, blockers and
+    /// closing pull requests, plus a stub ([`GraphIssue::stub`]) of each parent and blocker
+    /// it names, which may be closed or in another repository.
+    ///
+    /// [`GraphIssue::stub`]: crate::issue_graph::GraphIssue::stub
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<crate::issue_graph::GraphIssue>, PortError>;
     /// The projects (boards) that issues and pull requests `numbers` of `repo` are on, each
     /// with the item's Status, fetched in batches (never one request per item): number to
     /// its project items, in the forge's order. Numbers on no project may be absent.

@@ -1,0 +1,16 @@
+digraph plan {
+  rankdir=LR;
+  node [shape=box, style="rounded,filled", fontname="Helvetica"];
+  subgraph cluster_0 {
+    label="alice · load 2";
+    "acme/widget#1" [label="W1 · #1 Issue 1", fillcolor="#c8e6c9", URL="https://github.com/acme/widget/issues/1"];
+    "acme/widget#2" [label="W2 · #2 Issue 2", fillcolor="#ffcdd2", URL="https://github.com/acme/widget/issues/2"];
+  }
+  subgraph cluster_1 {
+    label="lane 2 · load 2";
+    "acme/widget#3" [label="W1 · #3 Issue 3", fillcolor="#c8e6c9", URL="https://github.com/acme/widget/issues/3"];
+    "acme/widget#4" [label="W2 · #4 Issue 4", fillcolor="#ffcdd2", URL="https://github.com/acme/widget/issues/4"];
+  }
+  "acme/widget#1" -> "acme/widget#2";
+  "acme/widget#1" -> "acme/widget#4" [color="#c62828", penwidth=2.5];
+}

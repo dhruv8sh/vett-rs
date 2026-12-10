@@ -1252,6 +1252,147 @@ pub enum IssueCommand {
     Block(IssueBlockArgs),
     /// Set an issue's Status on the project's board (`[projects."owner/name"] board`)
     Status(ItemStatusArgs),
+    /// The dependency graph across issues (parents and blockers), as a tree, dot, Mermaid
+    /// or JSON, or drawn to a file with --diagram
+    #[command(after_help = GRAPH_HELP)]
+    Graph(IssueGraphArgs),
+    /// Open issues you can start now: nothing open blocks them and they have no open
+    /// sub-issues
+    Ready(IssueReadyArgs),
+    /// Split the open issues among developers: waves that can run in parallel, and one
+    /// lane per developer with few hand-offs
+    #[command(after_help = PLAN_HELP)]
+    Plan(IssuePlanArgs),
+}
+
+const GRAPH_HELP: &str = "\
+By default the graph shows open issues of every registered project, and closed issues only
+while they block an open one. Blockers outside the filters are shown dashed.
+
+Examples:
+  vett issue graph --current --milestone v0.5.0
+  vett issue graph --root 44 --format mermaid
+  vett issue graph --label bug --diagram graph.svg   (needs Graphviz `dot`)
+  vett issue graph --milestone v0.5.0 --diagram graph.md";
+
+const PLAN_HELP: &str = "\
+Sizes come from `size:N`, `size:S|M|L|XL`, `estimate:N` or `points:N` labels (1 otherwise).
+Issues already assigned to a named developer stay in that developer's lane.
+
+Examples:
+  vett issue plan --current --milestone v0.5.0 --devs 3
+  vett issue plan --devs alice,bob --diagram plan.md";
+
+/// Which issues the graph, ready list and plan cover. Filters combine.
+#[derive(Debug, Args)]
+pub struct IssueGraphFilterArgs {
+    /// Only the project containing the current directory
+    #[arg(long, conflicts_with = "project")]
+    pub current: bool,
+    /// Only this project (name, id, root or owner/name); repeatable
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Vec<String>,
+    /// Only issues in this milestone
+    #[arg(long)]
+    pub milestone: Option<String>,
+    /// Only issues with this label; repeatable (all must match)
+    #[arg(long = "label", value_name = "LABEL")]
+    pub labels: Vec<String>,
+    /// Issues by state (default: open, and closed ones that block an open one)
+    #[arg(long, value_enum)]
+    pub state: Option<GraphStateArg>,
+    /// Only issues assigned to this login (`@me` for you)
+    #[arg(long)]
+    pub assignee: Option<String>,
+    /// Only issues opened by this login (`@me` for you)
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Only issues in this board Status, e.g. `Todo`
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Only this issue's sub-tree and what blocks or depends on it (`N` or `owner/name#N`)
+    #[arg(long, value_name = "ISSUE")]
+    pub root: Option<String>,
+    /// Only issues whose title contains this text (or `#N`)
+    #[arg(long, short = 'q')]
+    pub query: Option<String>,
+    /// Fetch from GitHub now instead of reusing the last two minutes' fetch
+    #[arg(long)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GraphStateArg {
+    Open,
+    Closed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphFormat {
+    Tree,
+    Dot,
+    Mermaid,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueGraphArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = GraphFormat::Tree)]
+    pub format: GraphFormat,
+    /// Draw it to FILE: `.svg`/`.png`/`.pdf` (Graphviz), `.dot`/`.gv`, `.mmd` (Mermaid), or
+    /// `.md` (Mermaid in Markdown)
+    #[arg(long, value_name = "FILE")]
+    pub diagram: Option<PathBuf>,
+    /// Comment the graph (Mermaid) on this issue or pull request (`N` or `owner/name#N`),
+    /// after showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Do not ask before posting
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueReadyArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct IssuePlanArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+    /// How many developers, or their comma-separated logins
+    #[arg(long, default_value = "1", value_name = "N|LOGINS")]
+    pub devs: String,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = GraphFormat::Tree)]
+    pub format: GraphFormat,
+    /// Draw the swimlanes to FILE (as for `vett issue graph --diagram`)
+    #[arg(long, value_name = "FILE")]
+    pub diagram: Option<PathBuf>,
+    /// Comment the plan on this issue or pull request (`N` or `owner/name#N`), after
+    /// showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Re-plan from a previous plan (`--format json` output, or `--save`'s file): its issues
+    /// stay in their lanes where balance allows, and what changed is listed
+    #[arg(long, value_name = "PLAN.json")]
+    pub since: Option<PathBuf>,
+    /// Also write the plan as JSON to FILE, for a later `--since`
+    #[arg(long, value_name = "PLAN.json")]
+    pub save: Option<PathBuf>,
+    /// Assign each unassigned issue on GitHub to its lane's developer (needs --devs with
+    /// logins), after listing them and asking
+    #[arg(long)]
+    pub assign: bool,
+    /// Do not ask before posting or assigning
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]

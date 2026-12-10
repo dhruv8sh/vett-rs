@@ -8,6 +8,7 @@ use futures::stream::{self, BoxStream, FuturesUnordered, StreamExt};
 use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError};
 use crate::forge::{Issue, ListQuery, PullRequest};
+use crate::issue_graph::{GraphIssue, IssueGraph};
 use crate::ports::{Forge, Store};
 use crate::project::{Project, RepoSlug};
 use crate::services::boards::{BoardPrefs, Boards};
@@ -80,7 +81,18 @@ pub struct ForgeQueryService {
     store: Arc<dyn Store>,
     forge: Arc<dyn Forge>,
     boards: Boards,
+    graph_cache: std::sync::Mutex<HashMap<RepoSlug, CachedGraph>>,
 }
+
+/// One repository's issues with their links, as last fetched.
+struct CachedGraph {
+    at: std::time::Instant,
+    closed: bool,
+    issues: Vec<GraphIssue>,
+}
+
+/// How long a repository's fetched issue graph is reused.
+pub const GRAPH_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 const WAVE_CAPS: &[u32] = &[20, 100];
 
@@ -151,6 +163,7 @@ impl ForgeQueryService {
             store,
             forge,
             boards,
+            graph_cache: std::sync::Mutex::default(),
         }
     }
 
@@ -279,6 +292,90 @@ impl ForgeQueryService {
             .await;
         listing.warnings.extend(warnings);
         Ok(listing)
+    }
+
+    /// The issue graph of every repository in scope: open issues (all with `closed`), their
+    /// board Status, and stubs of the issues they link to. A repository's fetch is reused
+    /// for [`GRAPH_TTL`] unless `refresh`; one that fails adds a warning.
+    pub async fn issue_graph(
+        &self,
+        scope: Scope,
+        closed: bool,
+        refresh: bool,
+    ) -> CoreResult<(IssueGraph, Vec<RepoWarning>)> {
+        let repos = self.repos(scope).await?;
+        let results = join_all(repos.iter().map(|r| self.repo_graph(r, closed, refresh))).await;
+        let mut issues = Vec::new();
+        let mut warnings = Vec::new();
+        for (repo, result) in repos.iter().zip(results) {
+            match result {
+                Ok(found) => issues.extend(found),
+                Err(error) => warnings.push(RepoWarning {
+                    repo: repo.clone(),
+                    error,
+                    board: false,
+                }),
+            }
+        }
+        if !repos.is_empty() && warnings.len() == repos.len() {
+            return Err(CoreError::Port(warnings.swap_remove(0).error));
+        }
+        Ok((IssueGraph::new(issues), warnings))
+    }
+
+    /// Forgets the cached issue graph of `repo` (after its issues' links change).
+    pub fn invalidate_graph(&self, repo: &RepoSlug) {
+        self.graph_cache
+            .lock()
+            .expect("graph cache poisoned")
+            .remove(repo);
+    }
+
+    async fn repo_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+        refresh: bool,
+    ) -> Result<Vec<GraphIssue>, PortError> {
+        if !refresh {
+            let cache = self.graph_cache.lock().expect("graph cache poisoned");
+            if let Some(hit) = cache.get(repo)
+                && (hit.closed || !closed)
+                && hit.at.elapsed() < GRAPH_TTL
+            {
+                return Ok(hit
+                    .issues
+                    .iter()
+                    .filter(|i| closed || i.stub || i.is_open())
+                    .cloned()
+                    .collect());
+            }
+        }
+        let mut issues = self.forge.issue_graph(repo, closed).await?;
+        // Board Status matters for open issues only; a missing board is not an error here.
+        let (mut open, rest): (Vec<GraphIssue>, Vec<GraphIssue>) =
+            issues.drain(..).partition(|i| !i.stub && i.is_open());
+        let _ = self
+            .boards
+            .annotate(
+                &mut open,
+                |i| (&i.key.repo, i.key.number),
+                |i| &mut i.board_status,
+            )
+            .await;
+        open.extend(rest);
+        self.graph_cache
+            .lock()
+            .expect("graph cache poisoned")
+            .insert(
+                repo.clone(),
+                CachedGraph {
+                    at: std::time::Instant::now(),
+                    closed,
+                    issues: open.clone(),
+                },
+            );
+        Ok(open)
     }
 
     /// Distinct repositories in scope: two clones of one GitHub repo are queried once.
