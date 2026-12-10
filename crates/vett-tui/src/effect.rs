@@ -166,6 +166,22 @@ pub enum Effect {
     /// Set task `id`'s priority; answered with `Msg::Done(Done::TaskUpdated)` or
     /// `Msg::Failed`.
     SetTaskPriority { id: String, priority: String },
+    /// Abandon task `id`; answered with `Msg::Done(Done::TaskAbandoned)` or `Msg::Failed`.
+    AbandonTask {
+        id: String,
+        slug: String,
+        remove_worktree: bool,
+        force: bool,
+    },
+    /// Delete task `id`; answered with `Msg::Done(Done::TaskDeleted)` or
+    /// `Msg::TaskDeleteFailed`.
+    DeleteTask {
+        id: String,
+        slug: String,
+        remove_worktree: bool,
+        force: bool,
+        delete_branch: bool,
+    },
     /// Ask the agent for a new task's base branch in `project` (none: the project vett was
     /// started in), for `issue` (`owner/name`, number) if given; answered with
     /// `Msg::BaseSuggested`.
@@ -232,6 +248,9 @@ pub enum Effect {
     /// Open a terminal with the user's shell in worktree `path` of `project`; answered with
     /// `Msg::Done(Done::ShellOpened)` or `Msg::Failed`.
     OpenShell { path: String, project: String },
+    /// Open `apps.vscode` (default `code`) at `path` of `project`; answered with
+    /// `Msg::Done(Done::VscodeOpened)` or `Msg::Failed`.
+    OpenVscode { path: String, project: String },
     /// Open claude without a prompt in a terminal in worktree `path` (one that belongs to no
     /// task); answered with `Msg::Done(Done::Launched)` or `Msg::Failed`.
     LaunchPlain { path: String, project: String },
@@ -259,6 +278,8 @@ pub struct LaunchSpec {
     pub slug: String,
     pub project: String,
     pub worktree: String,
+    /// When `Some`, opens VS Code at this project root while the prompt directs the agent to `worktree`.
+    pub workspace: Option<String>,
     pub launcher: String,
     pub prompt: String,
     /// Attached files, relative to the worktree.

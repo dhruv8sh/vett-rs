@@ -12,12 +12,13 @@ use vett_core::event::Event;
 use vett_core::event::{EventKind, NewEvent};
 use vett_core::forge::{ItemState, ListQuery, StateFilter};
 use vett_core::ids::ProjectId;
-use vett_core::ports::{Store, TaskStore};
+use vett_core::ports::{Store, TaskStore, Vcs as _};
 use vett_core::project::Project;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_query::{ForgeQueryService, Scope};
 use vett_core::services::projects::ProjectService;
 use vett_core::services::worktrees::{WorktreeKind, WorktreeMap, WorktreeRow, WorktreeService};
+use vett_core::task::TaskStatus;
 use vett_testkit::builders::{issue, pr, repo_info, slug, worktree};
 use vett_testkit::fakes::{
     FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
@@ -802,6 +803,22 @@ async fn map_classifies_kinds_and_assigns_agents_by_longest_prefix() {
 }
 
 #[tokio::test]
+async fn map_surfaces_active_task_whose_worktree_is_missing_from_git() {
+    let m = MapWorld::new().await;
+    // Remove `fix` from git's worktree list while keeping the active task row.
+    m.w.vcs
+        .remove_worktree(&m.p("src/widget"), &m.p("data/worktrees/widget/fix"), true)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(m.p("data/worktrees/widget/fix"));
+
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    let missing = row(&map, &m.p("data/worktrees/widget/fix"));
+    assert_eq!(missing.kind, WorktreeKind::Task("fix".into()));
+    assert!(missing.missing);
+}
+
+#[tokio::test]
 async fn map_with_failed_scan_has_unknown_agents() {
     let m = MapWorld::new().await;
     m.w.processes.fail(PortError::internal("no /proc"));
@@ -829,7 +846,7 @@ fn names(base: &Path, v: &[PathBuf]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn prune_removes_only_idle_non_main_clean_worktrees() {
+async fn prune_removes_only_idle_non_main_clean_non_active_worktrees() {
     let m = MapWorld::new().await;
     m.w.processes
         .set_agents(vec![agent(1, &m.p("src/widget/nested"))]);
@@ -839,15 +856,18 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
         .prune(Scope::All, false, false, None)
         .await
         .unwrap();
-    // main never; nested has an agent (kept silently); the review checkout is dirty; the
-    // task worktree and the missing one go (git is asked to prune the missing one).
-    assert_eq!(
-        names(&m.base, &report.removed),
-        vec!["data/worktrees/widget/fix", "gone/stray"]
-    );
+    // main never; nested has an agent (kept silently); active planned task `fix` is skipped
+    // (managed via TaskService); the review checkout is dirty; the missing one goes.
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
     assert_eq!(
         report.skipped,
-        vec![(m.p("data/reviews/abc/wt"), "local changes".to_string())]
+        vec![
+            (
+                m.p("data/worktrees/widget/fix"),
+                "active task fix".to_string()
+            ),
+            (m.p("data/reviews/abc/wt"), "local changes".to_string()),
+        ]
     );
     assert_eq!(report.failed, vec![]);
     let map = m.worktrees().map(Scope::All).await.unwrap();
@@ -859,13 +879,29 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
         .collect();
     assert_eq!(
         names(&m.base, &left),
-        vec!["src/widget", "src/widget/nested", "data/reviews/abc/wt"]
+        vec![
+            "src/widget",
+            "src/widget/nested",
+            "data/worktrees/widget/fix",
+            "data/reviews/abc/wt",
+        ]
     );
 }
 
 #[tokio::test]
-async fn prune_ignores_plain_vscode_window_and_removes_worktree() {
+async fn prune_ignores_plain_vscode_window_and_removes_terminal_task_worktree() {
     let m = MapWorld::new().await;
+    let mut fix =
+        m.w.store
+            .list_tasks(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.slug == "fix")
+            .unwrap();
+    fix.status = TaskStatus::Abandoned;
+    m.w.store.update_task(&fix).await.unwrap();
+
     let mut vscode_win = agent(99, &m.p("data/worktrees/widget/fix"));
     vscode_win.launcher = "vscode".to_string();
     vscode_win.status = Some("open".to_string());
@@ -914,8 +950,8 @@ async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
         .prune(Scope::All, false, true, None)
         .await
         .unwrap();
-    assert_eq!(dry.removed.len(), 3, "{dry:?}");
-    assert_eq!(dry.skipped.len(), 1);
+    assert_eq!(dry.removed.len(), 2, "{dry:?}");
+    assert_eq!(dry.skipped.len(), 2);
     let map = m.worktrees().map(Scope::All).await.unwrap();
     assert_eq!(map.rows.items.len(), 5);
     let forced = m
@@ -923,8 +959,14 @@ async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
         .prune(Scope::All, true, false, None)
         .await
         .unwrap();
-    assert_eq!(forced.removed.len(), 4, "{forced:?}");
-    assert_eq!(forced.skipped, vec![]);
+    assert_eq!(forced.removed.len(), 3, "{forced:?}");
+    assert_eq!(
+        forced.skipped,
+        vec![(
+            m.p("data/worktrees/widget/fix"),
+            "active task fix".to_string()
+        )]
+    );
 }
 
 #[tokio::test]
@@ -967,7 +1009,7 @@ impl vett_core::ports::Processes for AppearingAgent {
 #[tokio::test]
 async fn prune_skips_a_worktree_that_gets_an_agent_at_the_recheck() {
     let m = MapWorld::new().await;
-    let busy = m.p("data/worktrees/widget/fix");
+    let busy = m.p("data/reviews/abc/wt");
     let service = m.service(Arc::new(AppearingAgent {
         calls: std::sync::atomic::AtomicUsize::new(0),
         then: agent(9, &busy),
@@ -992,7 +1034,7 @@ async fn prune_reports_failures_and_continues() {
         .await
         .unwrap();
     assert_eq!(report.failed.len(), 1, "{report:?}");
-    assert_eq!(report.removed.len(), 3, "{report:?}");
+    assert_eq!(report.removed.len(), 2, "{report:?}");
 }
 
 #[tokio::test]

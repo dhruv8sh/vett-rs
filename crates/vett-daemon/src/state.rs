@@ -277,6 +277,26 @@ fn worktree_root(paths: &Paths) -> std::path::PathBuf {
     std::fs::canonicalize(&root).unwrap_or(root)
 }
 
+fn task_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    managed_root: std::path::PathBuf,
+    events: &Arc<EventLog>,
+) -> TaskService {
+    TaskService::new(
+        ports.store.clone(),
+        ports.tasks.clone(),
+        ports.vcs.clone(),
+        ports.forge.clone(),
+        ports.clock.clone(),
+        ports.ids.clone(),
+        events.clone(),
+        managed_root,
+    )
+    .with_settings(settings.clone())
+    .with_processes(ports.processes.clone())
+}
+
 fn worktree_service(
     ports: &Ports,
     paths: &Paths,
@@ -340,17 +360,13 @@ impl AppState {
         let boards = config.board_prefs()?;
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
+        let guides = Arc::new(crate::selection_fs::FsSelection::new(
+            [paths.data_dir.clone()],
+            vett_paths::user_selection_dirs(&paths)?,
+        ));
+        let settings = settings_service(&ports, guides.clone(), &config)?;
         let worktree_root = worktree_root(&paths);
-        let tasks = TaskService::new(
-            ports.store.clone(),
-            ports.tasks.clone(),
-            ports.vcs.clone(),
-            ports.forge.clone(),
-            ports.clock.clone(),
-            ports.ids.clone(),
-            events.clone(),
-            worktree_root.clone(),
-        );
+        let tasks = task_service(&ports, &settings, worktree_root.clone(), &events);
         let worktrees = worktree_service(&ports, &paths, worktree_root, &events)
             .with_task_lock(tasks.write_lock());
 
@@ -371,12 +387,6 @@ impl AppState {
             )
             .with_remotes(remotes),
         );
-
-        let guides = Arc::new(crate::selection_fs::FsSelection::new(
-            [paths.data_dir.clone()],
-            vett_paths::user_selection_dirs(&paths)?,
-        ));
-        let settings = settings_service(&ports, guides.clone(), &config)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let selection = selection_service(&ports, &guides, &settings);

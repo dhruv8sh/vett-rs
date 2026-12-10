@@ -396,7 +396,7 @@ pub enum WorktreeCommand {
         #[arg(long)]
         current: bool,
     },
-    /// Remove the worktrees without an agent (branches are kept unless --delete-branch)
+    /// Remove idle non-task and finished-task worktrees (branches are kept unless --delete-branch; active tasks stay)
     Prune {
         /// Also remove worktrees with uncommitted changes
         #[arg(long)]
@@ -529,6 +529,22 @@ pub enum TaskCommand {
         #[arg(long, requires = "remove_worktree")]
         force: bool,
     },
+    /// Delete a task and remove its worktree
+    Delete {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Keep the task's worktree on disk
+        #[arg(long)]
+        keep_worktree: bool,
+        /// Also delete the task's local branch
+        #[arg(long)]
+        delete_branch: bool,
+        /// Remove the worktree even if it has local changes (they are lost)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -602,6 +618,7 @@ pub struct TaskLaunchArgs {
 }
 
 #[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LaunchArgs {
     /// The prompt; may contain `@path` references
     #[arg(short = 'p', long, value_name = "TEXT", conflicts_with = "prompt_file")]
@@ -628,6 +645,9 @@ pub struct LaunchArgs {
     /// Launcher front-end (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
     #[arg(long, value_name = "LAUNCHER")]
     pub via: Option<String>,
+    /// Open VS Code at the project's main checkout instead of the task worktree (prompt points agent to worktree)
+    #[arg(long)]
+    pub at_root: bool,
     /// Attach none of the project's `context.launch` files
     #[arg(long)]
     pub no_context: bool,

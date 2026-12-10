@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -235,6 +235,13 @@ impl TaskStore for MemStore {
             .collect();
         out.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.number)));
         Ok(out)
+    }
+
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let before = tasks.len();
+        tasks.retain(|t| t.id != id);
+        Ok(tasks.len() < before)
     }
 }
 
@@ -1461,6 +1468,9 @@ pub struct FakeVcs {
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
+    remove_calls: Mutex<Vec<(PathBuf, bool)>>,
+    unmerged_branches: Mutex<HashSet<(PathBuf, String)>>,
+    fail_next_branch_delete: Mutex<Option<PortError>>,
     git_in_flight: Mutex<(usize, usize)>,
     fail_next_fetch: Mutex<Option<PortError>>,
     fail_next_detached: Mutex<Option<PortError>>,
@@ -1474,6 +1484,21 @@ pub struct FakeVcs {
 }
 
 impl FakeVcs {
+    pub fn remove_calls(&self) -> Vec<(PathBuf, bool)> {
+        self.remove_calls.lock().unwrap().clone()
+    }
+
+    pub fn set_branch_unmerged(&self, root: &str, branch: &str) {
+        self.unmerged_branches
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()));
+    }
+
+    pub fn fail_next_branch_delete(&self, error: PortError) {
+        *self.fail_next_branch_delete.lock().unwrap() = Some(error);
+    }
+
     /// Makes `merged_since` report `branch` of `root` as merged (whatever the base and time).
     pub fn set_merged(&self, root: &str, branch: &str) {
         self.merged
@@ -1767,6 +1792,10 @@ impl Vcs for FakeVcs {
         path: &Path,
         force: bool,
     ) -> Result<(), PortError> {
+        self.remove_calls
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), force));
         if let Some(e) = self.fail_next_remove.lock().unwrap().take() {
             return Err(e);
         }
@@ -1813,10 +1842,43 @@ impl Vcs for FakeVcs {
     }
 
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
+        if let Some(e) = self.fail_next_branch_delete.lock().unwrap().take() {
+            return Err(e);
+        }
         if let Some(list) = self.branches.lock().unwrap().get_mut(root) {
             list.retain(|b| b != branch);
         }
         Ok(())
+    }
+
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        Ok(!self
+            .unmerged_branches
+            .lock()
+            .unwrap()
+            .contains(&(root.to_path_buf(), branch.to_string())))
+    }
+
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if !force
+            && self
+                .unmerged_branches
+                .lock()
+                .unwrap()
+                .contains(&(root.to_path_buf(), branch.to_string()))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch {branch} has unmerged commits"),
+            )
+            .with_hint("merge it first, or pass --force to delete the unmerged branch"));
+        }
+        self.delete_branch(root, branch).await
     }
 
     async fn fetch_pr(

@@ -1,6 +1,8 @@
 //! Worktrees: every worktree of every registered project, the Claude Code sessions running
 //! in it (vett's or not), and idle ones marked. Open a terminal, launch claude, prune.
 
+use std::fmt::Write as _;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -25,7 +27,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("t", "open a terminal with your shell in the worktree"),
     ("l", "launch an agent/IDE there (asks if one already runs)"),
     ("x", "remove this worktree (asks first; branches kept)"),
-    ("P", "remove the worktrees without an agent (asks first)"),
+    (
+        "P",
+        "remove idle non-task and finished-task worktrees (asks first)",
+    ),
     (
         "S",
         "remove suggested worktrees (clean, pushed, merged, idle; asks first)",
@@ -52,7 +57,7 @@ fn is_idle(row: &WorktreeRowDto) -> bool {
         .is_some_and(|a| !a.iter().any(AgentDto::is_active_agent))
 }
 
-fn is_busy(row: &WorktreeRowDto) -> bool {
+pub(crate) fn is_busy(row: &WorktreeRowDto) -> bool {
     row.agents
         .as_ref()
         .is_some_and(|a| a.iter().any(AgentDto::is_active_agent))
@@ -167,6 +172,20 @@ pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect>
         app.error("agent scan failed; cannot verify the worktree is idle");
         return Vec::new();
     }
+    if let Some(slug) = &row.task
+        && let Some(task) = app
+            .data
+            .tasks
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|t| &t.slug == slug && t.project == row.project)
+            .cloned()
+        && task.status != "done"
+        && task.status != "abandoned"
+    {
+        return super::tasks::confirm_delete(app, &task);
+    }
     let dirty = !row.missing && row.dirty == Some(true);
     let suggested = row.suggestion.as_deref() == Some("removable");
     let mut lines = vec![
@@ -271,11 +290,7 @@ pub(crate) fn execute_prune_suggested(
     }]
 }
 
-fn inspect_selected(app: &mut App) {
-    let Some(row) = selected(app) else {
-        app.info("no worktree selected");
-        return;
-    };
+fn worktree_inspect_lines(row: &WorktreeRowDto, wall: jiff::Timestamp) -> Vec<String> {
     let branch = row
         .branch
         .clone()
@@ -299,7 +314,7 @@ fn inspect_selected(app: &mut App) {
         Some(a) => a
             .iter()
             .map(|p| {
-                let mut parts = vec![fmt::age(&p.started, app.wall)];
+                let mut parts = vec![fmt::age(&p.started, wall)];
                 if let Some(t) = &p.vett_task {
                     parts.push(format!("task {t}"));
                 }
@@ -331,15 +346,23 @@ fn inspect_selected(app: &mut App) {
         }
         _ => {}
     }
-    let removable = row.kind != "main" && is_idle(&row);
-    if !removable {
+    if row.kind == "main" {
         lines.push(String::new());
-        if row.kind == "main" {
-            lines.push("● Main checkout cannot be removed.".to_string());
-        } else if is_busy(&row) {
-            lines.push("● Cannot remove while an agent is running.".to_string());
-        }
+        lines.push("● Main checkout cannot be removed.".to_string());
+    } else if is_busy(row) {
+        lines.push(String::new());
+        lines.push("● Cannot remove while an agent is running.".to_string());
     }
+    lines
+}
+
+fn inspect_selected(app: &mut App) {
+    let Some(row) = selected(app) else {
+        app.info("no worktree selected");
+        return;
+    };
+    let lines = worktree_inspect_lines(&row, app.wall);
+    let removable = row.kind != "main" && is_idle(&row);
 
     let title = format!("Worktree: {}", row.project);
     if row.missing {
@@ -355,8 +378,18 @@ fn inspect_selected(app: &mut App) {
         .with_marks()
         .with_key('t', "terminal")
         .with_extra('l', "launch")
+        .with_extra('c', "vscode")
         .with_esc("close");
-    let mut extras = vec![('l', Action::LaunchWorktree(Box::new(row.clone())))];
+    let mut extras = vec![
+        ('l', Action::LaunchWorktree(Box::new(row.clone()))),
+        (
+            'c',
+            Action::OpenVscode {
+                path: row.path.clone(),
+                project: row.project.clone(),
+            },
+        ),
+    ];
     if removable {
         let remove_label = if row.dirty == Some(true) {
             "force remove"
@@ -665,6 +698,41 @@ fn size_cell(app: &App, row: &WorktreeRowDto) -> Cell<'static> {
     }
 }
 
+fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize) -> String {
+    let all = app.data.worktrees.as_ref();
+    let filter = &app.worktrees.filter;
+    let count = if shown != total || filter.is_active() {
+        format!("{shown}/{total}")
+    } else {
+        total.to_string()
+    };
+    let mut title = format!(" Worktrees ({count}){}", filter.suffix());
+    if app.worktrees.idle_only {
+        title.push_str(" idle only");
+    }
+    if removable_count > 0 {
+        let _ = write!(title, " · {removable_count} removable");
+    }
+    if all.is_some_and(|m| !m.warnings.is_empty()) {
+        title.push_str(" ⚠ some projects failed");
+    }
+    if let Some(map) = all {
+        let missing = map
+            .items
+            .iter()
+            .filter(|r| app.matches_project_name(Some(r.project.as_str())))
+            .filter(|r| r.kind == "task" && r.missing)
+            .count();
+        if missing == 1 {
+            title.push_str(" · 1 task missing worktree (5 Tasks)");
+        } else if missing > 1 {
+            let _ = write!(title, " · {missing} tasks missing worktree (5 Tasks)");
+        }
+    }
+    title.push(' ');
+    title
+}
+
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let rows = visible(app);
     let all = app.data.worktrees.as_ref();
@@ -712,23 +780,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         .iter()
         .filter(|r| r.suggestion.as_deref() == Some("removable"))
         .count();
-    let count = if rows.len() != total || filter.is_active() {
-        format!("{}/{total}", rows.len())
-    } else {
-        total.to_string()
-    };
-    let mut title = format!(" Worktrees ({count}){}", filter.suffix());
-    if app.worktrees.idle_only {
-        title.push_str(" idle only");
-    }
-    if removable_count > 0 {
-        use std::fmt::Write as _;
-        let _ = write!(title, " · {removable_count} removable");
-    }
-    if all.is_some_and(|m| !m.warnings.is_empty()) {
-        title.push_str(" ⚠ some projects failed");
-    }
-    title.push(' ');
+    let title = worktrees_title(app, rows.len(), total, removable_count);
     SelectableTable::new(
         title,
         &[
@@ -1048,7 +1100,7 @@ mod tests {
         update(&mut app, key('?'));
         let screen = render(&app, 120, 50);
         assert!(
-            screen.contains("remove the worktrees without an agent"),
+            screen.contains("remove idle non-task and finished-task worktrees"),
             "{screen}"
         );
     }
@@ -1056,7 +1108,8 @@ mod tests {
     #[test]
     fn enter_opens_worktree_popup_and_x_removes_single_idle_worktree() {
         let mut app = open();
-        // Move to idle clean worktree `/wt/docs` (row index 2).
+        // Move to idle non-task worktree `/wt/scratch` (row index 3).
+        update(&mut app, key('j'));
         update(&mut app, key('j'));
         update(&mut app, key('j'));
         update(&mut app, code(crossterm::event::KeyCode::Enter));
@@ -1065,11 +1118,11 @@ mod tests {
         assert!(screen.contains("[l launch]"), "{screen}");
         assert!(screen.contains("[x remove]"), "{screen}");
 
-        // Pressing `x` opens confirmation for ONLY `/wt/docs`.
+        // Pressing `x` opens confirmation for ONLY `/wt/scratch`.
         update(&mut app, key('x'));
         let screen = render(&app, 120, 30);
         assert!(screen.contains("Remove idle worktree?"), "{screen}");
-        assert!(screen.contains("/wt/docs"), "{screen}");
+        assert!(screen.contains("/wt/scratch"), "{screen}");
 
         let fx = update(&mut app, key('y'));
         assert_eq!(
@@ -1079,9 +1132,22 @@ mod tests {
                 force: false,
                 suggested: false,
                 delete_branch: false,
-                only: Some(vec!["/wt/docs".into()])
+                only: Some(vec!["/wt/scratch".into()])
             }]
         );
+    }
+
+    #[test]
+    fn x_on_active_task_worktree_routes_to_task_delete() {
+        let mut app = open();
+        // Move to active task `docs` (`/wt/docs`, row index 2).
+        update(&mut app, key('j'));
+        update(&mut app, key('j'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("Delete task?"), "{screen}");
+        assert!(screen.contains("[a abandon]"), "{screen}");
+        assert!(screen.contains("/wt/docs"), "{screen}");
     }
 
     #[test]
@@ -1109,7 +1175,11 @@ mod tests {
         assert!(screen.contains("Worktrees (2/4)"), "{screen}");
         assert!(screen.contains("vscode"), "{screen}");
 
-        // `/wt/docs` has only a plain `vscode` window, so `x` still allows removing it.
+        // `/wt/docs` has only a plain `vscode` window, so when `docs` is abandoned `x` allows
+        // removing it directly via worktree prune.
+        if let Some(tasks) = app.data.tasks.as_mut() {
+            tasks[1].status = "abandoned".into();
+        }
         update(&mut app, key('j'));
         update(&mut app, key('x'));
         let screen = render(&app, 120, 30);
@@ -1183,6 +1253,19 @@ mod tests {
                 delete_branch: true,
                 only: Some(vec!["/wt/docs".into()]),
             }]
+        );
+    }
+
+    #[test]
+    fn title_notes_active_tasks_missing_from_worktree_map() {
+        let mut app = open();
+        let mut map = worktree_map();
+        map.items[1].missing = true;
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+        let screen = render(&app, 160, 12);
+        assert!(
+            screen.contains("1 task missing worktree (5 Tasks)"),
+            "{screen}"
         );
     }
 }

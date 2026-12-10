@@ -871,6 +871,17 @@ impl TaskStore for SqliteStore {
         })
         .await
     }
+
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError> {
+        self.call(move |c| {
+            Ok(
+                c.execute("DELETE FROM tasks WHERE id = ?1", [id.to_string()])
+                    .map_err(|e| sql_err(&e))?
+                    > 0,
+            )
+        })
+        .await
+    }
 }
 
 const BUILD_COLUMNS: &str = "id, project_id, task_id, command, cwd, priority, state, \

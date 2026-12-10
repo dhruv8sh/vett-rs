@@ -949,6 +949,22 @@ async fn task_lifecycle_over_http() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
     assert_eq!(again["error"]["code"], "refused");
+
+    let (status, deleted) = call(
+        &h.app,
+        "DELETE",
+        "/v1/tasks/fix-login?remove_worktree=true&delete_branch=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["slug"], "fix-login");
+    assert_eq!(deleted["branch_deleted"], true);
+    assert!(deleted.get("branch_error").is_none());
+
+    let (status, list) = call(&h.app, "GET", "/v1/tasks", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
