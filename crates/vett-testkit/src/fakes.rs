@@ -322,6 +322,8 @@ struct ForgeData {
     fail_board_views: HashMap<(RepoSlug, u64), PortError>,
     prs: Vec<PullRequest>,
     issues: Vec<Issue>,
+    graph: Vec<vett_core::issue_graph::GraphIssue>,
+    graph_calls: u32,
     failures: HashMap<RepoSlug, PortError>,
     user: Option<String>,
     review_requests: Vec<ReviewRequest>,
@@ -409,6 +411,15 @@ impl FakeForge {
     }
     pub fn add_issue(&self, issue: Issue) {
         self.0.lock().unwrap().issues.push(issue);
+    }
+    /// An issue (or a stub) `issue_graph` reports for its repository: closed full issues
+    /// only when asked for closed ones.
+    pub fn add_graph_issue(&self, issue: vett_core::issue_graph::GraphIssue) {
+        self.0.lock().unwrap().graph.push(issue);
+    }
+    /// How many times `issue_graph` was called.
+    pub fn graph_calls(&self) -> u32 {
+        self.0.lock().unwrap().graph_calls
     }
     pub fn fail_repo(&self, repo: &str, error: PortError) {
         self.0.lock().unwrap().failures.insert(slug(repo), error);
@@ -1233,6 +1244,24 @@ impl Forge for FakeForge {
         data.created_labels.push(label.clone());
         data.labels.push(created.clone());
         Ok(created)
+    }
+
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.graph_calls += 1;
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .graph
+            .iter()
+            .filter(|i| i.key.repo == *repo && (closed || i.stub || i.is_open()))
+            .cloned()
+            .collect())
     }
 
     async fn set_parent(

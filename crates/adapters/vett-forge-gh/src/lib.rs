@@ -484,6 +484,18 @@ impl Forge for GhForge {
         parse::parse_linked_prs(&json)
     }
 
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let json = match self.gh_slow(args::issue_graph_args(repo, closed)).await {
+            Ok(json) => json,
+            Err(e) => return Err(self.with_reset(e).await),
+        };
+        parse::parse_issue_graph(repo, &json)
+    }
+
     async fn project_items(
         &self,
         repo: &RepoSlug,

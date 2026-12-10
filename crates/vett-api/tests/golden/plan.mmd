@@ -1,0 +1,20 @@
+flowchart LR
+  subgraph lane0["alice · load 2"]
+    direction LR
+    i_acme_widget_1["W1 · #35;1 Issue 1"]:::ready
+    i_acme_widget_2["W2 · #35;2 Issue 2"]:::blocked
+  end
+  subgraph lane1["lane 2 · load 2"]
+    direction LR
+    i_acme_widget_3["W1 · #35;3 Issue 3"]:::ready
+    i_acme_widget_4["W2 · #35;4 Issue 4"]:::blocked
+  end
+  i_acme_widget_1 --> i_acme_widget_2
+  i_acme_widget_1 ==> i_acme_widget_4
+  linkStyle 1 stroke:#c62828,stroke-width:3px
+  classDef ready fill:#c8e6c9,stroke:#2e7d32
+  classDef blocked fill:#ffcdd2,stroke:#c62828
+  classDef progress fill:#fff59d,stroke:#f9a825
+  classDef epic fill:#bbdefb,stroke:#1565c0
+  classDef done fill:#e0e0e0,stroke:#757575
+  classDef context stroke-dasharray:4 3

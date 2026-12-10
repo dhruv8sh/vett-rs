@@ -7,6 +7,7 @@ mod cost;
 pub mod daemon;
 mod events;
 mod gh;
+mod issue_graph;
 mod item;
 mod label;
 mod launch;

@@ -3,6 +3,7 @@ mod builds;
 mod costs;
 mod events;
 mod forge;
+mod issue_graph;
 mod milestones;
 mod projects;
 mod reviews;
@@ -60,6 +61,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_PRS_STREAM, get(forge::prs_stream))
         .route(routes::FORGE_ISSUES, get(forge::issues))
+        .route(routes::FORGE_ISSUE_GRAPH, get(issue_graph::graph))
+        .route(routes::FORGE_ISSUE_PLAN, get(issue_graph::plan))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
         .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))

@@ -757,3 +757,135 @@ pub fn task_status(s: &str) -> Result<vett_core::task::TaskStatus, crate::error:
 pub fn priority(p: &str) -> Result<vett_core::task::TaskPriority, crate::error::ApiError> {
     p.parse().map_err(crate::error::ApiError::invalid)
 }
+
+fn node_status(s: vett_core::issue_graph::NodeStatus) -> vett_api::NodeStatusDto {
+    use vett_core::issue_graph::NodeStatus;
+    match s {
+        NodeStatus::Ready => vett_api::NodeStatusDto::Ready,
+        NodeStatus::Blocked => vett_api::NodeStatusDto::Blocked,
+        NodeStatus::InProgress => vett_api::NodeStatusDto::InProgress,
+        NodeStatus::Epic => vett_api::NodeStatusDto::Epic,
+        NodeStatus::Done => vett_api::NodeStatusDto::Done,
+    }
+}
+
+fn keys(keys: Vec<vett_core::issue_graph::IssueKey>) -> Vec<String> {
+    keys.into_iter().map(|k| k.to_string()).collect()
+}
+
+pub fn issue_graph(
+    r: vett_core::issue_graph::GraphReport,
+    warnings: Vec<RepoWarning>,
+) -> vett_api::IssueGraphDto {
+    let present: std::collections::BTreeSet<String> =
+        r.nodes.iter().map(|n| n.issue.key.to_string()).collect();
+    vett_api::IssueGraphDto {
+        nodes: r
+            .nodes
+            .into_iter()
+            .map(|n| {
+                let i = n.issue;
+                let size = i.size();
+                vett_api::GraphNodeDto {
+                    key: i.key.to_string(),
+                    repo: i.key.repo.to_string(),
+                    number: i.key.number,
+                    title: i.title,
+                    state: state(i.state),
+                    status: node_status(n.status),
+                    url: i.url,
+                    author: i.author,
+                    assignees: i.assignees,
+                    labels: i.labels,
+                    milestone: i.milestone,
+                    board_status: board_status(i.board_status),
+                    parent: i
+                        .parent
+                        .map(|p| p.to_string())
+                        .filter(|p| present.contains(p)),
+                    blocked_by: keys(i.blocked_by)
+                        .into_iter()
+                        .filter(|b| present.contains(b))
+                        .collect(),
+                    closing_prs: i
+                        .closing_prs
+                        .into_iter()
+                        .map(|p| vett_api::GraphPrDto {
+                            number: p.number,
+                            title: p.title,
+                            state: state(p.state),
+                            url: p.url,
+                        })
+                        .collect(),
+                    size,
+                    context: n.context,
+                }
+            })
+            .collect(),
+        ready: keys(r.ready),
+        blocked: r
+            .blocked
+            .into_iter()
+            .map(|b| vett_api::BlockedDto {
+                key: b.key.to_string(),
+                by: keys(b.by),
+            })
+            .collect(),
+        critical_paths: r
+            .critical_paths
+            .into_iter()
+            .map(|c| vett_api::CriticalPathDto {
+                milestone: c.milestone,
+                path: keys(c.path),
+            })
+            .collect(),
+        cycles: r.cycles.into_iter().map(keys).collect(),
+        warnings: warnings.into_iter().map(warning).collect(),
+    }
+}
+
+pub fn issue_plan(
+    graph: &vett_core::issue_graph::IssueGraph,
+    p: vett_core::issue_graph::Plan,
+    warnings: Vec<RepoWarning>,
+) -> vett_api::IssuePlanDto {
+    vett_api::IssuePlanDto {
+        lanes: p
+            .lanes
+            .into_iter()
+            .map(|l| vett_api::LaneDto {
+                name: l.name,
+                load: l.load,
+            })
+            .collect(),
+        waves: p.waves,
+        items: p
+            .items
+            .into_iter()
+            .map(|i| vett_api::PlanItemDto {
+                url: graph.get(&i.key).map(|g| g.url.clone()).unwrap_or_default(),
+                key: i.key.to_string(),
+                title: i.title,
+                status: node_status(i.status),
+                wave: i.wave,
+                lane: i.lane,
+                size: i.size,
+                pinned: i.pinned,
+                blocked_by: keys(i.blocked_by),
+                waiting_on: keys(i.waiting_on),
+            })
+            .collect(),
+        handoffs: p
+            .handoffs
+            .into_iter()
+            .map(|h| vett_api::HandoffDto {
+                from: h.from.to_string(),
+                to: h.to.to_string(),
+                from_lane: h.from_lane,
+                to_lane: h.to_lane,
+            })
+            .collect(),
+        cycles: p.cycles.into_iter().map(keys).collect(),
+        warnings: warnings.into_iter().map(warning).collect(),
+    }
+}

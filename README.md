@@ -143,6 +143,16 @@ vett issue status 46 Ready            # board Status of an existing issue (`vett
 vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
 
+# The dependency graph across issues (parents and blockers)
+vett issue graph --current --milestone v0.5.0   # tree with status, ready list and critical path
+vett issue graph --root 44 --format mermaid     # 44's sub-tree and what blocks or depends on it
+vett issue graph --label bug --diagram graph.md # Mermaid in Markdown; .svg/.png need Graphviz
+vett issue ready --assignee @me                 # open issues nothing open blocks
+vett issue plan --milestone v0.5.0 --devs 3     # waves and one lane per developer, few hand-offs
+vett issue plan --devs alice,bob --diagram plan.md   # assigned issues stay with their assignee
+# Filters combine: --project, --milestone, --label, --state, --assignee, --author, --status,
+# --root, -q TEXT. Closed issues show only while they block an open one (--state all: all).
+
 # Milestones
 vett milestone create v0.5.0 --due 2027-01-31
 vett milestone list                   # every milestone with its open P0/P1 count

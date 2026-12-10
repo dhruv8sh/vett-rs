@@ -213,6 +213,7 @@ pub async fn set_milestone(
             req.milestone,
         )
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -224,6 +225,7 @@ pub async fn set_pr_draft(
 ) -> Result<Json<ItemUpdateDto>, ApiError> {
     let repo = RepoSlug::new(owner, name);
     let update = s.forge_meta.set_pr_draft(&repo, number, req.draft).await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -242,6 +244,7 @@ pub async fn edit_labels(
         .forge_meta
         .edit_labels(&repo, convert::item_kind_from(req.kind), number, edit)
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -273,6 +276,7 @@ pub async fn set_parent(
 ) -> Result<Json<ItemUpdateDto>, ApiError> {
     let repo = RepoSlug::new(owner, name);
     let update = s.forge_meta.set_parent(&repo, number, req.parent).await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -287,6 +291,7 @@ pub async fn set_blocked_by(
         .forge_meta
         .set_blocked_by(&repo, number, req.by, req.blocked)
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -306,5 +311,6 @@ pub async fn set_status(
             &req.status,
         )
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }

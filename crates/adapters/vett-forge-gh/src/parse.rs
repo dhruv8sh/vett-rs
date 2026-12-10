@@ -11,6 +11,7 @@ use vett_core::forge::{
     ItemKind, ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState,
     PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
+use vett_core::issue_graph::{GraphIssue, IssueKey};
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
     ContentKind, FieldDef, FieldKind, FieldValue, Iteration, ProjectEntry, ProjectSnapshot,
@@ -675,6 +676,109 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
         }
     }
     Ok(linked)
+}
+
+#[derive(Deserialize)]
+struct GqlGraphPage {
+    data: GqlGraphData,
+}
+
+#[derive(Deserialize)]
+struct GqlGraphData {
+    repository: Option<GqlGraphRepository>,
+}
+
+#[derive(Deserialize)]
+struct GqlGraphRepository {
+    issues: GqlNodes<GqlGraphIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlGraphIssue {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    author: Option<GhUser>,
+    assignees: Option<GqlNodes<GhUser>>,
+    labels: Option<GqlNodes<GhLabel>>,
+    milestone: Option<GhMilestoneRef>,
+    parent: Option<GqlIssueRef>,
+    blocked_by: Option<GqlNodes<GqlIssueRef>>,
+    closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlIssueRef {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    repository: GqlRepoName,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlRepoName {
+    name_with_owner: String,
+}
+
+impl GqlIssueRef {
+    fn key(&self, fallback: &RepoSlug) -> IssueKey {
+        let repo = self
+            .repository
+            .name_with_owner
+            .parse()
+            .unwrap_or_else(|_| fallback.clone());
+        IssueKey::new(repo, self.number)
+    }
+
+    fn stub(self, fallback: &RepoSlug) -> GraphIssue {
+        GraphIssue::stub(self.key(fallback), self.title, state(&self.state), self.url)
+    }
+}
+
+/// Output of `gh api graphql --paginate --slurp` with
+/// [`issue_graph_query`](crate::args::issue_graph_query): every issue, and a stub of each
+/// parent and blocker (which may be closed, or in another repository). `NotFound` when the
+/// repository does not exist.
+pub fn parse_issue_graph(repo: &RepoSlug, json: &str) -> Result<Vec<GraphIssue>, PortError> {
+    let pages: Vec<GqlGraphPage> = decode(json)?;
+    let mut out = Vec::new();
+    for page in pages {
+        let Some(repository) = page.data.repository else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "repository not found",
+            ));
+        };
+        for issue in repository.issues.nodes.into_iter().flatten() {
+            let parent = issue.parent.map(|p| p.stub(repo));
+            let blockers: Vec<GraphIssue> = nodes(issue.blocked_by).map(|b| b.stub(repo)).collect();
+            out.push(GraphIssue {
+                key: IssueKey::new(repo.clone(), issue.number),
+                title: issue.title,
+                state: state(&issue.state),
+                url: issue.url,
+                author: login(issue.author),
+                assignees: nodes(issue.assignees).map(|u| u.login).collect(),
+                labels: nodes(issue.labels).map(|l| l.name).collect(),
+                milestone: issue.milestone.map(|m| m.title),
+                board_status: None,
+                parent: parent.as_ref().map(|p| p.key.clone()),
+                blocked_by: blockers.iter().map(|b| b.key.clone()).collect(),
+                closing_prs: nodes(issue.closed_by_pull_requests_references)
+                    .map(linked_pr)
+                    .collect(),
+                stub: false,
+            });
+            out.extend(parent);
+            out.extend(blockers);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]

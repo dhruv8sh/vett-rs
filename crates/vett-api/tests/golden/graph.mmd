@@ -1,0 +1,19 @@
+flowchart LR
+  i_acme_widget_1["#35;1 Epic: #quot;parser#quot; #lt;rewrite#gt;"]:::epic
+  i_acme_widget_2["#35;2 Lexer"]:::progress
+  i_acme_widget_3["#35;3 Grammar"]:::blocked
+  i_acme_widget_4["#35;4 Docs for a very long title that goes on and on …"]:::blocked
+  i_acme_widget_5["#35;5 Old fix"]:::done
+  i_acme_widget_6["#35;6 Site"]:::ready
+  class i_acme_widget_6 context
+  i_acme_widget_1 -.- i_acme_widget_2
+  i_acme_widget_1 -.- i_acme_widget_3
+  i_acme_widget_2 --> i_acme_widget_3
+  i_acme_widget_5 --> i_acme_widget_4
+  i_acme_widget_6 --> i_acme_widget_4
+  classDef ready fill:#c8e6c9,stroke:#2e7d32
+  classDef blocked fill:#ffcdd2,stroke:#c62828
+  classDef progress fill:#fff59d,stroke:#f9a825
+  classDef epic fill:#bbdefb,stroke:#1565c0
+  classDef done fill:#e0e0e0,stroke:#757575
+  classDef context stroke-dasharray:4 3

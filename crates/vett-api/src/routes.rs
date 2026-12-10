@@ -13,6 +13,10 @@ pub const PROJECT: &str = "/v1/projects/{selector}";
 pub const FORGE_PRS: &str = "/v1/forge/prs";
 pub const FORGE_PRS_STREAM: &str = "/v1/forge/prs/stream";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
+/// The dependency graph across issues, filtered, with its views.
+pub const FORGE_ISSUE_GRAPH: &str = "/v1/forge/issues/graph";
+/// The open issues split into waves and lanes for parallel work.
+pub const FORGE_ISSUE_PLAN: &str = "/v1/forge/issues/plan";
 pub const FORGE_MILESTONES: &str = "/v1/forge/milestones";
 pub const FORGE_MILESTONE_ITEMS: &str = "/v1/forge/milestones/items";
 pub const FORGE_MILESTONE_SHOW: &str = "/v1/forge/milestones/show";

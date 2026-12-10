@@ -35,6 +35,22 @@ impl Client {
         self.get_query(routes::FORGE_ISSUES, params).await
     }
 
+    /// `GET /v1/forge/issues/graph`: the filtered issue dependency graph and its views.
+    pub async fn issue_graph(
+        &self,
+        params: &vett_api::IssueGraphParams,
+    ) -> Result<vett_api::IssueGraphDto, ClientError> {
+        self.get_query(routes::FORGE_ISSUE_GRAPH, params).await
+    }
+
+    /// `GET /v1/forge/issues/plan`: the filtered open issues split into waves and lanes.
+    pub async fn issue_plan(
+        &self,
+        params: &vett_api::IssueGraphParams,
+    ) -> Result<vett_api::IssuePlanDto, ClientError> {
+        self.get_query(routes::FORGE_ISSUE_PLAN, params).await
+    }
+
     /// `GET /v1/forge/milestones`: every milestone (open and closed) of the repos in scope.
     pub async fn milestones(
         &self,
