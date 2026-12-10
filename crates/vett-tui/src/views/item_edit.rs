@@ -249,6 +249,7 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
     };
     app.info(format!("{}#{}: {what}", update.repo, update.number));
     views::milestones::mark_items_stale(app);
+    app.refresh.invalidate(crate::msg::Resource::IssueGraph);
     let shown = views::shown(app.view).to_vec();
     app.request(&shown)
 }

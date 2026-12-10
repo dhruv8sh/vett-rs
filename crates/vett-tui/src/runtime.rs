@@ -253,6 +253,8 @@ fn effect_name(effect: &Effect) -> &'static str {
             "a milestone or label lookup"
         }
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
+        Effect::SetBlockedBy { .. } => "a dependency change",
+        Effect::WriteFile { .. } => "an export",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
         Effect::CreateMilestone { .. }
         | Effect::EditMilestone(_)
@@ -327,6 +329,7 @@ async fn execute(
         | Effect::LoadMilestoneChoices { .. }
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
+        | Effect::SetBlockedBy { .. }
         | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
         milestone @ (Effect::LoadNextVersions { .. }
         | Effect::PlanRoll { .. }
@@ -334,6 +337,13 @@ async fn execute(
         | Effect::EditMilestone(_)
         | Effect::RollMilestone { .. }
         | Effect::CloseMilestone { .. }) => execute_milestone(client, milestone).await,
+        Effect::WriteFile { path, text } => match tokio::fs::write(&path, text).await {
+            Ok(()) => Msg::Done(Done::Written(path)),
+            Err(e) => Msg::Failed {
+                what: format!("cannot write {path}"),
+                error: ErrorBody::internal(e.to_string()),
+            },
+        },
         Effect::ListFiles { worktree } => {
             let dir = PathBuf::from(&worktree);
             let entries = tokio::task::spawn_blocking(move || vett_launch::files::list(&dir))
@@ -953,6 +963,16 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
                 error: e.body(),
             },
         },
+        Effect::SetBlockedBy { item, by, blocked } => match client
+            .set_blocked_by(&item.repo, item.number, by, blocked)
+            .await
+        {
+            Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
+            Err(e) => Msg::Failed {
+                what: format!("cannot change the blockers of {}", item.label()),
+                error: e.body(),
+            },
+        },
         Effect::EditLabels { item, add, remove } => match client
             .edit_labels(&item.repo, item.kind, item.number, &add, &remove)
             .await
@@ -1453,6 +1473,13 @@ async fn fetch(
                 .worktree_map(&vett_api::ScopeParams::default())
                 .await?,
         ),
+        Resource::IssueGraph => {
+            let mut params = fetch_opts.graph.clone();
+            if params.projects.is_none() {
+                params.projects = fetch_opts.projects_csv();
+            }
+            Loaded::IssueGraph(client.issue_graph(&params).await?)
+        }
         Resource::WorktreeSizes => Loaded::WorktreeSizes(
             client
                 .worktree_du(&vett_api::ScopeParams::default())
