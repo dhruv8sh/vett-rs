@@ -3,7 +3,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use vett_api::{
     DiskUsageDto, GcReportDto, GcReq, ListDto, PruneReportDto, PruneReq, ScopeParams, WorktreeDto,
-    WorktreeMapDto,
+    WorktreeMapDto, WorktreeMapParams,
 };
 
 use super::{resolve_scope, resolve_scope_in};
@@ -36,10 +36,13 @@ pub async fn list(
 
 pub async fn map(
     State(s): State<AppState>,
-    ApiQuery(p): ApiQuery<ScopeParams>,
+    ApiQuery(p): ApiQuery<WorktreeMapParams>,
 ) -> Result<Json<WorktreeMapDto>, ApiError> {
     let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
-    Ok(Json(convert::worktree_map(s.worktrees.map(scope).await?)))
+    Ok(Json(convert::worktree_map(
+        s.worktrees.map_with(scope, p.quick).await?,
+        p.quick,
+    )))
 }
 
 pub async fn du(
@@ -84,7 +87,16 @@ pub async fn prune(
         .map(|o| o.into_iter().map(std::path::PathBuf::from).collect());
     let report = s
         .worktrees
-        .prune(scope, req.force, req.dry_run, only.as_deref())
+        .prune_with(
+            scope,
+            vett_core::services::worktrees::PruneOpts {
+                force: req.force,
+                dry_run: req.dry_run,
+                suggested: req.suggested,
+                delete_branch: req.delete_branch,
+                only: only.as_deref(),
+            },
+        )
         .await?;
     Ok(Json(convert::prune_report(report)))
 }

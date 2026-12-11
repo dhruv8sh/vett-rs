@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
+use crate::ids::ProjectId;
 use crate::project::RepoSlug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -9,6 +10,36 @@ pub enum ItemState {
     Open,
     Closed,
     Merged,
+}
+
+impl ItemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            "merged" => Some(Self::Merged),
+            _ => None,
+        }
+    }
+}
+
+/// Locally cached pull request state so offline worktree checks can consult the last known PR
+/// state without making network calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPr {
+    pub project: ProjectId,
+    pub number: u64,
+    pub head_ref: String,
+    pub state: ItemState,
+    pub updated_at: Timestamp,
 }
 
 /// `Closed` means "not open": closed and merged items.

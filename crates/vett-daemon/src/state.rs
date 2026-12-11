@@ -41,6 +41,10 @@ use crate::config::Config;
 pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often the daemon applies the worktree cleanup policy (`worktree.gc.*`).
 pub const WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the daemon evaluates offline worktree removal suggestions.
+pub const WORKTREE_EVAL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long after starting the daemon first evaluates them (and warms the git status cache).
+const WORKTREE_EVAL_FIRST: Duration = Duration::from_secs(3);
 /// How long after starting the daemon first applies it, so startup stays quick.
 const WORKTREE_GC_FIRST: Duration = Duration::from_secs(5 * 60);
 
@@ -109,6 +113,10 @@ pub struct Inner {
     pub shutdown: watch::Sender<bool>,
     /// What `start_builds` and `start_reviews` recovered from a previous daemon.
     recovered: std::sync::Mutex<vett_api::RecoveredDto>,
+    /// Serializes offline worktree suggestion evaluation across triggers.
+    worktree_eval_lock: tokio::sync::Mutex<()>,
+    /// An evaluation requested by an event is waiting to run.
+    worktree_eval_pending: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -273,10 +281,31 @@ fn worktree_root(paths: &Paths) -> std::path::PathBuf {
     std::fs::canonicalize(&root).unwrap_or(root)
 }
 
+fn task_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    managed_root: std::path::PathBuf,
+    events: &Arc<EventLog>,
+) -> TaskService {
+    TaskService::new(
+        ports.store.clone(),
+        ports.tasks.clone(),
+        ports.vcs.clone(),
+        ports.forge.clone(),
+        ports.clock.clone(),
+        ports.ids.clone(),
+        events.clone(),
+        managed_root,
+    )
+    .with_settings(settings.clone())
+    .with_processes(ports.processes.clone())
+}
+
 fn worktree_service(
     ports: &Ports,
     paths: &Paths,
     managed_root: std::path::PathBuf,
+    events: &Arc<EventLog>,
 ) -> WorktreeService {
     WorktreeService::new(
         ports.store.clone(),
@@ -287,6 +316,7 @@ fn worktree_service(
         review_paths(paths).work_dir,
     )
     .with_disk(Arc::new(crate::disk::BlockingDisk))
+    .with_events(ports.clock.clone(), events.clone())
 }
 
 /// Costs are counted per local day, in the daemon's time zone.
@@ -340,19 +370,9 @@ impl AppState {
         ));
         let settings = settings_service(&ports, guides.clone(), &config)?;
         let worktree_root = worktree_root(&paths);
-        let worktrees = worktree_service(&ports, &paths, worktree_root.clone());
-        let tasks = TaskService::new(
-            ports.store.clone(),
-            ports.tasks.clone(),
-            ports.vcs.clone(),
-            ports.forge.clone(),
-            ports.clock.clone(),
-            ports.ids.clone(),
-            events.clone(),
-            worktree_root,
-        )
-        .with_settings(settings.clone())
-        .with_processes(ports.processes.clone());
+        let tasks = task_service(&ports, &settings, worktree_root.clone(), &events);
+        let worktrees = worktree_service(&ports, &paths, worktree_root, &events)
+            .with_task_lock(tasks.write_lock());
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
@@ -426,6 +446,8 @@ impl AppState {
             paths,
             shutdown,
             recovered: std::sync::Mutex::default(),
+            worktree_eval_lock: tokio::sync::Mutex::new(()),
+            worktree_eval_pending: std::sync::atomic::AtomicBool::new(false),
         })))
     }
 
@@ -708,6 +730,80 @@ impl AppState {
         });
     }
 
+    /// Periodically evaluates offline worktree removal suggestions independently of GitHub
+    /// rate-limit backoff.
+    pub fn start_worktree_eval(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            // The first run comes soon after startup: it also warms the git status cache, so
+            // the first worktree map a client asks for does not pay for it.
+            let mut wait = WORKTREE_EVAL_FIRST;
+            let mut warm = true;
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                if std::mem::take(&mut warm)
+                    && let Err(e) = state
+                        .worktrees
+                        .map(vett_core::services::forge_query::Scope::All)
+                        .await
+                {
+                    tracing::debug!(%e, "warming the worktree status cache failed");
+                }
+                state.evaluate_worktrees().await;
+                wait = WORKTREE_EVAL_INTERVAL;
+            }
+        });
+    }
+
+    /// Runs [`Self::evaluate_worktrees`] soon. Requests made while one is already waiting
+    /// share it, so a burst of events costs one evaluation.
+    pub fn request_worktree_eval(&self) {
+        if self
+            .worktree_eval_pending
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _guard = state.worktree_eval_lock.lock().await;
+            state
+                .worktree_eval_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            state.evaluate_worktrees_locked().await;
+        });
+    }
+
+    /// Re-evaluates offline worktree removal suggestions: auto-removes merged worktrees when
+    /// `worktree.auto_remove_merged` is enabled, and notifies for newly removable worktrees
+    /// when `notifications.worktree_removable` is enabled.
+    pub async fn evaluate_worktrees(&self) {
+        let _guard = self.worktree_eval_lock.lock().await;
+        self.evaluate_worktrees_locked().await;
+    }
+
+    async fn evaluate_worktrees_locked(&self) {
+        match self.worktrees.auto_remove_merged(&self.settings).await {
+            Ok(report) => {
+                for path in &report.removed {
+                    tracing::info!(path = %path.display(), "auto-removed merged worktree");
+                }
+                for (path, e) in &report.failed {
+                    tracing::warn!(path = %path.display(), %e, "auto-remove merged worktree failed");
+                }
+            }
+            Err(e) => tracing::debug!(%e, "auto-remove merged worktrees failed"),
+        }
+        if let Err(e) = self.notify.poll_removable_worktrees(&self.worktrees).await {
+            tracing::debug!(%e, "polling removable worktrees failed");
+        }
+    }
+
     async fn run_worktree_gc(&self) {
         let scope = vett_core::services::forge_query::Scope::All;
         let report = match self
@@ -765,6 +861,13 @@ impl AppState {
                     got = rx.recv() => match got {
                         Ok(event) => {
                             state.notify.on_event(&event).await;
+                            if event.kind == vett_core::event::EventKind::TaskUpdated
+                                && event.payload.get("to").and_then(|v| v.as_str()) == Some("done")
+                                && event.payload.get("by").and_then(|v| v.as_str())
+                                    != Some(vett_core::services::worktrees::WORKTREE_CLEANUP)
+                            {
+                                state.request_worktree_eval();
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(n, "notifications skipped lagging events");

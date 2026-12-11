@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr,
-    ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
+    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone,
+    NewPr, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -30,7 +30,7 @@ use crate::review::{
 use crate::selection::{Origin, PersonaRef, Profile, ProfileName};
 use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
-use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -467,6 +467,15 @@ pub trait Vcs: Send + Sync {
         dirs: &[&str],
         max_bytes: usize,
     ) -> Result<Vec<RepoFile>, PortError>;
+    /// Offline git status of the worktree at `path` (unpushed commits and whether its work is
+    /// merged into `default_branch`). Never touches the network.
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        default_branch: &str,
+        since: Option<Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError>;
 }
 
 /// Disk usage and build-output cleanup of worktrees. The walks block; an adapter runs them
@@ -493,6 +502,24 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+    /// Replaces locally cached pull request states for `project` (used offline by worktree
+    /// suggestions).
+    async fn upsert_cached_prs(
+        &self,
+        project: ProjectId,
+        prs: &[CachedPr],
+    ) -> Result<(), PortError> {
+        let _ = (project, prs);
+        Ok(())
+    }
+    /// Lists locally cached pull requests (for `project` alone when given).
+    async fn list_cached_prs(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CachedPr>, PortError> {
+        let _ = project;
+        Ok(Vec::new())
+    }
     /// Deletes the task with `id`, returning whether a row existed.
     async fn delete_task(&self, id: TaskId) -> Result<bool, PortError>;
 }

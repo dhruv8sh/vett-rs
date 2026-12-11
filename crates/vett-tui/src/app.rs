@@ -112,9 +112,47 @@ pub struct Data {
     pub worktrees: Option<vett_api::WorktreeMapDto>,
     /// The disk each worktree uses.
     pub worktree_sizes: Option<ListDto<vett_api::DiskUsageDto>>,
+    /// Worktrees (by path) whose slow git state has not arrived yet.
+    pub worktree_pending: std::collections::HashSet<String>,
 }
 
 impl Data {
+    /// Takes the rows of a quick worktree map, keeping the slow git state each row already
+    /// had; rows without one are pending until the full map arrives.
+    fn merge_quick_worktrees(&mut self, mut quick: vett_api::WorktreeMapDto) {
+        if !quick.quick {
+            // A full map (an older daemon ignores `quick`): nothing to fill in.
+            self.worktree_pending.clear();
+            self.worktrees = Some(quick);
+            return;
+        }
+        let previous = self.worktrees.take();
+        let mut pending = std::collections::HashSet::new();
+        for row in &mut quick.items {
+            let known = previous
+                .as_ref()
+                .and_then(|p| p.items.iter().find(|r| r.path == row.path))
+                .filter(|_| !self.worktree_pending.contains(&row.path));
+            match known {
+                Some(old) => {
+                    row.dirty = old.dirty;
+                    row.unpushed = old.unpushed;
+                    row.suggestion.clone_from(&old.suggestion);
+                    row.suggestion_reason.clone_from(&old.suggestion_reason);
+                    if row.pr_number.is_none() {
+                        row.pr_number = old.pr_number;
+                    }
+                }
+                None => {
+                    pending.insert(row.path.clone());
+                }
+            }
+        }
+        quick.quick = false;
+        self.worktree_pending = pending;
+        self.worktrees = Some(quick);
+    }
+
     fn store(&mut self, loaded: Loaded) {
         match loaded {
             Loaded::Status(v) => self.status = Some(v),
@@ -127,7 +165,11 @@ impl Data {
             Loaded::ReviewRequests(v) => self.review_requests = Some(v),
             Loaded::Milestones(v) => self.milestones = Some(v),
             Loaded::ProjectViews(v) => self.project_views = Some(v),
-            Loaded::Worktrees(v) => self.worktrees = Some(v),
+            Loaded::Worktrees(v) => self.merge_quick_worktrees(v),
+            Loaded::WorktreeStates(v) => {
+                self.worktree_pending.clear();
+                self.worktrees = Some(v);
+            }
             Loaded::WorktreeSizes(v) => self.worktree_sizes = Some(v),
         }
     }
@@ -294,10 +336,17 @@ pub enum Action {
     RemoveWorktree {
         path: String,
         force: bool,
+        suggested: bool,
+        delete_branch: bool,
     },
     /// Remove the idle worktrees the dry run listed.
     /// The worktrees the user confirmed removing.
     PruneWorktrees(Vec<String>),
+    /// Remove the suggested worktrees the dry run listed.
+    PruneSuggested {
+        paths: Vec<String>,
+        delete_branch: bool,
+    },
     /// Ask to cancel review run `id` (from inspect popup).
     ConfirmCancelReview(String),
     /// Ask to delete ended review run `id` (from inspect popup).
@@ -957,7 +1006,11 @@ fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
-        Msg::WorktreesPruned { dry_run, result } => worktrees::on_pruned(app, dry_run, result),
+        Msg::WorktreesPruned {
+            dry_run,
+            suggested,
+            result,
+        } => worktrees::on_pruned(app, dry_run, suggested, result),
         Msg::Author { session, reply } => author::on_reply(app, session, reply),
         Msg::Edited { target, result } => match result {
             Ok(text) => views::on_edited(app, &target, &text),
@@ -1594,8 +1647,18 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             }
             _ => {
                 let mut dialog = dialog;
-                if let Some(nav) = nav_of(key) {
-                    dialog.scroll.nav(nav);
+                match key.code {
+                    KeyCode::Char('h') | KeyCode::Left if dialog.nowrap => {
+                        dialog.scroll.pan(false);
+                    }
+                    KeyCode::Char('l') | KeyCode::Right if dialog.nowrap => {
+                        dialog.scroll.pan(true);
+                    }
+                    _ => {
+                        if let Some(nav) = nav_of(key) {
+                            dialog.scroll.nav(nav);
+                        }
+                    }
                 }
                 app.modal = Some(Modal::Confirm {
                     dialog,
@@ -1905,7 +1968,8 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         | Action::LaunchWorktree(_)
         | Action::ConfirmRemoveWorktree(_)
         | Action::RemoveWorktree { .. }
-        | Action::PruneWorktrees(_)) => perform_task_worktree_action(app, action),
+        | Action::PruneWorktrees(_)
+        | Action::PruneSuggested { .. }) => perform_task_worktree_action(app, action),
         action @ (Action::ConfirmCancelReview(_)
         | Action::ConfirmDeleteReview(_)
         | Action::ConfirmRetryReview(_)
@@ -1946,15 +2010,17 @@ fn perform_task_worktree_action(app: &mut App, action: Action) -> Vec<Effect> {
         } => tasks::execute_abandon(app, id, slug, remove_worktree, force),
         Action::LaunchWorktree(row) => worktrees::launch_from_popup(app, &row),
         Action::ConfirmRemoveWorktree(row) => worktrees::confirm_remove(app, &row),
-        Action::RemoveWorktree { path, force } => worktrees::execute_remove(app, path, force),
-        Action::PruneWorktrees(paths) => {
-            app.info("removing the idle worktrees…");
-            vec![Effect::PruneWorktrees {
-                dry_run: false,
-                force: false,
-                only: Some(paths),
-            }]
-        }
+        Action::RemoveWorktree {
+            path,
+            force,
+            suggested,
+            delete_branch,
+        } => worktrees::execute_remove(app, path, force, suggested, delete_branch),
+        Action::PruneWorktrees(paths) => worktrees::execute_prune_idle(app, paths),
+        Action::PruneSuggested {
+            paths,
+            delete_branch,
+        } => worktrees::execute_prune_suggested(app, paths, delete_branch),
         _ => Vec::new(),
     }
 }

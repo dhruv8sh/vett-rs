@@ -2562,6 +2562,173 @@ fn worktree_list_and_prune_dry_run() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn worktree_suggested_prune_works_completely_offline() {
+    let env = Env::new();
+    let local = env.home.path().join("offline-repo");
+    std::fs::create_dir_all(&local).unwrap();
+    git(&local, &["init", "-q", "-b", "main"]);
+    std::fs::write(local.join("README.md"), "init\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-q", "-m", "init"]);
+
+    let (code, proj) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args(["--json", "project", "add"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{proj}");
+
+    // Create two offline tasks in the local repo.
+    let (code, t_merged) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args(["--json", "task", "new", "Merged feature"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{t_merged}");
+    let wt_merged = PathBuf::from(t_merged["worktree"].as_str().unwrap());
+
+    let (code, t_wip) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args(["--json", "task", "new", "Wip feature"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{t_wip}");
+    let wt_wip = PathBuf::from(t_wip["worktree"].as_str().unwrap());
+
+    // Commit to both worktrees; squash-merge only the first into `main`.
+    std::fs::write(wt_merged.join("merged.txt"), "done\n").unwrap();
+    git(&wt_merged, &["add", "."]);
+    git(&wt_merged, &["commit", "-q", "-m", "Merged work"]);
+    git(&local, &["merge", "--squash", "-q", "vett/merged-feature"]);
+    git(&local, &["commit", "-q", "-m", "Squash merged feature"]);
+
+    std::fs::write(wt_wip.join("wip.txt"), "wip\n").unwrap();
+    git(&wt_wip, &["add", "."]);
+    git(&wt_wip, &["commit", "-q", "-m", "Wip work"]);
+
+    // `worktree list` marks only `merged-feature` as removable.
+    let out = env
+        .vett()
+        .current_dir(&local)
+        .args(["worktree", "list", "--current"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("removable (merged into main)"), "{text}");
+
+    // `--suggested --dry-run` lists only the merged worktree and skips the wip one with reason.
+    let (code, dry) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args([
+                "--json",
+                "worktree",
+                "prune",
+                "--suggested",
+                "--dry-run",
+                "--current",
+            ])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{dry}");
+    assert_eq!(
+        dry["removed"],
+        serde_json::json!([wt_merged.display().to_string()]),
+        "{dry}"
+    );
+    assert!(wt_merged.exists());
+    assert!(wt_wip.exists());
+
+    // `--suggested --yes --delete-branch` removes the merged worktree, deletes its local branch,
+    // and marks its task `done`.
+    let (code, done) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args([
+                "--json",
+                "worktree",
+                "prune",
+                "--suggested",
+                "--yes",
+                "--delete-branch",
+                "--current",
+            ])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{done}");
+    assert_eq!(
+        done["removed"],
+        serde_json::json!([wt_merged.display().to_string()]),
+        "{done}"
+    );
+    assert_eq!(
+        done["branches_deleted"],
+        serde_json::json!(["vett/merged-feature"]),
+        "{done}"
+    );
+    assert_eq!(
+        done["tasks_done"],
+        serde_json::json!(["merged-feature"]),
+        "{done}"
+    );
+    assert!(!wt_merged.exists());
+    assert!(wt_wip.exists());
+
+    let branches = git_stdout(&local, &["branch", "--list", "vett/*"]);
+    assert!(!branches.contains("vett/merged-feature"), "{branches}");
+    assert!(branches.contains("vett/wip-feature"), "{branches}");
+
+    let (_, task_after) = {
+        let out = env
+            .vett()
+            .current_dir(&local)
+            .args(["--json", "task", "show", "merged-feature"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(task_after["status"], "done", "{task_after}");
+}
+
+#[test]
 fn launcher_list_and_unknown_via() {
     let env = Env::new();
     let _record = fake_terminal(&env);

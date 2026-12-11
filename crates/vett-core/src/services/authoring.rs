@@ -15,7 +15,8 @@ use crate::base::IssueContext;
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::forge::{
-    BoardInfo, Created, ForgeItem, ItemKind, LabelEdit, MilestoneState, NewIssue, NewPr,
+    BoardInfo, CachedPr, Created, ForgeItem, ItemKind, ItemState, LabelEdit, MilestoneState,
+    NewIssue, NewPr,
 };
 use crate::ids::{ProjectId, TaskId};
 use crate::ports::{Clock, DraftWriter, Forge, SelectionFiles, Store, TaskStore, Vcs};
@@ -442,6 +443,19 @@ impl AuthoringService {
                 ));
             }
         }
+        let _ = self
+            .tasks
+            .upsert_cached_prs(
+                project.id,
+                &[CachedPr {
+                    project: project.id,
+                    number: created.number,
+                    head_ref: task.branch.clone(),
+                    state: ItemState::Open,
+                    updated_at: self.clock.now(),
+                }],
+            )
+            .await;
         self.events
             .emit(NewEvent {
                 kind: EventKind::PrCreated,

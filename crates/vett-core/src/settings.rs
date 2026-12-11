@@ -562,6 +562,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Delete the build output (target/) of idle task worktrees untouched this many days, keeping the checkout; 0: never"
     ),
     def!(
+        "worktree.auto_remove_merged",
+        Toggles,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Automatically remove clean, pushed, idle worktrees whose branch or PR is merged (branches are kept)"
+    ),
+    def!(
         "review.allow_stale_post",
         Reviews,
         Kind::Bool,
@@ -640,6 +647,13 @@ pub const SETTINGS: &[SettingDef] = &[
         Kind::Bool,
         DefaultValue::Bool(true),
         "Notify at 80% of cost.daily_cap_usd and when it is reached (once a day each)"
+    ),
+    def!(
+        "notifications.worktree_removable",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when merged, clean, idle worktrees are ready to remove"
     ),
     def!(
         "cost.daily_cap_usd",

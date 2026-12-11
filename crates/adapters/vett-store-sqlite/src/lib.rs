@@ -13,6 +13,7 @@ use vett_core::build::{BuildJob, BuildPriority, BuildState, BuildTarget};
 use vett_core::cost::{AgentUsage, CostEntry};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
+use vett_core::forge::{CachedPr, ItemState};
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{BuildStore, CostStore, ReviewStore, StateStore, Store, TaskStore};
 use vett_core::project::{Project, RepoSlug};
@@ -219,6 +220,18 @@ ALTER TABLE tasks ADD COLUMN issue_number INTEGER;
     // How many times a daemon restart interrupted a running review (it was queued again).
     r"
 ALTER TABLE reviews ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0;
+",
+    // Locally cached pull request states so offline worktree checks need no network calls.
+    r"
+CREATE TABLE cached_prs (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number     INTEGER NOT NULL,
+    head_ref   TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, number)
+);
+CREATE INDEX cached_prs_by_head ON cached_prs (project_id, head_ref);
 ",
 ];
 
@@ -783,6 +796,78 @@ impl TaskStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(RawTask::into_task))
                 .collect()
+        })
+        .await
+    }
+
+    async fn upsert_cached_prs(
+        &self,
+        project: ProjectId,
+        prs: &[CachedPr],
+    ) -> Result<(), PortError> {
+        let prs = prs.to_vec();
+        self.call(move |c| {
+            let pid = project.to_string();
+            let tx = c.unchecked_transaction().map_err(|e| sql_err(&e))?;
+            for pr in &prs {
+                tx.execute(
+                    "INSERT INTO cached_prs (project_id, number, head_ref, state, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT (project_id, number) DO UPDATE SET \
+                     head_ref = excluded.head_ref, state = excluded.state, updated_at = excluded.updated_at",
+                    params![
+                        pid,
+                        i64::try_from(pr.number).map_err(corrupt)?,
+                        pr.head_ref,
+                        pr.state.as_str(),
+                        pr.updated_at.to_string(),
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            tx.commit().map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_cached_prs(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CachedPr>, PortError> {
+        self.call(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT project_id, number, head_ref, state, updated_at FROM cached_prs \
+                     WHERE ?1 IS NULL OR project_id = ?1 ORDER BY updated_at DESC, number DESC",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([project.map(|p| p.to_string())], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (pid, num, head_ref, state, updated_at) = row.map_err(|e| sql_err(&e))?;
+                let state = ItemState::parse(&state).ok_or_else(|| {
+                    PortError::internal(format!("corrupt cached PR state `{state}`"))
+                })?;
+                out.push(CachedPr {
+                    project: pid.parse().map_err(corrupt)?,
+                    number: u64::try_from(num).map_err(corrupt)?,
+                    head_ref,
+                    state,
+                    updated_at: updated_at.parse().map_err(corrupt)?,
+                });
+            }
+            Ok(out)
         })
         .await
     }

@@ -4332,6 +4332,98 @@ async fn worktree_gc_follows_the_policy_and_du_measures() {
 }
 
 #[tokio::test]
+async fn worktree_suggested_prune_and_task_sync_cache_work_offline() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src/widget");
+    std::fs::create_dir_all(&root).unwrap();
+    h.vcs.add_repo(
+        &root.display().to_string(),
+        repo_info(&root.display().to_string(), Some("acme/widget")),
+    );
+    let (_, project) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({ "path": root })),
+    )
+    .await;
+    let project_id = project["id"].as_str().unwrap();
+
+    // Create a task via the API.
+    let wt_path = h.state.paths.managed_worktrees().join("widget/fix-it");
+    std::fs::create_dir_all(&wt_path).unwrap();
+    let (code, created) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "project": project_id, "name": "Fix it" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{created}");
+    let branch = created["branch"].as_str().unwrap().to_string();
+    let wt_str = created["worktree"].as_str().unwrap().to_string();
+
+    h.vcs.set_worktrees(
+        &root.display().to_string(),
+        vec![
+            worktree(&root.display().to_string(), Some("main")),
+            worktree(&wt_str, Some(&branch)),
+        ],
+    );
+
+    // Sync PRs caches the merged PR locally and transitions the task to done.
+    let mut merged_pr = pr(
+        "acme/widget",
+        42,
+        "me",
+        ItemState::Merged,
+        "2026-12-01T00:00:00Z",
+    );
+    merged_pr.head_ref = branch.clone();
+    h.forge.add_pr(merged_pr);
+    let (code, sync) = call(&h.app, "POST", "/v1/tasks/sync-prs", None).await;
+    assert_eq!(code, StatusCode::OK, "{sync}");
+    assert_eq!(sync["moved"].as_array().unwrap().len(), 1, "{sync}");
+
+    // Worktrees map shows `removable` from offline cache/DB without calling forge.
+    let (code, map) = call(&h.app, "GET", "/v1/worktrees/map", None).await;
+    assert_eq!(code, StatusCode::OK, "{map}");
+    let wt_row = map["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"] == wt_str)
+        .unwrap();
+    assert_eq!(wt_row["suggestion"], "removable", "{wt_row}");
+    assert_eq!(wt_row["suggestion_reason"], "PR #42 merged", "{wt_row}");
+    assert_eq!(wt_row["pr_number"], 42, "{wt_row}");
+
+    // Dry-run suggested prune matches the map.
+    let (code, dry) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "suggested": true, "dry_run": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{dry}");
+    assert_eq!(dry["removed"], json!([wt_str]), "{dry}");
+
+    // Real suggested prune with delete_branch removes it and deletes its branch.
+    let (code, done) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "suggested": true, "delete_branch": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(done["removed"], json!([wt_str]), "{done}");
+    assert_eq!(done["branches_deleted"], json!([branch]), "{done}");
+}
+
+#[tokio::test]
 async fn local_repo_without_origin_registers_and_uses_offline_endpoints() {
     let h = harness();
     h.vcs

@@ -15,8 +15,8 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
+    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
     NewMilestone, NewPr, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
@@ -34,7 +34,7 @@ use vett_core::review::{
 use vett_core::selection::{PersonaRef, Profile, ProfileName};
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
-use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 
 use crate::builders::{slug, ts};
 
@@ -92,6 +92,7 @@ pub struct MemStore {
     projects: Mutex<Vec<Project>>,
     events: Mutex<Vec<Event>>,
     tasks: Mutex<Vec<Task>>,
+    cached_prs: Mutex<Vec<CachedPr>>,
     builds: Mutex<Vec<BuildJob>>,
     reviews: Mutex<Vec<ReviewRun>>,
     settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
@@ -197,6 +198,43 @@ impl TaskStore for MemStore {
             .collect();
         tasks.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
         Ok(tasks)
+    }
+
+    async fn upsert_cached_prs(
+        &self,
+        project: ProjectId,
+        prs: &[CachedPr],
+    ) -> Result<(), PortError> {
+        let mut cache = self.cached_prs.lock().unwrap();
+        for pr in prs {
+            if let Some(existing) = cache
+                .iter_mut()
+                .find(|c| c.project == project && c.number == pr.number)
+            {
+                *existing = pr.clone();
+            } else {
+                let mut entry = pr.clone();
+                entry.project = project;
+                cache.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_cached_prs(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CachedPr>, PortError> {
+        let mut out: Vec<_> = self
+            .cached_prs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| project.is_none_or(|p| c.project == p))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.number)));
+        Ok(out)
     }
 
     async fn delete_task(&self, id: TaskId) -> Result<bool, PortError> {
@@ -1441,6 +1479,8 @@ pub struct FakeVcs {
     fail_next_push: Mutex<Option<PortError>>,
     files: Mutex<HashMap<(PathBuf, String), Vec<RepoFile>>>,
     merged: Mutex<Vec<(PathBuf, String)>>,
+    no_remotes: Mutex<Vec<PathBuf>>,
+    worktree_git_status: Mutex<HashMap<PathBuf, WorktreeGitStatus>>,
 }
 
 impl FakeVcs {
@@ -1465,6 +1505,19 @@ impl FakeVcs {
             .lock()
             .unwrap()
             .push((PathBuf::from(root), branch.to_string()));
+    }
+
+    /// Marks `root` as having no remotes (`has_remotes = false` in `worktree_git_status`).
+    pub fn set_no_remotes(&self, root: &str) {
+        self.no_remotes.lock().unwrap().push(PathBuf::from(root));
+    }
+
+    /// Sets an explicit offline [`WorktreeGitStatus`] for the worktree at `path`.
+    pub fn set_worktree_git_status(&self, path: &str, status: WorktreeGitStatus) {
+        self.worktree_git_status
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(path), status);
     }
 
     /// What `compare` reports for `branch` of `root` (whatever the base). Without one, an
@@ -1993,6 +2046,52 @@ impl Vcs for FakeVcs {
         let result = self.add_detached_inner(root, path, rev).await;
         self.git_end();
         result
+    }
+
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        _default_branch: &str,
+        _since: Option<vett_core::Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError> {
+        if let Some(status) = self.worktree_git_status.lock().unwrap().get(path).cloned() {
+            return Ok(status);
+        }
+        let has_remotes = !self
+            .no_remotes
+            .lock()
+            .unwrap()
+            .contains(&root.to_path_buf());
+        let unpushed = if has_remotes {
+            self.unpushed
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let branch = match self.worktrees.lock().unwrap().get(root) {
+            Some(Ok(list)) => list
+                .iter()
+                .find(|w| w.path == path)
+                .and_then(|w| w.branch.clone()),
+            _ => None,
+        };
+        let merged_into_default = branch.is_some_and(|b| {
+            self.merged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, br)| r == root && *br == b)
+        });
+        Ok(WorktreeGitStatus {
+            has_remotes,
+            unpushed,
+            merged_into_default,
+        })
     }
 }
 
