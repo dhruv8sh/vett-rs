@@ -75,6 +75,11 @@ pub fn forge_pr_draft(repo: &str, number: u64) -> String {
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
     format!("/v1/forge/prs/{owner}/{name}/{number}/draft")
 }
+pub const FORGE_PR_MERGE: &str = "/v1/forge/prs/{owner}/{name}/{number}/merge";
+pub fn forge_pr_merge(repo: &str, number: u64) -> String {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    format!("/v1/forge/prs/{owner}/{name}/{number}/merge")
+}
 pub const WORKTREES: &str = "/v1/worktrees";
 pub const WORKTREES_MAP: &str = "/v1/worktrees/map";
 pub const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";

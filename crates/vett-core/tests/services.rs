@@ -942,6 +942,26 @@ async fn prune_removes_only_the_confirmed_worktrees() {
 }
 
 #[tokio::test]
+async fn prune_of_idle_worktrees_can_delete_their_branches() {
+    let m = MapWorld::new().await;
+    let only = [m.p("gone/stray")];
+    let report = m
+        .worktrees()
+        .prune_with(
+            Scope::All,
+            vett_core::services::worktrees::PruneOpts {
+                delete_branch: true,
+                only: Some(&only),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
+    assert_eq!(report.branches_deleted, ["stray"]);
+}
+
+#[tokio::test]
 async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
     let m = MapWorld::new().await;
     m.dirty("data/reviews/abc/wt");

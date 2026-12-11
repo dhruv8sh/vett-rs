@@ -86,6 +86,50 @@ pub fn pull_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// `gh pr view`: what deciding to merge needs.
+pub fn pr_merge_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "number,state,isDraft,headRefName,headRefOid,mergeable,statusCheckRollup".into(),
+    ]
+}
+
+/// `gh repo view`: the merge methods the repository allows.
+pub fn repo_merge_methods_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "repo".into(),
+        "view".into(),
+        repo.to_string(),
+        "--json".into(),
+        "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed".into(),
+    ]
+}
+
+/// `gh pr merge`, only while the head is still `head_sha`. Branches are kept: the local
+/// one goes with its worktree, and GitHub deletes the remote one when the repository says so.
+pub fn merge_pr_args(
+    repo: &RepoSlug,
+    number: u64,
+    method: vett_core::forge::MergeMethod,
+    head_sha: &str,
+) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "merge".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--{}", method.as_str()),
+        "--match-head-commit".into(),
+        head_sha.into(),
+    ]
+}
+
 pub fn pr_head_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     vec![
         "pr".into(),

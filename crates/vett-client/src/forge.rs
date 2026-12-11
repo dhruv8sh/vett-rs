@@ -110,6 +110,17 @@ impl Client {
         .await
     }
 
+    /// `POST /v1/forge/prs/{owner}/{name}/{number}/merge`: merges the pull request and
+    /// settles its task.
+    pub async fn merge_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        req: &vett_api::MergePrReq,
+    ) -> Result<vett_api::MergedPrDto, ClientError> {
+        self.post(&routes::forge_pr_merge(repo, number), req).await
+    }
+
     /// `POST /v1/forge/items/{owner}/{name}/{number}/labels`: adds and removes existing
     /// labels.
     pub async fn edit_labels(

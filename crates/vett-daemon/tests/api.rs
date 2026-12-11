@@ -3190,6 +3190,76 @@ mod authoring {
         );
     }
 
+    fn merge_info(checks: Vec<vett_core::forge::CiCheck>) -> vett_core::forge::PrMergeInfo {
+        vett_core::forge::PrMergeInfo {
+            number: 5,
+            state: vett_core::forge::ItemState::Open,
+            is_draft: false,
+            head_ref: "vett/42-fix".into(),
+            head_sha: "abc".into(),
+            mergeable: vett_core::forge::MergeState::Mergeable,
+            checks,
+            methods: vec![vett_core::forge::MergeMethod::Squash],
+        }
+    }
+
+    #[tokio::test]
+    async fn merging_a_pull_request_settles_its_task() {
+        let h = harness();
+        with_task(&h).await;
+        h.forge
+            .set_merge_info("acme/widget", merge_info(Vec::new()));
+
+        let (status, bad) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({"method": "octopus"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+        let (status, d) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        assert_eq!(d["method"], "squash");
+        assert_eq!(d["already_merged"], false);
+        assert_eq!(d["settled"], true);
+        assert_eq!(d["task"]["slug"], "42-fix");
+        assert_eq!(d["task"]["status"], "done");
+        assert_eq!(d["task"]["pr_number"], 5);
+    }
+
+    #[tokio::test]
+    async fn merging_is_refused_while_checks_fail() {
+        let h = harness();
+        with_task(&h).await;
+        h.forge.set_merge_info(
+            "acme/widget",
+            merge_info(vec![vett_core::forge::CiCheck {
+                name: "test".into(),
+                state: vett_core::forge::CiConclusion::Failure,
+                detail: String::new(),
+                url: None,
+            }]),
+        );
+        let (status, e) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "{e}");
+        assert!(e.to_string().contains("checks failing: test"), "{e}");
+        assert_eq!(h.forge.merges(), Vec::new());
+    }
+
     #[tokio::test]
     async fn pr_draft_then_create_records_the_number() {
         let h = harness();

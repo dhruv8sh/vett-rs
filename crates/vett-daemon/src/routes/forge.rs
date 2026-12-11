@@ -227,6 +227,51 @@ pub async fn set_pr_draft(
     Ok(Json(convert::item_update(update)))
 }
 
+/// `POST /v1/forge/prs/{owner}/{name}/{number}/merge`: merges the pull request and moves
+/// its task to `done`.
+pub async fn merge_pr(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::MergePrReq>,
+) -> Result<Json<vett_api::MergedPrDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let method = match req.method.as_deref() {
+        None => None,
+        Some(m) => Some(vett_core::forge::MergeMethod::parse(m).ok_or_else(|| {
+            ApiError::usage(format!(
+                "unknown merge method `{m}`: use merge, squash or rebase"
+            ))
+        })?),
+    };
+    let report = s
+        .tasks
+        .merge_pr(
+            &repo,
+            number,
+            vett_core::services::pr_merge::MergeOpts {
+                method,
+                force: req.force,
+            },
+        )
+        .await?;
+    let project = match &report.task {
+        Some(t) => s.projects.find(&t.project.to_string()).await.ok(),
+        None => None,
+    };
+    Ok(Json(vett_api::MergedPrDto {
+        repo: report.repo.to_string(),
+        number: report.number,
+        method: report.method.map(|m| m.as_str().to_string()),
+        already_merged: report.method.is_none(),
+        head_ref: report.head_ref,
+        task: report
+            .task
+            .as_ref()
+            .map(|t| convert::task(t, project.as_ref())),
+        settled: report.settled,
+    }))
+}
+
 /// `POST /v1/forge/items/{owner}/{name}/{number}/labels`.
 pub async fn edit_labels(
     State(s): State<AppState>,

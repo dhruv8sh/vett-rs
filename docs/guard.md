@@ -11,6 +11,7 @@ names the vett command to use instead. It lives outside this repository; check i
 | `git worktree add` / `remove` / `prune` | `worktree-add`, `worktree-remove` | `vett task new`, `vett task abandon`, `vett task prune` |
 | `gh pr create` | `pr-create` | `vett pr create <task>` |
 | `gh pr ready` | `pr-ready` | `vett pr ready` / `vett pr draft` |
+| `gh pr merge` | `pr-merge` | `vett pr merge <number\|task>` |
 | `gh pr\|issue edit --add-label/--remove-label` | `item-labels` | `vett pr label` / `vett issue label` |
 | `gh pr\|issue edit --milestone` | `item-milestone` | `vett pr milestone` / `vett issue milestone` |
 | `gh issue create` | `issue-create` | `vett issue create` |

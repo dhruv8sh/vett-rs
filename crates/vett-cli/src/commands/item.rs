@@ -6,7 +6,7 @@ use vett_api::{ErrorBody, ErrorCode, ItemChangeDto, ItemKindDto, ItemUpdateDto};
 use super::CmdResult;
 use crate::cli::{
     IssueBlockArgs, IssueParentArgs, ItemLabelArgs, ItemMilestoneArgs, ItemOpenArgs, ItemRefArgs,
-    ItemStatusArgs,
+    ItemStatusArgs, PrMergeArgs,
 };
 use crate::ctx::Ctx;
 use crate::output;
@@ -105,6 +105,133 @@ pub async fn milestone(ctx: &Ctx, kind: ItemKindDto, args: ItemMilestoneArgs) ->
         .await?;
     report(ctx, &update);
     Ok(())
+}
+
+/// `vett pr merge`: merges a pull request (or a task's), settles its task and offers to
+/// remove the task's worktree.
+pub async fn merge(ctx: &Ctx, args: PrMergeArgs) -> CmdResult {
+    let (repo, number) = merge_target(ctx, &args).await?;
+    let method = if args.merge {
+        Some("merge")
+    } else if args.squash {
+        Some("squash")
+    } else if args.rebase {
+        Some("rebase")
+    } else {
+        None
+    };
+    let merged = ctx
+        .client
+        .merge_pr(
+            &repo,
+            number,
+            &vett_api::MergePrReq {
+                method: method.map(str::to_string),
+                force: args.force,
+            },
+        )
+        .await?;
+    if !ctx.json {
+        match &merged.method {
+            Some(m) => out!("merged {repo}#{number} ({m})"),
+            None => out!("{repo}#{number} was already merged"),
+        }
+        if let Some(task) = &merged.task {
+            if merged.settled {
+                out!("task {} is done", task.slug);
+            } else {
+                out!("task {} is {}", task.slug, task.status);
+            }
+        }
+    }
+    let worktree = match &merged.task {
+        Some(task) if std::path::Path::new(&task.worktree).exists() => {
+            remove_worktree(ctx, &args, task).await?
+        }
+        _ => None,
+    };
+    if ctx.json {
+        output::print_json(&serde_json::json!({ "merged": merged, "worktree": worktree }));
+    }
+    Ok(())
+}
+
+/// The repository and number `args.target` names: a pull request, or a task's.
+async fn merge_target(ctx: &Ctx, args: &PrMergeArgs) -> Result<(String, u64), ErrorBody> {
+    if parse_pr_ref(&args.target).is_ok() {
+        let item = ItemRefArgs {
+            item: args.target.clone(),
+            project: args.project.clone(),
+        };
+        return resolve(ctx, &item, ItemKindDto::Pr).await;
+    }
+    let task: vett_api::TaskDto = ctx
+        .client
+        .get_query(
+            &vett_api::routes::task(&args.target),
+            &vett_api::TaskQuery {
+                project: args.project.clone(),
+            },
+        )
+        .await?;
+    let Some(number) = task.pr_number else {
+        return Err(ErrorBody::new(
+            ErrorCode::Usage,
+            format!("task {} has no pull request", task.slug),
+        )
+        .with_hint(format!("open one with `vett pr create {}`", task.slug)));
+    };
+    Ok((task.repo, number))
+}
+
+/// Removes `task`'s worktree when asked to (`--remove-worktree`) or the user agrees.
+async fn remove_worktree(
+    ctx: &Ctx,
+    args: &PrMergeArgs,
+    task: &vett_api::TaskDto,
+) -> Result<Option<vett_api::PruneReportDto>, ErrorBody> {
+    use std::io::IsTerminal;
+    let remove = if args.remove_worktree {
+        true
+    } else if args.keep_worktree || ctx.json {
+        false
+    } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let branch = if args.delete_branch {
+            format!(" and branch {}", task.branch)
+        } else {
+            String::new()
+        };
+        super::launch::confirm(&format!("Remove worktree {}{branch}?", task.worktree))
+    } else {
+        false
+    };
+    if !remove {
+        return Ok(None);
+    }
+    let report = ctx
+        .client
+        .worktree_prune(&vett_api::PruneReq {
+            scope: vett_api::ScopeParam::All,
+            only: Some(vec![task.worktree.clone()]),
+            delete_branch: args.delete_branch,
+            ..vett_api::PruneReq::default()
+        })
+        .await?;
+    if !ctx.json {
+        for path in &report.removed {
+            out!("removed worktree {path}");
+        }
+        for branch in &report.branches_deleted {
+            out!("deleted branch {branch}");
+        }
+        for s in &report.skipped {
+            out!("kept worktree {} ({})", s.path, s.reason);
+        }
+        for f in &report.failed {
+            out!("failed {}: {}", f.path, f.error.message);
+        }
+    }
+    Ok(Some(report))
 }
 
 /// `vett issue parent`.

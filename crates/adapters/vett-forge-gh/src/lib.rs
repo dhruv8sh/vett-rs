@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
-    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone,
-    NewPr, ProjectItem, PullRequest, StateFilter,
+    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
+    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest, StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -562,6 +562,24 @@ impl Forge for GhForge {
         milestone: Option<&str>,
     ) -> Result<(), PortError> {
         self.gh(args::set_milestone_args(repo, kind, number, milestone))
+            .await?;
+        Ok(())
+    }
+
+    async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
+        let pr = self.gh_read(args::pr_merge_info_args(repo, number)).await?;
+        let methods = self.gh_read(args::repo_merge_methods_args(repo)).await?;
+        parse::parse_pr_merge_info(&pr, &methods)
+    }
+
+    async fn merge_pr(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        method: MergeMethod,
+        head_sha: &str,
+    ) -> Result<(), PortError> {
+        self.gh(args::merge_pr_args(repo, number, method, head_sha))
             .await?;
         Ok(())
     }

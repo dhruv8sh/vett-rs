@@ -20,6 +20,7 @@ pub async fn pr(ctx: &Ctx, command: PrCommand) -> CmdResult {
         PrCommand::Open(args) => super::item::open(ctx, vett_api::ItemKindDto::Pr, args).await,
         PrCommand::Ready(item) => super::item::set_draft(ctx, item, false).await,
         PrCommand::Draft(item) => super::item::set_draft(ctx, item, true).await,
+        PrCommand::Merge(args) => super::item::merge(ctx, args).await,
         PrCommand::Label(args) => super::item::labels(ctx, vett_api::ItemKindDto::Pr, args).await,
         PrCommand::Milestone(args) => {
             super::item::milestone(ctx, vett_api::ItemKindDto::Pr, args).await

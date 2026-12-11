@@ -16,8 +16,8 @@ use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
     BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
-    NewMilestone, NewPr, ProjectItem, PullRequest,
+    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
+    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -358,6 +358,10 @@ impl Store for MemStore {
 
 #[derive(Default)]
 struct ForgeData {
+    /// What `pr_merge_info` answers, by pull request.
+    merge_infos: HashMap<(RepoSlug, u64), PrMergeInfo>,
+    /// Each `merge_pr` call that merged, in order.
+    merges: Vec<(RepoSlug, u64, MergeMethod)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
@@ -448,6 +452,18 @@ impl FakeForge {
     /// What `rate_limits` reports (unset: an `Unavailable` error).
     pub fn set_rate_limits(&self, limits: vett_core::ratelimit::RateLimits) {
         self.0.lock().unwrap().rate_limits = Some(limits);
+    }
+    /// What `pr_merge_info` answers for `repo`#`info.number`.
+    pub fn set_merge_info(&self, repo: &str, info: PrMergeInfo) {
+        self.0
+            .lock()
+            .unwrap()
+            .merge_infos
+            .insert((slug(repo), info.number), info);
+    }
+    /// The pull requests `merge_pr` merged, in order.
+    pub fn merges(&self) -> Vec<(RepoSlug, u64, MergeMethod)> {
+        self.0.lock().unwrap().merges.clone()
     }
     pub fn add_pr(&self, pr: PullRequest) {
         self.0.lock().unwrap().prs.push(pr);
@@ -1198,6 +1214,50 @@ impl Forge for FakeForge {
             number,
             milestone: milestone.map(str::to_string),
         });
+        Ok(())
+    }
+
+    async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.merge_infos
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no pull request {repo}#{number}"),
+                )
+            })
+    }
+
+    async fn merge_pr(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        method: MergeMethod,
+        head_sha: &str,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        if info.head_sha != head_sha {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "the head moved since it was checked",
+            ));
+        }
+        info.state = vett_core::forge::ItemState::Merged;
+        data.merges.push((repo.clone(), number, method));
         Ok(())
     }
 
