@@ -65,13 +65,11 @@ worktrees and builds work in it; pull requests, reviews and issues need a GitHub
 
 ## Install
 
-From [crates.io](https://crates.io/crates/vett-rs), with Rust 1.89 or newer:
+~~From [crates.io](https://crates.io/crates/vett-rs), with Rust 1.89 or newer:~~
 
-```sh
-cargo install --locked vett-rs
-```
+~~```cargo install --locked vett-rs```~~
 
-This installs the `vett` binary into `~/.cargo/bin`.
+~~This installs the `vett` binary into `~/.cargo/bin`.~~
 
 **Prebuilt binaries:** each [release](https://github.com/dhruv8sh/vett-rs/releases) has `vett`
 for Linux (static, so any distribution) and macOS, on x86_64 and arm64, with a shell installer.
