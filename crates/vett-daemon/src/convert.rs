@@ -103,6 +103,8 @@ pub fn issue(i: Issue) -> IssueDto {
         url: i.url,
         updated_at: i.updated_at.to_string(),
         board_status: board_status(i.board_status),
+        parent: i.parent,
+        blocked_by: i.blocked_by,
     }
 }
 

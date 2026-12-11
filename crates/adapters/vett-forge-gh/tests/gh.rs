@@ -122,6 +122,13 @@ fn parses_issues() {
     assert_eq!(issues[1].state, ItemState::Closed);
     assert_eq!(issues[0].milestone.as_deref(), Some("v2.1"));
     assert_eq!(issues[1].milestone, None);
+    assert_eq!(issues[0].parent, Some(7));
+    assert_eq!(
+        issues[0].blocked_by,
+        [9],
+        "a closed blocker no longer blocks"
+    );
+    assert_eq!((issues[1].parent, issues[1].blocked_by.len()), (None, 0));
 }
 
 #[test]

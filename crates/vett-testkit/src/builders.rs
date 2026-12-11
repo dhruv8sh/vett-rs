@@ -57,6 +57,8 @@ pub fn issue(
         url: format!("https://github.com/{repo}/issues/{number}"),
         updated_at: ts(updated),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 

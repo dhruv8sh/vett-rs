@@ -8,7 +8,8 @@ use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
 pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
-pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
+pub const ISSUE_FIELDS: &str =
+    "number,title,author,assignees,state,labels,milestone,url,updatedAt,parent,blockedBy";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
     vec![

@@ -255,6 +255,12 @@ pub struct IssueDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// The sub-issue parent's number; `null` when it has none.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

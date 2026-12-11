@@ -273,6 +273,29 @@ struct GhIssue {
     milestone: Option<GhMilestoneRef>,
     url: String,
     updated_at: Timestamp,
+    #[serde(default)]
+    parent: Option<GhIssueRef>,
+    #[serde(default)]
+    blocked_by: Option<GqlNodes<GhIssueRef>>,
+}
+
+/// A linked issue in `gh issue list --json parent,blockedBy`.
+#[derive(Deserialize)]
+struct GhIssueRef {
+    number: u64,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// The numbers of the blockers that are still open: a closed one no longer blocks.
+fn open_blockers(raw: Option<GqlNodes<GhIssueRef>>) -> Vec<u64> {
+    raw.map(|b| b.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|i| i.state.as_deref().is_none_or(|s| s == "OPEN"))
+        .map(|i| i.number)
+        .collect()
 }
 
 fn state(raw: &str) -> ItemState {
@@ -335,6 +358,8 @@ pub fn parse_issues(repo: &RepoSlug, json: &str) -> Result<Vec<Issue>, PortError
             url: i.url,
             updated_at: i.updated_at,
             board_status: None,
+            parent: i.parent.map(|p| p.number),
+            blocked_by: open_blockers(i.blocked_by),
         })
         .collect())
 }
@@ -1940,6 +1965,8 @@ pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usi
             url: i.html_url,
             updated_at: i.updated_at,
             board_status: None,
+            parent: None,
+            blocked_by: Vec::new(),
         })
         .collect();
     Ok((issues, count))

@@ -183,6 +183,12 @@ pub struct Issue {
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<BoardStatus>,
+    /// The sub-issue parent; `None` when it has none (or not fetched).
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues blocking it; empty when none (or not fetched).
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
