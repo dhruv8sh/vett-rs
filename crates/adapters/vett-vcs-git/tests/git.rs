@@ -1232,3 +1232,74 @@ async fn worktree_git_status_counts_unpushed_when_remotes_exist() {
     assert_eq!(st.unpushed, 0);
     assert!(!st.merged_into_default);
 }
+
+#[tokio::test]
+async fn worktree_git_status_does_not_call_an_empty_branch_merged() {
+    let (tmp, root) = repo();
+    git(&root, &["remote", "remove", "origin"]);
+    let vcs = GitVcs::new("git");
+    let future: vett_core::Timestamp = "2999-01-01T00:00:00Z".parse().unwrap();
+
+    // A fresh branch with no commits of its own.
+    let wt_fresh = tmp.path().join("wt-fresh");
+    vcs.create_worktree(&root, &wt_fresh, "vett/fresh", "main")
+        .await
+        .unwrap();
+    // Meanwhile another pull request is merged into main with a merge commit.
+    git(&root, &["switch", "-q", "-c", "feat/other"]);
+    commit_file(&root, "other.txt", "o\n", "Other work");
+    git(&root, &["switch", "-q", "main"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "--no-ff",
+            "-q",
+            "feat/other",
+            "-m",
+            "Merge feat/other",
+        ],
+    );
+
+    for since in [None, Some(future)] {
+        let st = vcs
+            .worktree_git_status(&root, &wt_fresh, "main", since)
+            .await
+            .unwrap();
+        assert!(!st.merged_into_default, "since {since:?}");
+    }
+}
+
+#[tokio::test]
+async fn worktree_git_status_squash_check_writes_no_objects() {
+    let (tmp, root) = repo();
+    git(&root, &["remote", "remove", "origin"]);
+    let vcs = GitVcs::new("git");
+    let past = vett_core::Timestamp::UNIX_EPOCH;
+
+    let wt = tmp.path().join("wt-sq");
+    vcs.create_worktree(&root, &wt, "vett/sq", "main")
+        .await
+        .unwrap();
+    commit_file(&wt, "sq.txt", "hello\n", "Squash feature");
+    git(&root, &["merge", "--squash", "-q", "vett/sq"]);
+    git(&root, &["commit", "-q", "-m", "Squash feature (#1)"]);
+    // Main moves on in another file, so the merged tree differs from both inputs.
+    commit_file(&root, "later.txt", "l\n", "Later work");
+
+    let objects = || {
+        let out = std::process::Command::new("git")
+            .args(["count-objects", "-v"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = objects();
+    let st = vcs
+        .worktree_git_status(&root, &wt, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.merged_into_default);
+    assert_eq!(objects(), before);
+}

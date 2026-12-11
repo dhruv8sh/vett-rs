@@ -20,10 +20,16 @@ use crate::services::settings::SettingsService;
 use crate::task::{Task, TaskStatus};
 use crate::vcs::{WorktreeEntry, WorktreeGitStatus};
 
+/// Most worktrees whose git state is read at once, so a scan does not start a burst of git
+/// processes for every worktree together.
+const STATE_CONCURRENCY: usize = 4;
+
 /// Setting: remove worktrees of done or abandoned tasks after this many days (0: never).
 pub const GC_REMOVE_AFTER_DAYS: &str = "worktree.gc.remove_after_days";
 /// Setting: delete the build output of idle task worktrees after this many days (0: never).
 pub const GC_CLEAN_BUILD_AFTER_DAYS: &str = "worktree.gc.clean_build_after_days";
+/// `by` of the `task.updated` events worktree cleanup emits when it settles a task as done.
+pub const WORKTREE_CLEANUP: &str = "worktree_cleanup";
 /// Setting: automatically remove clean, pushed, idle worktrees whose branch or PR is merged.
 pub const AUTO_REMOVE_MERGED: &str = "worktree.auto_remove_merged";
 
@@ -101,6 +107,10 @@ pub struct WorktreeRow {
     pub suggestion: Option<RemovalSuggestion>,
     /// Why the worktree is not suggested as `Removable`.
     pub keep_reason: Option<String>,
+    /// The linked task's status.
+    pub task_status: Option<TaskStatus>,
+    /// The linked pull request (cached locally, or recorded on the task) and its cached state.
+    pub pr: Option<(u64, Option<ItemState>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,7 +335,13 @@ impl WorktreeService {
     /// Every worktree of the projects in scope with its state and its agents. A failing
     /// project becomes a warning; a failing process scan leaves `agents` unknown.
     pub async fn map(&self, scope: Scope) -> CoreResult<WorktreeMap> {
-        let scan = self.scan(scope).await?;
+        self.map_with(scope, false).await
+    }
+
+    /// [`Self::map`]; with `quick`, the slow per-worktree git work (local changes, unpushed
+    /// and merged state, removal suggestions) is skipped and those fields stay `None`.
+    pub async fn map_with(&self, scope: Scope, quick: bool) -> CoreResult<WorktreeMap> {
+        let scan = self.scan_with(scope, quick).await?;
         Ok(WorktreeMap {
             rows: scan.rows,
             agents_error: scan.agents_error,
@@ -664,7 +680,12 @@ impl WorktreeService {
             return Ok(None);
         }
         if let Some(events) = &self.events {
-            let mut payload = json!({ "task": latest.id, "from": from, "to": TaskStatus::Done });
+            let mut payload = json!({
+                "task": latest.id,
+                "from": from,
+                "to": TaskStatus::Done,
+                "by": WORKTREE_CLEANUP,
+            });
             if let Some(n) = pr {
                 payload["pr"] = json!(n);
             }
@@ -927,20 +948,26 @@ impl WorktreeService {
     }
 
     async fn scan(&self, scope: Scope) -> CoreResult<Scan> {
+        self.scan_with(scope, false).await
+    }
+
+    async fn scan_with(&self, scope: Scope, quick: bool) -> CoreResult<Scan> {
         let projects = scope_projects(&*self.store, scope).await?;
         let results = join_all(projects.iter().map(|p| self.vcs.list_worktrees(&p.root))).await;
         let mut raw = RawScan::default();
         for (project, result) in projects.iter().zip(results) {
             self.collect_project_rows(project, result, &mut raw).await?;
         }
-        self.populate_row_states(
-            &mut raw.rows,
-            &raw.roots,
-            &raw.default_branches,
-            &raw.tasks,
-            &raw.prs,
-        )
-        .await;
+        if !quick {
+            self.populate_row_states(
+                &mut raw.rows,
+                &raw.roots,
+                &raw.default_branches,
+                &raw.tasks,
+                &raw.prs,
+            )
+            .await;
+        }
         let agents_error = self.attach_agents(&mut raw.rows).await;
         for (i, row) in raw.rows.iter_mut().enumerate() {
             let (suggestion, keep_reason) = evaluate_row(
@@ -954,8 +981,17 @@ impl WorktreeService {
                 raw.tasks[i].as_ref(),
                 raw.prs[i].as_ref(),
             );
-            row.suggestion = suggestion;
-            row.keep_reason = keep_reason;
+            if !quick {
+                row.suggestion = suggestion;
+                row.keep_reason = keep_reason;
+            }
+            let task = raw.tasks[i].as_ref();
+            row.task_status = task.map(|t| t.status);
+            row.pr = match (&raw.prs[i], task.and_then(|t| t.pr_number)) {
+                (Some(pr), _) => Some((pr.number, Some(pr.state))),
+                (None, Some(n)) => Some((n, None)),
+                (None, None) => None,
+            };
         }
         let listing = Listing {
             items: raw.rows,
@@ -1034,6 +1070,8 @@ impl WorktreeService {
                 git_status: None,
                 suggestion: None,
                 keep_reason: None,
+                task_status: None,
+                pr: None,
             });
         }
         for task in tasks.iter().filter(|t| !t.status.is_terminal()) {
@@ -1064,6 +1102,8 @@ impl WorktreeService {
                     git_status: None,
                     suggestion: None,
                     keep_reason: None,
+                    task_status: None,
+                    pr: None,
                 });
             }
         }
@@ -1078,36 +1118,45 @@ impl WorktreeService {
         row_tasks: &[Option<Task>],
         _row_prs: &[Option<CachedPr>],
     ) {
-        let dirty = join_all(rows.iter().map(|r| async {
-            if r.missing {
-                None
-            } else {
-                self.vcs.is_dirty(&r.entry.path).await.ok()
-            }
-        }))
+        let dirty: Vec<Option<bool>> = join_bounded(
+            rows.iter()
+                .map(|r| async {
+                    if r.missing {
+                        None
+                    } else {
+                        self.vcs.is_dirty(&r.entry.path).await.ok()
+                    }
+                })
+                .collect(),
+        )
         .await;
         for (row, dirty) in rows.iter_mut().zip(dirty) {
             row.dirty = dirty;
         }
-        let git_statuses = join_all(rows.iter().enumerate().map(|(i, r)| {
-            let root = &roots[i];
-            let default_branch = &default_branches[i];
-            let since = row_tasks[i].as_ref().map(|t| t.created_at);
-            async move {
-                if r.missing
-                    || r.kind == WorktreeKind::Main
-                    || r.kind == WorktreeKind::Review
-                    || r.entry.detached
-                {
-                    None
-                } else {
-                    self.vcs
-                        .worktree_git_status(root, &r.entry.path, default_branch, since)
-                        .await
-                        .ok()
-                }
-            }
-        }))
+        let git_statuses: Vec<Option<WorktreeGitStatus>> = join_bounded(
+            rows.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let root = &roots[i];
+                    let default_branch = &default_branches[i];
+                    let since = row_tasks[i].as_ref().map(|t| t.created_at);
+                    async move {
+                        if r.missing
+                            || r.kind == WorktreeKind::Main
+                            || r.kind == WorktreeKind::Review
+                            || r.entry.detached
+                        {
+                            None
+                        } else {
+                            self.vcs
+                                .worktree_git_status(root, &r.entry.path, default_branch, since)
+                                .await
+                                .ok()
+                        }
+                    }
+                })
+                .collect(),
+        )
         .await;
         for (row, gs) in rows.iter_mut().zip(git_statuses) {
             row.git_status = gs;
@@ -1134,6 +1183,19 @@ impl WorktreeService {
         }
     }
 }
+/// Awaits `futures` at most [`STATE_CONCURRENCY`] at a time, keeping their order.
+async fn join_bounded<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut pending = futures.into_iter();
+    let mut out = Vec::new();
+    loop {
+        let chunk: Vec<F> = pending.by_ref().take(STATE_CONCURRENCY).collect();
+        if chunk.is_empty() {
+            return out;
+        }
+        out.extend(join_all(chunk).await);
+    }
+}
+
 fn find_cached_pr(prs: &[CachedPr], task: Option<&Task>, branch: Option<&str>) -> Option<CachedPr> {
     if let Some(number) = task.and_then(|t| t.pr_number)
         && let Some(pr) = prs.iter().find(|p| p.number == number)

@@ -1569,6 +1569,11 @@ async fn fetch(
         ),
         Resource::Worktrees => Loaded::Worktrees(
             client
+                .worktree_map_quick(&vett_api::ScopeParams::default())
+                .await?,
+        ),
+        Resource::WorktreeStates => Loaded::WorktreeStates(
+            client
                 .worktree_map(&vett_api::ScopeParams::default())
                 .await?,
         ),

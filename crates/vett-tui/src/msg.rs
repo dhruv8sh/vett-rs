@@ -36,10 +36,14 @@ pub enum Resource {
     /// The disk each worktree uses (walks every directory: only fetched while the Worktrees
     /// tab is open, and seldom).
     WorktreeSizes,
+    /// The worktree map with its slow git state (local changes, unpushed and merged state,
+    /// removal suggestions). `Worktrees` asks quickly without it and shows rows at once;
+    /// this fills the status in when it arrives, less often.
+    WorktreeStates,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 11] = [
+    pub const ALL: [Resource; 12] = [
         Self::Status,
         Self::Projects,
         Self::Builds,
@@ -51,6 +55,7 @@ impl Resource {
         Self::Costs,
         Self::Worktrees,
         Self::WorktreeSizes,
+        Self::WorktreeStates,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
@@ -60,7 +65,11 @@ impl Resource {
 
     /// Only fetched while a view shows it (it asks GitHub, or scans processes).
     pub fn only_when_shown(self) -> bool {
-        self.is_forge() || matches!(self, Self::Worktrees | Self::WorktreeSizes)
+        self.is_forge()
+            || matches!(
+                self,
+                Self::Worktrees | Self::WorktreeSizes | Self::WorktreeStates
+            )
     }
 
     pub fn label(self) -> &'static str {
@@ -76,6 +85,7 @@ impl Resource {
             Self::Costs => "costs",
             Self::Worktrees => "worktrees",
             Self::WorktreeSizes => "worktree sizes",
+            Self::WorktreeStates => "worktree status",
         }
     }
 
@@ -84,6 +94,10 @@ impl Resource {
         // A draft edit changes nothing GitHub-side: do not make it ask `gh` again.
         if kind == "review.edited" {
             return &[Self::Reviews];
+        }
+        // A removable-worktree notice changes no state: the map already shows it.
+        if kind == "worktree.removable" {
+            return &[];
         }
         let family = kind.split('.').next().unwrap_or(kind);
         match family {
@@ -97,7 +111,12 @@ impl Resource {
                 Self::Costs,
             ],
             "cost" => &[Self::Costs],
-            "task" | "worktree" => &[Self::Tasks, Self::Worktrees, Self::WorktreeSizes],
+            "task" | "worktree" => &[
+                Self::Tasks,
+                Self::Worktrees,
+                Self::WorktreeSizes,
+                Self::WorktreeStates,
+            ],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
             "issue" => &[Self::Milestones],
@@ -126,6 +145,7 @@ pub enum Loaded {
     ProjectViews(ListDto<vett_api::BoardViewsDto>),
     Costs(vett_api::CostSummaryDto),
     Worktrees(vett_api::WorktreeMapDto),
+    WorktreeStates(vett_api::WorktreeMapDto),
     WorktreeSizes(ListDto<vett_api::DiskUsageDto>),
 }
 
@@ -142,6 +162,7 @@ impl Loaded {
             Self::Milestones(_) | Self::ProjectViews(_) => Resource::Milestones,
             Self::Costs(_) => Resource::Costs,
             Self::Worktrees(_) => Resource::Worktrees,
+            Self::WorktreeStates(_) => Resource::WorktreeStates,
             Self::WorktreeSizes(_) => Resource::WorktreeSizes,
         }
     }

@@ -43,6 +43,8 @@ pub const TASK_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub const WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often the daemon evaluates offline worktree removal suggestions.
 pub const WORKTREE_EVAL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long after starting the daemon first evaluates them (and warms the git status cache).
+const WORKTREE_EVAL_FIRST: Duration = Duration::from_secs(3);
 /// How long after starting the daemon first applies it, so startup stays quick.
 const WORKTREE_GC_FIRST: Duration = Duration::from_secs(5 * 60);
 
@@ -113,6 +115,8 @@ pub struct Inner {
     recovered: std::sync::Mutex<vett_api::RecoveredDto>,
     /// Serializes offline worktree suggestion evaluation across triggers.
     worktree_eval_lock: tokio::sync::Mutex<()>,
+    /// An evaluation requested by an event is waiting to run.
+    worktree_eval_pending: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -443,6 +447,7 @@ impl AppState {
             shutdown,
             recovered: std::sync::Mutex::default(),
             worktree_eval_lock: tokio::sync::Mutex::new(()),
+            worktree_eval_pending: std::sync::atomic::AtomicBool::new(false),
         })))
     }
 
@@ -686,7 +691,6 @@ impl AppState {
                     }
                     Err(e) => tracing::debug!(%e, "syncing tasks with pull requests failed"),
                 }
-                state.evaluate_worktrees().await;
                 let base = state
                     .settings
                     .int(None, vett_core::settings::GITHUB_TASK_SYNC_SECS)
@@ -733,13 +737,45 @@ impl AppState {
         tokio::spawn(async move {
             let stopping = state.shutdown_requested();
             tokio::pin!(stopping);
+            // The first run comes soon after startup: it also warms the git status cache, so
+            // the first worktree map a client asks for does not pay for it.
+            let mut wait = WORKTREE_EVAL_FIRST;
+            let mut warm = true;
             loop {
                 tokio::select! {
                     () = &mut stopping => break,
-                    () = tokio::time::sleep(WORKTREE_EVAL_INTERVAL) => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+                if std::mem::take(&mut warm)
+                    && let Err(e) = state
+                        .worktrees
+                        .map(vett_core::services::forge_query::Scope::All)
+                        .await
+                {
+                    tracing::debug!(%e, "warming the worktree status cache failed");
                 }
                 state.evaluate_worktrees().await;
+                wait = WORKTREE_EVAL_INTERVAL;
             }
+        });
+    }
+
+    /// Runs [`Self::evaluate_worktrees`] soon. Requests made while one is already waiting
+    /// share it, so a burst of events costs one evaluation.
+    pub fn request_worktree_eval(&self) {
+        if self
+            .worktree_eval_pending
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _guard = state.worktree_eval_lock.lock().await;
+            state
+                .worktree_eval_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            state.evaluate_worktrees_locked().await;
         });
     }
 
@@ -748,6 +784,10 @@ impl AppState {
     /// when `notifications.worktree_removable` is enabled.
     pub async fn evaluate_worktrees(&self) {
         let _guard = self.worktree_eval_lock.lock().await;
+        self.evaluate_worktrees_locked().await;
+    }
+
+    async fn evaluate_worktrees_locked(&self) {
         match self.worktrees.auto_remove_merged(&self.settings).await {
             Ok(report) => {
                 for path in &report.removed {
@@ -823,11 +863,10 @@ impl AppState {
                             state.notify.on_event(&event).await;
                             if event.kind == vett_core::event::EventKind::TaskUpdated
                                 && event.payload.get("to").and_then(|v| v.as_str()) == Some("done")
+                                && event.payload.get("by").and_then(|v| v.as_str())
+                                    != Some(vett_core::services::worktrees::WORKTREE_CLEANUP)
                             {
-                                let eval_state = state.clone();
-                                tokio::spawn(async move {
-                                    eval_state.evaluate_worktrees().await;
-                                });
+                                state.request_worktree_eval();
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {

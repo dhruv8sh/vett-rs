@@ -293,7 +293,7 @@ vett worktree gc [--dry-run] [--yes]                    # apply the cleanup poli
   refuses instead, so two sessions are never started unasked.
 - In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
   open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
-  `S` remove suggested (clean, pushed/up-to-date, merged/done, idle), `i` idle only, `/` filter, `r` refresh.
+  `S` suggest worktrees for removal (clean, pushed/up-to-date, merged/done, idle; asks first), `i` idle only, `/` filter, `r` refresh.
 - `--suggested` works completely offline using local git state (clean tree, no unpushed commits,
   and ancestry, cherry-pick, or squash-merge into the default branch) plus locally synced task/PR
   state, moving linked tasks to `done` and optionally deleting their local branches (`--delete-branch`).

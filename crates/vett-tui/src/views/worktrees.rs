@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Cell;
 use vett_api::{AgentDto, PruneReportDto, WorktreeRowDto};
 
@@ -18,7 +19,11 @@ use crate::widgets::{
     ConfirmDialog, Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow,
 };
 
-pub const SHOWN: &[Resource] = &[Resource::Worktrees, Resource::WorktreeSizes];
+pub const SHOWN: &[Resource] = &[
+    Resource::Worktrees,
+    Resource::WorktreeSizes,
+    Resource::WorktreeStates,
+];
 pub const KEYS: &[(&str, &str)] = &[
     (
         "enter",
@@ -33,7 +38,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "S",
-        "remove suggested worktrees (clean, pushed, merged, idle; asks first)",
+        "suggest worktrees for removal (clean, pushed, merged, idle; asks first)",
     ),
     ("i", "show only the worktrees without an agent"),
 ];
@@ -138,7 +143,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             }])
         }
         KeyCode::Char('S') => {
-            app.info("looking for suggested worktrees…");
+            app.info("suggesting worktrees for removal…");
             Some(vec![Effect::PruneWorktrees {
                 dry_run: true,
                 force: false,
@@ -221,6 +226,9 @@ pub(crate) fn confirm_remove(app: &mut App, row: &WorktreeRowDto) -> Vec<Effect>
     let mut dialog = ConfirmDialog::new(title, lines)
         .with_marks()
         .with_key('y', button);
+    if suggested {
+        dialog = dialog.with_nowrap();
+    }
     let mut extras = Vec::new();
     if suggested && row.branch.is_some() {
         dialog = dialog.with_extra('b', "remove + delete branch");
@@ -290,7 +298,11 @@ pub(crate) fn execute_prune_suggested(
     }]
 }
 
-fn worktree_inspect_lines(row: &WorktreeRowDto, wall: jiff::Timestamp) -> Vec<String> {
+fn worktree_inspect_lines(
+    row: &WorktreeRowDto,
+    wall: jiff::Timestamp,
+    pending: bool,
+) -> Vec<String> {
     let branch = row
         .branch
         .clone()
@@ -334,17 +346,12 @@ fn worktree_inspect_lines(row: &WorktreeRowDto, wall: jiff::Timestamp) -> Vec<St
         format!("state    {dirty}"),
         format!("agents   {agents}"),
     ];
-    match (row.suggestion.as_deref(), row.suggestion_reason.as_deref()) {
-        (Some("removable"), Some(reason)) => {
-            lines.push(format!("status   ✓ removable ({reason})"));
-        }
-        (Some("probably_done"), Some(reason)) => {
-            lines.push(format!("status   ~ probably done ({reason})"));
-        }
-        (_, Some(reason)) => {
-            lines.push(format!("status   keep ({reason})"));
-        }
-        _ => {}
+    let status: Vec<String> = status_parts(row, pending)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    if !status.is_empty() {
+        lines.push(format!("status   {}", status.join(" · ")));
     }
     if row.kind == "main" {
         lines.push(String::new());
@@ -361,7 +368,8 @@ fn inspect_selected(app: &mut App) {
         app.info("no worktree selected");
         return;
     };
-    let lines = worktree_inspect_lines(&row, app.wall);
+    let pending = app.data.worktree_pending.contains(&row.path);
+    let lines = worktree_inspect_lines(&row, app.wall, pending);
     let removable = row.kind != "main" && is_idle(&row);
 
     let title = format!("Worktree: {}", row.project);
@@ -518,15 +526,14 @@ pub fn on_pruned(
 
 fn confirm_pruned_dry_run(app: &mut App, suggested: bool, report: &PruneReportDto) {
     if report.removed.is_empty() {
-        let what = if suggested {
-            "suggested worktree"
+        if suggested {
+            app.info("no worktrees suggested for removal");
         } else {
-            "idle worktree"
-        };
-        app.info(format!(
-            "no {what} to remove ({} kept)",
-            report.skipped.len()
-        ));
+            app.info(format!(
+                "no idle worktree to remove ({} kept)",
+                report.skipped.len()
+            ));
+        }
         return;
     }
     let mut lines: Vec<String> = if report.items.is_empty() {
@@ -545,19 +552,25 @@ fn confirm_pruned_dry_run(app: &mut App, suggested: bool, report: &PruneReportDt
             })
             .collect()
     };
-    lines.extend(
-        report
-            .skipped
-            .iter()
-            .map(|s| format!("keep    {} ({})", s.path, s.reason)),
-    );
+    if !suggested {
+        lines.extend(
+            report
+                .skipped
+                .iter()
+                .map(|s| format!("keep    {} ({})", s.path, s.reason)),
+        );
+    }
     lines.push(String::new());
     if suggested {
         lines.push("Linked tasks move to done.".to_string());
         let mut dialog = ConfirmDialog::new(
-            format!("Remove {} suggested worktree(s)?", report.removed.len()),
+            format!(
+                "Suggested for removal: {} worktree(s)",
+                report.removed.len()
+            ),
             lines,
         )
+        .with_nowrap()
         .with_key('y', "remove (keep branches)");
         let mut extras = Vec::new();
         if report.items.iter().any(|i| i.branch.is_some()) {
@@ -629,7 +642,9 @@ pub fn on_loaded(app: &mut App) {
             } else {
                 "worktrees"
             };
-            app.info(format!("{removable} {noun} can be removed (S to remove)"));
+            app.info(format!(
+                "{removable} {noun} suggested for removal (S to review)"
+            ));
         }
     }
 }
@@ -693,9 +708,93 @@ fn size_cell(app: &App, row: &WorktreeRowDto) -> Cell<'static> {
     };
     match sizes.items.iter().find(|d| d.path == row.path) {
         Some(d) if d.missing => Cell::from(""),
-        Some(d) => Cell::from(vett_api::units::human_bytes(d.total_bytes)),
+        Some(d) => {
+            Cell::from(vett_api::units::human_bytes(d.total_bytes)).style(size_style(d.total_bytes))
+        }
         None => Cell::from("?").dim(),
     }
+}
+
+const MB: u64 = 1024 * 1024;
+const GB: u64 = 1024 * MB;
+
+/// Small worktrees fade, big ones stand out: gray under 100 MB, plain under 1 GB, orange under
+/// 5 GB, red from 5 GB.
+fn size_style(bytes: u64) -> Style {
+    match bytes {
+        b if b < 100 * MB => Style::new().dark_gray(),
+        b if b < GB => Style::new(),
+        b if b < 5 * GB => Style::new().fg(ratatui::style::Color::Indexed(208)),
+        _ => Style::new().red(),
+    }
+}
+
+/// The main checkout, or a worktree on its project's default branch (the branch the main
+/// checkout is on). They are never suggested for removal and are highlighted.
+fn is_important(app: &App, row: &WorktreeRowDto) -> bool {
+    row.kind == "main"
+        || app.data.worktrees.as_ref().is_some_and(|m| {
+            m.items.iter().any(|main| {
+                main.kind == "main"
+                    && main.project == row.project
+                    && main.branch.is_some()
+                    && main.branch == row.branch
+            })
+        })
+}
+
+/// What the status column says about `row`, most important first: the removal suggestion,
+/// else local changes, unpushed commits, the task's status and its pull request.
+fn status_parts(row: &WorktreeRowDto, pending: bool) -> Vec<(String, Style)> {
+    if pending {
+        // The slow git state is still loading: say so, and show what is already known.
+        let mut parts = vec![("…".to_string(), Style::new().dark_gray())];
+        parts.extend(task_and_pr_parts(row));
+        return parts;
+    }
+    if row.suggestion.as_deref() == Some("removable") {
+        let reason = row.suggestion_reason.as_deref().unwrap_or("removable");
+        return vec![(format!("✓ {reason}"), Style::new().green())];
+    }
+    let mut parts = Vec::new();
+    if row.missing {
+        return parts;
+    }
+    match row.dirty {
+        Some(true) => parts.push(("● dirty".to_string(), Style::new().yellow())),
+        None => parts.push(("? changes unknown".to_string(), Style::new().dark_gray())),
+        Some(false) => {}
+    }
+    if let Some(n) = row.unpushed.filter(|n| *n > 0) {
+        parts.push((format!("↑{n} unpushed"), Style::new().yellow()));
+    }
+    parts.extend(task_and_pr_parts(row));
+    parts
+}
+
+/// The task's status and its pull request: known without the slow git state.
+fn task_and_pr_parts(row: &WorktreeRowDto) -> Vec<(String, Style)> {
+    let mut parts = Vec::new();
+    if let Some(status) = &row.task_status {
+        let style = match status.as_str() {
+            "in_progress" => Style::new().cyan(),
+            "in_review" => Style::new().blue(),
+            "blocked" => Style::new().red(),
+            "done" => Style::new().green(),
+            _ => Style::new().dark_gray(),
+        };
+        parts.push((status.replace('_', " "), style));
+    }
+    if let Some(n) = row.pr_number {
+        let (text, style) = match row.pr_state.as_deref() {
+            Some("open") => (format!("PR #{n} open"), Style::new().green()),
+            Some("merged") => (format!("PR #{n} merged"), Style::new().magenta()),
+            Some("closed") => (format!("PR #{n} closed"), Style::new().red()),
+            _ => (format!("PR #{n}"), Style::new()),
+        };
+        parts.push((text, style));
+    }
+    parts
 }
 
 fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize) -> String {
@@ -749,25 +848,28 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                 _ if r.missing => format!("{} (gone)", r.kind),
                 _ => r.kind.clone(),
             };
-            let status = match (r.suggestion.as_deref(), r.suggestion_reason.as_deref()) {
-                (Some("removable"), Some(reason)) => Cell::from(format!("✓ {reason}")).green(),
-                (Some("removable"), None) => Cell::from("✓ removable").green(),
-                (Some("probably_done"), Some(reason)) => Cell::from(format!("~ {reason}")).yellow(),
-                (Some("probably_done"), None) => Cell::from("~ probably done").yellow(),
-                _ => Cell::from(""),
+            let status = Cell::from(Line::from(
+                status_parts(r, app.data.worktree_pending.contains(&r.path))
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(i, (text, style))| {
+                        let sep = (i > 0).then(|| Span::from(" · ").dark_gray());
+                        sep.into_iter().chain([Span::styled(text, style)])
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            let accent = if is_important(app, r) {
+                Style::new().cyan().bold()
+            } else {
+                Style::new()
             };
             TableRow::new(
                 r.path.clone(),
                 [
-                    Cell::from(r.project.clone()),
-                    Cell::from(r.path.clone()),
-                    Cell::from(branch),
-                    Cell::from(kind),
-                    match r.dirty {
-                        Some(true) => Cell::from("*").yellow(),
-                        Some(false) => Cell::from(""),
-                        None => Cell::from("?").dim(),
-                    },
+                    Cell::from(r.project.clone()).style(accent),
+                    Cell::from(r.path.clone()).style(accent),
+                    Cell::from(branch).style(accent),
+                    Cell::from(kind).style(accent),
                     size_cell(app, r),
                     agents_cell(r.agents.as_deref(), app.wall),
                     status,
@@ -784,17 +886,16 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     SelectableTable::new(
         title,
         &[
-            "project", "path", "branch", "kind", "dirty", "size", "agents", "status",
+            "project", "path", "branch", "kind", "size", "agents", "status",
         ],
         vec![
             Constraint::Fill(1),
-            Constraint::Fill(3),
+            Constraint::Fill(2),
             Constraint::Fill(2),
             Constraint::Length(11),
-            Constraint::Length(5),
             Constraint::Length(10),
             Constraint::Length(16),
-            Constraint::Fill(2),
+            Constraint::Fill(3),
         ],
         table_rows,
     )
@@ -829,6 +930,71 @@ mod tests {
     }
 
     #[test]
+    fn quick_rows_show_at_once_and_the_slow_status_fills_in() {
+        let mut app = app();
+        update(&mut app, key('7'));
+        let mut quick = worktree_map();
+        quick.quick = true;
+        for r in &mut quick.items {
+            r.dirty = None;
+        }
+        quick.items[1].task_status = Some("in_progress".into());
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(quick.clone())));
+        let screen = render(&app, 190, 12);
+        let row =
+            |screen: &str, p: &str| screen.lines().find(|l| l.contains(p)).unwrap().to_string();
+        assert!(
+            row(&screen, "/wt/fix-login").contains("… · in progress"),
+            "{screen}"
+        );
+        assert!(!screen.contains("changes unknown"), "{screen}");
+
+        let mut full = worktree_map();
+        full.items[2].suggestion = Some("removable".into());
+        full.items[2].suggestion_reason = Some("merged into main".into());
+        update(&mut app, Msg::Loaded(Loaded::WorktreeStates(full)));
+        let screen = render(&app, 190, 12);
+        assert!(
+            row(&screen, "/wt/fix-login").contains("● dirty"),
+            "{screen}"
+        );
+        assert!(screen.contains("✓ merged into main"), "{screen}");
+
+        // A later quick refresh keeps the slow state already known.
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(quick)));
+        let screen = render(&app, 190, 12);
+        assert!(
+            row(&screen, "/wt/fix-login").contains("● dirty"),
+            "{screen}"
+        );
+        assert!(screen.contains("✓ merged into main"), "{screen}");
+        assert!(!app.data.worktree_pending.contains("/wt/fix-login"));
+    }
+
+    #[test]
+    fn sizes_are_coloured_by_how_big_they_are() {
+        use ratatui::style::Color;
+        assert_eq!(super::size_style(10 * super::MB).fg, Some(Color::DarkGray));
+        assert_eq!(super::size_style(500 * super::MB).fg, None);
+        assert_eq!(
+            super::size_style(2 * super::GB).fg,
+            Some(Color::Indexed(208))
+        );
+        assert_eq!(super::size_style(8 * super::GB).fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn main_and_default_branch_worktrees_are_important() {
+        let mut app = open();
+        let mut map = worktree_map();
+        map.items[3].branch = Some("main".into());
+        app.data.worktrees = Some(map.clone());
+        assert!(super::is_important(&app, &map.items[0]));
+        assert!(super::is_important(&app, &map.items[3]));
+        assert!(!super::is_important(&app, &map.items[2]));
+    }
+
+    #[test]
     fn renders_rows_with_agents_dirty_and_idle() {
         let app = open();
         let screen = render(&app, 150, 12);
@@ -837,7 +1003,7 @@ mod tests {
         assert!(row("/repo").contains("● 1 (3h)"), "{screen}");
         let fix = row("/wt/fix-login");
         assert!(
-            fix.contains("● 1 vett (12m)") && fix.contains('*'),
+            fix.contains("● 1 vett (12m)") && fix.contains("● dirty"),
             "{screen}"
         );
         assert!(row("/wt/docs").contains("idle"), "{screen}");
@@ -1193,14 +1359,22 @@ mod tests {
         let mut map = worktree_map();
         map.items[2].suggestion = Some("removable".into());
         map.items[2].suggestion_reason = Some("merged into main".into());
+        map.items[1].task_status = Some("in_progress".into());
+        map.items[1].pr_number = Some(12);
+        map.items[1].pr_state = Some("open".into());
+        map.items[1].unpushed = Some(2);
         update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
 
         assert_eq!(
             app.status.as_ref().unwrap().text,
-            "1 worktree can be removed (S to remove)"
+            "1 worktree suggested for removal (S to review)"
         );
-        let screen = render(&app, 170, 12);
+        let screen = render(&app, 190, 12);
         assert!(screen.contains("1 removable"), "{screen}");
+        assert!(
+            screen.contains("● dirty · ↑2 unpushed · in progress · PR #12 open"),
+            "{screen}"
+        );
         assert!(screen.contains("merged into main"), "{screen}");
 
         let fx = update(&mut app, key('S'));
@@ -1238,7 +1412,7 @@ mod tests {
         );
         let screen = render(&app, 120, 30);
         assert!(
-            screen.contains("Remove 1 suggested worktree(s)?"),
+            screen.contains("Suggested for removal: 1 worktree(s)"),
             "{screen}"
         );
         assert!(screen.contains("remove + delete branches"), "{screen}");

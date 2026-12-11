@@ -15,6 +15,9 @@ const LOCAL_GAP: Duration = Duration::from_secs(1);
 /// Worktree sizes walk every directory (build output included): seldom, and coalesced.
 pub const SIZES_INTERVAL: Duration = Duration::from_secs(120);
 const SIZES_GAP: Duration = Duration::from_secs(30);
+/// The slow git state of worktrees: the quick map keeps rows current meanwhile.
+pub const STATES_INTERVAL: Duration = Duration::from_secs(60);
+const STATES_GAP: Duration = Duration::from_secs(5);
 const FORGE_GAP: Duration = Duration::from_secs(5);
 /// Review requests run `gh` per project, and every `review.*` event marks them dirty (a bulk
 /// start sends several per run), so their event refetches are spread further apart.
@@ -27,6 +30,7 @@ fn timing(r: Resource) -> (Duration, Duration) {
         Resource::ReviewRequests => (FORGE_INTERVAL, REQUESTS_GAP),
         r if r.is_forge() => (FORGE_INTERVAL, FORGE_GAP),
         Resource::WorktreeSizes => (SIZES_INTERVAL, SIZES_GAP),
+        Resource::WorktreeStates => (STATES_INTERVAL, STATES_GAP),
         _ => (LOCAL_INTERVAL, LOCAL_GAP),
     }
 }

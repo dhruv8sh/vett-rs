@@ -327,11 +327,23 @@ pub struct WorktreeRowDto {
     /// Linked PR number when known locally (cached or recorded on the task).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// The linked PR's cached state (`open`, `closed`, `merged`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+    /// The linked task's status (e.g. `in_progress`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+    /// Commits not on any remote-tracking branch, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed: Option<u64>,
 }
 
 /// `GET /v1/worktrees/map`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeMapDto {
+    /// Asked with `quick`: `dirty`, `unpushed` and the suggestion fields were not computed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quick: bool,
     pub items: Vec<WorktreeRowDto>,
     pub warnings: Vec<WarningDto>,
     /// Why the process scan failed, when it did.
@@ -649,6 +661,20 @@ pub enum StreamFrameDto<T> {
     Done {
         has_more: bool,
     },
+}
+
+/// Query for `GET /v1/worktrees/map`: [`ScopeParams`], and `quick` to skip the slow
+/// per-worktree git work (local changes, unpushed and merged state, removal suggestions).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorktreeMapParams {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quick: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

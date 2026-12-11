@@ -208,9 +208,10 @@ pub fn worktree(v: WorktreeView) -> WorktreeDto {
     }
 }
 
-pub fn worktree_map(m: WorktreeMap) -> WorktreeMapDto {
+pub fn worktree_map(m: WorktreeMap, quick: bool) -> WorktreeMapDto {
     let l = listing(m.rows, worktree_row);
     WorktreeMapDto {
+        quick,
         items: l.items,
         warnings: l.warnings,
         agents_error: m.agents_error.map(crate::error::port_body),
@@ -284,7 +285,17 @@ fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
     let pr_number = r
         .suggestion
         .as_ref()
-        .and_then(vett_core::services::worktrees::RemovalSuggestion::pr);
+        .and_then(vett_core::services::worktrees::RemovalSuggestion::pr)
+        .or(r.pr.map(|(n, _)| n));
+    let pr_state =
+        r.pr.and_then(|(_, state)| state)
+            .map(|s| s.as_str().to_string());
+    let task_status = r.task_status.map(|s| s.as_str().to_string());
+    let unpushed = r
+        .git_status
+        .as_ref()
+        .filter(|g| g.has_remotes)
+        .map(|g| g.unpushed);
     WorktreeRowDto {
         project: r.project,
         path: r.entry.path.display().to_string(),
@@ -309,6 +320,9 @@ fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
         suggestion,
         suggestion_reason,
         pr_number,
+        pr_state,
+        task_status,
+        unpushed,
     }
 }
 
