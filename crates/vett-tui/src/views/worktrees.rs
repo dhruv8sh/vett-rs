@@ -832,8 +832,44 @@ fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize
     title
 }
 
+/// The table's column widths.
+fn columns() -> Vec<Constraint> {
+    vec![
+        Constraint::Fill(1),
+        Constraint::Fill(2),
+        Constraint::Fill(2),
+        Constraint::Length(11),
+        Constraint::Length(10),
+        Constraint::Length(16),
+        Constraint::Fill(3),
+    ]
+}
+
+/// How wide the path column is drawn in a table filling `area`: the table's columns laid
+/// out like ratatui's `Table` does, inside the border and after the cursor column.
+fn path_width(area: Rect) -> usize {
+    let inner = area.width.saturating_sub(2).saturating_sub(2);
+    let cols = ratatui::layout::Layout::horizontal(columns())
+        .spacing(1)
+        .split(Rect::new(0, 0, inner, 1));
+    usize::from(cols[1].width)
+}
+
+/// `path` cut on the left to `width` characters, so its end (the worktree's name) shows.
+fn tail(path: &str, width: usize) -> String {
+    let len = path.chars().count();
+    if len <= width || width == 0 {
+        return path.to_string();
+    }
+    let keep = width - 1;
+    let mut out = String::from("…");
+    out.extend(path.chars().skip(len - keep));
+    out
+}
+
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let rows = visible(app);
+    let path_w = path_width(area);
     let all = app.data.worktrees.as_ref();
     let total = all.map_or(0, |m| m.items.len());
     let filter = &app.worktrees.filter;
@@ -867,7 +903,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
                 r.path.clone(),
                 [
                     Cell::from(r.project.clone()).style(accent),
-                    Cell::from(r.path.clone()).style(accent),
+                    Cell::from(tail(&r.path, path_w)).style(accent),
                     Cell::from(branch).style(accent),
                     Cell::from(kind).style(accent),
                     size_cell(app, r),
@@ -888,15 +924,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         &[
             "project", "path", "branch", "kind", "size", "agents", "status",
         ],
-        vec![
-            Constraint::Fill(1),
-            Constraint::Fill(2),
-            Constraint::Fill(2),
-            Constraint::Length(11),
-            Constraint::Length(10),
-            Constraint::Length(16),
-            Constraint::Fill(3),
-        ],
+        columns(),
         table_rows,
     )
     .cursor(app.worktrees.sel.selected(rows.len()))
@@ -969,6 +997,27 @@ mod tests {
         );
         assert!(screen.contains("✓ merged into main"), "{screen}");
         assert!(!app.data.worktree_pending.contains("/wt/fix-login"));
+    }
+
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(super::tail("/a/b/c", 10), "/a/b/c");
+        assert_eq!(
+            super::tail("/home/me/worktrees/fix-login", 11),
+            "…/fix-login"
+        );
+        let mut app = app();
+        update(&mut app, key('7'));
+        let mut map = worktree_map();
+        map.items[1].path = format!("/very/{}/deep/fix-login", "long/".repeat(20));
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(map)));
+        let screen = render(&app, 120, 12);
+        let row = screen.lines().find(|l| l.contains("fix-login")).unwrap();
+        assert!(
+            row.contains("…") && row.contains("/deep/fix-login"),
+            "{screen}"
+        );
+        assert!(!row.contains("/very/"), "{screen}");
     }
 
     #[test]
