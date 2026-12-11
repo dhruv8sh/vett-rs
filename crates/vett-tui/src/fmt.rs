@@ -1,7 +1,7 @@
 //! Small text helpers for display.
 
 use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use vett_api::{BoardStatusDto, CiStatusDto, ItemStateDto, ReviewDto, ReviewStatusDto};
 
 /// How long ago `at` (RFC 3339) was, compactly: `42s`, `5m`, `3h`, `2d`. `?` if unparsable.
@@ -92,6 +92,41 @@ pub fn board_color(github: &str) -> Option<Color> {
         "PURPLE" => Color::Magenta,
         _ => return None,
     })
+}
+
+/// `#9, #10`.
+pub fn issue_numbers(numbers: &[u64]) -> String {
+    numbers
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// An issue's links as words the filter matches: `blocked by #9 #10 parent #7`.
+pub fn links_text(parent: Option<u64>, blocked_by: &[u64]) -> String {
+    let mut words = Vec::new();
+    if !blocked_by.is_empty() {
+        words.push("blocked by".to_string());
+        words.extend(blocked_by.iter().map(|n| format!("#{n}")));
+    }
+    if let Some(p) = parent {
+        words.push(format!("parent #{p}"));
+    }
+    words.join(" ")
+}
+
+/// A title followed by its open blockers in red (`⊘#9,#10`) and its parent dimmed (`↑#7`).
+pub fn title_with_links(title: &str, parent: Option<u64>, blocked_by: &[u64]) -> Line<'static> {
+    let mut spans = vec![Span::from(title.to_string())];
+    if !blocked_by.is_empty() {
+        let list: Vec<String> = blocked_by.iter().map(|n| format!("#{n}")).collect();
+        spans.push(Span::from(format!(" ⊘{}", list.join(","))).red());
+    }
+    if let Some(p) = parent {
+        spans.push(Span::from(format!(" ↑#{p}")).dim());
+    }
+    Line::from(spans)
 }
 
 /// The status column: the board Status in its option's colour, or a dim `-` when the item

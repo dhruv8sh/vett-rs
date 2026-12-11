@@ -361,6 +361,35 @@ pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
     ]
 }
 
+/// One GraphQL query for the sub-issue parent and blockers of every one of `numbers`
+/// (issues; at most [`PROJECT_ITEMS_BATCH`]): an alias `i<N>` per issue.
+pub fn issue_links_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("i{n}: issue(number: {n}) {{ ...L }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} \
+fragment L on Issue {{ parent {{ number repository {{ nameWithOwner }} }} \
+blockedBy(first: 50) {{ nodes {{ number state repository {{ nameWithOwner }} }} }} }}",
+        aliases.join(" ")
+    )
+}
+
+/// The sub-issue parents and blockers of `numbers` (at most [`PROJECT_ITEMS_BATCH`]).
+pub fn issue_links_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", issue_links_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
 /// The fragment of [`review_threads_query`]: a pull request's first 100 review threads,
 /// each resolved or not and outdated or not.
 pub const REVIEW_THREADS_FRAGMENT: &str =
@@ -625,6 +654,7 @@ content {{ __typename \
 ... on Issue {{ number title url state stateReason createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
   assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} issueType {{ name }} \
   parent {{ number repository {{ nameWithOwner }} }} \
+  blockedBy(first: 50) {{ nodes {{ number state repository {{ nameWithOwner }} }} }} \
   closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {{ nodes {{ number title state url baseRefName author {{ login }} }} }} }} \
 ... on PullRequest {{ number title url state isDraft createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
   assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} }} }} }} }} }} }} }}"

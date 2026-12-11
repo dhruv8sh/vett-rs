@@ -1,10 +1,11 @@
 //! Changing an issue's or pull request's milestone (`m`) or labels (`L`) from any view that
 //! lists them. Both load the repo's existing options first, then ask with the exact change
 //! before anything is sent to GitHub. Only existing milestones and labels are offered.
+//! Issues also take a sub-issue parent (`P`) and blockers (`B`), typed as issue numbers.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use vett_api::{
-    ErrorBody, ItemChangeDto, ItemUpdateDto, LabelDto, MilestoneDto, MilestoneStateDto,
+    ErrorBody, ItemChangeDto, ItemKindDto, ItemUpdateDto, LabelDto, MilestoneDto, MilestoneStateDto,
 };
 
 use crate::app::{Action, App, Modal, nav_of};
@@ -12,7 +13,9 @@ use crate::effect::{Effect, ItemRef};
 use crate::msg::describe;
 use crate::views;
 use crate::widgets::modal::hex_color;
-use crate::widgets::{ChecklistItem, ChecklistPicker, ConfirmDialog, Picker};
+use crate::widgets::{
+    ChecklistItem, ChecklistPicker, ConfirmDialog, InputDialog, InputKey, Picker, TextField,
+};
 
 pub const KEYS: &[(&str, &str)] = &[
     (
@@ -23,7 +26,196 @@ pub const KEYS: &[(&str, &str)] = &[
         "L",
         "add / remove labels of the highlighted item (asks first)",
     ),
+    (
+        "P",
+        "set the sub-issue parent of the highlighted issue (asks first)",
+    ),
+    (
+        "B",
+        "add / remove blockers of the highlighted issue (asks first)",
+    ),
 ];
+
+/// Which link of an issue a [`Modal::LinkInput`] edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Parent,
+    Blockers,
+}
+
+/// `P`: asks for the issue's parent, filled in with the current one.
+pub fn pick_parent(app: &mut App, item: Option<ItemRef>) -> Vec<Effect> {
+    open_link_input(app, item, Link::Parent)
+}
+
+/// `B`: asks for the issue's blockers, filled in with the current ones.
+pub fn pick_blockers(app: &mut App, item: Option<ItemRef>) -> Vec<Effect> {
+    open_link_input(app, item, Link::Blockers)
+}
+
+fn open_link_input(app: &mut App, item: Option<ItemRef>, link: Link) -> Vec<Effect> {
+    let Some(item) = item else {
+        app.info("nothing selected");
+        return Vec::new();
+    };
+    if item.kind != ItemKindDto::Issue {
+        app.info("only issues have a parent and blockers");
+        return Vec::new();
+    }
+    let (title, label, hint, value) = match link {
+        Link::Parent => (
+            format!("Parent of {}", item.label()),
+            "parent",
+            "an issue number; empty: none",
+            item.parent.map(|p| p.to_string()).unwrap_or_default(),
+        ),
+        Link::Blockers => (
+            format!("Blockers of {}", item.label()),
+            "blocked by",
+            "issue numbers, e.g. 9 10; empty: none",
+            item.blocked_by
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    };
+    let field = TextField::new(label).with_value(value).with_hint(hint);
+    let dialog = InputDialog::new(title, vec![field]).with_submit("next");
+    app.modal = Some(Modal::LinkInput { dialog, item, link });
+    Vec::new()
+}
+
+/// Carries out a confirmed or picked milestone, label, parent or blocker [`Action`].
+pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::ConfirmMilestone { item, milestone } => confirm_milestone(app, item, milestone),
+        Action::SetMilestone { item, milestone } => {
+            app.info(format!("setting the milestone of {}…", item.label()));
+            vec![Effect::SetMilestone { item, milestone }]
+        }
+        Action::EditLabels { item, add, remove } => {
+            app.info(format!("changing the labels of {}…", item.label()));
+            vec![Effect::EditLabels { item, add, remove }]
+        }
+        Action::SetParent { item, parent } => {
+            app.info(format!("setting the parent of {}…", item.label()));
+            vec![Effect::SetParent { item, parent }]
+        }
+        Action::EditBlockers { item, add, remove } => {
+            app.info(format!("changing the blockers of {}…", item.label()));
+            let blocked = add.into_iter().map(|by| (by, true));
+            let unblocked = remove.into_iter().map(|by| (by, false));
+            blocked
+                .chain(unblocked)
+                .map(|(by, blocked)| Effect::SetBlockedBy {
+                    item: item.clone(),
+                    by,
+                    blocked,
+                })
+                .collect()
+        }
+        Action::PickParent(item) => pick_parent(app, Some(item)),
+        Action::PickBlockers(item) => pick_blockers(app, Some(item)),
+        _ => Vec::new(),
+    }
+}
+
+/// Issue numbers separated by spaces or commas, `#` optional. Not `own`: an issue cannot
+/// link to itself.
+pub fn parse_issue_numbers(text: &str, own: u64) -> Result<Vec<u64>, String> {
+    let mut numbers = Vec::new();
+    for word in text.split([' ', ',']).filter(|w| !w.is_empty()) {
+        let n: u64 = word
+            .trim_start_matches('#')
+            .parse()
+            .map_err(|_| format!("not an issue number: {word}"))?;
+        if n == own {
+            return Err(format!("#{n} is this issue"));
+        }
+        if !numbers.contains(&n) {
+            numbers.push(n);
+        }
+    }
+    Ok(numbers)
+}
+
+/// The parent change as the confirm dialog states it.
+pub fn parent_line(item: &ItemRef, parent: Option<u64>) -> String {
+    let show = |p: Option<u64>| p.map_or("none".to_string(), |p| format!("#{p}"));
+    let from = item.parent.map_or(String::new(), |p| format!(" #{p}"));
+    format!("{}: parent{from} → {}", item.label(), show(parent))
+}
+
+/// The blocker change as the confirm dialog states it: `blocked by +#11 −#9`.
+pub fn blockers_line(item: &ItemRef, add: &[u64], remove: &[u64]) -> String {
+    let parts: Vec<String> = add
+        .iter()
+        .map(|n| format!("+#{n}"))
+        .chain(remove.iter().map(|n| format!("−#{n}")))
+        .collect();
+    format!("{}: blocked by {}", item.label(), parts.join(" "))
+}
+
+/// Keys of the open parent or blockers prompt: `enter` asks, unless nothing changes.
+pub fn link_input_key(
+    app: &mut App,
+    mut dialog: InputDialog,
+    item: ItemRef,
+    link: Link,
+    key: KeyEvent,
+) -> Vec<Effect> {
+    match dialog.key(key) {
+        InputKey::Cancel => return Vec::new(),
+        InputKey::Handled => {}
+        InputKey::Submit => match parse_issue_numbers(dialog.value(0), item.number) {
+            Err(e) => dialog.error = Some(e),
+            Ok(numbers) => match link {
+                Link::Parent if numbers.len() > 1 => {
+                    dialog.error = Some("an issue has one parent".into());
+                }
+                Link::Parent => {
+                    let parent = numbers.first().copied();
+                    if parent == item.parent {
+                        app.info(format!("{}: parent unchanged", item.label()));
+                        return Vec::new();
+                    }
+                    let dialog = ConfirmDialog::new(
+                        "Change the parent on GitHub?",
+                        vec![parent_line(&item, parent)],
+                    );
+                    app.confirm(dialog, Action::SetParent { item, parent });
+                    return Vec::new();
+                }
+                Link::Blockers => {
+                    let add: Vec<u64> = numbers
+                        .iter()
+                        .filter(|n| !item.blocked_by.contains(n))
+                        .copied()
+                        .collect();
+                    let remove: Vec<u64> = item
+                        .blocked_by
+                        .iter()
+                        .filter(|n| !numbers.contains(n))
+                        .copied()
+                        .collect();
+                    if add.is_empty() && remove.is_empty() {
+                        app.info(format!("{}: blockers unchanged", item.label()));
+                        return Vec::new();
+                    }
+                    let dialog = ConfirmDialog::new(
+                        "Change the blockers on GitHub?",
+                        vec![blockers_line(&item, &add, &remove)],
+                    );
+                    app.confirm(dialog, Action::EditBlockers { item, add, remove });
+                    return Vec::new();
+                }
+            },
+        },
+    }
+    app.modal = Some(Modal::LinkInput { dialog, item, link });
+    Vec::new()
+}
 
 /// `m`: loads the repo's milestones, then opens the picker.
 pub fn pick_milestone(app: &mut App, item: Option<ItemRef>) -> Vec<Effect> {
@@ -260,7 +452,6 @@ mod tests {
     use crate::msg::{Done, Loaded, Msg, Resource};
     use crate::testutil::*;
     use crate::widgets::Picker;
-    use vett_api::ItemKindDto;
 
     /// On the PRs view, cursor on `o/a#1` (milestone v2.1, labels bug).
     fn on_prs() -> App {
@@ -277,6 +468,8 @@ mod tests {
             number: 1,
             milestone: Some("v2.1".into()),
             labels: vec!["bug".into()],
+            parent: None,
+            blocked_by: Vec::new(),
         }
     }
 

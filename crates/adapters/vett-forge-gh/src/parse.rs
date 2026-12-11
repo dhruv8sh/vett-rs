@@ -8,8 +8,9 @@ use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
-    ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone, MilestoneState,
-    PrMergeInfo, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
+    IssueLinks, ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone,
+    MilestoneState, PrMergeInfo, PrReviewState, PrReviews, ProjectItem, PullRequest,
+    SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -637,6 +638,8 @@ fn rest_issue(repo: &RepoSlug, i: GhRestIssue) -> ForgeItem {
         body: i.body.unwrap_or_default(),
         linked_prs: Vec::new(),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 
@@ -755,6 +758,80 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
         }
     }
     Ok(linked)
+}
+
+/// A linked issue in GraphQL, with its repository.
+#[derive(Deserialize)]
+struct GqlLinkedIssue {
+    number: u64,
+    #[serde(default)]
+    state: Option<String>,
+    repository: GqlNameWithOwner,
+}
+
+/// The parent's number when it is in `repo`.
+fn same_repo_parent(repo: &RepoSlug, parent: Option<GqlLinkedIssue>) -> Option<u64> {
+    parent
+        .filter(|p| p.repository.name_with_owner == repo.to_string())
+        .map(|p| p.number)
+}
+
+/// The open blockers in `repo`: a closed one no longer blocks, and links within one
+/// repository are all vett edits.
+fn same_repo_blockers(repo: &RepoSlug, raw: Option<GqlNodes<GqlLinkedIssue>>) -> Vec<u64> {
+    nodes(raw)
+        .filter(|i| i.repository.name_with_owner == repo.to_string())
+        .filter(|i| i.state.as_deref().is_none_or(|s| s == "OPEN"))
+        .map(|i| i.number)
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct GqlLinksResponse {
+    data: GqlLinksData,
+}
+
+#[derive(Deserialize)]
+struct GqlLinksData {
+    /// Alias `i<N>` to the issue (`null` when there is none or it is a pull request).
+    repository: Option<HashMap<String, Option<GqlLinks>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlLinks {
+    #[serde(default)]
+    parent: Option<GqlLinkedIssue>,
+    #[serde(default)]
+    blocked_by: Option<GqlNodes<GqlLinkedIssue>>,
+}
+
+/// Output of `gh api graphql` with [`issue_links_query`](crate::args::issue_links_query):
+/// issue number to its parent and open blockers in `repo`. Issues with neither are left
+/// out. `NotFound` when the repository does not exist.
+pub fn parse_issue_links(
+    repo: &RepoSlug,
+    json: &str,
+) -> Result<HashMap<u64, IssueLinks>, PortError> {
+    let response: GqlLinksResponse = decode(json)?;
+    let Some(repository) = response.data.repository else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "repository not found",
+        ));
+    };
+    Ok(repository
+        .into_iter()
+        .filter_map(|(alias, links)| {
+            let number = alias.strip_prefix('i')?.parse().ok()?;
+            let links = links?;
+            let links = IssueLinks {
+                parent: same_repo_parent(repo, links.parent),
+                blocked_by: same_repo_blockers(repo, links.blocked_by),
+            };
+            (links != IssueLinks::default()).then_some((number, links))
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -1592,6 +1669,8 @@ struct GqlContentCommon {
     #[serde(default)]
     parent: Option<GqlParent>,
     #[serde(default)]
+    blocked_by: Option<GqlNodes<GqlLinkedIssue>>,
+    #[serde(default)]
     closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
 }
 
@@ -1657,11 +1736,16 @@ fn entry(item: GqlItem) -> Option<ProjectEntry> {
         GqlContent::DraftIssue(c) => (ContentKind::Draft, c),
         GqlContent::Other => return None,
     };
+    let repo = c
+        .repository
+        .and_then(|r| r.name_with_owner.parse::<RepoSlug>().ok());
+    let blocked_by = repo
+        .as_ref()
+        .map(|r| same_repo_blockers(r, c.blocked_by))
+        .unwrap_or_default();
     Some(ProjectEntry {
         kind,
-        repo: c
-            .repository
-            .and_then(|r| r.name_with_owner.parse::<RepoSlug>().ok()),
+        repo,
         number: c.number,
         title: c.title,
         url: c.url,
@@ -1674,6 +1758,7 @@ fn entry(item: GqlItem) -> Option<ProjectEntry> {
         parent: c
             .parent
             .map(|p| format!("{}#{}", p.repository.name_with_owner, p.number)),
+        blocked_by,
         labels: nodes(c.labels).map(|l| l.name).collect(),
         assignees: nodes(c.assignees).map(|u| u.login).collect(),
         author: login(c.author),

@@ -101,6 +101,8 @@ impl OpenView {
                     fmt::board_text(i.priority.as_ref()),
                     &prs,
                 ];
+                let links = fmt::links_text(i.parent, &i.blocked_by);
+                fields.push(&links);
                 fields.extend(i.labels.iter().map(String::as_str));
                 fields.extend(i.milestone.as_deref());
                 self.filter.matches(fields)
@@ -130,6 +132,8 @@ pub fn item_ref(i: &ViewItemDto) -> ItemRef {
         number: i.number,
         milestone: i.milestone.clone(),
         labels: i.labels.clone(),
+        parent: i.parent,
+        blocked_by: i.blocked_by.clone(),
     }
 }
 
@@ -149,6 +153,8 @@ fn as_forge_item(i: &ViewItemDto) -> ForgeItemDto {
         body: String::new(),
         linked_prs: Vec::new(),
         board_status: i.status.clone(),
+        parent: i.parent,
+        blocked_by: i.blocked_by.clone(),
     }
 }
 
@@ -201,6 +207,14 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('L') => {
             let item = view.selected().map(item_ref);
             Some(item_edit::pick_labels(app, item))
+        }
+        KeyCode::Char('P') => {
+            let item = view.selected().map(item_ref);
+            Some(item_edit::pick_parent(app, item))
+        }
+        KeyCode::Char('B') => {
+            let item = view.selected().map(item_ref);
+            Some(item_edit::pick_blockers(app, item))
         }
         KeyCode::Char('I') => {
             let repo = view.repo.clone();
@@ -292,7 +306,7 @@ pub fn draw(app: &App, open: &OpenView, frame: &mut Frame, area: Rect) {
                     Cell::from(format!("#{}", i.number)),
                     Cell::from(fmt::board_span(i.priority.as_ref())),
                     Cell::from(i.who.as_str()),
-                    Cell::from(i.title.as_str()),
+                    Cell::from(fmt::title_with_links(&i.title, i.parent, &i.blocked_by)),
                     Cell::from(linked(i)),
                 ],
             )
@@ -329,7 +343,7 @@ pub fn draw(app: &App, open: &OpenView, frame: &mut Frame, area: Rect) {
     .empty(&empty)
     .render(frame, table);
     let footer = Line::from(
-        " esc back · enter inspect · o open · l launch issue · m milestone · L labels · / filter · r refresh",
+        " esc back · enter inspect · o open · l launch issue · m milestone · L labels · P parent · B blockers · / filter · r refresh",
     )
     .dim();
     frame.render_widget(Paragraph::new(footer), foot);
@@ -448,6 +462,8 @@ mod tests {
                     number: 1613,
                     milestone: Some("v2.1".into()),
                     labels: vec!["bug".into()],
+                    parent: None,
+                    blocked_by: Vec::new(),
                 }
             }]
         );

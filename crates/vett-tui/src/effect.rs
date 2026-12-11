@@ -94,6 +94,16 @@ pub enum Effect {
         item: ItemRef,
         milestone: Option<String>,
     },
+    /// Make the issue a sub-issue of `parent` (`None`: of none) on GitHub; answered with
+    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    SetParent { item: ItemRef, parent: Option<u64> },
+    /// Mark the issue blocked by `by` (`blocked`), or no longer, on GitHub; answered with
+    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    SetBlockedBy {
+        item: ItemRef,
+        by: u64,
+        blocked: bool,
+    },
     /// Add and remove labels of the item on GitHub, in one call; answered with
     /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     EditLabels {
@@ -301,6 +311,10 @@ pub struct ItemRef {
     pub number: u64,
     pub milestone: Option<String>,
     pub labels: Vec<String>,
+    /// Issues: the sub-issue parent, as last fetched.
+    pub parent: Option<u64>,
+    /// Issues: the open blockers, as last fetched.
+    pub blocked_by: Vec<u64>,
 }
 
 impl ItemRef {

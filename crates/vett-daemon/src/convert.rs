@@ -176,6 +176,8 @@ pub fn forge_item(i: ForgeItem) -> ForgeItemDto {
             })
             .collect(),
         board_status: board_status(i.board_status),
+        parent: i.parent,
+        blocked_by: i.blocked_by,
     }
 }
 
@@ -451,6 +453,8 @@ pub fn view_item(i: vett_core::project_view::ViewItem) -> ViewItemDto {
         status: board_status(i.status),
         priority: board_status(i.priority),
         linked_prs: i.linked_prs,
+        parent: i.parent,
+        blocked_by: i.blocked_by,
     }
 }
 

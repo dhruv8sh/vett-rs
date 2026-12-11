@@ -550,6 +550,8 @@ mod tests {
             body: "x\u{200b}y".into(),
             linked_prs: Vec::new(),
             board_status: None,
+            parent: None,
+            blocked_by: Vec::new(),
         }
     }
 

@@ -1732,6 +1732,12 @@ pub struct ForgeItemDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// Issues only: the sub-issue parent's number; `null` when none or unknown.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// Issues only: the open issues blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 /// A pull request linked to (closing) an issue.
@@ -1803,6 +1809,12 @@ pub struct ViewItemDto {
     pub priority: Option<BoardStatusDto>,
     #[serde(default)]
     pub linked_prs: Vec<u64>,
+    /// The sub-issue parent, when in the same repository.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues of the same repository blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 /// Body of `GET /v1/forge/project-views/items`: the view's issues, filtered by GitHub and

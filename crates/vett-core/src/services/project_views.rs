@@ -244,8 +244,15 @@ fn to_row(e: &ProjectEntry, project: &str, priority_field: &str) -> Option<ViewI
         [one] => one.clone(),
         [first, rest @ ..] => format!("{first} +{}", rest.len()),
     };
+    let repo = e.repo.clone()?;
+    let parent = e.parent.as_deref().and_then(|p| {
+        let (slug, n) = p.rsplit_once('#')?;
+        (slug == repo.to_string()).then(|| n.parse().ok())?
+    });
     Some(ViewItem {
-        repo: e.repo.clone()?,
+        parent,
+        blocked_by: e.blocked_by.clone(),
+        repo,
         number: e.number,
         title: e.title.clone(),
         url: e.url.clone(),

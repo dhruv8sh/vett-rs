@@ -965,6 +965,44 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn issue_links_ask_for_each_issue_by_alias() {
+        let query = vett_forge_gh::args::issue_links_query(&[4, 12]);
+        for part in [
+            "i4: issue(number: 4) { ...L }",
+            "i12: issue(number: 12) { ...L }",
+            "fragment L on Issue",
+            "blockedBy(first: 50)",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn parses_issue_links_of_the_same_repository_only() {
+        let json = r#"{"data": {"repository": {
+            "i4": {"parent": {"number": 1, "repository": {"nameWithOwner": "acme/widget"}},
+                   "blockedBy": {"nodes": [
+                     {"number": 8, "state": "OPEN", "repository": {"nameWithOwner": "acme/widget"}},
+                     {"number": 9, "state": "CLOSED", "repository": {"nameWithOwner": "acme/widget"}}]}},
+            "i5": {"parent": {"number": 2, "repository": {"nameWithOwner": "acme/other"}},
+                   "blockedBy": {"nodes": []}},
+            "i6": null
+        }}}"#;
+        let found = vett_forge_gh::parse::parse_issue_links(&repo(), json).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "#5 links elsewhere, #6 is no issue: {found:?}"
+        );
+        assert_eq!(found[&4].parent, Some(1));
+        assert_eq!(found[&4].blocked_by, [8]);
+        let err =
+            vett_forge_gh::parse::parse_issue_links(&repo(), r#"{"data": {"repository": null}}"#)
+                .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+    }
+
+    #[test]
     fn project_items_of_a_missing_repository_are_not_found() {
         let err = parse_project_items(r#"{"data": {"repository": null}}"#).unwrap_err();
         assert_eq!(err.kind, PortErrorKind::NotFound);
@@ -1403,6 +1441,7 @@ mod project_views {
         assert_eq!(e.assignees, vec!["ann".to_string()]);
         assert_eq!(e.linked_prs[0].number, 30);
         assert_eq!(e.parent.as_deref(), Some("acme/widget#5"));
+        assert_eq!(e.blocked_by, [8], "open blockers of the same repository");
         assert_eq!(e.issue_type.as_deref(), Some("Bug"));
         assert_eq!(e.repo, Some(slug("acme/widget")));
         assert!(s.entries[1].is_draft_pr);

@@ -106,6 +106,9 @@ pub struct ProjectEntry {
     pub issue_type: Option<String>,
     /// `owner/repo#N`
     pub parent: Option<String>,
+    /// Issues only: the open issues of the same repository blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
     pub author: String,
@@ -143,6 +146,10 @@ pub struct ViewItem {
     pub status: Option<crate::forge::BoardStatus>,
     pub priority: Option<crate::forge::BoardStatus>,
     pub linked_prs: Vec<u64>,
+    /// The sub-issue parent, when in the same repository.
+    pub parent: Option<u64>,
+    /// The open issues of the same repository blocking it.
+    pub blocked_by: Vec<u64>,
 }
 
 impl FieldDef {
@@ -185,6 +192,7 @@ mod tests {
             state_reason: String::new(),
             issue_type: None,
             parent: None,
+            blocked_by: Vec::new(),
             labels: vec![],
             assignees: vec![],
             author: "a".into(),

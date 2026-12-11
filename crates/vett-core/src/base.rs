@@ -176,6 +176,8 @@ mod tests {
             body: "It crashes".into(),
             linked_prs: vec![],
             board_status: None,
+            parent: None,
+            blocked_by: Vec::new(),
         }
     }
 
