@@ -60,6 +60,9 @@ pub enum EventKind {
     /// vett opened a pull request for a task's branch.
     #[serde(rename = "pr.created")]
     PrCreated,
+    /// vett merged a pull request.
+    #[serde(rename = "pr.merged")]
+    PrMerged,
     /// vett created an issue.
     #[serde(rename = "issue.created")]
     IssueCreated,
@@ -75,7 +78,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 29] = [
+    pub const ALL: [EventKind; 30] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -101,6 +104,7 @@ impl EventKind {
         Self::ReviewDeleted,
         Self::ForgeItemUpdated,
         Self::PrCreated,
+        Self::PrMerged,
         Self::IssueCreated,
         Self::KeepAwakeChanged,
         Self::ReviewRequested,
@@ -134,6 +138,7 @@ impl EventKind {
             Self::ReviewDeleted => "review.deleted",
             Self::ForgeItemUpdated => "forge.item_updated",
             Self::PrCreated => "pr.created",
+            Self::PrMerged => "pr.merged",
             Self::IssueCreated => "issue.created",
             Self::KeepAwakeChanged => "power.keep_awake",
             Self::ReviewRequested => "review.requested",

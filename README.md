@@ -134,6 +134,8 @@ vett branch prune --dry-run           # which local branches are safe to delete,
 
 # Pull requests and issues
 vett pr ready 123                     # or `vett pr draft 123`
+vett pr merge fix-login               # merge (refused while a draft, conflicting or checks fail/pend; --force), task → done, offers to remove its worktree
+vett pr merge 123 --squash --remove-worktree --delete-branch
 vett pr label 123 --add bug --remove wip
 vett issue milestone 45 v2.1          # or `--none`
 vett label create epic --color a2eeef # a new label (`vett label list` lists them)

@@ -1850,3 +1850,94 @@ fn classifies_rate_limits_by_api() {
     assert_eq!(secondary.kind, PortErrorKind::RateLimited);
     assert!(secondary.message.contains("secondary"));
 }
+
+mod merging {
+    use vett_core::forge::{CiConclusion, ItemState, MergeMethod, MergeState};
+    use vett_forge_gh::args::{merge_pr_args, pr_merge_info_args, repo_merge_methods_args};
+    use vett_forge_gh::parse::parse_pr_merge_info;
+
+    use super::*;
+
+    #[test]
+    fn merge_args_pin_the_head_and_keep_the_branch() {
+        assert_eq!(
+            merge_pr_args(&repo(), 7, MergeMethod::Squash, "abc123"),
+            [
+                "pr",
+                "merge",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--squash",
+                "--match-head-commit",
+                "abc123"
+            ]
+        );
+        assert_eq!(
+            pr_merge_info_args(&repo(), 7),
+            [
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--json",
+                "number,state,isDraft,headRefName,headRefOid,mergeable,statusCheckRollup"
+            ]
+        );
+        assert_eq!(
+            repo_merge_methods_args(&repo()),
+            [
+                "repo",
+                "view",
+                "acme/widget",
+                "--json",
+                "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_merge_info_with_checks_and_allowed_methods() {
+        let pr = r#"{
+            "number": 7, "state": "OPEN", "isDraft": false,
+            "headRefName": "vett/fix", "headRefOid": "abc123", "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "FAILURE"}
+            ]
+        }"#;
+        let methods = r#"{"mergeCommitAllowed": false, "squashMergeAllowed": true, "rebaseMergeAllowed": true}"#;
+        let info = parse_pr_merge_info(pr, methods).unwrap();
+        assert_eq!(info.number, 7);
+        assert_eq!(info.state, ItemState::Open);
+        assert_eq!(info.head_ref, "vett/fix");
+        assert_eq!(info.head_sha, "abc123");
+        assert_eq!(info.mergeable, MergeState::Mergeable);
+        assert_eq!(info.methods, [MergeMethod::Squash, MergeMethod::Rebase]);
+        let states: Vec<(&str, CiConclusion)> = info
+            .checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("test", CiConclusion::Success),
+                ("lint", CiConclusion::Pending),
+                ("ci/legacy", CiConclusion::Failure)
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_a_merged_pull_request_without_checks() {
+        let pr = r#"{"number": 9, "state": "MERGED", "headRefName": "x", "headRefOid": "d", "mergeable": "UNKNOWN", "statusCheckRollup": null}"#;
+        let info = parse_pr_merge_info(pr, r#"{"mergeCommitAllowed": true}"#).unwrap();
+        assert_eq!(info.state, ItemState::Merged);
+        assert_eq!(info.checks, Vec::new());
+        assert_eq!(info.mergeable, MergeState::Unknown);
+        assert_eq!(info.methods, [MergeMethod::Merge]);
+    }
+}

@@ -600,11 +600,21 @@ impl WorktreeService {
                 .await;
                 report.removed.push(path.clone());
                 report.items.push(PrunedWorktree {
-                    path,
+                    path: path.clone(),
                     branch: row.entry.branch.clone(),
                     task: scan.tasks[i].as_ref().map(|t| t.slug.clone()),
                     reason: None,
                 });
+                if opts.delete_branch
+                    && let Some(branch) = &row.entry.branch
+                    && branch != &scan.default_branches[i]
+                    && !branch_checked_out_elsewhere(scan, i, branch)
+                {
+                    match self.vcs.delete_branch(&scan.roots[i], branch).await {
+                        Ok(()) => report.branches_deleted.push(branch.clone()),
+                        Err(e) => report.failed.push((path, e)),
+                    }
+                }
             }
             Err(e) => report.failed.push((path, e)),
         }

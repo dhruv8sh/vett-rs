@@ -804,3 +804,46 @@ mod review_status_tests {
         assert_eq!(open.changes_requested_by, ["a"]);
     }
 }
+
+/// How a pull request is merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    /// A merge commit.
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// In the order vett prefers when the caller names none.
+    pub const ALL: [MergeMethod; 3] = [Self::Merge, Self::Squash, Self::Rebase];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+}
+
+/// What deciding whether to merge a pull request needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrMergeInfo {
+    pub number: u64,
+    pub state: ItemState,
+    pub is_draft: bool,
+    pub head_ref: String,
+    /// The head commit the checks ran on; the merge is refused if the head moved since.
+    pub head_sha: String,
+    pub mergeable: MergeState,
+    /// Every check run and commit status on the head commit.
+    pub checks: Vec<CiCheck>,
+    /// The merge methods the repository allows.
+    pub methods: Vec<MergeMethod>,
+}

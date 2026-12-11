@@ -8,8 +8,8 @@ use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
-    ItemKind, ItemState, Label, LinkedPr, MergeState, Milestone, MilestoneState, PrReviewState,
-    PrReviews, ProjectItem, PullRequest, SubmittedReview,
+    ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone, MilestoneState,
+    PrMergeInfo, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -369,6 +369,61 @@ pub fn parse_review_requests(repo: &RepoSlug, json: &str) -> Result<Vec<ReviewRe
 /// Output of `gh pr view --json ...`.
 pub fn parse_pull_info(repo: &RepoSlug, json: &str) -> Result<ReviewRequest, PortError> {
     Ok(review_request(repo, decode(json)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhMergeInfo {
+    number: u64,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    head_ref_name: String,
+    head_ref_oid: String,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Option<Vec<GhCheckItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhMergeMethods {
+    #[serde(default)]
+    merge_commit_allowed: bool,
+    #[serde(default)]
+    squash_merge_allowed: bool,
+    #[serde(default)]
+    rebase_merge_allowed: bool,
+}
+
+/// Output of [`crate::args::pr_merge_info_args`] and [`crate::args::repo_merge_methods_args`].
+pub fn parse_pr_merge_info(pr_json: &str, repo_json: &str) -> Result<PrMergeInfo, PortError> {
+    let pr: GhMergeInfo = decode(pr_json)?;
+    let allowed: GhMergeMethods = decode(repo_json)?;
+    let methods = [
+        (allowed.merge_commit_allowed, MergeMethod::Merge),
+        (allowed.squash_merge_allowed, MergeMethod::Squash),
+        (allowed.rebase_merge_allowed, MergeMethod::Rebase),
+    ]
+    .into_iter()
+    .filter_map(|(ok, m)| ok.then_some(m))
+    .collect();
+    Ok(PrMergeInfo {
+        number: pr.number,
+        state: state(&pr.state),
+        is_draft: pr.is_draft,
+        head_ref: pr.head_ref_name,
+        head_sha: pr.head_ref_oid,
+        mergeable: merge_state(pr.mergeable.as_deref()),
+        checks: pr
+            .status_check_rollup
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(parse_check_item)
+            .collect(),
+        methods,
+    })
 }
 
 /// Output of `gh pr view --json headRefOid`.

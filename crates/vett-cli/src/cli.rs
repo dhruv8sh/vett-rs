@@ -1193,12 +1193,48 @@ pub enum PrCommand {
     Ready(ItemRefArgs),
     /// Turn a pull request back into a draft
     Draft(ItemRefArgs),
+    /// Merge a pull request (refused while a draft, conflicting, or checks fail or are
+    /// pending), move its task to done, and offer to remove the task's worktree
+    Merge(PrMergeArgs),
     /// Add or remove existing labels of a pull request
     Label(ItemLabelArgs),
     /// Put a pull request in an open milestone, or take it out with --none
     Milestone(ItemMilestoneArgs),
     /// Set a pull request's Status on the project's board (`[projects."owner/name"] board`)
     Status(ItemStatusArgs),
+}
+
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PrMergeArgs {
+    /// `N` (in --project, or the project of the current directory), `owner/repo#N`, or a
+    /// task (slug or id) whose pull request to merge
+    #[arg(value_name = "PR|TASK")]
+    pub target: String,
+    /// Project (name, id, root path or owner/repo) for a bare `N` or a task
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Merge with a merge commit (the default when the repository allows it)
+    #[arg(long, group = "method")]
+    pub merge: bool,
+    /// Squash and merge
+    #[arg(long, group = "method")]
+    pub squash: bool,
+    /// Rebase and merge
+    #[arg(long, group = "method")]
+    pub rebase: bool,
+    /// Merge although it is a draft, conflicts, or has failing or pending checks
+    #[arg(long)]
+    pub force: bool,
+    /// Then remove the task's worktree without asking
+    #[arg(long, conflicts_with = "keep_worktree")]
+    pub remove_worktree: bool,
+    /// Keep the task's worktree without asking
+    #[arg(long)]
+    pub keep_worktree: bool,
+    /// With the worktree, also delete the task's local branch
+    #[arg(long)]
+    pub delete_branch: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1435,6 +1471,40 @@ mod link_tests {
                 command: PrCommand::Status(_)
             }
         ));
+    }
+
+    #[test]
+    fn pr_merge_takes_one_method_and_one_worktree_choice() {
+        let Command::Pr {
+            command: PrCommand::Merge(a),
+        } = parse(&[
+            "vett",
+            "pr",
+            "merge",
+            "fix-login",
+            "--squash",
+            "--remove-worktree",
+            "--delete-branch",
+        ])
+        else {
+            panic!("not pr merge");
+        };
+        assert_eq!(a.target, "fix-login");
+        assert!(a.squash && !a.merge && !a.rebase);
+        assert!(a.remove_worktree && a.delete_branch && !a.force);
+        assert!(Cli::try_parse_from(["vett", "pr", "merge", "7", "--squash", "--rebase"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "vett",
+                "pr",
+                "merge",
+                "7",
+                "--remove-worktree",
+                "--keep-worktree"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["vett", "pr", "merge"]).is_err());
     }
 }
 

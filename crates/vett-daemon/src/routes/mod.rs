@@ -73,6 +73,7 @@ pub fn app(state: AppState) -> Router {
         )
         .route(routes::FORGE_ITEM_MILESTONE, post(forge::set_milestone))
         .route(routes::FORGE_PR_DRAFT, post(forge::set_pr_draft))
+        .route(routes::FORGE_PR_MERGE, post(forge::merge_pr))
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
         .route(routes::FORGE_ITEM_PARENT, post(forge::set_parent))
         .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))

@@ -1839,6 +1839,36 @@ pub struct SetDraftReq {
     pub draft: bool,
 }
 
+/// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MergePrReq {
+    /// `merge`, `squash` or `rebase`; absent: the first the repository allows, in that order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Merge although it is a draft, conflicts, or has failing or pending checks.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Answer of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedPrDto {
+    pub repo: String,
+    pub number: u64,
+    /// How it was merged; absent when it already was merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub already_merged: bool,
+    /// The pull request's head branch.
+    pub head_ref: String,
+    /// The task it belongs to, as it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    /// The task moved to `done` just now.
+    #[serde(default)]
+    pub settled: bool,
+}
+
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
 /// and to remove (at least one; no name twice).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

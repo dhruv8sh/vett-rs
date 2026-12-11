@@ -17,8 +17,8 @@ use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
     BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone,
-    NewPr, ProjectItem, PullRequest,
+    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
+    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -251,6 +251,17 @@ pub trait Forge: Send + Sync {
         kind: ItemKind,
         number: u64,
         milestone: Option<&str>,
+    ) -> Result<(), PortError>;
+    /// Pull request `number`'s state, mergeability, checks and the merge methods `repo`
+    /// allows.
+    async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError>;
+    /// Merges pull request `number` with `method`, only while its head is still `head_sha`.
+    async fn merge_pr(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        method: MergeMethod,
+        head_sha: &str,
     ) -> Result<(), PortError>;
     /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
     async fn set_pr_draft(
