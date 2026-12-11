@@ -116,6 +116,7 @@ impl TaskService {
             });
             if let Some(t) = &task {
                 payload["task"] = json!(t.id);
+                payload["task_slug"] = json!(t.slug);
             }
             self.events
                 .emit(NewEvent {

@@ -93,6 +93,7 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
             "notifications.build_success",
         ],
         EventKind::PrCreated | EventKind::IssueCreated => &["notifications.created"],
+        EventKind::PrMerged => &["notifications.merged"],
         EventKind::CostCap => &["notifications.cost_cap"],
         EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
         _ => &[],
@@ -214,6 +215,24 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             )
             .with_url(url("url"))
         }
+        EventKind::PrMerged => {
+            let method = text(p, "method").unwrap_or("?");
+            let body = match text(p, "task_slug") {
+                Some(slug) => format!("merged with {method} · task {slug} is done"),
+                None => format!("merged with {method}"),
+            };
+            let web = match (text(p, "repo"), p.get("number").and_then(Value::as_u64)) {
+                (Some(repo), Some(n)) => Some(format!("https://github.com/{repo}/pull/{n}")),
+                _ => None,
+            };
+            Notification::new(
+                tag,
+                format!("vett: pull request merged — {}", item_ref(p)),
+                body,
+                Urgency::Low,
+            )
+            .with_url(web)
+        }
         EventKind::CostCap => {
             let reached = text(p, "level") == Some("reached");
             let cap = text(p, "cap").unwrap_or("?");
@@ -266,6 +285,7 @@ fn noun(tag: &str) -> (&'static str, &'static str) {
         "build.failed" => ("build failed", "builds failed"),
         "build.succeeded" => ("build succeeded", "builds succeeded"),
         "pr.created" => ("pull request opened", "pull requests opened"),
+        "pr.merged" => ("pull request merged", "pull requests merged"),
         "issue.created" => ("issue created", "issues created"),
         "cost.cap" => ("cost cap warning", "cost cap warnings"),
         "worktree.removable" => ("worktree removable", "worktrees removable"),

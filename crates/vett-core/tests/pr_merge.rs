@@ -119,6 +119,7 @@ async fn merges_settles_the_task_caches_the_state_and_emits() {
     let merged = h.publisher.events().pop().unwrap();
     assert_eq!(merged.payload["method"], "merge");
     assert_eq!(merged.payload["number"], 7);
+    assert_eq!(merged.payload["task_slug"], "fix-login");
 }
 
 #[tokio::test]

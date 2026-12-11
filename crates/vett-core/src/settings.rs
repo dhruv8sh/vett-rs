@@ -642,6 +642,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Notify when vett opens a pull request or creates an issue"
     ),
     def!(
+        "notifications.merged",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when vett merges a pull request (`vett pr merge`)"
+    ),
+    def!(
         "notifications.cost_cap",
         Notifications,
         Kind::Bool,
