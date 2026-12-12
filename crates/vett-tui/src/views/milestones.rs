@@ -273,6 +273,8 @@ impl OpenMilestone {
                 fields.extend(i.labels.iter().map(String::as_str));
                 fields.extend(i.milestone.as_deref());
                 fields.extend(linked.iter().map(String::as_str));
+                let links = fmt::links_text(i.parent, &i.blocked_by);
+                fields.push(&links);
                 for p in &i.linked_prs {
                     fields.extend([
                         p.title.as_str(),
@@ -373,6 +375,8 @@ pub fn item_ref(item: &ForgeItemDto) -> ItemRef {
         number: item.number,
         milestone: item.milestone.clone(),
         labels: item.labels.clone(),
+        parent: item.parent,
+        blocked_by: item.blocked_by.clone(),
     }
 }
 
@@ -945,7 +949,9 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info("refreshing…");
             Some(effects)
         }
-        KeyCode::Char('m' | 'L') if matches!(open.selected(), Some(Row::Linked { .. })) => {
+        KeyCode::Char('m' | 'L' | 'P' | 'B')
+            if matches!(open.selected(), Some(Row::Linked { .. })) =>
+        {
             app.info("a ↳ row is a linked PR: edit it from its own row, if it is in the milestone");
             Some(Vec::new())
         }
@@ -956,6 +962,14 @@ fn items_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('L') => {
             let item = open.selected_item().map(item_ref);
             Some(item_edit::pick_labels(app, item))
+        }
+        KeyCode::Char('P') => {
+            let item = open.selected_item().map(item_ref);
+            Some(item_edit::pick_parent(app, item))
+        }
+        KeyCode::Char('B') => {
+            let item = open.selected_item().map(item_ref);
+            Some(item_edit::pick_blockers(app, item))
         }
         _ => None,
     }
@@ -1110,6 +1124,15 @@ pub(crate) fn inspect_forge_item(
     if let Some(b) = &item.board_status {
         lines.push(format!("board     {}", fmt::board_text(Some(b))));
     }
+    if let Some(p) = item.parent {
+        lines.push(format!("parent    #{p}"));
+    }
+    if !item.blocked_by.is_empty() {
+        lines.push(format!(
+            "blocked   by {}",
+            fmt::issue_numbers(&item.blocked_by)
+        ));
+    }
     lines.push(format!("URL       {}", item.url));
     let mut dialog = ConfirmDialog::new(format!("{kind} {repo}#{}", item.number), lines)
         .with_key('o', "open")
@@ -1130,6 +1153,11 @@ pub(crate) fn inspect_forge_item(
         .with_extra('m', "milestone")
         .with_extra('L', "labels");
     extras.push(('m', Action::PickMilestone(item_ref.clone())));
+    if item.kind == ItemKindDto::Issue {
+        dialog = dialog.with_extra('P', "parent").with_extra('B', "blockers");
+        extras.push(('P', Action::PickParent(item_ref.clone())));
+        extras.push(('B', Action::PickBlockers(item_ref.clone())));
+    }
     extras.push(('L', Action::PickLabels(item_ref)));
     app.confirm_with(dialog, Action::OpenUrls(vec![item.url.clone()]), extras);
 }
@@ -1463,7 +1491,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
                     Cell::from(""),
                     Cell::from(format!("#{}", i.number)),
                     Cell::from(fmt::state_marker(i.state)),
-                    Cell::from(i.title.as_str()),
+                    Cell::from(fmt::title_with_links(&i.title, i.parent, &i.blocked_by)),
                     Cell::from(fmt::board_span(i.board_status.as_ref())),
                     Cell::from(i.labels.join(", ")),
                     Cell::from(i.author.as_str()),
@@ -1524,7 +1552,7 @@ fn draw_items(app: &App, open: &OpenMilestone, frame: &mut Frame, area: Rect) {
     .render(frame, table);
     frame.render_widget(
         Paragraph::new(
-            " esc back · enter inspect · o open · l launch issue · m milestone · L labels · / filter · r refresh"
+            " esc back · enter inspect · o open · l launch issue · m milestone · L labels · P parent · B blockers · / filter · r refresh"
                 .dim(),
         ),
         foot,
@@ -1650,6 +1678,134 @@ mod tests {
         assert!(screen.contains("esc back"));
     }
 
+    /// With items, #1613 a sub-issue of #7 blocked by #9.
+    fn with_linked_items() -> App {
+        let mut app = with_items();
+        let mut items = milestone_items();
+        items[0].parent = Some(7);
+        items[0].blocked_by = vec![9];
+        update(
+            &mut app,
+            Msg::MilestoneItems {
+                repo: "o/a".into(),
+                number: 3,
+                result: Ok(items_list(items)),
+            },
+        );
+        app
+    }
+
+    fn link_dialog(app: &App) -> &crate::widgets::InputDialog {
+        match &app.modal {
+            Some(Modal::LinkInput { dialog, .. }) => dialog,
+            other => panic!("no link prompt: {other:?}"),
+        }
+    }
+
+    fn clear_field(app: &mut App) {
+        for _ in 0..20 {
+            update(app, code(KeyCode::Backspace));
+        }
+    }
+
+    #[test]
+    fn items_show_their_blockers_and_parent_and_the_filter_finds_them() {
+        let mut app = with_linked_items();
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("Crash on start ⊘#9 ↑#7"), "{screen}");
+        update(&mut app, key('/'));
+        for c in "blocked".chars() {
+            update(&mut app, key(c));
+        }
+        let open = app.milestones.open.as_ref().unwrap();
+        assert_eq!(open.items().len(), 1);
+    }
+
+    #[test]
+    fn p_sets_the_parent_after_confirming() {
+        let mut app = with_linked_items();
+        assert_eq!(update(&mut app, key('P')), vec![]);
+        assert_eq!(
+            link_dialog(&app).value(0),
+            "7",
+            "filled in with the current parent"
+        );
+        clear_field(&mut app);
+        update(&mut app, key('1'));
+        update(&mut app, key('2'));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(confirm_lines(&app).1, ["o/a#1613: parent #7 → #12"]);
+        let fx = update(&mut app, key('y'));
+        assert!(
+            fx.iter().any(
+                |e| matches!(e, Effect::SetParent { parent: Some(12), item } if item.number == 1613)
+            ),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn p_rejects_several_numbers_and_empty_removes_the_parent() {
+        let mut app = with_linked_items();
+        update(&mut app, key('P'));
+        update(&mut app, key(' '));
+        update(&mut app, key('8'));
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(
+            link_dialog(&app).error.as_deref(),
+            Some("an issue has one parent")
+        );
+        clear_field(&mut app);
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(confirm_lines(&app).1, ["o/a#1613: parent #7 → none"]);
+    }
+
+    #[test]
+    fn b_adds_and_removes_blockers_one_call_each() {
+        let mut app = with_linked_items();
+        update(&mut app, key('B'));
+        assert_eq!(link_dialog(&app).value(0), "9");
+        clear_field(&mut app);
+        for c in "#11, 12".chars() {
+            update(&mut app, key(c));
+        }
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(
+            confirm_lines(&app).1,
+            ["o/a#1613: blocked by +#11 +#12 −#9"]
+        );
+        let fx = update(&mut app, key('y'));
+        let calls: Vec<(u64, bool)> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SetBlockedBy { by, blocked, .. } => Some((*by, *blocked)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [(11, true), (12, true), (9, false)]);
+    }
+
+    #[test]
+    fn b_unchanged_or_invalid_sends_nothing() {
+        let mut app = with_linked_items();
+        update(&mut app, key('B'));
+        assert_eq!(update(&mut app, code(KeyCode::Enter)), vec![]);
+        assert_eq!(app.modal, None);
+        assert!(app.status.as_ref().unwrap().text.contains("unchanged"));
+        update(&mut app, key('B'));
+        clear_field(&mut app);
+        for c in "1613".chars() {
+            update(&mut app, key(c));
+        }
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(
+            link_dialog(&app).error.as_deref(),
+            Some("#1613 is this issue")
+        );
+        update(&mut app, code(KeyCode::Esc));
+        assert_eq!(app.modal, None);
+    }
+
     #[test]
     fn items_open_edit_and_go_back() {
         let mut app = with_items();
@@ -1667,6 +1823,8 @@ mod tests {
                     number: 1613,
                     milestone: Some("v2.1".into()),
                     labels: vec!["wip".into()],
+                    parent: None,
+                    blocked_by: Vec::new(),
                 }
             }]
         );

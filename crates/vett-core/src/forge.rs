@@ -183,6 +183,12 @@ pub struct Issue {
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<BoardStatus>,
+    /// The sub-issue parent; `None` when it has none (or not fetched).
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues blocking it; empty when none (or not fetched).
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -308,6 +314,19 @@ pub struct ForgeItem {
     /// Where the item sits on its project board; `None` when on none (or not fetched).
     #[serde(default)]
     pub board_status: Option<BoardStatus>,
+    /// Issues only: the sub-issue parent; `None` when none (or not fetched).
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// Issues only: the open issues blocking it; empty when none (or not fetched).
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
+}
+
+/// An issue's sub-issue parent and the open issues blocking it, in its own repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLinks {
+    pub parent: Option<u64>,
+    pub blocked_by: Vec<u64>,
 }
 
 /// A pull request linked to an issue (one that closes it).

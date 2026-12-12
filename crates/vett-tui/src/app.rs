@@ -249,6 +249,21 @@ pub enum Action {
         item: ItemRef,
         milestone: Option<String>,
     },
+    /// Make issue `item` a sub-issue of `parent` (`None`: of none) on GitHub (confirmed).
+    SetParent {
+        item: ItemRef,
+        parent: Option<u64>,
+    },
+    /// Add and remove blockers of issue `item` on GitHub (confirmed).
+    EditBlockers {
+        item: ItemRef,
+        add: Vec<u64>,
+        remove: Vec<u64>,
+    },
+    /// Open the parent prompt (`P`) of `item`.
+    PickParent(ItemRef),
+    /// Open the blockers prompt (`B`) of `item`.
+    PickBlockers(ItemRef),
     /// Add and remove labels of `item` on GitHub (confirmed).
     EditLabels {
         item: ItemRef,
@@ -397,6 +412,12 @@ pub enum Modal {
     Input {
         dialog: crate::widgets::InputDialog,
         form: milestones::MilestoneForm,
+    },
+    /// An issue's parent or blockers being typed (`P`, `B`); `enter` asks to apply them.
+    LinkInput {
+        dialog: crate::widgets::InputDialog,
+        item: ItemRef,
+        link: item_edit::Link,
     },
     /// Check the labels `item` should have; `enter` asks to apply the difference.
     LabelPicker {
@@ -1702,6 +1723,9 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Modal::NewTask(form) => new_task::key(app, form, key),
         Modal::Author(form) => author::key(app, form, key),
         Modal::Input { dialog, form } => milestones::input_key(app, dialog, form, key),
+        Modal::LinkInput { dialog, item, link } => {
+            item_edit::link_input_key(app, dialog, item, link, key)
+        }
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -1858,7 +1882,13 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             }
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
             Some(Modal::ReviewStart(form)) => review_start::wheel(form, !up),
-            Some(Modal::NewTask(_) | Modal::Author(_) | Modal::Input { .. }) | None => {}
+            Some(
+                Modal::NewTask(_)
+                | Modal::Author(_)
+                | Modal::Input { .. }
+                | Modal::LinkInput { .. },
+            )
+            | None => {}
         },
         Some(Hit::Tab(_)) | None => {}
     }
@@ -1924,17 +1954,13 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         }
         Action::DiscardReviewDraft { id, delete } => discard_review_draft(app, id, delete),
         Action::DeleteReviews { ids } => delete_reviews_action(app, ids),
-        Action::ConfirmMilestone { item, milestone } => {
-            item_edit::confirm_milestone(app, item, milestone)
-        }
-        Action::SetMilestone { item, milestone } => {
-            app.info(format!("setting the milestone of {}…", item.label()));
-            vec![Effect::SetMilestone { item, milestone }]
-        }
-        Action::EditLabels { item, add, remove } => {
-            app.info(format!("changing the labels of {}…", item.label()));
-            vec![Effect::EditLabels { item, add, remove }]
-        }
+        action @ (Action::ConfirmMilestone { .. }
+        | Action::SetMilestone { .. }
+        | Action::EditLabels { .. }
+        | Action::SetParent { .. }
+        | Action::EditBlockers { .. }
+        | Action::PickParent(_)
+        | Action::PickBlockers(_)) => item_edit::perform(app, action),
         action @ (Action::ConfirmCreateMilestone { .. }
         | Action::MilestoneForm(_)
         | Action::PlanRoll { .. }

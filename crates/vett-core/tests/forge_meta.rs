@@ -231,6 +231,30 @@ async fn milestone_items_and_linked_prs_carry_their_board_status_in_one_batch() 
 }
 
 #[tokio::test]
+async fn milestone_items_carry_their_parent_and_open_blockers() {
+    let w = world().await;
+    w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));
+    for n in [1, 2] {
+        let mut item = forge_item("acme/widget", ItemKind::Issue, n, "2026-11-20T00:00:00Z");
+        item.milestone = Some("v2.1".into());
+        w.forge.add_item(item);
+    }
+    w.forge.set_issue_links("acme/widget", 1, Some(7), &[2, 9]);
+    let items = w
+        .service
+        .milestone_items(&slug("acme/widget"), 3)
+        .await
+        .unwrap()
+        .items;
+    let item = |n: u64| items.iter().find(|i| i.number == n).unwrap();
+    assert_eq!(
+        (item(1).parent, item(1).blocked_by.clone()),
+        (Some(7), vec![2, 9])
+    );
+    assert_eq!((item(2).parent, item(2).blocked_by.len()), (None, 0));
+}
+
+#[tokio::test]
 async fn milestone_items_keep_their_state_and_warn_when_the_board_fetch_fails() {
     let w = world().await;
     w.forge.add_milestone(milestone("acme/widget", 3, "v2.1"));

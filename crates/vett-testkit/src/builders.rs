@@ -57,6 +57,8 @@ pub fn issue(
         url: format!("https://github.com/{repo}/issues/{number}"),
         updated_at: ts(updated),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 
@@ -238,6 +240,8 @@ pub fn forge_item(
         body: String::new(),
         linked_prs: Vec::new(),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 
@@ -262,6 +266,7 @@ pub fn project_entry(repo: &str, kind: ContentKind, number: u64) -> ProjectEntry
         state_reason: String::new(),
         issue_type: None,
         parent: None,
+        blocked_by: Vec::new(),
         labels: Vec::new(),
         assignees: Vec::new(),
         author: "reporter".to_string(),

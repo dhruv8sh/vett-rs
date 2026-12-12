@@ -107,7 +107,9 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Confirm { dialog, .. }) => Some(dialog.render(frame)),
         Some(Modal::Picker { picker, .. }) => Some(picker.render(frame)),
         Some(Modal::Notice(notice)) => Some(notice.render(frame)),
-        Some(Modal::Input { dialog, .. }) => Some(dialog.render(frame)),
+        Some(Modal::Input { dialog, .. } | Modal::LinkInput { dialog, .. }) => {
+            Some(dialog.render(frame))
+        }
         Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
             Some(picker.render(frame))
         }

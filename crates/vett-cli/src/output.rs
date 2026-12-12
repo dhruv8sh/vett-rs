@@ -112,6 +112,23 @@ fn board(status: Option<&vett_api::BoardStatusDto>) -> String {
     status.map_or_else(|| "-".to_string(), |s| s.name.clone())
 }
 
+/// An issue's sub-issue parent and open blockers, e.g. `blocked by #9,#10; parent #7`.
+fn links_cell(parent: Option<u64>, blocked_by: &[u64]) -> String {
+    let mut parts = Vec::new();
+    if !blocked_by.is_empty() {
+        let list: Vec<String> = blocked_by.iter().map(|n| format!("#{n}")).collect();
+        parts.push(format!("blocked by {}", list.join(",")));
+    }
+    if let Some(p) = parent {
+        parts.push(format!("parent #{p}"));
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
 fn day(rfc3339: &str) -> &str {
     rfc3339.get(..10).unwrap_or(rfc3339)
 }
@@ -187,6 +204,7 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
         "ASSIGNEES",
         "STATE",
         "STATUS",
+        "LINKS",
         "UPDATED",
     ]);
     for i in &list.items {
@@ -201,6 +219,7 @@ pub fn issues(json: bool, list: &ListDto<IssueDto>) {
             },
             state(i.state, false).to_string(),
             board(i.board_status.as_ref()),
+            links_cell(i.parent, &i.blocked_by),
             day(&i.updated_at).to_string(),
         ]);
     }
@@ -691,7 +710,17 @@ pub fn cost_table(r: &vett_api::CostReportDto) -> Table {
 
 #[cfg(test)]
 mod tests {
-    use super::{agents_cell, fmt_uptime, guide_cell, needs_action_cell, truncate, write_outcome};
+    use super::{
+        agents_cell, fmt_uptime, guide_cell, links_cell, needs_action_cell, truncate, write_outcome,
+    };
+
+    #[test]
+    fn links_cell_marks_blockers_then_parent() {
+        assert_eq!(links_cell(None, &[]), "-");
+        assert_eq!(links_cell(Some(7), &[]), "parent #7");
+        assert_eq!(links_cell(None, &[9, 10]), "blocked by #9,#10");
+        assert_eq!(links_cell(Some(7), &[9]), "blocked by #9; parent #7");
+    }
 
     fn my_pr(changes_by: &[&str], threads: Option<u32>) -> vett_api::PullRequestDto {
         serde_json::from_value(serde_json::json!({

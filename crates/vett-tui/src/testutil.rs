@@ -566,6 +566,8 @@ pub fn milestone_items() -> Vec<vett_api::ForgeItemDto> {
         body: String::new(),
         linked_prs: Vec::new(),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     };
     let mut issue = item(
         vett_api::ItemKindDto::Issue,
@@ -802,6 +804,8 @@ pub fn view_items() -> vett_api::ViewItemsDto {
                     color: "RED".into(),
                 }),
                 linked_prs: vec![30, 31],
+                parent: None,
+                blocked_by: Vec::new(),
             },
             ViewItemDto {
                 repo: "o/a".into(),
@@ -815,6 +819,8 @@ pub fn view_items() -> vett_api::ViewItemsDto {
                 status: None,
                 priority: None,
                 linked_prs: vec![],
+                parent: None,
+                blocked_by: Vec::new(),
             },
         ],
     }

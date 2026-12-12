@@ -95,6 +95,8 @@ fn item(pr: &PullRequestDto) -> ItemRef {
         number: pr.number,
         milestone: pr.milestone.clone(),
         labels: pr.labels.clone(),
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 
