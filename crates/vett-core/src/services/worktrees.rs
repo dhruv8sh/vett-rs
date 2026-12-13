@@ -17,7 +17,7 @@ use crate::services::disk::{self, Sizes};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 use crate::services::settings::SettingsService;
-use crate::task::{Task, TaskStatus};
+use crate::task::{Task, TaskKind, TaskStatus};
 use crate::vcs::{WorktreeEntry, WorktreeGitStatus};
 
 /// Most worktrees whose git state is read at once, so a scan does not start a burst of git
@@ -1265,7 +1265,11 @@ fn evaluate_row(
     let Some(gs) = git_status else {
         return (None, Some("cannot check git status".to_string()));
     };
-    if gs.has_remotes && gs.unpushed > 0 && !gs.merged_into_default {
+    // A review checkout starts at the PR head, whose commits (a fork's) may be on no remote:
+    // once that PR merged they are not the reviewer's work to keep.
+    let merged_review = task.is_some_and(|t| t.kind == TaskKind::Review)
+        && cached_pr.is_some_and(|p| p.state == ItemState::Merged);
+    if gs.has_remotes && gs.unpushed > 0 && !gs.merged_into_default && !merged_review {
         return (None, Some(format!("{} unpushed commit(s)", gs.unpushed)));
     }
     if !gs.has_remotes && !gs.merged_into_default {

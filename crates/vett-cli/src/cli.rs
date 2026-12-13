@@ -932,6 +932,17 @@ pub enum ReviewCommand {
     },
     /// Start agent reviews of pull requests (each one produces a draft you can edit and post)
     Start(ReviewStartArgs),
+    /// Check out a pull request's head in a new worktree to review it by hand: a `review`
+    /// task tracking the PR, settled when it merges and removed by `vett worktree prune`
+    /// (or `vett task abandon --remove-worktree`)
+    Checkout {
+        /// `N` (in --project, or the project of the current directory) or `owner/repo#N`
+        #[arg(value_name = "PR")]
+        pr: String,
+        /// Project (name, id, root path or owner/repo); default: the current directory's project
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// List reviews, newest first
     List {
         /// Only these states, comma-separated: queued, running, drafted, posted, failed, cancelled

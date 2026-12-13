@@ -30,7 +30,8 @@ pub struct NewTask {
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
     /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
-    /// seeds `base` when `base` is `None`.
+    /// seeds `base` when `base` is `None`. A `review` task records it as its pull request
+    /// (a checkout for reviewing it), so it settles and is cleaned up with that PR.
     pub pr: Option<u64>,
 }
 
@@ -215,7 +216,7 @@ impl TaskService {
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: None,
+            pr_number: new.pr.filter(|_| new.kind == TaskKind::Review),
             issue: new.issue,
             priority: new.priority,
             created_at: now,
