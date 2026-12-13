@@ -19,6 +19,18 @@ pub struct Dashboard {
     /// Screens opened over the home tabs; the last one is shown.
     stack: Vec<Screen>,
     connection: Connection,
+    /// Failed connection attempts since the last success.
+    failures: u32,
+}
+
+/// Wait before reconnect attempt `n` (0-based): 1s, 2s, 4s, ... capped at 30s.
+#[must_use]
+pub fn reconnect_delay_ms(failures: u32) -> u64 {
+    const MAX_MS: u64 = 30_000;
+    1_000u64
+        .checked_shl(failures.min(15))
+        .unwrap_or(MAX_MS)
+        .min(MAX_MS)
 }
 
 /// The two lists on the home screen.
@@ -49,6 +61,8 @@ pub enum Connection {
 /// An input to the dashboard: a daemon reply, an event, or a tap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
+    /// A connection attempt started.
+    Connecting,
     Connected,
     Disconnected(String),
     Projects(Vec<ProjectDto>),
@@ -72,6 +86,10 @@ pub enum Effect {
     },
     FetchPrs {
         repo: String,
+    },
+    /// Drop the current connection and open a new one after `delay_ms`.
+    Reconnect {
+        delay_ms: u64,
     },
     /// Back on the home screen: leave the app (Android finishes the activity).
     Exit,
@@ -155,13 +173,25 @@ impl Dashboard {
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
+            Msg::Connecting => {
+                self.connection = Connection::Connecting;
+                Vec::new()
+            }
             Msg::Connected => {
                 self.connection = Connection::Connected;
+                self.failures = 0;
                 vec![Effect::FetchProjects]
             }
             Msg::Disconnected(why) => {
+                // Several requests failing together are one outage: one reconnect.
+                let already = matches!(self.connection, Connection::Offline(_));
                 self.connection = Connection::Offline(why);
-                Vec::new()
+                if already {
+                    return Vec::new();
+                }
+                let delay_ms = reconnect_delay_ms(self.failures);
+                self.failures = self.failures.saturating_add(1);
+                vec![Effect::Reconnect { delay_ms }]
             }
             Msg::Projects(projects) => {
                 self.projects = projects;
@@ -201,7 +231,9 @@ impl Dashboard {
             }
             Msg::Refresh => match self.connection {
                 Connection::Connected => self.fetch_project(),
-                _ => Vec::new(),
+                // Pull to refresh while offline: try again now.
+                Connection::Offline(_) => vec![Effect::Reconnect { delay_ms: 0 }],
+                Connection::Connecting => Vec::new(),
             },
             Msg::SelectProject(id) => {
                 if !self.projects.iter().any(|p| p.id == id)
@@ -318,6 +350,37 @@ mod tests {
         ]));
         let names: Vec<&str> = d.tasks().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["urgent", "new-normal", "old-normal", "weird"]);
+    }
+
+    #[test]
+    fn reconnect_backs_off_and_resets_on_success() {
+        let mut d = Dashboard::default();
+        let delay = |fx: Vec<Effect>| match fx.as_slice() {
+            [Effect::Reconnect { delay_ms }] => *delay_ms,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(delay(d.update(Msg::Disconnected("x".into()))), 1_000);
+        // A second failure in the same outage does not schedule another attempt.
+        assert_eq!(d.update(Msg::Disconnected("y".into())), []);
+        d.update(Msg::Connecting);
+        assert_eq!(delay(d.update(Msg::Disconnected("x".into()))), 2_000);
+        d.update(Msg::Connected);
+        assert_eq!(delay(d.update(Msg::Disconnected("x".into()))), 1_000);
+    }
+
+    #[test]
+    fn reconnect_delay_is_capped() {
+        assert_eq!(reconnect_delay_ms(0), 1_000);
+        assert_eq!(reconnect_delay_ms(4), 16_000);
+        assert_eq!(reconnect_delay_ms(5), 30_000);
+        assert_eq!(reconnect_delay_ms(u32::MAX), 30_000);
+    }
+
+    #[test]
+    fn refresh_while_offline_reconnects_now() {
+        let mut d = Dashboard::default();
+        d.update(Msg::Disconnected("x".into()));
+        assert_eq!(d.update(Msg::Refresh), [Effect::Reconnect { delay_ms: 0 }]);
     }
 
     #[test]

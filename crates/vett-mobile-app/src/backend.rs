@@ -29,6 +29,7 @@ impl Backend {
                 Effect::FetchProjects => Some(Msg::Projects(demo::projects())),
                 Effect::FetchTasks { .. } => Some(Msg::Tasks(demo::tasks())),
                 Effect::FetchPrs { .. } => Some(Msg::Prs(demo::prs())),
+                Effect::Reconnect { .. } => Some(Msg::Connected),
                 Effect::Exit => None,
             },
             Self::Daemon(daemon) => {
@@ -57,6 +58,8 @@ impl Backend {
 pub struct Daemon {
     client: Client,
     rt: tokio::runtime::Runtime,
+    /// The task holding the event stream; replaced on reconnect.
+    watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     wake: egui::Context,
@@ -75,17 +78,21 @@ impl Daemon {
         let daemon = Self {
             client,
             rt,
+            watcher: std::sync::Mutex::new(None),
             tx,
             rx,
             wake,
         };
-        daemon.watch();
+        daemon.watch(0);
         Ok(daemon)
     }
 
-    fn watch(&self) {
+    /// Replaces the event-stream task with one that connects after `delay_ms`.
+    fn watch(&self, delay_ms: u64) {
         let (c, tx, wake) = self.parts();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            send(&tx, &wake, Msg::Connecting);
             let mut events = match c.events(Since::Now).await {
                 Ok(events) => events,
                 Err(e) => return send(&tx, &wake, Msg::Disconnected(e.to_string())),
@@ -103,9 +110,19 @@ impl Daemon {
                 Msg::Disconnected("the daemon closed the event stream".into()),
             );
         });
+        let mut watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = watcher.replace(task) {
+            old.abort();
+        }
     }
 
     fn run(&self, effect: Effect) {
+        if let Effect::Reconnect { delay_ms } = effect {
+            return self.watch(delay_ms);
+        }
         let (c, tx, wake) = self.parts();
         self.rt.spawn(async move {
             let reply = match effect {
@@ -130,7 +147,7 @@ impl Daemon {
                     })
                     .await
                     .map(|list| Msg::Prs(list.items)),
-                Effect::Exit => return,
+                Effect::Reconnect { .. } | Effect::Exit => return,
             };
             send(
                 &tx,
@@ -211,7 +228,7 @@ mod tests {
         let daemon = Daemon::start(Client::new(socket), egui::Context::default()).unwrap();
 
         let got = collect(&daemon, |m| m.contains(&Msg::Refresh));
-        assert_eq!(got.first(), Some(&Msg::Connected), "{got:?}");
+        assert_eq!(got[..2], [Msg::Connecting, Msg::Connected], "{got:?}");
         assert!(got.contains(&Msg::Refresh), "{got:?}");
 
         daemon.run(Effect::FetchProjects);
@@ -224,7 +241,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(dir.path().join("none.sock"));
         let daemon = Daemon::start(client, egui::Context::default()).unwrap();
-        let got = collect(&daemon, |m| !m.is_empty());
-        assert!(matches!(got.first(), Some(Msg::Disconnected(_))), "{got:?}");
+        let got = collect(&daemon, |m| m.len() >= 2);
+        assert!(
+            matches!(got[..], [Msg::Connecting, Msg::Disconnected(_)]),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_finds_a_daemon_that_came_up_later() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("d.sock");
+        let daemon = Daemon::start(Client::new(&socket), egui::Context::default()).unwrap();
+        let got = collect(&daemon, |m| {
+            m.iter().any(|m| matches!(m, Msg::Disconnected(_)))
+        });
+        assert!(
+            got.iter().any(|m| matches!(m, Msg::Disconnected(_))),
+            "{got:?}"
+        );
+
+        let server = tokio::runtime::Runtime::new().unwrap();
+        let listener = server
+            .block_on(async { tokio::net::UnixListener::bind(&socket) })
+            .unwrap();
+        let app = Router::new().route(
+            routes::EVENTS,
+            get(|| async { ([("content-type", "text/event-stream")], EVENT) }),
+        );
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        daemon.run(Effect::Reconnect { delay_ms: 10 });
+        let got = collect(&daemon, |m| m.contains(&Msg::Connected));
+        assert!(got.contains(&Msg::Connected), "{got:?}");
     }
 }

@@ -74,8 +74,9 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
 - [x] App data sources: `--demo` canned data, or the local daemon over the
       socket via `vett-client` (preview default; never autostarts). Daemon
       events trigger a refresh. Tested against a fake daemon.
-- [ ] Reconnect with backoff after `Disconnected` (today: stays offline
-      until restart).
+- [x] Reconnect with backoff (1s doubling to 30s, reset on success; pull to
+      refresh while offline retries now). One outage = one retry, however
+      many requests failed.
 - [x] Remote-access spec: `docs/superpowers/specs/2026-12-13-vett-remote-pairing-design.md`.
 - [ ] Run on a device/emulator: none on this machine yet (no system image).
       To try: `packaging/android/build-apk.sh && adb install -r target/android/vett-mobile-debug.apk`.
