@@ -53,7 +53,7 @@ pub struct Session {
     pub title: String,
     pub cwd: String,
     parser: Arc<Mutex<Parser>>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     exited: Arc<AtomicBool>,
@@ -133,7 +133,8 @@ impl Session {
             .with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(pair.master.take_writer()?));
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz(rows),
             nz(cols),
@@ -143,17 +144,27 @@ impl Session {
         let exited = Arc::new(AtomicBool::new(false));
         let changed = Arc::new(AtomicBool::new(true));
         let (p, done, dirty) = (parser.clone(), exited.clone(), changed.clone());
+        let answer = writer.clone();
         std::thread::Builder::new()
             .name("vett-gui-pty".into())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut pending = Vec::new();
                 while let Ok(n) = reader.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    p.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .process(&buf[..n]);
+                    let cursor = {
+                        let mut parser = p.lock().unwrap_or_else(PoisonError::into_inner);
+                        parser.process(&buf[..n]);
+                        parser.screen().cursor_position()
+                    };
+                    let reply = replies(&mut pending, &buf[..n], cursor);
+                    if !reply.is_empty() {
+                        let mut w = answer.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = w.write_all(&reply);
+                        let _ = w.flush();
+                    }
                     dirty.store(true, Ordering::Relaxed);
                     wake.request_repaint();
                 }
@@ -211,8 +222,9 @@ impl Session {
     pub fn write(&mut self, bytes: &[u8]) {
         self.scroll = 0;
         self.sel = None;
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = w.write_all(bytes);
+        let _ = w.flush();
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -480,9 +492,111 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// Answers to the queries a program sends its terminal (shells such as fish wait for the
+/// device attributes reply): primary and secondary device attributes, status and cursor
+/// position reports, `XTVERSION`, mode queries (`DECRQM`, as unknown) and the foreground and
+/// background colours. `pending` keeps a sequence split across reads; `cursor` is
+/// (row, col), 0-based, after `chunk`.
+pub fn replies(pending: &mut Vec<u8>, chunk: &[u8], cursor: (u16, u16)) -> Vec<u8> {
+    let mut data = std::mem::take(pending);
+    data.extend_from_slice(chunk);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match data.get(i + 1) {
+            None => {
+                *pending = data[i..].to_vec();
+                break;
+            }
+            Some(b'[') => {
+                let Some(end) = data[i + 2..].iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                    if data.len() - i < 64 {
+                        *pending = data[i..].to_vec();
+                    }
+                    break;
+                };
+                let params = &data[i + 2..i + 2 + end];
+                let fin = data[i + 2 + end];
+                csi_reply(params, fin, cursor, &mut out);
+                i += 3 + end;
+            }
+            Some(b']') => {
+                let body = &data[i + 2..];
+                let bel = body.iter().position(|b| *b == 0x07);
+                let st = body.windows(2).position(|w| w == b"\x1b\\");
+                let end = match (bel, st) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let Some(end) = end else {
+                    if body.len() < 64 {
+                        *pending = data[i..].to_vec();
+                    }
+                    break;
+                };
+                osc_reply(&body[..end], &mut out);
+                i += 2 + end + 1;
+            }
+            Some(_) => i += 2,
+        }
+    }
+    out
+}
+
+fn csi_reply(params: &[u8], fin: u8, (row, col): (u16, u16), out: &mut Vec<u8>) {
+    match (params, fin) {
+        (b"" | b"0", b'c') => out.extend_from_slice(b"\x1b[?62;22c"),
+        (b">" | b">0", b'c') => out.extend_from_slice(b"\x1b[>1;10;0c"),
+        (b"5", b'n') => out.extend_from_slice(b"\x1b[0n"),
+        (b"6", b'n') => out.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes()),
+        (b">" | b">0", b'q') => out.extend_from_slice(b"\x1bP>|vett-gui\x1b\\"),
+        (p, b'p') if p.starts_with(b"?") && p.ends_with(b"$") => {
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(&p[..p.len() - 1]);
+            out.extend_from_slice(b";0$y");
+        }
+        _ => {}
+    }
+}
+
+fn osc_reply(body: &[u8], out: &mut Vec<u8>) {
+    let colour = |c: egui::Color32| {
+        format!(
+            "rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}",
+            c.r(),
+            c.g(),
+            c.b()
+        )
+    };
+    let answer = match body {
+        b"10;?" => Some(("10", colour(crate::theme::TEXT))),
+        b"11;?" => Some(("11", colour(crate::theme::BG0))),
+        _ => None,
+    };
+    if let Some((n, c)) = answer {
+        out.extend_from_slice(format!("\x1b]{n};{c}\x1b\\").as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_terminal_queries_even_when_split() {
+        let mut p = Vec::new();
+        assert_eq!(replies(&mut p, b"hi\x1b[c", (0, 0)), b"\x1b[?62;22c");
+        assert_eq!(replies(&mut p, b"\x1b[6n", (2, 4)), b"\x1b[3;5R");
+        assert_eq!(replies(&mut p, b"x\x1b[", (0, 0)), b"");
+        assert_eq!(replies(&mut p, b">0q", (0, 0)), b"\x1bP>|vett-gui\x1b\\");
+        assert_eq!(replies(&mut p, b"\x1b[?2026$p", (0, 0)), b"\x1b[?2026;0$y");
+        assert!(replies(&mut p, b"\x1b]11;?\x07", (0, 0)).starts_with(b"\x1b]11;rgb:"));
+        assert_eq!(replies(&mut p, b"\x1b[31mred\x1b[0m", (0, 0)), b"");
+    }
 
     #[test]
     fn keys_become_terminal_bytes() {
