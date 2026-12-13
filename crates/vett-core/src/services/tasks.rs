@@ -75,6 +75,9 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// Makes a future that finishes after a pause.
+pub type MergeableWait = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct TaskService {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) tasks: Arc<dyn TaskStore>,
@@ -84,7 +87,10 @@ pub struct TaskService {
     ids: Arc<dyn IdGen>,
     pub(crate) events: Arc<EventLog>,
     worktree_root: PathBuf,
-    settings: Option<Arc<SettingsService>>,
+    pub(crate) settings: Option<Arc<SettingsService>>,
+    /// What `merge_pr` waits on between asks while GitHub works out mergeability after a
+    /// retarget; `None` asks again at once.
+    pub(crate) mergeable_wait: Option<MergeableWait>,
     processes: Option<Arc<dyn Processes>>,
     /// Serializes create/abandon/settle so two requests cannot race for one task.
     pub(crate) write_lock: Arc<futures::lock::Mutex<()>>,
@@ -112,6 +118,7 @@ impl TaskService {
             events,
             worktree_root,
             settings: None,
+            mergeable_wait: None,
             processes: None,
             write_lock: Arc::new(futures::lock::Mutex::new(())),
         }
@@ -121,6 +128,14 @@ impl TaskService {
     #[must_use]
     pub fn write_lock(&self) -> Arc<futures::lock::Mutex<()>> {
         Arc::clone(&self.write_lock)
+    }
+
+    /// The wait between mergeability asks after a retarget (the daemon sleeps; core has no
+    /// runtime of its own).
+    #[must_use]
+    pub fn with_mergeable_wait(mut self, wait: MergeableWait) -> Self {
+        self.mergeable_wait = Some(wait);
+        self
     }
 
     #[must_use]

@@ -1223,9 +1223,18 @@ pub struct PrMergeArgs {
     /// Rebase and merge
     #[arg(long, group = "method")]
     pub rebase: bool,
-    /// Merge although it is a draft, conflicts, or has failing or pending checks
+    /// Merge although a check is blocked (draft, conflicts, failing or pending checks,
+    /// reviews, unresolved threads, an unmerged stack base, an issue with open blockers);
+    /// recorded on the merge event
     #[arg(long)]
     pub force: bool,
+    /// Only check the pull request and the issues it closes, and report; merge nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also merge the open pull requests below it in its stack, bottom-up, retargeting each
+    /// onto the branch the one below merged into
+    #[arg(long)]
+    pub stack: bool,
     /// Then remove the task's worktree without asking
     #[arg(long, conflicts_with = "keep_worktree")]
     pub remove_worktree: bool,
@@ -1505,6 +1514,22 @@ mod link_tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["vett", "pr", "merge"]).is_err());
+
+        let Command::Pr {
+            command: PrCommand::Merge(a),
+        } = parse(&[
+            "vett",
+            "pr",
+            "merge",
+            "7",
+            "--dry-run",
+            "--stack",
+            "--force",
+        ])
+        else {
+            panic!("not pr merge");
+        };
+        assert!(a.dry_run && a.stack && a.force);
     }
 }
 

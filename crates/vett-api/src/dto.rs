@@ -1845,13 +1845,58 @@ pub struct MergePrReq {
     /// `merge`, `squash` or `rebase`; absent: the first the repository allows, in that order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// Merge although it is a draft, conflicts, or has failing or pending checks.
+    /// Merge although some check is `blocked`.
     #[serde(default)]
     pub force: bool,
+    /// Only check and report; merge nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also merge the pull requests below it in its stack, bottom-up.
+    #[serde(default)]
+    pub stack: bool,
+}
+
+/// One check `vett pr merge` ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeCheckDto {
+    /// The pull request it is about.
+    pub pr: u64,
+    pub name: String,
+    /// `ok`, `warn` or `blocked`.
+    pub status: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// A pull request below the one asked for, merged first (`--stack`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackMergeDto {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub head_ref: String,
+    /// The branch it was retargeted onto first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retargeted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    #[serde(default)]
+    pub settled: bool,
+}
+
+/// An issue no longer blocked once the merged pull requests' issues close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnblockedIssueDto {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
 }
 
 /// Answer of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Flat wire flags.
 pub struct MergedPrDto {
     pub repo: String,
     pub number: u64,
@@ -1867,6 +1912,23 @@ pub struct MergedPrDto {
     /// The task moved to `done` just now.
     #[serde(default)]
     pub settled: bool,
+    /// Every check, bottom of the stack first.
+    #[serde(default)]
+    pub checks: Vec<MergeCheckDto>,
+    /// Pull requests below it merged first, bottom-up.
+    #[serde(default)]
+    pub stack: Vec<StackMergeDto>,
+    /// The branch it was retargeted onto before merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retargeted: Option<String>,
+    #[serde(default)]
+    pub unblocked: Vec<UnblockedIssueDto>,
+    /// Merged although some check was `blocked`.
+    #[serde(default)]
+    pub forced: bool,
+    /// Nothing was merged: only checked.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
