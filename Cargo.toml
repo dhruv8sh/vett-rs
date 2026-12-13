@@ -13,6 +13,7 @@ members = [
   "crates/vett-core",
   "crates/vett-daemon",
   "crates/vett-launch",
+  "crates/vett-mobile",
   "crates/vett-paths",
   "crates/vett-proc",
   "crates/vett-testkit",
