@@ -16,6 +16,7 @@ use crate::input;
 use crate::palette::{self, Action};
 use crate::term::Session;
 use crate::theme;
+use crate::views;
 
 const TOAST_FOR: Duration = Duration::from_secs(4);
 
@@ -54,6 +55,8 @@ pub struct App {
     focus: Focus,
     canvas: Canvas,
     sidebar: bool,
+    /// Show the TUI's own drawing instead of the native views.
+    classic: bool,
     palette: Palette,
     toasts: Vec<Toast>,
     /// When the app's last status message was set, so each shows as one toast.
@@ -69,6 +72,7 @@ impl App {
             focus: Focus::App,
             canvas: Canvas::new(),
             sidebar: true,
+            classic: false,
             palette: Palette::default(),
             toasts: Vec::new(),
             seen_status: None,
@@ -159,6 +163,9 @@ impl App {
             }
             return;
         }
+        if ctx.egui_wants_keyboard_input() && self.engine.app.modal.is_none() {
+            return;
+        }
         for ev in ctx.input(|i| i.events.clone()) {
             match ev {
                 egui::Event::Text(s) => {
@@ -183,6 +190,32 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// A TUI dialog (forms, confirmations, pickers) in a native window, drawn by the TUI
+    /// until each form has native fields.
+    fn modal(&mut self, ctx: &egui::Context) {
+        if self.engine.app.modal.is_none() || self.classic || !views::native(self.engine.app.view) {
+            return;
+        }
+        let size = ctx.content_rect().size() * egui::vec2(0.86, 0.82);
+        let r = egui::Modal::new(egui::Id::unique("tui-modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG1)
+                    .stroke(egui::Stroke::new(1.0, theme::LINE_HI))
+                    .corner_radius(egui::CornerRadius::same(theme::R_CARD))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                let skip = 1 + u16::from(self.engine.app.is_focused());
+                self.canvas.show(ui, &mut self.engine, skip);
+            });
+        if r.should_close() {
+            self.engine.press_code(crossterm::event::KeyCode::Esc);
         }
     }
 
@@ -693,6 +726,24 @@ impl App {
                 if chip.clicked() {
                     open_palette = true;
                 }
+                if views::native(self.engine.app.view) {
+                    ui.add_space(6.0);
+                    let label = if self.classic {
+                        "▦ Native view"
+                    } else {
+                        "▤ Classic view"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).color(theme::TEXT3).small())
+                                .frame(false),
+                        )
+                        .on_hover_text("Switch between native components and the TUI's own drawing")
+                        .clicked()
+                    {
+                        self.classic = !self.classic;
+                    }
+                }
             });
         });
         if open_palette {
@@ -1011,15 +1062,20 @@ impl eframe::App for App {
                     self.dock_body(ui);
                     return;
                 }
-                // The TUI's tab row and focus bar are drawn natively.
-                let skip = 1 + u16::from(self.engine.app.is_focused());
                 let before = ui.input(|i| i.pointer.any_pressed());
                 let hovered = ui.rect_contains_pointer(ui.max_rect());
-                self.canvas.show(ui, &mut self.engine, skip);
+                if self.classic || !views::native(self.engine.app.view) {
+                    // The TUI's tab row and focus bar are drawn natively.
+                    let skip = 1 + u16::from(self.engine.app.is_focused());
+                    self.canvas.show(ui, &mut self.engine, skip);
+                } else {
+                    views::show(ui, &mut self.engine);
+                }
                 if before && hovered {
                     self.focus = Focus::App;
                 }
             });
+        self.modal(&ctx);
         self.palette(&ctx);
         self.toasts(&ctx);
     }

@@ -6,8 +6,11 @@ mod cells;
 mod engine;
 mod input;
 mod palette;
+mod query;
 mod term;
 mod theme;
+mod views;
+mod widgets;
 
 use std::path::PathBuf;
 use std::time::Duration;

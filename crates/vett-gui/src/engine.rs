@@ -32,6 +32,8 @@ pub struct Engine {
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
     /// The app's state changed in a way that shows: its frame must be drawn again.
     pub dirty: bool,
+    /// Each list's GitHub-style query text, by list id.
+    pub queries: std::collections::HashMap<&'static str, String>,
 }
 
 impl Engine {
@@ -74,6 +76,7 @@ impl Engine {
             last_tick: Instant::now(),
             sessions,
             dirty: true,
+            queries: std::collections::HashMap::new(),
         };
         let effects = engine.app.init();
         engine.run(effects);
@@ -86,6 +89,23 @@ impl Engine {
         let (effects, redraw) = step(&mut self.app, msg);
         self.dirty |= redraw;
         self.run(effects);
+    }
+
+    /// Presses `c` in the app, as the TUI's keyboard would.
+    pub fn press(&mut self, c: char) {
+        self.press_code(crossterm::event::KeyCode::Char(c));
+    }
+
+    pub fn press_code(&mut self, code: crossterm::event::KeyCode) {
+        self.send(Msg::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        )));
+    }
+
+    /// Runs `effect` as if the app had asked for it.
+    pub fn effect(&mut self, effect: Effect) {
+        self.run(vec![effect]);
     }
 
     /// Delivers pending answers and a tick when one is due. Returns when the next tick is.

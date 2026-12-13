@@ -81,8 +81,17 @@ most-used TUI views first.
   collapsible sidebar (Ctrl+B) with daemon stats, command palette
   (Ctrl+Shift+P / Ctrl+K), toasts from the app's status messages, shadowed
   popups.
-- [ ] Native egui drawing per view (reading `App` state), most used first;
-  the canvas stays as the fallback for views not yet ported and for dialogs.
+- [x] Native component views for Dashboard, Reviews, PRs, Builds, Tasks,
+  Milestones and Worktrees: tables (`egui_extras`), an inspector with action
+  buttons, stat tiles, progress bars, log panes. Rows come from the TUI's
+  own lists; a click moves the TUI cursor; buttons press the TUI's keys or
+  run its effects. A "Classic view" toggle shows the TUI drawing.
+- [x] GitHub-style filters on every list: a query field (`is:open
+  label:bug -author:bot no:label sort:updated-asc "quoted words"`) plus
+  dropdowns per qualifier, listing the values present with counts, and a
+  sort menu; ticking edits the query text.
+- [ ] Native dialogs: TUI modals (forms, confirms, pickers) currently show
+  the TUI drawing inside a native modal window. Settings stays classic.
 - [x] TUI boxes painted as rounded cards with a header strip (accent when
   the pane has focus).
 - [x] Terminal dock: launched agent sessions and "open shell" run in the
