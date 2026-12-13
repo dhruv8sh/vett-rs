@@ -2,9 +2,11 @@
 
 mod app;
 mod canvas;
+mod cells;
 mod engine;
 mod input;
 mod palette;
+mod term;
 mod theme;
 
 use std::path::PathBuf;
@@ -48,7 +50,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             let engine = engine::Engine::start(cc.egui_ctx.clone())?;
-            Ok(Box::new(app::App::new(engine)))
+            Ok(Box::new(app::App::new(engine, cc.egui_ctx.clone())))
         }),
     )
 }

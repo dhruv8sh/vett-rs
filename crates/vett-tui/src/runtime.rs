@@ -44,6 +44,27 @@ pub struct Options {
     pub codex: Option<PathBuf>,
     /// Where launcher scripts go (for terminals that take no working directory).
     pub launchers: PathBuf,
+    /// Runs sessions in the host's own terminal instead of a terminal window (`vett-gui`);
+    /// `None`: the TUI's behaviour, a new terminal window per session.
+    pub embed: Option<Embed>,
+}
+
+/// A command for the host's own terminal: a launched agent session or a shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Embedded {
+    pub title: String,
+    pub cwd: PathBuf,
+    pub argv: Vec<std::ffi::OsString>,
+}
+
+/// Where [`Options::embed`] sends sessions.
+#[derive(Clone)]
+pub struct Embed(pub Arc<dyn Fn(Embedded) + Send + Sync>);
+
+impl std::fmt::Debug for Embed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Embed(..)")
+    }
 }
 
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
@@ -692,13 +713,24 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
         what: format!("cannot open a terminal in {path}"),
         error,
     };
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    if let Some(embed) = &options.embed {
+        (embed.0)(Embedded {
+            title: dir_name(&path),
+            cwd: PathBuf::from(&path),
+            argv: vec![shell.into_os_string()],
+        });
+        return Msg::Done(Done::ShellOpened {
+            terminal: "vett".to_string(),
+            path,
+        });
+    }
     let terminal = match choose_terminal(client, options, &project).await {
         Ok(t) => t,
         Err(e) => return failed(e),
     };
-    let shell = std::env::var_os("SHELL")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
     let plan = vett_launch::shell_plan(Path::new(&path), &dir_name(&path), &shell, &terminal);
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(spawn_failed(&terminal, &e));
@@ -770,6 +802,18 @@ async fn launch_env(
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // Embedded sessions never open a terminal window: any terminal will do for planning.
+    let (terminal, terminal_error) = if options.embed.is_some() {
+        (
+            Some(terminal.unwrap_or(vett_launch::terminal::Terminal {
+                kind: vett_launch::terminal::Kind::Kitty,
+                program: PathBuf::from("vett-gui"),
+            })),
+            None,
+        )
+    } else {
+        (terminal, terminal_error)
+    };
     vett_launch::launcher::LaunchEnv {
         terminal,
         terminal_error,
@@ -809,9 +853,26 @@ fn launch_error_body(err: &vett_launch::launcher::LaunchError) -> ErrorBody {
 
 /// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
 async fn execute_prepared(
-    prepared: vett_launch::launcher::PreparedLaunch,
+    mut prepared: vett_launch::launcher::PreparedLaunch,
     dir: PathBuf,
+    embed: Option<&Embed>,
 ) -> Result<vett_launch::launcher::LaunchOutcome, ErrorBody> {
+    if let Some(embed) = embed {
+        // Terminal windows become sessions in the host; the other steps run as usual.
+        let title = prepared.target.clone();
+        prepared.steps.retain(|step| match step {
+            vett_launch::launcher::LaunchStep::SpawnTerminal(plan) => {
+                (embed.0)(Embedded {
+                    title: title.clone(),
+                    cwd: plan.cwd.clone(),
+                    argv: plan.claude.clone(),
+                });
+                false
+            }
+            _ => true,
+        });
+        prepared.target = "vett".to_string();
+    }
     tokio::task::spawn_blocking(move || prepared.execute(&dir))
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
@@ -858,7 +919,7 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
+    let outcome = match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
         Ok(o) => o,
         Err(e) => return failed(e),
     };
@@ -921,7 +982,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
+    let outcome = match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
         Ok(o) => o,
         Err(e) => return failed(e),
     };

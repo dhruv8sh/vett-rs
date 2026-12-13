@@ -14,6 +14,7 @@ use crate::canvas::Canvas;
 use crate::engine::Engine;
 use crate::input;
 use crate::palette::{self, Action};
+use crate::term::Session;
 use crate::theme;
 
 const TOAST_FOR: Duration = Duration::from_secs(4);
@@ -31,25 +32,47 @@ struct Palette {
     cursor: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    App,
+    Term,
+}
+
+/// The terminal dock: sessions launched from the app, and shells.
+#[derive(Default)]
+struct Dock {
+    sessions: Vec<Session>,
+    active: usize,
+    open: bool,
+    maximized: bool,
+    wheel: f32,
+}
+
 pub struct App {
     engine: Engine,
+    dock: Dock,
+    focus: Focus,
     canvas: Canvas,
     sidebar: bool,
     palette: Palette,
     toasts: Vec<Toast>,
     /// When the app's last status message was set, so each shows as one toast.
     seen_status: Option<Instant>,
+    wake: egui::Context,
 }
 
 impl App {
-    pub fn new(engine: Engine) -> Self {
+    pub fn new(engine: Engine, wake: egui::Context) -> Self {
         Self {
             engine,
+            dock: Dock::default(),
+            focus: Focus::App,
             canvas: Canvas::new(),
             sidebar: true,
             palette: Palette::default(),
             toasts: Vec::new(),
             seen_status: None,
+            wake,
         }
     }
 
@@ -63,6 +86,8 @@ impl App {
             }
             Action::Key(k) => self.engine.send(Msg::Key(k)),
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
+            Action::ToggleTerminal => self.toggle_terminal(),
+            Action::NewShell => self.new_shell(),
         }
     }
 
@@ -79,10 +104,34 @@ impl App {
                 ..Palette::default()
             };
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick)) {
+            self.toggle_terminal();
+        }
+        if self.focus == Focus::App && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B))
+        {
             self.sidebar = !self.sidebar;
         }
         if self.palette.open {
+            return;
+        }
+        if self.focus == Focus::Term && self.dock.open {
+            if let Some(s) = self.dock.sessions.get_mut(self.dock.active) {
+                for ev in ctx.input(|i| i.events.clone()) {
+                    match ev {
+                        egui::Event::Text(t) => s.write(t.as_bytes()),
+                        egui::Event::Paste(t) => s.paste(&t),
+                        // Ctrl+C reaches egui as Copy: in a terminal it interrupts.
+                        egui::Event::Copy => s.write(&[3]),
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => s.key(key, modifiers),
+                        _ => {}
+                    }
+                }
+            }
             return;
         }
         for ev in ctx.input(|i| i.events.clone()) {
@@ -109,6 +158,227 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn toggle_terminal(&mut self) {
+        if self.dock.open && self.focus == Focus::Term {
+            self.dock.open = false;
+            self.focus = Focus::App;
+        } else {
+            self.dock.open = true;
+            if self.dock.sessions.is_empty() {
+                self.new_shell();
+            }
+            self.focus = Focus::Term;
+        }
+    }
+
+    fn new_shell(&mut self) {
+        let shell = std::env::var_os("SHELL")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let cwd = std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
+        self.open_session(&vett_tui::Embedded {
+            title: "shell".into(),
+            cwd,
+            argv: vec![shell],
+        });
+    }
+
+    fn open_session(&mut self, e: &vett_tui::Embedded) {
+        match Session::spawn(e, (24, 100), self.wake.clone()) {
+            Ok(s) => {
+                self.dock.sessions.push(s);
+                self.dock.active = self.dock.sessions.len() - 1;
+                self.dock.open = true;
+                self.focus = Focus::Term;
+            }
+            Err(err) => self.toasts.push(Toast {
+                text: format!("cannot open a terminal: {err:#}"),
+                error: true,
+                at: Instant::now(),
+            }),
+        }
+    }
+
+    /// Opens sessions the app launched.
+    fn collect_sessions(&mut self) {
+        while let Ok(e) = self.engine.sessions.try_recv() {
+            self.open_session(&e);
+        }
+    }
+
+    fn dock_tabs(&mut self, ui: &mut egui::Ui) {
+        let mut close = None;
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            theme::section(ui, "TERMINAL");
+            ui.add_space(8.0);
+            for (i, s) in self.dock.sessions.iter().enumerate() {
+                let on = i == self.dock.active;
+                let fill = if on { theme::BG2 } else { Color32::TRANSPARENT };
+                let resp = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if on {
+                            theme::LINE
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(theme::R_WIDGET))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let c = if s.exited() {
+                                theme::TEXT3
+                            } else {
+                                theme::GREEN
+                            };
+                            let (r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.0, c);
+                            ui.label(
+                                RichText::new(&s.title)
+                                    .color(if on { theme::TEXT } else { theme::TEXT2 })
+                                    .small(),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").color(theme::TEXT3))
+                                        .frame(false)
+                                        .small(),
+                                )
+                                .clicked()
+                            {
+                                close = Some(i);
+                            }
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_text(&s.cwd);
+                if resp.clicked() {
+                    pick = Some(i);
+                }
+            }
+            let tool = |ui: &mut egui::Ui, t: &str, tip: &str| {
+                ui.add(egui::Button::new(RichText::new(t).color(theme::TEXT2)).frame(false))
+                    .on_hover_text(tip)
+                    .clicked()
+            };
+            if tool(ui, "＋", "New shell") {
+                self.new_shell();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tool(ui, "▾", "Hide  ·  Ctrl+`") {
+                    self.dock.open = false;
+                    self.focus = Focus::App;
+                }
+                let max = if self.dock.maximized { "⤡" } else { "⤢" };
+                if tool(ui, max, "Maximise") {
+                    self.dock.maximized = !self.dock.maximized;
+                }
+                if let Some(s) = self.dock.sessions.get(self.dock.active)
+                    && tool(ui, "⧉", "Copy screen")
+                {
+                    ui.ctx().copy_text(s.text());
+                }
+            });
+        });
+        if let Some(i) = pick {
+            self.dock.active = i;
+            self.focus = Focus::Term;
+        }
+        if let Some(i) = close {
+            self.dock.sessions.remove(i);
+            self.dock.active = self
+                .dock
+                .active
+                .min(self.dock.sessions.len().saturating_sub(1));
+            if self.dock.sessions.is_empty() {
+                self.dock.open = false;
+                self.dock.maximized = false;
+                self.focus = Focus::App;
+            }
+        }
+    }
+
+    fn dock_body(&mut self, ui: &mut egui::Ui) {
+        let font = egui::FontId::monospace(crate::canvas::FONT_SIZE);
+        let bold = egui::FontId::new(crate::canvas::FONT_SIZE, theme::mono_bold_family());
+        let (cw, ch) = ui
+            .ctx()
+            .fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
+        let (outer, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let focused = self.focus == Focus::Term;
+        ui.painter()
+            .rect_filled(outer, CornerRadius::same(theme::R_CARD), theme::BG0);
+        ui.painter().rect_stroke(
+            outer,
+            CornerRadius::same(theme::R_CARD),
+            Stroke::new(
+                1.0,
+                if focused {
+                    theme::ACCENT.gamma_multiply(0.6)
+                } else {
+                    theme::LINE
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if resp.clicked() {
+            self.focus = Focus::Term;
+        }
+        let inner = outer.shrink(8.0);
+        let Some(s) = self.dock.sessions.get_mut(self.dock.active) else {
+            return;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (cols, rows) = ((inner.width() / cw) as u16, (inner.height() / ch) as u16);
+        s.resize(rows.max(2), cols.max(10));
+        if resp.hovered() {
+            self.dock.wheel += ui.input(|i| i.smooth_scroll_delta.y);
+            #[allow(clippy::cast_possible_truncation)]
+            let lines = (self.dock.wheel / ch) as isize;
+            if lines != 0 {
+                s.scroll_by(lines);
+                #[allow(clippy::cast_precision_loss)]
+                let used = lines as f32 * ch;
+                self.dock.wheel -= used;
+            }
+        }
+        let (grid, cursor) = s.grid();
+        let cursor = cursor.filter(|_| focused);
+        crate::cells::paint(
+            &ui.painter_at(inner),
+            inner,
+            (cw, ch),
+            &font,
+            &bold,
+            &grid,
+            cursor,
+        );
+        if s.exited() {
+            ui.painter().text(
+                inner.right_bottom() - vec2(4.0, 4.0),
+                Align2::RIGHT_BOTTOM,
+                "process exited",
+                theme::ui_font(11.0),
+                theme::TEXT3,
+            );
+        }
+        if s.scroll > 0 {
+            ui.painter().text(
+                inner.right_top() + vec2(-4.0, 4.0),
+                Align2::RIGHT_TOP,
+                format!("↑ {} lines", s.scroll),
+                theme::ui_font(11.0),
+                theme::YELLOW,
+            );
         }
     }
 
@@ -193,8 +463,29 @@ impl App {
         if let Some(v) = pick {
             self.run(Action::View(v));
         }
+        let mut toggle = false;
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(8.0);
+            let n = self.dock.sessions.len();
+            let term = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if n > 0 {
+                            format!("⌨{n}")
+                        } else {
+                            "⌨".into()
+                        })
+                        .size(15.0)
+                        .color(if self.dock.open {
+                            theme::ACCENT
+                        } else {
+                            theme::TEXT3
+                        }),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Terminal  ·  Ctrl+`");
+            toggle = term.clicked();
             let r = ui
                 .add(
                     egui::Button::new(RichText::new("⌘").size(15.0).color(theme::TEXT3))
@@ -208,6 +499,9 @@ impl App {
                 };
             }
         });
+        if toggle {
+            self.toggle_terminal();
+        }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -521,6 +815,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         let next = self.engine.pump();
         self.collect_toast();
+        self.collect_sessions();
         if self.engine.app.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -542,12 +837,36 @@ impl eframe::App for App {
             .exact_size(44.0)
             .frame(frame(theme::BG0, 16, 0))
             .show(ui, |ui| self.header(ui));
+        let docked = self.dock.open && !self.dock.sessions.is_empty();
+        if docked && !self.dock.maximized {
+            egui::Panel::bottom("terminal")
+                .resizable(true)
+                .default_size(320.0)
+                .size_range(140.0..=900.0)
+                .frame(frame(theme::BG1, 12, 8).stroke(Stroke::new(1.0, theme::LINE)))
+                .show(ui, |ui| {
+                    self.dock_tabs(ui);
+                    ui.add_space(4.0);
+                    self.dock_body(ui);
+                });
+        }
         egui::CentralPanel::default()
             .frame(frame(theme::BG0, 12, 4))
             .show(ui, |ui| {
+                if docked && self.dock.maximized {
+                    self.dock_tabs(ui);
+                    ui.add_space(4.0);
+                    self.dock_body(ui);
+                    return;
+                }
                 // The TUI's tab row and focus bar are drawn natively.
                 let skip = 1 + u16::from(self.engine.app.is_focused());
+                let before = ui.input(|i| i.pointer.any_pressed());
+                let hovered = ui.rect_contains_pointer(ui.max_rect());
                 self.canvas.show(ui, &mut self.engine, skip);
+                if before && hovered {
+                    self.focus = Focus::App;
+                }
             });
         self.palette(&ctx);
         self.toasts(&ctx);

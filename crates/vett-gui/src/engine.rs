@@ -14,7 +14,7 @@ use vett_paths::Paths;
 use vett_tui::app::{App, step};
 use vett_tui::effect::Effect;
 use vett_tui::msg::Msg;
-use vett_tui::runtime::{self, Options};
+use vett_tui::runtime::{self, Embed, Embedded, Options};
 
 /// How often the app gets a tick (it drives refreshes and log polling).
 pub const TICK: Duration = Duration::from_millis(250);
@@ -28,13 +28,21 @@ pub struct Engine {
     tx: UnboundedSender<Msg>,
     rx: UnboundedReceiver<Msg>,
     last_tick: Instant,
+    /// Sessions launched from the app, to open in the window's terminal.
+    pub sessions: std::sync::mpsc::Receiver<Embedded>,
 }
 
 impl Engine {
     pub fn start(wake: egui::Context) -> anyhow::Result<Self> {
         let paths = Paths::resolve().map_err(|e| anyhow::anyhow!("{e}"))?;
         let client = crate::client(&paths);
-        let options = Arc::new(options(&paths));
+        let (session_tx, sessions) = std::sync::mpsc::channel();
+        let session_wake = wake.clone();
+        let embed = Embed(Arc::new(move |e: Embedded| {
+            let _ = session_tx.send(e);
+            session_wake.request_repaint();
+        }));
+        let options = Arc::new(options(&paths, embed));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("vett-gui-io")
@@ -62,6 +70,7 @@ impl Engine {
             tx: inner_tx,
             rx,
             last_tick: Instant::now(),
+            sessions,
         };
         let effects = engine.app.init();
         engine.run(effects);
@@ -133,9 +142,9 @@ impl Engine {
     }
 }
 
-/// The launch settings `vett tui` reads from the config file: `[terminal] command` and
+/// Sessions open in the window (`embed`), with the launch settings `vett tui` reads from the config file: `[terminal] command` and
 /// `[agents] claude` / `codex`. A missing or broken file means the defaults.
-fn options(paths: &Paths) -> Options {
+fn options(paths: &Paths, embed: Embed) -> Options {
     #[derive(serde::Deserialize, Default)]
     struct Config {
         #[serde(default)]
@@ -161,5 +170,6 @@ fn options(paths: &Paths) -> Options {
         claude: config.agents.claude,
         codex: config.agents.codex,
         launchers: paths.data_dir.join("launchers"),
+        embed: Some(embed),
     }
 }

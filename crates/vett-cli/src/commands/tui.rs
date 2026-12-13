@@ -35,6 +35,7 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
         claude: config.agents.claude,
         codex: config.agents.codex,
         launchers: ctx.paths.data_dir.join("launchers"),
+        embed: None,
     };
     vett_tui::run(ctx.plain_client.clone(), options)
         .await

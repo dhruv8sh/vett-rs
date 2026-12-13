@@ -83,5 +83,11 @@ most-used TUI views first.
   popups.
 - [ ] Native egui drawing per view (reading `App` state), most used first;
   the canvas stays as the fallback for views not yet ported and for dialogs.
+- [x] TUI boxes painted as rounded cards with a header strip (accent when
+  the pane has focus).
+- [x] Terminal dock: launched agent sessions and "open shell" run in the
+  window on a pty (`portable-pty` + `vt100`) instead of a terminal window,
+  via `vett_tui::Options::embed` (the TUI passes `None`). Tabs, focus ring,
+  scrollback, copy, maximise, Ctrl+` toggle, new shells.
 - [ ] Terminal-bound effects: `Suspend`/`Edit` run detached, so a
   terminal-only `apps.editor` cannot work from the window yet.

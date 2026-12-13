@@ -10,6 +10,8 @@ pub enum Action {
     /// A key sent to the TUI app, as if pressed.
     Key(KeyEvent),
     ToggleSidebar,
+    ToggleTerminal,
+    NewShell,
 }
 
 pub struct Item {
@@ -49,6 +51,16 @@ pub fn items() -> Vec<Item> {
             label: "Toggle sidebar".into(),
             hint: "Ctrl+B",
             action: Action::ToggleSidebar,
+        },
+        Item {
+            label: "Toggle terminal".into(),
+            hint: "Ctrl+`",
+            action: Action::ToggleTerminal,
+        },
+        Item {
+            label: "New shell in the terminal".into(),
+            hint: "",
+            action: Action::NewShell,
         },
         Item {
             label: "Quit".into(),
