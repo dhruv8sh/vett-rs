@@ -204,3 +204,13 @@ Asked its agent and followed its answer:
   branch, and the engine expects a local socket and terminal sessions.
   Revisit after #158 merges; vett-mobile's view model stays until then.
 - Shared widgets: no vett-egui crate yet; extracting one is the user's call.
+
+## System bars and cutouts (checked on a phone, Android 17)
+
+Android enforces edge to edge, so the app draws under the status bar,
+navigation/gesture bar and cutouts. `Insets` (lib.rs) are read every frame
+from the activity's content rect, on all four sides, and pad the top bar,
+bottom navigation, side margins, bottom sheets and toasts; rotation follows
+without a restart. If nothing is reported, 24 dp top and 16 dp bottom are
+used. The manifest's NoActionBar theme matters: without it the content rect
+also leaves room for a title bar nothing draws (a doubled top gap).

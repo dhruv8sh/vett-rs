@@ -38,6 +38,8 @@ pub struct MobileApp {
     pull: f32,
     /// When the current toast appeared (seconds, egui time).
     toast_at: Option<f64>,
+    /// Where the system bars' sizes come from; none on desktop.
+    insets: Option<Box<dyn Fn() -> Option<crate::Insets>>>,
 }
 
 impl MobileApp {
@@ -48,11 +50,37 @@ impl MobileApp {
             sheet: Sheet::None,
             pull: 0.0,
             toast_at: None,
+            insets: None,
         };
         if matches!(app.backend, Backend::Demo) {
             app.send(Msg::Connected, None);
         }
         app
+    }
+
+    /// Where the system bars' sizes come from (Android); none on desktop.
+    #[must_use]
+    pub fn with_insets(mut self, insets: impl Fn() -> Option<crate::Insets> + 'static) -> Self {
+        self.insets = Some(Box::new(insets));
+        self
+    }
+
+    /// Space the system bars, notches and gesture areas take on each side,
+    /// in points. Read every frame, so rotation and cutouts follow along.
+    fn bars(&self, ctx: &egui::Context) -> egui::Margin {
+        let Some(f) = &self.insets else {
+            return egui::Margin::ZERO; // desktop: no system bars inside the window
+        };
+        // Not reported (yet, or ever on some systems): keep clear of the
+        // usual status and gesture bars rather than draw under them.
+        let px = f().unwrap_or(crate::Insets::FALLBACK_DP.scaled(ctx.pixels_per_point()));
+        let ppp = ctx.pixels_per_point();
+        egui::Margin {
+            left: pad(0, px.left / ppp),
+            right: pad(0, px.right / ppp),
+            top: pad(0, px.top / ppp),
+            bottom: pad(0, px.bottom / ppp),
+        }
     }
 
     pub(crate) fn send(&mut self, msg: Msg, ctx: Option<&egui::Context>) {
@@ -86,8 +114,16 @@ impl eframe::App for MobileApp {
         }
 
         let detail = self.dashboard.screen().is_some();
+        let bars = self.bars(&ctx);
+        // Sheets and toasts are drawn outside the panels; they read it here.
+        ctx.data_mut(|d| d.insert_temp(bars_id(), bars));
         egui::Panel::top("top")
-            .frame(theme::bar_frame())
+            .frame(theme::bar_frame().inner_margin(egui::Margin {
+                left: 16 + bars.left,
+                right: 16 + bars.right,
+                top: 10 + bars.top,
+                bottom: 10,
+            }))
             .show(ui, |ui| {
                 if detail {
                     ui.horizontal(|ui| {
@@ -112,7 +148,12 @@ impl eframe::App for MobileApp {
                     egui::Frame::new()
                         .fill(theme::RAIL)
                         .stroke(egui::Stroke::new(1.0, theme::STROKE))
-                        .inner_margin(egui::Margin::symmetric(6, 6)),
+                        .inner_margin(egui::Margin {
+                            left: 6 + bars.left,
+                            right: 6 + bars.right,
+                            top: 6,
+                            bottom: 6 + bars.bottom,
+                        }),
                 )
                 .show(ui, |ui| self.bottom_nav(ui, &mut msgs));
         }
@@ -120,7 +161,13 @@ impl eframe::App for MobileApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
+                    .inner_margin(egui::Margin {
+                        left: 14 + bars.left,
+                        right: 14 + bars.right,
+                        top: 6,
+                        // On detail screens nothing else sits above the gesture bar.
+                        bottom: 6 + if detail { bars.bottom } else { 0 },
+                    }),
             )
             .show(ui, |ui| {
                 // The screen's width, fixed: content wider than it must wrap,
@@ -200,11 +247,12 @@ impl MobileApp {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let lift = if self.dashboard.screen().is_some() {
-            24.0
-        } else {
-            96.0
-        };
+        let lift = f32::from(bars(ctx).bottom)
+            + if self.dashboard.screen().is_some() {
+                24.0
+            } else {
+                96.0
+            };
         let (color, icon) = if toast.ok {
             (theme::GOOD, icons::OK)
         } else {
@@ -425,6 +473,22 @@ fn nav_button(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
     response.clicked()
 }
 
+fn bars_id() -> egui::Id {
+    egui::Id::unique("vett-system-bars")
+}
+
+/// The system bars' margins this frame (see [`MobileApp::bars`]).
+fn bars(ctx: &egui::Context) -> egui::Margin {
+    ctx.data(|d| d.get_temp(bars_id()))
+        .unwrap_or(egui::Margin::ZERO)
+}
+
+/// `base` plus `extra` points, as a margin (which egui keeps in an `i8`).
+#[allow(clippy::cast_possible_truncation)] // clamped into range first
+fn pad(base: i8, extra: f32) -> i8 {
+    (f32::from(base) + extra).round().clamp(0.0, 127.0) as i8
+}
+
 const PULL_TRIGGER: f32 = 90.0;
 const PULL_MAX: f32 = 140.0;
 const TOAST_SECS: f64 = 3.5;
@@ -537,10 +601,14 @@ fn sheet<T>(
                     left: 20,
                     right: 20,
                     top: 10,
-                    bottom: 24,
+                    bottom: 24 + bars(ctx).bottom,
                 })
                 .show(ui, |ui| {
                     ui.set_width(screen.width() - 40.0);
+                    let b = bars(ctx);
+                    if b.left + b.right > 0 {
+                        ui.set_width(screen.width() - 40.0 - f32::from(b.left + b.right));
+                    }
                     ui.vertical_centered(|ui| {
                         let (r, _) =
                             ui.allocate_exact_size(egui::vec2(36.0, 4.0), egui::Sense::hover());
