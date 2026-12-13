@@ -25,11 +25,15 @@ weakening that model for local clients.
 
 ## Design
 
+Naming: `[remote.NAME]` and "remote" already mean SSH build machines in
+vett, so this feature is **devices**: `[devices]` config, `vett device ...`
+commands, `/v1/devices/...` routes.
+
 ### 1. A second, separate listener
 
-- Off by default. Enabled with `vett remote enable` (writes
-  `[remote] enabled = true`, `listen = "0.0.0.0:7643"` in daemon config).
-  `vett remote disable` turns it off and closes the port.
+- Off by default. Enabled with `vett device enable` (writes
+  `[devices] enabled = true`, `listen = "0.0.0.0:7643"` in daemon config).
+  `vett device disable` turns it off and closes the port.
 - It serves a **separate axum router** built from an explicit allowlist of
   routes (see 4). It never mounts `routes::app` as a whole, so a new daemon
   route is unreachable remotely until someone adds it on purpose.
@@ -42,18 +46,18 @@ weakening that model for local clients.
   `rustls` (no OpenSSL; fits `deny.toml`).
 - The phone pins the cert's SHA-256 fingerprint at pairing and rejects any
   other cert, so no CA and no hostname check are needed; a changed IP is fine.
-- `vett remote rotate-cert` makes a new cert; paired devices must re-pair
+- `vett device rotate-cert` makes a new cert; paired devices must re-pair
   (shown clearly in the app as "daemon identity changed").
 
 ### 3. Pairing
 
-1. User runs `vett remote pair [--name "Pixel"]` on the dev machine.
+1. User runs `vett device pair [--name "Pixel"]` on the dev machine.
 2. The daemon creates a **one-time pairing code**: 128 bits of randomness,
    valid 5 minutes, single use, kept in memory only.
 3. The CLI prints a QR code (and a text form) holding
    `vett://pair?host=<lan-ip>&port=<p>&fp=<sha256>&code=<code>`.
    Several LAN addresses → one QR per address, or the most likely one first.
-4. The phone scans it, opens TLS pinned to `fp`, and `POST /v1/remote/pair`
+4. The phone scans it, opens TLS pinned to `fp`, and `POST /v1/devices/pair`
    with `{code, device_name}`.
 5. The daemon checks the code (constant-time compare), burns it, and returns a
    **device token** (256 bits, random). It stores only a hash of the token
@@ -62,7 +66,7 @@ weakening that model for local clients.
 6. The CLI shows "paired: Pixel (read)" and exits.
 
 Brute force: codes are 128-bit and short-lived; additionally, 5 failed pair
-attempts close pairing until the next `vett remote pair`.
+attempts close pairing until the next `vett device pair`.
 
 ### 4. Authorization
 
@@ -88,15 +92,16 @@ attempts close pairing until the next `vett remote pair`.
 
 ### 5. Devices
 
-- `vett remote devices` lists name, scope, created, last seen, last address.
-- `vett remote revoke <device>` deletes the token hash; open SSE streams of
+- `vett device list` lists name, scope, created, last seen, last address.
+- `vett device revoke <device>` deletes the token hash; open SSE streams of
   that device are closed at once.
-- Stored in the sqlite store (new table `remote_devices`), via a port in
-  `vett-core`, adapter in `vett-store-sqlite`.
+- v1 slice: stored in `<data_dir>/devices/devices.json` (0600, dir 0700) next
+  to the cert, holding only token hashes. Moving it into the sqlite store
+  behind a `vett-core` port is a follow-up if it needs querying.
 
 ### 6. Finding the daemon after the IP changes
 
-- The daemon advertises `_vett._tcp.local` over mDNS while remote is enabled,
+- The daemon advertises `_vett._tcp.local` over mDNS while devices are enabled,
   with a TXT record `fp=<first 16 hex of fingerprint>` (no secrets).
 - The phone tries the last known address first, then mDNS, and accepts any
   host whose TLS cert matches the pinned fingerprint.
@@ -140,5 +145,5 @@ attempts close pairing until the next `vett remote pair`.
 ## Open questions
 
 - Default port: 7643 is arbitrary; any preference?
-- Should `vett remote enable` bind all interfaces or ask which one?
+- Should `vett device enable` bind all interfaces or ask which one?
 - Keep paths in remote DTOs, or strip them?
