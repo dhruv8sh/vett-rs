@@ -58,6 +58,8 @@ pub struct App {
     sidebar: bool,
     /// Show the TUI's own drawing instead of the native views.
     classic: bool,
+    /// The Terminal page (all sessions, as tabs) is shown instead of a view.
+    terminal_page: bool,
     palette: Palette,
     toasts: Vec<Toast>,
     /// When the app's last status message was set, so each shows as one toast.
@@ -74,6 +76,7 @@ impl App {
             canvas: Canvas::new(),
             sidebar: true,
             classic: false,
+            terminal_page: false,
             palette: Palette::default(),
             toasts: Vec::new(),
             seen_status: None,
@@ -87,6 +90,7 @@ impl App {
             Action::View(v) => {
                 if self.engine.app.modal.is_none() {
                     self.engine.app.view = v;
+                    self.terminal_page = false;
                 }
             }
             Action::Key(k) => self.engine.send(Msg::Key(k)),
@@ -543,65 +547,26 @@ impl App {
         ui.add_space(6.0);
         let mut pick = None;
         for (i, view) in ViewId::ALL.iter().copied().enumerate() {
-            let on = view == current;
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-            let p = ui.painter();
-            let tile = rect.shrink2(vec2(8.0, 3.0));
-            if on {
-                p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG3);
-                p.rect_filled(
-                    egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 10.0), vec2(2.5, 20.0)),
-                    CornerRadius::same(2),
-                    theme::ACCENT,
-                );
-            } else if resp.hovered() {
-                p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG2);
-            }
-            p.text(
-                tile.center(),
-                Align2::CENTER_CENTER,
+            let on = view == current && !self.terminal_page;
+            if nav_tile(
+                ui,
                 icon(view),
-                egui::FontId::proportional(17.0),
-                if on {
-                    theme::ACCENT
-                } else if resp.hovered() {
-                    theme::TEXT2
-                } else {
-                    theme::TEXT3
-                },
-            );
-            let tip = format!("{}  ·  {}", view.title(), i + 1);
-            if resp.on_hover_text(tip).clicked() {
+                on,
+                &format!("{}  ·  {}", view.title(), i + 1),
+            ) {
                 pick = Some(view);
             }
+        }
+        let n = self.dock.sessions.len();
+        let tip = format!("Terminal  ·  {n} sessions");
+        if nav_tile(ui, "⌨", self.terminal_page, &tip) {
+            self.open_terminal_page();
         }
         if let Some(v) = pick {
             self.run(Action::View(v));
         }
-        let mut toggle = false;
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(8.0);
-            let n = self.dock.sessions.len();
-            let term = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(if n > 0 {
-                            format!("⌨{n}")
-                        } else {
-                            "⌨".into()
-                        })
-                        .size(15.0)
-                        .color(if self.dock.open {
-                            theme::ACCENT
-                        } else {
-                            theme::TEXT3
-                        }),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text("Terminal  ·  Ctrl+`");
-            toggle = term.clicked();
             let r = ui
                 .add(
                     egui::Button::new(RichText::new("⌘").size(15.0).color(theme::TEXT3))
@@ -615,9 +580,15 @@ impl App {
                 };
             }
         });
-        if toggle {
-            self.toggle_terminal();
+    }
+
+    /// The Terminal page: every session as a tab, a new shell when there is none.
+    fn open_terminal_page(&mut self) {
+        self.terminal_page = true;
+        if self.dock.sessions.is_empty() {
+            self.run(Action::NewShell);
         }
+        self.focus = Focus::Term;
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -634,7 +605,7 @@ impl App {
         let current = app.view;
         let mut pick = None;
         for view in ViewId::ALL {
-            let on = view == current;
+            let on = view == current && !self.terminal_page;
             let count = self.count(view);
             let (rect, resp) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
@@ -672,9 +643,16 @@ impl App {
                 pick = Some(view);
             }
         }
+        ui.add_space(8.0);
+        theme::section(ui, "TOOLS");
+        let n = self.dock.sessions.len();
+        let term = sidebar_row(ui, "Terminal", self.terminal_page, (n > 0).then_some(n));
         daemon_stats(ui, app.data.status.as_ref());
         if let Some(v) = pick {
             self.run(Action::View(v));
+        }
+        if term {
+            self.open_terminal_page();
         }
     }
 
@@ -687,7 +665,12 @@ impl App {
             Connection::Disconnected { reason } => (theme::RED, format!("disconnected · {reason}")),
         };
         ui.horizontal_centered(|ui| {
-            ui.label(theme::strong(app.view.title()).size(15.0));
+            let title = if self.terminal_page {
+                "Terminal"
+            } else {
+                app.view.title()
+            };
+            ui.label(theme::strong(title).size(15.0));
             if app.is_focused() {
                 ui.add_space(6.0);
                 for l in app.focused_labels() {
@@ -1027,7 +1010,7 @@ impl eframe::App for App {
             .frame(frame(theme::BG0, 16, 0))
             .show(ui, |ui| self.header(ui));
         let docked = self.dock.open && !self.dock.sessions.is_empty();
-        if docked && !self.dock.maximized {
+        if docked && !self.dock.maximized && !self.terminal_page {
             egui::Panel::bottom("terminal")
                 .resizable(true)
                 .default_size(320.0)
@@ -1042,6 +1025,32 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(frame(theme::BG0, 12, 4))
             .show(ui, |ui| {
+                if self.terminal_page {
+                    if self.dock.sessions.is_empty() {
+                        crate::widgets::empty(
+                            ui,
+                            "⌨",
+                            "No terminal sessions",
+                            "Launched agents and shells open here.",
+                        );
+                        ui.vertical_centered(|ui| {
+                            if crate::widgets::button(
+                                ui,
+                                crate::widgets::Kind::Primary,
+                                "＋ New shell",
+                            )
+                            .clicked()
+                            {
+                                self.run(Action::NewShell);
+                            }
+                        });
+                    } else {
+                        self.dock_tabs(ui);
+                        ui.add_space(4.0);
+                        self.dock_body(ui);
+                    }
+                    return;
+                }
                 if docked && self.dock.maximized {
                     self.dock_tabs(ui);
                     ui.add_space(4.0);
@@ -1065,4 +1074,73 @@ impl eframe::App for App {
         self.palette(&ctx);
         self.toasts(&ctx);
     }
+}
+
+/// One activity-bar button: an icon tile with the accent bar when `on`.
+fn nav_tile(ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let p = ui.painter();
+    let tile = rect.shrink2(vec2(8.0, 3.0));
+    if on {
+        p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG3);
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 10.0), vec2(2.5, 20.0)),
+            CornerRadius::same(2),
+            theme::ACCENT,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG2);
+    }
+    let color = if on {
+        theme::ACCENT
+    } else if resp.hovered() {
+        theme::TEXT2
+    } else {
+        theme::TEXT3
+    };
+    p.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(17.0),
+        color,
+    );
+    resp.on_hover_text(tip).clicked()
+}
+
+/// One sidebar row: a title and an optional count.
+fn sidebar_row(ui: &mut egui::Ui, title: &str, on: bool, count: Option<usize>) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(theme::R_WIDGET),
+            theme::ACCENT.gamma_multiply(0.12),
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(theme::R_WIDGET), theme::BG2);
+    }
+    let font = if on {
+        egui::FontId::new(13.0, theme::bold())
+    } else {
+        theme::ui_font(13.0)
+    };
+    p.text(
+        rect.left_center() + vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        font,
+        if on { theme::TEXT } else { theme::TEXT2 },
+    );
+    if let Some(n) = count {
+        p.text(
+            rect.right_center() - vec2(10.0, 0.0),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            egui::FontId::monospace(11.0),
+            if on { theme::ACCENT } else { theme::TEXT3 },
+        );
+    }
+    resp.clicked()
 }
