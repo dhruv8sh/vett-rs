@@ -216,8 +216,10 @@ pub const CONTEXT_ACTIONS: [&str; 7] = [
     "build",
 ];
 
-/// The agents vett can run. Only Claude Code today.
+/// The agents vett can run for most work. Only Claude Code today.
 pub const AGENTS: &[&str] = &["claude"];
+/// The agents that can write pull request, issue and release texts (`agent.pr_issue.agent`).
+pub const DRAFT_AGENTS: &[&str] = &["claude", "codex"];
 /// `claude --effort` levels.
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Effort levels where `""` (pass none: the agent's default) is allowed.
@@ -307,11 +309,14 @@ macro_rules! def {
 
 macro_rules! profile {
     ($class:literal, $effort_kind:expr, $effort:literal) => {
+        profile!($class, AGENTS, $effort_kind, $effort)
+    };
+    ($class:literal, $agents:expr, $effort_kind:expr, $effort:literal) => {
         [
             def!(
                 concat!("agent.", $class, ".agent"),
                 Agents,
-                Kind::Enum(AGENTS),
+                Kind::Enum($agents),
                 DefaultValue::Str("claude"),
                 "The agent that runs this kind of work"
             ),
@@ -345,7 +350,8 @@ const fn files(key: &'static str, description: &'static str) -> SettingDef {
 
 const REVIEW_PROFILE: [SettingDef; 3] = profile!("review", EFFORTS, "medium");
 const PLANNING_PROFILE: [SettingDef; 3] = profile!("planning", EFFORTS_OR_DEFAULT, "");
-const PR_ISSUE_PROFILE: [SettingDef; 3] = profile!("pr_issue", EFFORTS_OR_DEFAULT, "");
+const PR_ISSUE_PROFILE: [SettingDef; 3] =
+    profile!("pr_issue", DRAFT_AGENTS, EFFORTS_OR_DEFAULT, "");
 const LAUNCH_PROFILE: [SettingDef; 3] = profile!("launch", EFFORTS_OR_DEFAULT, "");
 const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
 const BUILD_PROFILE: [SettingDef; 3] = profile!("build", EFFORTS, "medium");

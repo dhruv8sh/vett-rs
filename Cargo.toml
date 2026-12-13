@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/adapters/vett-agent-claude",
+  "crates/adapters/vett-agent-codex",
   "crates/adapters/vett-build",
   "crates/adapters/vett-forge-gh",
   "crates/adapters/vett-store-sqlite",
@@ -30,6 +31,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 vett-agent-claude = { version = "0.4.0", path = "crates/adapters/vett-agent-claude" }
+vett-agent-codex = { version = "0.4.0", path = "crates/adapters/vett-agent-codex" }
 vett-api = { version = "0.4.0", path = "crates/vett-api" }
 vett-build = { version = "0.4.0", path = "crates/adapters/vett-build" }
 vett-client = { version = "0.4.0", path = "crates/vett-client" }
