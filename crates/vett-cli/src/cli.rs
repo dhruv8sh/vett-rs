@@ -560,7 +560,7 @@ pub struct TaskNewArgs {
     /// Work on open pull request N (of the project's repository) on its own branch: the
     /// worktree checks out the pull request's head branch, `git push` there updates the pull
     /// request, and the task follows it. Its base is the pull request's
-    #[arg(long, value_name = "N", conflicts_with_all = ["base", "issue"])]
+    #[arg(long, value_name = "N", conflicts_with_all = ["base", "issue", "from_issue"])]
     pub pr: Option<String>,
     /// Project name or id (default: the project containing the current directory)
     #[arg(long)]
@@ -1527,6 +1527,10 @@ mod link_tests {
             Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--base", "main"]).is_err()
         );
         assert!(Cli::try_parse_from(["vett", "task", "new"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--from-issue", "42"])
+                .is_err()
+        );
     }
 }
 

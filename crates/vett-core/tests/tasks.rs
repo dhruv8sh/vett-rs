@@ -1124,5 +1124,14 @@ async fn a_task_on_a_pr_needs_an_open_pr_from_this_repository() {
         .await
         .unwrap_err();
     assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
+    let err = h
+        .tasks
+        .create(NewTask {
+            issue: Some(42),
+            ..adopt(h.widget, 21)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
     assert_eq!(h.store.list_tasks(None).await.unwrap().len(), 0);
 }

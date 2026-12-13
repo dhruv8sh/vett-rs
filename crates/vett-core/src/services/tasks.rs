@@ -299,6 +299,13 @@ impl TaskService {
                 hint: Some("leave out the base".to_string()),
             });
         }
+        if new.issue.is_some() {
+            return Err(CoreError::Invalid {
+                message: "a task on a pull request's branch cannot also be for an issue"
+                    .to_string(),
+                hint: Some("the pull request itself says which issues it closes".to_string()),
+            });
+        }
         let repo = project.require_repo()?;
         let info = self.forge.pull_info(repo, number).await?;
         let state = self.forge.pr_merge_info(repo, number).await?.state;
