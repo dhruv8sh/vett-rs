@@ -15,10 +15,44 @@ use crate::theme;
 
 const SCROLLBACK: usize = 5000;
 
+/// What the program asked of its terminal, collected while its output is parsed.
+#[derive(Debug, Default)]
+pub struct Requests {
+    pub bell: bool,
+    /// The window title it set (`ESC ] 0 ;`), if any.
+    pub title: Option<String>,
+    /// Text it asked to copy to the clipboard (OSC 52).
+    pub copy: Option<String>,
+}
+
+impl vt100::Callbacks for Requests {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let t = String::from_utf8_lossy(title).trim().to_string();
+        self.title = (!t.is_empty()).then_some(t);
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        use base64::Engine as _;
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+            self.copy = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+}
+
+type Parser = vt100::Parser<Requests>;
+
 pub struct Session {
     pub title: String,
     pub cwd: String,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Parser>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -28,6 +62,16 @@ pub struct Session {
     pub scroll: usize,
     /// The selection, in screen cells, made at scroll position `.2`.
     sel: Option<(Pos, Pos, usize)>,
+    /// Set by the reader when output arrived: the screen must be prepared again.
+    changed: Arc<AtomicBool>,
+    /// Output arrived since the tab was last looked at.
+    pub activity: bool,
+    pub bell: bool,
+    /// The screen as last prepared, at which scroll position, and its cursor.
+    cache: Option<(crate::cells::Prepared, usize, Option<Pos>)>,
+    pub prepares: u64,
+    /// Its exit was announced.
+    pub reported_exit: bool,
 }
 
 /// A cell: (row, column).
@@ -90,13 +134,15 @@ impl Session {
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz(rows),
             nz(cols),
             SCROLLBACK,
+            Requests::default(),
         )));
         let exited = Arc::new(AtomicBool::new(false));
-        let (p, done) = (parser.clone(), exited.clone());
+        let changed = Arc::new(AtomicBool::new(true));
+        let (p, done, dirty) = (parser.clone(), exited.clone(), changed.clone());
         std::thread::Builder::new()
             .name("vett-gui-pty".into())
             .spawn(move || {
@@ -108,9 +154,11 @@ impl Session {
                     p.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .process(&buf[..n]);
+                    dirty.store(true, Ordering::Relaxed);
                     wake.request_repaint();
                 }
                 done.store(true, Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
                 wake.request_repaint();
             })?;
         Ok(Self {
@@ -124,6 +172,12 @@ impl Session {
             size: (rows, cols),
             scroll: 0,
             sel: None,
+            changed,
+            activity: false,
+            bell: false,
+            cache: None,
+            prepares: 0,
+            reported_exit: false,
         })
     }
 
@@ -147,9 +201,10 @@ impl Session {
             pixel_height: 0,
         });
         self.lock().screen_mut().set_size(nz(rows), nz(cols));
+        self.cache = None;
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, vt100::Parser> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Parser> {
         self.parser.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -223,8 +278,59 @@ impl Session {
         self.lock().screen().contents()
     }
 
+    /// Takes what the program asked since the last call: (bell, new title, text to copy).
+    /// Output since then marks the tab active.
+    pub fn poll(&mut self) -> (bool, Option<String>, Option<String>) {
+        if self.changed.load(Ordering::Relaxed) {
+            self.activity = true;
+        }
+        let mut p = self.lock();
+        let r = p.callbacks_mut();
+        let out = (std::mem::take(&mut r.bell), r.title.take(), r.copy.take());
+        drop(p);
+        if out.0 {
+            self.bell = true;
+        }
+        if let Some(t) = &out.1 {
+            self.title.clone_from(t);
+        }
+        out
+    }
+
+    /// The screen (scrolled back by `scroll`) ready to paint, and the cursor when it shows.
+    /// Prepared again only after output, a scroll or a resize.
+    pub fn prepared(&mut self) -> (&crate::cells::Prepared, Option<Pos>) {
+        let fresh = self.changed.swap(false, Ordering::Relaxed);
+        let stale = fresh || self.cache.as_ref().is_none_or(|c| c.1 != self.scroll);
+        if stale {
+            let (grid, cursor) = self.grid();
+            self.cache = Some((crate::cells::Prepared::new(&grid), self.scroll, cursor));
+            self.prepares += 1;
+        }
+        let (prep, _, cursor) = self.cache.as_ref().expect("prepared above");
+        (prep, *cursor)
+    }
+
+    /// The cell symbols of screen row `r` (for word selection and links).
+    pub fn row_symbols(&self, r: u16) -> Vec<String> {
+        let mut p = self.lock();
+        p.screen_mut().set_scrollback(self.scroll);
+        let screen = p.screen();
+        let (_, cols) = screen.size();
+        let row = (0..cols.get())
+            .map(|c| {
+                screen
+                    .cell(r, c)
+                    .filter(|x| x.has_contents())
+                    .map_or_else(|| " ".to_string(), |x| x.contents().to_string())
+            })
+            .collect();
+        p.screen_mut().set_scrollback(0);
+        row
+    }
+
     /// The screen (scrolled back by `scroll`) as cells, and the cursor when it shows.
-    pub fn grid(&mut self) -> (Grid, Option<(u16, u16)>) {
+    fn grid(&mut self) -> (Grid, Option<(u16, u16)>) {
         let scroll = self.scroll;
         let mut parser = self.lock();
         parser.screen_mut().set_scrollback(scroll);
@@ -261,6 +367,18 @@ impl Session {
         self.lock().screen_mut().set_scrollback(0);
         (grid, cursor)
     }
+}
+
+/// The `http(s)://` link that covers column `col` of `row`, without trailing punctuation.
+pub fn link_at(row: &[String], col: u16) -> Option<String> {
+    let (a, b) = word_at(row, col);
+    let word: String = row[usize::from(a)..=usize::from(b)].concat();
+    let start = word.find("https://").or_else(|| word.find("http://"))?;
+    if usize::from(col - a) < start {
+        return None;
+    }
+    let link = word[start..].trim_end_matches(['.', ',', ';', ':', ')', ']', '\'', '"', '>']);
+    (link.len() > "https://".len()).then(|| link.to_string())
 }
 
 fn nz(n: u16) -> std::num::NonZeroU16 {
@@ -403,6 +521,26 @@ mod tests {
     }
 
     #[test]
+    fn requests_collect_bell_title_and_copy() {
+        let mut p = Parser::new_with_callbacks(nz(2), nz(10), 0, Requests::default());
+        p.process(b"\x07\x1b]0;claude: vett\x07\x1b]52;c;aGVsbG8=\x07");
+        let r = p.callbacks();
+        assert!(r.bell);
+        assert_eq!(r.title.as_deref(), Some("claude: vett"));
+        assert_eq!(r.copy.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn links_are_found_under_a_column() {
+        let row: Vec<String> = "see https://x.io/a?b=1, ok"
+            .chars()
+            .map(String::from)
+            .collect();
+        assert_eq!(link_at(&row, 8).as_deref(), Some("https://x.io/a?b=1"));
+        assert_eq!(link_at(&row, 1), None);
+    }
+
+    #[test]
     fn colours_cover_the_cube_and_greys() {
         assert_eq!(color(vt100::Color::Default), None);
         assert_eq!(
@@ -436,7 +574,13 @@ mod tests {
         assert!(s.text().contains("hello vett"), "{:?}", s.text());
         s.select_range((0, 0), (0, 4));
         assert_eq!(s.selected_text().as_deref(), Some("hello"));
-        let (grid, _) = s.grid();
-        assert_eq!(grid.rows.len(), 5);
+        let (prep, _) = s.prepared();
+        assert_eq!(prep.rows, 5);
+        let before = s.prepares;
+        let _ = s.prepared();
+        assert_eq!(
+            s.prepares, before,
+            "an unchanged screen is not prepared again"
+        );
     }
 }

@@ -30,6 +30,8 @@ pub struct Engine {
     last_tick: Instant,
     /// Sessions launched from the app, to open in the window's terminal.
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
+    /// The app's state changed in a way that shows: its frame must be drawn again.
+    pub dirty: bool,
 }
 
 impl Engine {
@@ -71,6 +73,7 @@ impl Engine {
             rx,
             last_tick: Instant::now(),
             sessions,
+            dirty: true,
         };
         let effects = engine.app.init();
         engine.run(effects);
@@ -80,7 +83,8 @@ impl Engine {
 
     /// Feeds `msg` to the app and runs what it asks for.
     pub fn send(&mut self, msg: Msg) {
-        let (effects, _redraw) = step(&mut self.app, msg);
+        let (effects, redraw) = step(&mut self.app, msg);
+        self.dirty |= redraw;
         self.run(effects);
     }
 

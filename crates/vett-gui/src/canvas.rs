@@ -12,7 +12,7 @@ use ratatui::buffer::Cell;
 use ratatui::style::{Color, Modifier};
 use vett_tui::msg::Msg;
 
-use crate::cells::{self, Grid, Look};
+use crate::cells::{self, Grid, Look, Prepared};
 use crate::engine::Engine;
 use crate::input;
 use crate::theme;
@@ -23,6 +23,18 @@ pub struct Canvas {
     term: Terminal<TestBackend>,
     hover: Option<(u16, u16)>,
     wheel: f32,
+    /// The last frame drawn, and what it was prepared into.
+    last: Option<(ratatui::buffer::Buffer, u16)>,
+    prep: Prepared,
+    pub stats: Stats,
+}
+
+/// How much work the canvas did, for the performance overlay.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    pub draws: u64,
+    pub prepares: u64,
+    pub runs: usize,
 }
 
 impl Canvas {
@@ -31,6 +43,9 @@ impl Canvas {
             term: Terminal::new(TestBackend::new(80, 24)).expect("a test backend never fails"),
             hover: None,
             wheel: 0.0,
+            last: None,
+            prep: Prepared::default(),
+            stats: Stats::default(),
         }
     }
 
@@ -49,41 +64,39 @@ impl Canvas {
             ((rect.height() / ch).floor() as u16).max(5),
         );
         let height = rows + skip;
-        if self.term.backend().buffer().area.width != cols
-            || self.term.backend().buffer().area.height != height
-        {
+        let resized = self.term.backend().buffer().area.width != cols
+            || self.term.backend().buffer().area.height != height;
+        if resized {
             self.term.backend_mut().resize(cols, height);
             let _ = self
                 .term
                 .resize(ratatui::layout::Rect::new(0, 0, cols, height));
         }
         self.mouse(ui, engine, &resp, rect, cw, ch, skip);
-        let _ = self.term.draw(|f| vett_tui::ui::draw(&engine.app, f));
-
-        let buf = self.term.backend().buffer();
-        let grid = Grid {
-            cols,
-            rows: (skip..height)
-                .map(|y| {
-                    (0..cols)
-                        .map(|x| {
-                            let c = &buf[(x, y)];
-                            cells::Cell {
-                                symbol: c.symbol().to_string(),
-                                look: look_of(c),
-                            }
-                        })
-                        .collect()
-                })
-                .collect(),
-        };
+        // Draw only when the app says its state shows differently, and prepare only when
+        // the frame differs from the last one.
+        if resized || engine.dirty || self.last.is_none() {
+            engine.dirty = false;
+            let _ = self.term.draw(|f| vett_tui::ui::draw(&engine.app, f));
+            self.stats.draws += 1;
+            let buf = self.term.backend().buffer();
+            let same = self
+                .last
+                .as_ref()
+                .is_some_and(|(b, s)| *s == skip && b == buf);
+            if !same {
+                self.prep = Prepared::new(&grid(buf, skip));
+                self.last = Some((buf.clone(), skip));
+                self.stats.prepares += 1;
+                self.stats.runs = self.prep.runs.len();
+            }
+        }
         cells::paint(
             &ui.painter_at(rect),
             rect,
             (cw, ch),
-            &font,
-            &bold,
-            &grid,
+            (&font, &bold),
+            &self.prep,
             None,
         );
     }
@@ -142,6 +155,27 @@ impl Canvas {
             send(engine, kind, c);
             self.wheel -= ch * self.wheel.signum();
         }
+    }
+}
+
+/// The frame's cells below its first `skip` rows.
+fn grid(buf: &ratatui::buffer::Buffer, skip: u16) -> Grid {
+    let area = buf.area;
+    Grid {
+        cols: area.width,
+        rows: (skip..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| {
+                        let c = &buf[(x, y)];
+                        cells::Cell {
+                            symbol: c.symbol().to_string(),
+                            look: look_of(c),
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
     }
 }
 

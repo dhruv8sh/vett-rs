@@ -227,13 +227,39 @@ impl App {
         }
     }
 
-    /// Opens sessions the app launched.
-    fn collect_sessions(&mut self) {
+    /// Opens sessions the app launched, and handles what running ones asked for: clipboard
+    /// copies, bells, titles, exits. The tab in view is marked seen.
+    fn collect_sessions(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.engine.sessions.try_recv() {
             self.open_session(&e);
         }
+        let shown = self.dock.open.then_some(self.dock.active);
+        for (i, s) in self.dock.sessions.iter_mut().enumerate() {
+            let (_bell, _title, copy) = s.poll();
+            if let Some(text) = copy {
+                ctx.copy_text(text);
+                self.toasts.push(Toast {
+                    text: format!("{} copied to the clipboard", s.title),
+                    error: false,
+                    at: Instant::now(),
+                });
+            }
+            if s.exited() && !s.reported_exit {
+                s.reported_exit = true;
+                self.toasts.push(Toast {
+                    text: format!("{} exited", s.title),
+                    error: false,
+                    at: Instant::now(),
+                });
+            }
+            if shown == Some(i) {
+                s.activity = false;
+                s.bell = false;
+            }
+        }
     }
 
+    #[allow(clippy::too_many_lines)] // one strip of widgets; split when the dock moves to its own module
     fn dock_tabs(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
         let mut pick = None;
@@ -261,6 +287,10 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let c = if s.exited() {
                                 theme::TEXT3
+                            } else if s.bell {
+                                theme::YELLOW
+                            } else if s.activity && !on {
+                                theme::ACCENT
                             } else {
                                 theme::GREEN
                             };
@@ -337,6 +367,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // pointer handling and painting of one screen
     fn dock_body(&mut self, ui: &mut egui::Ui) {
         let font = egui::FontId::monospace(crate::canvas::FONT_SIZE);
         let bold = egui::FontId::new(crate::canvas::FONT_SIZE, theme::mono_bold_family());
@@ -392,6 +423,15 @@ impl App {
             word = Some(cell(p));
         } else if resp.clicked() {
             s.clear_selection();
+            // Ctrl+click (Cmd on macOS) opens the link under the pointer.
+            if ui.input(|i| i.modifiers.command)
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                let (r, c) = cell(p);
+                if let Some(url) = crate::term::link_at(&s.row_symbols(r), c) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
         }
         if resp.secondary_clicked()
             && let Some(t) = s.selected_text()
@@ -403,8 +443,16 @@ impl App {
                 at: Instant::now(),
             });
         }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        if let Some(p) = resp.hover_pos() {
+            let over_link = ui.input(|i| i.modifiers.command) && {
+                let (r, c) = cell(p);
+                crate::term::link_at(&s.row_symbols(r), c).is_some()
+            };
+            ui.ctx().set_cursor_icon(if over_link {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Text
+            });
         }
         if resp.hovered() {
             self.dock.wheel += ui.input(|i| i.smooth_scroll_delta.y);
@@ -417,16 +465,15 @@ impl App {
                 self.dock.wheel -= used;
             }
         }
-        let (grid, cursor) = s.grid();
+        select_overlay(&ui.painter_at(inner), inner, (cw, ch), cols, s, word);
+        let (prep, cursor) = s.prepared();
         let cursor = cursor.filter(|_| focused);
-        select_overlay(&ui.painter_at(inner), inner, (cw, ch), cols, s, &grid, word);
         crate::cells::paint(
             &ui.painter_at(inner),
             inner,
             (cw, ch),
-            &font,
-            &bold,
-            &grid,
+            (&font, &bold),
+            prep,
             cursor,
         );
         status_overlay(ui.painter(), inner, s);
@@ -847,14 +894,10 @@ fn select_overlay(
     (cw, ch): (f32, f32),
     cols: u16,
     s: &mut Session,
-    grid: &crate::cells::Grid,
     word: Option<crate::term::Pos>,
 ) {
-    if let Some((r, c)) = word
-        && let Some(row) = grid.rows.get(usize::from(r))
-    {
-        let symbols: Vec<String> = row.iter().map(|x| x.symbol.clone()).collect();
-        let (a, b) = crate::term::word_at(&symbols, c);
+    if let Some((r, c)) = word {
+        let (a, b) = crate::term::word_at(&s.row_symbols(r), c);
         s.select_range((r, a), (r, b));
     }
     if let Some(sel) = s.selection() {
@@ -924,7 +967,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         let next = self.engine.pump();
         self.collect_toast();
-        self.collect_sessions();
+        self.collect_sessions(&ctx);
         if self.engine.app.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

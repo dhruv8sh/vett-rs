@@ -118,141 +118,194 @@ pub fn cards(grid: &Grid) -> Vec<Card> {
     out
 }
 
-/// Paints `grid` into `rect` with cells `cw` × `ch`. `cursor`: a block drawn at that cell.
+/// A run of cells with one look, ready to paint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub row: u16,
+    pub x: u16,
+    pub len: u16,
+    /// Box-drawing and card-border cells are spaces here.
+    pub text: String,
+    pub look: Look,
+    /// Box characters in the run drawn as lines: (column, arms).
+    pub lines: Vec<(u16, [bool; 4])>,
+}
+
+/// A grid turned into what is painted: cards and runs. Built once per change of the grid,
+/// painted every frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Prepared {
+    pub cols: u16,
+    pub rows: u16,
+    pub cards: Vec<Card>,
+    pub runs: Vec<Run>,
+}
+
+impl Prepared {
+    pub fn new(grid: &Grid) -> Self {
+        let cards = cards(grid);
+        let mut hidden = vec![vec![false; usize::from(grid.cols)]; grid.rows.len()];
+        for c in &cards {
+            for x in c.x0..=c.x1 {
+                for y in [c.y0, c.y1] {
+                    let cell = &grid.rows[usize::from(y)][usize::from(x)];
+                    if box_arms(&cell.symbol).is_some() {
+                        hidden[usize::from(y)][usize::from(x)] = true;
+                    }
+                }
+            }
+            for y in c.y0..=c.y1 {
+                hidden[usize::from(y)][usize::from(c.x0)] = true;
+                hidden[usize::from(y)][usize::from(c.x1)] = true;
+            }
+        }
+        let mut runs = Vec::new();
+        for (y, row) in grid.rows.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let y16 = y as u16;
+            let mut x = 0u16;
+            while x < grid.cols {
+                let look = row[usize::from(x)].look;
+                let start = x;
+                let mut text = String::new();
+                let mut lines = Vec::new();
+                while x < grid.cols && row[usize::from(x)].look == look {
+                    let cell = &row[usize::from(x)];
+                    if hidden[y][usize::from(x)] {
+                        text.push(' ');
+                    } else if let Some(arms) = box_arms(&cell.symbol) {
+                        lines.push((x, arms));
+                        text.push(' ');
+                    } else {
+                        text.push_str(&cell.symbol);
+                    }
+                    x += 1;
+                }
+                // Nothing to paint: no background, no lines, only blanks.
+                if look.bg.is_none() && lines.is_empty() && text.trim().is_empty() {
+                    continue;
+                }
+                runs.push(Run {
+                    row: y16,
+                    x: start,
+                    len: x - start,
+                    text,
+                    look,
+                    lines,
+                });
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let rows = grid.rows.len() as u16;
+        Self {
+            cols: grid.cols,
+            rows,
+            cards,
+            runs,
+        }
+    }
+}
+
+/// Paints `prep` into `rect` with cells `cw` × `ch`. `cursor`: a block drawn at that cell.
 pub fn paint(
     painter: &Painter,
     rect: Rect,
     (cw, ch): (f32, f32),
-    font: &FontId,
-    bold: &FontId,
-    grid: &Grid,
+    (font, bold): (&FontId, &FontId),
+    prep: &Prepared,
     cursor: Option<(u16, u16)>,
 ) {
     let origin = rect.min;
-    let cell_rect = |x: u16, y: usize| {
-        #[allow(clippy::cast_precision_loss)]
-        let top = origin.y + y as f32 * ch;
-        Rect::from_min_size(Pos2::new(origin.x + f32::from(x) * cw, top), vec2(cw, ch))
+    let cell_rect = |x: u16, y: u16| {
+        Rect::from_min_size(
+            Pos2::new(origin.x + f32::from(x) * cw, origin.y + f32::from(y) * ch),
+            vec2(cw, ch),
+        )
     };
-    let hidden = paint_cards(painter, grid, &cell_rect);
-    for (y, row) in grid.rows.iter().enumerate() {
-        let mut x = 0u16;
-        while x < grid.cols {
-            let look = row[usize::from(x)].look;
-            let start = x;
-            let mut text = String::new();
-            let mut lines = Vec::new();
-            while x < grid.cols && row[usize::from(x)].look == look {
-                let cell = &row[usize::from(x)];
-                if hidden[y][usize::from(x)] {
-                    text.push(' ');
-                } else if let Some(arms) = box_arms(&cell.symbol) {
-                    lines.push((x, arms));
-                    text.push(' ');
-                } else {
-                    text.push_str(&cell.symbol);
-                }
-                x += 1;
-            }
-            let first = cell_rect(start, y);
-            let run = Rect::from_min_size(first.min, vec2(f32::from(x - start) * cw, ch));
-            if let Some(bg) = look.bg {
-                painter.rect_filled(run.shrink2(vec2(0.0, 1.0)), 3.0, bg);
-            }
-            let line = if look.fg == theme::TEXT {
-                theme::LINE_HI
-            } else {
-                look.fg.gamma_multiply(0.6)
-            };
-            for (cx, arms) in lines {
-                draw_box(painter, cell_rect(cx, y), arms, Stroke::new(1.0, line));
-            }
-            if !text.trim().is_empty() {
-                let id = if look.bold { bold } else { font };
-                painter.text(
-                    Pos2::new(first.left(), first.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &text,
-                    id.clone(),
-                    look.fg,
+    for c in &prep.cards {
+        paint_card(painter, c, &cell_rect);
+    }
+    for run in &prep.runs {
+        let first = cell_rect(run.x, run.row);
+        let area = Rect::from_min_size(first.min, vec2(f32::from(run.len) * cw, ch));
+        let look = run.look;
+        if let Some(bg) = look.bg {
+            painter.rect_filled(area.shrink2(vec2(0.0, 1.0)), 3.0, bg);
+        }
+        let line = if look.fg == theme::TEXT {
+            theme::LINE_HI
+        } else {
+            look.fg.gamma_multiply(0.6)
+        };
+        for &(cx, arms) in &run.lines {
+            draw_box(
+                painter,
+                cell_rect(cx, run.row),
+                arms,
+                Stroke::new(1.0, line),
+            );
+        }
+        if !run.text.trim().is_empty() {
+            painter.text(
+                Pos2::new(first.left(), first.center().y),
+                egui::Align2::LEFT_CENTER,
+                &run.text,
+                if look.bold { bold } else { font }.clone(),
+                look.fg,
+            );
+            if look.underline {
+                let uy = area.bottom() - 2.0;
+                painter.line_segment(
+                    [Pos2::new(area.left(), uy), Pos2::new(area.right(), uy)],
+                    Stroke::new(1.0, look.fg.gamma_multiply(0.6)),
                 );
-                if look.underline {
-                    let uy = run.bottom() - 2.0;
-                    painter.line_segment(
-                        [Pos2::new(run.left(), uy), Pos2::new(run.right(), uy)],
-                        Stroke::new(1.0, look.fg.gamma_multiply(0.6)),
-                    );
-                }
             }
         }
     }
     if let Some((cx, cy)) = cursor
-        && usize::from(cy) < grid.rows.len()
+        && cy < prep.rows
     {
-        let r = cell_rect(cx, usize::from(cy));
-        painter.rect_filled(r, 1.0, theme::ACCENT.gamma_multiply(0.75));
+        painter.rect_filled(cell_rect(cx, cy), 1.0, theme::ACCENT.gamma_multiply(0.75));
     }
 }
 
-/// Paints the grid's boxes as cards, under the text, and marks their border cells, which are
-/// not drawn as characters.
-fn paint_cards(
-    painter: &Painter,
-    grid: &Grid,
-    cell_rect: &dyn Fn(u16, usize) -> Rect,
-) -> Vec<Vec<bool>> {
-    let cards = cards(grid);
-    let mut hidden = vec![vec![false; usize::from(grid.cols)]; grid.rows.len()];
-    for c in &cards {
-        let tl = cell_rect(c.x0, usize::from(c.y0));
-        let br = cell_rect(c.x1, usize::from(c.y1));
-        let outer = Rect::from_min_max(
-            Pos2::new(tl.center().x, tl.top()),
-            Pos2::new(br.center().x, br.center().y),
-        );
-        let focused =
-            c.border != theme::TEXT && c.border != theme::TEXT2 && c.border != theme::TEXT3;
-        let stroke = if focused {
-            Stroke::new(1.0, c.border.gamma_multiply(0.75))
+/// A box as a rounded card with a header strip; accented when its border is coloured (the
+/// pane with focus).
+fn paint_card(painter: &Painter, c: &Card, cell_rect: &dyn Fn(u16, u16) -> Rect) {
+    let tl = cell_rect(c.x0, c.y0);
+    let br = cell_rect(c.x1, c.y1);
+    let outer = Rect::from_min_max(
+        Pos2::new(tl.center().x, tl.top()),
+        Pos2::new(br.center().x, br.center().y),
+    );
+    let focused = ![theme::TEXT, theme::TEXT2, theme::TEXT3].contains(&c.border);
+    let stroke = if focused {
+        Stroke::new(1.0, c.border.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0, theme::LINE)
+    };
+    let r = CornerRadius::same(theme::R_CARD);
+    painter.rect_filled(outer, r, theme::BG1);
+    let header = Rect::from_min_max(outer.min, Pos2::new(outer.max.x, tl.bottom()));
+    painter.rect_filled(
+        header,
+        CornerRadius {
+            nw: theme::R_CARD,
+            ne: theme::R_CARD,
+            sw: 0,
+            se: 0,
+        },
+        if focused {
+            c.border.gamma_multiply(0.10)
         } else {
-            Stroke::new(1.0, theme::LINE)
-        };
-        let r = CornerRadius::same(theme::R_CARD);
-        painter.rect_filled(outer, r, theme::BG1);
-        let header = Rect::from_min_max(outer.min, Pos2::new(outer.max.x, tl.bottom()));
-        painter.rect_filled(
-            header,
-            CornerRadius {
-                nw: theme::R_CARD,
-                ne: theme::R_CARD,
-                sw: 0,
-                se: 0,
-            },
-            if focused {
-                c.border.gamma_multiply(0.10)
-            } else {
-                theme::BG2
-            },
-        );
-        painter.line_segment(
-            [header.left_bottom(), header.right_bottom()],
-            Stroke::new(1.0, theme::LINE),
-        );
-        painter.rect_stroke(outer, r, stroke, egui::StrokeKind::Inside);
-        for x in c.x0..=c.x1 {
-            for y in [c.y0, c.y1] {
-                if box_arms(&grid.rows[usize::from(y)][usize::from(x)].symbol).is_some() {
-                    hidden[usize::from(y)][usize::from(x)] = true;
-                }
-            }
-        }
-        for y in c.y0..=c.y1 {
-            hidden[usize::from(y)][usize::from(c.x0)] = true;
-            hidden[usize::from(y)][usize::from(c.x1)] = true;
-        }
-    }
-
-    hidden
+            theme::BG2
+        },
+    );
+    painter.line_segment(
+        [header.left_bottom(), header.right_bottom()],
+        Stroke::new(1.0, theme::LINE),
+    );
+    painter.rect_stroke(outer, r, stroke, egui::StrokeKind::Inside);
 }
 
 /// Lines from the cell's centre to the edges in `arms`; a corner with two arms is rounded.
@@ -318,6 +371,16 @@ mod tests {
         let c = cards(&g);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].x0, c[0].y0, c[0].x1, c[0].y1), (0, 0, 7, 2));
+    }
+
+    #[test]
+    fn prepared_runs_hide_card_borders_and_skip_blanks() {
+        let g = grid(&["┌Ti─┐   ", "│ab │ ─ ", "└───┘   "]);
+        let p = Prepared::new(&g);
+        assert_eq!(p.cards.len(), 1);
+        assert_eq!(p.runs[0].text, " Ti     ");
+        assert_eq!(p.runs[1].lines, vec![(6, [false, true, false, true])]);
+        assert!(p.runs[1].text.starts_with(" ab "));
     }
 
     #[test]

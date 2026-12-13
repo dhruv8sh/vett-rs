@@ -24,7 +24,8 @@ anyhow.workspace = true
 crossterm.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
-eframe = "0.38"
+base64 = "0.22"
+eframe = { version = "0.38", features = ["persistence"] }
 portable-pty = "0.9"
 vt100 = "0.18"
 serde.workspace = true
