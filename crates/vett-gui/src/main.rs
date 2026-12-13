@@ -4,6 +4,7 @@ mod app;
 mod canvas;
 mod engine;
 mod input;
+mod palette;
 mod theme;
 
 use std::path::PathBuf;

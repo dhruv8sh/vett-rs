@@ -37,7 +37,7 @@ impl Canvas {
     /// and focus bar, which the window draws itself).
     pub fn show(&mut self, ui: &mut egui::Ui, engine: &mut Engine, skip: u16) {
         let font = FontId::new(FONT_SIZE, FontFamily::Monospace);
-        let bold = FontId::new(FONT_SIZE, theme::bold());
+        let bold = FontId::new(FONT_SIZE, theme::mono_bold_family());
         let (cw, ch) = ui
             .ctx()
             .fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 3.0));
@@ -89,7 +89,7 @@ impl Canvas {
                 }
                 // Box drawing as lines that meet across rows, whatever the row height.
                 let line = if style.fg == theme::TEXT {
-                    theme::BORDER
+                    theme::LINE
                 } else {
                     style.fg.gamma_multiply(0.7)
                 };
@@ -286,15 +286,15 @@ impl Look {
 /// Terminal colours in the GUI palette.
 fn fg(c: Color) -> Color32 {
     match c {
-        Color::Black => theme::BG,
+        Color::Black => theme::BG0,
         Color::Red | Color::LightRed => theme::RED,
         Color::Green | Color::LightGreen => theme::GREEN,
         Color::Yellow | Color::LightYellow => theme::YELLOW,
-        Color::Blue | Color::LightBlue => theme::ACCENT,
-        Color::Magenta | Color::LightMagenta => theme::PURPLE,
-        Color::Cyan | Color::LightCyan => theme::CYAN,
-        Color::Gray => theme::DIM,
-        Color::DarkGray => theme::FAINT,
+        Color::Blue | Color::LightBlue => theme::BLUE,
+        Color::Magenta | Color::LightMagenta => theme::VIOLET,
+        Color::Cyan | Color::LightCyan => theme::ACCENT,
+        Color::Gray => theme::TEXT2,
+        Color::DarkGray => theme::TEXT3,
         Color::White => Color32::WHITE,
         Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
         Color::Reset | Color::Indexed(_) => theme::TEXT,
@@ -305,8 +305,8 @@ fn bg(c: Color) -> Option<Color32> {
     match c {
         Color::Reset => None,
         // The TUI's hover row.
-        Color::DarkGray => Some(theme::HOVER),
-        Color::Black => Some(theme::BG),
+        Color::DarkGray => Some(theme::BG3),
+        Color::Black => Some(theme::BG0),
         other => Some(fg(other).gamma_multiply(0.25)),
     }
 }
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn hover_rows_use_the_hover_surface() {
-        assert_eq!(bg(Color::DarkGray), Some(theme::HOVER));
+        assert_eq!(bg(Color::DarkGray), Some(theme::BG3));
         assert_eq!(bg(Color::Reset), None);
     }
 }

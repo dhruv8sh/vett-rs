@@ -75,6 +75,12 @@ most-used TUI views first.
   rounded lines), with keys, clicks, hover and the wheel passed through.
   Native top bar, view sidebar with counts, focus bar. The earlier native
   tasks/reviews tables were replaced by this.
+- [x] Design pass after Qccom (an Apache-2.0 egui app; ideas only, no code):
+  layered backgrounds and hairlines, cyan accent for focus, Inter/Noto Sans
+  for the interface and JetBrains Mono for content, icon activity bar,
+  collapsible sidebar (Ctrl+B) with daemon stats, command palette
+  (Ctrl+Shift+P / Ctrl+K), toasts from the app's status messages, shadowed
+  popups.
 - [ ] Native egui drawing per view (reading `App` state), most used first;
   the canvas stays as the fallback for views not yet ported and for dialogs.
 - [ ] Terminal-bound effects: `Suspend`/`Edit` run detached, so a

@@ -21,7 +21,6 @@ pub const TICK: Duration = Duration::from_millis(250);
 
 pub struct Engine {
     pub app: App,
-    pub socket: PathBuf,
     client: Client,
     options: Arc<Options>,
     rt: tokio::runtime::Runtime,
@@ -34,7 +33,6 @@ pub struct Engine {
 impl Engine {
     pub fn start(wake: egui::Context) -> anyhow::Result<Self> {
         let paths = Paths::resolve().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let socket = paths.socket();
         let client = crate::client(&paths);
         let options = Arc::new(options(&paths));
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -58,7 +56,6 @@ impl Engine {
         rt.spawn(runtime::sse_loop(client.clone(), inner_tx.clone()));
         let mut engine = Self {
             app: App::new(Instant::now(), jiff::Timestamp::now()),
-            socket,
             client,
             options,
             rt,
