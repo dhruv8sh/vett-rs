@@ -27,18 +27,19 @@ impl Badge {
     }
 }
 
-/// `CI ✔`, `CI ✖ 2/9`, `CI … 3/9`, or `None` when the PR has no checks.
+/// `CI`, `CI 2/9` failing, `CI 3/9` pending (the tone tells which), or `None`
+/// when the PR has no checks.
 pub fn ci(status: Option<&CiStatusDto>) -> Option<Badge> {
     let status = status?;
     let state = status.state.as_deref()?;
     Some(match state {
-        "success" => Badge::new("CI ✔", Tone::Good),
+        "success" => Badge::new("CI", Tone::Good),
         "failure" => Badge::new(
-            format!("CI ✖ {}/{}", status.failed.len(), status.total),
+            format!("CI {}/{}", status.failed.len(), status.total),
             Tone::Bad,
         ),
         "pending" => Badge::new(
-            format!("CI … {}/{}", status.pending, status.total),
+            format!("CI {}/{}", status.pending, status.total),
             Tone::Waiting,
         ),
         other => Badge::new(format!("CI {other}"), Tone::Quiet),
@@ -127,13 +128,13 @@ mod tests {
         assert_eq!(ci(Some(&ci_status(None, 0, 0, 0))), None);
         assert_eq!(
             ci(Some(&ci_status(Some("success"), 0, 9, 0))).unwrap().text,
-            "CI ✔"
+            "CI"
         );
         let bad = ci(Some(&ci_status(Some("failure"), 2, 9, 0))).unwrap();
-        assert_eq!((bad.text.as_str(), bad.tone), ("CI ✖ 2/9", Tone::Bad));
+        assert_eq!((bad.text.as_str(), bad.tone), ("CI 2/9", Tone::Bad));
         assert_eq!(
             ci(Some(&ci_status(Some("pending"), 0, 9, 3))).unwrap().text,
-            "CI … 3/9"
+            "CI 3/9"
         );
     }
 

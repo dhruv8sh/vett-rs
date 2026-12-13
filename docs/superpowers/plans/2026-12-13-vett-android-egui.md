@@ -114,8 +114,10 @@ Not on the phone (they act on the dev machine's desktop, not a remote view):
 launching an agent session in a terminal or VS Code, opening a worktree in an
 editor. The phone can show that a session runs (Worktrees: agents).
 
-Look and feel: dark theme, one indigo accent, rounded cards, tinted status
-pills, bottom navigation (Home, Reviews, PRs, Tasks, More), project picker
+Look and feel: Phosphor icons (`egui-phosphor`, MIT/Apache; filled for the
+active tab), dark theme, one indigo accent, rounded cards with a status
+stripe, tinted status pills with tone icons, a summary banner on the
+dashboard, bottom navigation (Home, Reviews, PRs, Tasks, More), project picker
 and "More" as bottom sheets. `snapshots` test renders every view at 412x892
 (`VETT_SNAPSHOT_DIR=... cargo test -p vett-mobile-app snapshots -- --ignored`);
 a glyph test keeps every symbol drawable by the bundled fonts.

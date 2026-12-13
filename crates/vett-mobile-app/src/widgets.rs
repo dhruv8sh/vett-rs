@@ -1,12 +1,21 @@
 //! Small building blocks shared by the views.
 
 use eframe::egui::{self, Align, Layout, Margin, RichText, Sense};
-use vett_mobile::badges::Badge;
+use vett_mobile::badges::{Badge, Tone};
 
-use crate::theme;
+use crate::{icons, theme};
 
 /// A tappable card filling the width; true when tapped.
 pub fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    status_card(ui, None, body)
+}
+
+/// A tappable card with a coloured stripe down its left edge for `tone`.
+pub fn status_card(
+    ui: &mut egui::Ui,
+    tone: Option<Tone>,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let response = theme::card_frame()
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -14,6 +23,14 @@ pub fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) -> bool {
         })
         .response
         .interact(Sense::click());
+    if let Some(tone) = tone.filter(|t| *t != Tone::Quiet) {
+        let r = response.rect;
+        let stripe = egui::Rect::from_min_max(
+            egui::pos2(r.left() + 1.0, r.top() + 16.0),
+            egui::pos2(r.left() + 4.0, r.bottom() - 16.0),
+        );
+        ui.painter().rect_filled(stripe, 2.0, theme::tone(tone));
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -51,20 +68,31 @@ fn wrap_for(ui: &mut egui::Ui, text: &str) {
 /// A rounded, tinted label.
 pub fn pill(ui: &mut egui::Ui, badge: &Badge) {
     let color = theme::tone(badge.tone);
-    wrap_for(ui, &badge.text);
+    let text = match badge.tone {
+        Tone::Good => format!("{} {}", icons::OK, badge.text),
+        Tone::Bad => format!("{} {}", icons::BAD, badge.text),
+        Tone::Waiting => format!("{} {}", icons::WAIT, badge.text),
+        Tone::Quiet => badge.text.clone(),
+    };
+    wrap_for(ui, &text);
     egui::Frame::new()
         .fill(theme::tint(color, 38))
         .corner_radius(egui::CornerRadius::same(255))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(&badge.text).small().strong().color(color)).extend(),
-            );
+            ui.add(egui::Label::new(RichText::new(text).small().strong().color(color)).extend());
         });
 }
 
-/// A plain pill in the weak colour, for neutral facts (author, branch).
-pub fn chip(ui: &mut egui::Ui, text: &str) {
+/// A plain pill in the weak colour, for neutral facts (author, branch), with
+/// an icon from [`icons`] (or `""`).
+pub fn chip(ui: &mut egui::Ui, icon: &str, text: &str) {
+    let text = if icon.is_empty() {
+        text.to_string()
+    } else {
+        format!("{icon} {text}")
+    };
+    let text = text.as_str();
     wrap_for(ui, text);
     egui::Frame::new()
         .fill(theme::SURFACE_HI)
@@ -111,12 +139,35 @@ pub fn field(ui: &mut egui::Ui, name: &str, value: &str) {
     });
 }
 
-/// Centered glyph and text for an empty list.
+/// An icon in a tinted circle.
+pub fn icon_badge(ui: &mut egui::Ui, icon: &str, color: egui::Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, theme::tint(color, 40));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(size * 0.52),
+        color,
+    );
+}
+
+/// Centered icon and text for an empty list.
 pub fn empty(ui: &mut egui::Ui, glyph: &str, text: &str) {
-    ui.add_space(60.0);
+    ui.add_space(70.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(glyph).size(44.0).color(theme::STROKE));
-        ui.add_space(8.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(88.0, 88.0), Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 44.0, theme::SURFACE);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(40.0),
+            theme::WEAK,
+        );
+        ui.add_space(4.0);
         ui.label(RichText::new(text).color(theme::WEAK));
     });
 }

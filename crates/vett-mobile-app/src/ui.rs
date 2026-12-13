@@ -5,21 +5,21 @@ use eframe::egui::{self, Align, Layout, RichText};
 use vett_mobile::{Connection, Dashboard, Effect, Msg, View};
 
 use crate::backend::Backend;
-use crate::{theme, views, widgets};
+use crate::{icons, theme, views, widgets};
 
 /// Bottom navigation: the four most used views, then "More".
-const PRIMARY: [(View, &str, &str); 4] = [
-    (View::Dashboard, "🏠", "Home"),
-    (View::Reviews, "🔍", "Reviews"),
-    (View::Prs, "🔀", "PRs"),
-    (View::Tasks, "📋", "Tasks"),
+const PRIMARY: [(View, &str); 4] = [
+    (View::Dashboard, "Home"),
+    (View::Reviews, "Reviews"),
+    (View::Prs, "PRs"),
+    (View::Tasks, "Tasks"),
 ];
 /// Behind "More".
-const SECONDARY: [(View, &str); 4] = [
-    (View::Builds, "🔨"),
-    (View::Milestones, "🏁"),
-    (View::Worktrees, "🌳"),
-    (View::Settings, "⚙"),
+const SECONDARY: [View; 4] = [
+    View::Builds,
+    View::Milestones,
+    View::Worktrees,
+    View::Settings,
 ];
 
 #[derive(Default, PartialEq, Eq)]
@@ -86,7 +86,10 @@ impl eframe::App for MobileApp {
                 if detail {
                     ui.horizontal(|ui| {
                         if ui
-                            .add(egui::Button::new(RichText::new("⬅").size(22.0)).frame(false))
+                            .add(
+                                egui::Button::new(RichText::new(icons::BACK).size(24.0))
+                                    .frame(false),
+                            )
                             .clicked()
                         {
                             msgs.push(Msg::Back);
@@ -147,7 +150,11 @@ impl MobileApp {
                     widgets::avatar(ui, name, 38.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(format!("{name} ⏷")).size(18.0).strong());
+                        ui.label(
+                            RichText::new(format!("{name} {}", icons::PICK))
+                                .size(18.0)
+                                .strong(),
+                        );
                         let sub = d.selected().map_or("no project", |p| p.repo.as_str());
                         ui.label(RichText::new(sub).small().color(theme::WEAK));
                     });
@@ -159,7 +166,7 @@ impl MobileApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("⟳").size(20.0)).frame(false))
+                    .add(egui::Button::new(RichText::new(icons::REFRESH).size(22.0)).frame(false))
                     .clicked()
                 {
                     msgs.push(Msg::Refresh);
@@ -181,7 +188,12 @@ impl MobileApp {
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(why).small().color(theme::BAD)).wrap());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icons::OFFLINE).color(theme::BAD));
+                        ui.add(
+                            egui::Label::new(RichText::new(why).small().color(theme::BAD)).wrap(),
+                        );
+                    });
                 });
         }
     }
@@ -189,16 +201,16 @@ impl MobileApp {
     fn bottom_nav(&mut self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
         let current = self.dashboard.view();
         ui.columns(5, |cols| {
-            for (col, (view, glyph, label)) in cols.iter_mut().zip(PRIMARY) {
-                if nav_button(col, glyph, label, current == view) {
+            for (col, (view, label)) in cols.iter_mut().zip(PRIMARY) {
+                if nav_button(col, views::view_icon(view), label, current == view) {
                     msgs.push(Msg::Show(view));
                     self.sheet = Sheet::None;
                 }
             }
-            let in_more = SECONDARY.iter().any(|(v, _)| *v == current);
+            let in_more = SECONDARY.contains(&current);
             if nav_button(
                 &mut cols[4],
-                "☰",
+                icons::MORE,
                 "More",
                 in_more || self.sheet == Sheet::More,
             ) {
@@ -214,8 +226,13 @@ impl MobileApp {
     fn more_sheet(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
         let picked = sheet(ctx, "more", |ui| {
             let mut picked = None;
-            for (view, glyph) in SECONDARY {
-                let row = sheet_row(ui, glyph, view.title(), self.dashboard.view() == view);
+            for view in SECONDARY {
+                let row = sheet_row(
+                    ui,
+                    views::view_icon(view),
+                    view.title(),
+                    self.dashboard.view() == view,
+                );
                 if row {
                     picked = Some(view);
                 }
@@ -288,9 +305,14 @@ fn nav_button(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
             egui::Frame::new()
                 .fill(fill)
                 .corner_radius(egui::CornerRadius::same(255))
-                .inner_margin(egui::Margin::symmetric(14, 2))
+                .inner_margin(egui::Margin::symmetric(16, 3))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(glyph).size(20.0).color(color))
+                    let icon = if on {
+                        icons::filled(glyph, 22.0)
+                    } else {
+                        RichText::new(glyph).size(22.0)
+                    };
+                    ui.label(icon.color(color))
                 });
             ui.label(RichText::new(label).small().color(color));
         })
@@ -366,9 +388,17 @@ fn sheet_row(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
     ui.horizontal(|ui| {
         ui.set_min_height(theme::TOUCH);
         ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(glyph).size(20.0).color(color));
-        ui.add_space(6.0);
+        widgets::icon_badge(
+            ui,
+            glyph,
+            if on { theme::ACCENT } else { theme::WEAK },
+            36.0,
+        );
+        ui.add_space(4.0);
         ui.label(RichText::new(label).size(17.0).color(color));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(icons::INTO).color(theme::STROKE));
+        });
     })
     .response
     .interact(egui::Sense::click())

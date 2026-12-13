@@ -5,8 +5,11 @@ use vett_api::{BuildDto, MilestoneDto, PullRequestDto, ReviewDto, TaskDto, Workt
 use vett_mobile::badges::{self, Badge, Tone};
 use vett_mobile::{Dashboard, Msg, Screen, View};
 
+use crate::icons;
 use crate::theme;
-use crate::widgets::{self, card, chip, empty, field, panel, pill, pills, section, title};
+use crate::widgets::{
+    self, card, chip, empty, field, icon_badge, panel, pill, pills, section, status_card, title,
+};
 
 pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     match d.screen().cloned() {
@@ -19,8 +22,10 @@ pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
         }
         None => {
             ui.add_space(4.0);
-            ui.heading(d.view().title());
-            ui.add_space(8.0);
+            if d.view() != View::Dashboard {
+                ui.heading(d.view().title());
+                ui.add_space(8.0);
+            }
             match d.view() {
                 View::Dashboard => dashboard(ui, d, msgs),
                 View::Reviews => reviews(ui, d, msgs),
@@ -39,7 +44,21 @@ pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
 fn detail<T>(ui: &mut egui::Ui, item: Option<&T>, body: fn(&mut egui::Ui, &T)) {
     match item {
         Some(item) => body(ui, item),
-        None => empty(ui, "📭", "This is gone."),
+        None => empty(ui, icons::EMPTY, "This is gone."),
+    }
+}
+
+/// The icon of each view, for tiles and headings.
+pub fn view_icon(view: View) -> &'static str {
+    match view {
+        View::Dashboard => icons::HOME,
+        View::Reviews => icons::REVIEWS,
+        View::Prs => icons::PRS,
+        View::Builds => icons::BUILDS,
+        View::Tasks => icons::TASKS,
+        View::Milestones => icons::MILESTONES,
+        View::Worktrees => icons::WORKTREES,
+        View::Settings => icons::SETTINGS,
     }
 }
 
@@ -47,56 +66,9 @@ fn detail<T>(ui: &mut egui::Ui, item: Option<&T>, body: fn(&mut egui::Ui, &T)) {
 
 fn dashboard(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let s = d.summary();
-    let tiles = [
-        (
-            s.drafted_reviews,
-            "drafts to post",
-            Tone::Waiting,
-            View::Reviews,
-        ),
-        (
-            s.prs_needing_attention,
-            "PRs need you",
-            Tone::Bad,
-            View::Prs,
-        ),
-        (
-            s.running_reviews,
-            "reviews running",
-            Tone::Quiet,
-            View::Reviews,
-        ),
-        (s.active_tasks, "active tasks", Tone::Quiet, View::Tasks),
-        (
-            s.running_builds,
-            "builds running",
-            Tone::Quiet,
-            View::Builds,
-        ),
-        (s.failed_builds, "builds failed", Tone::Bad, View::Builds),
-    ];
-    for row in tiles.chunks(2) {
-        ui.columns(2, |cols| {
-            for (col, (n, label, tone, view)) in cols.iter_mut().zip(row) {
-                let color = if *n == 0 || *tone == Tone::Quiet {
-                    theme::TEXT
-                } else {
-                    theme::tone(*tone)
-                };
-                if card(col, |ui| {
-                    ui.label(
-                        RichText::new(n.to_string())
-                            .size(32.0)
-                            .strong()
-                            .color(color),
-                    );
-                    ui.label(RichText::new(*label).small().color(theme::WEAK));
-                }) {
-                    msgs.push(Msg::Show(*view));
-                }
-            }
-        });
-    }
+    hero(ui, &s);
+
+    stat_tiles(ui, &s, msgs);
 
     let drafted: Vec<&ReviewDto> = d
         .reviews()
@@ -123,29 +95,171 @@ fn dashboard(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     }
 
     if let Some(st) = d.status() {
-        section(ui, "Daemon");
-        panel(ui, |ui| {
-            field(ui, "Version", &st.version);
-            field(ui, "Up", &widgets::duration(st.uptime_secs));
-            field(ui, "Projects", &st.projects.to_string());
-            field(
-                ui,
-                "Builds",
-                &format!(
-                    "{} running · {} queued",
-                    st.builds_running, st.builds_queued
-                ),
-            );
-            field(
-                ui,
-                "Reviews",
-                &format!(
-                    "{} running · {} queued",
-                    st.reviews_running, st.reviews_queued
-                ),
-            );
+        daemon_status(ui, st);
+    }
+}
+
+fn stat_tiles(ui: &mut egui::Ui, s: &vett_mobile::Summary, msgs: &mut Vec<Msg>) {
+    let tiles = [
+        (
+            s.drafted_reviews,
+            "drafts to post",
+            Tone::Waiting,
+            View::Reviews,
+            icons::REVIEWS,
+        ),
+        (
+            s.prs_needing_attention,
+            "PRs need you",
+            Tone::Bad,
+            View::Prs,
+            icons::PRS,
+        ),
+        (
+            s.running_reviews,
+            "reviews running",
+            Tone::Quiet,
+            View::Reviews,
+            icons::PULSE,
+        ),
+        (
+            s.active_tasks,
+            "active tasks",
+            Tone::Quiet,
+            View::Tasks,
+            icons::TASKS,
+        ),
+        (
+            s.running_builds,
+            "builds running",
+            Tone::Quiet,
+            View::Builds,
+            icons::BUILDS,
+        ),
+        (
+            s.failed_builds,
+            "builds failed",
+            Tone::Bad,
+            View::Builds,
+            icons::WARN,
+        ),
+    ];
+    for row in tiles.chunks(2) {
+        ui.columns(2, |cols| {
+            for (col, (n, label, tone, view, icon)) in cols.iter_mut().zip(row) {
+                let color = if *n == 0 || *tone == Tone::Quiet {
+                    theme::ACCENT
+                } else {
+                    theme::tone(*tone)
+                };
+                if card(col, |ui| {
+                    ui.horizontal(|ui| {
+                        icon_badge(ui, icon, color, 36.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(icons::INTO).color(theme::STROKE));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(n.to_string()).size(30.0).strong());
+                    ui.label(RichText::new(*label).small().color(theme::WEAK));
+                }) {
+                    msgs.push(Msg::Show(*view));
+                }
+            }
         });
     }
+}
+
+fn daemon_status(ui: &mut egui::Ui, st: &vett_api::StatusDto) {
+    section(ui, "Daemon");
+    panel(ui, |ui| {
+        ui.horizontal(|ui| {
+            icon_badge(ui, icons::PULSE, theme::GOOD, 32.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(format!("vett {}", st.version)).strong());
+                ui.label(
+                    RichText::new(format!("up {}", widgets::duration(st.uptime_secs)))
+                        .small()
+                        .color(theme::WEAK),
+                );
+            });
+        });
+        ui.add_space(6.0);
+        field(
+            ui,
+            "Builds",
+            &format!(
+                "{} running · {} queued",
+                st.builds_running, st.builds_queued
+            ),
+        );
+        field(
+            ui,
+            "Reviews",
+            &format!(
+                "{} running · {} queued",
+                st.reviews_running, st.reviews_queued
+            ),
+        );
+        field(ui, "Projects", &st.projects.to_string());
+    });
+}
+
+/// The banner at the top of the dashboard: one sentence on what needs you.
+fn hero(ui: &mut egui::Ui, s: &vett_mobile::Summary) {
+    let (headline, line) = match (s.drafted_reviews, s.prs_needing_attention) {
+        (0, 0) => (
+            "All clear".to_string(),
+            "Nothing is waiting on you.".to_string(),
+        ),
+        (r, p) => {
+            let mut parts = Vec::new();
+            if r > 0 {
+                parts.push(format!(
+                    "{r} draft{} to post",
+                    if r == 1 { "" } else { "s" }
+                ));
+            }
+            if p > 0 {
+                parts.push(format!(
+                    "{p} PR{} to look at",
+                    if p == 1 { "" } else { "s" }
+                ));
+            }
+            ("Waiting on you".to_string(), parts.join(" · "))
+        }
+    };
+    let response = egui::Frame::new()
+        .fill(theme::tint(theme::ACCENT, 34))
+        .stroke(egui::Stroke::new(1.0, theme::tint(theme::ACCENT, 70)))
+        .corner_radius(egui::CornerRadius::same(20))
+        .inner_margin(egui::Margin::symmetric(18, 18))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(headline).size(24.0).strong());
+            ui.add_space(2.0);
+            ui.label(RichText::new(line).color(theme::TEXT));
+        })
+        .response;
+    // Decoration: the icon on a soft accent disc, inside the rounded corners.
+    let r = response.rect;
+    let center = egui::pos2(r.right() - 46.0, r.center().y);
+    ui.painter()
+        .circle_filled(center, 30.0, theme::tint(theme::ACCENT, 40));
+    let icon = if s.drafted_reviews + s.prs_needing_attention == 0 {
+        icons::ph::CONFETTI
+    } else {
+        icons::ph::BELL_RINGING
+    };
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(28.0),
+        theme::ACCENT,
+    );
+    ui.add_space(theme::GAP);
 }
 
 // --- Reviews ---
@@ -153,7 +267,7 @@ fn dashboard(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
 fn reviews(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let list = d.reviews();
     if list.is_empty() {
-        return empty(ui, "🔍", "No reviews for this project.");
+        return empty(ui, icons::REVIEWS, "No reviews for this project.");
     }
     for r in list {
         if review_row(ui, r) {
@@ -163,18 +277,19 @@ fn reviews(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
 }
 
 fn review_row(ui: &mut egui::Ui, r: &ReviewDto) -> bool {
-    card(ui, |ui| {
+    let state = badges::review_state(&r.state);
+    status_card(ui, Some(state.tone), |ui| {
         title(ui, &format!("#{} {}", r.number, r.title));
         pills(ui, |ui| {
-            pill(ui, &badges::review_state(&r.state));
+            pill(ui, &state);
             if let Some(draft) = &r.draft {
                 pill(ui, &verdict(&draft.verdict));
                 if !draft.comments.is_empty() {
-                    chip(ui, &format!("{} comments", draft.comments.len()));
+                    chip(ui, icons::COMMENTS, &draft.comments.len().to_string());
                 }
             }
-            chip(ui, &r.author);
-            chip(ui, &widgets::when(&r.queued_at));
+            chip(ui, icons::USER, &r.author);
+            chip(ui, icons::WHEN, &widgets::when(&r.queued_at));
         });
     })
 }
@@ -197,33 +312,40 @@ fn verdict(v: &str) -> Badge {
 }
 
 fn review_detail(ui: &mut egui::Ui, r: &ReviewDto) {
-    hero(ui, &format!("#{} {}", r.number, r.title), |ui| {
-        pill(ui, &badges::review_state(&r.state));
-        chip(ui, &r.effort);
-        if let Some(m) = &r.model {
-            chip(ui, m);
-        }
-    });
+    hero_title(
+        ui,
+        icons::REVIEWS,
+        &format!("#{} {}", r.number, r.title),
+        |ui| {
+            pill(ui, &badges::review_state(&r.state));
+            chip(ui, icons::PRIORITY, &r.effort);
+            if let Some(m) = &r.model {
+                chip(ui, icons::MODEL, m);
+            }
+        },
+    );
     if let Some(reason) = &r.reason {
-        notice(ui, theme::BAD, reason);
+        notice(ui, theme::BAD, icons::WARN, reason);
     }
     if let Some(draft) = &r.draft {
         section(ui, "Draft");
-        panel(ui, |ui| {
-            pill(ui, &verdict(&draft.verdict));
+        let v = verdict(&draft.verdict);
+        status_card(ui, Some(v.tone), |ui| {
+            pills(ui, |ui| pill(ui, &v));
             ui.add_space(6.0);
             ui.add(egui::Label::new(&draft.summary).wrap());
         });
         if !draft.comments.is_empty() {
             section(ui, &format!("{} comments", draft.comments.len()));
             for c in &draft.comments {
-                panel(ui, |ui| {
+                let sev = severity(&c.severity);
+                status_card(ui, Some(sev.tone), |ui| {
                     pills(ui, |ui| {
-                        pill(ui, &severity(&c.severity));
-                        ui.label(
-                            RichText::new(format!("{}:{}", c.path, c.line))
-                                .monospace()
-                                .color(theme::WEAK),
+                        pill(ui, &sev);
+                        chip(
+                            ui,
+                            icons::FILE,
+                            &format!("{}:{}", widgets::path_tail(&c.path, 1), c.line),
                         );
                     });
                     ui.add(egui::Label::new(&c.body).wrap());
@@ -242,9 +364,8 @@ fn review_detail(ui: &mut egui::Ui, r: &ReviewDto) {
         if let Some(cost) = r.cost_usd {
             field(ui, "Cost", &format!("${cost:.2}"));
         }
-        ui.add_space(4.0);
-        ui.hyperlink_to("Open on GitHub ↗", &r.url);
     });
+    github_link(ui, &r.url);
 }
 
 fn severity(s: &str) -> Badge {
@@ -264,7 +385,7 @@ fn severity(s: &str) -> Badge {
 fn prs(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let list = d.prs();
     if list.is_empty() {
-        return empty(ui, "🔀", "No open pull requests.");
+        return empty(ui, icons::PRS, "No open pull requests.");
     }
     for pr in list {
         if pr_row(ui, pr) {
@@ -276,25 +397,32 @@ fn prs(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     }
 }
 
+fn pr_tone(pr: &PullRequestDto) -> Tone {
+    let ci = badges::ci(pr.ci_status.as_ref()).map(|b| b.tone);
+    if ci == Some(Tone::Bad) || pr.mergeable == "conflicting" {
+        Tone::Bad
+    } else if badges::review(pr.review_status.as_ref()).is_some_and(|b| b.tone == Tone::Bad) {
+        Tone::Waiting
+    } else if ci == Some(Tone::Good) {
+        Tone::Good
+    } else {
+        Tone::Quiet
+    }
+}
+
 fn pr_row(ui: &mut egui::Ui, pr: &PullRequestDto) -> bool {
-    card(ui, |ui| {
+    status_card(ui, Some(pr_tone(pr)), |ui| {
         title(ui, &format!("#{} {}", pr.number, pr.title));
         pills(ui, |ui| {
             pr_badges(ui, pr);
-            chip(ui, &pr.author);
+            chip(ui, icons::USER, &pr.author);
         });
     })
 }
 
 fn pr_badges(ui: &mut egui::Ui, pr: &PullRequestDto) {
     if pr.draft {
-        pill(
-            ui,
-            &Badge {
-                text: "draft".into(),
-                tone: Tone::Quiet,
-            },
-        );
+        chip(ui, icons::ph::PENCIL_SIMPLE, "draft");
     }
     if let Some(b) = badges::ci(pr.ci_status.as_ref()) {
         pill(ui, &b);
@@ -314,20 +442,32 @@ fn pr_badges(ui: &mut egui::Ui, pr: &PullRequestDto) {
 }
 
 fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
-    hero(ui, &format!("#{} {}", pr.number, pr.title), |ui| {
-        pr_badges(ui, pr);
-    });
+    hero_title(
+        ui,
+        icons::PRS,
+        &format!("#{} {}", pr.number, pr.title),
+        |ui| pr_badges(ui, pr),
+    );
     if let Some(ci) = &pr.ci_status
         && !ci.failed.is_empty()
     {
         section(ui, "Failing checks");
         for check in &ci.failed {
-            panel(ui, |ui| {
-                ui.label(RichText::new(&check.name).strong().color(theme::BAD));
+            status_card(ui, Some(Tone::Bad), |ui| {
+                ui.label(
+                    RichText::new(format!("{} {}", icons::BAD, check.name))
+                        .strong()
+                        .color(theme::BAD),
+                );
                 if !check.detail.is_empty() {
                     ui.add(
-                        egui::Label::new(RichText::new(&check.detail).small().color(theme::WEAK))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(&check.detail)
+                                .small()
+                                .monospace()
+                                .color(theme::WEAK),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -335,8 +475,13 @@ fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
     }
     section(ui, "Details");
     panel(ui, |ui| {
+        pills(ui, |ui| {
+            chip(ui, icons::BRANCH, &pr.head_ref);
+            ui.label(RichText::new(icons::INTO).color(theme::WEAK));
+            chip(ui, icons::BRANCH, &pr.base_ref);
+        });
+        ui.add_space(4.0);
         field(ui, "Author", &pr.author);
-        field(ui, "Branch", &format!("{} ➡ {}", pr.head_ref, pr.base_ref));
         if let Some(m) = &pr.milestone {
             field(ui, "Milestone", m);
         }
@@ -345,11 +490,13 @@ fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
         }
         field(ui, "Updated", &widgets::when(&pr.updated_at));
         if !pr.labels.is_empty() {
-            pills(ui, |ui| pr.labels.iter().for_each(|l| chip(ui, l)));
+            ui.add_space(4.0);
+            pills(ui, |ui| {
+                pr.labels.iter().for_each(|l| chip(ui, icons::LABEL, l));
+            });
         }
-        ui.add_space(4.0);
-        ui.hyperlink_to("Open on GitHub ↗", &pr.url);
     });
+    github_link(ui, &pr.url);
 }
 
 // --- Builds ---
@@ -357,18 +504,23 @@ fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
 fn builds(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let list = d.builds();
     if list.is_empty() {
-        return empty(ui, "🔨", "No builds.");
+        return empty(ui, icons::BUILDS, "No builds.");
     }
     for b in list {
-        if card(ui, |ui| {
-            ui.label(RichText::new(&b.command).monospace().strong());
+        let state = badges::build_state(&b.state);
+        if status_card(ui, Some(state.tone), |ui| {
+            ui.label(
+                RichText::new(format!("{} {}", icons::ph::TERMINAL, b.command))
+                    .monospace()
+                    .strong(),
+            );
             pills(ui, |ui| {
-                pill(ui, &badges::build_state(&b.state));
+                pill(ui, &state);
                 if let Some(code) = b.exit_code {
-                    chip(ui, &format!("exit {code}"));
+                    chip(ui, "", &format!("exit {code}"));
                 }
-                chip(ui, &b.ran_on);
-                chip(ui, &widgets::when(&b.queued_at));
+                chip(ui, icons::MACHINE, &b.ran_on);
+                chip(ui, icons::WHEN, &widgets::when(&b.queued_at));
             });
         }) {
             msgs.push(Msg::Open(Screen::Build { id: b.id.clone() }));
@@ -377,15 +529,15 @@ fn builds(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
 }
 
 fn build_detail(ui: &mut egui::Ui, b: &BuildDto) {
-    hero(ui, &b.command, |ui| {
+    hero_title(ui, icons::BUILDS, &b.command, |ui| {
         pill(ui, &badges::build_state(&b.state));
-        chip(ui, &b.short_id);
+        chip(ui, icons::COMMIT, &b.short_id);
     });
     if let Some(w) = &b.waiting {
-        notice(ui, theme::WAIT, w);
+        notice(ui, theme::WAIT, icons::WAIT, w);
     }
     if let Some(r) = &b.reason {
-        notice(ui, theme::BAD, r);
+        notice(ui, theme::BAD, icons::WARN, r);
     }
     section(ui, "Run");
     panel(ui, |ui| {
@@ -408,18 +560,19 @@ fn build_detail(ui: &mut egui::Ui, b: &BuildDto) {
 fn tasks(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let list = d.tasks();
     if list.is_empty() {
-        return empty(ui, "📋", "No tasks.");
+        return empty(ui, icons::TASKS, "No tasks.");
     }
     for t in list {
-        if card(ui, |ui| {
+        let status = badges::task_status(&t.status);
+        if status_card(ui, Some(status.tone), |ui| {
             title(ui, &t.name);
             pills(ui, |ui| {
-                pill(ui, &badges::task_status(&t.status));
+                pill(ui, &status);
                 pill(ui, &priority(&t.priority));
                 if let Some(pr) = t.pr_number {
-                    chip(ui, &format!("#{pr}"));
+                    chip(ui, icons::PRS, &format!("#{pr}"));
                 }
-                chip(ui, &t.branch);
+                chip(ui, icons::BRANCH, t.branch.trim_start_matches("vett/"));
             });
         }) {
             msgs.push(Msg::Open(Screen::Task { id: t.id.clone() }));
@@ -440,15 +593,19 @@ fn priority(p: &str) -> Badge {
 }
 
 fn task_detail(ui: &mut egui::Ui, t: &TaskDto) {
-    hero(ui, &t.name, |ui| {
+    hero_title(ui, icons::TASKS, &t.name, |ui| {
         pill(ui, &badges::task_status(&t.status));
         pill(ui, &priority(&t.priority));
-        chip(ui, &t.kind);
+        chip(ui, "", &t.kind);
     });
     section(ui, "Details");
     panel(ui, |ui| {
-        field(ui, "Branch", &t.branch);
-        field(ui, "Base", &t.base);
+        pills(ui, |ui| {
+            chip(ui, icons::BRANCH, &t.branch);
+            ui.label(RichText::new(icons::INTO).color(theme::WEAK));
+            chip(ui, icons::BRANCH, &t.base);
+        });
+        ui.add_space(4.0);
         if let Some(pr) = t.pr_number {
             field(ui, "Pull request", &format!("#{pr}"));
         }
@@ -465,7 +622,7 @@ fn task_detail(ui: &mut egui::Ui, t: &TaskDto) {
         section(ui, "Owns");
         panel(ui, |ui| {
             for p in &t.owned_paths {
-                ui.label(RichText::new(p).monospace());
+                ui.label(RichText::new(format!("{} {p}", icons::FOLDER)).monospace());
             }
         });
     }
@@ -476,7 +633,7 @@ fn task_detail(ui: &mut egui::Ui, t: &TaskDto) {
 fn milestones(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     let list = d.milestones();
     if list.is_empty() {
-        return empty(ui, "🏁", "No open milestones.");
+        return empty(ui, icons::MILESTONES, "No open milestones.");
     }
     for m in list {
         if card(ui, |ui| milestone_body(ui, m)) {
@@ -490,27 +647,25 @@ fn milestones(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
 
 fn milestone_body(ui: &mut egui::Ui, m: &MilestoneDto) {
     ui.horizontal(|ui| {
+        icon_badge(ui, icons::MILESTONES, theme::ACCENT, 32.0);
         title(ui, &m.title);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{}%", m.percent_complete))
+                    .size(18.0)
                     .strong()
                     .color(theme::ACCENT),
             );
         });
     });
-    ui.add(
-        egui::ProgressBar::new(f32::from(m.percent_complete) / 100.0)
-            .desired_height(6.0)
-            .fill(theme::ACCENT),
-    );
+    ui.add_space(4.0);
+    progress(ui, f32::from(m.percent_complete) / 100.0);
+    ui.add_space(4.0);
     pills(ui, |ui| {
-        chip(
-            ui,
-            &format!("{} open · {} closed", m.open_issues, m.closed_issues),
-        );
+        chip(ui, icons::OK, &format!("{} closed", m.closed_issues));
+        chip(ui, icons::ph::CIRCLE, &format!("{} open", m.open_issues));
         if let Some(due) = &m.due_on {
-            chip(ui, &format!("due {}", due.get(..10).unwrap_or(due)));
+            chip(ui, icons::WHEN, due.get(..10).unwrap_or(due));
         }
         if let Some(n) = m.open_high_priority.filter(|n| *n > 0) {
             pill(
@@ -524,6 +679,16 @@ fn milestone_body(ui: &mut egui::Ui, m: &MilestoneDto) {
     });
 }
 
+/// A rounded progress bar in the accent colour.
+fn progress(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, theme::SURFACE_HI);
+    let mut done = rect;
+    done.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    ui.painter().rect_filled(done, 4.0, theme::ACCENT);
+}
+
 fn milestone_detail(ui: &mut egui::Ui, m: &MilestoneDto) {
     panel(ui, |ui| milestone_body(ui, m));
     if !m.description.is_empty() {
@@ -532,7 +697,7 @@ fn milestone_detail(ui: &mut egui::Ui, m: &MilestoneDto) {
             ui.add(egui::Label::new(&m.description).wrap());
         });
     }
-    ui.hyperlink_to("Open on GitHub ↗", &m.url);
+    github_link(ui, &m.url);
 }
 
 // --- Worktrees ---
@@ -540,37 +705,52 @@ fn milestone_detail(ui: &mut egui::Ui, m: &MilestoneDto) {
 fn worktrees(ui: &mut egui::Ui, d: &Dashboard) {
     let list = d.worktrees();
     if list.is_empty() {
-        return empty(ui, "🌳", "No worktrees.");
+        return empty(ui, icons::WORKTREES, "No worktrees.");
     }
     for w in list {
-        panel(ui, |ui| worktree_body(ui, w));
+        let busy = w.agents.as_ref().is_some_and(|a| !a.is_empty());
+        let tone = if w.missing {
+            Tone::Bad
+        } else if busy {
+            Tone::Good
+        } else if w.dirty == Some(true) {
+            Tone::Waiting
+        } else {
+            Tone::Quiet
+        };
+        status_card(ui, Some(tone), |ui| worktree_body(ui, w));
     }
 }
 
 fn worktree_body(ui: &mut egui::Ui, w: &WorktreeRowDto) {
-    title(ui, w.branch.as_deref().unwrap_or("(detached)"));
+    title(
+        ui,
+        &format!(
+            "{} {}",
+            icons::BRANCH,
+            w.branch.as_deref().unwrap_or("(detached)")
+        ),
+    );
     ui.label(
-        RichText::new(widgets::path_tail(&w.path, 2))
-            .small()
-            .monospace()
-            .color(theme::WEAK),
+        RichText::new(format!(
+            "{} {}",
+            icons::FOLDER,
+            widgets::path_tail(&w.path, 2)
+        ))
+        .small()
+        .monospace()
+        .color(theme::WEAK),
     );
     pills(ui, |ui| {
-        chip(ui, &w.kind);
+        chip(ui, "", &w.kind);
         if let Some(agents) = w.agents.as_ref().filter(|a| !a.is_empty()) {
-            pill(
-                ui,
-                &Badge {
-                    text: format!("{} agent(s)", agents.len()),
-                    tone: Tone::Good,
-                },
-            );
+            chip(ui, icons::AGENT, &format!("{} running", agents.len()));
         }
         if w.dirty == Some(true) {
             pill(
                 ui,
                 &Badge {
-                    text: "dirty".into(),
+                    text: "uncommitted".into(),
                     tone: Tone::Waiting,
                 },
             );
@@ -594,16 +774,10 @@ fn worktree_body(ui: &mut egui::Ui, w: &WorktreeRowDto) {
             );
         }
         if let Some(s) = &w.suggestion {
-            pill(
-                ui,
-                &Badge {
-                    text: s.replace('_', " "),
-                    tone: Tone::Quiet,
-                },
-            );
+            chip(ui, icons::ph::BROOM, &s.replace('_', " "));
         }
         if let Some(pr) = w.pr_number {
-            chip(ui, &format!("#{pr}"));
+            chip(ui, icons::PRS, &format!("#{pr}"));
         }
     });
 }
@@ -612,7 +786,7 @@ fn worktree_body(ui: &mut egui::Ui, w: &WorktreeRowDto) {
 
 fn settings(ui: &mut egui::Ui, d: &Dashboard) {
     let Some(s) = d.settings() else {
-        return empty(ui, "⚙", "Settings not loaded.");
+        return empty(ui, icons::SETTINGS, "Settings not loaded.");
     };
     let mut section_name = "";
     for setting in &s.settings {
@@ -624,18 +798,20 @@ fn settings(ui: &mut egui::Ui, d: &Dashboard) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&setting.key).monospace().strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    chip(ui, &setting.source);
+                    chip(ui, "", &setting.source);
                 });
             });
             let value = match &setting.value {
                 serde_json::Value::Null => {
                     setting.default_hint.clone().unwrap_or_else(|| "—".into())
                 }
+                serde_json::Value::Bool(true) => format!("{} on", icons::ph::TOGGLE_RIGHT),
+                serde_json::Value::Bool(false) => format!("{} off", icons::ph::TOGGLE_LEFT),
                 serde_json::Value::String(s) if s.is_empty() => "(default)".into(),
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            ui.label(RichText::new(value).color(theme::ACCENT));
+            ui.label(RichText::new(value).size(17.0).color(theme::ACCENT));
             ui.add(
                 egui::Label::new(
                     RichText::new(&setting.description)
@@ -650,22 +826,36 @@ fn settings(ui: &mut egui::Ui, d: &Dashboard) {
 
 // --- Shared ---
 
-fn hero(ui: &mut egui::Ui, text: &str, badges: impl FnOnce(&mut egui::Ui)) {
+fn hero_title(ui: &mut egui::Ui, icon: &str, text: &str, badges: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
-    ui.add(egui::Label::new(RichText::new(text).size(22.0).strong()).wrap());
-    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        icon_badge(ui, icon, theme::ACCENT, 40.0);
+        ui.add(egui::Label::new(RichText::new(text).size(21.0).strong()).wrap());
+    });
+    ui.add_space(6.0);
     pills(ui, badges);
     ui.add_space(8.0);
 }
 
-fn notice(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+fn notice(ui: &mut egui::Ui, color: egui::Color32, icon: &str, text: &str) {
     egui::Frame::new()
         .fill(theme::tint(color, 30))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon).size(18.0).color(color));
+                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            });
         });
     ui.add_space(6.0);
+}
+
+fn github_link(ui: &mut egui::Ui, url: &str) {
+    ui.add_space(4.0);
+    ui.hyperlink_to(
+        RichText::new(format!("{} Open on GitHub", icons::OPEN)).color(theme::ACCENT),
+        url,
+    );
 }

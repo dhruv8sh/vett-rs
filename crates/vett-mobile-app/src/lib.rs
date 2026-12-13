@@ -5,6 +5,7 @@
 
 mod backend;
 mod demo;
+mod icons;
 mod theme;
 mod ui;
 mod views;

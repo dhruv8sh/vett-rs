@@ -64,6 +64,9 @@ pub fn bar_frame() -> egui::Frame {
 }
 
 pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    crate::icons::install(&mut fonts);
+    ctx.set_fonts(fonts);
     ctx.global_style_mut(|style| {
         let v = &mut style.visuals;
         *v = egui::Visuals::dark();
