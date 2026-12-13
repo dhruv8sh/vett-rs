@@ -118,6 +118,7 @@ vett review post <id>                 # post it (asks first)
 vett review retry <id>                # start a failed or cancelled review again
 vett review retry <id> --agents 3     # a PR too large for one agent: split it among 3
 vett review open <id>                 # its pull request in the browser
+vett review checkout 123              # PR #123's head in a worktree, to review it by hand
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
@@ -357,7 +358,9 @@ vett worktree gc --dry-run                             # what would go, and why
 ## Settings
 
 Settings live in the daemon's database at two levels: global, and per project (a project value
-wins). Change them with `vett config set` or in the TUI's settings view. Some examples:
+wins). Change them with `vett config set` or in the TUI's settings view. A project can also commit
+its review guide, drafting style and agent/model choices in a neutral `.vett/project.toml`
+([docs/project-config.md](docs/project-config.md)). Some examples:
 
 | Setting | What it does |
 |---|---|

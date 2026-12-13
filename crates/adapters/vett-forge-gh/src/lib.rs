@@ -569,7 +569,22 @@ impl Forge for GhForge {
     async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
         let pr = self.gh_read(args::pr_merge_info_args(repo, number)).await?;
         let methods = self.gh_read(args::repo_merge_methods_args(repo)).await?;
-        parse::parse_pr_merge_info(&pr, &methods)
+        let graph = self.gh_read(args::pr_graph_args(repo, number)).await?;
+        parse::parse_pr_merge_info(&pr, &methods, &graph, repo)
+    }
+
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError> {
+        self.gh(args::set_pr_base_args(repo, number, base)).await?;
+        Ok(())
+    }
+
+    async fn issue_links(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<vett_core::forge::IssueLinks, PortError> {
+        let json = self.gh_read(args::issue_links_args(repo, number)).await?;
+        parse::parse_issue_links(&json, repo, number)
     }
 
     async fn merge_pr(

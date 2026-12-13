@@ -7,9 +7,10 @@ use serde::de::DeserializeOwned;
 use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
-    ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone, MilestoneState,
-    PrMergeInfo, PrReviewState, PrReviews, ProjectItem, PullRequest, SubmittedReview,
+    Blocker, BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, Dependent, ForgeItem,
+    Issue, IssueComment, IssueLinks, IssueRef, ItemKind, ItemState, Label, LinkedPr, MergeMethod,
+    MergeState, Milestone, MilestoneState, PrMergeInfo, PrReviewState, PrReviews, ProjectItem,
+    PullRequest, ReviewDecision, SubmittedReview,
 };
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
@@ -398,8 +399,25 @@ struct GhMergeMethods {
 }
 
 /// Output of [`crate::args::pr_merge_info_args`] and [`crate::args::repo_merge_methods_args`].
-pub fn parse_pr_merge_info(pr_json: &str, repo_json: &str) -> Result<PrMergeInfo, PortError> {
+/// Outputs of [`crate::args::pr_merge_info_args`], [`crate::args::repo_merge_methods_args`]
+/// and [`crate::args::pr_graph_args`].
+pub fn parse_pr_merge_info(
+    pr_json: &str,
+    repo_json: &str,
+    graph_json: &str,
+    repo: &RepoSlug,
+) -> Result<PrMergeInfo, PortError> {
     let pr: GhMergeInfo = decode(pr_json)?;
+    let graph = decode::<MgData<MgPrRepo>>(graph_json)?
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_request)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{}", pr.number),
+            )
+        })?;
     let allowed: GhMergeMethods = decode(repo_json)?;
     let methods = [
         (allowed.merge_commit_allowed, MergeMethod::Merge),
@@ -423,6 +441,185 @@ pub fn parse_pr_merge_info(pr_json: &str, repo_json: &str) -> Result<PrMergeInfo
             .filter_map(parse_check_item)
             .collect(),
         methods,
+        base_ref: graph.base_ref_name,
+        review_decision: match graph.review_decision.as_deref() {
+            Some("APPROVED") => Some(ReviewDecision::Approved),
+            Some("CHANGES_REQUESTED") => Some(ReviewDecision::ChangesRequested),
+            Some("REVIEW_REQUIRED") => Some(ReviewDecision::ReviewRequired),
+            _ => None,
+        },
+        closing_issues: graph
+            .closing_issues_references
+            .nodes
+            .into_iter()
+            .filter(|i| i.repository.name_with_owner == repo.to_string())
+            .map(|i| i.number)
+            .collect(),
+        unresolved_threads: u32::try_from(
+            graph
+                .review_threads
+                .nodes
+                .iter()
+                .filter(|t| !t.is_resolved)
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+    })
+}
+
+#[derive(Deserialize)]
+struct MgData<T> {
+    data: Option<MgRepoWrap<T>>,
+}
+
+#[derive(Deserialize)]
+struct MgRepoWrap<T> {
+    repository: Option<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgPrRepo {
+    pull_request: Option<MgPrGraph>,
+}
+
+#[derive(Deserialize)]
+struct MgNodes<T> {
+    #[serde(default = "Vec::new")]
+    nodes: Vec<T>,
+}
+
+impl<T> Default for MgNodes<T> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgPrGraph {
+    base_ref_name: String,
+    #[serde(default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    review_threads: MgNodes<MgThread>,
+    #[serde(default)]
+    closing_issues_references: MgNodes<MgClosing>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgThread {
+    is_resolved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgRepoName {
+    name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+struct MgClosing {
+    number: u64,
+    repository: MgRepoName,
+}
+
+#[derive(Deserialize)]
+struct MgIssueRepo {
+    issue: Option<MgIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgIssue {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    repository: MgRepoName,
+    #[serde(default)]
+    blocked_by: MgNodes<MgIssue>,
+    #[serde(default)]
+    sub_issues: MgNodes<MgIssue>,
+    #[serde(default)]
+    blocking: MgNodes<MgIssue>,
+    #[serde(default)]
+    closed_by_pull_requests_references: MgNodes<MgPrState>,
+}
+
+#[derive(Deserialize)]
+struct MgPrState {
+    number: u64,
+    state: String,
+}
+
+impl MgIssue {
+    fn to_ref(&self) -> Result<IssueRef, PortError> {
+        Ok(IssueRef {
+            repo: self.repository.name_with_owner.parse().map_err(|_| {
+                PortError::internal(format!(
+                    "unexpected repository from gh: {}",
+                    self.repository.name_with_owner
+                ))
+            })?,
+            number: self.number,
+            title: self.title.clone(),
+            state: state(&self.state),
+            url: self.url.clone(),
+        })
+    }
+}
+
+/// Output of [`crate::args::issue_links_args`]. `NotFound` when there is no such issue.
+pub fn parse_issue_links(
+    json: &str,
+    repo: &RepoSlug,
+    number: u64,
+) -> Result<IssueLinks, PortError> {
+    let issue = decode::<MgData<MgIssueRepo>>(json)?
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.issue)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::NotFound, format!("no issue {repo}#{number}"))
+        })?;
+    let refs = |list: &MgNodes<MgIssue>| {
+        list.nodes
+            .iter()
+            .map(MgIssue::to_ref)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(IssueLinks {
+        issue: issue.to_ref()?,
+        blocked_by: issue
+            .blocked_by
+            .nodes
+            .iter()
+            .map(|b| {
+                Ok(Blocker {
+                    issue: b.to_ref()?,
+                    prs: b
+                        .closed_by_pull_requests_references
+                        .nodes
+                        .iter()
+                        .map(|p| (p.number, state(&p.state)))
+                        .collect(),
+                })
+            })
+            .collect::<Result<_, PortError>>()?,
+        sub_issues: refs(&issue.sub_issues)?,
+        blocking: issue
+            .blocking
+            .nodes
+            .iter()
+            .map(|d| {
+                Ok(Dependent {
+                    issue: d.to_ref()?,
+                    blocked_by: refs(&d.blocked_by)?,
+                })
+            })
+            .collect::<Result<_, PortError>>()?,
     })
 }
 

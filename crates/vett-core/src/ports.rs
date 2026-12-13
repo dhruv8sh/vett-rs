@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
-    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
+    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue,
+    NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -263,6 +263,11 @@ pub trait Forge: Send + Sync {
         method: MergeMethod,
         head_sha: &str,
     ) -> Result<(), PortError>;
+    /// Changes the branch pull request `number` merges into.
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError>;
+    /// Issue `number`'s blockers, sub-issues and dependents. `NotFound` when there is no
+    /// such issue.
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError>;
     /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
     async fn set_pr_draft(
         &self,
@@ -358,6 +363,9 @@ pub trait Vcs: Send + Sync {
     /// Commits reachable from the worktree at `path`'s `HEAD` that no remote-tracking branch
     /// has (as last fetched). A branch never pushed counts all its commits.
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError>;
+    /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
+    /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without

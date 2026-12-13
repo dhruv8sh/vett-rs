@@ -8,7 +8,7 @@ names the vett command to use instead. It lives outside this repository; check i
 | Raw command | Rule | Use instead |
 |---|---|---|
 | `git checkout -b`, `git switch -c`, `git branch <name>` | `new-branch`, `branch-create` | `vett task new "<title>"` |
-| `git worktree add` / `remove` / `prune` | `worktree-add`, `worktree-remove` | `vett task new`, `vett task abandon`, `vett task prune` |
+| `git worktree add` / `remove` / `prune` | `worktree-add`, `worktree-remove` | `vett task new`, `vett review checkout <pr>` (a PR head), `vett task abandon`, `vett task prune` |
 | `gh pr create` | `pr-create` | `vett pr create <task>` |
 | `gh pr ready` | `pr-ready` | `vett pr ready` / `vett pr draft` |
 | `gh pr merge` | `pr-merge` | `vett pr merge <number\|task>` |

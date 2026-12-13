@@ -694,6 +694,29 @@ async fn a_task_from_pr_fetches_pr_head_cleans_ref_and_keeps_branch_base() {
 }
 
 #[tokio::test]
+async fn a_review_task_from_a_pr_records_the_pr_it_checks_out() {
+    let h = harness().await;
+    h.vcs.set_pr_head("/src/widget", 21, "pr-head-sha");
+    let task = h
+        .tasks
+        .create(NewTask {
+            pr: Some(21),
+            kind: vett_core::task::TaskKind::Review,
+            ..new(h.widget, "review #21")
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.slug, "review-21");
+    assert_eq!(task.pr_number, Some(21));
+    // Its head ref stays, for prune to tell the reviewer's commits from the PR's.
+    assert!(
+        h.vcs.deleted_refs().is_empty(),
+        "{:?}",
+        h.vcs.deleted_refs()
+    );
+}
+
+#[tokio::test]
 async fn sync_prs_marks_a_task_done_when_its_branch_merged_without_a_pr() {
     let h = harness().await;
     let merged = h.tasks.create(new(h.widget, "Landed")).await.unwrap();

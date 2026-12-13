@@ -2204,6 +2204,9 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
     for n in 9..=11 {
         h.forge
             .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
+        // Without a head the run fails its fetch, racing the dedup check below.
+        h.vcs
+            .set_pr_head(root.to_str().unwrap(), n, &format!("head-{n}"));
     }
     // Nothing remembered: default is no guide.
     let run = h
@@ -3200,6 +3203,10 @@ mod authoring {
             mergeable: vett_core::forge::MergeState::Mergeable,
             checks,
             methods: vec![vett_core::forge::MergeMethod::Squash],
+            base_ref: "main".into(),
+            review_decision: None,
+            closing_issues: Vec::new(),
+            unresolved_threads: 0,
         }
     }
 

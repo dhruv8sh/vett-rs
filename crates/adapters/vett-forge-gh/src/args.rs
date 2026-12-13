@@ -130,6 +130,49 @@ pub fn merge_pr_args(
     ]
 }
 
+/// What [`pr_merge_info_args`] cannot tell: base branch, review decision, review threads
+/// and the issues the pull request closes.
+pub const PR_GRAPH_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $n) { baseRefName reviewDecision reviewThreads(first: 100) { nodes { isResolved } } closingIssuesReferences(first: 25) { nodes { number repository { nameWithOwner } } } } } }";
+
+pub fn pr_graph_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    graphql_args(PR_GRAPH_QUERY, repo, number)
+}
+
+/// An issue's blockers (with the pull requests closing them), sub-issues and dependents
+/// (with what blocks them).
+pub const ISSUE_LINKS_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { issue(number: $n) { ...I blockedBy(first: 50) { nodes { ...I closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state } } } } subIssues(first: 50) { nodes { ...I } } blocking(first: 50) { nodes { ...I blockedBy(first: 50) { nodes { ...I } } } } } } } fragment I on Issue { number title state url repository { nameWithOwner } }";
+
+pub fn issue_links_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    graphql_args(ISSUE_LINKS_QUERY, repo, number)
+}
+
+fn graphql_args(query: &str, repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("n={number}"),
+    ]
+}
+
+/// `gh pr edit N --base B`.
+pub fn set_pr_base_args(repo: &RepoSlug, number: u64, base: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "edit".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--base={base}"),
+    ]
+}
+
 pub fn pr_head_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     vec![
         "pr".into(),

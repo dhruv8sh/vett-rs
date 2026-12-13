@@ -171,7 +171,7 @@ fn warning_text(w: &vett_api::WarningDto) -> String {
 
 /// The milestones the filter shows, then each board's heading (with its warning, if any)
 /// and its views (matched on their name and the board title).
-pub(crate) fn list_rows(app: &App) -> Vec<ListRow<'_>> {
+pub fn list_rows(app: &App) -> Vec<ListRow<'_>> {
     let mut rows: Vec<ListRow> = listed(app).into_iter().map(ListRow::Milestone).collect();
     let Some(data) = app.data.project_views.as_ref() else {
         return rows;
