@@ -1600,6 +1600,7 @@ pub struct FakeVcs {
     remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
     unpushed: Mutex<HashMap<PathBuf, u64>>,
+    past: Mutex<HashMap<(PathBuf, String), u64>>,
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
@@ -1745,6 +1746,13 @@ impl FakeVcs {
         self.dirty.lock().unwrap().push(PathBuf::from(path));
     }
     /// What `unpushed_commits(path)` reports (0 when unset).
+    /// Commits the worktree at `path` has past `rev`; a pair never set fails as missing.
+    pub fn set_commits_past(&self, path: &str, rev: &str, commits: u64) {
+        self.past
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(path), rev.to_string()), commits);
+    }
     pub fn set_unpushed(&self, path: &str, commits: u64) {
         self.unpushed
             .lock()
@@ -1845,6 +1853,15 @@ impl Vcs for FakeVcs {
 
     async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
         Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
+    }
+
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
+        self.past
+            .lock()
+            .unwrap()
+            .get(&(path.to_path_buf(), rev.to_string()))
+            .copied()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("{rev} does not exist")))
     }
 
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {

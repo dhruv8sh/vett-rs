@@ -30,7 +30,9 @@ pub struct NewTask {
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
     /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
-    /// seeds `base` when `base` is `None`.
+    /// seeds `base` when `base` is `None`. A `review` task records it as its pull request
+    /// (a checkout for reviewing it), so it settles and is cleaned up with that PR, and
+    /// keeps the fetched head at [`review_head_ref`].
     pub pr: Option<u64>,
 }
 
@@ -230,7 +232,7 @@ impl TaskService {
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: None,
+            pr_number: new.pr.filter(|_| new.kind == TaskKind::Review),
             issue: new.issue,
             priority: new.priority,
             created_at: now,
@@ -241,7 +243,9 @@ impl TaskService {
             .vcs
             .create_worktree(&project.root, &task.worktree, &task.branch, worktree_base)
             .await;
-        if let Some(number) = new.pr {
+        // A review checkout keeps the PR head's ref: `vett worktree prune` counts the
+        // reviewer's own commits past it.
+        if let Some(number) = new.pr.filter(|_| task.kind != TaskKind::Review) {
             let _ = self
                 .vcs
                 .delete_refs(&project.root, &format!("refs/vett/pr/{number}/"))
@@ -839,6 +843,12 @@ impl TaskService {
 
 /// The task's pull request among `prs` (open ones first): the one it recorded, or else the
 /// first whose head is its branch.
+/// The ref a review checkout of PR `number` keeps at the head it was checked out at.
+#[must_use]
+pub fn review_head_ref(number: u64) -> String {
+    format!("refs/vett/pr/{number}/head")
+}
+
 fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
     if let Some(number) = task.pr_number
         && let Some(pr) = prs.iter().find(|p| p.number == number)

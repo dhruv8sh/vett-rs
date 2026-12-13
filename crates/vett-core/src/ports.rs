@@ -363,6 +363,9 @@ pub trait Vcs: Send + Sync {
     /// Commits reachable from the worktree at `path`'s `HEAD` that no remote-tracking branch
     /// has (as last fetched). A branch never pushed counts all its commits.
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError>;
+    /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
+    /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without

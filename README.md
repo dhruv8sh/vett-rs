@@ -118,6 +118,7 @@ vett review post <id>                 # post it (asks first)
 vett review retry <id>                # start a failed or cancelled review again
 vett review retry <id> --agents 3     # a PR too large for one agent: split it among 3
 vett review open <id>                 # its pull request in the browser
+vett review checkout 123              # PR #123's head in a worktree, to review it by hand
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree

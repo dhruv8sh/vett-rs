@@ -451,6 +451,27 @@ impl Vcs for GitVcs {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
+        if !rev.starts_with("refs/vett/") {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("refuse to count past `{rev}`"),
+            ));
+        }
+        let verify = format!("{rev}^{{commit}}");
+        if !self
+            .git(path, &["rev-parse", "--verify", "--quiet", &verify])
+            .await?
+            .success()
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("{rev} does not exist"),
+            ));
+        }
+        self.count(path, &["HEAD", "--not", rev, "--remotes"]).await
+    }
+
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
         let out = self
             .git(path, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
