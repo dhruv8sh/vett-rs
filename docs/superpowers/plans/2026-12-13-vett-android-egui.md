@@ -1,7 +1,7 @@
 # vett Android client (egui) — plan
 
 Status: plan + skeleton. Branch `vett/gpui-frontend-for-android`, local only (never pushed).
-Sibling work: `vett/gpui-frontend` (desktop GPUI, `crates/vett-gui`) is being done
+Sibling work: `vett/gpui-frontend` (desktop client, `crates/vett-gui`, switching to egui too) is being done
 by another agent. This branch must not touch `crates/vett-gui`; shared code is
 agreed and moved deliberately (see "Coordination").
 
@@ -17,8 +17,9 @@ on the dev machine. It never runs agents, worktrees or git on the phone.
 
 GPUI has no Android backend upstream, so the phone UI uses **egui via eframe**,
 which runs on Android through `android-activity` (NativeActivity) with the
-wgpu or glow backend. The desktop client stays GPUI (`vett/gpui-frontend`);
-the two share view-models and DTOs, not widgets.
+wgpu or glow backend. The desktop client (`vett/gpui-frontend`) is switching to egui as well, so
+the two can share view-models, DTOs *and* egui widgets; only layout (phone
+vs. window) and platform glue differ.
 
 Known egui-on-Android gaps to handle: soft keyboard show/hide for text fields,
 safe-area insets (status/nav bars), touch-sized widgets and scaling, lifecycle
@@ -78,11 +79,16 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
 7. **Polish**: touch targets, dark theme, back-gesture navigation, release
    signing notes.
 
-## Coordination with the desktop GPUI branch
+## Coordination with the desktop branch
 
 - Formatting in `vett-tui/src/fmt.rs` is wanted by TUI, desktop and phone. The
   desktop plan proposes a shared `vett-view` crate. Do not create it here;
   until it lands, `vett-mobile` keeps its few helpers private and small.
+- Both clients are egui now: pin the same `egui`/`eframe` version in
+  `[workspace.dependencies]`, and agree on one shared crate (e.g. `vett-view`)
+  for view-models + reusable egui widgets (task row, PR/CI badge, review
+  markdown). Whichever branch lands first creates it; the other rebases onto it.
+  `vett-mobile`'s dashboard model is a candidate to move there.
 - The `vett-client` transport change benefits both; land it as its own PR.
 
 ## Testing
