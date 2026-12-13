@@ -126,6 +126,17 @@ pub fn draw(app: &App, frame: &mut Frame) {
     }
 }
 
+/// A newer vett release, or a restart waiting on the updated binary, for the status line.
+fn update_hint(status: &vett_api::StatusDto) -> Option<String> {
+    if status.restart_pending {
+        return Some("⟳ restart pending  ".to_string());
+    }
+    status
+        .update
+        .as_ref()
+        .map(|u| format!("↑ vett {} (`vett update`)  ", u.latest))
+}
+
 fn status_line(app: &App, width: u16) -> Paragraph<'static> {
     let conn = match &app.connection {
         Connection::Connected => Span::from("● connected").green(),
@@ -133,6 +144,9 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
         Connection::Disconnected { .. } => Span::from("○ daemon disconnected").red().bold(),
     };
     let mut right = Vec::new();
+    if let Some(hint) = app.data.status.as_ref().and_then(update_hint) {
+        right.push(Span::from(hint).magenta());
+    }
     if app
         .data
         .status
@@ -246,6 +260,28 @@ mod tests {
         update(&mut app, Msg::Loaded(crate::msg::Loaded::Status(status)));
         let screen = render(&app, 100, 20);
         assert!(screen.contains('☕'), "{screen}");
+    }
+
+    #[test]
+    fn the_status_line_hints_a_new_release_and_a_pending_restart() {
+        let mut app = app();
+        let mut status = status();
+        status.update = Some(Box::new(vett_api::UpdateDto {
+            current: "0.2.0".into(),
+            latest: "0.3.0".into(),
+            tag: "v0.3.0".into(),
+            notes_url: "https://example.com".into(),
+        }));
+        update(
+            &mut app,
+            Msg::Loaded(crate::msg::Loaded::Status(status.clone())),
+        );
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("vett 0.3.0 (`vett update`)"), "{screen}");
+        status.restart_pending = true;
+        update(&mut app, Msg::Loaded(crate::msg::Loaded::Status(status)));
+        let screen = render(&app, 120, 20);
+        assert!(screen.contains("restart pending"), "{screen}");
     }
 
     #[test]

@@ -96,6 +96,7 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
         EventKind::PrMerged => &["notifications.merged"],
         EventKind::CostCap => &["notifications.cost_cap"],
         EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
+        EventKind::UpdateAvailable | EventKind::Updated => &[crate::update::NOTIFY_KEY],
         _ => &[],
     }
 }
@@ -271,6 +272,45 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             };
             Notification::new(tag, title, format!("{path} ({reason})"), Urgency::Low)
         }
+        EventKind::UpdateAvailable => {
+            let latest = text(p, "latest").unwrap_or("?");
+            let current = text(p, "current").unwrap_or("?");
+            let body = if text(p, "auto") == Some("install") {
+                format!("vett {current} is running; it updates itself once vett is idle")
+            } else {
+                format!("vett {current} is running; update with `vett update`")
+            };
+            Notification::new(
+                tag,
+                format!("vett: version {latest} is available"),
+                body,
+                Urgency::Low,
+            )
+            .with_url(url("notes_url"))
+        }
+        EventKind::Updated => {
+            let from = text(p, "from").unwrap_or("?");
+            let to = text(p, "to").unwrap_or("?");
+            let rolled_back = p.get("rolled_back").and_then(Value::as_bool) == Some(true);
+            Notification::new(
+                tag,
+                if rolled_back {
+                    format!("vett: rolled back to {to}")
+                } else {
+                    format!("vett: updated to {to}")
+                },
+                format!(
+                    "from {from}; the daemon restarts on it once idle{}",
+                    if rolled_back {
+                        ""
+                    } else {
+                        " · see what changed"
+                    }
+                ),
+                Urgency::Low,
+            )
+            .with_url(url("notes_url"))
+        }
         _ => return None,
     };
     Some(n)
@@ -289,6 +329,8 @@ fn noun(tag: &str) -> (&'static str, &'static str) {
         "issue.created" => ("issue created", "issues created"),
         "cost.cap" => ("cost cap warning", "cost cap warnings"),
         "worktree.removable" => ("worktree removable", "worktrees removable"),
+        "vett.update_available" => ("update available", "updates available"),
+        "vett.updated" => ("update installed", "updates installed"),
         _ => ("notification", "notifications"),
     }
 }

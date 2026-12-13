@@ -13,7 +13,7 @@ use vett_forge_gh::GhForge;
 use vett_paths::Paths;
 use vett_store_sqlite::SqliteStore;
 use vett_system::{SystemClock, UuidV7Ids};
-use vett_vcs_git::GitVcs;
+use vett_vcs_git::{GitReleases, GitVcs};
 
 use crate::agent::ClaudeLocator;
 use crate::config::{Config, ConfigError};
@@ -136,6 +136,10 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         processes: Arc::new(vett_system::SysProcesses),
         notifier: Arc::from(vett_system::notify::system_notifier()),
         remotes: ssh_remotes(paths.runtime_dir.join("ssh")),
+        releases: Arc::new(GitReleases::new(
+            config.tools.git.clone(),
+            format!("https://github.com/{}.git", vett_core::update::RELEASE_REPO),
+        )),
     };
     // Before binding: an invalid `[builds]` section must not leave a socket behind.
     // `Config::load` validated it already; a `ConfigError` here still reports as `invalid`.
@@ -180,6 +184,8 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     state.start_task_sync();
     state.start_worktree_eval();
     state.start_worktree_gc();
+    state.enable_self_restart();
+    state.start_updates();
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

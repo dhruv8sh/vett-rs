@@ -165,6 +165,13 @@ pub fn user_default(kind: &str) -> String {
 /// Sends one test desktop notification (`POST`), whatever the settings say.
 pub const NOTIFY_TEST: &str = "/v1/notify/test";
 
+/// Checks for a new vett release now, even with `updates.check` off (`POST`,
+/// [`crate::UpdateCheckDto`]).
+pub const UPDATE_CHECK: &str = "/v1/update/check";
+/// `vett update` replaced the binary (`POST` [`crate::UpdateInstalledReq`],
+/// [`crate::UpdateInstalledDto`]): records it and restarts the daemon once idle.
+pub const UPDATE_INSTALLED: &str = "/v1/update/installed";
+
 /// Agent cost totals (`GET`, [`crate::CostParams`]).
 pub const COSTS: &str = "/v1/costs";
 /// Today and the last 7 days by action, and the daily cap (`GET`, `?project=`).

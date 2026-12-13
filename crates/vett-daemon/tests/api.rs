@@ -33,6 +33,7 @@ pub struct Harness {
     pub notifier: Arc<vett_testkit::fakes::FakeNotifier>,
     pub processes: Arc<vett_testkit::fakes::FakeProcesses>,
     pub clock: Arc<FixedClock>,
+    pub releases: Arc<vett_testkit::fakes::FakeReleases>,
     /// The fake runner of each configured remote, by name.
     pub remotes: Remotes,
 }
@@ -77,6 +78,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let clock = Arc::new(FixedClock::default());
     let remotes = Remotes::default();
     let processes = Arc::new(vett_testkit::fakes::FakeProcesses::default());
+    let releases = Arc::new(vett_testkit::fakes::FakeReleases::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -105,6 +107,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
                 Ok(runner as Arc<dyn vett_core::ports::RemoteBuildRunner>)
             })
         },
+        releases: releases.clone(),
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());
@@ -123,6 +126,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         notifier,
         processes,
         clock,
+        releases,
         remotes,
     }
 }
@@ -5178,4 +5182,112 @@ async fn github_poll_delay_backs_off_as_the_budget_drops() {
     // Both below the floor: wait for the reset.
     h.forge.set_rate_limits(gh_limits(0, 0));
     assert!(h.state.github_poll_delay(base).await > Duration::from_secs(3600));
+}
+
+mod updates {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_check_finds_a_release_and_status_hints_it() {
+        let h = harness();
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["update"], Value::Null);
+        h.releases.set(&["v0.1.0", "v99.0.0"]);
+        let (code, body) = call(&h.app, "POST", "/v1/update/check", None).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["available"]["latest"], "99.0.0");
+        assert_eq!(body["auto"], "notify");
+        assert_eq!(body["checks"], true);
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["update"]["tag"], "v99.0.0");
+        let events = h.state.events.since(0, 100).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind.as_str() == "vett.update_available")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_install_restarts_the_daemon_only_once_idle() {
+        let h = harness();
+        // A build is running: the restart waits.
+        let (code, build) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+        assert_eq!(code, StatusCode::OK, "{build}");
+        wait_for_state(&h.app, build["id"].as_str().unwrap(), "running").await;
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": "99.0.0"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["restarting_now"], false, "{body}");
+        assert!(
+            body["waiting_for"].as_str().unwrap().contains("build"),
+            "{body}"
+        );
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["restart_pending"], true);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!h.state.is_shutting_down());
+        assert!(!h.state.restarting());
+
+        h.runner
+            .finish("make a", vett_core::build::BuildOutcome::Exited(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !h.state.is_shutting_down() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(h.state.is_shutting_down());
+        assert!(h.state.restarting());
+        let events = h.state.events.since(0, 100).await.unwrap();
+        let updated: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind.as_str() == "vett.updated")
+            .collect();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].payload["to"], "99.0.0");
+    }
+
+    #[tokio::test]
+    async fn an_older_vett_does_not_take_over_on_its_own() {
+        let h = harness();
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": "0.3.1", "rolled_back": true})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manual"], true, "{body}");
+        assert_eq!(body["restarting_now"], false);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!h.state.is_shutting_down());
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["restart_pending"], false);
+    }
+
+    #[tokio::test]
+    async fn an_idle_daemon_restarts_at_once() {
+        let h = harness();
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": vett_api::VERSION})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["restarting_now"], true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !h.state.is_shutting_down() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(h.state.restarting());
+    }
 }

@@ -81,6 +81,7 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
         state: store.clone(),
         costs: store.clone(),
         remotes: Arc::new(|_, _| unreachable!("no remotes configured")),
+        releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
     };
     let state = AppState::new(ports, paths, Config::default()).unwrap();
     let app = vett_daemon::app(state);

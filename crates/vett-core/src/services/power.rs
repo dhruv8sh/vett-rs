@@ -60,6 +60,11 @@ impl KeepAwakeService {
     }
 
     /// Counts one agent helper call as busy work until the token is dropped.
+    /// Agent helper calls in flight.
+    pub fn helper_count(&self) -> usize {
+        self.helpers.count()
+    }
+
     pub fn helper_call(&self) -> BusyToken {
         self.helpers.enter()
     }

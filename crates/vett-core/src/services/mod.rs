@@ -18,4 +18,5 @@ pub mod reviews;
 pub mod selection;
 pub mod settings;
 pub mod tasks;
+pub mod update;
 pub mod worktrees;
