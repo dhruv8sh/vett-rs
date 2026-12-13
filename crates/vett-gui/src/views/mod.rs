@@ -7,6 +7,7 @@ mod dashboard;
 mod milestones;
 mod prs;
 mod reviews;
+mod settings;
 mod tasks;
 mod worktrees;
 
@@ -19,8 +20,8 @@ use crate::theme;
 use crate::widgets;
 
 /// Whether `view` has a native drawing (the rest show the TUI's own).
-pub fn native(view: ViewId) -> bool {
-    !matches!(view, ViewId::Settings)
+pub fn native(_view: ViewId) -> bool {
+    true
 }
 
 pub fn show(ui: &mut Ui, eng: &mut Engine) {
@@ -32,7 +33,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         ViewId::Tasks => tasks::show(ui, eng),
         ViewId::Milestones => milestones::show(ui, eng),
         ViewId::Worktrees => worktrees::show(ui, eng),
-        ViewId::Settings => {}
+        ViewId::Settings => settings::show(ui, eng),
     }
 }
 

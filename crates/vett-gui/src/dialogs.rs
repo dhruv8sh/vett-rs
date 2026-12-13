@@ -806,7 +806,7 @@ fn author_form(ui: &mut Ui, f: &mut AuthorForm, keys: &mut Keys) {
         }
         Stage::Confirm => {
             heading(ui, &format!("Create this {noun}?"), &f.title);
-            ui.add(egui::Label::new(RichText::new(&f.body).color(theme::TEXT2)).wrap());
+            widgets::md(ui, &f.body);
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button(ui, Kind::Primary, "Create").clicked() {
@@ -838,13 +838,37 @@ fn author_form(ui: &mut Ui, f: &mut AuthorForm, keys: &mut Keys) {
             heading(ui, &format!("New {noun}"), "");
             label(ui, "TITLE");
             ui.add(egui::TextEdit::singleline(&mut f.title).desired_width(f32::INFINITY));
-            label(ui, "DESCRIPTION");
-            ui.add(
-                egui::TextEdit::multiline(&mut f.body)
-                    .code_editor()
-                    .desired_rows(12)
-                    .desired_width(f32::INFINITY),
-            );
+            let preview_id = egui::Id::unique("author-preview");
+            let mut preview: bool = ui.data(|d| d.get_temp(preview_id)).unwrap_or(false);
+            ui.horizontal(|ui| {
+                label(ui, "DESCRIPTION");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(preview, "Preview").clicked() {
+                        preview = true;
+                    }
+                    if ui.selectable_label(!preview, "Write").clicked() {
+                        preview = false;
+                    }
+                });
+            });
+            ui.data_mut(|d| d.insert_temp(preview_id, preview));
+            if preview {
+                widgets::card(ui, |ui| {
+                    ui.set_min_height(220.0);
+                    if f.body.trim().is_empty() {
+                        widgets::dim(ui, "Nothing to preview");
+                    }
+                    widgets::md(ui, &f.body);
+                });
+            } else {
+                ui.add(
+                    egui::TextEdit::multiline(&mut f.body)
+                        .code_editor()
+                        .hint_text("Markdown")
+                        .desired_rows(12)
+                        .desired_width(f32::INFINITY),
+                );
+            }
             match &mut f.kind {
                 AK::Pr {
                     draft,

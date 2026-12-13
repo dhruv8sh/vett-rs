@@ -295,7 +295,7 @@ fn run_inspector(ui: &mut Ui, eng: &mut Engine, r: &ReviewDto) {
     if let Some(d) = &r.draft {
         section(ui, &format!("DRAFT · {} COMMENTS", d.comments.len()));
         ui.horizontal(|ui| verdict(ui, r));
-        ui.add(egui::Label::new(RichText::new(&d.summary).color(theme::TEXT)).wrap());
+        widgets::md(ui, &d.summary);
         for c in &d.comments {
             ui.add_space(6.0);
             widgets::card(ui, |ui| {
@@ -303,7 +303,7 @@ fn run_inspector(ui: &mut Ui, eng: &mut Engine, r: &ReviewDto) {
                     theme::pill(ui, &c.severity, severity(&c.severity));
                     widgets::mono(ui, &format!("{}:{}", c.path, c.line));
                 });
-                ui.add(egui::Label::new(RichText::new(&c.body).color(theme::TEXT2)).wrap());
+                widgets::md(ui, &c.body);
             });
         }
     }

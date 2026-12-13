@@ -96,7 +96,8 @@ most-used TUI views first.
   edited in the window, no terminal editor), milestone input, confirms,
   pickers, notices, label/project checklists, help. Each edits the TUI's
   dialog state and submits by pressing the TUI's key.
-- [ ] Settings stays on the classic drawing.
+- [x] Settings native: scope picker, sections, search, a control per kind (toggle, choice, number, text, command, file list), reset to inherited.
+- [x] Markdown rendering (egui_commonmark) for review drafts, milestone descriptions and the PR/issue body (Write / Preview).
 - [x] TUI boxes painted as rounded cards with a header strip (accent when
   the pane has focus).
 - [x] Terminal dock: launched agent sessions and "open shell" run in the

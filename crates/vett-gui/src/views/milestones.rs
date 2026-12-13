@@ -205,7 +205,7 @@ fn milestone_inspector(ui: &mut Ui, eng: &mut Engine, m: &MilestoneDto) {
     widgets::kv_text(ui, "number", &format!("#{}", m.number));
     if !m.description.is_empty() {
         section(ui, "DESCRIPTION");
-        ui.add(eframe::egui::Label::new(RichText::new(&m.description).color(theme::TEXT2)).wrap());
+        widgets::md(ui, &m.description);
     }
 }
 

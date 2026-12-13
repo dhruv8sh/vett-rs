@@ -338,6 +338,16 @@ pub fn when(at: &str) -> String {
     }
 }
 
+/// `text` rendered as markdown (headings, lists, code, links, tables).
+pub fn md(ui: &mut Ui, text: &str) {
+    type Cache = std::sync::Arc<std::sync::Mutex<egui_commonmark::CommonMarkCache>>;
+    let id = egui::Id::unique("markdown-cache");
+    let cache: Cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Cache>(id).clone());
+    if let Ok(mut c) = cache.lock() {
+        egui_commonmark::CommonMarkViewer::new().show(ui, &mut c, text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
