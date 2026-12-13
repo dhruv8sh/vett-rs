@@ -323,3 +323,19 @@ pub fn review_cancel(key: &str) -> String {
 pub fn review_log(key: &str) -> String {
     format!("{}/log", review(key))
 }
+
+/// Paired devices (local socket): `GET` lists them.
+pub const DEVICES: &str = "/v1/devices";
+/// A paired device (local socket): `DELETE` revokes it.
+pub const DEVICE: &str = "/v1/devices/{id}";
+/// Open pairing (local socket): `POST`.
+pub const DEVICES_PAIRING: &str = "/v1/devices/pairing";
+/// Redeem a pairing code (device listener only, no token): `POST`.
+pub const DEVICES_PAIR: &str = "/v1/devices/pair";
+
+pub fn device(id: &str) -> String {
+    format!(
+        "/v1/devices/{}",
+        percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
+    )
+}
