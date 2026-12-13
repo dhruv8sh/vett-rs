@@ -1,10 +1,11 @@
-# vett GPUI frontend — plan
+# vett desktop frontend (egui) — plan
 
-Status: plan only. Branch `vett/gpui-frontend`, local only (never pushed).
+Status: in progress. Branch `vett/gpui-frontend`, local only (never pushed).
 
 ## Goal
 
-A native desktop window for vett, built with GPUI, that sits beside the TUI as a
+A native desktop window for vett, built with egui/eframe (GPUI was tried first:
+its crates.io release needs Rust 1.100 and does not build on stable), that sits beside the TUI as a
 second client of the daemon. It does no domain work itself: like `vett-tui`, it
 talks to `vett-daemon` over its socket through `vett-client`, and redraws from
 the daemon's SSE event stream.
@@ -12,22 +13,22 @@ the daemon's SSE event stream.
 ## Architecture
 
 - New crate `crates/vett-gui` (binary `vett-gui`, plus a library for tests).
-  Deps: `gpui`, `vett-api`, `vett-client`, `vett-launch`, `tokio`, `anyhow`.
-- **Not a default workspace build target.** GPUI pulls a large native tree
-  (Metal on macOS, Vulkan/Wayland/X11 on Linux). Keep it in the workspace but
+  Deps: `eframe`, `vett-api`, `vett-client`, `vett-launch`, `tokio`, `anyhow`.
+- **Not a default workspace build target.** eframe pulls winit, glow and
+  Wayland/X11. Keep it in the workspace but
   out of `default-members`, so `justrust check` / CI for the rest stay fast.
   A separate CI job for it is a later decision.
-- **Runtime bridge.** `vett-client` is tokio-based; GPUI has its own executor.
-  Run a tokio runtime on a background thread; GPUI entities send requests
-  through a channel and receive results back via `cx.spawn` +
-  `AsyncApp::update`. One `DaemonHandle` global owns this.
+- **Runtime bridge.** `vett-client` is tokio-based; egui repaints on the main
+  thread. A tokio runtime runs on background threads; each reply comes back
+  as a `Msg` on a channel and calls `request_repaint`. `App` drains it each
+  frame.
 - **Events.** One task subscribes to `client.events(Since::Now)` and maps each
   event to an entity refresh (same mapping as `vett-tui/src/refresh.rs`).
 - **Reuse, don't fork.** Pure formatting in `vett-tui/src/fmt.rs` (durations,
   status labels, who/hits) is UI-agnostic. Move it into a small shared crate
   (`vett-view`?) or make it public in `vett-tui`, before the GUI copies it.
 - `vett gui` subcommand in `vett-cli` that execs `vett-gui` if installed
-  (mirrors `vett tui`), so the CLI does not link GPUI.
+  (mirrors `vett tui`), so the CLI does not link eframe.
 
 ## Milestones
 
@@ -48,13 +49,17 @@ most-used TUI views first.
 
 - Keep view state in plain structs with update functions, tested without a
   window (as `vett-tui`'s `msg`/`effect` split does).
-- GPUI `TestAppContext` for entity wiring; `vett-testkit` for a fake daemon.
+- `egui_kittest` for widget tests; `vett-testkit` for a fake daemon.
 - `justrust test -p vett-gui`.
 
 ## Open questions
 
-- GPUI source: crates.io release vs git pin to zed. Pin a rev either way.
-- Does GPUI's license (Apache-2.0) and dep tree pass `deny.toml`? Check in
-  milestone 1 before writing views.
+- Does eframe's dep tree pass `deny.toml`?
 - Shared view-model crate now, or after the GUI proves which bits are shared?
-- MSRV: GPUI likely needs newer than 1.89; GUI crate may set its own.
+- A mobile egui frontend is being planned on another branch: share a view crate with it.
+
+## Progress
+
+- [x] Milestone 1 skeleton, plus the start of 2: status bar (daemon version,
+  pid, socket), projects sidebar, tasks grid coloured by status, live event
+  console. Devtools look: near-black panels, monospace throughout.
