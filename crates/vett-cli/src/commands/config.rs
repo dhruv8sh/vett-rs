@@ -101,12 +101,21 @@ fn print_list(all: &SettingsDto) {
             out!("");
             out!("[{section}]");
         }
-        let source = if s.from_config {
+        let source = if s.from_config && s.source == "project" {
+            "project (.vett/project.toml)".to_string()
+        } else if s.from_config {
             "global (config file)".to_string()
         } else {
             s.source.clone()
         };
         out!("  {:width$}  {}  ({source})", s.key, show_value(s));
+    }
+    if !all.problems.is_empty() {
+        out!("");
+        out!("Problems (ignored):");
+        for p in &all.problems {
+            out!("  {p}");
+        }
     }
 }
 

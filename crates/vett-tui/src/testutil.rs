@@ -696,6 +696,7 @@ pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
                 json!(300),
             ),
         ],
+        problems: Vec::new(),
     }
 }
 

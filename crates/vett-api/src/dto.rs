@@ -2106,6 +2106,9 @@ pub struct SettingsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
     pub settings: Vec<SettingDto>,
+    /// What is wrong with the project's `.vett/project.toml` (those parts are ignored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 impl SettingsDto {
