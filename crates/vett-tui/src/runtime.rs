@@ -919,10 +919,11 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     Msg::Done(Done::Launched {
         slug: name,
         terminal: outcome.target,
@@ -982,10 +983,11 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     let recorded = client
         .post_query::<_, _, TaskDto>(
             &routes::task_launched(&spec.task_id),
