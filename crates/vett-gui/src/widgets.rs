@@ -250,50 +250,69 @@ pub fn table(
     mut cell: impl FnMut(&mut Ui, usize, usize),
 ) -> Option<(usize, bool)> {
     let mut clicked = None;
-    ui.push_id(id, |ui| {
-        let mut t = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .auto_shrink([false, false]);
-        for c in cols {
-            t = t.column(match c.width {
-                Width::Fixed(w) => Column::exact(w),
-                Width::Fill => Column::remainder().at_least(120.0).clip(true),
-            });
-        }
-        if let Some(s) = selected {
-            t = t.scroll_to_row(s, None);
-        }
-        t.header(26.0, |mut h| {
-            for c in cols {
-                h.col(|ui| {
-                    ui.label(
-                        RichText::new(c.title)
-                            .color(theme::TEXT3)
-                            .small()
-                            .family(theme::bold()),
-                    );
-                });
-            }
+    // Scroll to the selection only when it moved (keys, a click elsewhere): scrolling
+    // the list by hand must not be pulled back to it.
+    let last_id = egui::Id::unique(("table-selected", id));
+    let last: Option<Option<usize>> = ui.data(|d| d.get_temp(last_id));
+    let follow = last.is_some_and(|l| l != selected);
+    ui.data_mut(|d| d.insert_temp(last_id, selected));
+    let min_width: f32 = cols
+        .iter()
+        .map(|c| match c.width {
+            Width::Fixed(w) => w + 12.0,
+            Width::Fill => 260.0,
         })
-        .body(|body| {
-            body.rows(30.0, rows, |mut row| {
-                let i = row.index();
-                row.set_selected(selected == Some(i));
-                for c in 0..cols.len() {
-                    row.col(|ui| cell(ui, i, c));
+        .sum();
+    egui::ScrollArea::horizontal()
+        .id_salt(("table-h", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(min_width.max(ui.available_width()));
+            ui.push_id(id, |ui| {
+                let mut t = TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .sense(Sense::click())
+                    .cell_layout(Layout::left_to_right(Align::Center))
+                    .auto_shrink([false, false]);
+                for c in cols {
+                    t = t.column(match c.width {
+                        Width::Fixed(w) => Column::exact(w),
+                        Width::Fill => Column::remainder().at_least(260.0).clip(true),
+                    });
                 }
-                let r = row.response();
-                if r.double_clicked() {
-                    clicked = Some((i, true));
-                } else if r.clicked() {
-                    clicked = Some((i, false));
+                if let (true, Some(s)) = (follow, selected) {
+                    t = t.scroll_to_row(s, None);
                 }
+                t.header(26.0, |mut h| {
+                    for c in cols {
+                        h.col(|ui| {
+                            ui.label(
+                                RichText::new(c.title)
+                                    .color(theme::TEXT3)
+                                    .small()
+                                    .family(theme::bold()),
+                            );
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(30.0, rows, |mut row| {
+                        let i = row.index();
+                        row.set_selected(selected == Some(i));
+                        for c in 0..cols.len() {
+                            row.col(|ui| cell(ui, i, c));
+                        }
+                        let r = row.response();
+                        if r.double_clicked() {
+                            clicked = Some((i, true));
+                        } else if r.clicked() {
+                            clicked = Some((i, false));
+                        }
+                    });
+                });
             });
         });
-    });
     clicked
 }
 
