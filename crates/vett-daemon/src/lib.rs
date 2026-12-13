@@ -4,6 +4,7 @@ pub mod agent;
 pub mod bus;
 pub mod config;
 mod convert;
+pub mod devices;
 mod disk;
 mod error;
 mod extract;

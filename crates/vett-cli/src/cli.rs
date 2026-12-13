@@ -109,6 +109,11 @@ pub enum Command {
         #[command(subcommand)]
         command: NotifyCommand,
     },
+    /// Pair a phone with this machine's daemon over the local network, and manage paired phones
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
@@ -214,6 +219,24 @@ pub enum GhCommand {
         #[arg(long)]
         fresh: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Show an address and a one-time code to type into the vett phone app
+    /// (starts the daemon's device listener on the local network)
+    Pair {
+        /// Let the phone act too: post and cancel reviews, cancel builds, change tasks
+        #[arg(long)]
+        write: bool,
+        /// What to call the phone (default: the name it sends)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List paired phones
+    List,
+    /// Unpair a phone, by id or name; it can no longer connect
+    Revoke { device: String },
 }
 
 #[derive(Debug, Subcommand)]

@@ -6,6 +6,8 @@
 mod backend;
 mod demo;
 mod icons;
+mod paired;
+mod pairing;
 mod theme;
 mod ui;
 mod views;
@@ -26,6 +28,9 @@ pub enum Source {
     Demo,
     /// The daemon on this machine's socket (desktop preview). Never starts one.
     Socket(PathBuf),
+    /// A paired computer's daemon over the network, with the pairing kept in
+    /// this directory; the pairing screen first if there is none.
+    Paired(PathBuf),
 }
 
 /// Runs the app until its window closes.
@@ -101,13 +106,13 @@ fn run_with(
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let backend = match source {
-                Source::Demo => backend::Backend::Demo,
-                Source::Socket(socket) => backend::Backend::Daemon(Box::new(
+            let app = match source {
+                Source::Demo => MobileApp::new(backend::Backend::Demo),
+                Source::Socket(socket) => MobileApp::new(backend::Backend::Daemon(Box::new(
                     backend::Daemon::start(vett_client::Client::new(socket), cc.egui_ctx.clone())?,
-                )),
+                ))),
+                Source::Paired(dir) => MobileApp::paired(dir, &cc.egui_ctx),
             };
-            let app = MobileApp::new(backend);
             Ok(Box::new(match insets {
                 Some(f) => app.with_insets(f),
                 None => app,
@@ -134,6 +139,10 @@ pub fn preview_options() -> eframe::NativeOptions {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // Edge to edge: the window spans the status and navigation bars; the
     // content rect is the part they leave free.
+    // The app's private storage; demo data if Android gives none.
+    let source = app
+        .internal_data_path()
+        .map_or(Source::Demo, Source::Paired);
     let bars = app.clone();
     let insets: InsetSource = Box::new(move || {
         let w = bars.native_window()?;
@@ -146,8 +155,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     };
     // One frame in flight instead of two: a tap shows up a frame sooner.
     options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
-    // Demo data until the paired-device transport exists (remote-access spec).
-    if let Err(e) = run_with(options, Source::Demo, Some(insets)) {
+    if let Err(e) = run_with(options, source, Some(insets)) {
         eprintln!("vett: {e}");
     }
 }

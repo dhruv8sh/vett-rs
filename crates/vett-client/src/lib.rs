@@ -47,7 +47,9 @@ const GIT_REPO_ENV: &[&str] = &[
     "GIT_PREFIX",
 ];
 #[cfg(feature = "remote")]
-pub use remote::{RemoteEndpoint, fingerprint, fingerprint_hex, parse_fingerprint};
+pub use remote::{
+    PairError, RemoteEndpoint, fingerprint, fingerprint_hex, pair, parse_fingerprint,
+};
 pub use sse::{EventStream, Since};
 pub use tasks::SUGGEST_BASE_TIMEOUT;
 

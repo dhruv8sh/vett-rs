@@ -75,7 +75,15 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         shutdown_state.stop_work().await;
     };
 
-    let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
+    // Paired phones: off the network until the local user pairs one.
+    let devices = crate::devices::DeviceService::new(
+        paths.data_dir.join("devices"),
+        vett_api::DEFAULT_PORT,
+        crate::app(state.clone()),
+    );
+    devices.start_if_paired().await;
+    let app = crate::app(state).merge(devices.admin_routes());
+    let served = axum::serve(PeerCheckedListener::new(listener), app)
         .with_graceful_shutdown(shutdown)
         .await;
     drop(socket);

@@ -29,7 +29,7 @@ serde.workspace = true
 epaint = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui-phosphor = { version = "0.15", features = ["regular", "fill"] }
 egui_commonmark = "0.27"
-vett-client.workspace = true
+vett-client = { workspace = true, features = ["remote"] }
 vett-paths.workspace = true
 futures.workspace = true
 tokio.workspace = true

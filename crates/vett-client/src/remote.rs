@@ -88,20 +88,9 @@ pub(crate) fn provider() -> CryptoProvider {
 
 impl Remote {
     pub(crate) fn new(endpoint: RemoteEndpoint) -> Self {
-        let provider = Arc::new(provider());
-        let verifier = Pinned {
-            fingerprint: endpoint.fingerprint,
-            provider: provider.clone(),
-        };
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("ring supports TLS 1.3")
-            .dangerous() // a pinned certificate instead of a CA: see `Pinned`
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
         Self {
+            connector: connector(Some(endpoint.fingerprint)),
             endpoint,
-            connector: TlsConnector::from(Arc::new(config)),
         }
     }
 
@@ -118,10 +107,28 @@ impl Remote {
     }
 }
 
+/// TLS 1.3 to a certificate pinned by fingerprint, or (`None`, pairing only)
+/// to whichever certificate the daemon shows: pairing then proves it.
+fn connector(pin: Option<[u8; 32]>) -> TlsConnector {
+    let provider = Arc::new(provider());
+    let verifier = Pinned {
+        fingerprint: pin,
+        provider: provider.clone(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("ring supports TLS 1.3")
+        .dangerous() // a pinned certificate instead of a CA: see `Pinned`
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
 /// Accepts only the certificate pinned at pairing; signatures are still checked.
 #[derive(Debug)]
 struct Pinned {
-    fingerprint: [u8; 32],
+    /// `None` while pairing: any certificate, which the pairing proofs bind.
+    fingerprint: Option<[u8; 32]>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -134,7 +141,10 @@ impl ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(end_entity.as_ref()) == self.fingerprint {
+        if self
+            .fingerprint
+            .is_none_or(|pin| fingerprint(end_entity.as_ref()) == pin)
+        {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -177,6 +187,98 @@ impl ServerCertVerifier for Pinned {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+/// Why pairing failed, in words for the person holding the phone.
+#[derive(Debug, thiserror::Error)]
+pub enum PairError {
+    #[error("cannot reach {addr}: {source}")]
+    Connect {
+        addr: String,
+        source: std::io::Error,
+    },
+    #[error("the daemon refused the code: it is wrong or expired; run `vett device pair` again")]
+    Refused,
+    #[error(
+        "the daemon could not prove it knows the code: someone may be intercepting this network"
+    )]
+    NotTheDaemon,
+    #[error("unexpected answer from {addr}: {detail}")]
+    Protocol { addr: String, detail: String },
+}
+
+/// Pairs with the daemon listening at `addr` using the code `vett device
+/// pair` showed. Returns the endpoint to keep and the scope granted.
+pub async fn pair(
+    addr: &str,
+    code: &str,
+    device_name: &str,
+) -> Result<(RemoteEndpoint, String), PairError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let protocol = |detail: String| PairError::Protocol {
+        addr: addr.to_string(),
+        detail,
+    };
+    let connect = |source| PairError::Connect {
+        addr: addr.to_string(),
+        source,
+    };
+    let tcp = tokio::time::timeout(std::time::Duration::from_secs(8), TcpStream::connect(addr))
+        .await
+        .map_err(|_| connect(std::io::Error::from(std::io::ErrorKind::TimedOut)))?
+        .map_err(connect)?;
+    let name = ServerName::try_from("vett.local").expect("valid DNS name");
+    let mut tls = connector(None).connect(name, tcp).await.map_err(connect)?;
+    let cert = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| protocol("no certificate".into()))?;
+    let fp = fingerprint(cert.as_ref());
+    let fp_hex = fingerprint_hex(&fp);
+    let body = serde_json::to_vec(&vett_api::DevicePairReq {
+        proof: vett_api::pair_proof(vett_api::ProofRole::Device, code, &fp_hex),
+        device_name: device_name.to_string(),
+    })
+    .map_err(|e| protocol(e.to_string()))?;
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: vett.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        vett_api::routes::DEVICES_PAIR,
+        body.len()
+    );
+    tls.write_all(head.as_bytes()).await.map_err(connect)?;
+    tls.write_all(&body).await.map_err(connect)?;
+    let mut reply = Vec::new();
+    // A daemon closing without TLS close_notify still sent its whole answer.
+    if let Err(e) = tls.read_to_end(&mut reply).await
+        && reply.is_empty()
+    {
+        return Err(connect(e));
+    }
+    let text = String::from_utf8_lossy(&reply);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| protocol("no HTTP answer".into()))?;
+    let status = head.split_whitespace().nth(1).unwrap_or_default();
+    match status {
+        "200" => {}
+        "403" => return Err(PairError::Refused),
+        other => return Err(protocol(format!("HTTP {other}"))),
+    }
+    let paired: vett_api::DevicePairedDto =
+        serde_json::from_str(body.trim()).map_err(|e| protocol(e.to_string()))?;
+    if paired.proof != vett_api::pair_proof(vett_api::ProofRole::Daemon, code, &fp_hex) {
+        return Err(PairError::NotTheDaemon);
+    }
+    Ok((
+        RemoteEndpoint {
+            addr: addr.to_string(),
+            fingerprint: fp,
+            token: paired.token,
+        },
+        paired.scope,
+    ))
 }
 
 #[cfg(test)]

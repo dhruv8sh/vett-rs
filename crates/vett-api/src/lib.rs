@@ -10,6 +10,7 @@ pub mod routes;
 pub mod text;
 pub mod units;
 
+pub use devices::*;
 pub use dto::*;
 pub use error::*;
 pub use milestones::*;

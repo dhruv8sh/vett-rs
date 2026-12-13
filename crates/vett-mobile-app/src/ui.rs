@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 use vett_mobile::{Action, Connection, Dashboard, Effect, Msg, View};
 
 use crate::backend::Backend;
+use crate::pairing::PairScreen;
 use crate::{icons, theme, views, widgets};
 
 /// Bottom navigation: the four most used views, then "More".
@@ -40,6 +41,12 @@ pub struct MobileApp {
     toast_at: Option<f64>,
     /// Where the system bars' sizes come from; none on desktop.
     insets: Option<Box<dyn Fn() -> Option<crate::Insets>>>,
+    /// Where the pairing is kept (phone); `None` when not pairing at all.
+    store: Option<std::path::PathBuf>,
+    /// The pairing screen, while it is shown.
+    pair: Option<PairScreen>,
+    /// Whether back closes the pairing screen (opened from More, over data).
+    pair_closable: bool,
 }
 
 impl MobileApp {
@@ -51,11 +58,128 @@ impl MobileApp {
             pull: 0.0,
             toast_at: None,
             insets: None,
+            store: None,
+            pair: None,
+            pair_closable: false,
         };
         if matches!(app.backend, Backend::Demo) {
             app.send(Msg::Connected, None);
         }
         app
+    }
+
+    /// The app on a phone: the saved computer's daemon, or the pairing
+    /// screen when there is none (or it cannot be reached at start).
+    pub fn paired(dir: std::path::PathBuf, ctx: &egui::Context) -> Self {
+        let mut app = Self::new(Backend::Demo);
+        match crate::paired::load(&dir) {
+            Some(saved) => {
+                if let Err(e) = app.connect(&saved, ctx) {
+                    app.pair = Some(PairScreen::again(&saved.endpoint.addr, Some(e.to_string())));
+                }
+            }
+            None => app.pair = Some(PairScreen::default()),
+        }
+        app.store = Some(dir);
+        app
+    }
+
+    /// Switches to `saved`'s daemon, starting over with its data.
+    fn connect(
+        &mut self,
+        saved: &crate::paired::Paired,
+        ctx: &egui::Context,
+    ) -> std::io::Result<()> {
+        let client = vett_client::Client::remote(saved.endpoint.clone());
+        self.backend = Backend::Daemon(Box::new(crate::backend::Daemon::start(
+            client,
+            ctx.clone(),
+        )?));
+        self.dashboard = Dashboard::default();
+        self.sheet = Sheet::None;
+        Ok(())
+    }
+
+    /// Android's back button (winit's `BrowserBack`; Escape in the preview).
+    fn back_key(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        if !ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
+        {
+            return;
+        }
+        if self.pair.is_some() {
+            // Back leaves the pairing screen only if something is behind it.
+            if self.pair_closable {
+                self.pair = None;
+            } else {
+                msgs.push(Msg::Back);
+            }
+        } else if self.sheet == Sheet::None || self.dashboard.confirm().is_some() {
+            msgs.push(Msg::Back);
+        } else {
+            self.sheet = Sheet::None;
+        }
+    }
+
+    /// The pairing screen in place of everything else.
+    fn pairing_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let bars = self.bars(ctx);
+        ctx.data_mut(|d| d.insert_temp(bars_id(), bars));
+        let mut msgs = Vec::new();
+        self.back_key(ctx, &mut msgs);
+        for msg in msgs {
+            self.send(msg, Some(ctx));
+        }
+        let Some(screen) = self.pair.as_mut() else {
+            return;
+        };
+        let mut outcome = None;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: 20 + bars.left,
+                        right: 20 + bars.right,
+                        top: 16 + bars.top,
+                        bottom: 16 + bars.bottom,
+                    }),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        outcome = screen.show(ui);
+                    });
+            });
+        match outcome {
+            Some(crate::pairing::Outcome::Paired(saved)) => {
+                if let Some(dir) = &self.store
+                    && let Err(e) = crate::paired::save(dir, &saved)
+                {
+                    self.pair = Some(PairScreen::again(
+                        &saved.endpoint.addr,
+                        Some(format!("cannot save the pairing: {e}")),
+                    ));
+                    return;
+                }
+                match self.connect(&saved, ctx) {
+                    Ok(()) => self.pair = None,
+                    Err(e) => {
+                        self.pair =
+                            Some(PairScreen::again(&saved.endpoint.addr, Some(e.to_string())));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Some(crate::pairing::Outcome::Demo) => {
+                self.pair = None;
+                self.backend = Backend::Demo;
+                self.dashboard = Dashboard::default();
+                self.send(Msg::Connected, Some(ctx));
+                ctx.request_repaint();
+            }
+            None => {}
+        }
     }
 
     /// Where the system bars' sizes come from (Android); none on desktop.
@@ -104,15 +228,10 @@ impl eframe::App for MobileApp {
         let ctx = ui.ctx().clone();
         let mut msgs = self.backend.poll();
         let sheet_before = self.sheet;
-        // winit maps Android's back button to BrowserBack; Escape is the desktop preview's.
-        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
-        {
-            if self.sheet == Sheet::None || self.dashboard.confirm().is_some() {
-                msgs.push(Msg::Back);
-            } else {
-                self.sheet = Sheet::None;
-            }
+        if self.pair.is_some() {
+            return self.pairing_screen(ui, &ctx);
         }
+        self.back_key(&ctx, &mut msgs);
 
         let detail = self.dashboard.screen().is_some();
         let bars = self.bars(&ctx);
@@ -394,15 +513,27 @@ impl MobileApp {
                     self.dashboard.view() == view,
                 );
                 if row {
-                    picked = Some(view);
+                    picked = Some(Some(view));
                 }
+            }
+            if self.store.is_some()
+                && sheet_row(ui, icons::ph::DEVICE_MOBILE, "Pair with a computer", false)
+            {
+                picked = Some(None);
             }
             picked
         });
         match picked {
-            SheetResult::Picked(view) => {
+            SheetResult::Picked(Some(view)) => {
                 msgs.push(Msg::Show(view));
                 self.sheet = Sheet::None;
+            }
+            SheetResult::Picked(None) => {
+                // Pairing again replaces the saved computer once it succeeds;
+                // until then the old one is kept on disk.
+                self.sheet = Sheet::None;
+                self.pair = Some(PairScreen::default());
+                self.pair_closable = true;
             }
             SheetResult::Dismissed => self.sheet = Sheet::None,
             SheetResult::Open => {}

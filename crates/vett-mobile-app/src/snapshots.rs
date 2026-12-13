@@ -126,3 +126,26 @@ fn every_glyph_the_ui_uses_is_in_the_bundled_fonts() {
     missing.dedup();
     assert!(missing.is_empty(), "no glyph for {missing:?}");
 }
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored"]
+fn pairing_snapshot() {
+    let dir = std::env::var_os("VETT_SNAPSHOT_DIR").map_or_else(std::env::temp_dir, Into::into);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let path = store.path().to_path_buf();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(412.0, 892.0))
+        .with_pixels_per_point(2.0)
+        .wgpu()
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            MobileApp::paired(path.clone(), &cc.egui_ctx)
+        });
+    for _ in 0..3 {
+        h.run();
+    }
+    let out = dir.join("pairing.png");
+    h.render().expect("rendered").save(&out).unwrap();
+    eprintln!("wrote {}", out.display());
+}
