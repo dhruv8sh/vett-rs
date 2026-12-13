@@ -186,7 +186,7 @@ fn error_text(e: &ClientError) -> String {
 
 /// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
-fn spawn_effect(
+pub fn spawn_effect(
     client: Client,
     options: Arc<Options>,
     fetch_opts: FetchOptions,
@@ -1615,7 +1615,7 @@ async fn open_url(client: &Client, url: &str) -> Result<(), String> {
 }
 
 /// Runs a command on the real terminal (the TUI is suspended).
-async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
+pub async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
     let status = tokio::process::Command::new(program)
         .args(args)
         .status()
@@ -1631,7 +1631,7 @@ async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
 /// Edits `initial` in the user's editor (`apps.editor`, else `$VISUAL`, `$EDITOR`, `vi`)
 /// with the TUI suspended, and returns the result. The command is split into words, never
 /// run by a shell.
-async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
+pub async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
     let file = tempfile::Builder::new()
         .prefix("vett-")
         .suffix(suffix)
@@ -1656,7 +1656,7 @@ async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, St
 
 /// Follows the daemon's event stream, reconnecting with backoff whenever it ends, and
 /// reports the connection state. Ends when the app is gone.
-async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
+pub async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
     let mut backoff = SSE_FIRST_BACKOFF;
     loop {
         let reason = match client.events(Since::Now).await {

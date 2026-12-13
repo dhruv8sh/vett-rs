@@ -68,3 +68,14 @@ most-used TUI views first.
   post (behind a confirm dialog, guarded by the shown draft) and
   cancel/discard. Filter box, `j`/`k`/`1`/`2`/`/`/`r`/`esc` keys.
 - [x] `vett gui` opens `vett-gui` from beside vett or PATH.
+- [x] Parity with the TUI by hosting it: the GUI runs `vett_tui::app::App`,
+  `step` and `runtime::spawn_effect` (now public), so every view, dialog,
+  form and key works as in the TUI. The current view is the TUI's own frame,
+  painted cell by cell in the GUI font and palette (box drawing as real
+  rounded lines), with keys, clicks, hover and the wheel passed through.
+  Native top bar, view sidebar with counts, focus bar. The earlier native
+  tasks/reviews tables were replaced by this.
+- [ ] Native egui drawing per view (reading `App` state), most used first;
+  the canvas stays as the fallback for views not yet ported and for dialogs.
+- [ ] Terminal-bound effects: `Suspend`/`Edit` run detached, so a
+  terminal-only `apps.editor` cannot work from the window yet.

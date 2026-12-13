@@ -1,18 +1,44 @@
-//! `vett-gui`: a desktop window onto the vett daemon.
+//! `vett-gui`: the vett TUI's features in a desktop window.
 
 mod app;
-mod daemon;
-mod state;
+mod canvas;
+mod engine;
+mod input;
 mod theme;
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use eframe::egui;
+use vett_client::{Autostart, Client};
+use vett_paths::Paths;
+
+/// A client that starts the daemon when the `vett` binary sits beside this one.
+pub fn client(paths: &Paths) -> Client {
+    let client = Client::new(paths.socket());
+    match vett_binary() {
+        Some(program) => client.with_autostart(Autostart {
+            program,
+            log_file: paths.daemon_log(),
+            startup_error: paths.startup_error_file(),
+            wait: Duration::from_secs(5),
+        }),
+        None => client,
+    }
+}
+
+fn vett_binary() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.with_file_name("vett");
+    p.is_file().then_some(p)
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vett")
             .with_app_id("vett")
-            .with_inner_size([1180.0, 760.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -20,8 +46,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            let daemon = daemon::Daemon::start(cc.egui_ctx.clone())?;
-            Ok(Box::new(app::App::new(daemon)))
+            let engine = engine::Engine::start(cc.egui_ctx.clone())?;
+            Ok(Box::new(app::App::new(engine)))
         }),
     )
 }
