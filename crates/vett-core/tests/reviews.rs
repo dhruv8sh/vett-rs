@@ -16,7 +16,8 @@ use vett_core::review::{
 use vett_core::selection::{Origin, PersonaRef, Profile};
 use vett_core::services::events::EventLog;
 use vett_core::services::reviews::{
-    GuidePlan, MAX_INTERRUPTIONS, Pumped, Recovered, ReviewPaths, ReviewService, StartReview,
+    AgentLimits, GuidePlan, MAX_INTERRUPTIONS, Pumped, Recovered, ReviewPaths, ReviewService,
+    StartReview,
 };
 use vett_core::settings::{ProfileOverride, Scope};
 use vett_core::task::TaskPriority;
@@ -96,6 +97,10 @@ struct H {
 }
 
 async fn harness(max: usize) -> H {
+    harness_with(max, AgentLimits::default()).await
+}
+
+async fn harness_with(max: usize, limits: AgentLimits) -> H {
     let store = Arc::new(MemStore::default());
     let forge = Arc::new(FakeForge::with_user("me"));
     let vcs = Arc::new(FakeVcs::default());
@@ -117,22 +122,25 @@ async fn harness(max: usize) -> H {
         inserts_left: Mutex::new(None),
     });
     let guides = Arc::new(FakeSelectionFiles::default());
-    let reviews = Arc::new(ReviewService::new(
-        flaky.clone(),
-        store.clone(),
-        guides.clone(),
-        forge.clone(),
-        vcs.clone(),
-        agent.clone(),
-        clock.clone(),
-        Arc::new(SeqIds::default()),
-        events,
-        ReviewPaths {
-            work_dir: PathBuf::from("/data/reviews"),
-            log_dir: PathBuf::from("/logs/reviews"),
-        },
-        max,
-    ));
+    let reviews = Arc::new(
+        ReviewService::new(
+            flaky.clone(),
+            store.clone(),
+            guides.clone(),
+            forge.clone(),
+            vcs.clone(),
+            agent.clone(),
+            clock.clone(),
+            Arc::new(SeqIds::default()),
+            events,
+            ReviewPaths {
+                work_dir: PathBuf::from("/data/reviews"),
+                log_dir: PathBuf::from("/logs/reviews"),
+            },
+            max,
+        )
+        .with_limits(limits),
+    );
     H {
         store,
         flaky,
@@ -2122,4 +2130,155 @@ async fn post_records_a_review_already_on_github_instead_of_posting_it_again() {
     let posted = h.reviews.post(run.id, false, None).await.unwrap();
     assert_eq!(posted.state, ReviewState::Posted);
     assert_eq!(h.forge.posted().len(), 1, "not posted a second time");
+}
+
+// ---- concurrency limits ----
+
+impl H {
+    /// A gadget PR requesting review, fetchable at its head.
+    fn request_gadget(&self, number: u64) {
+        self.forge.add_review_request(review_request(
+            "acme/gadget",
+            number,
+            "2026-11-26T08:00:00Z",
+        ));
+        self.vcs
+            .set_pr_head("/src/gadget", number, &format!("head-{number}"));
+    }
+
+    async fn start_in(&self, project: ProjectId, number: u64) -> ReviewRun {
+        self.clock.advance_secs(1);
+        self.reviews
+            .start(StartReview {
+                force_over_cap: false,
+                agents: None,
+                items: vec![(project, number)],
+                profile: over("high"),
+                guides: GuidePlan::default(),
+                priority: None,
+            })
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Finishes the running review of `url` and waits for its future.
+    async fn finish_one(&self, url: &str, task: tokio::task::JoinHandle<CoreResult<()>>) {
+        until(|| self.agent.running().iter().any(|u| u == url)).await;
+        self.agent.finish(url, ReviewOutcome::Failed("done".into()));
+        task.await.unwrap().unwrap();
+    }
+}
+
+fn gadget_url(number: u64) -> String {
+    format!("https://github.com/acme/gadget/pull/{number}")
+}
+
+#[tokio::test]
+async fn a_project_limit_of_one_queues_the_second_review_until_the_first_ends() {
+    let h = harness(4).await;
+    h.set(
+        Scope::Project(h.widget.id),
+        "agent.max_concurrent",
+        serde_json::json!(1),
+    )
+    .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    h.request_gadget(3);
+    let first = h.start_in(h.widget.id, 1).await;
+    let second = h.start_in(h.widget.id, 2).await;
+    let other = h.start_in(h.gadget.id, 3).await;
+
+    let started = pump(&h).await;
+    assert_eq!(started.len(), 2, "widget's first and gadget's");
+    assert_eq!(h.get(&first).await.state, ReviewState::Running);
+    assert_eq!(h.get(&second).await.state, ReviewState::Queued);
+    assert_eq!(h.get(&other).await.state, ReviewState::Running);
+    let queue = h.reviews.queue().await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0].held_by.as_deref(),
+        Some("project widget: 1 of 1 running (agent.max_concurrent)")
+    );
+    assert!(pump(&h).await.is_empty());
+
+    let mut tasks: Vec<_> = started.into_iter().map(tokio::spawn).collect();
+    let widget_task = tasks.remove(0);
+    h.finish_one(&url(1), widget_task).await;
+    let next = pump(&h).await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(h.get(&second).await.state, ReviewState::Running);
+}
+
+#[tokio::test]
+async fn provider_and_model_limits_apply_across_projects() {
+    let limits = AgentLimits([("claude".to_string(), 1)].into_iter().collect());
+    let h = harness_with(4, limits).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request_gadget(2);
+    let first = h.start_in(h.widget.id, 1).await;
+    let other = h.start_in(h.gadget.id, 2).await;
+
+    let started = pump(&h).await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(h.get(&first).await.state, ReviewState::Running);
+    assert_eq!(h.get(&other).await.state, ReviewState::Queued);
+    let queue = h.reviews.queue().await.unwrap();
+    assert_eq!(
+        queue[0].held_by.as_deref(),
+        Some("claude: 1 of 1 running (agents.limits)")
+    );
+
+    let task = tokio::spawn(started.into_iter().next().unwrap());
+    h.finish_one(&url(1), task).await;
+    assert_eq!(pump(&h).await.len(), 1);
+    assert_eq!(h.get(&other).await.state, ReviewState::Running);
+}
+
+#[tokio::test]
+async fn a_global_limit_lowers_max_running() {
+    let h = harness(4).await;
+    h.set(Scope::Global, "agent.max_concurrent", serde_json::json!(1))
+        .await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request_gadget(2);
+    h.start_in(h.widget.id, 1).await;
+    h.start_in(h.gadget.id, 2).await;
+    let started = pump(&h).await;
+    assert_eq!(started.len(), 1);
+    let queue = h.reviews.queue().await.unwrap();
+    assert_eq!(
+        queue[0].held_by.as_deref(),
+        Some("all 1 agent slots are busy")
+    );
+    // A global value is not a per-project limit: the free slot goes to the queue.
+    let task = tokio::spawn(started.into_iter().next().unwrap());
+    h.finish_one(&url(1), task).await;
+    assert_eq!(pump(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn equal_priority_prefers_the_project_running_the_fewest() {
+    let h = harness(2).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request(2, "2026-11-26T08:00:00Z");
+    h.request_gadget(3);
+    h.start_in(h.widget.id, 1).await;
+    let first = pump(&h).await;
+    assert_eq!(first.len(), 1);
+    // Widget's second review was queued before gadget's, but widget already runs one.
+    let widget_two = h.start_in(h.widget.id, 2).await;
+    let gadget = h.start_in(h.gadget.id, 3).await;
+    let second = pump(&h).await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(h.get(&gadget).await.state, ReviewState::Running);
+    assert_eq!(h.get(&widget_two).await.state, ReviewState::Queued);
+    for f in first.into_iter().chain(second) {
+        tokio::spawn(f);
+    }
+    until(|| h.agent.running().len() == 2).await;
+    h.agent.finish(&url(1), ReviewOutcome::Failed("x".into()));
+    h.agent
+        .finish(&gadget_url(3), ReviewOutcome::Failed("x".into()));
 }

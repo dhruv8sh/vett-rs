@@ -1,4 +1,4 @@
-use vett_api::{RecoveredDto, StatusDto, routes};
+use vett_api::{QueuedReviewDto, RecoveredDto, StatusDto, routes};
 
 use super::CmdResult;
 use crate::ctx::Ctx;
@@ -37,6 +37,9 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
             status.reviews_queued,
             status.reviews_drafted
         );
+        for line in queue_lines(&status.review_queue) {
+            out!("  {line}");
+        }
         if status.reviews_drafted > 0 {
             out!("          post them with `vett review post --all` (asks first)");
         }
@@ -57,6 +60,25 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
         }
     }
     Ok(())
+}
+
+/// Most queued reviews `vett status` lists one by one.
+const QUEUE_SHOWN: usize = 10;
+
+/// One line per queued review (the first [`QUEUE_SHOWN`]): what it is and what holds it.
+fn queue_lines(queue: &[QueuedReviewDto]) -> Vec<String> {
+    let mut lines: Vec<String> = queue
+        .iter()
+        .take(QUEUE_SHOWN)
+        .map(|q| {
+            let why = q.held_by.as_deref().unwrap_or("next in line");
+            format!("{}#{} ({})  waits: {why}", q.repo, q.number, q.priority)
+        })
+        .collect();
+    if queue.len() > QUEUE_SHOWN {
+        lines.push(format!("… and {} more", queue.len() - QUEUE_SHOWN));
+    }
+    lines
 }
 
 /// What the daemon recovered at startup from a previous one that died, for people;

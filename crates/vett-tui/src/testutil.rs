@@ -177,6 +177,7 @@ pub fn status() -> StatusDto {
         builds_queued: 1,
         reviews_running: 1,
         reviews_queued: 0,
+        review_queue: Vec::new(),
         reviews_drafted: 1,
         keep_awake: vett_api::KeepAwakeDto::default(),
         remotes: Vec::new(),
