@@ -99,7 +99,7 @@ pub fn chip(ui: &mut egui::Ui, icon: &str, text: &str) {
         .corner_radius(egui::CornerRadius::same(255))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).small().color(theme::WEAK)).extend());
+            ui.add(egui::Label::new(RichText::new(text).small().color(theme::TEXT2)).extend());
         });
 }
 
@@ -199,6 +199,22 @@ pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().circle_filled(rect.center(), 4.5, color);
 }
 
+/// `text` rendered as markdown (headings, lists, code, links), like the
+/// desktop client's `widgets::md`.
+pub fn md(ui: &mut egui::Ui, text: &str) {
+    type Cache = std::sync::Arc<std::sync::Mutex<egui_commonmark::CommonMarkCache>>;
+    let id = egui::Id::unique("markdown-cache");
+    let cache: Cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Cache>(id).clone());
+    if let Ok(mut c) = cache.lock() {
+        ui.scope(|ui| {
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+            egui_commonmark::CommonMarkViewer::new().show(ui, &mut c, text);
+        });
+    }
+}
+
 /// How a button looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -213,7 +229,7 @@ pub enum Kind {
 /// A rounded button at least [`theme::TOUCH`] tall; true when tapped.
 pub fn button(ui: &mut egui::Ui, icon: &str, label: &str, kind: Kind) -> bool {
     let (fill, text) = match kind {
-        Kind::Primary => (theme::ACCENT, theme::BG),
+        Kind::Primary => (theme::ACCENT, theme::ON_ACCENT),
         Kind::Plain => (theme::SURFACE_HI, theme::TEXT),
         Kind::Danger => (theme::tint(theme::BAD, 46), theme::BAD),
     };
@@ -252,7 +268,7 @@ pub fn search(ui: &mut egui::Ui, current: &str) -> Option<String> {
     let mut changed = false;
     egui::Frame::new()
         .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::STROKE))
+        .stroke(egui::Stroke::new(1.0, theme::STROKE_HI))
         .corner_radius(egui::CornerRadius::same(255))
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {

@@ -110,7 +110,7 @@ impl eframe::App for MobileApp {
             egui::Panel::bottom("nav")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::SURFACE)
+                        .fill(theme::RAIL)
                         .stroke(egui::Stroke::new(1.0, theme::STROKE))
                         .inner_margin(egui::Margin::symmetric(6, 6)),
                 )

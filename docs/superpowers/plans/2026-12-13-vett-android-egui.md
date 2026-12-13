@@ -190,3 +190,17 @@ a glyph test keeps every symbol drawable by the bundled fonts.
 - `packaging/android/build-apk.sh --release` uses `[profile.mobile]`
   (opt-level s, fat LTO, one codegen unit, stripped) and compressed
   libraries: 5.3 MB APK (debug: 15 MB).
+
+## Matching the desktop client (vett-gui, PR #158)
+
+Asked its agent and followed its answer:
+- Palette, near-white accent, dark rail, 1.2 px outlines on idle controls
+  and 28 pt headings, all from crates/vett-gui/src/theme.rs.
+- Markdown through `egui_commonmark` 0.27 (`widgets::md`, same as desktop).
+- deny.toml allows BSL-1.0, OFL-1.1 and Ubuntu-font-1.0, the same entries as
+  its commit ac32a58 (a trivial conflict is expected on merge).
+- Not done: hosting vett-tui's engine as desktop does. The `pub` items it
+  relies on (spawn_effect, sse_loop, list_rows, ...) exist only on that
+  branch, and the engine expects a local socket and terminal sessions.
+  Revisit after #158 merges; vett-mobile's view model stays until then.
+- Shared widgets: no vett-egui crate yet; extracting one is the user's call.

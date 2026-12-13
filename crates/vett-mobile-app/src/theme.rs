@@ -1,18 +1,31 @@
-//! Colours, spacing and type for the phone: a dark theme with one accent.
+//! Colours, spacing and type for the phone, shared in look with the desktop
+//! client (vett-gui): a soft dark theme with a near-white accent.
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 use vett_mobile::badges::Tone;
 
-pub const BG: Color32 = Color32::from_rgb(0x0d, 0x11, 0x17);
-pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x1b, 0x22);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(0x1f, 0x26, 0x31);
-pub const STROKE: Color32 = Color32::from_rgb(0x2a, 0x33, 0x41);
-pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
-pub const WEAK: Color32 = Color32::from_rgb(0x8b, 0x97, 0xa6);
-pub const ACCENT: Color32 = Color32::from_rgb(0x8b, 0x9c, 0xff);
-pub const GOOD: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
-pub const BAD: Color32 = Color32::from_rgb(0xf8, 0x51, 0x49);
-pub const WAIT: Color32 = Color32::from_rgb(0xe3, 0xb3, 0x41);
+// The desktop client's palette (crates/vett-gui/src/theme.rs), so both
+// clients look like one product: soft dark greys, a near-white accent.
+pub const BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
+pub const SURFACE: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x21);
+pub const SURFACE_HI: Color32 = Color32::from_rgb(0x26, 0x27, 0x2a);
+pub const RAISED: Color32 = Color32::from_rgb(0x32, 0x33, 0x36);
+pub const STROKE: Color32 = Color32::from_rgb(0x2f, 0x30, 0x34);
+pub const STROKE_HI: Color32 = Color32::from_rgb(0x47, 0x49, 0x4e);
+pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xec, 0xee);
+pub const TEXT2: Color32 = Color32::from_rgb(0xb4, 0xb5, 0xba);
+pub const WEAK: Color32 = Color32::from_rgb(0x80, 0x82, 0x88);
+pub const ACCENT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe8);
+/// Text on an [`ACCENT`] fill.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1c);
+pub const GOOD: Color32 = Color32::from_rgb(0x6c, 0xcf, 0x9b);
+pub const BAD: Color32 = Color32::from_rgb(0xec, 0x7d, 0x7d);
+pub const WAIT: Color32 = Color32::from_rgb(0xe9, 0xc0, 0x5e);
+pub const BLUE: Color32 = Color32::from_rgb(0x7d, 0xaa, 0xea);
+pub const VIOLET: Color32 = Color32::from_rgb(0xae, 0x96, 0xee);
+pub const LINK: Color32 = Color32::from_rgb(0x8f, 0xc7, 0xda);
+/// The bottom navigation bar, darker than the page like the desktop rail.
+pub const RAIL: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0f);
 
 /// Smallest touch target, in points (Material guidance is 48dp).
 pub const TOUCH: f32 = 48.0;
@@ -35,14 +48,7 @@ pub fn tint(color: Color32, alpha: u8) -> Color32 {
 
 /// A stable colour per name, for project avatars.
 pub fn avatar(name: &str) -> Color32 {
-    const PALETTE: [Color32; 6] = [
-        Color32::from_rgb(0x8b, 0x9c, 0xff),
-        Color32::from_rgb(0x3f, 0xb9, 0x9f),
-        Color32::from_rgb(0xe3, 0x8b, 0x41),
-        Color32::from_rgb(0xd2, 0x6b, 0xd9),
-        Color32::from_rgb(0x58, 0xa6, 0xff),
-        Color32::from_rgb(0xe3, 0xb3, 0x41),
-    ];
+    const PALETTE: [Color32; 5] = [BLUE, VIOLET, GOOD, WAIT, LINK];
     let hash = name
         .bytes()
         .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
@@ -75,7 +81,7 @@ pub fn apply(ctx: &egui::Context) {
         v.extreme_bg_color = BG;
         v.faint_bg_color = SURFACE;
         v.override_text_color = Some(TEXT);
-        v.hyperlink_color = ACCENT;
+        v.hyperlink_color = LINK;
         v.selection.bg_fill = tint(ACCENT, 60);
         v.selection.stroke = Stroke::new(1.0, ACCENT);
         v.window_corner_radius = CornerRadius::same(RADIUS);
@@ -89,8 +95,16 @@ pub fn apply(ctx: &egui::Context) {
         }
         v.widgets.inactive.weak_bg_fill = SURFACE_HI;
         v.widgets.inactive.bg_fill = SURFACE_HI;
-        v.widgets.hovered.weak_bg_fill = tint(ACCENT, 40);
-        v.widgets.active.weak_bg_fill = tint(ACCENT, 70);
+        // Idle controls keep a visible outline, as on the desktop.
+        v.widgets.inactive.bg_stroke = Stroke::new(1.2, WEAK);
+        v.widgets.hovered.weak_bg_fill = RAISED;
+        v.widgets.active.weak_bg_fill = RAISED;
+        v.window_shadow = egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        };
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, STROKE);
 
         // Rows stay compact; touch targets get their size explicitly (TOUCH).
@@ -101,7 +115,7 @@ pub fn apply(ctx: &egui::Context) {
         for (text_style, size) in [
             (egui::TextStyle::Body, 16.0),
             (egui::TextStyle::Button, 16.0),
-            (egui::TextStyle::Heading, 26.0),
+            (egui::TextStyle::Heading, 28.0),
             (egui::TextStyle::Small, 12.5),
             (egui::TextStyle::Monospace, 14.0),
         ] {

@@ -341,7 +341,7 @@ fn review_detail(ui: &mut egui::Ui, r: &ReviewDto, msgs: &mut Vec<Msg>) {
         status_card(ui, Some(v.tone), |ui| {
             pills(ui, |ui| pill(ui, &v));
             ui.add_space(6.0);
-            ui.add(egui::Label::new(&draft.summary).wrap());
+            widgets::md(ui, &draft.summary);
         });
         if !draft.comments.is_empty() {
             section(ui, &format!("{} comments", draft.comments.len()));
@@ -356,7 +356,7 @@ fn review_detail(ui: &mut egui::Ui, r: &ReviewDto, msgs: &mut Vec<Msg>) {
                             &format!("{}:{}", widgets::path_tail(&c.path, 1), c.line),
                         );
                     });
-                    ui.add(egui::Label::new(&c.body).wrap());
+                    widgets::md(ui, &c.body);
                 });
             }
         }
@@ -913,7 +913,7 @@ fn segmented(ui: &mut egui::Ui, choices: &[&str], current: &str, mut pick: impl 
                 for (col, choice) in cols.iter_mut().zip(choices) {
                     let on = *choice == current;
                     let (fill, color) = if on {
-                        (theme::ACCENT, theme::BG)
+                        (theme::ACCENT, theme::ON_ACCENT)
                     } else {
                         (egui::Color32::TRANSPARENT, theme::WEAK)
                     };

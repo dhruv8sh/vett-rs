@@ -28,6 +28,7 @@ serde.workspace = true
 # egui 0.38 bundles its symbol and emoji fonts only with this (icons in the nav bar).
 epaint = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui-phosphor = { version = "0.15", features = ["regular", "fill"] }
+egui_commonmark = "0.27"
 vett-client.workspace = true
 vett-paths.workspace = true
 futures.workspace = true
