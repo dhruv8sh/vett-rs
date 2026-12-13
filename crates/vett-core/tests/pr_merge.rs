@@ -560,6 +560,49 @@ async fn reports_dependents_that_are_now_unblocked() {
     assert_eq!(merged.payload["unblocked"], serde_json::json!([8]));
 }
 
+/// main <- #5 (vett/a) <- #7 (the task's branch), both open and mergeable.
+fn stack_of_two(h: &Harness) {
+    let mut bottom = info("vett/a");
+    bottom.number = 5;
+    bottom.head_sha = "s5".into();
+    let mut top = info(&h.task.branch);
+    top.base_ref = "vett/a".into();
+    h.forge.set_merge_info(REPO, bottom);
+    h.forge.set_merge_info(REPO, top);
+    h.forge.open_pr_for(REPO, "vett/a", 5);
+}
+
+fn stacked() -> MergeOpts {
+    MergeOpts {
+        stack: true,
+        ..MergeOpts::default()
+    }
+}
+
+#[tokio::test]
+async fn after_a_retarget_waits_for_github_to_work_out_mergeability() {
+    let h = harness().await;
+    stack_of_two(&h);
+    h.forge.unknown_after_retarget(3);
+    let report = h.tasks.merge_pr(&repo(), 7, stacked()).await.unwrap();
+    let order: Vec<u64> = h.forge.merges().iter().map(|m| m.1).collect();
+    assert_eq!(order, [5, 7]);
+    assert!(target(&report).settled);
+}
+
+#[tokio::test]
+async fn refuses_when_mergeability_stays_unknown_after_a_retarget() {
+    let h = harness().await;
+    stack_of_two(&h);
+    h.forge.unknown_after_retarget(u32::MAX);
+    let err = h.tasks.merge_pr(&repo(), 7, stacked()).await.unwrap_err();
+    assert!(matches!(err, CoreError::Refused { .. }), "{err:?}");
+    assert!(err.to_string().contains("has not worked out"), "{err}");
+    assert!(err.to_string().contains("merged so far: #5"), "{err}");
+    let order: Vec<u64> = h.forge.merges().iter().map(|m| m.1).collect();
+    assert_eq!(order, [5]);
+}
+
 #[tokio::test]
 async fn stack_merges_three_bottom_up_retargeting_each() {
     let h = harness().await;

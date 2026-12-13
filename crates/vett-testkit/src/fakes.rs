@@ -366,6 +366,10 @@ struct ForgeData {
     issue_links: HashMap<(RepoSlug, u64), IssueLinks>,
     /// Each `set_pr_base` call, in order.
     retargets: Vec<(RepoSlug, u64, String)>,
+    /// How many `pr_merge_info` answers after a retarget say mergeability is unknown.
+    unknown_after_retarget: u32,
+    /// Per pull request: unknown answers left, and the mergeability to restore after.
+    recomputing: HashMap<(RepoSlug, u64), (u32, vett_core::forge::MergeState)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
@@ -472,6 +476,11 @@ impl FakeForge {
             .unwrap()
             .issue_links
             .insert((slug(repo), links.issue.number), links);
+    }
+    /// After each `set_pr_base`, the next `answers` `pr_merge_info` answers for that pull
+    /// request say mergeability is unknown, as GitHub's do while it recomputes.
+    pub fn unknown_after_retarget(&self, answers: u32) {
+        self.0.lock().unwrap().unknown_after_retarget = answers;
     }
     /// The `set_pr_base` calls so far: pull request and new base, in order.
     pub fn retargets(&self) -> Vec<(RepoSlug, u64, String)> {
@@ -1234,13 +1243,31 @@ impl Forge for FakeForge {
     }
 
     async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
-        let data = self.0.lock().unwrap();
+        let mut data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
+        let key = (repo.clone(), number);
+        let unknown = match data.recomputing.get_mut(&key) {
+            Some((left, _)) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            Some(_) => {
+                data.recomputing.remove(&key);
+                false
+            }
+            None => false,
+        };
         data.merge_infos
-            .get(&(repo.clone(), number))
+            .get(&key)
             .cloned()
+            .map(|mut info| {
+                if unknown {
+                    info.mergeable = vett_core::forge::MergeState::Unknown;
+                }
+                info
+            })
             .ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::NotFound,
@@ -1291,6 +1318,12 @@ impl Forge for FakeForge {
             ));
         };
         info.base_ref = base.to_string();
+        let was = info.mergeable;
+        let answers = data.unknown_after_retarget;
+        if answers > 0 {
+            data.recomputing
+                .insert((repo.clone(), number), (answers, was));
+        }
         data.retargets
             .push((repo.clone(), number, base.to_string()));
         Ok(())

@@ -27,6 +27,9 @@ use crate::task::Task;
 /// The longest stack `stack` walks down.
 const MAX_STACK: usize = 20;
 
+/// How many times to ask for mergeability after a retarget before giving up on it.
+const MERGEABLE_TRIES: u32 = 10;
+
 /// How to merge.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MergeOpts {
@@ -244,18 +247,7 @@ impl TaskService {
             None
         } else {
             if let Some(base) = onto.filter(|b| *b != info.base_ref) {
-                self.forge.set_pr_base(repo, number, &base).await?;
-                info = self.forge.pr_merge_info(repo, number).await?;
-                if info.mergeable == MergeState::Conflicting && !report.forced {
-                    return Err(CoreError::Refused {
-                        message: format!(
-                            "{repo}#{number} conflicts with {base} after retargeting; merged \
-                             so far: {}",
-                            merged_list(report)
-                        ),
-                        hint: Some("resolve the conflicts, then merge the rest".into()),
-                    });
-                }
+                info = self.retarget(repo, number, &base, report).await?;
                 retargeted = Some(base);
             }
             let method = choose_method(&info.methods, wanted, repo)?;
@@ -333,6 +325,60 @@ impl TaskService {
             },
             base,
         ))
+    }
+
+    /// Retargets pull request `number` onto `base` and answers its merge info once GitHub
+    /// has worked out whether it still merges cleanly. Refused while that is unknown or it
+    /// conflicts, unless the batch is forced.
+    async fn retarget(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        base: &str,
+        report: &MergeReport,
+    ) -> CoreResult<PrMergeInfo> {
+        self.forge.set_pr_base(repo, number, base).await?;
+        let info = self.settled_merge_info(repo, number).await?;
+        if report.forced {
+            return Ok(info);
+        }
+        let (why, hint) = match info.mergeable {
+            MergeState::Mergeable => return Ok(info),
+            MergeState::Unknown => (
+                format!(
+                    "GitHub has not worked out whether {repo}#{number} merges cleanly into {base}"
+                ),
+                "run `vett pr merge` again in a moment to merge the rest",
+            ),
+            MergeState::Conflicting => (
+                format!("{repo}#{number} conflicts with {base}"),
+                "resolve the conflicts, then merge the rest",
+            ),
+        };
+        Err(CoreError::Refused {
+            message: format!(
+                "{why} after retargeting; merged so far: {}",
+                merged_list(report)
+            ),
+            hint: Some(hint.into()),
+        })
+    }
+
+    /// Pull request `number`'s merge info once GitHub has worked out its mergeability
+    /// (computed in the background after a base change), asking up to
+    /// [`MERGEABLE_TRIES`] times; still `Unknown` after that when it never did.
+    async fn settled_merge_info(&self, repo: &RepoSlug, number: u64) -> CoreResult<PrMergeInfo> {
+        let mut info = self.forge.pr_merge_info(repo, number).await?;
+        for _ in 1..MERGEABLE_TRIES {
+            if info.mergeable != MergeState::Unknown {
+                break;
+            }
+            if let Some(wait) = &self.mergeable_wait {
+                wait().await;
+            }
+            info = self.forge.pr_merge_info(repo, number).await?;
+        }
+        Ok(info)
     }
 
     /// `top` and the open pull requests below it (each one whose head is the base of the
