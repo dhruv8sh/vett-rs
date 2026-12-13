@@ -52,13 +52,16 @@ struct Dock {
 
 #[allow(clippy::struct_excessive_bools)] // independent UI toggles
 pub struct App {
-    engine: Engine,
+    pub(crate) engine: Engine,
     dock: Dock,
     focus: Focus,
     canvas: Canvas,
     sidebar: bool,
     /// The pointer is over the (unpinned) navigation bar.
     nav_hover: bool,
+    /// The scripted tour (`VETT_GUI_DEMO=1`), and the rail held open by it.
+    demo: Option<crate::demo::Demo>,
+    demo_nav: bool,
     /// Show the TUI's own drawing instead of the native views.
     classic: bool,
     /// The Terminal page (all sessions, as tabs) is shown instead of a view.
@@ -79,6 +82,8 @@ impl App {
             canvas: Canvas::new(),
             sidebar: false,
             nav_hover: false,
+            demo: crate::demo::Demo::from_env(),
+            demo_nav: false,
             classic: false,
             terminal_page: false,
             palette: Palette::default(),
@@ -680,9 +685,59 @@ impl App {
                     });
                 });
             let rect = area.response.rect;
-            self.nav_hover =
-                ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) && !self.palette.open;
+            self.nav_hover = self.demo_nav
+                || ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) && !self.palette.open;
         }
+    }
+
+    // ---- the scripted tour's moves (see `demo.rs`) ----
+
+    fn demo_frame(&mut self, ctx: &egui::Context) {
+        if let Some(mut demo) = self.demo.take() {
+            let now = ctx.input(|i| i.time);
+            if crate::demo::tick(self, &mut demo, now) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.demo = Some(demo);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    pub fn demo_view(&mut self, v: ViewId) {
+        self.classic = false;
+        self.run(Action::View(v));
+    }
+
+    pub fn demo_nav(&mut self, open: bool) {
+        self.demo_nav = open;
+    }
+
+    pub fn demo_query(&mut self, list: &'static str, text: &str) {
+        self.engine.queries.insert(list, text.to_string());
+    }
+
+    pub fn demo_terminal(&mut self) {
+        self.open_terminal_page();
+    }
+
+    pub fn demo_type(&mut self, text: &str) {
+        if let Some(s) = self.dock.sessions.get_mut(self.dock.active) {
+            s.write(text.as_bytes());
+        }
+    }
+
+    pub fn demo_palette(&mut self, open: bool) {
+        self.palette = Palette {
+            open,
+            ..Palette::default()
+        };
+        if open {
+            self.palette.query = "rev".into();
+        }
+    }
+
+    pub fn demo_classic(&mut self, on: bool) {
+        self.classic = on;
     }
 
     /// The Terminal page: every session as a tab, a new shell when there is none.
@@ -966,6 +1021,7 @@ fn frame(fill: Color32, x: i8, y: i8) -> egui::Frame {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.demo_frame(&ctx);
         self.keys(&ctx);
         let next = self.engine.pump();
         self.collect_toast();
