@@ -110,6 +110,13 @@ fn print_list(all: &SettingsDto) {
         };
         out!("  {:width$}  {}  ({source})", s.key, show_value(s));
     }
+    if !all.problems.is_empty() {
+        out!("");
+        out!("Problems (ignored):");
+        for p in &all.problems {
+            out!("  {p}");
+        }
+    }
 }
 
 #[cfg(test)]

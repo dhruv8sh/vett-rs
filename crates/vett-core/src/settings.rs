@@ -1031,15 +1031,18 @@ pub fn project_file_allows(key: &str) -> bool {
         })
 }
 
-/// The settings in a project file's text: nested tables name dotted keys
-/// (`[agent.review]` `model = "opus"` is `agent.review.model`). Unknown keys, keys the file
-/// may not set (see [`project_file_allows`]) and invalid values are errors.
-pub fn parse_project_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
+/// The settings in a project file's text, and what was wrong with it: nested tables name
+/// dotted keys (`[agent.review]` `model = "opus"` is `agent.review.model`). A file that is not
+/// TOML gives no settings; an unknown key, a key the file may not set (see
+/// [`project_file_allows`]) or an invalid value is left out, and the others still count. A
+/// branch checked out in the clone must not break every setting of the project.
+pub fn parse_project_file(text: &str) -> (BTreeMap<String, Value>, Vec<String>) {
     fn flatten(
         prefix: &str,
         table: toml::Table,
         out: &mut BTreeMap<String, Value>,
-    ) -> Result<(), String> {
+        problems: &mut Vec<String>,
+    ) {
         for (name, value) in table {
             let key = if prefix.is_empty() {
                 name
@@ -1049,29 +1052,35 @@ pub fn parse_project_file(text: &str) -> Result<BTreeMap<String, Value>, String>
             match value {
                 // No setting takes a table: one on a setting's own key is a mistake, not
                 // nested keys (`[profile.review]` instead of `profile.review = "name"`).
-                toml::Value::Table(_) if def(&key).is_some() => {
-                    return Err(format!(
-                        "{key} takes a single value, not a table (e.g. `{key} = ...`)"
-                    ));
-                }
-                toml::Value::Table(t) => flatten(&key, t, out)?,
-                v => {
-                    let def = find(&key)?;
-                    if !project_file_allows(&key) {
-                        return Err(format!("{key} cannot be set in {PROJECT_FILE}"));
+                toml::Value::Table(_) if def(&key).is_some() => problems.push(format!(
+                    "{key} takes a single value, not a table (e.g. `{key} = ...`)"
+                )),
+                toml::Value::Table(t) => flatten(&key, t, out, problems),
+                v => match one(&key, v) {
+                    Ok(value) => {
+                        out.insert(key, value);
                     }
-                    // File paths are checked against the clone when they are read.
-                    let json = serde_json::to_value(v).map_err(|e| format!("{key}: {e}"))?;
-                    out.insert(key, validate(def, json)?);
-                }
+                    Err(e) => problems.push(e),
+                },
             }
         }
-        Ok(())
     }
-    let table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    fn one(key: &str, v: toml::Value) -> Result<Value, String> {
+        let def = find(key)?;
+        if !project_file_allows(key) {
+            return Err(format!("{key} cannot be set in {PROJECT_FILE}"));
+        }
+        // File paths are checked against the clone when they are read.
+        let json = serde_json::to_value(v).map_err(|e| format!("{key}: {e}"))?;
+        validate(def, json)
+    }
     let mut out = BTreeMap::new();
-    flatten("", table, &mut out)?;
-    Ok(out)
+    let mut problems = Vec::new();
+    match toml::from_str::<toml::Table>(text) {
+        Ok(table) => flatten("", table, &mut out, &mut problems),
+        Err(e) => problems.push(format!("not valid TOML, ignored: {}", e.message())),
+    }
+    (out, problems)
 }
 
 /// An agent profile: who runs a class of work, and how.

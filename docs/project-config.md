@@ -42,8 +42,9 @@ What work the project wants and who does it:
 
 It cannot set how much an agent may do (`agent.launch.permission_mode`), global-only settings
 or machine settings: a branch you check out can change the file, so it gets no say over
-permissions. An unknown key, a key it may not set or an invalid value is an error that names
-the file.
+permissions. An unknown key, a key it may not set or an invalid value is ignored, and a file
+that is not valid TOML is ignored as a whole. Everything else still works, and
+`vett config list --project <name>` lists what was ignored and why.
 
 ## Precedence
 

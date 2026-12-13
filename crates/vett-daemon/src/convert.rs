@@ -779,6 +779,7 @@ pub fn settings(s: &vett_core::services::settings::ScopeSettings) -> vett_api::S
         project_id: s.project.as_ref().map(|p| p.id.to_string()),
         project_root: s.project.as_ref().map(|p| p.root.display().to_string()),
         settings: s.settings.iter().map(setting).collect(),
+        problems: s.problems.clone(),
     }
 }
 
