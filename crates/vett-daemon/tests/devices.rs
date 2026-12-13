@@ -33,6 +33,8 @@ async fn open_pairing(svc: &Arc<DeviceService>, write: bool) -> DevicePairingDto
         .unwrap();
     let res = svc.admin_routes().oneshot(req).await.unwrap();
     assert_eq!(res.status(), 200);
+    // Without it, the CLI takes the daemon for an older build and stops it.
+    assert_eq!(res.headers()["x-vett-version"], vett_api::VERSION);
     let body = http_body_util::BodyExt::collect(res.into_body())
         .await
         .unwrap()

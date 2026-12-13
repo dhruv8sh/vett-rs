@@ -121,6 +121,7 @@ impl DeviceService {
             .route(routes::DEVICES_PAIRING, post(start_pairing))
             .route(routes::DEVICES, get(list))
             .route(routes::DEVICE, delete(revoke))
+            .layer(middleware::map_response(crate::add_version_header))
             .with_state(self.clone())
     }
 
@@ -128,6 +129,7 @@ impl DeviceService {
     fn device_router(self: &Arc<Self>) -> Router {
         let pair = Router::new()
             .route(routes::DEVICES_PAIR, post(pair))
+            .layer(middleware::map_response(crate::add_version_header))
             .with_state(self.clone());
         self.app
             .clone()

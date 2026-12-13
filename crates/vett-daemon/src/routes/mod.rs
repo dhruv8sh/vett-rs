@@ -206,7 +206,11 @@ pub(crate) async fn resolve_scope_in(
     }
 }
 
-async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
+/// Every response says which vett answered: clients restart a daemon whose
+/// answers lack it, taking it for an older build.
+pub(crate) async fn add_version_header(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
     let headers = response.headers_mut();
     headers.insert(
         "x-vett-version",

@@ -18,5 +18,6 @@ pub mod state;
 
 pub use error::startup_error_body;
 pub use lock::LockError;
+pub(crate) use routes::add_version_header;
 pub use routes::app;
 pub use run::{RunOptions, preflight, run};
