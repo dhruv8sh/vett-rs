@@ -846,4 +846,57 @@ pub struct PrMergeInfo {
     pub checks: Vec<CiCheck>,
     /// The merge methods the repository allows.
     pub methods: Vec<MergeMethod>,
+    /// The branch it merges into.
+    pub base_ref: String,
+    /// What its reviews add up to; `None` when the repository requires no review.
+    pub review_decision: Option<ReviewDecision>,
+    /// The issues of the same repository it closes when merged (`Closes #N`).
+    pub closing_issues: Vec<u64>,
+    /// Review threads not resolved yet.
+    pub unresolved_threads: u32,
+}
+
+/// GitHub's verdict on a pull request's reviews (`reviewDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    /// The approvals the repository requires are not met yet.
+    ReviewRequired,
+}
+
+/// An issue, as the dependency graph refers to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    pub repo: RepoSlug,
+    pub number: u64,
+    pub title: String,
+    pub state: ItemState,
+    pub url: String,
+}
+
+/// An issue blocking another, with the pull requests that close it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub issue: IssueRef,
+    /// Pull requests of the blocker's repository that close it, any state.
+    pub prs: Vec<(u64, ItemState)>,
+}
+
+/// An issue blocked by another, with everything blocking it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependent {
+    pub issue: IssueRef,
+    pub blocked_by: Vec<IssueRef>,
+}
+
+/// An issue's place in the dependency graph: what blocks it, its sub-issues, and what it
+/// blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLinks {
+    pub issue: IssueRef,
+    pub blocked_by: Vec<Blocker>,
+    pub sub_issues: Vec<IssueRef>,
+    pub blocking: Vec<Dependent>,
 }

@@ -15,8 +15,8 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
+    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
     NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
@@ -362,6 +362,10 @@ struct ForgeData {
     merge_infos: HashMap<(RepoSlug, u64), PrMergeInfo>,
     /// Each `merge_pr` call that merged, in order.
     merges: Vec<(RepoSlug, u64, MergeMethod)>,
+    /// What `issue_links` answers, by issue.
+    issue_links: HashMap<(RepoSlug, u64), IssueLinks>,
+    /// Each `set_pr_base` call, in order.
+    retargets: Vec<(RepoSlug, u64, String)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
@@ -460,6 +464,18 @@ impl FakeForge {
             .unwrap()
             .merge_infos
             .insert((slug(repo), info.number), info);
+    }
+    /// What `issue_links` answers for `repo`#`links.issue.number`.
+    pub fn set_issue_links(&self, repo: &str, links: IssueLinks) {
+        self.0
+            .lock()
+            .unwrap()
+            .issue_links
+            .insert((slug(repo), links.issue.number), links);
+    }
+    /// The `set_pr_base` calls so far: pull request and new base, in order.
+    pub fn retargets(&self) -> Vec<(RepoSlug, u64, String)> {
+        self.0.lock().unwrap().retargets.clone()
     }
     /// The pull requests `merge_pr` merged, in order.
     pub fn merges(&self) -> Vec<(RepoSlug, u64, MergeMethod)> {
@@ -1257,8 +1273,38 @@ impl Forge for FakeForge {
             ));
         }
         info.state = vett_core::forge::ItemState::Merged;
+        let head = info.head_ref.clone();
+        data.open_heads.remove(&(repo.clone(), head));
         data.merges.push((repo.clone(), number, method));
         Ok(())
+    }
+
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        info.base_ref = base.to_string();
+        data.retargets
+            .push((repo.clone(), number, base.to_string()));
+        Ok(())
+    }
+
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.issue_links
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("no issue #{number}")))
     }
 
     async fn set_pr_draft(

@@ -351,6 +351,9 @@ const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
 const BUILD_PROFILE: [SettingDef; 3] = profile!("build", EFFORTS, "medium");
 
 /// Every setting, in display order.
+/// The values of `pr.merge_method`.
+pub const MERGE_METHODS: &[&str] = &["", "merge", "squash", "rebase"];
+
 pub const SETTINGS: &[SettingDef] = &[
     files(
         "context.review",
@@ -668,6 +671,13 @@ pub const SETTINGS: &[SettingDef] = &[
         Kind::Money,
         DefaultValue::Str(""),
         "Most US dollars agent calls may cost per local day (empty: no cap); past it new background calls are refused"
+    ),
+    def!(
+        "pr.merge_method",
+        Github,
+        Kind::Enum(MERGE_METHODS),
+        DefaultValue::Str(""),
+        "How `vett pr merge` merges when no --merge/--squash/--rebase is given (empty: the first the repository allows of merge, squash, rebase)"
     ),
     def!(
         GITHUB_TASK_SYNC_SECS,

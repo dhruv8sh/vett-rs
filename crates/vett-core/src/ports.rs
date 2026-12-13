@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
-    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
+    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue,
+    NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -263,6 +263,11 @@ pub trait Forge: Send + Sync {
         method: MergeMethod,
         head_sha: &str,
     ) -> Result<(), PortError>;
+    /// Changes the branch pull request `number` merges into.
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError>;
+    /// Issue `number`'s blockers, sub-issues and dependents. `NotFound` when there is no
+    /// such issue.
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError>;
     /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
     async fn set_pr_draft(
         &self,

@@ -3200,6 +3200,10 @@ mod authoring {
             mergeable: vett_core::forge::MergeState::Mergeable,
             checks,
             methods: vec![vett_core::forge::MergeMethod::Squash],
+            base_ref: "main".into(),
+            review_decision: None,
+            closing_issues: Vec::new(),
+            unresolved_threads: 0,
         }
     }
 

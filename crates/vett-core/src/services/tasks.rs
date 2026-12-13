@@ -84,7 +84,7 @@ pub struct TaskService {
     ids: Arc<dyn IdGen>,
     pub(crate) events: Arc<EventLog>,
     worktree_root: PathBuf,
-    settings: Option<Arc<SettingsService>>,
+    pub(crate) settings: Option<Arc<SettingsService>>,
     processes: Option<Arc<dyn Processes>>,
     /// Serializes create/abandon/settle so two requests cannot race for one task.
     pub(crate) write_lock: Arc<futures::lock::Mutex<()>>,
