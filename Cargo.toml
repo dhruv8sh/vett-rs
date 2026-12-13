@@ -14,6 +14,28 @@ members = [
   "crates/vett-daemon",
   "crates/vett-launch",
   "crates/vett-mobile",
+  "crates/vett-mobile-app",
+  "crates/vett-paths",
+  "crates/vett-proc",
+  "crates/vett-testkit",
+  "crates/vett-tui",
+]
+# The egui Android app pulls a large native tree: built on request only
+# (`-p vett-mobile-app`, packaging/android/build-apk.sh).
+default-members = [
+  "crates/adapters/vett-agent-claude",
+  "crates/adapters/vett-build",
+  "crates/adapters/vett-forge-gh",
+  "crates/adapters/vett-store-sqlite",
+  "crates/adapters/vett-system",
+  "crates/adapters/vett-vcs-git",
+  "crates/vett-api",
+  "crates/vett-cli",
+  "crates/vett-client",
+  "crates/vett-core",
+  "crates/vett-daemon",
+  "crates/vett-launch",
+  "crates/vett-mobile",
   "crates/vett-paths",
   "crates/vett-proc",
   "crates/vett-testkit",

@@ -1,0 +1,45 @@
+[package]
+name = "vett-mobile-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The vett Android client (egui)"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# cdylib: the `libvett_mobile_app.so` an Android NativeActivity loads.
+# rlib: the desktop preview binary links the same UI.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "vett-mobile-preview"
+path = "src/main.rs"
+
+[dependencies]
+vett-api.workspace = true
+vett-mobile = { path = "../vett-mobile" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+
+# Not `lints.workspace`: Android needs one `#[no_mangle]` entry point, which the
+# workspace's `unsafe_code = "forbid"` cannot allow. Same rules, `deny` instead.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+pedantic = { level = "warn", priority = -1 }

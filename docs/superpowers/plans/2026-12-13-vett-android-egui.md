@@ -58,6 +58,22 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
                   not a default workspace member
 ```
 
+## Progress
+
+- [x] `vett-mobile`: dashboard model, host tests, android `check`.
+- [x] `vett-mobile-app`: eframe 0.38 (same as `vett-gui`), cdylib with
+      `android_main` + `vett-mobile-preview` desktop binary (412x892 window),
+      touch style (48pt targets, larger text), dashboard on canned data.
+- [x] `packaging/android/build-apk.sh`: gradle-free APK (aapt2 + zipalign +
+      apksigner, NativeActivity, arm64-v8a, minSdk 26), debug-key signed.
+- [x] Kept out of `default-members`.
+- [ ] Run on a device/emulator: none on this machine yet (no system image).
+      To try: `packaging/android/build-apk.sh && adb install -r target/android/vett-mobile-debug.apk`.
+
+Defaults taken while the user was away (revisit any time):
+- v1 is **read-only** from the phone; write actions stay milestone 5.
+- No relay: same LAN (or a VPN the user runs) only.
+
 ## Milestones
 
 0. **Spikes.** (a) eframe hello-world APK on an emulator via `cargo ndk` +
@@ -99,6 +115,12 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
 - Daemon remote listener: integration tests over loopback TLS.
 
 ## Open questions (for the user)
+
+- **`cargo deny check licenses` fails** on `epaint_default_fonts` (egui's
+  bundled fonts: `OFL-1.1`, `Ubuntu-font-1.0`). Affects `vett-gui` too. Options:
+  a `[[licenses.exceptions]]` entry for that one crate, or drop the
+  `default_fonts` feature and load Android system fonts instead. Not changed
+  without the user.
 
 - Write actions from the phone at all in v1, or read-only first?
 - Is a relay (off-LAN reach without VPN) ever in scope?

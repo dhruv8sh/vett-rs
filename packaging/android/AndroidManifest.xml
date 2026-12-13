@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No Java code: android.app.NativeActivity loads libvett_mobile_app.so. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.vett.mobile"
+    android:versionCode="1"
+    android:versionName="0.4.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Reaching the daemon over the local network (plan: remote listener). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="vett" android:hasCode="false" android:extractNativeLibs="false">
+        <activity android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="vett_mobile_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
