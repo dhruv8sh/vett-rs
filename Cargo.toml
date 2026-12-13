@@ -12,6 +12,7 @@ members = [
   "crates/vett-client",
   "crates/vett-core",
   "crates/vett-daemon",
+  "crates/vett-gui",
   "crates/vett-launch",
   "crates/vett-mobile",
   "crates/vett-mobile-app",
@@ -20,8 +21,8 @@ members = [
   "crates/vett-testkit",
   "crates/vett-tui",
 ]
-# The egui Android app pulls a large native tree: built on request only
-# (`-p vett-mobile-app`, packaging/android/build-apk.sh).
+# The two egui apps pull in native windowing and GPU stacks: build them on
+# request (`-p vett-gui`; `-p vett-mobile-app` or packaging/android/build-apk.sh).
 default-members = [
   "crates/adapters/vett-agent-claude",
   "crates/adapters/vett-build",
@@ -36,26 +37,6 @@ default-members = [
   "crates/vett-daemon",
   "crates/vett-launch",
   "crates/vett-mobile",
-  "crates/vett-paths",
-  "crates/vett-proc",
-  "crates/vett-testkit",
-  "crates/vett-tui",
-  "crates/vett-gui",
-]
-# vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
-default-members = [
-  "crates/adapters/vett-agent-claude",
-  "crates/adapters/vett-build",
-  "crates/adapters/vett-forge-gh",
-  "crates/adapters/vett-store-sqlite",
-  "crates/adapters/vett-system",
-  "crates/adapters/vett-vcs-git",
-  "crates/vett-api",
-  "crates/vett-cli",
-  "crates/vett-client",
-  "crates/vett-core",
-  "crates/vett-daemon",
-  "crates/vett-launch",
   "crates/vett-paths",
   "crates/vett-proc",
   "crates/vett-testkit",
