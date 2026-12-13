@@ -50,12 +50,15 @@ struct Dock {
     wheel: f32,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent UI toggles
 pub struct App {
     engine: Engine,
     dock: Dock,
     focus: Focus,
     canvas: Canvas,
     sidebar: bool,
+    /// The pointer is over the (unpinned) navigation bar.
+    nav_hover: bool,
     /// Show the TUI's own drawing instead of the native views.
     classic: bool,
     /// The Terminal page (all sessions, as tabs) is shown instead of a view.
@@ -74,7 +77,8 @@ impl App {
             dock: Dock::default(),
             focus: Focus::App,
             canvas: Canvas::new(),
-            sidebar: true,
+            sidebar: false,
+            nav_hover: false,
             classic: false,
             terminal_page: false,
             palette: Palette::default(),
@@ -539,53 +543,147 @@ impl App {
         }
     }
 
-    fn activity_bar(&mut self, ui: &mut egui::Ui) {
+    /// The navigation bar: icons, and at `t` > 0 (hovered or pinned) their labels, counts
+    /// and the daemon's numbers. Each row is one hit target, icon and label on one line.
+    fn nav(&mut self, ui: &mut egui::Ui, t: f32) {
         let current = self.engine.app.view;
+        let label_color = |c: Color32| c.gamma_multiply(t);
         ui.add_space(6.0);
-        let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-        ui.painter().text(
-            logo.center(),
+        let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let p = ui.painter();
+        p.text(
+            logo.left_center() + vec2(NAV_ICON_X, 0.0),
             Align2::CENTER_CENTER,
             "▲",
             egui::FontId::proportional(18.0),
             theme::ACCENT,
         );
-        ui.add_space(6.0);
-        let mut pick = None;
-        for (i, view) in ViewId::ALL.iter().copied().enumerate() {
-            let on = view == current && !self.terminal_page;
-            if nav_tile(
-                ui,
-                icon(view),
-                on,
-                &format!("{}  ·  {}", view.title(), i + 1),
-            ) {
-                pick = Some(view);
+        if t > 0.0 {
+            p.text(
+                logo.left_center() + vec2(NAV_LABEL_X, 0.0),
+                Align2::LEFT_CENTER,
+                "vett",
+                egui::FontId::new(15.0, theme::bold()),
+                label_color(theme::TEXT),
+            );
+            if let Some(s) = &self.engine.app.data.status {
+                p.text(
+                    logo.left_center() + vec2(NAV_LABEL_X + 38.0, 1.0),
+                    Align2::LEFT_CENTER,
+                    &s.version,
+                    egui::FontId::monospace(10.5),
+                    label_color(theme::TEXT3),
+                );
             }
         }
-        let n = self.dock.sessions.len();
-        let tip = format!("Terminal  ·  {n} sessions");
-        if nav_tile(ui, "\u{EAE8}", self.terminal_page, &tip) {
-            self.open_terminal_page();
-        }
+        ui.add_space(4.0);
+        let mut pick = None;
+        let mut term = false;
+        let room = (ui.available_height() - 2.0 * NAV_ROW - 12.0).max(NAV_ROW);
+        egui::ScrollArea::vertical()
+            .id_salt("nav-rows")
+            .max_height(room)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                for (i, view) in ViewId::ALL.iter().copied().enumerate() {
+                    let on = view == current && !self.terminal_page;
+                    let tip = format!("{}  ·  {}", view.title(), i + 1);
+                    if nav_row(ui, icon(view), view.title(), self.count(view), on, t, &tip) {
+                        pick = Some(view);
+                    }
+                }
+                ui.add_space(6.0);
+                let n = self.dock.sessions.len();
+                term = nav_row(
+                    ui,
+                    "\u{EAE8}",
+                    "Terminal",
+                    (n > 0).then_some(n),
+                    self.terminal_page,
+                    t,
+                    "Terminal",
+                );
+            });
+        let below = ui.available_height() - 2.0 * NAV_ROW - 6.0;
+        ui.add_space(below.max(0.0));
+        let palette = nav_row(
+            ui,
+            "\u{E1C4}",
+            "Commands",
+            None,
+            false,
+            t,
+            "Command palette  ·  Ctrl+Shift+P",
+        );
+        let pin_icon = if self.sidebar { "\u{E3E4}" } else { "\u{E3E2}" };
+        let pin = nav_row(
+            ui,
+            pin_icon,
+            if self.sidebar { "Unpin" } else { "Keep open" },
+            None,
+            false,
+            t,
+            "Keep the bar open  ·  Ctrl+B",
+        );
         if let Some(v) = pick {
             self.run(Action::View(v));
         }
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            ui.add_space(8.0);
-            let r = ui
-                .add(
-                    egui::Button::new(RichText::new("\u{E1C4}").size(15.0).color(theme::TEXT3))
-                        .frame(false),
-                )
-                .on_hover_text("Command palette  ·  Ctrl+Shift+P");
-            if r.clicked() {
-                self.palette = Palette {
-                    open: true,
-                    ..Palette::default()
-                };
-            }
-        });
+        if term {
+            self.open_terminal_page();
+        }
+        if palette {
+            self.palette = Palette {
+                open: true,
+                ..Palette::default()
+            };
+        }
+        if pin {
+            self.sidebar = !self.sidebar;
+        }
+    }
+
+    /// The navigation bar, pinned (a panel) or an overlay that opens on hover.
+    fn nav_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pinned = self.sidebar;
+        egui::Panel::left("nav")
+            .exact_size(if pinned { NAV_OPEN } else { NAV_SHUT })
+            .frame(frame(theme::BG0, 0, 0).stroke(Stroke::new(1.0, theme::LINE)))
+            .show(ui, |ui| {
+                if pinned {
+                    self.nav(ui, 1.0);
+                }
+            });
+        if !pinned {
+            let t = ctx.animate_bool_with_time(egui::Id::unique("nav-open"), self.nav_hover, 0.12);
+            let w = NAV_SHUT + (NAV_OPEN - NAV_SHUT) * t;
+            let screen = ctx.content_rect();
+            let area = egui::Area::new(egui::Id::unique("nav-overlay"))
+                .fixed_pos(screen.min)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let mut f = frame(theme::BG0, 0, 0).stroke(Stroke::new(1.0, theme::LINE));
+                    if t > 0.0 {
+                        f = f.shadow(egui::Shadow {
+                            offset: [8, 0],
+                            blur: 24,
+                            spread: 0,
+                            color: Color32::from_black_alpha(f32_alpha(140.0 * t)),
+                        });
+                    }
+                    f.show(ui, |ui| {
+                        ui.set_min_size(vec2(w, screen.height()));
+                        ui.set_max_size(vec2(w, screen.height()));
+                        ui.shrink_clip_rect(egui::Rect::from_min_size(
+                            screen.min,
+                            vec2(w, screen.height()),
+                        ));
+                        self.nav(ui, t);
+                    });
+                });
+            let rect = area.response.rect;
+            self.nav_hover =
+                ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) && !self.palette.open;
+        }
     }
 
     /// The Terminal page: every session as a tab, a new shell when there is none.
@@ -595,71 +693,6 @@ impl App {
             self.run(Action::NewShell);
         }
         self.focus = Focus::Term;
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let app = &self.engine.app;
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::strong("vett").size(16.0));
-            if let Some(s) = &app.data.status {
-                ui.label(RichText::new(&s.version).color(theme::TEXT3).small());
-            }
-        });
-        ui.add_space(8.0);
-        theme::section(ui, "VIEWS");
-        let current = app.view;
-        let mut pick = None;
-        for view in ViewId::ALL {
-            let on = view == current && !self.terminal_page;
-            let count = self.count(view);
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            let p = ui.painter();
-            if on {
-                p.rect_filled(
-                    rect,
-                    CornerRadius::same(theme::R_WIDGET),
-                    theme::ACCENT.gamma_multiply(0.12),
-                );
-            } else if resp.hovered() {
-                p.rect_filled(rect, CornerRadius::same(theme::R_WIDGET), theme::BG2);
-            }
-            p.text(
-                rect.left_center() + vec2(10.0, 0.0),
-                Align2::LEFT_CENTER,
-                view.title(),
-                if on {
-                    egui::FontId::new(13.0, theme::bold())
-                } else {
-                    theme::ui_font(13.0)
-                },
-                if on { theme::TEXT } else { theme::TEXT2 },
-            );
-            if let Some(n) = count {
-                p.text(
-                    rect.right_center() - vec2(10.0, 0.0),
-                    Align2::RIGHT_CENTER,
-                    n.to_string(),
-                    egui::FontId::monospace(11.0),
-                    if on { theme::ACCENT } else { theme::TEXT3 },
-                );
-            }
-            if resp.clicked() {
-                pick = Some(view);
-            }
-        }
-        ui.add_space(8.0);
-        theme::section(ui, "TOOLS");
-        let n = self.dock.sessions.len();
-        let term = sidebar_row(ui, "Terminal", self.terminal_page, (n > 0).then_some(n));
-        daemon_stats(ui, app.data.status.as_ref());
-        if let Some(v) = pick {
-            self.run(Action::View(v));
-        }
-        if term {
-            self.open_terminal_page();
-        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -857,62 +890,6 @@ impl App {
     }
 }
 
-/// The daemon's queue counts, under the views.
-fn daemon_stats(ui: &mut egui::Ui, status: Option<&vett_api::StatusDto>) {
-    let Some(s) = status else { return };
-    ui.spacing_mut().item_spacing.y = 0.0;
-    ui.add_space(14.0);
-    theme::section(ui, "DAEMON");
-    let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(k).color(theme::TEXT3).small());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(v)
-                        .color(c)
-                        .font(egui::FontId::monospace(11.0)),
-                );
-            });
-        });
-    };
-    let busy = |n: usize| if n > 0 { theme::YELLOW } else { theme::TEXT3 };
-    row(
-        ui,
-        "builds running",
-        s.builds_running.to_string(),
-        busy(s.builds_running),
-    );
-    row(
-        ui,
-        "builds queued",
-        s.builds_queued.to_string(),
-        busy(s.builds_queued),
-    );
-    row(
-        ui,
-        "reviews running",
-        s.reviews_running.to_string(),
-        busy(s.reviews_running),
-    );
-    row(
-        ui,
-        "reviews queued",
-        s.reviews_queued.to_string(),
-        busy(s.reviews_queued),
-    );
-    row(
-        ui,
-        "drafted",
-        s.reviews_drafted.to_string(),
-        if s.reviews_drafted > 0 {
-            theme::ACCENT
-        } else {
-            theme::TEXT3
-        },
-    );
-    row(ui, "pid", s.pid.to_string(), theme::TEXT3);
-}
-
 /// Selects the word at `word` (a double click), then paints the selection under the text.
 fn select_overlay(
     p: &egui::Painter,
@@ -999,18 +976,7 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(next);
 
-        egui::Panel::left("activity")
-            .exact_size(52.0)
-            .frame(frame(theme::BG0, 0, 0).stroke(Stroke::new(1.0, theme::LINE)))
-            .show(ui, |ui| self.activity_bar(ui));
-        if self.sidebar {
-            egui::Panel::left("sidebar")
-                .resizable(true)
-                .default_size(210.0)
-                .size_range(170.0..=320.0)
-                .frame(frame(theme::BG1, 12, 0).stroke(Stroke::new(1.0, theme::LINE)))
-                .show(ui, |ui| self.sidebar(ui));
-        }
+        self.nav_panel(ui, &ctx);
         egui::Panel::top("header")
             .exact_size(44.0)
             .frame(frame(theme::BG0, 16, 0))
@@ -1082,71 +1048,83 @@ impl eframe::App for App {
     }
 }
 
-/// One activity-bar button: an icon tile with the accent bar when `on`.
-fn nav_tile(ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    let p = ui.painter();
-    let tile = rect.shrink2(vec2(8.0, 3.0));
+const NAV_SHUT: f32 = 52.0;
+const NAV_ROW: f32 = 32.0;
+const NAV_OPEN: f32 = 216.0;
+const NAV_ICON_X: f32 = 26.0;
+const NAV_LABEL_X: f32 = 50.0;
+
+/// One navigation row: icon, label (faded in by `t`) and count on one 36 px line.
+fn nav_row(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    title: &str,
+    count: Option<usize>,
+    on: bool,
+    t: f32,
+    tip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), NAV_ROW), Sense::click());
+    let painter = ui.painter();
+    let backdrop = rect.shrink2(vec2(7.0, 2.0));
     if on {
-        p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG3);
-        p.rect_filled(
-            egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 10.0), vec2(2.5, 20.0)),
+        painter.rect_filled(backdrop, CornerRadius::same(theme::R_WIDGET), theme::BG3);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.5, 16.0)),
             CornerRadius::same(2),
             theme::ACCENT,
         );
     } else if resp.hovered() {
-        p.rect_filled(tile, CornerRadius::same(theme::R_WIDGET), theme::BG2);
+        painter.rect_filled(backdrop, CornerRadius::same(theme::R_WIDGET), theme::BG2);
     }
-    let color = if on {
+    let fg = if on {
         theme::ACCENT
     } else if resp.hovered() {
-        theme::TEXT2
+        theme::TEXT
     } else {
         theme::TEXT3
     };
-    p.text(
-        tile.center(),
+    let mid = rect.left_center();
+    painter.text(
+        mid + vec2(NAV_ICON_X, 0.0),
         Align2::CENTER_CENTER,
         glyph,
-        egui::FontId::proportional(17.0),
-        color,
+        egui::FontId::proportional(18.0),
+        fg,
     );
-    resp.on_hover_text(tip).clicked()
+    if t > 0.0 {
+        let text = if on { theme::TEXT } else { theme::TEXT2 };
+        let font = if on {
+            egui::FontId::new(13.0, theme::bold())
+        } else {
+            theme::ui_font(13.0)
+        };
+        painter.text(
+            mid + vec2(NAV_LABEL_X, 0.0),
+            Align2::LEFT_CENTER,
+            title,
+            font,
+            text.gamma_multiply(t),
+        );
+        if let Some(n) = count {
+            painter.text(
+                rect.right_center() - vec2(14.0, 0.0),
+                Align2::RIGHT_CENTER,
+                n.to_string(),
+                egui::FontId::monospace(11.0),
+                (if on { theme::ACCENT } else { theme::TEXT3 }).gamma_multiply(t),
+            );
+        }
+    }
+    let resp = if t < 0.5 {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    };
+    resp.clicked()
 }
 
-/// One sidebar row: a title and an optional count.
-fn sidebar_row(ui: &mut egui::Ui, title: &str, on: bool, count: Option<usize>) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    if on {
-        p.rect_filled(
-            rect,
-            CornerRadius::same(theme::R_WIDGET),
-            theme::ACCENT.gamma_multiply(0.12),
-        );
-    } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(theme::R_WIDGET), theme::BG2);
-    }
-    let font = if on {
-        egui::FontId::new(13.0, theme::bold())
-    } else {
-        theme::ui_font(13.0)
-    };
-    p.text(
-        rect.left_center() + vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        title,
-        font,
-        if on { theme::TEXT } else { theme::TEXT2 },
-    );
-    if let Some(n) = count {
-        p.text(
-            rect.right_center() - vec2(10.0, 0.0),
-            Align2::RIGHT_CENTER,
-            n.to_string(),
-            egui::FontId::monospace(11.0),
-            if on { theme::ACCENT } else { theme::TEXT3 },
-        );
-    }
-    resp.clicked()
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to 0..=255
+fn f32_alpha(a: f32) -> u8 {
+    a.clamp(0.0, 255.0) as u8
 }
