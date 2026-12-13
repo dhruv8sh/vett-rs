@@ -26,6 +26,41 @@ pub struct Session {
     size: (u16, u16),
     /// Lines scrolled back from the bottom.
     pub scroll: usize,
+    /// The selection, in screen cells, made at scroll position `.2`.
+    sel: Option<(Pos, Pos, usize)>,
+}
+
+/// A cell: (row, column).
+pub type Pos = (u16, u16);
+
+/// `a` and `b` in reading order.
+pub fn ordered(a: Pos, b: Pos) -> (Pos, Pos) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Whether cell `p` lies in the stream selection from `start` to `end` (both included).
+pub fn selected((start, end): (Pos, Pos), p: Pos) -> bool {
+    start <= p && p <= end
+}
+
+/// The columns of the word around `col` in `row` (runs of non-blank cells), both included.
+pub fn word_at(row: &[String], col: u16) -> (u16, u16) {
+    let blank = |c: usize| row.get(c).is_none_or(|s| s.trim().is_empty());
+    let col = usize::from(col);
+    if blank(col) {
+        #[allow(clippy::cast_possible_truncation)]
+        return (col as u16, col as u16);
+    }
+    let mut a = col;
+    while a > 0 && !blank(a - 1) {
+        a -= 1;
+    }
+    let mut b = col;
+    while b + 1 < row.len() && !blank(b + 1) {
+        b += 1;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    (a as u16, b as u16)
 }
 
 impl Session {
@@ -88,6 +123,7 @@ impl Session {
             exited,
             size: (rows, cols),
             scroll: 0,
+            sel: None,
         })
     }
 
@@ -119,6 +155,7 @@ impl Session {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.scroll = 0;
+        self.sel = None;
         let _ = self.writer.write_all(bytes);
         let _ = self.writer.flush();
     }
@@ -138,6 +175,43 @@ impl Session {
         if let Some(bytes) = key_bytes(key, m, app_cursor) {
             self.write(&bytes);
         }
+    }
+
+    /// Starts a selection at `p`.
+    pub fn select_start(&mut self, p: Pos) {
+        self.sel = Some((p, p, self.scroll));
+    }
+
+    /// Moves the selection's free end to `p`.
+    pub fn select_to(&mut self, p: Pos) {
+        if let Some((a, _, at)) = self.sel {
+            self.sel = Some((a, p, at));
+        }
+    }
+
+    pub fn select_range(&mut self, a: Pos, b: Pos) {
+        self.sel = Some((a, b, self.scroll));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.sel = None;
+    }
+
+    /// The selection in reading order, while the view is where it was made.
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        self.sel
+            .filter(|&(a, b, at)| at == self.scroll && a != b)
+            .map(|(a, b, _)| ordered(a, b))
+    }
+
+    /// The selected text, lines joined with newlines and trailing blanks trimmed.
+    pub fn selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection()?;
+        let mut parser = self.lock();
+        parser.screen_mut().set_scrollback(self.scroll);
+        let text = parser.screen().contents_between(r0, c0, r1, c1 + 1);
+        parser.screen_mut().set_scrollback(0);
+        Some(text)
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
@@ -311,6 +385,24 @@ mod tests {
     }
 
     #[test]
+    fn selection_is_a_stream_in_reading_order() {
+        let sel = ordered((2, 5), (1, 3));
+        assert_eq!(sel, ((1, 3), (2, 5)));
+        assert!(selected(sel, (1, 79)));
+        assert!(selected(sel, (2, 0)));
+        assert!(!selected(sel, (1, 2)));
+        assert!(!selected(sel, (2, 6)));
+    }
+
+    #[test]
+    fn words_are_runs_of_non_blank_cells() {
+        let row: Vec<String> = "ab cd-ef  g".chars().map(String::from).collect();
+        assert_eq!(word_at(&row, 4), (3, 7));
+        assert_eq!(word_at(&row, 0), (0, 1));
+        assert_eq!(word_at(&row, 8), (8, 8));
+    }
+
+    #[test]
     fn colours_cover_the_cube_and_greys() {
         assert_eq!(color(vt100::Color::Default), None);
         assert_eq!(
@@ -342,6 +434,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(s.text().contains("hello vett"), "{:?}", s.text());
+        s.select_range((0, 0), (0, 4));
+        assert_eq!(s.selected_text().as_deref(), Some("hello"));
         let (grid, _) = s.grid();
         assert_eq!(grid.rows.len(), 5);
     }

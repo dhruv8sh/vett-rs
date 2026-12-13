@@ -88,6 +88,8 @@ most-used TUI views first.
 - [x] Terminal dock: launched agent sessions and "open shell" run in the
   window on a pty (`portable-pty` + `vt100`) instead of a terminal window,
   via `vett_tui::Options::embed` (the TUI passes `None`). Tabs, focus ring,
-  scrollback, copy, maximise, Ctrl+` toggle, new shells.
+  scrollback, copy, maximise, Ctrl+` toggle, new shells. Mouse selection
+  (drag, double-click a word), Ctrl+Shift+C or right-click to copy, Ctrl+C
+  copies a selection else interrupts, Ctrl+Shift+V pastes.
 - [ ] Terminal-bound effects: `Suspend`/`Edit` run detached, so a
   terminal-only `apps.editor` cannot work from the window yet.

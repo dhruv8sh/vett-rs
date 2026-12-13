@@ -120,8 +120,33 @@ impl App {
                     match ev {
                         egui::Event::Text(t) => s.write(t.as_bytes()),
                         egui::Event::Paste(t) => s.paste(&t),
-                        // Ctrl+C reaches egui as Copy: in a terminal it interrupts.
-                        egui::Event::Copy => s.write(&[3]),
+                        // Ctrl+Shift+C copies; Ctrl+C copies a selection, else interrupts.
+                        egui::Event::Key {
+                            key: Key::C,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command && modifiers.shift => {
+                            if let Some(t) = s.selected_text() {
+                                ctx.copy_text(t);
+                            }
+                        }
+                        egui::Event::Copy => match s.selected_text() {
+                            Some(t) => {
+                                ctx.copy_text(t);
+                                s.clear_selection();
+                            }
+                            None => s.write(&[3]),
+                        },
+                        egui::Event::Cut => s.write(&[0x18]),
+                        egui::Event::Key {
+                            key: Key::V,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command && modifiers.shift => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        }
                         egui::Event::Key {
                             key,
                             pressed: true,
@@ -283,9 +308,14 @@ impl App {
                     self.dock.maximized = !self.dock.maximized;
                 }
                 if let Some(s) = self.dock.sessions.get(self.dock.active)
-                    && tool(ui, "⧉", "Copy screen")
+                    && tool(
+                        ui,
+                        "⧉",
+                        "Copy the selection, or the screen  ·  Ctrl+Shift+C",
+                    )
                 {
-                    ui.ctx().copy_text(s.text());
+                    ui.ctx()
+                        .copy_text(s.selected_text().unwrap_or_else(|| s.text()));
                 }
             });
         });
@@ -313,7 +343,7 @@ impl App {
         let (cw, ch) = ui
             .ctx()
             .fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
-        let (outer, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let (outer, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let focused = self.focus == Focus::Term;
         ui.painter()
             .rect_filled(outer, CornerRadius::same(theme::R_CARD), theme::BG0);
@@ -330,7 +360,7 @@ impl App {
             ),
             egui::StrokeKind::Inside,
         );
-        if resp.clicked() {
+        if resp.clicked() || resp.drag_started() {
             self.focus = Focus::Term;
         }
         let inner = outer.shrink(8.0);
@@ -340,6 +370,42 @@ impl App {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (cols, rows) = ((inner.width() / cw) as u16, (inner.height() / ch) as u16);
         s.resize(rows.max(2), cols.max(10));
+        // The cell under the pointer, clamped to the screen so a drag past an edge still
+        // selects to it.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cell = |p: egui::Pos2| -> crate::term::Pos {
+            let c = ((p.x - inner.left()) / cw).clamp(0.0, f32::from(cols.max(1) - 1)) as u16;
+            let r = ((p.y - inner.top()) / ch).clamp(0.0, f32::from(rows.max(1) - 1)) as u16;
+            (r, c)
+        };
+        if let Some(p) = resp.interact_pointer_pos() {
+            if resp.drag_started() {
+                s.select_start(cell(ui.input(|i| i.pointer.press_origin()).unwrap_or(p)));
+            } else if resp.dragged() {
+                s.select_to(cell(p));
+            }
+        }
+        let mut word = None;
+        if resp.double_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            word = Some(cell(p));
+        } else if resp.clicked() {
+            s.clear_selection();
+        }
+        if resp.secondary_clicked()
+            && let Some(t) = s.selected_text()
+        {
+            ui.ctx().copy_text(t);
+            self.toasts.push(Toast {
+                text: "copied".into(),
+                error: false,
+                at: Instant::now(),
+            });
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
         if resp.hovered() {
             self.dock.wheel += ui.input(|i| i.smooth_scroll_delta.y);
             #[allow(clippy::cast_possible_truncation)]
@@ -353,6 +419,7 @@ impl App {
         }
         let (grid, cursor) = s.grid();
         let cursor = cursor.filter(|_| focused);
+        select_overlay(&ui.painter_at(inner), inner, (cw, ch), cols, s, &grid, word);
         crate::cells::paint(
             &ui.painter_at(inner),
             inner,
@@ -362,24 +429,7 @@ impl App {
             &grid,
             cursor,
         );
-        if s.exited() {
-            ui.painter().text(
-                inner.right_bottom() - vec2(4.0, 4.0),
-                Align2::RIGHT_BOTTOM,
-                "process exited",
-                theme::ui_font(11.0),
-                theme::TEXT3,
-            );
-        }
-        if s.scroll > 0 {
-            ui.painter().text(
-                inner.right_top() + vec2(-4.0, 4.0),
-                Align2::RIGHT_TOP,
-                format!("↑ {} lines", s.scroll),
-                theme::ui_font(11.0),
-                theme::YELLOW,
-            );
-        }
+        status_overlay(ui.painter(), inner, s);
     }
 
     /// Turns a new status message of the app into a toast.
@@ -788,6 +838,65 @@ fn daemon_stats(ui: &mut egui::Ui, status: Option<&vett_api::StatusDto>) {
         },
     );
     row(ui, "pid", s.pid.to_string(), theme::TEXT3);
+}
+
+/// Selects the word at `word` (a double click), then paints the selection under the text.
+fn select_overlay(
+    p: &egui::Painter,
+    inner: egui::Rect,
+    (cw, ch): (f32, f32),
+    cols: u16,
+    s: &mut Session,
+    grid: &crate::cells::Grid,
+    word: Option<crate::term::Pos>,
+) {
+    if let Some((r, c)) = word
+        && let Some(row) = grid.rows.get(usize::from(r))
+    {
+        let symbols: Vec<String> = row.iter().map(|x| x.symbol.clone()).collect();
+        let (a, b) = crate::term::word_at(&symbols, c);
+        s.select_range((r, a), (r, b));
+    }
+    if let Some(sel) = s.selection() {
+        // One highlight bar per selected row, under the text.
+        for r in (sel.0).0..=(sel.1).0 {
+            let from = if r == (sel.0).0 { (sel.0).1 } else { 0 };
+            let to = if r == (sel.1).0 {
+                (sel.1).1
+            } else {
+                cols.saturating_sub(1)
+            };
+            debug_assert!(crate::term::selected(sel, (r, from)));
+            let top = inner.top() + f32::from(r) * ch;
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(inner.left() + f32::from(from) * cw, top),
+                egui::pos2(inner.left() + f32::from(to + 1) * cw, top + ch),
+            );
+            p.rect_filled(bar, 2.0, theme::ACCENT.gamma_multiply(0.30));
+        }
+    }
+}
+
+/// "process exited" and the scrollback position, over the screen.
+fn status_overlay(p: &egui::Painter, inner: egui::Rect, s: &Session) {
+    if s.exited() {
+        p.text(
+            inner.right_bottom() - vec2(4.0, 4.0),
+            Align2::RIGHT_BOTTOM,
+            "process exited",
+            theme::ui_font(11.0),
+            theme::TEXT3,
+        );
+    }
+    if s.scroll > 0 {
+        p.text(
+            inner.right_top() + vec2(-4.0, 4.0),
+            Align2::RIGHT_TOP,
+            format!("↑ {} lines", s.scroll),
+            theme::ui_font(11.0),
+            theme::YELLOW,
+        );
+    }
 }
 
 fn icon(view: ViewId) -> &'static str {
