@@ -1,8 +1,8 @@
 //! View-models for the vett Android client.
 //!
 //! Plain state plus `update(msg)`: no UI toolkit and no I/O, so the models are
-//! tested on the host and the same code is driven by the GPUI views on the
-//! phone. See `docs/superpowers/plans/2026-12-13-vett-gpui-android.md`.
+//! tested on the host and the same code is driven by the egui views on the
+//! phone. See `docs/superpowers/plans/2026-12-13-vett-android-egui.md`.
 
 use vett_api::{PRIORITIES, ProjectDto, TaskDto};
 

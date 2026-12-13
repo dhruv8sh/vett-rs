@@ -1,4 +1,4 @@
-# vett GPUI frontend for Android — plan
+# vett Android client (egui) — plan
 
 Status: plan + skeleton. Branch `vett/gpui-frontend-for-android`, local only (never pushed).
 Sibling work: `vett/gpui-frontend` (desktop GPUI, `crates/vett-gui`) is being done
@@ -13,21 +13,16 @@ on the dev machine. It never runs agents, worktrees or git on the phone.
 
 ## The two hard problems
 
-### 1. GPUI has no Android backend upstream
+### 1. Renderer: egui (decided)
 
-Zed's GPUI ships macOS (Metal), Linux (Wayland/X11 + Vulkan via blade) and
-Windows platforms. There is no `android` platform module. Options:
+GPUI has no Android backend upstream, so the phone UI uses **egui via eframe**,
+which runs on Android through `android-activity` (NativeActivity) with the
+wgpu or glow backend. The desktop client stays GPUI (`vett/gpui-frontend`);
+the two share view-models and DTOs, not widgets.
 
-| Option | Cost | Risk |
-|---|---|---|
-| A. Write a GPUI `Platform` for Android (NativeActivity / `android-activity`, blade-graphics Vulkan surface from `ANativeWindow`, text via `cosmic-text` as on Linux, input from `android-activity` events) | Large; maintain a fork/patch of zed's `gpui` | High: GPUI internals change often, no upstream review |
-| B. Track a community Android port of GPUI, if one is viable at spike time | Medium | Depends on someone else's fork |
-| C. Keep the view-model shared, render Android with a different Rust UI (egui/slint/dioxus-native) | Small–medium | Not GPUI; diverges from desktop look |
-
-**Decision gate (milestone 0):** a spike that gets *one GPUI window with text*
-on an emulator via option A or B. If it is not reached in a bounded time-box,
-stop and ask the user before falling back to C. Nothing else depends on
-the renderer, because of the layering below.
+Known egui-on-Android gaps to handle: soft keyboard show/hide for text fields,
+safe-area insets (status/nav bars), touch-sized widgets and scaling, lifecycle
+(surface lost on pause, recreated on resume), and back-button handling.
 
 ### 2. The daemon only listens on a peer-uid-checked Unix socket
 
@@ -57,16 +52,16 @@ before code:
 vett-api          (pure DTOs, already builds for android)  -- shared
 vett-client       (+ Tls transport, behind a feature)       -- shared
 vett-mobile       lib: view-models, update(msg) -> effects, formatting
-                  no GPUI, no I/O; unit-tested on host; builds for android
-vett-mobile-app   cdylib: GPUI views + android glue (NativeActivity), gated
-                  behind milestone 0; never a default workspace member
+                  no UI toolkit, no I/O; unit-tested on host; builds for android
+vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
+                  not a default workspace member
 ```
 
 ## Milestones
 
-0. **Spikes (gate).** (a) GPUI-on-Android window spike, outside the workspace.
-   (b) `vett-client` transport trait, still Unix-only, no behavior change.
-   Write the remote-access spec.
+0. **Spikes.** (a) eframe hello-world APK on an emulator via `cargo ndk` +
+   gradle (soft keyboard, rotate, pause/resume). (b) `vett-client` transport
+   trait, still Unix-only, no behavior change. Write the remote-access spec.
 1. **View-model skeleton** (started on this branch): `vett-mobile` lib on
    `vett-api` DTOs; dashboard model; host unit tests; `cargo ndk -t arm64-v8a
    check -p vett-mobile` passes.
@@ -88,7 +83,6 @@ vett-mobile-app   cdylib: GPUI views + android glue (NativeActivity), gated
 - Formatting in `vett-tui/src/fmt.rs` is wanted by TUI, desktop and phone. The
   desktop plan proposes a shared `vett-view` crate. Do not create it here;
   until it lands, `vett-mobile` keeps its few helpers private and small.
-- Pin the *same* GPUI rev as `vett-gui` once milestone 0 settles the source.
 - The `vett-client` transport change benefits both; land it as its own PR.
 
 ## Testing
@@ -100,7 +94,6 @@ vett-mobile-app   cdylib: GPUI views + android glue (NativeActivity), gated
 
 ## Open questions (for the user)
 
-- Accept maintaining a GPUI Android platform fork (option A)?
 - Write actions from the phone at all in v1, or read-only first?
 - Is a relay (off-LAN reach without VPN) ever in scope?
-- No macOS/iOS mobile target planned; iOS would be a separate GPUI question.
+- iOS is not planned; eframe could cover it later with the same view-models.
