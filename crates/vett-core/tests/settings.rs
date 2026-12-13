@@ -220,6 +220,18 @@ async fn project_file_is_the_project_layer_below_stored_values() {
 }
 
 #[tokio::test]
+async fn project_file_names_the_default_profile() {
+    let h = harness(&[]).await;
+    h.guides.add(
+        ROOT,
+        settings::PROJECT_FILE,
+        "[profile]\nreview = \"strict\"\n",
+    );
+    let r = h.settings.get(h.project(), "profile.review").await.unwrap();
+    assert_eq!((r.value, r.from_config), (json!("strict"), true));
+}
+
+#[tokio::test]
 async fn without_a_project_file_nothing_changes() {
     let h = harness(&[]).await;
     for def in SETTINGS {
@@ -236,6 +248,9 @@ async fn project_file_errors_name_the_file() {
         "[agent.review]\nmodle = \"opus\"\n",
         "[agent.review]\neffort = \"enormous\"\n",
         "not toml = = \n",
+        // A profile setting names a profile; it is not a table of fields.
+        "[profile.review]\nagent = \"claude\"\n",
+        "[profile]\nreview = { agent = \"claude\" }\n",
     ] {
         let h = harness(&[]).await;
         h.guides.add(ROOT, settings::PROJECT_FILE, text);

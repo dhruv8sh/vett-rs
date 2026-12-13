@@ -1047,6 +1047,13 @@ pub fn parse_project_file(text: &str) -> Result<BTreeMap<String, Value>, String>
                 format!("{prefix}.{name}")
             };
             match value {
+                // No setting takes a table: one on a setting's own key is a mistake, not
+                // nested keys (`[profile.review]` instead of `profile.review = "name"`).
+                toml::Value::Table(_) if def(&key).is_some() => {
+                    return Err(format!(
+                        "{key} takes a single value, not a table (e.g. `{key} = ...`)"
+                    ));
+                }
                 toml::Value::Table(t) => flatten(&key, t, out)?,
                 v => {
                     let def = find(&key)?;
