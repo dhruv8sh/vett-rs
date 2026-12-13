@@ -95,7 +95,7 @@ impl ReviewStartForm {
         }]
     }
 
-    fn items(&self) -> Vec<ContextItemDto> {
+    pub fn items(&self) -> Vec<ContextItemDto> {
         match &self.preview {
             Preview::Ready(resolved) => resolved.context.clone(),
             _ => Vec::new(),
@@ -114,7 +114,7 @@ impl ReviewStartForm {
     }
 
     /// The effort the row shows.
-    fn shown_effort(&self) -> usize {
+    pub fn shown_effort(&self) -> usize {
         self.resolved_effort().unwrap_or(self.effort)
     }
 
@@ -141,7 +141,7 @@ impl ReviewStartForm {
         }
     }
 
-    fn picker_rows(&self) -> Vec<&str> {
+    pub fn picker_rows(&self) -> Vec<&str> {
         match &self.picker {
             Some(p) => p.rows(self.entries.as_ref()),
             None => Vec::new(),

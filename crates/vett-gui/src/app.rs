@@ -11,6 +11,7 @@ use vett_tui::app::ViewId;
 use vett_tui::msg::{Connection, Msg};
 
 use crate::canvas::Canvas;
+use crate::dialogs;
 use crate::engine::Engine;
 use crate::input;
 use crate::palette::{self, Action};
@@ -163,7 +164,7 @@ impl App {
             }
             return;
         }
-        if ctx.egui_wants_keyboard_input() && self.engine.app.modal.is_none() {
+        if ctx.egui_wants_keyboard_input() || self.native_dialogs() {
             return;
         }
         for ev in ctx.input(|i| i.events.clone()) {
@@ -193,30 +194,15 @@ impl App {
         }
     }
 
-    /// A TUI dialog (forms, confirmations, pickers) in a native window, drawn by the TUI
-    /// until each form has native fields.
+    /// The TUI's dialogs as native forms (the classic view draws them itself).
     fn modal(&mut self, ctx: &egui::Context) {
-        if self.engine.app.modal.is_none() || self.classic || !views::native(self.engine.app.view) {
-            return;
+        if self.native_dialogs() {
+            dialogs::show(ctx, &mut self.engine);
         }
-        let size = ctx.content_rect().size() * egui::vec2(0.86, 0.82);
-        let r = egui::Modal::new(egui::Id::unique("tui-modal"))
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG1)
-                    .stroke(egui::Stroke::new(1.0, theme::LINE_HI))
-                    .corner_radius(egui::CornerRadius::same(theme::R_CARD))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_size(size);
-                ui.set_max_size(size);
-                let skip = 1 + u16::from(self.engine.app.is_focused());
-                self.canvas.show(ui, &mut self.engine, skip);
-            });
-        if r.should_close() {
-            self.engine.press_code(crossterm::event::KeyCode::Esc);
-        }
+    }
+
+    fn native_dialogs(&self) -> bool {
+        self.engine.app.modal.is_some() && !self.classic && views::native(self.engine.app.view)
     }
 
     fn toggle_terminal(&mut self) {

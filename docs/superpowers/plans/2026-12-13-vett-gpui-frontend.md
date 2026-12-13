@@ -90,8 +90,13 @@ most-used TUI views first.
   label:bug -author:bot no:label sort:updated-asc "quoted words"`) plus
   dropdowns per qualifier, listing the values present with counts, and a
   sort menu; ticking edits the query text.
-- [ ] Native dialogs: TUI modals (forms, confirms, pickers) currently show
-  the TUI drawing inside a native modal window. Settings stays classic.
+- [x] Native dialogs: launch form (prompt, profile/persona picker, model,
+  effort, permission mode, launcher, context files and file picker, the
+  confirm and bypass steps), review start, new task, PR/issue author (body
+  edited in the window, no terminal editor), milestone input, confirms,
+  pickers, notices, label/project checklists, help. Each edits the TUI's
+  dialog state and submits by pressing the TUI's key.
+- [ ] Settings stays on the classic drawing.
 - [x] TUI boxes painted as rounded cards with a header strip (accent when
   the pane has focus).
 - [x] Terminal dock: launched agent sessions and "open shell" run in the

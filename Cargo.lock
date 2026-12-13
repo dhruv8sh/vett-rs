@@ -5579,6 +5579,7 @@ dependencies = [
  "toml",
  "vett-api",
  "vett-client",
+ "vett-launch",
  "vett-paths",
  "vett-tui",
  "vt100",

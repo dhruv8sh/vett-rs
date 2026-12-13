@@ -3,6 +3,7 @@
 mod app;
 mod canvas;
 mod cells;
+mod dialogs;
 mod engine;
 mod input;
 mod palette;

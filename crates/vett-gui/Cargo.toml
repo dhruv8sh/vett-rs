@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 vett-api.workspace = true
+vett-launch.workspace = true
 vett-client.workspace = true
 vett-paths.workspace = true
 vett-tui.workspace = true
