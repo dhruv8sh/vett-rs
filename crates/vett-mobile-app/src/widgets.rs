@@ -1,0 +1,199 @@
+//! Small building blocks shared by the views.
+
+use eframe::egui::{self, Align, Layout, Margin, RichText, Sense};
+use vett_mobile::badges::Badge;
+
+use crate::theme;
+
+/// A tappable card filling the width; true when tapped.
+pub fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let response = theme::card_frame()
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
+        })
+        .response
+        .interact(Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.add_space(theme::GAP - ui.spacing().item_spacing.y);
+    response.clicked()
+}
+
+/// A card that does nothing when tapped.
+pub fn panel(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        body(ui);
+    });
+    ui.add_space(theme::GAP - ui.spacing().item_spacing.y);
+}
+
+/// In a wrapping row, starts a new row when a pill of `text` would not fit.
+/// (A frame's size is known only after it is laid out, too late to wrap.)
+fn wrap_for(ui: &mut egui::Ui, text: &str) {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE)
+        .size()
+        .x
+        + 18.0;
+    let at_row_start = ui.cursor().min.x <= ui.max_rect().min.x + 0.5;
+    // `available_width` is the whole row's here, not what is left of it.
+    let left = ui.max_rect().right() - ui.cursor().min.x;
+    if !at_row_start && width > left {
+        ui.end_row();
+    }
+}
+
+/// A rounded, tinted label.
+pub fn pill(ui: &mut egui::Ui, badge: &Badge) {
+    let color = theme::tone(badge.tone);
+    wrap_for(ui, &badge.text);
+    egui::Frame::new()
+        .fill(theme::tint(color, 38))
+        .corner_radius(egui::CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&badge.text).small().strong().color(color)).extend(),
+            );
+        });
+}
+
+/// A plain pill in the weak colour, for neutral facts (author, branch).
+pub fn chip(ui: &mut egui::Ui, text: &str) {
+    wrap_for(ui, text);
+    egui::Frame::new()
+        .fill(theme::SURFACE_HI)
+        .corner_radius(egui::CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).small().color(theme::WEAK)).extend());
+        });
+}
+
+/// A wrapping row of pills and chips, tight vertically.
+pub fn pills(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.spacing_mut().interact_size.y = 0.0;
+        body(ui);
+    });
+}
+
+/// The title row of a card: strong text, wrapping.
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(17.0).strong()).wrap());
+}
+
+/// A section heading above a group of cards.
+pub fn section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .small()
+            .strong()
+            .color(theme::WEAK),
+    );
+    ui.add_space(2.0);
+}
+
+/// `name    value` on one line, the value right-aligned.
+pub fn field(ui: &mut egui::Ui, name: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).color(theme::WEAK));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(value).truncate());
+        });
+    });
+}
+
+/// Centered glyph and text for an empty list.
+pub fn empty(ui: &mut egui::Ui, glyph: &str, text: &str) {
+    ui.add_space(60.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(glyph).size(44.0).color(theme::STROKE));
+        ui.add_space(8.0);
+        ui.label(RichText::new(text).color(theme::WEAK));
+    });
+}
+
+/// A round avatar with the name's first letter.
+pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let color = theme::avatar(name);
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, theme::tint(color, 60));
+    let letter = name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(size * 0.5),
+        color,
+    );
+}
+
+/// A small filled circle, e.g. the connection light.
+pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.5, color);
+}
+
+/// The last `n` path components, for long paths on narrow screens.
+pub fn path_tail(path: &str, n: usize) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= n {
+        path.to_string()
+    } else {
+        format!("…/{}", parts[parts.len() - n..].join("/"))
+    }
+}
+
+/// `2026-12-13T07:54:36Z` ➡ `Dec 13 07:54`; anything else unchanged.
+pub fn when(ts: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = ts.get(5..7).and_then(|m| m.parse::<usize>().ok());
+    match (month, ts.get(8..10), ts.get(11..16)) {
+        (Some(m @ 1..=12), Some(day), Some(time)) => {
+            format!("{} {} {time}", MONTHS[m - 1], day.trim_start_matches('0'))
+        }
+        _ => ts.to_string(),
+    }
+}
+
+/// `3725` seconds ➡ `1h 2m`.
+pub fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(path_tail("/a/b/c/d", 2), "…/c/d");
+        assert_eq!(path_tail("/a", 2), "/a");
+        assert_eq!(when("2026-12-03T07:54:36Z"), "Dec 3 07:54");
+        assert_eq!(when("garbage"), "garbage");
+        assert_eq!(duration(59), "59s");
+        assert_eq!(duration(3725), "1h 2m");
+        assert_eq!(duration(90_000), "1d 1h");
+    }
+}

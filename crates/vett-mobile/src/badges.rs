@@ -27,14 +27,14 @@ impl Badge {
     }
 }
 
-/// `CI ✓`, `CI ✗ 2/9`, `CI … 3/9`, or `None` when the PR has no checks.
+/// `CI ✔`, `CI ✖ 2/9`, `CI … 3/9`, or `None` when the PR has no checks.
 pub fn ci(status: Option<&CiStatusDto>) -> Option<Badge> {
     let status = status?;
     let state = status.state.as_deref()?;
     Some(match state {
-        "success" => Badge::new("CI ✓", Tone::Good),
+        "success" => Badge::new("CI ✔", Tone::Good),
         "failure" => Badge::new(
-            format!("CI ✗ {}/{}", status.failed.len(), status.total),
+            format!("CI ✖ {}/{}", status.failed.len(), status.total),
             Tone::Bad,
         ),
         "pending" => Badge::new(
@@ -64,6 +64,28 @@ pub fn task_status(status: &str) -> Badge {
         _ => Tone::Quiet,
     };
     Badge::new(status.replace('_', " "), tone)
+}
+
+/// A review run's state.
+pub fn review_state(state: &str) -> Badge {
+    let tone = match state {
+        "drafted" | "running" | "queued" => Tone::Waiting,
+        "posted" => Tone::Good,
+        "failed" => Tone::Bad,
+        _ => Tone::Quiet,
+    };
+    Badge::new(state, tone)
+}
+
+/// A build's state.
+pub fn build_state(state: &str) -> Badge {
+    let tone = match state {
+        "succeeded" => Tone::Good,
+        "failed" => Tone::Bad,
+        "running" | "queued" => Tone::Waiting,
+        _ => Tone::Quiet,
+    };
+    Badge::new(state, tone)
 }
 
 /// How much a PR needs the user's eye: lower sorts first.
@@ -105,10 +127,10 @@ mod tests {
         assert_eq!(ci(Some(&ci_status(None, 0, 0, 0))), None);
         assert_eq!(
             ci(Some(&ci_status(Some("success"), 0, 9, 0))).unwrap().text,
-            "CI ✓"
+            "CI ✔"
         );
         let bad = ci(Some(&ci_status(Some("failure"), 2, 9, 0))).unwrap();
-        assert_eq!((bad.text.as_str(), bad.tone), ("CI ✗ 2/9", Tone::Bad));
+        assert_eq!((bad.text.as_str(), bad.tone), ("CI ✖ 2/9", Tone::Bad));
         assert_eq!(
             ci(Some(&ci_status(Some("pending"), 0, 9, 3))).unwrap().text,
             "CI … 3/9"
@@ -131,6 +153,17 @@ mod tests {
         );
         assert_eq!(review(Some(&status("none"))), None);
         assert_eq!(review(None), None);
+    }
+
+    #[test]
+    fn run_states() {
+        assert_eq!(review_state("drafted").tone, Tone::Waiting);
+        assert_eq!(review_state("failed").tone, Tone::Bad);
+        assert_eq!(
+            build_state("cancelled"),
+            Badge::new("cancelled", Tone::Quiet)
+        );
+        assert_eq!(build_state("succeeded").tone, Tone::Good);
     }
 
     #[test]

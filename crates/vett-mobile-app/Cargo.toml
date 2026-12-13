@@ -24,6 +24,9 @@ path = "src/main.rs"
 vett-api.workspace = true
 vett-mobile = { path = "../vett-mobile" }
 serde_json.workspace = true
+serde.workspace = true
+# egui 0.38 bundles its symbol and emoji fonts only with this (icons in the nav bar).
+epaint = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 vett-client.workspace = true
 vett-paths.workspace = true
 futures.workspace = true
@@ -52,3 +55,4 @@ pedantic = { level = "warn", priority = -1 }
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }

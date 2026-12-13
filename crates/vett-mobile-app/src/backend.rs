@@ -9,9 +9,12 @@ use std::sync::mpsc;
 
 use eframe::egui;
 use futures::StreamExt;
-use vett_api::{ListParams, ProjectDto, TaskDto, TaskQuery, routes};
+use vett_api::{
+    BuildDto, BuildListParams, ForgeMetaParams, ListParams, ProjectDto, ReviewListParams,
+    ScopeParams, StatusDto, TaskDto, TaskQuery, routes,
+};
 use vett_client::{Client, Since};
-use vett_mobile::{Effect, Msg};
+use vett_mobile::{Effect, Loaded, Msg, Resource};
 
 use crate::demo;
 
@@ -26,9 +29,7 @@ impl Backend {
     pub fn run(&self, effect: Effect) -> Option<Msg> {
         match self {
             Self::Demo => match effect {
-                Effect::FetchProjects => Some(Msg::Projects(demo::projects())),
-                Effect::FetchTasks { .. } => Some(Msg::Tasks(demo::tasks())),
-                Effect::FetchPrs { .. } => Some(Msg::Prs(demo::prs())),
+                Effect::Fetch(resource) => Some(Msg::Loaded(demo::load(&resource))),
                 Effect::Reconnect { .. } => Some(Msg::Connected),
                 Effect::Exit => None,
             },
@@ -124,31 +125,11 @@ impl Daemon {
             return self.watch(delay_ms);
         }
         let (c, tx, wake) = self.parts();
+        let Effect::Fetch(resource) = effect else {
+            return;
+        };
         self.rt.spawn(async move {
-            let reply = match effect {
-                Effect::FetchProjects => c
-                    .get::<Vec<ProjectDto>>(routes::PROJECTS)
-                    .await
-                    .map(Msg::Projects),
-                Effect::FetchTasks { project_id } => c
-                    .get_query::<_, Vec<TaskDto>>(
-                        routes::TASKS,
-                        &TaskQuery {
-                            project: Some(project_id),
-                        },
-                    )
-                    .await
-                    .map(Msg::Tasks),
-                Effect::FetchPrs { repo } => c
-                    .prs(&ListParams {
-                        projects: Some(repo),
-                        limit: 100,
-                        ..ListParams::default()
-                    })
-                    .await
-                    .map(|list| Msg::Prs(list.items)),
-                Effect::Reconnect { .. } | Effect::Exit => return,
-            };
+            let reply = fetch(&c, resource).await.map(Msg::Loaded);
             send(
                 &tx,
                 &wake,
@@ -160,6 +141,69 @@ impl Daemon {
     fn parts(&self) -> (Client, mpsc::Sender<Msg>, egui::Context) {
         (self.client.clone(), self.tx.clone(), self.wake.clone())
     }
+}
+
+async fn fetch(c: &Client, resource: Resource) -> Result<Loaded, vett_client::ClientError> {
+    Ok(match resource {
+        Resource::Status => Loaded::Status(Box::new(c.get::<StatusDto>(routes::STATUS).await?)),
+        Resource::Projects => Loaded::Projects(c.get::<Vec<ProjectDto>>(routes::PROJECTS).await?),
+        Resource::Tasks { project_id } => Loaded::Tasks(
+            c.get_query::<_, Vec<TaskDto>>(
+                routes::TASKS,
+                &TaskQuery {
+                    project: Some(project_id),
+                },
+            )
+            .await?,
+        ),
+        Resource::Prs { repo } => Loaded::Prs(
+            c.prs(&ListParams {
+                projects: Some(repo),
+                limit: 100,
+                ..ListParams::default()
+            })
+            .await?
+            .items,
+        ),
+        Resource::Reviews { repo } => Loaded::Reviews(
+            c.reviews(&ReviewListParams {
+                projects: Some(repo),
+                limit: 100,
+                ..ReviewListParams::default()
+            })
+            .await?,
+        ),
+        Resource::Builds { project_id } => Loaded::Builds(
+            c.get_query::<_, Vec<BuildDto>>(
+                routes::BUILDS,
+                &BuildListParams {
+                    all: true,
+                    limit: 50,
+                    project: Some(project_id),
+                },
+            )
+            .await?,
+        ),
+        Resource::Milestones { repo } => Loaded::Milestones(
+            c.milestones(&ForgeMetaParams {
+                repo: Some(repo),
+                ..ForgeMetaParams::default()
+            })
+            .await?
+            .items,
+        ),
+        Resource::Worktrees { repo } => Loaded::Worktrees(
+            c.worktree_map(&ScopeParams {
+                projects: Some(repo),
+                ..ScopeParams::default()
+            })
+            .await?
+            .items,
+        ),
+        Resource::Settings { project_id } => {
+            Loaded::Settings(Box::new(c.settings(Some(&project_id)).await?))
+        }
+    })
 }
 
 fn send(tx: &mpsc::Sender<Msg>, wake: &egui::Context, msg: Msg) {
@@ -231,9 +275,15 @@ mod tests {
         assert_eq!(got[..2], [Msg::Connecting, Msg::Connected], "{got:?}");
         assert!(got.contains(&Msg::Refresh), "{got:?}");
 
-        daemon.run(Effect::FetchProjects);
-        let got = collect(&daemon, |m| m.iter().any(|m| matches!(m, Msg::Projects(_))));
-        assert!(got.contains(&Msg::Projects(vec![project()])), "{got:?}");
+        daemon.run(Effect::Fetch(Resource::Projects));
+        let got = collect(&daemon, |m| {
+            m.iter()
+                .any(|m| matches!(m, Msg::Loaded(Loaded::Projects(_))))
+        });
+        assert!(
+            got.contains(&Msg::Loaded(Loaded::Projects(vec![project()]))),
+            "{got:?}"
+        );
     }
 
     #[test]

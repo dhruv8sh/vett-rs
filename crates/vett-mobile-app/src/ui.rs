@@ -1,18 +1,39 @@
-//! The screens. Every tap becomes a [`Msg`]; effects go to the shell.
+//! The app shell: top bar, bottom navigation, sheets. Every tap becomes a
+//! [`Msg`]; effects go to the backend.
 
-use eframe::egui::{self, Color32, RichText};
-use vett_api::{PullRequestDto, TaskDto};
-use vett_mobile::badges::{self, Badge, Tone};
-use vett_mobile::{Connection, Dashboard, Effect, Msg, Screen, Tab};
+use eframe::egui::{self, Align, Layout, RichText};
+use vett_mobile::{Connection, Dashboard, Effect, Msg, View};
 
 use crate::backend::Backend;
+use crate::{theme, views, widgets};
 
-/// Smallest touch target, in points (Material guidance is 48dp).
-const TOUCH: f32 = 48.0;
+/// Bottom navigation: the four most used views, then "More".
+const PRIMARY: [(View, &str, &str); 4] = [
+    (View::Dashboard, "🏠", "Home"),
+    (View::Reviews, "🔍", "Reviews"),
+    (View::Prs, "🔀", "PRs"),
+    (View::Tasks, "📋", "Tasks"),
+];
+/// Behind "More".
+const SECONDARY: [(View, &str); 4] = [
+    (View::Builds, "🔨"),
+    (View::Milestones, "🏁"),
+    (View::Worktrees, "🌳"),
+    (View::Settings, "⚙"),
+];
+
+#[derive(Default, PartialEq, Eq)]
+enum Sheet {
+    #[default]
+    None,
+    More,
+    Projects,
+}
 
 pub struct MobileApp {
     dashboard: Dashboard,
     backend: Backend,
+    sheet: Sheet,
 }
 
 impl MobileApp {
@@ -20,6 +41,7 @@ impl MobileApp {
         let mut app = Self {
             dashboard: Dashboard::default(),
             backend,
+            sheet: Sheet::None,
         };
         if matches!(app.backend, Backend::Demo) {
             app.send(Msg::Connected, None);
@@ -27,7 +49,7 @@ impl MobileApp {
         app
     }
 
-    fn send(&mut self, msg: Msg, ctx: Option<&egui::Context>) {
+    pub(crate) fn send(&mut self, msg: Msg, ctx: Option<&egui::Context>) {
         let mut queue = vec![msg];
         while let Some(msg) = queue.pop() {
             for effect in self.dashboard.update(msg) {
@@ -43,24 +65,6 @@ impl MobileApp {
     }
 }
 
-pub fn apply_touch_style(ctx: &egui::Context) {
-    ctx.global_style_mut(|style| {
-        style.spacing.interact_size.y = TOUCH;
-        style.spacing.button_padding = egui::vec2(16.0, 12.0);
-        style.spacing.item_spacing = egui::vec2(12.0, 10.0);
-        for (text_style, size) in [
-            (egui::TextStyle::Body, 17.0),
-            (egui::TextStyle::Button, 17.0),
-            (egui::TextStyle::Heading, 24.0),
-            (egui::TextStyle::Small, 13.0),
-        ] {
-            if let Some(font) = style.text_styles.get_mut(&text_style) {
-                font.size = size;
-            }
-        }
-    });
-}
-
 impl eframe::App for MobileApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -68,31 +72,65 @@ impl eframe::App for MobileApp {
         // winit maps Android's back button to BrowserBack; Escape is the desktop preview's.
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
         {
-            msgs.push(Msg::Back);
-        }
-        match self.dashboard.screen().cloned() {
-            None => self.home(ui, &mut msgs),
-            Some(Screen::Task { id }) => {
-                detail_header(ui, "Task", &mut msgs);
-                egui::CentralPanel::default().show(ui, |ui| match self.dashboard.task(&id) {
-                    Some(task) => task_detail(ui, task),
-                    None => {
-                        ui.label("This task is gone.");
-                    }
-                });
+            if self.sheet == Sheet::None {
+                msgs.push(Msg::Back);
+            } else {
+                self.sheet = Sheet::None;
             }
-            Some(Screen::Pr { repo, number }) => {
-                detail_header(ui, &format!("#{number}"), &mut msgs);
-                egui::CentralPanel::default().show(ui, |ui| {
-                    match self.dashboard.pr(&repo, number) {
-                        Some(pr) => pr_detail(ui, pr),
-                        None => {
-                            ui.label("This pull request is gone.");
+        }
+
+        let detail = self.dashboard.screen().is_some();
+        egui::Panel::top("top")
+            .frame(theme::bar_frame())
+            .show(ui, |ui| {
+                if detail {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("⬅").size(22.0)).frame(false))
+                            .clicked()
+                        {
+                            msgs.push(Msg::Back);
                         }
-                    }
-                });
-            }
+                        ui.label(RichText::new(self.dashboard.view().title()).color(theme::WEAK));
+                    });
+                } else {
+                    self.top_bar(ui, &mut msgs);
+                }
+            });
+        if !detail {
+            egui::Panel::bottom("nav")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::SURFACE)
+                        .stroke(egui::Stroke::new(1.0, theme::STROKE))
+                        .inner_margin(egui::Margin::symmetric(6, 6)),
+                )
+                .show(ui, |ui| self.bottom_nav(ui, &mut msgs));
         }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
+            .show(ui, |ui| {
+                // The screen's width, fixed: content wider than it must wrap,
+                // not widen the scroll area (it only scrolls vertically).
+                let width = ui.available_width();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        views::show(ui, &self.dashboard, &mut msgs);
+                    });
+            });
+
+        match self.sheet {
+            Sheet::None => {}
+            Sheet::More => self.more_sheet(&ctx, &mut msgs),
+            Sheet::Projects => self.projects_sheet(&ctx, &mut msgs),
+        }
+
         for msg in msgs {
             self.send(msg, Some(&ctx));
         }
@@ -100,208 +138,239 @@ impl eframe::App for MobileApp {
 }
 
 impl MobileApp {
-    fn home(&self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
+    fn top_bar(&mut self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
         let d = &self.dashboard;
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.heading("vett");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⟳").clicked() {
-                        msgs.push(Msg::Refresh);
-                    }
-                    ui.label(connection_label(d.connection(), self.backend.label()));
-                });
-            });
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let selected = d.selected().map(|p| p.id.as_str());
-                    for project in d.projects() {
-                        let on = selected == Some(project.id.as_str());
-                        if ui.selectable_label(on, &project.name).clicked() {
-                            msgs.push(Msg::SelectProject(project.id.clone()));
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("tabs").show(ui, |ui| {
-            ui.columns(2, |cols| {
-                for (col, (tab, label)) in cols
-                    .iter_mut()
-                    .zip([(Tab::Tasks, "Tasks"), (Tab::Prs, "Pull requests")])
-                {
-                    let button = egui::Button::selectable(d.tab() == tab, label)
-                        .min_size(egui::vec2(col.available_width(), TOUCH));
-                    if col.add(button).clicked() {
-                        msgs.push(Msg::SelectTab(tab));
-                    }
-                }
-            });
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match d.tab() {
-                Tab::Tasks => {
-                    let tasks = d.tasks();
-                    if tasks.is_empty() {
-                        ui.label("No tasks.");
-                    }
-                    for task in tasks {
-                        if task_row(ui, task) {
-                            msgs.push(Msg::Open(Screen::Task {
-                                id: task.id.clone(),
-                            }));
-                        }
-                    }
-                }
-                Tab::Prs => {
-                    let prs = d.prs();
-                    if prs.is_empty() {
-                        ui.label("No open pull requests.");
-                    }
-                    for pr in prs {
-                        if pr_row(ui, pr) {
-                            msgs.push(Msg::Open(Screen::Pr {
-                                repo: pr.repo.clone(),
-                                number: pr.number,
-                            }));
-                        }
-                    }
-                }
-            });
-        });
-    }
-}
-
-fn detail_header(ui: &mut egui::Ui, title: &str, msgs: &mut Vec<Msg>) {
-    egui::Panel::top("detail-header").show(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("←").clicked() {
-                msgs.push(Msg::Back);
+            let name = d.selected().map_or("vett", |p| p.name.as_str());
+            let picker = ui
+                .scope(|ui| {
+                    widgets::avatar(ui, name, 38.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(format!("{name} ⏷")).size(18.0).strong());
+                        let sub = d.selected().map_or("no project", |p| p.repo.as_str());
+                        ui.label(RichText::new(sub).small().color(theme::WEAK));
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if picker.clicked() && d.projects().len() > 1 {
+                self.sheet = Sheet::Projects;
             }
-            ui.heading(title);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("⟳").size(20.0)).frame(false))
+                    .clicked()
+                {
+                    msgs.push(Msg::Refresh);
+                }
+                let (color, text) = match d.connection() {
+                    Connection::Connecting => (theme::WAIT, "connecting".to_string()),
+                    Connection::Connected => (theme::GOOD, self.backend.label().to_string()),
+                    Connection::Offline(_) => (theme::BAD, "offline".to_string()),
+                };
+                ui.label(RichText::new(text).small().color(theme::WEAK));
+                widgets::dot(ui, color);
+            });
         });
-    });
-}
-
-/// A tappable card; true when tapped.
-fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) -> bool {
-    let response = egui::Frame::group(ui.style())
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            body(ui);
-        })
-        .response;
-    response.interact(egui::Sense::click()).clicked()
-}
-
-fn task_row(ui: &mut egui::Ui, task: &TaskDto) -> bool {
-    card(ui, |ui| {
-        ui.label(RichText::new(&task.name).strong());
-        ui.horizontal_wrapped(|ui| {
-            badge(ui, &badges::task_status(&task.status));
-            ui.small(&task.priority);
-            if let Some(pr) = task.pr_number {
-                ui.small(format!("#{pr}"));
-            }
-        });
-    })
-}
-
-fn pr_row(ui: &mut egui::Ui, pr: &PullRequestDto) -> bool {
-    card(ui, |ui| {
-        ui.label(RichText::new(format!("#{} {}", pr.number, pr.title)).strong());
-        ui.horizontal_wrapped(|ui| {
-            pr_badges(ui, pr);
-            ui.small(&pr.author);
-        });
-    })
-}
-
-fn pr_badges(ui: &mut egui::Ui, pr: &PullRequestDto) {
-    if pr.draft {
-        badge(
-            ui,
-            &Badge {
-                text: "draft".into(),
-                tone: Tone::Quiet,
-            },
-        );
-    }
-    if let Some(b) = badges::ci(pr.ci_status.as_ref()) {
-        badge(ui, &b);
-    }
-    if let Some(b) = badges::review(pr.review_status.as_ref()) {
-        badge(ui, &b);
-    }
-    if pr.mergeable == "conflicting" {
-        badge(
-            ui,
-            &Badge {
-                text: "conflict".into(),
-                tone: Tone::Bad,
-            },
-        );
-    }
-}
-
-fn task_detail(ui: &mut egui::Ui, task: &TaskDto) {
-    ui.heading(&task.name);
-    ui.horizontal_wrapped(|ui| {
-        badge(ui, &badges::task_status(&task.status));
-        ui.small(&task.priority);
-        ui.small(&task.kind);
-    });
-    field(ui, "Branch", &task.branch);
-    field(ui, "Base", &task.base);
-    if let Some(pr) = task.pr_number {
-        field(ui, "Pull request", &format!("#{pr}"));
-    }
-    if let Some(issue) = task.issue {
-        field(ui, "Issue", &format!("#{issue}"));
-    }
-    field(ui, "Updated", &task.updated_at);
-}
-
-fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
-    ui.heading(&pr.title);
-    ui.horizontal_wrapped(|ui| pr_badges(ui, pr));
-    field(ui, "Author", &pr.author);
-    field(ui, "Branch", &format!("{} → {}", pr.head_ref, pr.base_ref));
-    if let Some(ci) = &pr.ci_status {
-        for check in &ci.failed {
-            field(ui, "Failing", &check.name);
+        if let Connection::Offline(why) = d.connection() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(theme::tint(theme::BAD, 30))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(why).small().color(theme::BAD)).wrap());
+                });
         }
     }
-    if let Some(n) = pr.unresolved_threads {
-        field(ui, "Unresolved threads", &n.to_string());
+
+    fn bottom_nav(&mut self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
+        let current = self.dashboard.view();
+        ui.columns(5, |cols| {
+            for (col, (view, glyph, label)) in cols.iter_mut().zip(PRIMARY) {
+                if nav_button(col, glyph, label, current == view) {
+                    msgs.push(Msg::Show(view));
+                    self.sheet = Sheet::None;
+                }
+            }
+            let in_more = SECONDARY.iter().any(|(v, _)| *v == current);
+            if nav_button(
+                &mut cols[4],
+                "☰",
+                "More",
+                in_more || self.sheet == Sheet::More,
+            ) {
+                self.sheet = if self.sheet == Sheet::More {
+                    Sheet::None
+                } else {
+                    Sheet::More
+                };
+            }
+        });
     }
-    field(ui, "Updated", &pr.updated_at);
-    ui.hyperlink_to("Open on GitHub", &pr.url);
-}
 
-fn field(ui: &mut egui::Ui, name: &str, value: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(name).weak());
-        ui.label(value);
-    });
-}
-
-fn badge(ui: &mut egui::Ui, badge: &Badge) {
-    let color = match badge.tone {
-        Tone::Good => Color32::from_rgb(0x2e, 0xa0, 0x43),
-        Tone::Bad => Color32::from_rgb(0xd0, 0x3a, 0x3a),
-        Tone::Waiting => Color32::from_rgb(0xc9, 0x8a, 0x10),
-        Tone::Quiet => ui.visuals().weak_text_color(),
-    };
-    ui.label(RichText::new(&badge.text).small().color(color));
-}
-
-fn connection_label(connection: &Connection, source: &str) -> String {
-    match connection {
-        Connection::Connecting => "connecting…".to_string(),
-        Connection::Connected => source.to_string(),
-        Connection::Offline(why) => format!("offline: {why}"),
+    fn more_sheet(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        let picked = sheet(ctx, "more", |ui| {
+            let mut picked = None;
+            for (view, glyph) in SECONDARY {
+                let row = sheet_row(ui, glyph, view.title(), self.dashboard.view() == view);
+                if row {
+                    picked = Some(view);
+                }
+            }
+            picked
+        });
+        match picked {
+            SheetResult::Picked(view) => {
+                msgs.push(Msg::Show(view));
+                self.sheet = Sheet::None;
+            }
+            SheetResult::Dismissed => self.sheet = Sheet::None,
+            SheetResult::Open => {}
+        }
     }
+
+    fn projects_sheet(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        let selected = self.dashboard.selected().map(|p| p.id.clone());
+        let projects: Vec<(String, String)> = self
+            .dashboard
+            .projects()
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let picked = sheet(ctx, "projects", |ui| {
+            let mut picked = None;
+            for (id, name) in &projects {
+                let on = selected.as_deref() == Some(id.as_str());
+                let row = ui
+                    .horizontal(|ui| {
+                        ui.set_min_height(theme::TOUCH);
+                        widgets::avatar(ui, name, 30.0);
+                        let text = RichText::new(name).size(17.0);
+                        ui.label(if on {
+                            text.strong().color(theme::ACCENT)
+                        } else {
+                            text
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if row.clicked() {
+                    picked = Some(id.clone());
+                }
+            }
+            picked
+        });
+        match picked {
+            SheetResult::Picked(id) => {
+                msgs.push(Msg::SelectProject(id));
+                self.sheet = Sheet::None;
+            }
+            SheetResult::Dismissed => self.sheet = Sheet::None,
+            SheetResult::Open => {}
+        }
+    }
+}
+
+fn nav_button(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
+    let color = if on { theme::ACCENT } else { theme::WEAK };
+    let response = ui
+        .vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.set_min_height(theme::TOUCH);
+            let fill = if on {
+                theme::tint(theme::ACCENT, 40)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            egui::Frame::new()
+                .fill(fill)
+                .corner_radius(egui::CornerRadius::same(255))
+                .inner_margin(egui::Margin::symmetric(14, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(glyph).size(20.0).color(color))
+                });
+            ui.label(RichText::new(label).small().color(color));
+        })
+        .response
+        .interact(egui::Sense::click());
+    response.clicked()
+}
+
+enum SheetResult<T> {
+    Open,
+    Picked(T),
+    Dismissed,
+}
+
+/// A bottom sheet over a dimmed screen; tapping the dim area dismisses it.
+fn sheet<T>(
+    ctx: &egui::Context,
+    id: &str,
+    body: impl FnOnce(&mut egui::Ui) -> Option<T>,
+) -> SheetResult<T> {
+    let screen = ctx.content_rect();
+    let dim = egui::Area::new(egui::Id::unique((id, "dim")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+            response.clicked()
+        })
+        .inner;
+    let picked = egui::Area::new(egui::Id::unique((id, "sheet")))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::STROKE))
+                .corner_radius(egui::CornerRadius {
+                    nw: 22,
+                    ne: 22,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 20,
+                    top: 10,
+                    bottom: 24,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(screen.width() - 40.0);
+                    ui.vertical_centered(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(36.0, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, theme::STROKE);
+                    });
+                    ui.add_space(10.0);
+                    body(ui)
+                })
+                .inner
+        })
+        .inner;
+    match picked {
+        Some(t) => SheetResult::Picked(t),
+        None if dim => SheetResult::Dismissed,
+        None => SheetResult::Open,
+    }
+}
+
+fn sheet_row(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
+    let color = if on { theme::ACCENT } else { theme::TEXT };
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::TOUCH);
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(glyph).size(20.0).color(color));
+        ui.add_space(6.0);
+        ui.label(RichText::new(label).size(17.0).color(color));
+    })
+    .response
+    .interact(egui::Sense::click())
+    .clicked()
 }

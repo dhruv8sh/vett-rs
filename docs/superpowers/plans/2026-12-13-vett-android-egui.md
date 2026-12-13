@@ -92,6 +92,34 @@ Defaults taken while the user was away (revisit any time):
 - v1 is **read-only** from the phone; write actions stay milestone 5.
 - No relay: same LAN (or a VPN the user runs) only.
 
+## TUI parity (user request: everything the TUI does)
+
+Views mirror `vett-tui`'s `ViewId`. Reading is done for all eight; actions
+follow, most used first. Actions that change things need the device `review`
+(or a broader write) scope on the daemon, so each one lands together with its
+scope in the device router's allowlist.
+
+| TUI view | Read on phone | Actions still to do |
+|---|---|---|
+| Dashboard | ✔ stat tiles, "needs you", daemon status | costs, GitHub budget |
+| Reviews | ✔ list (drafted first), draft, comments | start, edit draft, post, cancel, delete, log |
+| PRs | ✔ list (attention first), CI, failing checks | review requests list, draft/ready, merge, labels, milestone |
+| Builds | ✔ list, detail | log tail, cancel, rerun |
+| Tasks | ✔ list, detail | new task, priority, status, abandon, PR draft |
+| Milestones | ✔ progress, due, P0/P1 | items, create/close/roll, release notes |
+| Worktrees | ✔ agents, dirty, unpushed, suggestions | prune, gc |
+| Settings | ✔ grouped values and sources | set / unset |
+
+Not on the phone (they act on the dev machine's desktop, not a remote view):
+launching an agent session in a terminal or VS Code, opening a worktree in an
+editor. The phone can show that a session runs (Worktrees: agents).
+
+Look and feel: dark theme, one indigo accent, rounded cards, tinted status
+pills, bottom navigation (Home, Reviews, PRs, Tasks, More), project picker
+and "More" as bottom sheets. `snapshots` test renders every view at 412x892
+(`VETT_SNAPSHOT_DIR=... cargo test -p vett-mobile-app snapshots -- --ignored`);
+a glyph test keeps every symbol drawable by the bundled fonts.
+
 ## Milestones
 
 0. **Spikes.** (a) eframe hello-world APK on an emulator via `cargo ndk` +

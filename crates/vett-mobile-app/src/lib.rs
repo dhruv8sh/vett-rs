@@ -5,7 +5,13 @@
 
 mod backend;
 mod demo;
+mod theme;
 mod ui;
+mod views;
+mod widgets;
+
+#[cfg(test)]
+mod snapshots;
 
 use std::path::PathBuf;
 
@@ -27,7 +33,7 @@ pub fn run(options: eframe::NativeOptions, source: Source) -> eframe::Result {
         "vett",
         options,
         Box::new(move |cc| {
-            ui::apply_touch_style(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
             let backend = match source {
                 Source::Demo => backend::Backend::Demo,
                 Source::Socket(socket) => backend::Backend::Daemon(Box::new(
