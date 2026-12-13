@@ -3,21 +3,38 @@
 //! On Android, `android_main` is the `NativeActivity` entry point. Elsewhere
 //! `vett-mobile-preview` runs the same UI in a phone-sized window.
 
+mod backend;
 mod demo;
 mod ui;
+
+use std::path::PathBuf;
 
 use eframe::egui;
 
 pub use ui::MobileApp;
 
+/// Where the app gets its data.
+pub enum Source {
+    /// Canned data, no daemon.
+    Demo,
+    /// The daemon on this machine's socket (desktop preview). Never starts one.
+    Socket(PathBuf),
+}
+
 /// Runs the app until its window closes.
-pub fn run(options: eframe::NativeOptions) -> eframe::Result {
+pub fn run(options: eframe::NativeOptions, source: Source) -> eframe::Result {
     eframe::run_native(
         "vett",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             ui::apply_touch_style(&cc.egui_ctx);
-            Ok(Box::new(MobileApp::demo()))
+            let backend = match source {
+                Source::Demo => backend::Backend::Demo,
+                Source::Socket(socket) => backend::Backend::Daemon(Box::new(
+                    backend::Daemon::start(vett_client::Client::new(socket), cc.egui_ctx.clone())?,
+                )),
+            };
+            Ok(Box::new(MobileApp::new(backend)))
         }),
     )
 }
@@ -40,7 +57,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         android_app: Some(app),
         ..Default::default()
     };
-    if let Err(e) = run(options) {
+    // Demo data until the paired-device transport exists (remote-access spec).
+    if let Err(e) = run(options, Source::Demo) {
         eprintln!("vett: {e}");
     }
 }

@@ -5,22 +5,25 @@ use vett_api::{PullRequestDto, TaskDto};
 use vett_mobile::badges::{self, Badge, Tone};
 use vett_mobile::{Connection, Dashboard, Effect, Msg, Screen, Tab};
 
-use crate::demo;
+use crate::backend::Backend;
 
 /// Smallest touch target, in points (Material guidance is 48dp).
 const TOUCH: f32 = 48.0;
 
 pub struct MobileApp {
     dashboard: Dashboard,
+    backend: Backend,
 }
 
 impl MobileApp {
-    /// The app fed by canned data instead of a daemon.
-    pub fn demo() -> Self {
+    pub fn new(backend: Backend) -> Self {
         let mut app = Self {
             dashboard: Dashboard::default(),
+            backend,
         };
-        app.send(Msg::Connected, None);
+        if matches!(app.backend, Backend::Demo) {
+            app.send(Msg::Connected, None);
+        }
         app
     }
 
@@ -28,15 +31,12 @@ impl MobileApp {
         let mut queue = vec![msg];
         while let Some(msg) = queue.pop() {
             for effect in self.dashboard.update(msg) {
-                match effect {
-                    Effect::FetchProjects => queue.push(Msg::Projects(demo::projects())),
-                    Effect::FetchTasks { .. } => queue.push(Msg::Tasks(demo::tasks())),
-                    Effect::FetchPrs { .. } => queue.push(Msg::Prs(demo::prs())),
-                    Effect::Exit => {
-                        if let Some(ctx) = ctx {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                if effect == Effect::Exit {
+                    if let Some(ctx) = ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                } else if let Some(reply) = self.backend.run(effect) {
+                    queue.push(reply);
                 }
             }
         }
@@ -64,7 +64,7 @@ pub fn apply_touch_style(ctx: &egui::Context) {
 impl eframe::App for MobileApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let mut msgs = Vec::new();
+        let mut msgs = self.backend.poll();
         // winit maps Android's back button to BrowserBack; Escape is the desktop preview's.
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
         {
@@ -110,7 +110,7 @@ impl MobileApp {
                     if ui.button("⟳").clicked() {
                         msgs.push(Msg::Refresh);
                     }
-                    ui.label(connection_label(d.connection()));
+                    ui.label(connection_label(d.connection(), self.backend.label()));
                 });
             });
             egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -298,10 +298,10 @@ fn badge(ui: &mut egui::Ui, badge: &Badge) {
     ui.label(RichText::new(&badge.text).small().color(color));
 }
 
-fn connection_label(connection: &Connection) -> String {
+fn connection_label(connection: &Connection, source: &str) -> String {
     match connection {
         Connection::Connecting => "connecting…".to_string(),
-        Connection::Connected => "demo data".to_string(),
+        Connection::Connected => source.to_string(),
         Connection::Offline(why) => format!("offline: {why}"),
     }
 }

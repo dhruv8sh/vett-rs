@@ -71,6 +71,11 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
       (Android back = winit `BrowserBack`; Escape in the preview), refresh;
       PRs sorted by attention (failing CI/conflict, changes requested, rest,
       drafts). Badge text/tone in `vett_mobile::badges`, tested on host.
+- [x] App data sources: `--demo` canned data, or the local daemon over the
+      socket via `vett-client` (preview default; never autostarts). Daemon
+      events trigger a refresh. Tested against a fake daemon.
+- [ ] Reconnect with backoff after `Disconnected` (today: stays offline
+      until restart).
 - [x] Remote-access spec: `docs/superpowers/specs/2026-12-13-vett-remote-pairing-design.md`.
 - [ ] Run on a device/emulator: none on this machine yet (no system image).
       To try: `packaging/android/build-apk.sh && adb install -r target/android/vett-mobile-debug.apk`.

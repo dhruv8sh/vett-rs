@@ -1,0 +1,230 @@
+//! Where the app's data comes from: canned demo data, or a vett daemon.
+//!
+//! The daemon backend runs `vett-client` on a small tokio runtime and hands
+//! replies back as [`Msg`]s over a channel, waking egui to repaint. Today it
+//! talks to the local socket (desktop preview); the paired-device transport
+//! from the remote-access spec plugs in at [`Client`] later.
+
+use std::sync::mpsc;
+
+use eframe::egui;
+use futures::StreamExt;
+use vett_api::{ListParams, ProjectDto, TaskDto, TaskQuery, routes};
+use vett_client::{Client, Since};
+use vett_mobile::{Effect, Msg};
+
+use crate::demo;
+
+pub enum Backend {
+    Demo,
+    Daemon(Box<Daemon>),
+}
+
+impl Backend {
+    /// Starts the effect; replies arrive later through [`Backend::poll`]
+    /// (demo replies are returned at once).
+    pub fn run(&self, effect: Effect) -> Option<Msg> {
+        match self {
+            Self::Demo => match effect {
+                Effect::FetchProjects => Some(Msg::Projects(demo::projects())),
+                Effect::FetchTasks { .. } => Some(Msg::Tasks(demo::tasks())),
+                Effect::FetchPrs { .. } => Some(Msg::Prs(demo::prs())),
+                Effect::Exit => None,
+            },
+            Self::Daemon(daemon) => {
+                daemon.run(effect);
+                None
+            }
+        }
+    }
+
+    /// Replies that came in since the last frame.
+    pub fn poll(&self) -> Vec<Msg> {
+        match self {
+            Self::Demo => Vec::new(),
+            Self::Daemon(daemon) => daemon.rx.try_iter().collect(),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Demo => "demo data",
+            Self::Daemon(_) => "live",
+        }
+    }
+}
+
+pub struct Daemon {
+    client: Client,
+    rt: tokio::runtime::Runtime,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    wake: egui::Context,
+}
+
+impl Daemon {
+    /// Connects in the background: the first reply is `Connected` or
+    /// `Disconnected`. Then any daemon event asks for a refresh.
+    pub fn start(client: Client, wake: egui::Context) -> std::io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("vett-mobile-io")
+            .enable_all()
+            .build()?;
+        let (tx, rx) = mpsc::channel();
+        let daemon = Self {
+            client,
+            rt,
+            tx,
+            rx,
+            wake,
+        };
+        daemon.watch();
+        Ok(daemon)
+    }
+
+    fn watch(&self) {
+        let (c, tx, wake) = self.parts();
+        self.rt.spawn(async move {
+            let mut events = match c.events(Since::Now).await {
+                Ok(events) => events,
+                Err(e) => return send(&tx, &wake, Msg::Disconnected(e.to_string())),
+            };
+            send(&tx, &wake, Msg::Connected);
+            while let Some(event) = events.next().await {
+                match event {
+                    Ok(_) => send(&tx, &wake, Msg::Refresh),
+                    Err(e) => return send(&tx, &wake, Msg::Disconnected(e.to_string())),
+                }
+            }
+            send(
+                &tx,
+                &wake,
+                Msg::Disconnected("the daemon closed the event stream".into()),
+            );
+        });
+    }
+
+    fn run(&self, effect: Effect) {
+        let (c, tx, wake) = self.parts();
+        self.rt.spawn(async move {
+            let reply = match effect {
+                Effect::FetchProjects => c
+                    .get::<Vec<ProjectDto>>(routes::PROJECTS)
+                    .await
+                    .map(Msg::Projects),
+                Effect::FetchTasks { project_id } => c
+                    .get_query::<_, Vec<TaskDto>>(
+                        routes::TASKS,
+                        &TaskQuery {
+                            project: Some(project_id),
+                        },
+                    )
+                    .await
+                    .map(Msg::Tasks),
+                Effect::FetchPrs { repo } => c
+                    .prs(&ListParams {
+                        projects: Some(repo),
+                        limit: 100,
+                        ..ListParams::default()
+                    })
+                    .await
+                    .map(|list| Msg::Prs(list.items)),
+                Effect::Exit => return,
+            };
+            send(
+                &tx,
+                &wake,
+                reply.unwrap_or_else(|e| Msg::Disconnected(e.to_string())),
+            );
+        });
+    }
+
+    fn parts(&self) -> (Client, mpsc::Sender<Msg>, egui::Context) {
+        (self.client.clone(), self.tx.clone(), self.wake.clone())
+    }
+}
+
+fn send(tx: &mpsc::Sender<Msg>, wake: &egui::Context, msg: Msg) {
+    let _ = tx.send(msg);
+    wake.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    use super::*;
+
+    const EVENT: &str = "id: 1\nevent: task.updated\ndata: {\"seq\":1,\"at\":\"t\",\"kind\":\"task.updated\",\"project\":null,\"payload\":{}}\n\n";
+
+    fn project() -> ProjectDto {
+        ProjectDto {
+            id: "p1".into(),
+            name: "vett-rs".into(),
+            root: "/r".into(),
+            repo: "o/vett-rs".into(),
+            default_branch: "main".into(),
+            registered_at: "t".into(),
+        }
+    }
+
+    /// A fake daemon on a socket in a private temp dir, on its own runtime.
+    fn fake_daemon(rt: &tokio::runtime::Runtime) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("d.sock");
+        let app = Router::new()
+            .route(routes::PROJECTS, get(|| async { Json(vec![project()]) }))
+            .route(
+                routes::EVENTS,
+                get(|| async { ([("content-type", "text/event-stream")], EVENT) }),
+            );
+        let listener = rt
+            .block_on(async { tokio::net::UnixListener::bind(&socket) })
+            .unwrap();
+        rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (dir, socket)
+    }
+
+    /// Waits up to 5s for replies until `done` says enough arrived.
+    fn collect(daemon: &Daemon, done: impl Fn(&[Msg]) -> bool) -> Vec<Msg> {
+        let start = Instant::now();
+        let mut got = Vec::new();
+        while !done(&got) && start.elapsed() < Duration::from_secs(5) {
+            if let Ok(msg) = daemon.rx.recv_timeout(Duration::from_millis(50)) {
+                got.push(msg);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn connects_refreshes_on_events_and_fetches_projects() {
+        let server = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, socket) = fake_daemon(&server);
+        let daemon = Daemon::start(Client::new(socket), egui::Context::default()).unwrap();
+
+        let got = collect(&daemon, |m| m.contains(&Msg::Refresh));
+        assert_eq!(got.first(), Some(&Msg::Connected), "{got:?}");
+        assert!(got.contains(&Msg::Refresh), "{got:?}");
+
+        daemon.run(Effect::FetchProjects);
+        let got = collect(&daemon, |m| m.iter().any(|m| matches!(m, Msg::Projects(_))));
+        assert!(got.contains(&Msg::Projects(vec![project()])), "{got:?}");
+    }
+
+    #[test]
+    fn a_missing_daemon_reports_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(dir.path().join("none.sock"));
+        let daemon = Daemon::start(client, egui::Context::default()).unwrap();
+        let got = collect(&daemon, |m| !m.is_empty());
+        assert!(matches!(got.first(), Some(Msg::Disconnected(_))), "{got:?}");
+    }
+}
