@@ -19,7 +19,12 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
     let sel = eng.app.worktrees.sel.selected(list.len());
     inspector(ui, "worktrees", |ui| match sel.and_then(|i| list.get(i)) {
         Some(w) => wt_inspector(ui, eng, w),
-        None => widgets::empty(ui, "⎇", "No worktree selected", "Pick one from the list."),
+        None => widgets::empty(
+            ui,
+            "\u{E278}",
+            "No worktree selected",
+            "Pick one from the list.",
+        ),
     });
     widgets::page_header(
         ui,
@@ -66,7 +71,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             if eng.app.data.worktrees.is_none() {
                 widgets::loading(ui, "worktrees");
             } else {
-                widgets::empty(ui, "⎇", "No worktrees", "Tasks create them.");
+                widgets::empty(ui, "\u{E278}", "No worktrees", "Tasks create them.");
             }
             return;
         }
@@ -144,7 +149,7 @@ fn wt_inspector(ui: &mut Ui, eng: &mut Engine, w: &WorktreeRowDto) {
     widgets::mono(ui, &w.path);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        if widgets::action(ui, Kind::Primary, "▶ Launch", "l") {
+        if widgets::action(ui, Kind::Primary, "\u{E3D0} Launch", "l") {
             eng.press('l');
         }
         if widgets::action(ui, Kind::Normal, "Terminal", "t") {

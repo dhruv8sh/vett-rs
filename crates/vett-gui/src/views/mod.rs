@@ -138,7 +138,7 @@ pub(super) fn filter_bar<T: Row>(
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("⌕").color(theme::TEXT3));
+                ui.label(RichText::new("\u{E30C}").color(theme::TEXT3));
                 let w = (ui.available_width() - 40.0).max(160.0);
                 ui.add(
                     egui::TextEdit::singleline(text)
@@ -151,7 +151,10 @@ pub(super) fn filter_bar<T: Row>(
                 );
                 if !text.is_empty()
                     && ui
-                        .add(egui::Button::new(RichText::new("×").color(theme::TEXT3)).frame(false))
+                        .add(
+                            egui::Button::new(RichText::new("\u{E4F6}").color(theme::TEXT3))
+                                .frame(false),
+                        )
                         .on_hover_text("Clear filters")
                         .clicked()
                 {
@@ -170,7 +173,7 @@ pub(super) fn filter_bar<T: Row>(
             values.sort_by_key(|v| v.to_lowercase());
             values.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             let active = values.iter().any(|v| query::has(text, m.key, v));
-            let label = RichText::new(format!("{} ▾", m.label)).color(if active {
+            let label = RichText::new(format!("{} \u{E136}", m.label)).color(if active {
                 theme::ACCENT
             } else {
                 theme::TEXT2
@@ -207,7 +210,7 @@ pub(super) fn filter_bar<T: Row>(
         if !sorts.is_empty() {
             let q = Query::parse(text);
             ui.menu_button(
-                RichText::new("Sort ▾").color(if q.sort.is_some() {
+                RichText::new("Sort \u{E136}").color(if q.sort.is_some() {
                     theme::ACCENT
                 } else {
                     theme::TEXT2

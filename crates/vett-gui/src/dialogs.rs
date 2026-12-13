@@ -394,7 +394,7 @@ fn context_list(ui: &mut Ui, items: &[vett_api::ContextItemDto]) -> Option<usize
             widgets::mono(ui, &it.path);
             theme::pill(ui, &it.origin, theme::TEXT3);
             if ui
-                .add(egui::Button::new(RichText::new("×").color(theme::TEXT3)).frame(false))
+                .add(egui::Button::new(RichText::new("\u{E4F6}").color(theme::TEXT3)).frame(false))
                 .on_hover_text("remove")
                 .clicked()
             {
@@ -423,7 +423,7 @@ fn launch_form(ui: &mut Ui, f: &mut LaunchForm, keys: &mut Keys) {
             }
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button(ui, Kind::Primary, "▶ Launch").clicked() {
+                if widgets::button(ui, Kind::Primary, "\u{E3D0} Launch").clicked() {
                     keys.push(ch('y'));
                 }
                 if widgets::button(ui, Kind::Ghost, "Back").clicked() {
@@ -494,7 +494,7 @@ fn launch_form(ui: &mut Ui, f: &mut LaunchForm, keys: &mut Keys) {
     }
     label(ui, "PROFILE / PERSONA");
     ui.horizontal(|ui| {
-        if ui.button(format!("{}  ▾", f.who.label())).clicked() {
+        if ui.button(format!("{}  \u{E136}", f.who.label())).clicked() {
             f.focus = Field::Who;
             keys.push(key(KeyCode::Enter));
         }
@@ -568,7 +568,7 @@ fn launch_form(ui: &mut Ui, f: &mut LaunchForm, keys: &mut Keys) {
         f.file_cursor = i;
         keys.push(ch('x'));
     }
-    if ui.button("＋ Attach files…").clicked() {
+    if ui.button("\u{E3D4} Attach files…").clicked() {
         keys.push(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     }
     let ready = !matches!(f.plan, Plan::Pending);
@@ -576,9 +576,11 @@ fn launch_form(ui: &mut Ui, f: &mut LaunchForm, keys: &mut Keys) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let r = ui.add_enabled(
             ready,
-            egui::Button::new(theme::strong("▶ Launch").color(egui::Color32::from_rgb(4, 24, 26)))
-                .fill(theme::ACCENT)
-                .min_size(egui::vec2(0.0, 28.0)),
+            egui::Button::new(
+                theme::strong("\u{E3D0} Launch").color(egui::Color32::from_rgb(4, 24, 26)),
+            )
+            .fill(theme::ACCENT)
+            .min_size(egui::vec2(0.0, 28.0)),
         );
         if r.clicked() {
             f.focus = Field::Prompt;
@@ -620,7 +622,7 @@ fn review_start(ui: &mut Ui, f: &mut ReviewStartForm, keys: &mut Keys) {
     label(ui, "PROFILE / PERSONA");
     match &f.who {
         Some(who) => {
-            if ui.button(format!("{}  ▾", who.label())).clicked() {
+            if ui.button(format!("{}  \u{E136}", who.label())).clicked() {
                 f.focus = Row::Who;
                 keys.push(key(KeyCode::Enter));
             }
@@ -647,7 +649,7 @@ fn review_start(ui: &mut Ui, f: &mut ReviewStartForm, keys: &mut Keys) {
         f.ctx_cursor = i;
         keys.push(ch('x'));
     }
-    if f.who.is_some() && ui.button("＋ Attach files…").clicked() {
+    if f.who.is_some() && ui.button("\u{E3D4} Attach files…").clicked() {
         f.focus = Row::Context;
         keys.push(ch('a'));
     }

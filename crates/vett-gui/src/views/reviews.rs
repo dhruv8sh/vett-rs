@@ -16,14 +16,19 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
     inspector(ui, "reviews", |ui| match eng.app.reviews.focus {
         Pane::Runs => match highlighted_run(&eng.app).cloned() {
             Some(r) => run_inspector(ui, eng, &r),
-            None => widgets::empty(ui, "◎", "No run selected", "Pick a review run."),
+            None => widgets::empty(ui, "\u{E16E}", "No run selected", "Pick a review run."),
         },
         Pane::Requests => {
             let list = visible_requests(&eng.app);
             let i = eng.app.reviews.requests.selected(list.len());
             match i.and_then(|i| list.get(i).map(|r| (*r).clone())) {
                 Some(r) => request_inspector(ui, eng, &r),
-                None => widgets::empty(ui, "◎", "No request selected", "Pick a pull request."),
+                None => widgets::empty(
+                    ui,
+                    "\u{E16E}",
+                    "No request selected",
+                    "Pick a pull request.",
+                ),
             }
         }
     });
@@ -56,7 +61,12 @@ fn requests(ui: &mut Ui, eng: &mut Engine) {
                     ""
                 };
                 if what.is_empty() {
-                    widgets::empty(ui, "✓", "Inbox zero", "No pull request is waiting for you.");
+                    widgets::empty(
+                        ui,
+                        "\u{E184}",
+                        "Inbox zero",
+                        "No pull request is waiting for you.",
+                    );
                 } else {
                     widgets::loading(ui, what);
                 }
@@ -129,7 +139,12 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
                 if eng.app.data.reviews.is_none() {
                     widgets::loading(ui, "reviews");
                 } else {
-                    widgets::empty(ui, "◎", "No review runs", "Start one from a request above.");
+                    widgets::empty(
+                        ui,
+                        "\u{E16E}",
+                        "No review runs",
+                        "Start one from a request above.",
+                    );
                 }
                 return;
             }
@@ -184,7 +199,7 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
 
 fn request_inspector(ui: &mut Ui, eng: &mut Engine, r: &ReviewRequestDto) {
     ui.label(theme::strong(&r.title).size(15.0));
-    ui.hyperlink_to(format!("{}#{} ↗", r.repo, r.number), &r.url);
+    ui.hyperlink_to(format!("{}#{} \u{E5DE}", r.repo, r.number), &r.url);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if widgets::action(ui, Kind::Primary, "Start review", "s") {
@@ -230,7 +245,7 @@ fn request_inspector(ui: &mut Ui, eng: &mut Engine, r: &ReviewRequestDto) {
 
 fn run_inspector(ui: &mut Ui, eng: &mut Engine, r: &ReviewDto) {
     ui.label(theme::strong(&r.title).size(15.0));
-    ui.hyperlink_to(format!("{}#{} ↗", r.repo, r.number), &r.url);
+    ui.hyperlink_to(format!("{}#{} \u{E5DE}", r.repo, r.number), &r.url);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if r.state == "drafted" {

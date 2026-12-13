@@ -28,6 +28,7 @@ ratatui.workspace = true
 base64 = "0.22"
 eframe = { version = "0.38", features = ["persistence"] }
 egui_extras = "0.38"
+egui-phosphor = "0.15"
 portable-pty = "0.9"
 vt100 = "0.18"
 serde.workspace = true

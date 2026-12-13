@@ -219,7 +219,7 @@ fn projects(ui: &mut Ui, eng: &mut Engine) {
             if list.is_empty() {
                 widgets::empty(
                     ui,
-                    "◆",
+                    "\u{E464}",
                     "No projects",
                     "Register one with `vett project add`.",
                 );

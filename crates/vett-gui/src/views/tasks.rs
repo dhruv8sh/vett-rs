@@ -16,13 +16,13 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         Some(t) => task_inspector(ui, eng, t),
         None => widgets::empty(
             ui,
-            "☰",
+            "\u{EADC}",
             "No task selected",
             "Pick one, or create a new task.",
         ),
     });
     widgets::page_header(ui, "Tasks", &format!("{} tasks", list.len()), |ui| {
-        if widgets::action(ui, Kind::Primary, "＋ New task", "n") {
+        if widgets::action(ui, Kind::Primary, "\u{E3D4} New task", "n") {
             eng.press('n');
         }
     });
@@ -51,7 +51,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             if eng.app.data.tasks.is_none() {
                 widgets::loading(ui, "tasks");
             } else {
-                widgets::empty(ui, "☰", "No tasks", "Create one with “New task”.");
+                widgets::empty(ui, "\u{EADC}", "No tasks", "Create one with “New task”.");
             }
             return;
         }
@@ -92,7 +92,7 @@ fn task_inspector(ui: &mut Ui, eng: &mut Engine, t: &TaskDto) {
     widgets::mono(ui, &t.branch);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        if widgets::action(ui, Kind::Primary, "▶ Launch", "l") {
+        if widgets::action(ui, Kind::Primary, "\u{E3D0} Launch", "l") {
             eng.press('l');
         }
         if widgets::button(ui, Kind::Normal, "Terminal").clicked() {
@@ -117,10 +117,10 @@ fn task_inspector(ui: &mut Ui, eng: &mut Engine, t: &TaskDto) {
     section(ui, "PRIORITY");
     ui.horizontal(|ui| {
         theme::pill(ui, &t.priority, widgets::priority_color(&t.priority));
-        if widgets::action(ui, Kind::Ghost, "▲ raise", "+") {
+        if widgets::action(ui, Kind::Ghost, "\u{E08E} raise", "+") {
             eng.press('+');
         }
-        if widgets::action(ui, Kind::Ghost, "▼ lower", "-") {
+        if widgets::action(ui, Kind::Ghost, "\u{E03E} lower", "-") {
             eng.press('-');
         }
     });
@@ -139,7 +139,7 @@ fn task_inspector(ui: &mut Ui, eng: &mut Engine, t: &TaskDto) {
                 widgets::mono(ui, &format!("#{n}"));
             } else {
                 ui.hyperlink_to(
-                    format!("#{n} ↗"),
+                    format!("#{n} \u{E5DE}"),
                     format!("https://github.com/{}/pull/{n}", t.repo),
                 );
             }

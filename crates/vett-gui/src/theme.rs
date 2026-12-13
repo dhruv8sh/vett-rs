@@ -162,6 +162,13 @@ fn fonts(ctx: &egui::Context) {
         mono_bold.insert(0, "mono-bold".into());
     }
     defs.families.insert(mono_bold_family(), mono_bold);
+    // Phosphor icons (MIT), as a fallback of every family.
+    egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
+    for (fam, list) in &mut defs.families {
+        if *fam != FontFamily::Proportional && !list.iter().any(|n| n == "phosphor") {
+            list.push("phosphor".into());
+        }
+    }
     ctx.set_fonts(defs);
 }
 

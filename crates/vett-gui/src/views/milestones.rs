@@ -42,13 +42,18 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
                 eng.press_code(crossterm::event::KeyCode::Enter);
             }
         }
-        _ => widgets::empty(ui, "⚑", "No milestone selected", "Pick one from the list."),
+        _ => widgets::empty(
+            ui,
+            "\u{E622}",
+            "No milestone selected",
+            "Pick one from the list.",
+        ),
     });
     widgets::page_header(ui, "Milestones", &format!("{open} open"), |ui| {
-        if browsing && widgets::action(ui, Kind::Normal, "← Back", "esc") {
+        if browsing && widgets::action(ui, Kind::Normal, "\u{E058} Back", "esc") {
             eng.press_code(crossterm::event::KeyCode::Esc);
         }
-        if widgets::action(ui, Kind::Primary, "＋ New milestone", "n") {
+        if widgets::action(ui, Kind::Primary, "\u{E3D4} New milestone", "n") {
             eng.press('n');
         }
     });
@@ -71,7 +76,12 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             if eng.app.data.milestones.is_none() {
                 widgets::loading(ui, "milestones");
             } else {
-                widgets::empty(ui, "⚑", "No milestones", "Create one with “New milestone”.");
+                widgets::empty(
+                    ui,
+                    "\u{E622}",
+                    "No milestones",
+                    "Create one with “New milestone”.",
+                );
             }
             return;
         }
@@ -155,7 +165,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
 
 fn milestone_inspector(ui: &mut Ui, eng: &mut Engine, m: &MilestoneDto) {
     ui.label(theme::strong(&m.title).size(15.0));
-    ui.hyperlink_to(format!("{} ↗", m.repo), &m.url);
+    ui.hyperlink_to(format!("{} \u{E5DE}", m.repo), &m.url);
     ui.add_space(6.0);
     widgets::progress(ui, f32::from(m.percent_complete) / 100.0, theme::GREEN);
     ui.label(

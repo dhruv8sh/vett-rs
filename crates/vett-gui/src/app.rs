@@ -326,9 +326,11 @@ impl App {
                             );
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("×").color(theme::TEXT3))
-                                        .frame(false)
-                                        .small(),
+                                    egui::Button::new(
+                                        RichText::new("\u{E4F6}").color(theme::TEXT3),
+                                    )
+                                    .frame(false)
+                                    .small(),
                                 )
                                 .clicked()
                             {
@@ -348,22 +350,26 @@ impl App {
                     .on_hover_text(tip)
                     .clicked()
             };
-            if tool(ui, "＋", "New shell") {
+            if tool(ui, "\u{E3D4}", "New shell") {
                 self.new_shell();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(ui, "▾", "Hide  ·  Ctrl+`") {
+                if tool(ui, "\u{E136}", "Hide  ·  Ctrl+`") {
                     self.dock.open = false;
                     self.focus = Focus::App;
                 }
-                let max = if self.dock.maximized { "⤡" } else { "⤢" };
+                let max = if self.dock.maximized {
+                    "\u{E1CE}"
+                } else {
+                    "\u{E1D0}"
+                };
                 if tool(ui, max, "Maximise") {
                     self.dock.maximized = !self.dock.maximized;
                 }
                 if let Some(s) = self.dock.sessions.get(self.dock.active)
                     && tool(
                         ui,
-                        "⧉",
+                        "\u{E1CA}",
                         "Copy the selection, or the screen  ·  Ctrl+Shift+C",
                     )
                 {
@@ -559,7 +565,7 @@ impl App {
         }
         let n = self.dock.sessions.len();
         let tip = format!("Terminal  ·  {n} sessions");
-        if nav_tile(ui, "⌨", self.terminal_page, &tip) {
+        if nav_tile(ui, "\u{EAE8}", self.terminal_page, &tip) {
             self.open_terminal_page();
         }
         if let Some(v) = pick {
@@ -569,7 +575,7 @@ impl App {
             ui.add_space(8.0);
             let r = ui
                 .add(
-                    egui::Button::new(RichText::new("⌘").size(15.0).color(theme::TEXT3))
+                    egui::Button::new(RichText::new("\u{E1C4}").size(15.0).color(theme::TEXT3))
                         .frame(false),
                 )
                 .on_hover_text("Command palette  ·  Ctrl+Shift+P");
@@ -964,14 +970,14 @@ fn status_overlay(p: &egui::Painter, inner: egui::Rect, s: &Session) {
 
 fn icon(view: ViewId) -> &'static str {
     match view {
-        ViewId::Dashboard => "◆",
-        ViewId::Reviews => "◎",
-        ViewId::Prs => "⇄",
-        ViewId::Builds => "▣",
-        ViewId::Tasks => "☰",
-        ViewId::Milestones => "⚑",
-        ViewId::Worktrees => "⎇",
-        ViewId::Settings => "⚙",
+        ViewId::Dashboard => "\u{E464}",
+        ViewId::Reviews => "\u{E16E}",
+        ViewId::Prs => "\u{E282}",
+        ViewId::Builds => "\u{E80E}",
+        ViewId::Tasks => "\u{EADC}",
+        ViewId::Milestones => "\u{E622}",
+        ViewId::Worktrees => "\u{E278}",
+        ViewId::Settings => "\u{E270}",
     }
 }
 
@@ -1029,7 +1035,7 @@ impl eframe::App for App {
                     if self.dock.sessions.is_empty() {
                         crate::widgets::empty(
                             ui,
-                            "⌨",
+                            "\u{EAE8}",
                             "No terminal sessions",
                             "Launched agents and shells open here.",
                         );
@@ -1037,7 +1043,7 @@ impl eframe::App for App {
                             if crate::widgets::button(
                                 ui,
                                 crate::widgets::Kind::Primary,
-                                "＋ New shell",
+                                "\u{E3D4} New shell",
                             )
                             .clicked()
                             {

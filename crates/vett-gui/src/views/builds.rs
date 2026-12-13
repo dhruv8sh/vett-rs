@@ -15,7 +15,12 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
     let sel = eng.app.builds.sel.selected(list.len());
     inspector(ui, "builds", |ui| match sel.and_then(|i| list.get(i)) {
         Some(b) => build_inspector(ui, eng, b),
-        None => widgets::empty(ui, "▣", "No build selected", "Pick one from the list."),
+        None => widgets::empty(
+            ui,
+            "\u{E80E}",
+            "No build selected",
+            "Pick one from the list.",
+        ),
     });
     widgets::page_header(
         ui,
@@ -48,7 +53,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             } else {
                 widgets::empty(
                     ui,
-                    "▣",
+                    "\u{E80E}",
                     "No builds",
                     "Builds run with `justrust` show up here.",
                 );

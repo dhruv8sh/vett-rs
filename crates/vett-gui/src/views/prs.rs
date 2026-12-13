@@ -17,7 +17,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         Some(pr) => pr_inspector(ui, eng, pr),
         None => widgets::empty(
             ui,
-            "⇄",
+            "\u{E282}",
             "No pull request selected",
             "Pick one from the list.",
         ),
@@ -53,7 +53,12 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             if eng.app.data.my_prs.is_none() {
                 widgets::loading(ui, "pull requests");
             } else {
-                widgets::empty(ui, "⇄", "No open pull requests", "Open one from a task.");
+                widgets::empty(
+                    ui,
+                    "\u{E282}",
+                    "No open pull requests",
+                    "Open one from a task.",
+                );
             }
             return;
         }
@@ -108,7 +113,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
 
 fn pr_inspector(ui: &mut Ui, eng: &mut Engine, pr: &PullRequestDto) {
     ui.label(theme::strong(&pr.title).size(15.0));
-    ui.hyperlink_to(format!("{}#{} ↗", pr.repo, pr.number), &pr.url);
+    ui.hyperlink_to(format!("{}#{} \u{E5DE}", pr.repo, pr.number), &pr.url);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if widgets::action(ui, Kind::Primary, "Launch / fix", "l") {
