@@ -9,25 +9,58 @@ use eframe::egui::{
     Sense, Shadow, Stroke, TextStyle, Visuals,
 };
 
-// Background layers, deepest first: the window, panels, cards and inputs, raised and hover.
-pub const BG0: Color32 = Color32::from_rgb(0x09, 0x0a, 0x0e);
-pub const BG1: Color32 = Color32::from_rgb(0x0f, 0x11, 0x16);
-pub const BG2: Color32 = Color32::from_rgb(0x16, 0x19, 0x20);
-pub const BG3: Color32 = Color32::from_rgb(0x1d, 0x21, 0x2a);
-pub const LINE: Color32 = Color32::from_rgb(0x24, 0x29, 0x33);
-pub const LINE_HI: Color32 = Color32::from_rgb(0x34, 0x3b, 0x48);
-pub const TEXT: Color32 = Color32::from_rgb(0xe4, 0xe8, 0xee);
-pub const TEXT2: Color32 = Color32::from_rgb(0xa2, 0xaa, 0xb8);
-pub const TEXT3: Color32 = Color32::from_rgb(0x74, 0x7e, 0x8e);
-pub const ACCENT: Color32 = Color32::from_rgb(0x2b, 0xdc, 0xe2);
-pub const GREEN: Color32 = Color32::from_rgb(0x36, 0xd2, 0x99);
-pub const YELLOW: Color32 = Color32::from_rgb(0xf8, 0xbd, 0x2a);
-pub const RED: Color32 = Color32::from_rgb(0xf6, 0x73, 0x73);
-pub const BLUE: Color32 = Color32::from_rgb(0x62, 0xa4, 0xf8);
-pub const VIOLET: Color32 = Color32::from_rgb(0xa8, 0x8b, 0xf8);
+// Soft, dark grey surfaces (after a neumorphic dashboard mock, in dark mode): layers get
+// lighter as they rise, hairlines are faint highlights, and the navigation is a black rail.
+pub const BG0: Color32 = Color32::from_rgb(0x16, 0x16, 0x18); // the window
+pub const BG1: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x21); // the main surface
+pub const BG2: Color32 = Color32::from_rgb(0x26, 0x27, 0x2a); // cards and inputs
+pub const BG3: Color32 = Color32::from_rgb(0x32, 0x33, 0x37); // raised, hovered, selected
+pub const LINE: Color32 = Color32::from_rgb(0x2f, 0x30, 0x34); // highlight hairline
+pub const LINE_HI: Color32 = Color32::from_rgb(0x47, 0x49, 0x4e); // darker rule
+pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xec, 0xee);
+pub const TEXT2: Color32 = Color32::from_rgb(0xb4, 0xb5, 0xba);
+pub const TEXT3: Color32 = Color32::from_rgb(0x80, 0x82, 0x88);
+/// Primary actions and focus: near white.
+pub const ACCENT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe8);
+/// Text on [`ACCENT`].
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1c);
+pub const GREEN: Color32 = Color32::from_rgb(0x6c, 0xcf, 0x9b);
+pub const YELLOW: Color32 = Color32::from_rgb(0xe9, 0xc0, 0x5e);
+pub const RED: Color32 = Color32::from_rgb(0xec, 0x7d, 0x7d);
+pub const BLUE: Color32 = Color32::from_rgb(0x7d, 0xaa, 0xea);
+pub const VIOLET: Color32 = Color32::from_rgb(0xae, 0x96, 0xee);
+pub const LINK: Color32 = Color32::from_rgb(0x8f, 0xc7, 0xda);
 
-pub const R_CARD: u8 = 8;
-pub const R_WIDGET: u8 = 5;
+// The navigation rail.
+pub const RAIL: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0f);
+pub const RAIL_HI: Color32 = Color32::from_rgb(0x2a, 0x2b, 0x2e);
+pub const RAIL_TEXT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf2);
+pub const RAIL_TEXT2: Color32 = Color32::from_rgb(0x8d, 0x8e, 0x93);
+
+pub const R_CARD: u8 = 14;
+pub const R_WIDGET: u8 = 10;
+
+/// The dark palette of terminal content (the pty and the TUI's own drawing), whose programs
+/// pick colours for a dark background.
+pub mod dark {
+    use eframe::egui::Color32;
+    pub const BG0: Color32 = Color32::from_rgb(0x1c, 0x1d, 0x1f);
+    pub const BG1: Color32 = Color32::from_rgb(0x23, 0x24, 0x27);
+    pub const BG2: Color32 = Color32::from_rgb(0x2b, 0x2c, 0x30);
+    pub const BG3: Color32 = Color32::from_rgb(0x34, 0x36, 0x3a);
+    pub const LINE: Color32 = Color32::from_rgb(0x38, 0x3a, 0x3f);
+    pub const LINE_HI: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x53);
+    pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe7, 0xea);
+    pub const TEXT2: Color32 = Color32::from_rgb(0xa9, 0xac, 0xb3);
+    pub const TEXT3: Color32 = Color32::from_rgb(0x7a, 0x7e, 0x86);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x7f, 0xd1, 0xc0);
+    pub const GREEN: Color32 = Color32::from_rgb(0x6c, 0xcf, 0x9b);
+    pub const YELLOW: Color32 = Color32::from_rgb(0xe9, 0xc0, 0x5e);
+    pub const RED: Color32 = Color32::from_rgb(0xec, 0x7d, 0x7d);
+    pub const BLUE: Color32 = Color32::from_rgb(0x7d, 0xaa, 0xea);
+    pub const VIOLET: Color32 = Color32::from_rgb(0xae, 0x96, 0xee);
+    pub const R_CARD: u8 = super::R_CARD;
+}
 
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -52,30 +85,32 @@ pub fn apply(ctx: &egui::Context) {
     v.window_corner_radius = CornerRadius::same(R_CARD);
     v.menu_corner_radius = CornerRadius::same(R_CARD);
     let shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 10],
+        blur: 32,
         spread: 0,
-        color: Color32::from_black_alpha(180),
+        color: Color32::from_black_alpha(150),
     };
     v.window_shadow = shadow;
     v.popup_shadow = shadow;
-    v.extreme_bg_color = BG0;
+    v.extreme_bg_color = BG2;
     v.faint_bg_color = BG2;
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.28);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = BG3;
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.hyperlink_color = LINK;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT2);
     v.widgets.inactive.weak_bg_fill = BG2;
     v.widgets.inactive.bg_fill = BG2;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    v.widgets.noninteractive.weak_bg_fill = BG2;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.hovered.weak_bg_fill = BG3;
     v.widgets.hovered.bg_fill = BG3;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, LINE_HI);
     v.widgets.active.weak_bg_fill = BG3;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.8));
+    v.widgets.active.bg_stroke = Stroke::new(1.0, LINE_HI);
+    v.widgets.open.weak_bg_fill = BG3;
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -92,7 +127,7 @@ pub fn apply(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
         s.text_styles = [
             (TextStyle::Small, ui_font(11.0)),
-            (TextStyle::Body, ui_font(13.0)),
+            (TextStyle::Body, ui_font(13.5)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
             (TextStyle::Button, ui_font(13.0)),
             (TextStyle::Heading, FontId::new(15.0, bold())),
@@ -188,8 +223,8 @@ pub fn strong(text: impl Into<String>) -> RichText {
 /// A small rounded tag: tinted fill, coloured text.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.3)))
+        .fill(color.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.22)))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(7, 1))
         .show(ui, |ui| ui.label(RichText::new(text).color(color).small()))

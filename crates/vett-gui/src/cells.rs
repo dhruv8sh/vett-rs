@@ -18,7 +18,7 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            fg: theme::TEXT,
+            fg: theme::dark::TEXT,
             bg: None,
             bold: false,
             underline: false,
@@ -232,8 +232,8 @@ pub fn paint(
         if let Some(bg) = look.bg {
             painter.rect_filled(area.shrink2(vec2(0.0, 1.0)), 3.0, bg);
         }
-        let line = if look.fg == theme::TEXT {
-            theme::LINE_HI
+        let line = if look.fg == theme::dark::TEXT {
+            theme::dark::LINE_HI
         } else {
             look.fg.gamma_multiply(0.6)
         };
@@ -265,7 +265,11 @@ pub fn paint(
     if let Some((cx, cy)) = cursor
         && cy < prep.rows
     {
-        painter.rect_filled(cell_rect(cx, cy), 1.0, theme::ACCENT.gamma_multiply(0.75));
+        painter.rect_filled(
+            cell_rect(cx, cy),
+            1.0,
+            theme::dark::ACCENT.gamma_multiply(0.75),
+        );
     }
 }
 
@@ -278,32 +282,32 @@ fn paint_card(painter: &Painter, c: &Card, cell_rect: &dyn Fn(u16, u16) -> Rect)
         Pos2::new(tl.center().x, tl.top()),
         Pos2::new(br.center().x, br.center().y),
     );
-    let focused = ![theme::TEXT, theme::TEXT2, theme::TEXT3].contains(&c.border);
+    let focused = ![theme::dark::TEXT, theme::dark::TEXT2, theme::dark::TEXT3].contains(&c.border);
     let stroke = if focused {
         Stroke::new(1.0, c.border.gamma_multiply(0.75))
     } else {
-        Stroke::new(1.0, theme::LINE)
+        Stroke::new(1.0, theme::dark::LINE)
     };
-    let r = CornerRadius::same(theme::R_CARD);
-    painter.rect_filled(outer, r, theme::BG1);
+    let r = CornerRadius::same(theme::dark::R_CARD);
+    painter.rect_filled(outer, r, theme::dark::BG1);
     let header = Rect::from_min_max(outer.min, Pos2::new(outer.max.x, tl.bottom()));
     painter.rect_filled(
         header,
         CornerRadius {
-            nw: theme::R_CARD,
-            ne: theme::R_CARD,
+            nw: theme::dark::R_CARD,
+            ne: theme::dark::R_CARD,
             sw: 0,
             se: 0,
         },
         if focused {
             c.border.gamma_multiply(0.10)
         } else {
-            theme::BG2
+            theme::dark::BG2
         },
     );
     painter.line_segment(
         [header.left_bottom(), header.right_bottom()],
-        Stroke::new(1.0, theme::LINE),
+        Stroke::new(1.0, theme::dark::LINE),
     );
     painter.rect_stroke(outer, r, stroke, egui::StrokeKind::Inside);
 }

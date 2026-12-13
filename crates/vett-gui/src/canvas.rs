@@ -187,13 +187,13 @@ fn look_of(cell: &Cell) -> Look {
     if m.contains(Modifier::REVERSED) {
         // The TUI's selection: a tinted bar in the text's colour, text kept bright.
         let tint = if cell.fg == Color::Reset {
-            theme::ACCENT
+            theme::dark::ACCENT
         } else {
             fg
         };
         bg = Some(tint.gamma_multiply(0.22));
         fg = if cell.fg == Color::Reset {
-            theme::TEXT
+            theme::dark::TEXT
         } else {
             fg
         };
@@ -212,18 +212,18 @@ fn look_of(cell: &Cell) -> Look {
 /// Terminal colours in the GUI palette.
 fn fg(c: Color) -> Color32 {
     match c {
-        Color::Black => theme::BG0,
-        Color::Red | Color::LightRed => theme::RED,
-        Color::Green | Color::LightGreen => theme::GREEN,
-        Color::Yellow | Color::LightYellow => theme::YELLOW,
-        Color::Blue | Color::LightBlue => theme::BLUE,
-        Color::Magenta | Color::LightMagenta => theme::VIOLET,
-        Color::Cyan | Color::LightCyan => theme::ACCENT,
-        Color::Gray => theme::TEXT2,
-        Color::DarkGray => theme::TEXT3,
+        Color::Black => theme::dark::BG0,
+        Color::Red | Color::LightRed => theme::dark::RED,
+        Color::Green | Color::LightGreen => theme::dark::GREEN,
+        Color::Yellow | Color::LightYellow => theme::dark::YELLOW,
+        Color::Blue | Color::LightBlue => theme::dark::BLUE,
+        Color::Magenta | Color::LightMagenta => theme::dark::VIOLET,
+        Color::Cyan | Color::LightCyan => theme::dark::ACCENT,
+        Color::Gray => theme::dark::TEXT2,
+        Color::DarkGray => theme::dark::TEXT3,
         Color::White => Color32::WHITE,
         Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
-        Color::Reset | Color::Indexed(_) => theme::TEXT,
+        Color::Reset | Color::Indexed(_) => theme::dark::TEXT,
     }
 }
 
@@ -231,8 +231,8 @@ fn bg(c: Color) -> Option<Color32> {
     match c {
         Color::Reset => None,
         // The TUI's hover row.
-        Color::DarkGray => Some(theme::BG3),
-        Color::Black => Some(theme::BG0),
+        Color::DarkGray => Some(theme::dark::BG3),
+        Color::Black => Some(theme::dark::BG0),
         other => Some(fg(other).gamma_multiply(0.25)),
     }
 }
@@ -246,13 +246,13 @@ mod tests {
         let mut cell = Cell::default();
         cell.set_symbol("x").modifier = Modifier::REVERSED;
         let look = look_of(&cell);
-        assert_eq!(look.fg, theme::TEXT);
+        assert_eq!(look.fg, theme::dark::TEXT);
         assert!(look.bg.is_some());
     }
 
     #[test]
     fn hover_rows_use_the_hover_surface() {
-        assert_eq!(bg(Color::DarkGray), Some(theme::BG3));
+        assert_eq!(bg(Color::DarkGray), Some(theme::dark::BG3));
         assert_eq!(bg(Color::Reset), None);
     }
 }

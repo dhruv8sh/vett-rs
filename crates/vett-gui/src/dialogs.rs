@@ -576,11 +576,9 @@ fn launch_form(ui: &mut Ui, f: &mut LaunchForm, keys: &mut Keys) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let r = ui.add_enabled(
             ready,
-            egui::Button::new(
-                theme::strong("\u{E3D0} Launch").color(egui::Color32::from_rgb(4, 24, 26)),
-            )
-            .fill(theme::ACCENT)
-            .min_size(egui::vec2(0.0, 28.0)),
+            egui::Button::new(theme::strong("\u{E3D0} Launch").color(theme::ON_ACCENT))
+                .fill(theme::ACCENT)
+                .min_size(egui::vec2(0.0, 28.0)),
         );
         if r.clicked() {
             f.focus = Field::Prompt;
@@ -922,12 +920,9 @@ fn author_form(ui: &mut Ui, f: &mut AuthorForm, keys: &mut Keys) {
                 if ui
                     .add_enabled(
                         ok,
-                        egui::Button::new(
-                            theme::strong("Review & create")
-                                .color(egui::Color32::from_rgb(4, 24, 26)),
-                        )
-                        .fill(theme::ACCENT)
-                        .min_size(egui::vec2(0.0, 28.0)),
+                        egui::Button::new(theme::strong("Review & create").color(theme::ON_ACCENT))
+                            .fill(theme::ACCENT)
+                            .min_size(egui::vec2(0.0, 28.0)),
                     )
                     .clicked()
                 {

@@ -52,7 +52,7 @@ pub fn status(ui: &mut Ui, s: &str) -> Response {
 /// Title, subtitle and right-aligned actions at the top of a view.
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, actions: impl FnOnce(&mut Ui)) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong(title).size(20.0));
+        ui.label(RichText::new(title).size(28.0).color(theme::TEXT));
         if !subtitle.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new(subtitle).color(theme::TEXT3));
@@ -74,12 +74,8 @@ pub enum Kind {
 
 pub fn button(ui: &mut Ui, kind: Kind, label: &str) -> Response {
     let (fill, fg, stroke) = match kind {
-        Kind::Primary => (
-            theme::ACCENT,
-            Color32::from_rgb(4, 24, 26),
-            Color32::TRANSPARENT,
-        ),
-        Kind::Normal => (theme::BG2, theme::TEXT, theme::LINE),
+        Kind::Primary => (theme::ACCENT, theme::ON_ACCENT, Color32::TRANSPARENT),
+        Kind::Normal => (theme::BG3, theme::TEXT, theme::LINE),
         Kind::Danger => (
             theme::RED.gamma_multiply(0.12),
             theme::RED,
@@ -111,10 +107,16 @@ pub fn action(ui: &mut Ui, kind: Kind, label: &str, key: &str) -> bool {
 /// A bordered surface.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(theme::BG1)
+        .fill(theme::BG2)
         .stroke(Stroke::new(1.0, theme::LINE))
         .corner_radius(CornerRadius::same(theme::R_CARD))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(70),
+        })
         .show(ui, |ui| add(ui))
         .inner
 }
@@ -141,7 +143,7 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, note: &str, color: Color32) {
     card(ui, |ui| {
         ui.set_min_width(150.0);
         ui.label(RichText::new(label).color(theme::TEXT3).small());
-        ui.label(theme::strong(value).size(24.0).color(color));
+        ui.label(RichText::new(value).size(40.0).color(color));
         if !note.is_empty() {
             ui.label(RichText::new(note).color(theme::TEXT3).small());
         }

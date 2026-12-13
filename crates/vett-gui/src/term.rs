@@ -404,11 +404,11 @@ impl Drop for Session {
 }
 
 fn look(cell: &vt100::Cell) -> Look {
-    let mut fg = color(cell.fgcolor()).unwrap_or(theme::TEXT);
+    let mut fg = color(cell.fgcolor()).unwrap_or(theme::dark::TEXT);
     let mut bg = color(cell.bgcolor());
     if cell.inverse() {
         let new_bg = Some(fg);
-        fg = bg.unwrap_or(theme::BG0);
+        fg = bg.unwrap_or(theme::dark::BG0);
         bg = new_bg;
     }
     if cell.dim() {
@@ -429,16 +429,16 @@ fn color(c: vt100::Color) -> Option<Color32> {
         Default => return None,
         Rgb(r, g, b) => Color32::from_rgb(r, g, b),
         Idx(i) => match i {
-            0 => theme::BG2,
-            1 | 9 => theme::RED,
-            2 | 10 => theme::GREEN,
-            3 | 11 => theme::YELLOW,
-            4 | 12 => theme::BLUE,
-            5 | 13 => theme::VIOLET,
-            6 | 14 => theme::ACCENT,
-            7 => theme::TEXT2,
-            8 => theme::TEXT3,
-            15 => theme::TEXT,
+            0 => theme::dark::BG2,
+            1 | 9 => theme::dark::RED,
+            2 | 10 => theme::dark::GREEN,
+            3 | 11 => theme::dark::YELLOW,
+            4 | 12 => theme::dark::BLUE,
+            5 | 13 => theme::dark::VIOLET,
+            6 | 14 => theme::dark::ACCENT,
+            7 => theme::dark::TEXT2,
+            8 => theme::dark::TEXT3,
+            15 => theme::dark::TEXT,
             16..=231 => {
                 let n = i - 16;
                 let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
@@ -573,8 +573,8 @@ fn osc_reply(body: &[u8], out: &mut Vec<u8>) {
         )
     };
     let answer = match body {
-        b"10;?" => Some(("10", colour(crate::theme::TEXT))),
-        b"11;?" => Some(("11", colour(crate::theme::BG0))),
+        b"10;?" => Some(("10", colour(crate::theme::dark::TEXT))),
+        b"11;?" => Some(("11", colour(crate::theme::dark::BG0))),
         _ => None,
     };
     if let Some((n, c)) = answer {

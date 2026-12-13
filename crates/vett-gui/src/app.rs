@@ -410,16 +410,16 @@ impl App {
         let (outer, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let focused = self.focus == Focus::Term;
         ui.painter()
-            .rect_filled(outer, CornerRadius::same(theme::R_CARD), theme::BG0);
+            .rect_filled(outer, CornerRadius::same(theme::R_CARD), theme::dark::BG0);
         ui.painter().rect_stroke(
             outer,
             CornerRadius::same(theme::R_CARD),
             Stroke::new(
                 1.0,
                 if focused {
-                    theme::ACCENT.gamma_multiply(0.6)
+                    theme::dark::ACCENT.gamma_multiply(0.6)
                 } else {
-                    theme::LINE
+                    theme::dark::LINE
                 },
             ),
             egui::StrokeKind::Inside,
@@ -556,7 +556,7 @@ impl App {
             Align2::CENTER_CENTER,
             "▲",
             egui::FontId::proportional(18.0),
-            theme::ACCENT,
+            theme::RAIL_TEXT,
         );
         if t > 0.0 {
             p.text(
@@ -564,7 +564,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 "vett",
                 egui::FontId::new(15.0, theme::bold()),
-                label_color(theme::TEXT),
+                label_color(theme::RAIL_TEXT),
             );
             if let Some(s) = &self.engine.app.data.status {
                 p.text(
@@ -572,7 +572,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     &s.version,
                     egui::FontId::monospace(10.5),
-                    label_color(theme::TEXT3),
+                    label_color(theme::RAIL_TEXT2),
                 );
             }
         }
@@ -646,11 +646,18 @@ impl App {
     fn nav_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pinned = self.sidebar;
         egui::Panel::left("nav")
-            .exact_size(if pinned { NAV_OPEN } else { NAV_SHUT })
-            .frame(frame(theme::BG0, 0, 0).stroke(Stroke::new(1.0, theme::LINE)))
+            .exact_size(NAV_GAP * 2.0 + if pinned { NAV_OPEN } else { NAV_SHUT })
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG0)
+                    .inner_margin(Margin::same(NAV_GAP_I8)),
+            )
             .show(ui, |ui| {
                 if pinned {
-                    self.nav(ui, 1.0);
+                    rail_frame(0.0).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.nav(ui, 1.0);
+                    });
                 }
             });
         if !pinned {
@@ -658,21 +665,13 @@ impl App {
             let w = NAV_SHUT + (NAV_OPEN - NAV_SHUT) * t;
             let screen = ctx.content_rect();
             let area = egui::Area::new(egui::Id::unique("nav-overlay"))
-                .fixed_pos(screen.min)
+                .fixed_pos(screen.min + vec2(NAV_GAP, NAV_GAP))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let mut f = frame(theme::BG0, 0, 0).stroke(Stroke::new(1.0, theme::LINE));
-                    if t > 0.0 {
-                        f = f.shadow(egui::Shadow {
-                            offset: [8, 0],
-                            blur: 24,
-                            spread: 0,
-                            color: Color32::from_black_alpha(f32_alpha(140.0 * t)),
-                        });
-                    }
-                    f.show(ui, |ui| {
-                        ui.set_min_size(vec2(w, screen.height()));
-                        ui.set_max_size(vec2(w, screen.height()));
+                    rail_frame(t).show(ui, |ui| {
+                        let h = screen.height() - 2.0 * NAV_GAP;
+                        ui.set_min_size(vec2(w, h));
+                        ui.set_max_size(vec2(w, h));
                         ui.shrink_clip_rect(egui::Rect::from_min_size(
                             screen.min,
                             vec2(w, screen.height()),
@@ -995,7 +994,25 @@ impl eframe::App for App {
                 });
         }
         egui::CentralPanel::default()
-            .frame(frame(theme::BG0, 12, 4))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG1)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(theme::R_CARD + 6))
+                    .outer_margin(Margin {
+                        left: 4,
+                        right: 12,
+                        top: 0,
+                        bottom: 12,
+                    })
+                    .inner_margin(Margin::symmetric(18, 14))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(110),
+                    }),
+            )
             .show(ui, |ui| {
                 if self.terminal_page {
                     if self.dock.sessions.is_empty() {
@@ -1048,10 +1065,13 @@ impl eframe::App for App {
     }
 }
 
-const NAV_SHUT: f32 = 52.0;
+const NAV_SHUT: f32 = 56.0;
+/// Space around the rail.
+const NAV_GAP: f32 = 10.0;
+const NAV_GAP_I8: i8 = 10;
 const NAV_ROW: f32 = 32.0;
 const NAV_OPEN: f32 = 216.0;
-const NAV_ICON_X: f32 = 26.0;
+const NAV_ICON_X: f32 = 28.0;
 const NAV_LABEL_X: f32 = 50.0;
 
 /// One navigation row: icon, label (faded in by `t`) and count on one 36 px line.
@@ -1068,21 +1088,22 @@ fn nav_row(
     let painter = ui.painter();
     let backdrop = rect.shrink2(vec2(7.0, 2.0));
     if on {
-        painter.rect_filled(backdrop, CornerRadius::same(theme::R_WIDGET), theme::BG3);
         painter.rect_filled(
-            egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.5, 16.0)),
-            CornerRadius::same(2),
-            theme::ACCENT,
+            backdrop,
+            CornerRadius::same(theme::R_WIDGET),
+            theme::RAIL_HI,
         );
     } else if resp.hovered() {
-        painter.rect_filled(backdrop, CornerRadius::same(theme::R_WIDGET), theme::BG2);
+        painter.rect_filled(
+            backdrop,
+            CornerRadius::same(theme::R_WIDGET),
+            theme::RAIL_HI.gamma_multiply(0.55),
+        );
     }
-    let fg = if on {
-        theme::ACCENT
-    } else if resp.hovered() {
-        theme::TEXT
+    let fg = if on || resp.hovered() {
+        theme::RAIL_TEXT
     } else {
-        theme::TEXT3
+        theme::RAIL_TEXT2
     };
     let mid = rect.left_center();
     painter.text(
@@ -1093,7 +1114,11 @@ fn nav_row(
         fg,
     );
     if t > 0.0 {
-        let text = if on { theme::TEXT } else { theme::TEXT2 };
+        let text = if on {
+            theme::RAIL_TEXT
+        } else {
+            theme::RAIL_TEXT2
+        };
         let font = if on {
             egui::FontId::new(13.0, theme::bold())
         } else {
@@ -1112,7 +1137,12 @@ fn nav_row(
                 Align2::RIGHT_CENTER,
                 n.to_string(),
                 egui::FontId::monospace(11.0),
-                (if on { theme::ACCENT } else { theme::TEXT3 }).gamma_multiply(t),
+                (if on {
+                    theme::RAIL_TEXT
+                } else {
+                    theme::RAIL_TEXT2
+                })
+                .gamma_multiply(t),
             );
         }
     }
@@ -1127,4 +1157,18 @@ fn nav_row(
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to 0..=255
 fn f32_alpha(a: f32) -> u8 {
     a.clamp(0.0, 255.0) as u8
+}
+
+/// The dark, rounded navigation rail; `t` (how far it is open) deepens its shadow.
+fn rail_frame(t: f32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::RAIL)
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(0, 6))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(f32_alpha(70.0 + 60.0 * t)),
+        })
 }
