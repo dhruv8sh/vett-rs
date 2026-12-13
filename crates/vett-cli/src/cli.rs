@@ -111,6 +111,8 @@ pub enum Command {
     },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
+    /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
+    Gui,
     /// Print a shell completion script, e.g. `vett completions fish | source`
     #[command(after_help = COMPLETIONS_HELP)]
     Completions {

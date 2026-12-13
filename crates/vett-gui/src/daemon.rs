@@ -9,7 +9,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use eframe::egui;
 use futures::StreamExt as _;
-use vett_api::{EventDto, HealthDto, ProjectDto, TaskDto, TaskQuery, routes};
+use vett_api::{
+    EventDto, HealthDto, ProjectDto, ReviewDraftDto, ReviewDto, ReviewListParams, TaskDto,
+    TaskQuery, routes,
+};
 use vett_client::{Autostart, Client, Since};
 use vett_paths::Paths;
 
@@ -18,11 +21,14 @@ pub struct Snapshot {
     pub health: HealthDto,
     pub projects: Vec<ProjectDto>,
     pub tasks: Vec<TaskDto>,
+    pub reviews: Vec<ReviewDto>,
 }
 
 pub enum Msg {
     Snapshot(anyhow::Result<Snapshot>),
     Event(EventDto),
+    /// A review action ended: the review's id and what to tell the user.
+    Done(String, anyhow::Result<String>),
 }
 
 pub struct Daemon {
@@ -82,14 +88,49 @@ impl Daemon {
                     .get_query(routes::TASKS, &TaskQuery { project: None })
                     .await
                     .map_err(|e| fmt(&e))?;
+                let reviews = c
+                    .reviews(&ReviewListParams {
+                        limit: 200,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| fmt(&e))?;
                 anyhow::Ok(Snapshot {
                     health,
                     projects,
                     tasks,
+                    reviews,
                 })
             }
             .await;
             Self::send(&tx, &wake, Msg::Snapshot(res));
+        });
+    }
+
+    /// Posts review `id` to GitHub, refused by the daemon unless its draft is still
+    /// `shown`, the one the user saw.
+    pub fn post_review(&self, id: String, shown: ReviewDraftDto) {
+        let (c, tx, wake) = (self.client.clone(), self.tx.clone(), self.wake.clone());
+        self.rt.spawn(async move {
+            let res = c
+                .post_review_expecting(&id, false, Some(&shown))
+                .await
+                .map(|r| format!("posted review of {}#{}", r.repo, r.number))
+                .map_err(|e| fmt(&e));
+            Self::send(&tx, &wake, Msg::Done(id, res));
+        });
+    }
+
+    /// Cancels a queued review, stops a running one, or discards a drafted one.
+    pub fn cancel_review(&self, id: String) {
+        let (c, tx, wake) = (self.client.clone(), self.tx.clone(), self.wake.clone());
+        self.rt.spawn(async move {
+            let res = c
+                .cancel_review(&id, Some("cancelled from vett-gui"))
+                .await
+                .map(|r| format!("{} review of {}#{}", r.state, r.repo, r.number))
+                .map_err(|e| fmt(&e));
+            Self::send(&tx, &wake, Msg::Done(id, res));
         });
     }
 

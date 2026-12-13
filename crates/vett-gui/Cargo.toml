@@ -22,10 +22,10 @@ vett-paths.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 eframe = "0.38"
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [lints]
 workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true

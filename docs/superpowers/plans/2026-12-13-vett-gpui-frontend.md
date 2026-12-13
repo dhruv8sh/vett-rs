@@ -63,3 +63,8 @@ most-used TUI views first.
 - [x] Milestone 1 skeleton, plus the start of 2: status bar (daemon version,
   pid, socket), projects sidebar, tasks grid coloured by status, live event
   console. Devtools look: near-black panels, monospace throughout.
+- [x] Reviews tab (state, PR, verdict, author), inspector panel for the
+  selected task or review (fields, draft comments by severity, raw JSON),
+  post (behind a confirm dialog, guarded by the shown draft) and
+  cancel/discard. Filter box, `j`/`k`/`1`/`2`/`/`/`r`/`esc` keys.
+- [x] `vett gui` opens `vett-gui` from beside vett or PATH.

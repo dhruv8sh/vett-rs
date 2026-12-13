@@ -5407,6 +5407,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "futures",
+ "serde",
  "serde_json",
  "tokio",
  "vett-api",

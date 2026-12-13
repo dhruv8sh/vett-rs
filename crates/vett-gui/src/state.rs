@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use vett_api::{EventDto, HealthDto, ProjectDto, TaskDto};
+use vett_api::{EventDto, HealthDto, ProjectDto, ReviewDto, TaskDto};
 
 /// How many daemon events the console keeps.
 pub const LOG_CAP: usize = 500;
@@ -15,6 +15,26 @@ pub enum Link {
     Down(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Tasks,
+    Reviews,
+}
+
+/// The row the inspector shows, by id so it survives a reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sel {
+    Task(String),
+    Review(String),
+}
+
+/// A finished action, shown in the status bar until the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub ok: bool,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct State {
     pub socket: String,
@@ -23,7 +43,15 @@ pub struct State {
     /// Index into `projects`; `None` shows every project's tasks.
     pub selected: Option<usize>,
     pub tasks: Vec<TaskDto>,
+    pub reviews: Vec<ReviewDto>,
     pub log: VecDeque<EventDto>,
+    pub tab: Tab,
+    /// Case-insensitive text every listed row must contain somewhere.
+    pub filter: String,
+    pub sel: Option<Sel>,
+    pub notice: Option<Notice>,
+    /// Review ids with an action in flight, so their buttons stay disabled.
+    pub busy: Vec<String>,
 }
 
 impl State {
@@ -34,7 +62,13 @@ impl State {
             projects: Vec::new(),
             selected: None,
             tasks: Vec::new(),
+            reviews: Vec::new(),
             log: VecDeque::new(),
+            tab: Tab::Tasks,
+            filter: String::new(),
+            sel: None,
+            notice: None,
+            busy: Vec::new(),
         }
     }
 
@@ -50,16 +84,91 @@ impl State {
         self.projects = projects;
     }
 
-    /// The tasks of the selected project (all when none is), newest first.
+    fn in_project(&self, project_id: &str) -> bool {
+        self.selected_project().is_none_or(|p| p.id == project_id)
+    }
+
+    /// The tasks of the selected project (all when none is) matching the filter, newest
+    /// first.
     pub fn visible_tasks(&self) -> Vec<&TaskDto> {
-        let id = self.selected_project().map(|p| p.id.as_str());
         let mut out: Vec<&TaskDto> = self
             .tasks
             .iter()
-            .filter(|t| id.is_none_or(|id| t.project_id == id))
+            .filter(|t| self.in_project(&t.project_id))
+            .filter(|t| {
+                matches(
+                    &self.filter,
+                    &[
+                        &t.name,
+                        &t.branch,
+                        &t.status,
+                        &t.priority,
+                        &t.slug,
+                        &t.project,
+                    ],
+                )
+            })
             .collect();
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
+    }
+
+    /// The reviews of the selected project matching the filter, newest first (as the
+    /// daemon sends them).
+    pub fn visible_reviews(&self) -> Vec<&ReviewDto> {
+        self.reviews
+            .iter()
+            .filter(|r| self.in_project(&r.project_id))
+            .filter(|r| {
+                let number = format!("#{}", r.number);
+                matches(
+                    &self.filter,
+                    &[&r.title, &r.author, &r.state, &r.repo, &r.short_id, &number],
+                )
+            })
+            .collect()
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskDto> {
+        match &self.sel {
+            Some(Sel::Task(id)) => self.tasks.iter().find(|t| &t.id == id),
+            _ => None,
+        }
+    }
+
+    pub fn selected_review(&self) -> Option<&ReviewDto> {
+        match &self.sel {
+            Some(Sel::Review(id)) => self.reviews.iter().find(|r| &r.id == id),
+            _ => None,
+        }
+    }
+
+    /// Moves the selection by `delta` rows in the current tab's list, starting at the top.
+    pub fn step(&mut self, delta: isize) {
+        let ids: Vec<Sel> = match self.tab {
+            Tab::Tasks => self
+                .visible_tasks()
+                .iter()
+                .map(|t| Sel::Task(t.id.clone()))
+                .collect(),
+            Tab::Reviews => self
+                .visible_reviews()
+                .iter()
+                .map(|r| Sel::Review(r.id.clone()))
+                .collect(),
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let at = self
+            .sel
+            .as_ref()
+            .and_then(|s| ids.iter().position(|i| i == s));
+        let next = match at {
+            None => 0,
+            Some(i) => i.saturating_add_signed(delta).min(ids.len() - 1),
+        };
+        self.sel = Some(ids[next].clone());
     }
 
     pub fn push_event(&mut self, event: EventDto) {
@@ -80,6 +189,24 @@ impl State {
         }
         out
     }
+}
+
+/// Whether every whitespace-separated word of `filter` occurs (case ignored) in one of
+/// `fields`.
+pub fn matches(filter: &str, fields: &[&str]) -> bool {
+    filter.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|f| f.to_lowercase().contains(&word))
+    })
+}
+
+/// What a review can do next, from its state.
+pub fn can_post(state: &str) -> bool {
+    state == "drafted"
+}
+
+pub fn can_cancel(state: &str) -> bool {
+    matches!(state, "queued" | "running" | "drafted")
 }
 
 /// Whether an event can change what the window lists, so a refetch is worth it.
@@ -179,6 +306,44 @@ mod tests {
         }
         assert_eq!(s.log.len(), LOG_CAP);
         assert_eq!(s.log.front().unwrap().seq, 3);
+    }
+
+    #[test]
+    fn the_filter_needs_every_word_somewhere() {
+        assert!(matches("", &["x"]));
+        assert!(matches("GPU front", &["GPUI frontend", "vett/gpui"]));
+        assert!(matches("gpui planned", &["GPUI frontend", "planned"]));
+        assert!(!matches("gpui done", &["GPUI frontend", "planned"]));
+    }
+
+    #[test]
+    fn step_moves_within_the_visible_rows() {
+        let mut s = State::new(String::new());
+        s.tasks = vec![
+            task("a", "planned", "1"),
+            task("a", "done", "2"),
+            task("a", "x", "3"),
+        ];
+        s.step(1);
+        assert_eq!(s.sel, Some(Sel::Task("3".into())));
+        s.step(5);
+        assert_eq!(s.sel, Some(Sel::Task("1".into())));
+        s.step(-1);
+        assert_eq!(s.sel, Some(Sel::Task("2".into())));
+        s.filter = "planned".into();
+        s.step(1);
+        assert_eq!(s.sel, Some(Sel::Task("1".into())));
+        s.tasks.clear();
+        s.step(1);
+        assert_eq!(s.selected_task(), None);
+    }
+
+    #[test]
+    fn review_actions_follow_the_state() {
+        assert!(can_post("drafted"));
+        assert!(!can_post("posted"));
+        assert!(can_cancel("running"));
+        assert!(!can_cancel("failed"));
     }
 
     #[test]
