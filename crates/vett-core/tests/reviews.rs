@@ -2282,3 +2282,26 @@ async fn equal_priority_prefers_the_project_running_the_fewest() {
     h.agent
         .finish(&gadget_url(3), ReviewOutcome::Failed("x".into()));
 }
+
+#[tokio::test]
+async fn another_providers_limit_does_not_hold_claude_reviews() {
+    let limits = AgentLimits([("codex".to_string(), 1)].into_iter().collect());
+    let h = harness_with(4, limits).await;
+    h.request(1, "2026-11-26T08:00:00Z");
+    h.request_gadget(2);
+    h.start_in(h.widget.id, 1).await;
+    h.start_in(h.gadget.id, 2).await;
+    let started = pump(&h).await;
+    assert_eq!(
+        started.len(),
+        2,
+        "both run on claude, which `codex` does not limit"
+    );
+    for f in started {
+        tokio::spawn(f);
+    }
+    until(|| h.agent.running().len() == 2).await;
+    h.agent.finish(&url(1), ReviewOutcome::Failed("x".into()));
+    h.agent
+        .finish(&gadget_url(2), ReviewOutcome::Failed("x".into()));
+}

@@ -180,10 +180,12 @@ struct Slot {
     project: Option<ProjectId>,
     /// The review's model, counted against `[agents.limits]`.
     model: Option<String>,
+    /// The agent the review runs on (`agent.review.agent`), counted against `[agents.limits]`.
+    provider: Option<String>,
 }
 
-/// The provider every review agent runs on: reviews run Claude Code.
-pub const REVIEW_PROVIDER: &str = "claude";
+/// The review agent when a project's profile names none.
+pub const DEFAULT_PROVIDER: &str = "claude";
 
 /// The setting that limits concurrent agent runs, globally and per project.
 pub const MAX_CONCURRENT: &str = "agent.max_concurrent";
@@ -194,10 +196,10 @@ pub const MAX_CONCURRENT: &str = "agent.max_concurrent";
 pub struct AgentLimits(pub std::collections::BTreeMap<String, usize>);
 
 impl AgentLimits {
-    /// The keys a run with `model` counts against: its provider, then its model.
-    fn keys(model: Option<&str>) -> impl Iterator<Item = &str> {
-        std::iter::once(REVIEW_PROVIDER)
-            .chain(model.filter(|m| !m.is_empty() && *m != REVIEW_PROVIDER))
+    /// The keys a run on `provider` with `model` counts against: its provider, then its
+    /// model.
+    fn keys<'a>(provider: &'a str, model: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        std::iter::once(provider).chain(model.filter(move |m| !m.is_empty() && *m != provider))
     }
 }
 
@@ -208,6 +210,13 @@ pub struct QueuedReview {
     /// The limit holding it, e.g. `project widget: 1 of 1 running (agent.max_concurrent)`;
     /// `None` when no limit does and it waits for its turn.
     pub held_by: Option<String>,
+}
+
+/// A project's own `agent.max_concurrent` and the agent its reviews run on.
+#[derive(Clone)]
+struct ProjectLimits {
+    max: Option<usize>,
+    provider: String,
 }
 
 /// What runs now, counted per limit.
@@ -228,7 +237,8 @@ impl Load {
             if let Some(p) = slot.project {
                 *load.by_project.entry(p).or_default() += 1;
             }
-            for key in AgentLimits::keys(slot.model.as_deref()) {
+            let provider = slot.provider.as_deref().unwrap_or(DEFAULT_PROVIDER);
+            for key in AgentLimits::keys(provider, slot.model.as_deref()) {
                 *load.by_key.entry(key.to_string()).or_default() += 1;
             }
         }
@@ -350,24 +360,46 @@ impl ReviewService {
             .and_then(|n| usize::try_from(n).ok())
     }
 
+    /// `project`'s limit and review agent, read once per `names` cache.
+    async fn project_limits(
+        &self,
+        project: ProjectId,
+        names: &mut HashMap<ProjectId, ProjectLimits>,
+    ) -> ProjectLimits {
+        if let Some(known) = names.get(&project) {
+            return known.clone();
+        }
+        let provider = match self
+            .settings
+            .profile(Some(project), AgentClass::Review)
+            .await
+        {
+            Ok(p) if !p.agent.is_empty() => p.agent,
+            _ => DEFAULT_PROVIDER.to_string(),
+        };
+        let known = ProjectLimits {
+            max: self.project_limit(project).await,
+            provider,
+        };
+        names.insert(project, known.clone());
+        known
+    }
+
     /// The limit that keeps `run` from starting under `load`, if any.
     async fn held_by(
         &self,
         run: &ReviewRun,
         load: &Load,
         capacity: usize,
-        names: &mut HashMap<ProjectId, Option<usize>>,
+        names: &mut HashMap<ProjectId, ProjectLimits>,
     ) -> Option<String> {
         if load.total >= capacity {
             return Some(format!("all {capacity} agent slots are busy"));
         }
-        let limit = if let Some(limit) = names.get(&run.project) {
-            *limit
-        } else {
-            let limit = self.project_limit(run.project).await;
-            names.insert(run.project, limit);
-            limit
-        };
+        let ProjectLimits {
+            max: limit,
+            provider,
+        } = self.project_limits(run.project, names).await;
         if let Some(max) = limit {
             let busy = load.by_project.get(&run.project).copied().unwrap_or(0);
             if busy >= max {
@@ -380,7 +412,7 @@ impl ReviewService {
                 ));
             }
         }
-        for key in AgentLimits::keys(run.model.as_deref()) {
+        for key in AgentLimits::keys(&provider, run.model.as_deref()) {
             if let Some(&max) = self.limits.0.get(key) {
                 let busy = load.by_key.get(key).copied().unwrap_or(0);
                 if busy >= max {
@@ -1156,6 +1188,11 @@ impl ReviewService {
             Slot {
                 project: Some(started.project),
                 model: started.model.clone(),
+                provider: Some(
+                    self.project_limits(started.project, &mut names)
+                        .await
+                        .provider,
+                ),
                 ..Slot::default()
             },
         );
