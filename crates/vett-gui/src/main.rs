@@ -46,6 +46,8 @@ fn main() -> eframe::Result {
             .with_app_id("vett")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([720.0, 420.0]),
+        // 4x MSAA for the GPU's own edges; egui feathers its shapes as well (theme::apply).
+        multisampling: 4,
         ..Default::default()
     };
     eframe::run_native(

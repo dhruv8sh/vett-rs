@@ -40,6 +40,11 @@ pub fn ui_font(size: f32) -> FontId {
 
 pub fn apply(ctx: &egui::Context) {
     fonts(ctx);
+    // Anti-aliased shapes: a one-pixel feather on every edge (text is always smoothed).
+    ctx.tessellation_options_mut(|t| {
+        t.feathering = true;
+        t.feathering_size_in_pixels = 1.0;
+    });
     let mut v = Visuals::dark();
     v.panel_fill = BG1;
     v.window_fill = BG2;
