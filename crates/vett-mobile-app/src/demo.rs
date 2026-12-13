@@ -104,6 +104,24 @@ pub fn load(resource: &Resource) -> Loaded {
     }
 }
 
+/// A canned build log, arriving in three chunks like a running build's.
+pub fn log_chunk(id: &str, offset: u64) -> vett_mobile::Msg {
+    const CHUNKS: [&str; 3] = [
+        "   Compiling vett-api v0.4.0\n   Compiling vett-mobile v0.4.0\n",
+        "   Compiling vett-mobile-app v0.4.0\n    Finished `test` profile in 41.2s\n     Running unittests src/lib.rs\n",
+        "running 26 tests\ntest tests::search_filters_lists ... ok\ntest tests::a_build_log_is_followed ... ok\n\ntest result: ok. 26 passed; 0 failed\n",
+    ];
+    let i = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(CHUNKS.len() - 1);
+    vett_mobile::Msg::LogChunk {
+        id: id.to_string(),
+        data: CHUNKS[i].to_string(),
+        next_offset: offset + 1,
+        finished: i + 1 == CHUNKS.len(),
+    }
+}
+
 fn project(name: &str) -> Value {
     json!({
         "id": name, "name": name, "root": format!("/home/dev/{name}"),

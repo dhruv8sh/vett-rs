@@ -173,3 +173,20 @@ a glyph test keeps every symbol drawable by the bundled fonts.
 - Write actions from the phone at all in v1, or read-only first?
 - Is a relay (off-LAN reach without VPN) ever in scope?
 - iOS is not planned; eframe could cover it later with the same view-models.
+
+## Actions, search, build log (2026-12-13)
+
+- Actions, each behind a confirmation sheet with a result toast: post or
+  discard a drafted review, cancel a running review, cancel or rerun a
+  build, set a task's priority and status. They run against the local
+  daemon in the desktop preview; on a phone they need the device listener
+  and a write scope (still open: one scope, or reviews separate).
+- Search box on every list view (settings included); counts on the
+  dashboard ignore it.
+- Build log screen, polled every 1.5s while running, keeping the last
+  256 KiB.
+- Pull to refresh.
+- Lists are sorted once when they load; views only filter per frame.
+- `packaging/android/build-apk.sh --release` uses `[profile.mobile]`
+  (opt-level s, fat LTO, one codegen unit, stripped) and compressed
+  libraries: 5.3 MB APK (debug: 15 MB).

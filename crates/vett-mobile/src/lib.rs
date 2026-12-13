@@ -9,8 +9,8 @@
 pub mod badges;
 
 use vett_api::{
-    BuildDto, ItemStateDto, MilestoneDto, PRIORITIES, ProjectDto, PullRequestDto, ReviewDto,
-    SettingsDto, StatusDto, TaskDto, WorktreeRowDto,
+    BuildDto, ItemStateDto, MilestoneDto, PRIORITIES, ProjectDto, PullRequestDto, ReviewDraftDto,
+    ReviewDto, SettingsDto, StatusDto, TaskDto, WorktreeRowDto,
 };
 
 /// The app's views, in the TUI's tab order.
@@ -56,12 +56,99 @@ impl View {
 /// A detail screen over the views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
-    Task { id: String },
-    Pr { repo: String, number: u64 },
-    Review { id: String },
-    Build { id: String },
-    Milestone { repo: String, number: u64 },
+    Task {
+        id: String,
+    },
+    Pr {
+        repo: String,
+        number: u64,
+    },
+    Review {
+        id: String,
+    },
+    Build {
+        id: String,
+    },
+    Milestone {
+        repo: String,
+        number: u64,
+    },
+    /// A build's log, followed while it runs.
+    BuildLog {
+        id: String,
+    },
 }
+
+/// Something that changes state in the daemon. Each is confirmed first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Post a drafted review; the daemon refuses if the draft changed since shown.
+    PostReview {
+        id: String,
+        shown: ReviewDraftDto,
+    },
+    /// Cancel a queued review, stop a running one, or discard a draft.
+    CancelReview {
+        id: String,
+    },
+    CancelBuild {
+        id: String,
+    },
+    RerunBuild {
+        id: String,
+    },
+    SetTaskPriority {
+        id: String,
+        priority: String,
+    },
+    SetTaskStatus {
+        id: String,
+        status: String,
+    },
+}
+
+impl Action {
+    /// The question the confirmation sheet asks.
+    pub fn question(&self) -> String {
+        match self {
+            Self::PostReview { .. } => "Post this review to GitHub?".into(),
+            Self::CancelReview { .. } => "Cancel this review (a draft is discarded)?".into(),
+            Self::CancelBuild { .. } => "Cancel this build?".into(),
+            Self::RerunBuild { .. } => "Run this build again?".into(),
+            Self::SetTaskPriority { priority, .. } => format!("Set priority to {priority}?"),
+            Self::SetTaskStatus { status, .. } => format!("Mark as {}?", status.replace('_', " ")),
+        }
+    }
+
+    /// Whether it cannot be undone (shown in red).
+    pub fn destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::PostReview { .. } | Self::CancelReview { .. } | Self::CancelBuild { .. }
+        )
+    }
+}
+
+/// A short message after an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub text: String,
+    pub ok: bool,
+}
+
+/// The build log being shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildLog {
+    pub id: String,
+    pub text: String,
+    pub next_offset: u64,
+    pub finished: bool,
+}
+
+/// How often a running build's log is polled.
+pub const LOG_POLL_MS: u64 = 1_500;
+/// At most this much log is kept (the end of it).
+pub const LOG_KEEP_BYTES: usize = 256 * 1024;
 
 /// The state of the link to the daemon, as the phone sees it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -116,12 +203,34 @@ pub enum Msg {
     Back,
     /// Pull to refresh, or an event saying the data changed.
     Refresh,
+    /// Filter the current list (case-insensitive substring).
+    Search(String),
+    /// Ask to do something: opens the confirmation.
+    Ask(Action),
+    /// The confirmation's answer.
+    Confirm(bool),
+    /// An action ended: what to tell the user, or why it failed.
+    Done(Result<String, String>),
+    DismissToast,
+    LogChunk {
+        id: String,
+        data: String,
+        next_offset: u64,
+        finished: bool,
+    },
 }
 
 /// What the shell must do after an update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Fetch(Resource),
+    Act(Action),
+    /// Fetch log from `offset` after `delay_ms`.
+    FetchBuildLog {
+        id: String,
+        offset: u64,
+        delay_ms: u64,
+    },
     /// Drop the current connection and open a new one after `delay_ms`.
     Reconnect {
         delay_ms: u64,
@@ -171,9 +280,42 @@ pub struct Dashboard {
     connection: Connection,
     /// Failed connection attempts since the last success.
     failures: u32,
+    search: String,
+    confirm: Option<Action>,
+    toast: Option<Toast>,
+    log: Option<BuildLog>,
+}
+
+/// Whether any of `fields` contains `query` (already lowercase), ignoring case.
+fn matches(query: &str, fields: &[&str]) -> bool {
+    query.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(query))
 }
 
 impl Dashboard {
+    #[must_use]
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    #[must_use]
+    pub fn confirm(&self) -> Option<&Action> {
+        self.confirm.as_ref()
+    }
+
+    #[must_use]
+    pub fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    #[must_use]
+    pub fn log(&self) -> Option<&BuildLog> {
+        self.log.as_ref()
+    }
+
+    fn query(&self) -> String {
+        self.search.trim().to_lowercase()
+    }
+
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.connection
@@ -235,102 +377,96 @@ impl Dashboard {
             .find(|m| m.repo == repo && m.number == number)
     }
 
-    /// The selected project's open PRs, the ones needing attention first
-    /// (failing CI or conflicts, then changes requested, then the rest, drafts
-    /// last), then most recently updated.
+    /// The selected project's open PRs matching the search, the ones needing
+    /// attention first (failing CI or conflicts, then changes requested, then
+    /// the rest, drafts last), then most recently updated.
     #[must_use]
     pub fn prs(&self) -> Vec<&PullRequestDto> {
+        self.prs_matching(&self.query())
+    }
+
+    fn prs_matching(&self, q: &str) -> Vec<&PullRequestDto> {
         let Some(repo) = self.selected().map(|p| p.repo.as_str()) else {
             return Vec::new();
         };
-        let mut prs: Vec<&PullRequestDto> = self
-            .prs
+        self.prs
             .iter()
             .filter(|p| p.repo == repo && p.state == ItemStateDto::Open)
-            .collect();
-        prs.sort_by(|a, b| {
-            badges::pr_attention(a)
-                .cmp(&badges::pr_attention(b))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
-        prs
+            .filter(|p| {
+                matches(
+                    q,
+                    &[&p.title, &p.author, &p.head_ref, &p.number.to_string()],
+                )
+            })
+            .collect()
     }
 
-    /// The selected project's tasks, most urgent first, then most recently updated.
+    /// The selected project's tasks matching the search, most urgent first,
+    /// then most recently updated.
     #[must_use]
     pub fn tasks(&self) -> Vec<&TaskDto> {
+        self.tasks_matching(&self.query())
+    }
+
+    fn tasks_matching(&self, q: &str) -> Vec<&TaskDto> {
         let Some(id) = self.selected.as_deref() else {
             return Vec::new();
         };
-        let mut tasks: Vec<&TaskDto> = self.tasks.iter().filter(|t| t.project_id == id).collect();
-        tasks.sort_by(|a, b| {
-            priority_rank(&a.priority)
-                .cmp(&priority_rank(&b.priority))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
-        tasks
+        self.tasks
+            .iter()
+            .filter(|t| t.project_id == id && matches(q, &[&t.name, &t.branch, &t.status]))
+            .collect()
     }
 
-    /// The selected project's reviews: drafted (waiting on the user) first,
-    /// then running, queued, and the finished ones, newest first within each.
+    /// The selected project's reviews matching the search: drafted (waiting on
+    /// the user) first, then running, queued, and the finished ones, newest
+    /// first within each.
     #[must_use]
     pub fn reviews(&self) -> Vec<&ReviewDto> {
+        self.reviews_matching(&self.query())
+    }
+
+    fn reviews_matching(&self, q: &str) -> Vec<&ReviewDto> {
         let Some(repo) = self.selected().map(|p| p.repo.as_str()) else {
             return Vec::new();
         };
-        let mut reviews: Vec<&ReviewDto> = self.reviews.iter().filter(|r| r.repo == repo).collect();
-        reviews.sort_by(|a, b| {
-            review_rank(&a.state)
-                .cmp(&review_rank(&b.state))
-                .then_with(|| b.queued_at.cmp(&a.queued_at))
-        });
-        reviews
+        self.reviews
+            .iter()
+            .filter(|r| r.repo == repo)
+            .filter(|r| matches(q, &[&r.title, &r.author, &r.state, &r.number.to_string()]))
+            .collect()
     }
 
-    /// Builds: running, then queued, then finished, newest first within each.
+    /// Builds matching the search: running, then queued, then finished, newest
+    /// first within each.
     #[must_use]
     pub fn builds(&self) -> Vec<&BuildDto> {
-        let mut builds: Vec<&BuildDto> = self.builds.iter().collect();
-        builds.sort_by(|a, b| {
-            build_rank(&a.state)
-                .cmp(&build_rank(&b.state))
-                .then_with(|| b.queued_at.cmp(&a.queued_at))
-        });
-        builds
+        let q = self.query();
+        self.builds
+            .iter()
+            .filter(|b| matches(&q, &[&b.command, &b.state, &b.ran_on]))
+            .collect()
     }
 
-    /// Open milestones, earliest due first (no due date last).
+    /// Open milestones matching the search, earliest due first (no due date last).
     #[must_use]
     pub fn milestones(&self) -> Vec<&MilestoneDto> {
-        let mut ms: Vec<&MilestoneDto> = self
-            .milestones
+        let q = self.query();
+        self.milestones
             .iter()
-            .filter(|m| m.state == vett_api::MilestoneStateDto::Open)
-            .collect();
-        ms.sort_by(|a, b| match (&a.due_on, &b.due_on) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.title.cmp(&b.title),
-        });
-        ms
+            .filter(|m| m.state == vett_api::MilestoneStateDto::Open && matches(&q, &[&m.title]))
+            .collect()
     }
 
-    /// Worktrees: ones with agents first, then dirty, then suggested for removal.
+    /// Worktrees matching the search: ones with agents first, then dirty, then
+    /// suggested for removal.
     #[must_use]
     pub fn worktrees(&self) -> Vec<&WorktreeRowDto> {
-        let mut rows: Vec<&WorktreeRowDto> = self.worktrees.iter().collect();
-        let rank = |w: &WorktreeRowDto| {
-            let busy = w.agents.as_ref().is_some_and(|a| !a.is_empty());
-            (
-                !busy,
-                w.dirty != Some(true),
-                w.suggestion.is_some(),
-                w.path.clone(),
-            )
-        };
-        rows.sort_by_key(|w| rank(w));
-        rows
+        let q = self.query();
+        self.worktrees
+            .iter()
+            .filter(|w| matches(&q, &[&w.path, w.branch.as_deref().unwrap_or(""), &w.kind]))
+            .collect()
     }
 
     #[must_use]
@@ -340,8 +476,9 @@ impl Dashboard {
 
     #[must_use]
     pub fn summary(&self) -> Summary {
-        let prs = self.prs();
-        let reviews = self.reviews();
+        // Counts ignore the search box.
+        let prs = self.prs_matching("");
+        let reviews = self.reviews_matching("");
         Summary {
             drafted_reviews: reviews.iter().filter(|r| r.state == "drafted").count(),
             running_reviews: reviews
@@ -357,7 +494,7 @@ impl Dashboard {
                 .count(),
             failed_builds: self.builds.iter().filter(|b| b.state == "failed").count(),
             active_tasks: self
-                .tasks()
+                .tasks_matching("")
                 .iter()
                 .filter(|t| matches!(t.status.as_str(), "claimed" | "in_progress" | "in_review"))
                 .count(),
@@ -403,24 +540,45 @@ impl Dashboard {
             Msg::Show(view) => {
                 self.view = view;
                 self.stack.clear();
+                self.search.clear();
+                self.log = None;
                 Vec::new()
             }
-            Msg::Open(screen) => {
-                if self.stack.last() != Some(&screen) {
-                    self.stack.push(screen);
-                }
+            msg @ (Msg::Open(_) | Msg::Back) => self.navigate(msg),
+            Msg::Search(query) => {
+                self.search = query;
                 Vec::new()
             }
-            Msg::Back => {
-                if self.stack.pop().is_some() {
-                    Vec::new()
-                } else if self.view != View::Dashboard {
-                    self.view = View::Dashboard;
-                    Vec::new()
+            Msg::Ask(action) => {
+                self.confirm = Some(action);
+                Vec::new()
+            }
+            Msg::Confirm(yes) => match self.confirm.take() {
+                Some(action) if yes => vec![Effect::Act(action)],
+                _ => Vec::new(),
+            },
+            Msg::Done(result) => {
+                let ok = result.is_ok();
+                self.toast = Some(match result {
+                    Ok(text) => Toast { text, ok: true },
+                    Err(text) => Toast { text, ok: false },
+                });
+                if ok {
+                    self.update(Msg::Refresh)
                 } else {
-                    vec![Effect::Exit]
+                    Vec::new()
                 }
             }
+            Msg::DismissToast => {
+                self.toast = None;
+                Vec::new()
+            }
+            Msg::LogChunk {
+                id,
+                data,
+                next_offset,
+                finished,
+            } => self.log_chunk(id, &data, next_offset, finished),
             Msg::Refresh => match self.connection {
                 Connection::Connected => {
                     let mut fx = vec![Effect::Fetch(Resource::Status)];
@@ -431,6 +589,81 @@ impl Dashboard {
                 Connection::Offline(_) => vec![Effect::Reconnect { delay_ms: 0 }],
                 Connection::Connecting => Vec::new(),
             },
+        }
+    }
+
+    fn navigate(&mut self, msg: Msg) -> Vec<Effect> {
+        match msg {
+            Msg::Open(screen) => {
+                if self.stack.last() == Some(&screen) {
+                    return Vec::new();
+                }
+                let fx = match &screen {
+                    Screen::BuildLog { id } => {
+                        self.log = Some(BuildLog {
+                            id: id.clone(),
+                            ..BuildLog::default()
+                        });
+                        vec![Effect::FetchBuildLog {
+                            id: id.clone(),
+                            offset: 0,
+                            delay_ms: 0,
+                        }]
+                    }
+                    _ => Vec::new(),
+                };
+                self.stack.push(screen);
+                fx
+            }
+            Msg::Back if self.confirm.is_some() => {
+                self.confirm = None;
+                Vec::new()
+            }
+            Msg::Back => {
+                if let Some(Screen::BuildLog { .. }) = self.stack.last() {
+                    self.log = None;
+                }
+                if self.stack.pop().is_some() {
+                    Vec::new()
+                } else if self.view != View::Dashboard {
+                    self.view = View::Dashboard;
+                    Vec::new()
+                } else {
+                    vec![Effect::Exit]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn log_chunk(
+        &mut self,
+        id: String,
+        data: &str,
+        next_offset: u64,
+        finished: bool,
+    ) -> Vec<Effect> {
+        let Some(log) = self.log.as_mut().filter(|l| l.id == id) else {
+            return Vec::new(); // closed meanwhile
+        };
+        log.text.push_str(data);
+        if log.text.len() > LOG_KEEP_BYTES {
+            let mut cut = log.text.len() - LOG_KEEP_BYTES;
+            while !log.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            log.text.drain(..cut);
+        }
+        log.next_offset = next_offset;
+        log.finished = finished;
+        if finished {
+            Vec::new()
+        } else {
+            vec![Effect::FetchBuildLog {
+                id,
+                offset: next_offset,
+                delay_ms: LOG_POLL_MS,
+            }]
         }
     }
 
@@ -448,12 +681,60 @@ impl Dashboard {
                 }
                 return self.fetch_project();
             }
-            Loaded::Tasks(v) => self.tasks = v,
-            Loaded::Prs(v) => self.prs = v,
-            Loaded::Reviews(v) => self.reviews = v,
-            Loaded::Builds(v) => self.builds = v,
-            Loaded::Milestones(v) => self.milestones = v,
-            Loaded::Worktrees(v) => self.worktrees = v,
+            // Sorted once here, so the views only filter each frame.
+            Loaded::Tasks(mut v) => {
+                v.sort_by(|a, b| {
+                    priority_rank(&a.priority)
+                        .cmp(&priority_rank(&b.priority))
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                self.tasks = v;
+            }
+            Loaded::Prs(mut v) => {
+                v.sort_by(|a, b| {
+                    badges::pr_attention(a)
+                        .cmp(&badges::pr_attention(b))
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                self.prs = v;
+            }
+            Loaded::Reviews(mut v) => {
+                v.sort_by(|a, b| {
+                    review_rank(&a.state)
+                        .cmp(&review_rank(&b.state))
+                        .then_with(|| b.queued_at.cmp(&a.queued_at))
+                });
+                self.reviews = v;
+            }
+            Loaded::Builds(mut v) => {
+                v.sort_by(|a, b| {
+                    build_rank(&a.state)
+                        .cmp(&build_rank(&b.state))
+                        .then_with(|| b.queued_at.cmp(&a.queued_at))
+                });
+                self.builds = v;
+            }
+            Loaded::Milestones(mut v) => {
+                v.sort_by(|a, b| match (&a.due_on, &b.due_on) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.title.cmp(&b.title),
+                });
+                self.milestones = v;
+            }
+            Loaded::Worktrees(mut v) => {
+                v.sort_by_cached_key(|w| {
+                    let busy = w.agents.as_ref().is_some_and(|a| !a.is_empty());
+                    (
+                        !busy,
+                        w.dirty != Some(true),
+                        w.suggestion.is_some(),
+                        w.path.clone(),
+                    )
+                });
+                self.worktrees = v;
+            }
             Loaded::Settings(s) => self.settings = Some(*s),
         }
         Vec::new()

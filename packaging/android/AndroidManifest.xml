@@ -7,7 +7,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <!-- Reaching the daemon over the local network (plan: remote listener). -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="vett" android:hasCode="false" android:extractNativeLibs="false">
+    <application android:label="vett" android:hasCode="false" android:extractNativeLibs="true">
         <activity android:name="android.app.NativeActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"

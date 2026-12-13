@@ -3,28 +3,35 @@
 use eframe::egui::{self, RichText};
 use vett_api::{BuildDto, MilestoneDto, PullRequestDto, ReviewDto, TaskDto, WorktreeRowDto};
 use vett_mobile::badges::{self, Badge, Tone};
-use vett_mobile::{Dashboard, Msg, Screen, View};
+use vett_mobile::{Action, Dashboard, Msg, Screen, View};
 
 use crate::icons;
 use crate::theme;
 use crate::widgets::{
-    self, card, chip, empty, field, icon_badge, panel, pill, pills, section, status_card, title,
+    self, Kind, button_row, card, chip, empty, field, icon_badge, panel, pill, pills, section,
+    status_card, title,
 };
 
 pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     match d.screen().cloned() {
-        Some(Screen::Task { id }) => detail(ui, d.task(&id), task_detail),
+        Some(Screen::Task { id }) => detail(ui, d.task(&id), |ui, t| task_detail(ui, t, msgs)),
         Some(Screen::Pr { repo, number }) => detail(ui, d.pr(&repo, number), pr_detail),
-        Some(Screen::Review { id }) => detail(ui, d.review(&id), review_detail),
-        Some(Screen::Build { id }) => detail(ui, d.build(&id), build_detail),
+        Some(Screen::Review { id }) => {
+            detail(ui, d.review(&id), |ui, r| review_detail(ui, r, msgs));
+        }
+        Some(Screen::Build { id }) => detail(ui, d.build(&id), |ui, b| build_detail(ui, b, msgs)),
         Some(Screen::Milestone { repo, number }) => {
             detail(ui, d.milestone(&repo, number), milestone_detail);
         }
+        Some(Screen::BuildLog { id }) => build_log(ui, d, &id),
         None => {
             ui.add_space(4.0);
             if d.view() != View::Dashboard {
                 ui.heading(d.view().title());
                 ui.add_space(8.0);
+                if let Some(query) = widgets::search(ui, d.search()) {
+                    msgs.push(Msg::Search(query));
+                }
             }
             match d.view() {
                 View::Dashboard => dashboard(ui, d, msgs),
@@ -41,7 +48,7 @@ pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     }
 }
 
-fn detail<T>(ui: &mut egui::Ui, item: Option<&T>, body: fn(&mut egui::Ui, &T)) {
+fn detail<T>(ui: &mut egui::Ui, item: Option<&T>, body: impl FnOnce(&mut egui::Ui, &T)) {
     match item {
         Some(item) => body(ui, item),
         None => empty(ui, icons::EMPTY, "This is gone."),
@@ -311,7 +318,7 @@ fn verdict(v: &str) -> Badge {
     }
 }
 
-fn review_detail(ui: &mut egui::Ui, r: &ReviewDto) {
+fn review_detail(ui: &mut egui::Ui, r: &ReviewDto, msgs: &mut Vec<Msg>) {
     hero_title(
         ui,
         icons::REVIEWS,
@@ -327,6 +334,7 @@ fn review_detail(ui: &mut egui::Ui, r: &ReviewDto) {
     if let Some(reason) = &r.reason {
         notice(ui, theme::BAD, icons::WARN, reason);
     }
+    review_actions(ui, r, msgs);
     if let Some(draft) = &r.draft {
         section(ui, "Draft");
         let v = verdict(&draft.verdict);
@@ -366,6 +374,41 @@ fn review_detail(ui: &mut egui::Ui, r: &ReviewDto) {
         }
     });
     github_link(ui, &r.url);
+}
+
+fn review_actions(ui: &mut egui::Ui, r: &ReviewDto, msgs: &mut Vec<Msg>) {
+    let id = r.id.clone();
+    match (r.state.as_str(), &r.draft) {
+        ("drafted", Some(draft)) => {
+            let tapped = button_row(
+                ui,
+                &[
+                    (icons::ph::PAPER_PLANE_TILT, "Post", Kind::Primary),
+                    (icons::ph::TRASH, "Discard", Kind::Danger),
+                ],
+            );
+            match tapped {
+                Some(0) => msgs.push(Msg::Ask(Action::PostReview {
+                    id,
+                    shown: draft.clone(),
+                })),
+                Some(_) => msgs.push(Msg::Ask(Action::CancelReview { id })),
+                None => {}
+            }
+        }
+        ("queued" | "running", _) => {
+            if button_row(
+                ui,
+                &[(icons::ph::STOP_CIRCLE, "Cancel review", Kind::Danger)],
+            )
+            .is_some()
+            {
+                msgs.push(Msg::Ask(Action::CancelReview { id }));
+            }
+        }
+        _ => return,
+    }
+    ui.add_space(6.0);
 }
 
 fn severity(s: &str) -> Badge {
@@ -528,7 +571,7 @@ fn builds(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     }
 }
 
-fn build_detail(ui: &mut egui::Ui, b: &BuildDto) {
+fn build_detail(ui: &mut egui::Ui, b: &BuildDto, msgs: &mut Vec<Msg>) {
     hero_title(ui, icons::BUILDS, &b.command, |ui| {
         pill(ui, &badges::build_state(&b.state));
         chip(ui, icons::COMMIT, &b.short_id);
@@ -538,6 +581,18 @@ fn build_detail(ui: &mut egui::Ui, b: &BuildDto) {
     }
     if let Some(r) = &b.reason {
         notice(ui, theme::BAD, icons::WARN, r);
+    }
+    let running = matches!(b.state.as_str(), "queued" | "running");
+    let second = if running {
+        (icons::ph::STOP_CIRCLE, "Cancel", Kind::Danger)
+    } else {
+        (icons::REFRESH, "Run again", Kind::Plain)
+    };
+    match button_row(ui, &[(icons::ph::SCROLL, "Log", Kind::Primary), second]) {
+        Some(0) => msgs.push(Msg::Open(Screen::BuildLog { id: b.id.clone() })),
+        Some(_) if running => msgs.push(Msg::Ask(Action::CancelBuild { id: b.id.clone() })),
+        Some(_) => msgs.push(Msg::Ask(Action::RerunBuild { id: b.id.clone() })),
+        None => {}
     }
     section(ui, "Run");
     panel(ui, |ui| {
@@ -592,12 +647,31 @@ fn priority(p: &str) -> Badge {
     }
 }
 
-fn task_detail(ui: &mut egui::Ui, t: &TaskDto) {
+fn task_detail(ui: &mut egui::Ui, t: &TaskDto, msgs: &mut Vec<Msg>) {
     hero_title(ui, icons::TASKS, &t.name, |ui| {
         pill(ui, &badges::task_status(&t.status));
         pill(ui, &priority(&t.priority));
         chip(ui, "", &t.kind);
     });
+    section(ui, "Priority");
+    segmented(ui, &vett_api::PRIORITIES, &t.priority, |p| {
+        msgs.push(Msg::Ask(Action::SetTaskPriority {
+            id: t.id.clone(),
+            priority: p.to_string(),
+        }));
+    });
+    section(ui, "Status");
+    segmented(
+        ui,
+        &["in_progress", "in_review", "done", "blocked"],
+        &t.status,
+        |st| {
+            msgs.push(Msg::Ask(Action::SetTaskStatus {
+                id: t.id.clone(),
+                status: st.to_string(),
+            }));
+        },
+    );
     section(ui, "Details");
     panel(ui, |ui| {
         pills(ui, |ui| {
@@ -788,8 +862,11 @@ fn settings(ui: &mut egui::Ui, d: &Dashboard) {
     let Some(s) = d.settings() else {
         return empty(ui, icons::SETTINGS, "Settings not loaded.");
     };
+    let q = d.search().trim().to_lowercase();
     let mut section_name = "";
-    for setting in &s.settings {
+    for setting in s.settings.iter().filter(|st| {
+        q.is_empty() || st.key.contains(&q) || st.description.to_lowercase().contains(&q)
+    }) {
         if setting.section != section_name {
             section_name = &setting.section;
             section(ui, section_name);
@@ -821,6 +898,84 @@ fn settings(ui: &mut egui::Ui, d: &Dashboard) {
                 .wrap(),
             );
         });
+    }
+}
+
+/// A row of choices with the current one highlighted; `pick` gets a new one.
+fn segmented(ui: &mut egui::Ui, choices: &[&str], current: &str, mut pick: impl FnMut(&str)) {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::STROKE))
+        .corner_radius(egui::CornerRadius::same(255))
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            ui.columns(choices.len(), |cols| {
+                for (col, choice) in cols.iter_mut().zip(choices) {
+                    let on = *choice == current;
+                    let (fill, color) = if on {
+                        (theme::ACCENT, theme::BG)
+                    } else {
+                        (egui::Color32::TRANSPARENT, theme::WEAK)
+                    };
+                    col.vertical_centered_justified(|ui| {
+                        let text = RichText::new(choice.replace('_', " "))
+                            .small()
+                            .strong()
+                            .color(color);
+                        let tapped = ui
+                            .add(
+                                egui::Button::new(text)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(255))
+                                    .min_size(egui::vec2(0.0, 36.0)),
+                            )
+                            .clicked();
+                        if tapped && !on {
+                            pick(choice);
+                        }
+                    });
+                }
+            });
+        });
+    ui.add_space(4.0);
+}
+
+// --- Build log ---
+
+fn build_log(ui: &mut egui::Ui, d: &Dashboard, id: &str) {
+    let command = d.build(id).map_or("build", |b| b.command.as_str());
+    hero_title(ui, icons::ph::SCROLL, command, |ui| match d.log() {
+        Some(log) if log.finished => chip(ui, icons::OK, "finished"),
+        _ => pill(
+            ui,
+            &Badge {
+                text: "following".into(),
+                tone: Tone::Waiting,
+            },
+        ),
+    });
+    let text = d.log().map_or("", |l| l.text.as_str());
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(0x08, 0x0b, 0x10))
+        .stroke(egui::Stroke::new(1.0, theme::STROKE))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if text.is_empty() {
+                ui.label(
+                    RichText::new("waiting for output…")
+                        .monospace()
+                        .color(theme::WEAK),
+                );
+            } else {
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).wrap());
+            }
+        });
+    // Follow the end while it grows.
+    if d.log().is_some_and(|l| !l.finished) {
+        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
     }
 }
 

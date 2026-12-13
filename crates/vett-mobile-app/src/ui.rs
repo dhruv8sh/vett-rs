@@ -2,7 +2,7 @@
 //! [`Msg`]; effects go to the backend.
 
 use eframe::egui::{self, Align, Layout, RichText};
-use vett_mobile::{Connection, Dashboard, Effect, Msg, View};
+use vett_mobile::{Action, Connection, Dashboard, Effect, Msg, View};
 
 use crate::backend::Backend;
 use crate::{icons, theme, views, widgets};
@@ -34,6 +34,10 @@ pub struct MobileApp {
     dashboard: Dashboard,
     backend: Backend,
     sheet: Sheet,
+    /// How far the list is pulled down past its top (pull to refresh).
+    pull: f32,
+    /// When the current toast appeared (seconds, egui time).
+    toast_at: Option<f64>,
 }
 
 impl MobileApp {
@@ -42,6 +46,8 @@ impl MobileApp {
             dashboard: Dashboard::default(),
             backend,
             sheet: Sheet::None,
+            pull: 0.0,
+            toast_at: None,
         };
         if matches!(app.backend, Backend::Demo) {
             app.send(Msg::Connected, None);
@@ -72,7 +78,7 @@ impl eframe::App for MobileApp {
         // winit maps Android's back button to BrowserBack; Escape is the desktop preview's.
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
         {
-            if self.sheet == Sheet::None {
+            if self.sheet == Sheet::None || self.dashboard.confirm().is_some() {
                 msgs.push(Msg::Back);
             } else {
                 self.sheet = Sheet::None;
@@ -120,14 +126,27 @@ impl eframe::App for MobileApp {
                 // The screen's width, fixed: content wider than it must wrap,
                 // not widen the scroll area (it only scrolls vertically).
                 let width = ui.available_width();
-                egui::ScrollArea::vertical()
+                let out = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(width);
+                        if self.pull > 0.0 {
+                            pull_indicator(ui, self.pull);
+                        }
                         views::show(ui, &self.dashboard, &mut msgs);
                     });
+                self.track_pull(
+                    &ctx,
+                    out.state.clamped_offset().y,
+                    out.inner_rect,
+                    &mut msgs,
+                );
             });
 
+        self.toast(&ctx, &mut msgs);
+        if let Some(action) = self.dashboard.confirm().cloned() {
+            confirm_sheet(&ctx, &action, &mut msgs);
+        }
         match self.sheet {
             Sheet::None => {}
             Sheet::More => self.more_sheet(&ctx, &mut msgs),
@@ -141,6 +160,91 @@ impl eframe::App for MobileApp {
 }
 
 impl MobileApp {
+    /// Pull to refresh: a downward drag while the list is at its top.
+    fn track_pull(
+        &mut self,
+        ctx: &egui::Context,
+        offset: f32,
+        area: egui::Rect,
+        msgs: &mut Vec<Msg>,
+    ) {
+        let (down, delta, released, over) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.delta().y,
+                i.pointer.primary_released(),
+                i.pointer.press_origin().is_some_and(|p| area.contains(p)),
+            )
+        });
+        if down && over && offset <= 0.5 {
+            self.pull = (self.pull + delta).clamp(0.0, PULL_MAX);
+        }
+        if released || !down {
+            if self.pull >= PULL_TRIGGER {
+                msgs.push(Msg::Refresh);
+            }
+            self.pull = 0.0;
+        }
+    }
+
+    /// Shows the toast at the bottom; it goes away after a few seconds or a tap.
+    fn toast(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        let Some(toast) = self.dashboard.toast().cloned() else {
+            self.toast_at = None;
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let since = *self.toast_at.get_or_insert(now);
+        if now - since > TOAST_SECS {
+            msgs.push(Msg::DismissToast);
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let lift = if self.dashboard.screen().is_some() {
+            24.0
+        } else {
+            96.0
+        };
+        let (color, icon) = if toast.ok {
+            (theme::GOOD, icons::OK)
+        } else {
+            (theme::BAD, icons::BAD)
+        };
+        let tapped = egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::SURFACE_HI)
+                    .stroke(egui::Stroke::new(1.0, theme::tint(color, 120)))
+                    .corner_radius(egui::CornerRadius::same(255))
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(120),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(ctx.content_rect().width() - 48.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon).size(18.0).color(color));
+                            ui.add(
+                                egui::Label::new(RichText::new(&toast.text).color(theme::TEXT))
+                                    .wrap(),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .clicked()
+            })
+            .inner;
+        if tapped {
+            msgs.push(Msg::DismissToast);
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
         let d = &self.dashboard;
         ui.horizontal(|ui| {
@@ -319,6 +423,78 @@ fn nav_button(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
         .response
         .interact(egui::Sense::click());
     response.clicked()
+}
+
+const PULL_TRIGGER: f32 = 90.0;
+const PULL_MAX: f32 = 140.0;
+const TOAST_SECS: f64 = 3.5;
+
+fn pull_indicator(ui: &mut egui::Ui, pull: f32) {
+    let ready = pull >= PULL_TRIGGER;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), pull * 0.5),
+        egui::Sense::hover(),
+    );
+    let color = if ready { theme::ACCENT } else { theme::WEAK };
+    let label = if ready {
+        "Release to refresh"
+    } else {
+        "Pull to refresh"
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{}  {label}", icons::REFRESH),
+        egui::FontId::proportional(14.0),
+        color,
+    );
+}
+
+/// Asks before an action runs.
+fn confirm_sheet(ctx: &egui::Context, action: &Action, msgs: &mut Vec<Msg>) {
+    let result = sheet(ctx, "confirm", |ui| {
+        ui.vertical_centered(|ui| {
+            let color = if action.destructive() {
+                theme::BAD
+            } else {
+                theme::ACCENT
+            };
+            widgets::icon_badge(
+                ui,
+                if action.destructive() {
+                    icons::WARN
+                } else {
+                    icons::ph::QUESTION
+                },
+                color,
+                56.0,
+            );
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(RichText::new(action.question()).size(19.0).strong()).wrap());
+        });
+        ui.add_space(16.0);
+        let yes = if action.destructive() {
+            widgets::Kind::Danger
+        } else {
+            widgets::Kind::Primary
+        };
+        match widgets::button_row(
+            ui,
+            &[
+                ("", "Not now", widgets::Kind::Plain),
+                (icons::OK, "Yes", yes),
+            ],
+        ) {
+            Some(1) => Some(true),
+            Some(_) => Some(false),
+            None => None,
+        }
+    });
+    match result {
+        SheetResult::Picked(yes) => msgs.push(Msg::Confirm(yes)),
+        SheetResult::Dismissed => msgs.push(Msg::Confirm(false)),
+        SheetResult::Open => {}
+    }
 }
 
 enum SheetResult<T> {

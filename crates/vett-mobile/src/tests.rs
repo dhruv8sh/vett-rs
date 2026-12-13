@@ -271,3 +271,128 @@ fn offline_keeps_the_last_data() {
     assert_eq!(d.connection(), &Connection::Offline("timed out".into()));
     assert_eq!(d.projects().len(), 1);
 }
+
+#[test]
+fn search_filters_lists_but_not_the_dashboard_counts() {
+    let mut d = Dashboard::default();
+    loaded_projects(&mut d, &["a"]);
+    d.update(Msg::Loaded(Loaded::Tasks(vec![
+        task("Android client", "a", "normal", "1"),
+        task("Pairing", "a", "normal", "2"),
+    ])));
+    d.update(Msg::Search("ANDROID".into()));
+    let names: Vec<&str> = d.tasks().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Android client"]);
+    assert_eq!(d.summary().active_tasks, 2);
+    d.update(Msg::Show(View::Prs));
+    assert_eq!(d.search(), "", "changing view clears the search");
+}
+
+#[test]
+fn an_action_runs_only_when_confirmed() {
+    let mut d = Dashboard::default();
+    let cancel = Action::CancelBuild { id: "b".into() };
+    assert_eq!(d.update(Msg::Ask(cancel.clone())), []);
+    assert_eq!(d.confirm(), Some(&cancel));
+    assert_eq!(d.update(Msg::Confirm(false)), []);
+    assert_eq!(d.confirm(), None);
+    d.update(Msg::Ask(cancel.clone()));
+    assert_eq!(d.update(Msg::Confirm(true)), [Effect::Act(cancel)]);
+}
+
+#[test]
+fn back_closes_the_confirmation_first() {
+    let mut d = Dashboard::default();
+    d.update(Msg::Open(Screen::Build { id: "b".into() }));
+    d.update(Msg::Ask(Action::RerunBuild { id: "b".into() }));
+    d.update(Msg::Back);
+    assert_eq!(d.confirm(), None);
+    assert_eq!(d.screen(), Some(&Screen::Build { id: "b".into() }));
+}
+
+#[test]
+fn a_done_action_toasts_and_refreshes_a_failed_one_only_toasts() {
+    let mut d = Dashboard::default();
+    loaded_projects(&mut d, &["a"]);
+    d.update(Msg::Connected);
+    assert_ne!(d.update(Msg::Done(Ok("posted".into()))), []);
+    assert_eq!(
+        d.toast(),
+        Some(&Toast {
+            text: "posted".into(),
+            ok: true
+        })
+    );
+    assert_eq!(d.update(Msg::Done(Err("conflict".into()))), []);
+    assert!(!d.toast().unwrap().ok);
+    d.update(Msg::DismissToast);
+    assert_eq!(d.toast(), None);
+}
+
+#[test]
+fn a_build_log_is_followed_until_finished() {
+    let mut d = Dashboard::default();
+    let fx = d.update(Msg::Open(Screen::BuildLog { id: "b".into() }));
+    assert_eq!(
+        fx,
+        [Effect::FetchBuildLog {
+            id: "b".into(),
+            offset: 0,
+            delay_ms: 0
+        }]
+    );
+    let fx = d.update(Msg::LogChunk {
+        id: "b".into(),
+        data: "one\n".into(),
+        next_offset: 4,
+        finished: false,
+    });
+    assert_eq!(
+        fx,
+        [Effect::FetchBuildLog {
+            id: "b".into(),
+            offset: 4,
+            delay_ms: LOG_POLL_MS
+        }]
+    );
+    let fx = d.update(Msg::LogChunk {
+        id: "b".into(),
+        data: "two\n".into(),
+        next_offset: 8,
+        finished: true,
+    });
+    assert_eq!(fx, []);
+    assert_eq!(d.log().unwrap().text, "one\ntwo\n");
+    d.update(Msg::Back);
+    assert_eq!(d.log(), None);
+    // A chunk arriving after the log closed is dropped and stops the polling.
+    let fx = d.update(Msg::LogChunk {
+        id: "b".into(),
+        data: "x".into(),
+        next_offset: 9,
+        finished: false,
+    });
+    assert_eq!(fx, []);
+}
+
+#[test]
+fn a_long_log_keeps_its_end() {
+    let mut d = Dashboard::default();
+    d.update(Msg::Open(Screen::BuildLog { id: "b".into() }));
+    let big = "é".repeat(LOG_KEEP_BYTES); // 2 bytes each: forces a cut
+    d.update(Msg::LogChunk {
+        id: "b".into(),
+        data: big,
+        next_offset: 1,
+        finished: false,
+    });
+    d.update(Msg::LogChunk {
+        id: "b".into(),
+        data: "END".into(),
+        next_offset: 2,
+        finished: true,
+    });
+    let text = &d.log().unwrap().text;
+    assert!(text.len() <= LOG_KEEP_BYTES + 1);
+    assert!(text.ends_with("END"));
+}

@@ -199,6 +199,99 @@ pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().circle_filled(rect.center(), 4.5, color);
 }
 
+/// How a button looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The main action: accent fill.
+    Primary,
+    /// A plain action.
+    Plain,
+    /// Cannot be undone: red.
+    Danger,
+}
+
+/// A rounded button at least [`theme::TOUCH`] tall; true when tapped.
+pub fn button(ui: &mut egui::Ui, icon: &str, label: &str, kind: Kind) -> bool {
+    let (fill, text) = match kind {
+        Kind::Primary => (theme::ACCENT, theme::BG),
+        Kind::Plain => (theme::SURFACE_HI, theme::TEXT),
+        Kind::Danger => (theme::tint(theme::BAD, 46), theme::BAD),
+    };
+    let label = RichText::new(format!("{icon}  {label}"))
+        .size(16.0)
+        .strong()
+        .color(text);
+    ui.add(
+        egui::Button::new(label)
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(255))
+            .min_size(egui::vec2(0.0, theme::TOUCH)),
+    )
+    .clicked()
+}
+
+/// A row of buttons sharing the width equally.
+pub fn button_row(ui: &mut egui::Ui, buttons: &[(&str, &str, Kind)]) -> Option<usize> {
+    let mut tapped = None;
+    ui.columns(buttons.len().max(1), |cols| {
+        for (i, (col, (icon, label, kind))) in cols.iter_mut().zip(buttons).enumerate() {
+            col.vertical_centered_justified(|ui| {
+                if button(ui, icon, label, *kind) {
+                    tapped = Some(i);
+                }
+            });
+        }
+    });
+    tapped
+}
+
+/// A rounded search field; returns the new text when it changed.
+pub fn search(ui: &mut egui::Ui, current: &str) -> Option<String> {
+    let mut text = current.to_string();
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::STROKE))
+        .corner_radius(egui::CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icons::ph::MAGNIFYING_GLASS)
+                        .size(18.0)
+                        .color(theme::WEAK),
+                );
+                let clear_w = if text.is_empty() { 0.0 } else { 28.0 };
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("Search")
+                            .frame(egui::Frame::NONE)
+                            .desired_width(ui.available_width() - clear_w),
+                    )
+                    .changed();
+                if !text.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(icons::ph::X_CIRCLE)
+                                    .size(18.0)
+                                    .color(theme::WEAK),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                {
+                    text.clear();
+                    changed = true;
+                }
+            });
+        });
+    ui.add_space(theme::GAP);
+    changed.then_some(text)
+}
+
 /// The last `n` path components, for long paths on narrow screens.
 pub fn path_tail(path: &str, n: usize) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();

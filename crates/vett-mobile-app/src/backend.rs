@@ -10,11 +10,12 @@ use std::sync::mpsc;
 use eframe::egui;
 use futures::StreamExt;
 use vett_api::{
-    BuildDto, BuildListParams, ForgeMetaParams, ListParams, ProjectDto, ReviewListParams,
-    ScopeParams, StatusDto, TaskDto, TaskQuery, routes,
+    BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, ForgeMetaParams,
+    ListParams, ProjectDto, ReviewListParams, ScopeParams, SetPriorityReq, SetTaskStatusReq,
+    StatusDto, TaskDto, TaskQuery, routes,
 };
 use vett_client::{Client, Since};
-use vett_mobile::{Effect, Loaded, Msg, Resource};
+use vett_mobile::{Action, Effect, Loaded, Msg, Resource};
 
 use crate::demo;
 
@@ -30,6 +31,11 @@ impl Backend {
         match self {
             Self::Demo => match effect {
                 Effect::Fetch(resource) => Some(Msg::Loaded(demo::load(&resource))),
+                Effect::Act(action) => Some(Msg::Done(Ok(format!(
+                    "{} (demo: nothing changed)",
+                    done_text(&action)
+                )))),
+                Effect::FetchBuildLog { id, offset, .. } => Some(demo::log_chunk(&id, offset)),
                 Effect::Reconnect { .. } => Some(Msg::Connected),
                 Effect::Exit => None,
             },
@@ -125,22 +131,97 @@ impl Daemon {
             return self.watch(delay_ms);
         }
         let (c, tx, wake) = self.parts();
-        let Effect::Fetch(resource) = effect else {
-            return;
-        };
         self.rt.spawn(async move {
-            let reply = fetch(&c, resource).await.map(Msg::Loaded);
-            send(
-                &tx,
-                &wake,
-                reply.unwrap_or_else(|e| Msg::Disconnected(e.to_string())),
-            );
+            let reply = match effect {
+                Effect::Fetch(resource) => fetch(&c, resource)
+                    .await
+                    .map_or_else(|e| Msg::Disconnected(e.to_string()), Msg::Loaded),
+                // A refused action is not a lost connection: report it, stay connected.
+                Effect::Act(action) => Msg::Done(
+                    act(&c, &action)
+                        .await
+                        .map(|()| done_text(&action))
+                        .map_err(|e| e.body().message),
+                ),
+                Effect::FetchBuildLog {
+                    id,
+                    offset,
+                    delay_ms,
+                } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    let params = BuildLogParams { offset, max: None };
+                    match c
+                        .get_query::<_, BuildLogDto>(&routes::build_log(&id), &params)
+                        .await
+                    {
+                        Ok(chunk) => Msg::LogChunk {
+                            id,
+                            data: chunk.data,
+                            next_offset: chunk.next_offset,
+                            finished: chunk.finished,
+                        },
+                        Err(e) => Msg::Disconnected(e.to_string()),
+                    }
+                }
+                Effect::Reconnect { .. } | Effect::Exit => return,
+            };
+            send(&tx, &wake, reply);
         });
     }
 
     fn parts(&self) -> (Client, mpsc::Sender<Msg>, egui::Context) {
         (self.client.clone(), self.tx.clone(), self.wake.clone())
     }
+}
+
+/// What to tell the user once `action` worked.
+fn done_text(action: &Action) -> String {
+    match action {
+        Action::PostReview { .. } => "Review posted".into(),
+        Action::CancelReview { .. } => "Review cancelled".into(),
+        Action::CancelBuild { .. } => "Build cancelled".into(),
+        Action::RerunBuild { .. } => "Build queued again".into(),
+        Action::SetTaskPriority { priority, .. } => format!("Priority set to {priority}"),
+        Action::SetTaskStatus { status, .. } => format!("Marked {}", status.replace('_', " ")),
+    }
+}
+
+async fn act(c: &Client, action: &Action) -> Result<(), vett_client::ClientError> {
+    const WHY: &str = "from the vett phone app";
+    match action {
+        Action::PostReview { id, shown } => {
+            c.post_review_expecting(id, false, Some(shown)).await?;
+        }
+        Action::CancelReview { id } => {
+            c.cancel_review(id, Some(WHY)).await?;
+        }
+        Action::CancelBuild { id } => {
+            let req = CancelBuildReq {
+                reason: Some(WHY.into()),
+            };
+            c.post::<_, BuildDto>(&routes::build_cancel(id), &req)
+                .await?;
+        }
+        Action::RerunBuild { id } => {
+            let old: BuildDto = c.get(&routes::build(id)).await?;
+            let req = vett_api::SubmitBuildReq::again(&old, None);
+            c.post::<_, BuildDto>(routes::BUILDS, &req).await?;
+        }
+        Action::SetTaskPriority { id, priority } => {
+            let req = SetPriorityReq {
+                priority: priority.clone(),
+            };
+            c.put::<_, TaskDto>(&routes::task_priority(id), &req)
+                .await?;
+        }
+        Action::SetTaskStatus { id, status } => {
+            let req = SetTaskStatusReq {
+                status: status.clone(),
+            };
+            c.put::<_, TaskDto>(&routes::task_status(id), &req).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn fetch(c: &Client, resource: Resource) -> Result<Loaded, vett_client::ClientError> {

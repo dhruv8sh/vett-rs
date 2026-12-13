@@ -143,3 +143,11 @@ unsafe_code = "forbid"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# The Android client's release library: small over fast (it is mostly UI).
+[profile.mobile]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

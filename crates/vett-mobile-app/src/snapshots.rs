@@ -5,7 +5,7 @@
 
 use eframe::egui;
 use egui_kittest::Harness;
-use vett_mobile::{Msg, Screen, View};
+use vett_mobile::{Action, Msg, Screen, View};
 
 use crate::backend::Backend;
 use crate::ui::MobileApp;
@@ -47,12 +47,52 @@ fn snapshots() {
             }),
         ],
     ));
+    let task = |m: Vec<Msg>| [vec![Msg::Show(View::Tasks)], m].concat();
+    shots.push((
+        "task-detail".into(),
+        task(vec![Msg::Open(Screen::Task { id: "t1".into() })]),
+    ));
+    shots.push((
+        "build-detail".into(),
+        vec![
+            Msg::Show(View::Builds),
+            Msg::Open(Screen::Build { id: "b1".into() }),
+        ],
+    ));
+    shots.push((
+        "build-log".into(),
+        vec![
+            Msg::Show(View::Builds),
+            Msg::Open(Screen::Build { id: "b1".into() }),
+            Msg::Open(Screen::BuildLog { id: "b1".into() }),
+        ],
+    ));
+    shots.push((
+        "confirm".into(),
+        task(vec![
+            Msg::Open(Screen::Task { id: "t1".into() }),
+            Msg::Ask(Action::CancelBuild { id: "b1".into() }),
+        ]),
+    ));
+    shots.push((
+        "search".into(),
+        vec![Msg::Show(View::Prs), Msg::Search("egui".into())],
+    ));
+    shots.push((
+        "toast".into(),
+        vec![
+            Msg::Show(View::Builds),
+            Msg::Done(Ok("Build queued again".into())),
+        ],
+    ));
     for (name, msgs) in shots {
         let mut h = harness();
         for msg in msgs {
             h.state_mut().send(msg, None);
         }
-        h.run();
+        for _ in 0..4 {
+            h.run();
+        }
         let image = h.render().expect("rendered");
         let path = dir.join(format!("{name}.png"));
         image.save(&path).unwrap();

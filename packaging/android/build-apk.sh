@@ -3,14 +3,14 @@
 #
 # Needs: cargo-ndk, an Android SDK (build-tools + a platform) and NDK, keytool.
 # Usage: packaging/android/build-apk.sh [--release]
-# Output: target/android/vett-mobile[-release].apk (signed with a local debug key).
+# Output: target/android/vett-mobile-{debug,mobile}.apk (signed with a local debug key).
 set -eu
 
 profile=debug
 cargo_profile=
 if [ "${1:-}" = "--release" ]; then
-    profile=release
-    cargo_profile=--release
+    profile=mobile
+    cargo_profile="--profile mobile"
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +44,8 @@ unsigned=$out/vett-mobile-$profile.unsigned.apk
 aligned=$out/vett-mobile-$profile.aligned.apk
 apk=$out/vett-mobile-$profile.apk
 "$build_tools/aapt2" link -o "$unsigned" --manifest "$here/AndroidManifest.xml" -I "$platform/android.jar"
-(cd "$stage" && zip -q -0 -r "$unsigned" lib)
+# Compressed: the manifest lets Android extract the library at install.
+(cd "$stage" && zip -q -9 -r "$unsigned" lib)
 "$build_tools/zipalign" -f -p 4 "$unsigned" "$aligned"
 
 key=$out/debug.keystore
