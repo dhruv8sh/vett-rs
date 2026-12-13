@@ -74,14 +74,12 @@ impl SettingsService {
             None => None,
         };
         let global = self.store.settings(Scope::Global).await?;
-        let own = match scope {
-            Scope::Global => None,
-            Scope::Project(_) => Some(self.store.settings(scope).await?),
-        };
+        let (file, own) = self.project_layers(project.as_ref(), scope).await?;
         let settings = SETTINGS
             .iter()
             .map(|def| {
-                let layers = settings::layers_of(&self.config, &global, own.as_ref(), def);
+                let layers =
+                    settings::layers_of(&self.config, &global, file.as_ref(), own.as_ref(), def);
                 settings::resolve(def, &layers, own.is_some())
             })
             .collect();
@@ -96,12 +94,45 @@ impl SettingsService {
 
     async fn resolve(&self, scope: Scope, def: &'static SettingDef) -> CoreResult<Resolved> {
         let global = self.store.settings(Scope::Global).await?;
-        let own = match scope {
-            Scope::Global => None,
-            Scope::Project(_) => Some(self.store.settings(scope).await?),
+        let project = match scope.project() {
+            Some(id) => self.store.get_project(id).await?,
+            None => None,
         };
-        let layers = settings::layers_of(&self.config, &global, own.as_ref(), def);
+        let (file, own) = self.project_layers(project.as_ref(), scope).await?;
+        let layers = settings::layers_of(&self.config, &global, file.as_ref(), own.as_ref(), def);
         Ok(settings::resolve(def, &layers, own.is_some()))
+    }
+
+    /// The project layers of `scope`: its [`settings::PROJECT_FILE`] (from the project's
+    /// clone, checked like every other file read there) and its stored values. `None` for
+    /// the global scope; no file is no file layer.
+    async fn project_layers(
+        &self,
+        project: Option<&Project>,
+        scope: Scope,
+    ) -> CoreResult<(
+        Option<BTreeMap<String, Value>>,
+        Option<BTreeMap<String, Value>>,
+    )> {
+        if scope == Scope::Global {
+            return Ok((None, None));
+        }
+        let own = self.store.settings(scope).await?;
+        let Some(project) = project else {
+            return Ok((None, Some(own)));
+        };
+        let file = match self.files.read(&project.root, settings::PROJECT_FILE).await {
+            Ok(read) => Some(settings::parse_project_file(&read.content).map_err(|e| {
+                invalid(format!(
+                    "in {} of {}: {e}",
+                    settings::PROJECT_FILE,
+                    project.name
+                ))
+            })?),
+            Err(e) if e.kind == PortErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok((file, Some(own)))
     }
 
     /// Checks `value` and stores it for `key` in `scope`. Files must be readable in the

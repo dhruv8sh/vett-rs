@@ -928,6 +928,8 @@ pub struct Layers {
     /// From `config.toml`, part of the global layer.
     pub config: Option<Value>,
     pub global: Option<Value>,
+    /// From the project's [`PROJECT_FILE`], part of the project layer.
+    pub file: Option<Value>,
     pub project: Option<Value>,
 }
 
@@ -938,7 +940,8 @@ pub struct Resolved {
     /// `null` for an environment-dependent default (see [`DefaultValue::Env`]).
     pub value: Value,
     pub source: Source,
-    /// The global value came from `config.toml`, not the database.
+    /// The value came from a config file, not the database: `config.toml` for a global
+    /// value, the project's [`PROJECT_FILE`] for a project one.
     pub from_config: bool,
     /// What unsetting it in the scope asked about would leave.
     pub inherited: Value,
@@ -948,8 +951,8 @@ pub struct Resolved {
     pub cleared: Option<&'static str>,
 }
 
-/// The value of `def` in `scope`: project (only for a project scope), else global (stored,
-/// else `config.toml`), else the system default.
+/// The value of `def` in `scope`: project (only for a project scope; stored, else the project
+/// file), else global (stored, else `config.toml`), else the system default.
 pub fn resolve(def: &'static SettingDef, layers: &Layers, project_scope: bool) -> Resolved {
     let system = (def.default.value(), Source::System, false);
     let global = layers
@@ -959,7 +962,11 @@ pub fn resolve(def: &'static SettingDef, layers: &Layers, project_scope: bool) -
         .or_else(|| layers.config.clone().map(|v| (v, Source::Global, true)));
     let below = global.unwrap_or(system);
     let top = if project_scope {
-        layers.project.clone().map(|v| (v, Source::Project, false))
+        layers
+            .project
+            .clone()
+            .map(|v| (v, Source::Project, false))
+            .or_else(|| layers.file.clone().map(|v| (v, Source::Project, true)))
     } else {
         None
     };
@@ -985,6 +992,7 @@ pub fn resolve(def: &'static SettingDef, layers: &Layers, project_scope: bool) -
 pub fn layers_of(
     config: &BTreeMap<String, Value>,
     global: &BTreeMap<String, Value>,
+    file: Option<&BTreeMap<String, Value>>,
     project: Option<&BTreeMap<String, Value>>,
     def: &SettingDef,
 ) -> Layers {
@@ -993,8 +1001,70 @@ pub fn layers_of(
     Layers {
         config: valid(config),
         global: valid(global),
+        file: file.and_then(valid),
         project: project.and_then(valid),
     }
+}
+
+/// A project's neutral configuration, in its own clone (never a PR checkout): what the
+/// project wants, whichever agent runs it. Each agent adapter maps it to its own format.
+pub const PROJECT_FILE: &str = ".vett/project.toml";
+
+/// Whether the project file may set `key`: what work the project wants and who does it
+/// (context files, profiles, personas, agent, model and effort, the default launcher), never
+/// how much an agent may do (`agent.launch.permission_mode`) or machine-wide limits. A
+/// checked-out branch can change the file, so it gets no say over permissions.
+pub fn project_file_allows(key: &str) -> bool {
+    if global_only(key) {
+        return false;
+    }
+    if key.starts_with("context.") || key.starts_with("profile.") || key == "persona.review" {
+        return true;
+    }
+    if key == "agent.launch.launcher" {
+        return true;
+    }
+    key.strip_prefix("agent.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(class, field)| {
+            class.parse::<AgentClass>().is_ok() && matches!(field, "agent" | "model" | "effort")
+        })
+}
+
+/// The settings in a project file's text: nested tables name dotted keys
+/// (`[agent.review]` `model = "opus"` is `agent.review.model`). Unknown keys, keys the file
+/// may not set (see [`project_file_allows`]) and invalid values are errors.
+pub fn parse_project_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
+    fn flatten(
+        prefix: &str,
+        table: toml::Table,
+        out: &mut BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        for (name, value) in table {
+            let key = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}.{name}")
+            };
+            match value {
+                toml::Value::Table(t) => flatten(&key, t, out)?,
+                v => {
+                    let def = find(&key)?;
+                    if !project_file_allows(&key) {
+                        return Err(format!("{key} cannot be set in {PROJECT_FILE}"));
+                    }
+                    // File paths are checked against the clone when they are read.
+                    let json = serde_json::to_value(v).map_err(|e| format!("{key}: {e}"))?;
+                    out.insert(key, validate(def, json)?);
+                }
+            }
+        }
+        Ok(())
+    }
+    let table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    let mut out = BTreeMap::new();
+    flatten("", table, &mut out)?;
+    Ok(out)
 }
 
 /// An agent profile: who runs a class of work, and how.

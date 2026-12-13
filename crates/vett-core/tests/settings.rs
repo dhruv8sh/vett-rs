@@ -164,6 +164,119 @@ async fn config_toml_values_are_the_global_layer_below_stored_ones() {
 }
 
 #[tokio::test]
+async fn project_file_is_the_project_layer_below_stored_values() {
+    let h = harness(&[]).await;
+    h.guides.add(
+        ROOT,
+        settings::PROJECT_FILE,
+        "[agent.review]\nmodel = \"opus\"\n\n[context]\nreview = [\"docs/review.md\"]\n",
+    );
+    let r = h
+        .settings
+        .get(h.project(), "agent.review.model")
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.value, r.source, r.from_config),
+        (json!("opus"), Source::Project, true)
+    );
+    let (files, source) = h.settings.context_files(h.widget, "review").await.unwrap();
+    assert_eq!(
+        (files, source),
+        (vec!["docs/review.md".to_string()], Source::Project)
+    );
+    // The profile follows the file: switching agent or model is a change to the file only.
+    let p = h
+        .settings
+        .profile(Some(h.widget), AgentClass::Review)
+        .await
+        .unwrap();
+    assert_eq!(p.model.as_deref(), Some("opus"));
+    // The global scope never sees it.
+    let r = h
+        .settings
+        .get(Scope::Global, "agent.review.model")
+        .await
+        .unwrap();
+    assert_eq!(r.source, Source::System);
+
+    // A stored project value wins; unsetting it shows the file's again.
+    h.settings
+        .set(h.project(), "agent.review.model", json!("haiku"))
+        .await
+        .unwrap();
+    let r = h
+        .settings
+        .get(h.project(), "agent.review.model")
+        .await
+        .unwrap();
+    assert_eq!((r.value, r.from_config), (json!("haiku"), false));
+    let r = h
+        .settings
+        .unset(h.project(), "agent.review.model")
+        .await
+        .unwrap();
+    assert_eq!((r.value, r.from_config), (json!("opus"), true));
+}
+
+#[tokio::test]
+async fn without_a_project_file_nothing_changes() {
+    let h = harness(&[]).await;
+    for def in SETTINGS {
+        let r = h.settings.get(h.project(), def.key).await.unwrap();
+        assert!(!r.from_config, "{}", def.key);
+    }
+}
+
+#[tokio::test]
+async fn project_file_errors_name_the_file() {
+    for text in [
+        "[agent.launch]\npermission_mode = \"bypass\"\n",
+        "[ui]\ndefault_projects = [\"x\"]\n",
+        "[agent.review]\nmodle = \"opus\"\n",
+        "[agent.review]\neffort = \"enormous\"\n",
+        "not toml = = \n",
+    ] {
+        let h = harness(&[]).await;
+        h.guides.add(ROOT, settings::PROJECT_FILE, text);
+        let e = h
+            .settings
+            .get(h.project(), "agent.review.model")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Invalid { message, .. } if message.contains(".vett/project.toml")),
+            "{text}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn project_file_may_set_what_work_wants_not_permissions() {
+    for key in [
+        "context.review",
+        "context.pr_create",
+        "context.issue_create",
+        "agent.review.agent",
+        "agent.pr_issue.model",
+        "agent.launch.effort",
+        "agent.launch.launcher",
+        "persona.review",
+        "profile.review",
+    ] {
+        assert!(settings::project_file_allows(key), "{key}");
+    }
+    for key in [
+        "agent.launch.permission_mode",
+        "agent.launch.vscode_at_root",
+        "ui.default_projects",
+        "apps.terminal",
+    ] {
+        assert!(!settings::project_file_allows(key), "{key}");
+    }
+}
+
+#[tokio::test]
 async fn environment_defaults_are_null_with_a_hint() {
     let h = harness(&[]).await;
     for key in ["apps.editor", "apps.browser", "apps.terminal"] {
