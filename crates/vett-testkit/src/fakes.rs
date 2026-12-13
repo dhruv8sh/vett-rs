@@ -1525,6 +1525,7 @@ pub struct FakeVcs {
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
+    remote_heads: Mutex<HashMap<(PathBuf, String), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
@@ -1695,6 +1696,13 @@ impl FakeVcs {
             .lock()
             .unwrap()
             .insert((PathBuf::from(root), number), sha.to_string());
+    }
+    /// The commit branch `branch` of the remote has: `fetch_branch` then finds it.
+    pub fn set_remote_head(&self, root: &str, branch: &str, sha: &str) {
+        self.remote_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), sha.to_string());
     }
     /// `(root, number, base_ref)` of every `fetch_pr` call, in order.
     pub fn fetches(&self) -> Vec<(PathBuf, u64, String)> {
@@ -1975,6 +1983,33 @@ impl Vcs for FakeVcs {
         }
         self.git_end();
         result
+    }
+
+    async fn fetch_branch(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<(String, String), PortError> {
+        let sha = self
+            .remote_heads
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("couldn't find remote ref {branch}"),
+                )
+            })?;
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(root.to_path_buf()).or_default();
+        if !list.contains(&tracking) {
+            list.push(tracking.clone());
+        }
+        Ok((tracking, sha))
     }
 
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {

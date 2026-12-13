@@ -366,7 +366,8 @@ pub trait Vcs: Send + Sync {
     async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError>;
     /// Creates `branch` from `base` and checks it out in a new worktree at `path`, creating
     /// missing parent directories. A `base` that is no local ref but a branch of `origin`
-    /// (`refs/remotes/origin/<base>`) starts from that remote branch. `Conflict` when the branch or a non-empty `path` already
+    /// (`refs/remotes/origin/<base>`) starts from that remote branch; a `base` given as a
+    /// remote-tracking ref (`refs/remotes/...`) also becomes the branch's upstream. `Conflict` when the branch or a non-empty `path` already
     /// exists, `NotFound` when `base` does not exist. On failure nothing is left behind.
     async fn create_worktree(
         &self,
@@ -419,6 +420,16 @@ pub trait Vcs: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<String, PortError>;
+    /// Fetches branch `branch` from the remote whose URL names `repo` (the remote `origin`
+    /// when none does) into its remote-tracking ref; returns that ref
+    /// (`refs/remotes/<remote>/<branch>`) and the commit it points at. `NotFound` when the
+    /// remote has no such branch, `Invalid` when `branch` starts with `-`.
+    async fn fetch_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<(String, String), PortError>;
     /// Deletes every ref under `prefix` (which must start with `refs/vett/`). Succeeds when
     /// there are none.
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError>;

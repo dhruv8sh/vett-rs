@@ -541,6 +541,8 @@ impl Vcs for GitVcs {
             )
             .with_hint("pick another task name, or remove that directory"));
         }
+        // Asked for by its full name: the new branch tracks it, whatever `branch.autoSetupMerge`.
+        let track = base.starts_with("refs/remotes/");
         let remote_base = format!("refs/remotes/origin/{base}");
         let mut base = base;
         if !self.resolves(root, base).await? && self.resolves(root, &remote_base).await? {
@@ -560,12 +562,12 @@ impl Vcs for GitVcs {
             self.exclude_internal_worktree_dir(root, parent).await?;
         }
         let path_str = path_arg(path)?;
-        let out = self
-            .git(
-                root,
-                &["worktree", "add", "-q", "-b", branch, path_str, base],
-            )
-            .await?;
+        let mut args = vec!["worktree", "add", "-q"];
+        if track {
+            args.push("--track");
+        }
+        args.extend(["-b", branch, path_str, base]);
+        let out = self.git(root, &args).await?;
         if !out.success() {
             // `worktree add` may have created the branch before failing.
             let _ = self.delete_branch(root, branch).await;
@@ -763,6 +765,49 @@ impl Vcs for GitVcs {
         let pr_spec = format!("+refs/pull/{number}/head:{head_ref}");
         self.fetch_pr_specs(root, repo, number, &[&pr_spec]).await?;
         self.resolve_commit(root, &head_ref).await
+    }
+
+    async fn fetch_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<(String, String), PortError> {
+        if branch.is_empty() || branch.starts_with('-') || branch.contains(':') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("`{branch}` is not a branch name"),
+            ));
+        }
+        let remote = self.remote_for(root, repo).await?;
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        let spec = format!("+refs/heads/{branch}:{tracking}");
+        let out = self
+            .git_timeout(
+                root,
+                &["fetch", "--quiet", "--no-tags", remote.as_str(), &spec],
+                FETCH_TIMEOUT,
+            )
+            .await?;
+        if !out.success() {
+            let stderr = out.stderr.trim();
+            let kind = if stderr.contains("couldn't find remote ref") {
+                PortErrorKind::NotFound
+            } else if stderr.contains("Could not resolve host")
+                || stderr.contains("unable to access")
+                || stderr.contains("Connection")
+            {
+                PortErrorKind::Unavailable
+            } else {
+                PortErrorKind::Internal
+            };
+            return Err(PortError::new(
+                kind,
+                format!("git fetch of branch {branch} from {remote} failed: {stderr}"),
+            ));
+        }
+        let sha = self.resolve_commit(root, &tracking).await?;
+        Ok((tracking, sha))
     }
 
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {

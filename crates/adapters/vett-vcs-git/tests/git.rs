@@ -1303,3 +1303,38 @@ async fn worktree_git_status_squash_check_writes_no_objects() {
     assert!(st.merged_into_default);
     assert_eq!(objects(), before);
 }
+
+#[tokio::test]
+async fn a_fetched_branch_starts_a_worktree_that_pushes_back_to_it() {
+    let (tmp, root, head) = repo_with_pull();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    git(&base.join("seed"), &["push", "-q", "origin", "feature"]);
+    let vcs = GitVcs::new("git");
+    let (tracking, sha) = vcs.fetch_branch(&root, &widget(), "feature").await.unwrap();
+    assert_eq!(tracking, "refs/remotes/origin/feature");
+    assert_eq!(sha, head);
+
+    let wt = base.join("wt");
+    vcs.create_worktree(&root, &wt, "feature", &tracking)
+        .await
+        .unwrap();
+    let upstream = git_out(&wt, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+    assert_eq!(upstream.trim(), "origin/feature");
+    std::fs::write(wt.join("b.txt"), "fix\n").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-q", "-m", "fix"]);
+    git(&wt, &["push", "-q"]);
+    let local = git_out(&wt, &["rev-parse", "HEAD"]);
+    let remote = git_out(&base.join("origin.git"), &["rev-parse", "feature"]);
+    assert_eq!(local, remote);
+
+    let err = vcs
+        .fetch_branch(&root, &widget(), "no-such-branch")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::NotFound, "{err:?}");
+    for bad in ["-x", "", "a:b"] {
+        let err = vcs.fetch_branch(&root, &widget(), bad).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid, "{bad:?}");
+    }
+}

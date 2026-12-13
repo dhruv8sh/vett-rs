@@ -32,6 +32,20 @@ pub struct NewTask {
     /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
     /// seeds `base` when `base` is `None`.
     pub pr: Option<u64>,
+    /// An open pull request (of the project's repository, from a branch of it) the task
+    /// works on: its branch is the pull request's head branch, tracking the remote one, so a
+    /// plain `git push` updates the pull request; its base is the pull request's base, and
+    /// its status follows that pull request. An empty `name` means the pull request's title.
+    /// Not with `base` or `pr`.
+    pub adopt_pr: Option<u64>,
+}
+
+/// The pull request a task adopts, as [`TaskService::create`] read it.
+struct Adopted {
+    number: u64,
+    head_ref: String,
+    head_sha: String,
+    base_ref: String,
 }
 
 /// What a launched Claude Code session was started with. The prompt is deliberately not
@@ -177,6 +191,10 @@ impl TaskService {
     /// exist; retrying the same name then returns `Conflict`.
     pub async fn create(&self, mut new: NewTask) -> CoreResult<Task> {
         let project = self.project(new.project).await?;
+        let adopted = match new.adopt_pr {
+            Some(number) => Some(self.adoptable(&project, number, &mut new).await?),
+            None => None,
+        };
         if let Some(number) = new.issue {
             let issue = self.forge.issue(project.require_repo()?, number).await?;
             if new.name.trim().is_empty() {
@@ -193,8 +211,10 @@ impl TaskService {
             });
         }
         let now = self.clock.now();
-        let base = new.base.unwrap_or_else(|| project.default_branch.clone());
-        let start_point = match new.pr {
+        let mut base = new.base.unwrap_or_else(|| project.default_branch.clone());
+        let mut branch = branch_for(&slug);
+        let mut status = TaskStatus::Planned;
+        let mut start_point = match new.pr {
             Some(number) => Some(
                 self.vcs
                     .fetch_pr_head(&project.root, project.require_repo()?, number)
@@ -202,20 +222,26 @@ impl TaskService {
             ),
             None => None,
         };
+        if let Some(pr) = &adopted {
+            start_point = Some(self.adopt_start(&project, &existing, pr).await?);
+            base.clone_from(&pr.base_ref);
+            branch.clone_from(&pr.head_ref);
+            status = TaskStatus::InReview;
+        }
         let worktree = self.worktree_path(&project, &slug).await?;
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
             project: project.id,
             name: new.name,
-            branch: branch_for(&slug),
+            branch,
             base,
             worktree,
             slug,
             kind: new.kind,
             owner: None,
             owned_paths: new.owned_paths,
-            status: TaskStatus::Planned,
-            pr_number: None,
+            status,
+            pr_number: adopted.as_ref().map(|pr| pr.number),
             issue: new.issue,
             priority: new.priority,
             created_at: now,
@@ -256,6 +282,95 @@ impl TaskService {
         )
         .await?;
         Ok(task)
+    }
+
+    /// Reads pull request `number` for [`NewTask::adopt_pr`]: it must be open. Fills an
+    /// empty `new.name` with its title.
+    async fn adoptable(
+        &self,
+        project: &Project,
+        number: u64,
+        new: &mut NewTask,
+    ) -> CoreResult<Adopted> {
+        if new.base.is_some() || new.pr.is_some() {
+            return Err(CoreError::Invalid {
+                message: "a task on a pull request's branch takes its base from the pull request"
+                    .to_string(),
+                hint: Some("leave out the base".to_string()),
+            });
+        }
+        let repo = project.require_repo()?;
+        let info = self.forge.pull_info(repo, number).await?;
+        let state = self.forge.pr_merge_info(repo, number).await?.state;
+        if state != ItemState::Open {
+            return Err(CoreError::Conflict {
+                message: format!("pull request #{number} is {}, not open", state.as_str()),
+                hint: Some("only an open pull request's branch can be worked on".to_string()),
+            });
+        }
+        if new.name.trim().is_empty() {
+            new.name.clone_from(&info.title);
+        }
+        Ok(Adopted {
+            number,
+            head_ref: info.head_ref,
+            head_sha: info.head_sha,
+            base_ref: if info.base_ref.is_empty() {
+                project.default_branch.clone()
+            } else {
+                info.base_ref
+            },
+        })
+    }
+
+    /// Checks no task already works on `pr` or its branch and that the branch is free, then
+    /// fetches it; returns the remote-tracking ref the task's branch starts from (and so
+    /// tracks). `Invalid` when the pull request's head is not that branch of the project's
+    /// repository (a fork's pull request).
+    async fn adopt_start(
+        &self,
+        project: &Project,
+        existing: &[Task],
+        pr: &Adopted,
+    ) -> CoreResult<String> {
+        if let Some(t) = existing.iter().find(|t| {
+            !t.status.is_terminal() && (t.pr_number == Some(pr.number) || t.branch == pr.head_ref)
+        }) {
+            return Err(CoreError::Conflict {
+                message: format!(
+                    "task `{}` already works on pull request #{} ({})",
+                    t.slug, pr.number, pr.head_ref
+                ),
+                hint: Some(format!("its worktree is {}", t.worktree.display())),
+            });
+        }
+        if self.vcs.branch_exists(&project.root, &pr.head_ref).await? {
+            return Err(CoreError::Conflict {
+                message: format!(
+                    "branch `{}` already exists in {}",
+                    pr.head_ref, project.name
+                ),
+                hint: Some(format!(
+                    "work on it where it is checked out, or delete it with `git branch -D {}` \
+                     (after pushing anything it has)",
+                    pr.head_ref
+                )),
+            });
+        }
+        let repo = project.require_repo()?;
+        let fetched = self
+            .vcs
+            .fetch_branch(&project.root, repo, &pr.head_ref)
+            .await;
+        let (tracking, sha) = match fetched {
+            Ok(f) => f,
+            Err(e) if e.kind == PortErrorKind::NotFound => return Err(fork(pr)),
+            Err(e) => return Err(e.into()),
+        };
+        if sha != pr.head_sha {
+            return Err(fork(pr));
+        }
+        Ok(tracking)
     }
 
     /// The text of the task's issue (title, labels, body and comments) for the first prompt
@@ -871,4 +986,19 @@ fn canonical_ancestor(path: &Path) -> PathBuf {
         cur = parent;
     }
     path.to_path_buf()
+}
+
+/// Pull request `pr`'s head is not its branch in the project's repository.
+fn fork(pr: &Adopted) -> CoreError {
+    CoreError::Invalid {
+        message: format!(
+            "the head of pull request #{} is not branch {} of this repository",
+            pr.number, pr.head_ref
+        ),
+        hint: Some(
+            "a pull request from a fork cannot be pushed to from here; if the branch just \
+             moved, try again"
+                .to_string(),
+        ),
+    }
 }
