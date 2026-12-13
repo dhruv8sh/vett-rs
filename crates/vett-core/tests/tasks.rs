@@ -708,6 +708,12 @@ async fn a_review_task_from_a_pr_records_the_pr_it_checks_out() {
         .unwrap();
     assert_eq!(task.slug, "review-21");
     assert_eq!(task.pr_number, Some(21));
+    // Its head ref stays, for prune to tell the reviewer's commits from the PR's.
+    assert!(
+        h.vcs.deleted_refs().is_empty(),
+        "{:?}",
+        h.vcs.deleted_refs()
+    );
 }
 
 #[tokio::test]

@@ -1804,7 +1804,8 @@ mod gc {
 }
 
 #[tokio::test]
-async fn a_review_checkout_with_a_forks_commits_is_removable_once_its_pr_merged() {
+async fn a_review_checkout_is_removable_once_its_pr_merged_unless_the_reviewer_committed_past_its_head()
+ {
     use vett_core::forge::CachedPr;
     use vett_core::services::worktrees::RemovalSuggestion;
     use vett_core::task::{TaskKind, TaskStatus};
@@ -1829,14 +1830,22 @@ async fn a_review_checkout_with_a_forks_commits_is_removable_once_its_pr_merged(
     let review = mk_task(1, "review-21", TaskKind::Review, 21);
     let dev = mk_task(2, "dev-work", TaskKind::Dev, 22);
     let open = mk_task(3, "review-23", TaskKind::Review, 23);
+    let fixups = mk_task(4, "review-24", TaskKind::Review, 24);
+    let no_ref = mk_task(5, "review-25", TaskKind::Review, 25);
     let mut entries = vec![worktree(&root.display().to_string(), Some("main"))];
-    for t in [&review, &dev, &open] {
+    for t in [&review, &dev, &open, &fixups, &no_ref] {
         w.store.insert_task(t).await.unwrap();
         entries.push(worktree(&t.worktree.display().to_string(), Some(&t.branch)));
         // The fork's commits are on no remote of the project.
         w.vcs.set_unpushed(&t.worktree.display().to_string(), 3);
     }
     w.vcs.set_worktrees(&root.display().to_string(), entries);
+    let path = |t: &vett_core::task::Task| t.worktree.display().to_string();
+    w.vcs
+        .set_commits_past(&path(&review), "refs/vett/pr/21/head", 0);
+    // The reviewer committed fixups on top of the PR head.
+    w.vcs
+        .set_commits_past(&path(&fixups), "refs/vett/pr/24/head", 2);
     let ts: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
     let cached = |number, state| CachedPr {
         project: project.id,
@@ -1852,6 +1861,8 @@ async fn a_review_checkout_with_a_forks_commits_is_removable_once_its_pr_merged(
                 cached(21, ItemState::Merged),
                 cached(22, ItemState::Merged),
                 cached(23, ItemState::Open),
+                cached(24, ItemState::Merged),
+                cached(25, ItemState::Merged),
             ],
         )
         .await
@@ -1873,4 +1884,27 @@ async fn a_review_checkout_with_a_forks_commits_is_removable_once_its_pr_merged(
         row(&map, &open.worktree).keep_reason.as_deref(),
         Some("3 unpushed commit(s)")
     );
+    assert_eq!(row(&map, &fixups.worktree).suggestion, None);
+    assert_eq!(
+        row(&map, &fixups.worktree).keep_reason.as_deref(),
+        Some("2 unpushed commit(s) past the PR head")
+    );
+    // Without the head it was checked out at, every unpushed commit is kept.
+    assert_eq!(
+        row(&map, &no_ref.worktree).keep_reason.as_deref(),
+        Some("3 unpushed commit(s)")
+    );
+
+    let report = w
+        .worktrees()
+        .prune_with(
+            Scope::All,
+            vett_core::services::worktrees::PruneOpts {
+                suggested: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.removed, vec![review.worktree.clone()]);
 }
