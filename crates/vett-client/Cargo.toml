@@ -23,10 +23,25 @@ serde_json.workspace = true
 serde_urlencoded.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[features]
+# Talking to a daemon's remote listener over TLS (paired devices). Off for the
+# CLI and TUI, which use the socket.
+remote = ["dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 axum.workspace = true
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "remote"
+required-features = ["remote"]

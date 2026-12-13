@@ -4,6 +4,8 @@ mod authoring;
 mod error;
 mod forge;
 mod milestones;
+#[cfg(feature = "remote")]
+mod remote;
 mod reviews;
 mod selection;
 mod settings;
@@ -44,6 +46,8 @@ const GIT_REPO_ENV: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_PREFIX",
 ];
+#[cfg(feature = "remote")]
+pub use remote::{RemoteEndpoint, fingerprint, fingerprint_hex, parse_fingerprint};
 pub use sse::{EventStream, Since};
 pub use tasks::SUGGEST_BASE_TIMEOUT;
 
@@ -85,9 +89,21 @@ pub struct Client {
     response_timeout: Duration,
     daemon_version: std::sync::Arc<std::sync::Mutex<DaemonVersion>>,
     daemon_build: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Set for a paired device: talk TLS to this endpoint instead of the socket.
+    #[cfg(feature = "remote")]
+    remote: Option<std::sync::Arc<remote::Remote>>,
 }
 
 impl Client {
+    /// A client of a daemon's remote listener, as a paired device. It never
+    /// starts a daemon. Errors name the endpoint as `vett+tls://host:port`.
+    #[cfg(feature = "remote")]
+    pub fn remote(endpoint: RemoteEndpoint) -> Self {
+        let mut client = Self::new(format!("vett+tls://{}", endpoint.addr));
+        client.remote = Some(std::sync::Arc::new(remote::Remote::new(endpoint)));
+        client
+    }
+
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -96,6 +112,8 @@ impl Client {
             response_timeout: RESPONSE_TIMEOUT,
             daemon_version: std::sync::Arc::default(),
             daemon_build: std::sync::Arc::default(),
+            #[cfg(feature = "remote")]
+            remote: None,
         }
     }
 
@@ -307,6 +325,10 @@ impl Client {
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
+        #[cfg(feature = "remote")]
+        if let Some(remote) = &self.remote {
+            builder = builder.header(hyper::header::AUTHORIZATION, remote.authorization());
+        }
         let request = builder
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -349,6 +371,14 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {
+        #[cfg(feature = "remote")]
+        if let Some(remote) = &self.remote {
+            let stream = tokio::time::timeout(self.connect_timeout, remote.connect())
+                .await
+                .map_err(|_| self.not_responding(self.connect_timeout))?
+                .map_err(|e| self.unavailable(e))?;
+            return self.handshake(stream).await;
+        }
         // Never talk to a socket in a directory another user could have planted it in.
         if let Some(dir) = self.socket.parent() {
             vett_paths::check_private_dir(dir).map_err(|e| {
@@ -368,6 +398,13 @@ impl Client {
                 None => return Err(self.unavailable(first)),
             },
         };
+        self.handshake(stream).await
+    }
+
+    async fn handshake<S>(&self, stream: S) -> Result<SendRequest<Full<Bytes>>, ClientError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| self.unavailable(e))?;

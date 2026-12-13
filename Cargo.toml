@@ -124,6 +124,10 @@ which = "8.0.7"
 
 assert_cmd = "2"
 tempfile = "3"
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [workspace.lints.clippy]
 missing_errors_doc = "allow"

@@ -77,6 +77,13 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
 - [x] Reconnect with backoff (1s doubling to 30s, reset on success; pull to
       refresh while offline retries now). One outage = one retry, however
       many requests failed.
+- [x] `vett-client` `remote` feature: `Client::remote(RemoteEndpoint)`,
+      TLS 1.3 (rustls + ring, Android-friendly) pinned to the paired cert's
+      SHA-256, `Authorization: Bearer`, token never in `Debug`. Off by
+      default, so CLI/TUI builds are unchanged. Loopback TLS tests: right
+      cert works, wrong cert refused before any request, nothing listening.
+- [ ] Daemon side of the spec (cert, listener, allowlist router, tokens,
+      pairing CLI) — next; largest review surface.
 - [x] Remote-access spec: `docs/superpowers/specs/2026-12-13-vett-remote-pairing-design.md`.
 - [ ] Run on a device/emulator: none on this machine yet (no system image).
       To try: `packaging/android/build-apk.sh && adb install -r target/android/vett-mobile-debug.apk`.
