@@ -1,7 +1,7 @@
 //! The app's icons, by meaning: Phosphor (MIT), drawn from a bundled font.
 //! Regular icons mix into any text; [`filled`] draws the Fill variant.
 
-use eframe::egui::{self, FontFamily, FontId, RichText};
+use eframe::egui::{self, FontFamily, FontId};
 pub use egui_phosphor::regular as ph;
 
 pub const HOME: &str = ph::HOUSE;
@@ -56,7 +56,7 @@ pub fn install(fonts: &mut egui::FontDefinitions) {
     egui_phosphor::add_font_bytes_as_family(fonts, FILL, egui_phosphor::Variant::Fill.font_bytes());
 }
 
-/// `glyph` in the Fill variant (same codepoints as Regular).
-pub fn filled(glyph: &str, size: f32) -> RichText {
-    RichText::new(glyph).font(FontId::new(size, FontFamily::Name(FILL.into())))
+/// The Fill variant at `size` (same codepoints as Regular).
+pub fn fill_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FILL.into()))
 }

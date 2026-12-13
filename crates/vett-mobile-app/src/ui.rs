@@ -22,7 +22,7 @@ const SECONDARY: [View; 4] = [
     View::Settings,
 ];
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Sheet {
     #[default]
     None,
@@ -103,6 +103,7 @@ impl eframe::App for MobileApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut msgs = self.backend.poll();
+        let sheet_before = self.sheet;
         // winit maps Android's back button to BrowserBack; Escape is the desktop preview's.
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
         {
@@ -200,6 +201,11 @@ impl eframe::App for MobileApp {
             Sheet::Projects => self.projects_sheet(&ctx, &mut msgs),
         }
 
+        // State changes land after this frame was laid out: draw the next
+        // one now, or the new screen waits for the next touch.
+        if !msgs.is_empty() || self.sheet != sheet_before {
+            ctx.request_repaint();
+        }
         for msg in msgs {
             self.send(msg, Some(&ctx));
         }
@@ -352,6 +358,8 @@ impl MobileApp {
 
     fn bottom_nav(&mut self, ui: &mut egui::Ui, msgs: &mut Vec<Msg>) {
         let current = self.dashboard.view();
+        // No gaps between tabs: every point of the bar belongs to one.
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.columns(5, |cols| {
             for (col, (view, label)) in cols.iter_mut().zip(PRIMARY) {
                 if nav_button(col, views::view_icon(view), label, current == view) {
@@ -443,33 +451,55 @@ impl MobileApp {
     }
 }
 
+/// A bottom tab. The whole column, edge to edge, is the touch target; the
+/// icon pill and label are drawn inside it.
 fn nav_button(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
+    const HEIGHT: f32 = 58.0;
     let color = if on { theme::ACCENT } else { theme::WEAK };
-    let response = ui
-        .vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.set_min_height(theme::TOUCH);
-            let fill = if on {
-                theme::tint(theme::ACCENT, 40)
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            egui::Frame::new()
-                .fill(fill)
-                .corner_radius(egui::CornerRadius::same(255))
-                .inner_margin(egui::Margin::symmetric(16, 3))
-                .show(ui, |ui| {
-                    let icon = if on {
-                        icons::filled(glyph, 22.0)
-                    } else {
-                        RichText::new(glyph).size(22.0)
-                    };
-                    ui.label(icon.color(color))
-                });
-            ui.label(RichText::new(label).small().color(color));
-        })
-        .response
-        .interact(egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HEIGHT),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    // Pressed feedback across the full target, so a tap is seen at once.
+    if response.is_pointer_button_down_on() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(12),
+            theme::tint(theme::ACCENT, 18),
+        );
+    }
+    let pill = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 18.0),
+        egui::vec2(rect.width().min(64.0), 32.0),
+    );
+    if on {
+        painter.rect_filled(
+            pill,
+            egui::CornerRadius::same(255),
+            theme::tint(theme::ACCENT, 40),
+        );
+    }
+    let icon = if on {
+        icons::fill_font(22.0)
+    } else {
+        egui::FontId::proportional(22.0)
+    };
+    painter.text(
+        pill.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        icon,
+        color,
+    );
+    let small = ui.style().text_styles[&egui::TextStyle::Small].clone();
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        small,
+        color,
+    );
     response.clicked()
 }
 

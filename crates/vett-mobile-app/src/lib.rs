@@ -140,10 +140,12 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         let r = bars.content_rect();
         Insets::from_content_rect(w.width(), w.height(), (r.left, r.top, r.right, r.bottom))
     });
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         android_app: Some(app),
         ..Default::default()
     };
+    // One frame in flight instead of two: a tap shows up a frame sooner.
+    options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     // Demo data until the paired-device transport exists (remote-access spec).
     if let Err(e) = run_with(options, Source::Demo, Some(insets)) {
         eprintln!("vett: {e}");
