@@ -344,7 +344,14 @@ pub fn md(ui: &mut Ui, text: &str) {
     let id = egui::Id::unique("markdown-cache");
     let cache: Cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Cache>(id).clone());
     if let Ok(mut c) = cache.lock() {
-        egui_commonmark::CommonMarkViewer::new().show(ui, &mut c, text);
+        ui.scope(|ui| {
+            // Heading levels scale from the body size up to this one (h1 ≈ 22, h3 ≈ 17).
+            ui.style_mut().text_styles.insert(
+                egui::TextStyle::Heading,
+                egui::FontId::new(24.0, theme::bold()),
+            );
+            egui_commonmark::CommonMarkViewer::new().show(ui, &mut c, text);
+        });
     }
 }
 
