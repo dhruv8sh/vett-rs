@@ -67,6 +67,11 @@ vett-mobile-app   cdylib: eframe/egui views + android-activity glue;
 - [x] `packaging/android/build-apk.sh`: gradle-free APK (aapt2 + zipalign +
       apksigner, NativeActivity, arm64-v8a, minSdk 26), debug-key signed.
 - [x] Kept out of `default-members`.
+- [x] Tasks / Pull requests tabs, task and PR detail screens, back stack
+      (Android back = winit `BrowserBack`; Escape in the preview), refresh;
+      PRs sorted by attention (failing CI/conflict, changes requested, rest,
+      drafts). Badge text/tone in `vett_mobile::badges`, tested on host.
+- [x] Remote-access spec: `docs/superpowers/specs/2026-12-13-vett-remote-pairing-design.md`.
 - [ ] Run on a device/emulator: none on this machine yet (no system image).
       To try: `packaging/android/build-apk.sh && adb install -r target/android/vett-mobile-debug.apk`.
 

@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 vett-api.workspace = true
 vett-mobile = { path = "../vett-mobile" }
+serde_json.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

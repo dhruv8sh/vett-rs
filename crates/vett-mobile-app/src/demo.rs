@@ -66,3 +66,28 @@ pub fn tasks() -> Vec<TaskDto> {
     })
     .collect()
 }
+
+pub fn prs() -> Vec<vett_api::PullRequestDto> {
+    [
+        (160, "Android client", "success", "pending", false, "mergeable"),
+        (158, "Desktop egui client", "failure", "changes_requested", false, "mergeable"),
+        (157, "Layered memory spec", "pending", "none", true, "unknown"),
+        (155, "Agent plugin protocol", "success", "approved", false, "conflicting"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (number, title, ci, review, draft, mergeable))| {
+        serde_json::from_value(serde_json::json!({
+            "repo": "demo/vett-rs", "number": number, "title": title, "author": "dev",
+            "state": "open", "draft": draft, "url": format!("https://example.invalid/{number}"),
+            "head_ref": format!("vett/{number}"), "base_ref": "main",
+            "updated_at": format!("2026-12-13T0{i}:00:00Z"), "mergeable": mergeable,
+            "ci_status": {"state": ci, "total": 9, "pending": 2,
+                "failed": if ci == "failure" { serde_json::json!([{"name": "clippy", "state": "failure"}]) } else { serde_json::json!([]) }},
+            "review_status": {"status": review, "comments": 0},
+            "unresolved_threads": i,
+        }))
+        .expect("demo PR is valid")
+    })
+    .collect()
+}
