@@ -1096,7 +1096,7 @@ impl AppState {
                 tokio::select! {
                     () = &mut stopping => break,
                     () = flush => {
-                        state.notify.flush();
+                        state.notify.flush().await;
                     }
                     got = rx.recv() => match got {
                         Ok(event) => {
