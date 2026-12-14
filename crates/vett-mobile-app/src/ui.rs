@@ -822,7 +822,9 @@ fn sheet<T>(
                     ui.set_width(screen.width() - 40.0);
                     let b = bars(ctx);
                     if b.left > 0 || b.right > 0 {
-                        ui.set_width(screen.width() - 40.0 - f32::from(b.left) - f32::from(b.right));
+                        ui.set_width(
+                            screen.width() - 40.0 - f32::from(b.left) - f32::from(b.right),
+                        );
                     }
                     ui.vertical_centered(|ui| {
                         let (r, _) =

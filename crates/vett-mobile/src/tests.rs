@@ -469,9 +469,16 @@ fn a_notification_shows_and_opens_its_subject() {
 fn a_launched_agent_returns_to_its_task_and_a_failed_one_stays() {
     let mut d = Dashboard::default();
     d.update(Msg::Open(Screen::Task { id: "t1".into() }));
-    d.update(Msg::Open(Screen::Launch { task_id: "t1".into() }));
+    d.update(Msg::Open(Screen::Launch {
+        task_id: "t1".into(),
+    }));
     d.update(Msg::Done(Err("no display".into())));
-    assert_eq!(d.screen(), Some(&Screen::Launch { task_id: "t1".into() }));
+    assert_eq!(
+        d.screen(),
+        Some(&Screen::Launch {
+            task_id: "t1".into()
+        })
+    );
     d.update(Msg::Done(Ok("started".into())));
     assert_eq!(d.screen(), Some(&Screen::Task { id: "t1".into() }));
 }
