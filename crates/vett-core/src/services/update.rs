@@ -187,7 +187,9 @@ impl UpdateService {
     }
 
     /// The release an automatic install should start for now: `updates.auto = install`, a
-    /// newer release known, and no automatic install tried for it yet. Marks it tried.
+    /// newer release known, and fewer than [`update::AUTO_ATTEMPTS`] automatic installs of
+    /// it started, the last at least [`update::AUTO_RETRY_SECS`] ago (its files may not have
+    /// been uploaded yet). Records the attempt.
     pub async fn take_auto_install(&self) -> CoreResult<Option<Available>> {
         if self.auto().await != AutoMode::Install {
             return Ok(None);
@@ -195,14 +197,30 @@ impl UpdateService {
         let Some(info) = self.available().await? else {
             return Ok(None);
         };
+        let now = self.clock.now();
         let tried = self.state.get_state(update::AUTO_TRIED_STATE).await?;
-        if tried.as_ref().and_then(Value::as_str) == Some(info.latest.as_str()) {
+        let (attempts, last) = match &tried {
+            Some(v) if v["version"].as_str() == Some(info.latest.as_str()) => (
+                v["attempts"].as_u64().unwrap_or(1),
+                v["at"].as_str().and_then(|s| s.parse::<Timestamp>().ok()),
+            ),
+            // Written by an older vett: one attempt, at an unknown time.
+            Some(Value::String(v)) if *v == info.latest => (1, None),
+            _ => (0, None),
+        };
+        let waited =
+            last.is_none_or(|at| now.duration_since(at).as_secs() >= update::AUTO_RETRY_SECS);
+        if attempts >= update::AUTO_ATTEMPTS || !waited {
             return Ok(None);
         }
         self.state
             .put_state(
                 update::AUTO_TRIED_STATE,
-                Some(&Value::from(info.latest.clone())),
+                Some(&json!({
+                    "version": info.latest,
+                    "attempts": attempts + 1,
+                    "at": now.to_string(),
+                })),
             )
             .await?;
         Ok(Some(info))

@@ -625,6 +625,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Notify when an agent review fails"
     ),
     def!(
+        "notifications.posted",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a review and its comments are posted to GitHub"
+    ),
+    def!(
         "notifications.review_requested",
         Notifications,
         Kind::Bool,

@@ -5720,6 +5720,7 @@ dependencies = [
  "dialoguer",
  "futures",
  "jiff",
+ "percent-encoding",
  "rusqlite",
  "semver",
  "serde",

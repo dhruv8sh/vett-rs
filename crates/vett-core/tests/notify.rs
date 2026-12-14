@@ -87,6 +87,22 @@ fn other_events_have_their_own_text_and_unrelated_ones_none() {
         notify::toggles(EventKind::PrMerged),
         ["notifications.merged"]
     );
+    let posted = notification_for(&event(
+        EventKind::ReviewPosted,
+        json!({"repo": "acme/widget", "number": 7, "verdict": "request_changes", "comments": 2,
+               "url": "https://github.com/acme/widget/pull/7#pullrequestreview-1"}),
+    ))
+    .unwrap();
+    assert_eq!(posted.title, "vett: review posted — acme/widget#7");
+    assert_eq!(posted.body, "request changes · 2 comments sent");
+    assert_eq!(
+        posted.action_url.as_deref(),
+        Some("https://github.com/acme/widget/pull/7#pullrequestreview-1")
+    );
+    assert_eq!(
+        notify::toggles(EventKind::ReviewPosted),
+        ["notifications.posted"]
+    );
     let requested = notification_for(&event(
         EventKind::ReviewRequested,
         json!({"repo": "acme/widget", "number": 9, "title": "Add x", "author": "ana", "url": "javascript:alert(1)"}),

@@ -15,6 +15,7 @@ name = "vett"
 path = "src/main.rs"
 
 [dependencies]
+percent-encoding.workspace = true
 vett-api.workspace = true
 vett-client.workspace = true
 vett-daemon.workspace = true

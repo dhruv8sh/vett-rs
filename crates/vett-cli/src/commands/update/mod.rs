@@ -150,7 +150,13 @@ async fn update(ctx: &Ctx, args: &UpdateArgs, install: &Install, dir: &Path) -> 
         finish(ctx, "up_to_date", None, install);
         return Ok(());
     }
-    // Never a downgrade unless `--to` asked for it; the daemon's updates never downgrade.
+    // Never a downgrade unless `--to` asked for it. Without `--to` the release comes from
+    // the daemon, which compares with its own version, not this binary's.
+    if target < current && args.to.is_none() {
+        say(ctx, &format!("vett {VERSION} is up to date"));
+        finish(ctx, "up_to_date", None, install);
+        return Ok(());
+    }
     if target < current && args.auto {
         say(ctx, &format!("not downgrading vett {VERSION} to {target}"));
         return Ok(());
@@ -473,8 +479,19 @@ async fn release_update(tag: &str, exe: &Path, dir: &Path) -> Result<(), ErrorBo
     let archive = work.path().join(&name);
     let sums = work.path().join(format!("{name}.sha256"));
     eprintln!("vett: downloading {base}/{name}");
-    download(&format!("{base}/{name}"), &archive).await?;
-    download(&format!("{base}/{name}.sha256"), &sums).await?;
+    // A tag is pushed before its release files are uploaded (minutes later).
+    let uploading = |e: ErrorBody| {
+        e.with_hint(
+            "a new release's files may still be uploading: try again in a few minutes; \
+             the installed vett was left as it was",
+        )
+    };
+    download(&format!("{base}/{name}"), &archive)
+        .await
+        .map_err(uploading)?;
+    download(&format!("{base}/{name}.sha256"), &sums)
+        .await
+        .map_err(uploading)?;
     let want = std::fs::read_to_string(&sums)
         .ok()
         .as_deref()
@@ -577,7 +594,8 @@ async fn source_update(
     let kept = Kept::in_dir(dir);
     if let Some(root) = cargo_root {
         eprintln!("vett: building and installing {tag} with cargo install (this takes a while)");
-        swap::keep(exe, VERSION, &kept).map_err(|e| io_error("cannot keep", exe, &e))?;
+        let staged =
+            swap::stage(exe, VERSION, &kept).map_err(|e| io_error("cannot keep", exe, &e))?;
         let mut cargo = Command::new("cargo");
         cargo
             .args(["install", "--locked", "--force", "--path"])
@@ -586,6 +604,9 @@ async fn source_update(
             .arg(root)
             .env("CARGO_TARGET_DIR", dir.join("target"));
         run_cmd(cargo, &format!("cargo install of {tag}")).await?;
+        // Replaced: what it replaced becomes the rollback point. A failed install never
+        // gets here, so the previous rollback point stays.
+        staged.commit_or_warn(&kept);
         let installed = root.join("bin/vett");
         verify_binary(&installed, version).await?;
         return Ok(installed);

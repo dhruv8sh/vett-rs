@@ -158,6 +158,17 @@ async fn automatic_installs_are_offered_once_per_release() {
     assert_eq!(info.tag, "v0.4.1");
     assert_eq!(w.announced()[0]["auto"], "notify");
     assert_eq!(w.svc.take_auto_install().await.unwrap(), None);
+    // A failed try (the release files were not uploaded yet) is retried later, a few times.
+    for _ in 1..update::AUTO_ATTEMPTS {
+        w.clock.advance_secs(update::AUTO_RETRY_SECS);
+        assert_eq!(
+            w.svc.take_auto_install().await.unwrap().unwrap().tag,
+            "v0.4.1"
+        );
+        assert_eq!(w.svc.take_auto_install().await.unwrap(), None);
+    }
+    w.clock.advance_secs(update::AUTO_RETRY_SECS);
+    assert_eq!(w.svc.take_auto_install().await.unwrap(), None, "gives up");
     w.releases.set(&["v0.4.2"]);
     w.svc.check(false).await.unwrap();
     assert_eq!(

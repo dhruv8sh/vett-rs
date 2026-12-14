@@ -32,6 +32,11 @@ pub const ANNOUNCED_STATE: &str = "update.announced";
 /// The release version an automatic install was last started for, so a failing one is not
 /// retried at every check.
 pub const AUTO_TRIED_STATE: &str = "update.auto_tried";
+/// Most automatic installs of one release: a tag is pushed before its release files are
+/// uploaded, so an early try can fail and a later one work.
+pub const AUTO_ATTEMPTS: u64 = 4;
+/// Least time between automatic installs of one release, in seconds.
+pub const AUTO_RETRY_SECS: i64 = 30 * 60;
 
 /// What a new release leads to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

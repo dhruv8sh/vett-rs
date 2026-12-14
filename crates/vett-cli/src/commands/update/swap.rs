@@ -73,37 +73,76 @@ fn replace_atomically(from: &Path, exe: &Path) -> io::Result<()> {
 }
 
 /// Replaces `exe` (version `current`) with `new`, keeping the replaced binary in `kept`.
-/// On failure `exe` is left as it was.
+/// On failure `exe` and `kept` are left as they were.
 pub fn install(new: &Path, exe: &Path, current: &str, kept: &Kept) -> io::Result<()> {
-    keep(exe, current, kept)?;
-    replace_atomically(new, exe)
+    let staged = stage(exe, current, kept)?;
+    replace_atomically(new, exe)?;
+    staged.commit_or_warn(kept);
+    Ok(())
 }
 
-/// Copies `exe` (version `current`) to `kept`.
-pub fn keep(exe: &Path, current: &str, kept: &Kept) -> io::Result<()> {
+/// A copy of the current binary, waiting to become the kept one once it has been replaced.
+/// Dropped without [`Staged::commit`], it is removed and the kept binary stays as it was.
+pub struct Staged {
+    binary: PathBuf,
+    previous: Previous,
+}
+
+/// Copies `exe` (version `current`) next to the kept binary, leaving the kept one as it is.
+pub fn stage(exe: &Path, current: &str, kept: &Kept) -> io::Result<Staged> {
     if let Some(dir) = kept.binary.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = kept.binary.with_extension("tmp");
-    fs::copy(exe, &tmp)?;
-    fs::rename(&tmp, &kept.binary)?;
-    let meta = serde_json::to_vec_pretty(&Previous {
-        version: current.to_string(),
-        exe: exe.to_path_buf(),
-    })
-    .map_err(io::Error::other)?;
-    fs::write(&kept.meta, meta)
+    let binary = kept.binary.with_extension("staged");
+    let staged = Staged {
+        binary,
+        previous: Previous {
+            version: current.to_string(),
+            exe: exe.to_path_buf(),
+        },
+    };
+    fs::copy(exe, &staged.binary)?;
+    Ok(staged)
+}
+
+impl Staged {
+    /// Makes the staged binary the kept one (call once `exe` was replaced).
+    pub fn commit(self, kept: &Kept) -> io::Result<()> {
+        let meta = serde_json::to_vec_pretty(&self.previous).map_err(io::Error::other)?;
+        let meta_tmp = kept.meta.with_extension("tmp");
+        fs::write(&meta_tmp, meta)?;
+        fs::rename(&self.binary, &kept.binary)?;
+        fs::rename(&meta_tmp, &kept.meta)
+    }
+
+    /// [`Staged::commit`], warning instead of failing: the binary was replaced already.
+    pub fn commit_or_warn(self, kept: &Kept) {
+        if let Err(e) = self.commit(kept) {
+            eprintln!("vett: could not keep the replaced version for --rollback: {e}");
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.binary);
+    }
 }
 
 /// Puts the kept binary back at `exe` (running `current`) and keeps the replaced one in its
-/// place, so a second rollback undoes the first. Returns the version restored.
+/// place, so a second rollback undoes the first. Returns the version restored. On failure
+/// `exe` and the kept binary are left as they were.
 pub fn rollback(exe: &Path, current: &str, kept: &Kept) -> io::Result<String> {
     let prev = kept
         .read()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no previous version is kept"))?;
     let restore = kept.binary.with_extension("restore");
     fs::copy(&kept.binary, &restore)?;
-    let result = keep(exe, current, kept).and_then(|()| replace_atomically(&restore, exe));
+    let result = stage(exe, current, kept).and_then(|staged| {
+        replace_atomically(&restore, exe)?;
+        staged.commit_or_warn(kept);
+        Ok(())
+    });
     let _ = fs::remove_file(&restore);
     result.map(|()| prev.version)
 }
@@ -188,5 +227,55 @@ mod tests {
         assert!(install(&dir.path().join("missing"), &exe, "0.4.0", &kept).is_err());
         assert_eq!(fs::read_to_string(&exe).unwrap(), "current");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Makes `dir` read-only for the test; `None` when that does not stop writes (root).
+    fn read_only(dir: &Path) -> Option<()> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join(".probe");
+        if fs::write(&probe, "").is_ok() {
+            let _ = fs::remove_file(&probe);
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            return None;
+        }
+        Some(())
+    }
+
+    #[test]
+    fn a_failed_install_keeps_the_previous_rollback_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("vett");
+        write(&exe, "v1");
+        let kept = Kept::in_dir(&dir.path().join("update"));
+        let new = dir.path().join("new");
+        write(&new, "v2");
+        install(&new, &exe, "0.4.0", &kept).unwrap();
+        assert_eq!(kept.read().unwrap().version, "0.4.0");
+
+        // The next update cannot write next to the binary.
+        write(&new, "v3");
+        if read_only(&bin).is_none() {
+            return;
+        }
+        let failed = install(&new, &exe, "0.4.1", &kept);
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v2");
+        assert_eq!(kept.read().unwrap().version, "0.4.0");
+        assert_eq!(fs::read_to_string(&kept.binary).unwrap(), "v1");
+        assert!(!kept.binary.with_extension("staged").exists());
+
+        // A failed rollback keeps it too.
+        read_only(&bin).unwrap();
+        let failed = rollback(&exe, "0.4.1", &kept);
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v2");
+        assert_eq!(kept.read().unwrap().version, "0.4.0");
+        assert_eq!(fs::read_to_string(&kept.binary).unwrap(), "v1");
+        assert_eq!(rollback(&exe, "0.4.1", &kept).unwrap(), "0.4.0");
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v1");
     }
 }
