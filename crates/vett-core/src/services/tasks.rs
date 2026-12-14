@@ -217,6 +217,14 @@ impl TaskService {
                     .fetch_pr_head(&project.root, project.require_repo()?, number)
                     .await?,
             ),
+            // The local default branch is often behind: start from origin's copy, as
+            // last fetched, when there is one (#143).
+            None if base == project.default_branch => {
+                let remote = self.vcs.remote_branches(&project.root, usize::MAX).await?;
+                remote
+                    .contains(&base)
+                    .then(|| format!("refs/remotes/origin/{base}"))
+            }
             None => None,
         };
         let worktree = self.worktree_path(&project, &slug).await?;

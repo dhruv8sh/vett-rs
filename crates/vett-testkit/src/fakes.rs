@@ -1604,6 +1604,7 @@ pub struct FakeVcs {
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
+    worktree_bases: Mutex<Vec<String>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
@@ -1726,6 +1727,10 @@ impl FakeVcs {
             .get(Path::new(root))
             .cloned()
             .unwrap_or_default()
+    }
+    /// The `base` each `create_worktree` started from, in order.
+    pub fn worktree_bases(&self) -> Vec<String> {
+        self.worktree_bases.lock().unwrap().clone()
     }
     pub fn worktree_paths(&self, root: &str) -> Vec<PathBuf> {
         match self.worktrees.lock().unwrap().get(Path::new(root)) {
@@ -1913,7 +1918,14 @@ impl Vcs for FakeVcs {
                 format!("branch `{branch}` already exists"),
             ));
         }
-        if !list.iter().any(|b| b == base) {
+        let remote_known = base.strip_prefix("refs/remotes/origin/").is_some_and(|b| {
+            self.remote_branches
+                .lock()
+                .unwrap()
+                .get(root)
+                .is_some_and(|l| l.iter().any(|r| r == b))
+        });
+        if !remote_known && !list.iter().any(|b| b == base) {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("base `{base}` does not exist"),
@@ -1932,6 +1944,7 @@ impl Vcs for FakeVcs {
             ));
         }
         list.push(branch.to_string());
+        self.worktree_bases.lock().unwrap().push(base.to_string());
         entries.push(WorktreeEntry {
             path: path.to_path_buf(),
             branch: Some(branch.to_string()),
