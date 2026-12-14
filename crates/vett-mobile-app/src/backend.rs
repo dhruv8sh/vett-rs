@@ -106,9 +106,20 @@ impl Daemon {
                 Err(e) => return send(&tx, &wake, Msg::Disconnected(e.to_string())),
             };
             send(&tx, &wake, Msg::Connected);
+            let mut inbox = vett_mobile::inbox::Inbox::default();
             while let Some(event) = events.next().await {
                 match event {
-                    Ok(_) => send(&tx, &wake, Msg::Refresh),
+                    Ok(event) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                        for n in inbox.take(std::slice::from_ref(&event), now).fresh {
+                            send(&tx, &wake, Msg::Notified(n));
+                        }
+                        if event.kind != vett_mobile::inbox::KIND {
+                            send(&tx, &wake, Msg::Refresh);
+                        }
+                    }
                     Err(e) => return send(&tx, &wake, Msg::Disconnected(e.to_string())),
                 }
             }

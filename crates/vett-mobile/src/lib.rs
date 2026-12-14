@@ -7,6 +7,7 @@
 //! The views follow the TUI's (`vett-tui`'s `ViewId`), so the two stay at parity.
 
 pub mod badges;
+pub mod inbox;
 
 use vett_api::{
     BuildDto, ItemStateDto, MilestoneDto, PRIORITIES, ProjectDto, PullRequestDto, ReviewDraftDto,
@@ -161,6 +162,8 @@ impl Action {
 pub struct Toast {
     pub text: String,
     pub ok: bool,
+    /// What tapping it opens (a notification's subject).
+    pub open: Option<Screen>,
 }
 
 /// Whose log is shown.
@@ -265,6 +268,8 @@ pub enum Msg {
     /// An action ended: what to tell the user, or why it failed.
     Done(Result<String, String>),
     DismissToast,
+    /// A notification from the daemon arrived while the app is open.
+    Notified(inbox::PhoneNotification),
     LogChunk {
         id: String,
         data: String,
@@ -629,8 +634,16 @@ impl Dashboard {
             Msg::Done(result) => {
                 let ok = result.is_ok();
                 self.toast = Some(match result {
-                    Ok(text) => Toast { text, ok: true },
-                    Err(text) => Toast { text, ok: false },
+                    Ok(text) => Toast {
+                        text,
+                        ok: true,
+                        open: None,
+                    },
+                    Err(text) => Toast {
+                        text,
+                        ok: false,
+                        open: None,
+                    },
                 });
                 if ok {
                     self.update(Msg::Refresh)
@@ -640,6 +653,10 @@ impl Dashboard {
             }
             Msg::DismissToast => {
                 self.toast = None;
+                Vec::new()
+            }
+            Msg::Notified(n) => {
+                self.notified(n);
                 Vec::new()
             }
             Msg::LogChunk {
@@ -711,6 +728,19 @@ impl Dashboard {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn notified(&mut self, n: inbox::PhoneNotification) {
+        let text = if n.body.is_empty() {
+            n.title
+        } else {
+            format!("{} · {}", n.title, n.body)
+        };
+        self.toast = Some(Toast {
+            text,
+            ok: true,
+            open: n.open,
+        });
     }
 
     fn log_chunk(

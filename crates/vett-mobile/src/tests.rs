@@ -320,7 +320,8 @@ fn a_done_action_toasts_and_refreshes_a_failed_one_only_toasts() {
         d.toast(),
         Some(&Toast {
             text: "posted".into(),
-            ok: true
+            ok: true,
+            open: None,
         })
     );
     assert_eq!(d.update(Msg::Done(Err("conflict".into()))), []);
@@ -448,4 +449,18 @@ fn starting_work_on_the_computer_is_confirmed_first() {
         number: 7,
     };
     assert!(review.question().contains("#7"));
+}
+
+#[test]
+fn a_notification_shows_and_opens_its_subject() {
+    let mut d = Dashboard::default();
+    d.update(Msg::Notified(inbox::PhoneNotification {
+        seq: 3,
+        title: "review drafted — o/a#7".into(),
+        body: "approve · 2 comments".into(),
+        open: Some(Screen::Review { id: "r1".into() }),
+    }));
+    let toast = d.toast().unwrap();
+    assert_eq!(toast.text, "review drafted — o/a#7 · approve · 2 comments");
+    assert_eq!(toast.open, Some(Screen::Review { id: "r1".into() }));
 }

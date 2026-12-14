@@ -414,6 +414,9 @@ impl MobileApp {
             })
             .inner;
         if tapped {
+            if let Some(screen) = toast.open.clone() {
+                msgs.push(Msg::Open(screen));
+            }
             msgs.push(Msg::DismissToast);
         }
     }
