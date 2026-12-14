@@ -111,6 +111,36 @@ async fn create_makes_branch_worktree_row_and_events() {
 }
 
 #[tokio::test]
+async fn default_base_starts_from_origin_when_fetched() {
+    let h = harness().await;
+    h.vcs
+        .set_remote_branches("/src/widget", &["main", "feature"]);
+    let task = h.tasks.create(new(h.widget, "fresh")).await.unwrap();
+    assert_eq!(task.base, "main", "the recorded base stays the branch name");
+
+    let mut other = new(h.widget, "explicit");
+    other.base = Some("feature".into());
+    h.vcs.add_branch("/src/widget", "feature");
+    h.tasks.create(other).await.unwrap();
+
+    assert_eq!(
+        h.vcs.worktree_bases(),
+        vec![
+            "refs/remotes/origin/main".to_string(),
+            "feature".to_string()
+        ],
+        "the default branch starts from origin's copy; an explicit base keeps its meaning"
+    );
+}
+
+#[tokio::test]
+async fn default_base_falls_back_to_local_without_a_remote() {
+    let h = harness().await;
+    h.tasks.create(new(h.widget, "offline")).await.unwrap();
+    assert_eq!(h.vcs.worktree_bases(), vec!["main".to_string()]);
+}
+
+#[tokio::test]
 async fn duplicate_slug_is_a_conflict() {
     let h = harness().await;
     h.tasks.create(new(h.widget, "fix login")).await.unwrap();

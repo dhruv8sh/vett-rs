@@ -503,7 +503,8 @@ impl Vcs for GitVcs {
     async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError> {
         const PREFIX: &str = "refs/remotes/origin/";
         // One more than asked for: `origin/HEAD` may be among them.
-        let count = format!("--count={}", limit.saturating_add(1));
+        // git takes an `int`: a larger limit means no limit.
+        let count = format!("--count={}", limit.saturating_add(1).min(i32::MAX as usize));
         let out = self
             .git(
                 root,
@@ -584,7 +585,16 @@ impl Vcs for GitVcs {
         let out = self
             .git(
                 root,
-                &["worktree", "add", "-q", "-b", branch, path_str, base],
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--no-track",
+                    "-b",
+                    branch,
+                    path_str,
+                    base,
+                ],
             )
             .await?;
         if !out.success() {
