@@ -1,10 +1,12 @@
 //! Domain types, application services and port traits for trd. No I/O lives here.
 
 pub mod agent;
+pub mod agent_adapter;
 pub mod authoring;
 pub mod base;
 pub mod build;
 pub mod cost;
+pub mod draft_prompt;
 pub mod error;
 pub mod event;
 pub mod forge;

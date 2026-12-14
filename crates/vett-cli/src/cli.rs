@@ -1721,8 +1721,8 @@ creating anything; elsewhere pass --yes.";
 /// The agent that drafts the text.
 #[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
 pub struct AuthorArgs {
-    /// The agent (only `claude`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    /// The agent: `claude` or `codex`
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
     pub agent: Option<String>,
     /// The model (default: the project's `agent.pr_issue.model`)
     #[arg(long, value_name = "MODEL")]
