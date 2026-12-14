@@ -187,6 +187,7 @@ mod tests {
         LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix-login"),
+            workspace: None,
             prompt: "fix auth".into(),
             attached: vec![Attached {
                 mention: "@/etc/x.conf".into(),

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
+use crate::ids::ProjectId;
 use crate::project::RepoSlug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -9,6 +10,36 @@ pub enum ItemState {
     Open,
     Closed,
     Merged,
+}
+
+impl ItemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            "merged" => Some(Self::Merged),
+            _ => None,
+        }
+    }
+}
+
+/// Locally cached pull request state so offline worktree checks can consult the last known PR
+/// state without making network calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPr {
+    pub project: ProjectId,
+    pub number: u64,
+    pub head_ref: String,
+    pub state: ItemState,
+    pub updated_at: Timestamp,
 }
 
 /// `Closed` means "not open": closed and merged items.
@@ -772,4 +803,100 @@ mod review_status_tests {
         .summary();
         assert_eq!(open.changes_requested_by, ["a"]);
     }
+}
+
+/// How a pull request is merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    /// A merge commit.
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// In the order vett prefers when the caller names none.
+    pub const ALL: [MergeMethod; 3] = [Self::Merge, Self::Squash, Self::Rebase];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+}
+
+/// What deciding whether to merge a pull request needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrMergeInfo {
+    pub number: u64,
+    pub state: ItemState,
+    pub is_draft: bool,
+    pub head_ref: String,
+    /// The head commit the checks ran on; the merge is refused if the head moved since.
+    pub head_sha: String,
+    pub mergeable: MergeState,
+    /// Every check run and commit status on the head commit.
+    pub checks: Vec<CiCheck>,
+    /// The merge methods the repository allows.
+    pub methods: Vec<MergeMethod>,
+    /// The branch it merges into.
+    pub base_ref: String,
+    /// What its reviews add up to; `None` when the repository requires no review.
+    pub review_decision: Option<ReviewDecision>,
+    /// The issues of the same repository it closes when merged (`Closes #N`).
+    pub closing_issues: Vec<u64>,
+    /// Review threads not resolved yet.
+    pub unresolved_threads: u32,
+}
+
+/// GitHub's verdict on a pull request's reviews (`reviewDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    /// The approvals the repository requires are not met yet.
+    ReviewRequired,
+}
+
+/// An issue, as the dependency graph refers to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    pub repo: RepoSlug,
+    pub number: u64,
+    pub title: String,
+    pub state: ItemState,
+    pub url: String,
+}
+
+/// An issue blocking another, with the pull requests that close it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub issue: IssueRef,
+    /// Pull requests of the blocker's repository that close it, any state.
+    pub prs: Vec<(u64, ItemState)>,
+}
+
+/// An issue blocked by another, with everything blocking it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependent {
+    pub issue: IssueRef,
+    pub blocked_by: Vec<IssueRef>,
+}
+
+/// An issue's place in the dependency graph: what blocks it, its sub-issues, and what it
+/// blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLinks {
+    pub issue: IssueRef,
+    pub blocked_by: Vec<Blocker>,
+    pub sub_issues: Vec<IssueRef>,
+    pub blocking: Vec<Dependent>,
 }

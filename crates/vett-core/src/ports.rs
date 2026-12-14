@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr,
-    ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
+    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue,
+    NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -30,7 +30,7 @@ use crate::review::{
 use crate::selection::{Origin, PersonaRef, Profile, ProfileName};
 use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
-use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -276,6 +276,22 @@ pub trait Forge: Send + Sync {
         number: u64,
         milestone: Option<&str>,
     ) -> Result<(), PortError>;
+    /// Pull request `number`'s state, mergeability, checks and the merge methods `repo`
+    /// allows.
+    async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError>;
+    /// Merges pull request `number` with `method`, only while its head is still `head_sha`.
+    async fn merge_pr(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        method: MergeMethod,
+        head_sha: &str,
+    ) -> Result<(), PortError>;
+    /// Changes the branch pull request `number` merges into.
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError>;
+    /// Issue `number`'s blockers, sub-issues and dependents. `NotFound` when there is no
+    /// such issue.
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError>;
     /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
     async fn set_pr_draft(
         &self,
@@ -371,6 +387,9 @@ pub trait Vcs: Send + Sync {
     /// Commits reachable from the worktree at `path`'s `HEAD` that no remote-tracking branch
     /// has (as last fetched). A branch never pushed counts all its commits.
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError>;
+    /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
+    /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
@@ -401,6 +420,16 @@ pub trait Vcs: Send + Sync {
     ) -> Result<Vec<LocalBranch>, PortError>;
     /// Force-deletes the local branch. Succeeds when it does not exist.
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
+    /// Whether local branch `branch` is fully merged into `HEAD` (or does not exist).
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// Deletes the local branch with `-d` unless `force` (`-D`). Returns `Conflict` when
+    /// `!force` and the branch has unmerged commits. Succeeds when it does not exist.
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError>;
     /// Fetches pull request `number` of `repo` from the remote whose URL names `repo` (the
     /// remote `origin` when none does) into `refs/vett/review/<id>/head` and its
     /// base branch into `refs/vett/review/<id>/base` (refs private to review `id`, so
@@ -481,6 +510,15 @@ pub trait Vcs: Send + Sync {
         dirs: &[&str],
         max_bytes: usize,
     ) -> Result<Vec<RepoFile>, PortError>;
+    /// Offline git status of the worktree at `path` (unpushed commits and whether its work is
+    /// merged into `default_branch`). Never touches the network.
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        default_branch: &str,
+        since: Option<Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError>;
 }
 
 /// Disk usage and build-output cleanup of worktrees. The walks block; an adapter runs them
@@ -507,6 +545,26 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, PortError>;
     /// Oldest first (by `created_at`, then slug); all projects when `project` is `None`.
     async fn list_tasks(&self, project: Option<ProjectId>) -> Result<Vec<Task>, PortError>;
+    /// Replaces locally cached pull request states for `project` (used offline by worktree
+    /// suggestions).
+    async fn upsert_cached_prs(
+        &self,
+        project: ProjectId,
+        prs: &[CachedPr],
+    ) -> Result<(), PortError> {
+        let _ = (project, prs);
+        Ok(())
+    }
+    /// Lists locally cached pull requests (for `project` alone when given).
+    async fn list_cached_prs(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CachedPr>, PortError> {
+        let _ = project;
+        Ok(Vec::new())
+    }
+    /// Deletes the task with `id`, returning whether a row existed.
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError>;
 }
 
 /// The Claude Code sessions running on this machine.

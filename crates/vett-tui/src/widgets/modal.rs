@@ -101,6 +101,15 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// How a modal shows its lines.
+#[derive(Debug, Clone, Copy, Default)]
+struct LineOpts {
+    /// Colour verdict markers.
+    marks: bool,
+    /// Keep lines whole and scroll them sideways instead of wrapping.
+    nowrap: bool,
+}
+
 /// Draws `lines` in a centred, bordered box that fits the screen. Lines are wrapped first so
 /// the height is exact; what does not fit scrolls (`scroll` is the first shown line, clamped)
 /// and the border says so. The buttons sit in the bottom border, so they are never cut off.
@@ -111,14 +120,32 @@ fn render_scrolling(
     buttons: &[Button],
     border: Style,
     scroll: &Scroll,
-    marks: bool,
+    opts: LineOpts,
 ) -> ModalHit {
+    let LineOpts { marks, nowrap } = opts;
     let width = frame.area().width.saturating_sub(8).clamp(20, 100);
     let inner = usize::from(width.saturating_sub(2));
+    let style = |l: String| if marks { marked(&l) } else { Line::from(l) };
+    if nowrap {
+        // Long lines stay whole; h/l scroll them sideways.
+        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let max_x = u16::try_from(longest.saturating_sub(inner)).unwrap_or(u16::MAX);
+        scroll.max_x.set(max_x);
+        let x = scroll.x.min(max_x);
+        let text: Vec<Line> = lines
+            .iter()
+            .map(|l| style(l.chars().skip(usize::from(x)).collect()))
+            .collect();
+        let mut title = title;
+        if max_x > 0 {
+            title.push_span(Span::from(format!("· h/l ◀ {x}/{max_x} ▶ ")));
+        }
+        return render_scrolling_lines(frame, title, text, buttons, border, scroll, width);
+    }
     let text: Vec<Line> = lines
         .iter()
         .flat_map(|l| wrap(l, inner))
-        .map(|l| if marks { marked(&l) } else { Line::from(l) })
+        .map(style)
         .collect();
     render_scrolling_lines(frame, title, text, buttons, border, scroll, width)
 }
@@ -193,6 +220,9 @@ fn marked(line: &str) -> Line<'static> {
 pub struct Scroll {
     pub offset: u16,
     max: Cell<u16>,
+    /// Columns scrolled sideways (no-wrap dialogs only).
+    pub x: u16,
+    max_x: Cell<u16>,
 }
 
 impl Scroll {
@@ -208,6 +238,16 @@ impl Scroll {
             Nav::Bottom => max,
         }
         .min(max);
+    }
+
+    /// Scrolls sideways by 8 columns, within the range learnt at the last draw.
+    pub fn pan(&mut self, right: bool) {
+        let x = if right {
+            self.x.saturating_add(8)
+        } else {
+            self.x.saturating_sub(8)
+        };
+        self.x = x.min(self.max_x.get());
     }
 }
 
@@ -232,6 +272,8 @@ pub struct ConfirmDialog {
     pub extras: Vec<(char, String)>,
     /// Colours verdict markers (`✔`, `✘`, `●`) in the lines.
     pub marks: bool,
+    /// Lines are not wrapped; h/l scroll them sideways.
+    pub nowrap: bool,
     pub scroll: Scroll,
 }
 
@@ -247,8 +289,16 @@ impl ConfirmDialog {
             alt: None,
             extras: Vec::new(),
             marks: false,
+            nowrap: false,
             scroll: Scroll::default(),
         }
+    }
+
+    /// Keeps long lines whole and scrolls them sideways with h/l.
+    #[must_use]
+    pub fn with_nowrap(mut self) -> Self {
+        self.nowrap = true;
+        self
     }
 
     /// A second key that confirms differently (e.g. `f`: post all, allowing stale heads).
@@ -357,7 +407,10 @@ impl ConfirmDialog {
             &self.buttons(),
             Style::new().yellow(),
             &self.scroll,
-            self.marks,
+            LineOpts {
+                marks: self.marks,
+                nowrap: self.nowrap,
+            },
         )
     }
 }
@@ -393,7 +446,7 @@ impl Notice {
             )],
             Style::new().red().bold(),
             &self.scroll,
-            false,
+            LineOpts::default(),
         )
     }
 }
@@ -641,6 +694,23 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn a_nowrap_dialog_keeps_lines_whole_and_scrolls_sideways() {
+        let long = format!("remove  /wt/{} (merged into main)", "x".repeat(80));
+        let mut dialog = ConfirmDialog::new("Suggested", vec![long, "short".into()]).with_nowrap();
+        let first = screen(&dialog, 60, 12);
+        assert!(first.contains("remove  /wt/x"), "{first}");
+        assert!(!first.contains("merged into main"), "{first}");
+        assert_eq!(first.matches("short").count(), 1, "{first}");
+        assert!(first.contains("h/l"), "{first}");
+        for _ in 0..20 {
+            dialog.scroll.pan(true);
+        }
+        let right = screen(&dialog, 60, 12);
+        assert!(right.contains("merged into main)"), "{right}");
+        assert!(!right.contains("remove  /wt"), "{right}");
     }
 
     #[test]

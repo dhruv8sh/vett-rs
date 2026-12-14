@@ -229,6 +229,96 @@ pub async fn set_pr_draft(
     Ok(Json(convert::item_update(update)))
 }
 
+/// `POST /v1/forge/prs/{owner}/{name}/{number}/merge`: merges the pull request and moves
+/// its task to `done`.
+pub async fn merge_pr(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::MergePrReq>,
+) -> Result<Json<vett_api::MergedPrDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let method = match req.method.as_deref() {
+        None => None,
+        Some(m) => Some(vett_core::forge::MergeMethod::parse(m).ok_or_else(|| {
+            ApiError::usage(format!(
+                "unknown merge method `{m}`: use merge, squash or rebase"
+            ))
+        })?),
+    };
+    let report = s
+        .tasks
+        .merge_pr(
+            &repo,
+            number,
+            vett_core::services::pr_merge::MergeOpts {
+                method,
+                force: req.force,
+                dry_run: req.dry_run,
+                stack: req.stack,
+            },
+        )
+        .await?;
+    let mut tasks_dto = Vec::new();
+    for m in &report.merged {
+        let dto = match &m.task {
+            Some(t) => {
+                let project = s.projects.find(&t.project.to_string()).await.ok();
+                Some(convert::task(t, project.as_ref()))
+            }
+            None => None,
+        };
+        tasks_dto.push(dto);
+    }
+    let mut stack: Vec<vett_api::StackMergeDto> = report
+        .merged
+        .iter()
+        .zip(tasks_dto)
+        .map(|(m, task)| vett_api::StackMergeDto {
+            number: m.number,
+            method: m.method.map(|x| x.as_str().to_string()),
+            head_ref: m.head_ref.clone(),
+            retargeted: m.retargeted.clone(),
+            task,
+            settled: m.settled,
+        })
+        .collect();
+    let target = stack.pop_if(|m| m.number == report.number);
+    Ok(Json(vett_api::MergedPrDto {
+        repo: report.repo.to_string(),
+        number: report.number,
+        method: target.as_ref().and_then(|t| t.method.clone()),
+        already_merged: target.as_ref().is_some_and(|t| t.method.is_none()),
+        head_ref: report.head_ref.clone(),
+        settled: target.as_ref().is_some_and(|t| t.settled),
+        retargeted: target.as_ref().and_then(|t| t.retargeted.clone()),
+        task: target.and_then(|t| t.task),
+        checks: report
+            .checks
+            .iter()
+            .map(|c| vett_api::MergeCheckDto {
+                pr: c.pr,
+                name: c.name.clone(),
+                status: c.status.as_str().to_string(),
+                detail: c.detail.clone(),
+                url: c.url.clone(),
+            })
+            .collect(),
+        stack,
+        unblocked: report
+            .unblocked
+            .iter()
+            .map(|i| vett_api::UnblockedIssueDto {
+                repo: i.repo.to_string(),
+                number: i.number,
+                title: i.title.clone(),
+                url: i.url.clone(),
+            })
+            .collect(),
+        forced: report.forced,
+        dry_run: report.dry_run,
+    }))
+}
+
 /// `POST /v1/forge/items/{owner}/{name}/{number}/labels`.
 pub async fn edit_labels(
     State(s): State<AppState>,

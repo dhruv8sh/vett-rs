@@ -362,6 +362,12 @@ pub fn worktree_map() -> vett_api::WorktreeMapDto {
             dirty: Some(false),
             missing: false,
             agents: Some(agents),
+            suggestion: None,
+            suggestion_reason: None,
+            pr_number: None,
+            pr_state: None,
+            task_status: None,
+            unpushed: None,
         }
     };
     let mut fix = row(
@@ -373,6 +379,7 @@ pub fn worktree_map() -> vett_api::WorktreeMapDto {
     );
     fix.dirty = Some(true);
     vett_api::WorktreeMapDto {
+        quick: false,
         items: vec![
             row(
                 "/repo",
@@ -689,6 +696,7 @@ pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
                 json!(300),
             ),
         ],
+        problems: Vec::new(),
     }
 }
 

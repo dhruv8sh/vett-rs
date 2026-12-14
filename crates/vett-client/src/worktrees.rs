@@ -13,6 +13,21 @@ impl Client {
         self.get_query(routes::WORKTREES_MAP, params).await
     }
 
+    /// [`Self::worktree_map`] without the slow per-worktree git work: rows, kinds, tasks, pull
+    /// requests and agents only (`quick` is set; dirty and suggestion fields are empty).
+    pub async fn worktree_map_quick(
+        &self,
+        params: &ScopeParams,
+    ) -> Result<WorktreeMapDto, ClientError> {
+        let params = vett_api::WorktreeMapParams {
+            scope: params.scope,
+            cwd: params.cwd.clone(),
+            projects: params.projects.clone(),
+            quick: true,
+        };
+        self.get_query(routes::WORKTREES_MAP, &params).await
+    }
+
     /// `GET /v1/worktrees/du`: the disk each worktree in scope uses.
     pub async fn worktree_du(
         &self,

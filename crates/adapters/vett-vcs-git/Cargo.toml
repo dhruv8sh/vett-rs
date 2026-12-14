@@ -14,6 +14,7 @@ rust-version.workspace = true
 vett-core.workspace = true
 vett-proc.workspace = true
 async-trait.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

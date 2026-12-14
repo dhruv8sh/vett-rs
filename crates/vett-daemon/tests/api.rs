@@ -949,6 +949,22 @@ async fn task_lifecycle_over_http() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
     assert_eq!(again["error"]["code"], "refused");
+
+    let (status, deleted) = call(
+        &h.app,
+        "DELETE",
+        "/v1/tasks/fix-login?remove_worktree=true&delete_branch=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["slug"], "fix-login");
+    assert_eq!(deleted["branch_deleted"], true);
+    assert!(deleted.get("branch_error").is_none());
+
+    let (status, list) = call(&h.app, "GET", "/v1/tasks", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -2188,6 +2204,9 @@ async fn reviews_start_with_the_default_none_or_a_path_guide() {
     for n in 9..=11 {
         h.forge
             .add_review_request(review_request("acme/widget", n, "2026-11-20T00:00:00Z"));
+        // Without a head the run fails its fetch, racing the dedup check below.
+        h.vcs
+            .set_pr_head(root.to_str().unwrap(), n, &format!("head-{n}"));
     }
     // Nothing remembered: default is no guide.
     let run = h
@@ -3172,6 +3191,80 @@ mod authoring {
                 commits: vec!["Fix".into()],
             },
         );
+    }
+
+    fn merge_info(checks: Vec<vett_core::forge::CiCheck>) -> vett_core::forge::PrMergeInfo {
+        vett_core::forge::PrMergeInfo {
+            number: 5,
+            state: vett_core::forge::ItemState::Open,
+            is_draft: false,
+            head_ref: "vett/42-fix".into(),
+            head_sha: "abc".into(),
+            mergeable: vett_core::forge::MergeState::Mergeable,
+            checks,
+            methods: vec![vett_core::forge::MergeMethod::Squash],
+            base_ref: "main".into(),
+            review_decision: None,
+            closing_issues: Vec::new(),
+            unresolved_threads: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn merging_a_pull_request_settles_its_task() {
+        let h = harness();
+        with_task(&h).await;
+        h.forge
+            .set_merge_info("acme/widget", merge_info(Vec::new()));
+
+        let (status, bad) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({"method": "octopus"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+        let (status, d) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        assert_eq!(d["method"], "squash");
+        assert_eq!(d["already_merged"], false);
+        assert_eq!(d["settled"], true);
+        assert_eq!(d["task"]["slug"], "42-fix");
+        assert_eq!(d["task"]["status"], "done");
+        assert_eq!(d["task"]["pr_number"], 5);
+    }
+
+    #[tokio::test]
+    async fn merging_is_refused_while_checks_fail() {
+        let h = harness();
+        with_task(&h).await;
+        h.forge.set_merge_info(
+            "acme/widget",
+            merge_info(vec![vett_core::forge::CiCheck {
+                name: "test".into(),
+                state: vett_core::forge::CiConclusion::Failure,
+                detail: String::new(),
+                url: None,
+            }]),
+        );
+        let (status, e) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/prs/acme/widget/5/merge",
+            Some(json!({})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "{e}");
+        assert!(e.to_string().contains("checks failing: test"), "{e}");
+        assert_eq!(h.forge.merges(), Vec::new());
     }
 
     #[tokio::test]
@@ -4313,6 +4406,98 @@ async fn worktree_gc_follows_the_policy_and_du_measures() {
     assert_eq!(done["actions"][0]["action"], "clean_build", "{done}");
     assert!(!target.exists());
     assert!(task_path.exists());
+}
+
+#[tokio::test]
+async fn worktree_suggested_prune_and_task_sync_cache_work_offline() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src/widget");
+    std::fs::create_dir_all(&root).unwrap();
+    h.vcs.add_repo(
+        &root.display().to_string(),
+        repo_info(&root.display().to_string(), Some("acme/widget")),
+    );
+    let (_, project) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({ "path": root })),
+    )
+    .await;
+    let project_id = project["id"].as_str().unwrap();
+
+    // Create a task via the API.
+    let wt_path = h.state.paths.managed_worktrees().join("widget/fix-it");
+    std::fs::create_dir_all(&wt_path).unwrap();
+    let (code, created) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({ "project": project_id, "name": "Fix it" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{created}");
+    let branch = created["branch"].as_str().unwrap().to_string();
+    let wt_str = created["worktree"].as_str().unwrap().to_string();
+
+    h.vcs.set_worktrees(
+        &root.display().to_string(),
+        vec![
+            worktree(&root.display().to_string(), Some("main")),
+            worktree(&wt_str, Some(&branch)),
+        ],
+    );
+
+    // Sync PRs caches the merged PR locally and transitions the task to done.
+    let mut merged_pr = pr(
+        "acme/widget",
+        42,
+        "me",
+        ItemState::Merged,
+        "2026-12-01T00:00:00Z",
+    );
+    merged_pr.head_ref = branch.clone();
+    h.forge.add_pr(merged_pr);
+    let (code, sync) = call(&h.app, "POST", "/v1/tasks/sync-prs", None).await;
+    assert_eq!(code, StatusCode::OK, "{sync}");
+    assert_eq!(sync["moved"].as_array().unwrap().len(), 1, "{sync}");
+
+    // Worktrees map shows `removable` from offline cache/DB without calling forge.
+    let (code, map) = call(&h.app, "GET", "/v1/worktrees/map", None).await;
+    assert_eq!(code, StatusCode::OK, "{map}");
+    let wt_row = map["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"] == wt_str)
+        .unwrap();
+    assert_eq!(wt_row["suggestion"], "removable", "{wt_row}");
+    assert_eq!(wt_row["suggestion_reason"], "PR #42 merged", "{wt_row}");
+    assert_eq!(wt_row["pr_number"], 42, "{wt_row}");
+
+    // Dry-run suggested prune matches the map.
+    let (code, dry) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "suggested": true, "dry_run": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{dry}");
+    assert_eq!(dry["removed"], json!([wt_str]), "{dry}");
+
+    // Real suggested prune with delete_branch removes it and deletes its branch.
+    let (code, done) = call(
+        &h.app,
+        "POST",
+        "/v1/worktrees/prune",
+        Some(json!({ "suggested": true, "delete_branch": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(done["removed"], json!([wt_str]), "{done}");
+    assert_eq!(done["branches_deleted"], json!([branch]), "{done}");
 }
 
 #[tokio::test]

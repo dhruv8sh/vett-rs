@@ -23,7 +23,8 @@ use crate::widgets::filter::NO_MATCH;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
 pub const KEYS: &[(&str, &str)] = &[
-    ("o / enter", "open the issue in the browser"),
+    ("enter", "inspect the issue and its actions"),
+    ("o", "open the issue in the browser"),
     (
         "l",
         "start a task for the issue and launch claude on it (as in milestone items)",
@@ -164,13 +165,26 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             app.info("refreshing…");
             Some(Vec::new())
         }
-        KeyCode::Char('o') | KeyCode::Enter => {
+        KeyCode::Char('o') => {
             let Some(url) = view.selected().map(|i| i.url.clone()) else {
                 app.info("nothing selected");
                 return Some(Vec::new());
             };
             app.info(format!("opening {url}"));
             Some(vec![Effect::OpenUrl(url)])
+        }
+        KeyCode::Enter => {
+            let Some(item) = view.selected().cloned() else {
+                app.info("nothing selected");
+                return Some(Vec::new());
+            };
+            let priority = item
+                .priority
+                .as_ref()
+                .map(|p| fmt::board_text(Some(p)).to_string());
+            let forge = as_forge_item(&item);
+            milestones::inspect_forge_item(app, &item.repo, &forge, priority.as_deref());
+            Some(Vec::new())
         }
         KeyCode::Char('l') => {
             let Some(issue) = view.selected().map(as_forge_item) else {
@@ -315,7 +329,7 @@ pub fn draw(app: &App, open: &OpenView, frame: &mut Frame, area: Rect) {
     .empty(&empty)
     .render(frame, table);
     let footer = Line::from(
-        " esc back · enter/o open · l launch issue · m milestone · L labels · / filter · r refresh",
+        " esc back · enter inspect · o open · l launch issue · m milestone · L labels · / filter · r refresh",
     )
     .dim();
     frame.render_widget(Paragraph::new(footer), foot);
@@ -473,5 +487,21 @@ mod tests {
         let screen = render(&app, 120, 20);
         assert!(screen.contains("⚠"), "{screen}");
         assert!(screen.contains("gh auth refresh -s project"), "{screen}");
+    }
+
+    #[test]
+    fn enter_on_view_item_opens_inspect_popup_with_actions() {
+        let mut app = on_view();
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 120, 24);
+        assert!(screen.contains("Issue o/a#1613"), "{screen}");
+        assert!(screen.contains("launch"), "{screen}");
+        assert!(screen.contains("milestone"), "{screen}");
+        assert!(screen.contains("labels"), "{screen}");
+        let fx = update(&mut app, key('o'));
+        assert!(fx.contains(&Effect::OpenUrl(
+            "https://github.com/o/a/issues/1613".into()
+        )));
+        assert!(app.modal.is_none());
     }
 }

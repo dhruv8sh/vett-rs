@@ -22,6 +22,7 @@ pub struct Config {
     pub builds: BuildsConfig,
     pub agents: AgentsConfig,
     pub terminal: TerminalConfig,
+    pub worktrees: WorktreesConfig,
     /// Per repository (`"owner/name"`) settings.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, RepoConfig>,
@@ -121,6 +122,18 @@ impl Config {
                 serde_json::Value::from(vett_core::settings::quote_word(command)),
             );
         }
+        if let Some(dir) = self
+            .worktrees
+            .dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            layer.insert(
+                "worktree.dir".to_string(),
+                serde_json::Value::from(dir.to_string()),
+            );
+        }
         layer
     }
 
@@ -212,6 +225,16 @@ pub struct TerminalConfig {
     /// `$TERMINAL`, else the first of those found on `PATH`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+}
+
+/// Where new task worktrees are created when `worktree.dir` is not overridden in settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreesConfig {
+    /// Base directory for new task worktrees (relative to the project root, or an
+    /// absolute/`~/` path). Default: vett's data directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

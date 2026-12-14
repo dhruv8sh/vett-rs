@@ -38,10 +38,14 @@ pub enum Resource {
     WorktreeSizes,
     /// The dependency graph across issues (asks GitHub; the Graph tab).
     IssueGraph,
+    /// The worktree map with its slow git state (local changes, unpushed and merged state,
+    /// removal suggestions). `Worktrees` asks quickly without it and shows rows at once;
+    /// this fills the status in when it arrives, less often.
+    WorktreeStates,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 12] = [
+    pub const ALL: [Resource; 13] = [
         Self::Status,
         Self::Projects,
         Self::Builds,
@@ -54,6 +58,7 @@ impl Resource {
         Self::Worktrees,
         Self::WorktreeSizes,
         Self::IssueGraph,
+        Self::WorktreeStates,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
@@ -66,7 +71,11 @@ impl Resource {
 
     /// Only fetched while a view shows it (it asks GitHub, or scans processes).
     pub fn only_when_shown(self) -> bool {
-        self.is_forge() || matches!(self, Self::Worktrees | Self::WorktreeSizes)
+        self.is_forge()
+            || matches!(
+                self,
+                Self::Worktrees | Self::WorktreeSizes | Self::WorktreeStates
+            )
     }
 
     pub fn label(self) -> &'static str {
@@ -83,6 +92,7 @@ impl Resource {
             Self::Worktrees => "worktrees",
             Self::WorktreeSizes => "worktree sizes",
             Self::IssueGraph => "issue graph",
+            Self::WorktreeStates => "worktree status",
         }
     }
 
@@ -91,6 +101,10 @@ impl Resource {
         // A draft edit changes nothing GitHub-side: do not make it ask `gh` again.
         if kind == "review.edited" {
             return &[Self::Reviews];
+        }
+        // A removable-worktree notice changes no state: the map already shows it.
+        if kind == "worktree.removable" {
+            return &[];
         }
         let family = kind.split('.').next().unwrap_or(kind);
         match family {
@@ -104,7 +118,12 @@ impl Resource {
                 Self::Costs,
             ],
             "cost" => &[Self::Costs],
-            "task" | "worktree" => &[Self::Tasks, Self::Worktrees, Self::WorktreeSizes],
+            "task" | "worktree" => &[
+                Self::Tasks,
+                Self::Worktrees,
+                Self::WorktreeSizes,
+                Self::WorktreeStates,
+            ],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
             "issue" => &[Self::Milestones, Self::IssueGraph],
@@ -138,6 +157,7 @@ pub enum Loaded {
     ProjectViews(ListDto<vett_api::BoardViewsDto>),
     Costs(vett_api::CostSummaryDto),
     Worktrees(vett_api::WorktreeMapDto),
+    WorktreeStates(vett_api::WorktreeMapDto),
     WorktreeSizes(ListDto<vett_api::DiskUsageDto>),
     IssueGraph(vett_api::IssueGraphDto),
 }
@@ -155,6 +175,7 @@ impl Loaded {
             Self::Milestones(_) | Self::ProjectViews(_) => Resource::Milestones,
             Self::Costs(_) => Resource::Costs,
             Self::Worktrees(_) => Resource::Worktrees,
+            Self::WorktreeStates(_) => Resource::WorktreeStates,
             Self::WorktreeSizes(_) => Resource::WorktreeSizes,
             Self::IssueGraph(_) => Resource::IssueGraph,
         }
@@ -226,10 +247,26 @@ pub enum Done {
     },
     /// A task's priority was changed.
     TaskUpdated(Box<TaskDto>),
+    /// A task was abandoned.
+    TaskAbandoned {
+        slug: String,
+        worktree_removed: bool,
+    },
+    /// A task was deleted.
+    TaskDeleted {
+        slug: String,
+        worktree_removed: bool,
+        branch_deleted: bool,
+        branch_error: Option<String>,
+    },
     /// A terminal with a shell was opened in the worktree `path`.
     ShellOpened {
         path: String,
         terminal: String,
+    },
+    /// VS Code was opened at `path`.
+    VscodeOpened {
+        path: String,
     },
 }
 
@@ -393,6 +430,13 @@ pub enum Msg {
         what: String,
         error: ErrorBody,
     },
+    /// Deleting task `id` failed (e.g. `Conflict` when the worktree has local changes).
+    TaskDeleteFailed {
+        id: String,
+        slug: String,
+        delete_branch: bool,
+        error: ErrorBody,
+    },
     /// An [`Effect::Suspend`](crate::effect::Effect::Suspend) command finished.
     Resumed {
         tag: String,
@@ -407,6 +451,7 @@ pub enum Msg {
     /// The answer to `Effect::PruneWorktrees`.
     WorktreesPruned {
         dry_run: bool,
+        suggested: bool,
         result: Result<vett_api::PruneReportDto, ErrorBody>,
     },
     /// The answer to an `Effect::Author` of form `session`.

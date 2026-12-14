@@ -24,6 +24,7 @@ use crate::widgets::{
 
 pub const SHOWN: &[Resource] = &[Resource::Builds];
 pub const KEYS: &[(&str, &str)] = &[
+    ("enter", "inspect the build and its actions"),
     ("c", "cancel the selected build (asks first)"),
     ("R", "run the selected build again (asks first)"),
     ("f", "how to fetch files from the selected remote build"),
@@ -250,45 +251,144 @@ pub fn selected(app: &App) -> Option<&BuildDto> {
     rows.get(i).copied()
 }
 
+pub(crate) fn confirm_cancel_by_id(app: &mut App, id: &str) {
+    let Some(build) = app
+        .data
+        .builds
+        .iter()
+        .flatten()
+        .find(|b| b.id == id)
+        .cloned()
+    else {
+        app.info("no build selected");
+        return;
+    };
+    confirm_cancel_build(app, &build);
+}
+
+pub(crate) fn confirm_rerun_by_id(app: &mut App, id: &str) {
+    let Some(build) = app
+        .data
+        .builds
+        .iter()
+        .flatten()
+        .find(|b| b.id == id)
+        .cloned()
+    else {
+        app.info("no build selected");
+        return;
+    };
+    confirm_rerun_build(app, &build);
+}
+
+fn confirm_cancel_build(app: &mut App, build: &BuildDto) {
+    if !is_active(build) {
+        let text = format!("build {} already {}", build.short_id, build.state);
+        app.info(text);
+        return;
+    }
+    let dialog = ConfirmDialog::new(
+        format!("Cancel build {}?", build.short_id),
+        vec![
+            format!("command  {}", build.command),
+            format!("state    {}", build.state),
+            format!("cwd      {}", build.cwd),
+        ],
+    );
+    let id = build.id.clone();
+    app.confirm(dialog, Action::CancelBuild { id });
+}
+
+fn confirm_rerun_build(app: &mut App, build: &BuildDto) {
+    let dialog = ConfirmDialog::new(
+        format!("Run build {} again?", build.short_id),
+        vec![
+            format!("command  {}", build.command),
+            format!("cwd      {}", build.cwd),
+            format!("on       {}", build.target),
+        ],
+    );
+    let id = build.id.clone();
+    app.confirm(dialog, Action::RerunBuild { id });
+}
+
+fn inspect(app: &mut App) {
+    let Some(b) = selected(app).cloned() else {
+        app.info("no build selected");
+        return;
+    };
+    let mut lines = vec![format!("command  {}", b.command)];
+    if let Some(p) = &b.project {
+        lines.push(format!("project  {p}"));
+    }
+    if let Some(t) = &b.task {
+        lines.push(format!("task     {t}"));
+    }
+    lines.push(format!("state    {}", state_text(&b)));
+    lines.push(format!("on       {}", where_text(&b)));
+    lines.push(format!("cwd      {}", b.cwd));
+    lines.push(format!("priority {}", b.priority));
+    lines.push(format!("by       {}", b.requested_by));
+    if let Some(w) = &b.waiting {
+        lines.push(format!("waiting  {w}"));
+    }
+    if let Some(fb) = &b.fallback {
+        lines.push(format!("fallback {fb}"));
+    }
+    if let Some(r) = &b.reason {
+        lines.push(format!("reason   {r}"));
+    }
+    let mut extras = Vec::new();
+    let (mut dialog, primary) = if is_active(&b) {
+        extras.push(('R', Action::ConfirmRerunBuild(b.id.clone())));
+        (
+            ConfirmDialog::new(format!("Build {} ({})", b.short_id, state_text(&b)), lines)
+                .with_key('c', "cancel build")
+                .with_extra('R', "run again")
+                .with_esc("close"),
+            Action::ConfirmCancelBuild(b.id.clone()),
+        )
+    } else {
+        (
+            ConfirmDialog::new(format!("Build {} ({})", b.short_id, state_text(&b)), lines)
+                .with_key('R', "run again")
+                .with_esc("close"),
+            Action::ConfirmRerunBuild(b.id.clone()),
+        )
+    };
+    if b.ran_on == "local" {
+        dialog = dialog.with_extra('t', "terminal");
+        extras.push((
+            't',
+            Action::OpenShell {
+                path: b.cwd,
+                project: b.project.unwrap_or_default(),
+            },
+        ));
+    }
+    app.confirm_with(dialog, primary, extras);
+}
+
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     match key.code {
+        KeyCode::Enter => {
+            inspect(app);
+            Some(Vec::new())
+        }
         KeyCode::Char('c') => {
-            let Some(build) = selected(app) else {
+            let Some(build) = selected(app).cloned() else {
                 app.info("no build selected");
                 return Some(Vec::new());
             };
-            if !is_active(build) {
-                let text = format!("build {} already {}", build.short_id, build.state);
-                app.info(text);
-                return Some(Vec::new());
-            }
-            let dialog = ConfirmDialog::new(
-                format!("Cancel build {}?", build.short_id),
-                vec![
-                    format!("command  {}", build.command),
-                    format!("state    {}", build.state),
-                    format!("cwd      {}", build.cwd),
-                ],
-            );
-            let id = build.id.clone();
-            app.confirm(dialog, Action::CancelBuild { id });
+            confirm_cancel_build(app, &build);
             Some(Vec::new())
         }
         KeyCode::Char('R') => {
-            let Some(build) = selected(app) else {
+            let Some(build) = selected(app).cloned() else {
                 app.info("no build selected");
                 return Some(Vec::new());
             };
-            let dialog = ConfirmDialog::new(
-                format!("Run build {} again?", build.short_id),
-                vec![
-                    format!("command  {}", build.command),
-                    format!("cwd      {}", build.cwd),
-                    format!("on       {}", build.target),
-                ],
-            );
-            let id = build.id.clone();
-            app.confirm(dialog, Action::RerunBuild { id });
+            confirm_rerun_build(app, &build);
             Some(Vec::new())
         }
         KeyCode::Char('f') => {
@@ -844,5 +944,39 @@ mod tests {
         }
         let ids: Vec<&str> = ordered(&app).iter().map(|b| b.short_id.as_str()).collect();
         assert_eq!(ids, vec!["rem00009"]);
+    }
+
+    #[test]
+    fn enter_opens_build_inspect_popup_and_actions() {
+        let mut app = on_builds();
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 110, 30);
+        assert!(screen.contains("Build run00001 (running)"), "{screen}");
+        assert!(screen.contains("cancel build"), "{screen}");
+        assert!(screen.contains("run again"), "{screen}");
+        assert!(screen.contains("terminal"), "{screen}");
+        update(&mut app, key('c'));
+        let screen = render(&app, 110, 30);
+        assert!(screen.contains("Cancel build run00001?"), "{screen}");
+        update(&mut app, code(KeyCode::Esc));
+
+        update(&mut app, key('j'));
+        update(&mut app, key('j'));
+        update(&mut app, code(KeyCode::Enter));
+        let screen = render(&app, 110, 30);
+        assert!(screen.contains("Build fin00003 (failed (2))"), "{screen}");
+        update(&mut app, key('R'));
+        assert!(render(&app, 110, 30).contains("Run build fin00003 again?"));
+        update(&mut app, code(KeyCode::Esc));
+
+        update(&mut app, code(KeyCode::Enter));
+        let fx = update(&mut app, key('t'));
+        assert_eq!(
+            fx,
+            vec![Effect::OpenShell {
+                path: "/src/trd".into(),
+                project: "vett".into(),
+            }]
+        );
     }
 }

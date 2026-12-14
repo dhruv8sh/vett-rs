@@ -1,6 +1,7 @@
 //! Tasks: every task with its priority, state, branch and worktree, most urgent first.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -9,18 +10,25 @@ use ratatui::style::Stylize;
 use ratatui::text::Span;
 use ratatui::widgets::Cell;
 
-use crate::app::App;
+use crate::app::{Action, App};
 use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
-use vett_api::TaskDto;
+use vett_api::{ErrorBody, ErrorCode, TaskDto};
 
-use crate::widgets::{Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow};
+use crate::widgets::{
+    ConfirmDialog, Filter, ListSelection, Nav, PaneId, SelectableTable, TableRow,
+};
 
 pub const SHOWN: &[Resource] = &[Resource::Tasks];
 pub const KEYS: &[(&str, &str)] = &[
+    (
+        "enter",
+        "inspect task and pick action (launch, terminal, vscode, delete)",
+    ),
     ("l", "launch claude for the task in a new terminal window"),
     ("n", "new task (then launch, optionally)"),
+    ("x", "delete task and remove its worktree (asks first)"),
     (
         "+ / -",
         "raise / lower the task's priority (urgent, high, normal, low)",
@@ -123,8 +131,241 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             super::new_task::open(app, project);
             Some(Vec::new())
         }
+        KeyCode::Enter => {
+            inspect_selected(app);
+            Some(Vec::new())
+        }
+        KeyCode::Char('x') => {
+            let tasks = visible(app);
+            let task = app
+                .tasks
+                .sel
+                .selected(tasks.len())
+                .map(|i| tasks[i].clone());
+            if let Some(task) = task {
+                return Some(confirm_delete(app, &task));
+            }
+            app.error("no task selected");
+            Some(Vec::new())
+        }
         _ => None,
     }
+}
+
+fn inspect_selected(app: &mut App) {
+    let tasks = visible(app);
+    let Some(task) = app
+        .tasks
+        .sel
+        .selected(tasks.len())
+        .map(|i| tasks[i].clone())
+    else {
+        app.info("no task selected");
+        return;
+    };
+    let wt_exists = Path::new(&task.worktree).exists();
+    let wt_label = if wt_exists {
+        task.worktree.clone()
+    } else {
+        format!("{} (missing on disk)", task.worktree)
+    };
+    let mut lines = vec![
+        format!("project  {}", task.project),
+        format!("task     {} ({})", task.slug, task.name),
+        format!("status   {}", task.status),
+        format!("kind     {} · priority {}", task.kind, task.priority),
+        format!("branch   {} (base {})", task.branch, task.base),
+        format!("worktree {wt_label}"),
+    ];
+    if let Some(pr) = task.pr_number {
+        lines.push(format!("pr       #{pr}"));
+    }
+    if task.status == "abandoned" {
+        lines.push(String::new());
+        lines.push("● Task is abandoned and cannot be launched.".to_string());
+    } else if !wt_exists {
+        lines.push(String::new());
+        lines.push("● Worktree directory is missing on disk.".to_string());
+    }
+
+    let title = format!("Task: {}", task.slug);
+    let delete_action = Action::ConfirmDeleteTask(Box::new(task.clone()));
+    let mut extras: Vec<(char, Action)> = Vec::new();
+
+    let mut dialog = ConfirmDialog::new(title, lines)
+        .with_marks()
+        .with_esc("close");
+    if wt_exists {
+        dialog = dialog.with_extra('t', "terminal").with_extra('c', "vscode");
+        extras.push((
+            't',
+            Action::OpenShell {
+                path: task.worktree.clone(),
+                project: task.project.clone(),
+            },
+        ));
+        extras.push((
+            'c',
+            Action::OpenVscode {
+                path: task.worktree.clone(),
+                project: task.project.clone(),
+            },
+        ));
+    }
+    if task.status == "abandoned" {
+        dialog = dialog.with_key('x', "delete");
+        app.confirm_with(dialog, delete_action, extras);
+    } else {
+        dialog = dialog.with_key('l', "launch").with_extra('x', "delete");
+        extras.push(('x', delete_action));
+        let launch_action = Action::LaunchTask {
+            task: Box::new(task),
+            prompt: String::new(),
+        };
+        app.confirm_with(dialog, launch_action, extras);
+    }
+}
+
+pub(crate) fn confirm_delete(app: &mut App, task: &TaskDto) -> Vec<Effect> {
+    let wt_exists = Path::new(&task.worktree).exists();
+    let mut lines = vec![
+        format!("project  {}", task.project),
+        format!("task     {}", task.slug),
+        format!("status   {}", task.status),
+        format!("branch   {}", task.branch),
+        format!("worktree {}", task.worktree),
+        String::new(),
+    ];
+    if wt_exists {
+        lines.push("Removes the task and its worktree directory (branch is kept).".to_string());
+    } else {
+        lines.push("Worktree directory is already gone; cleans up git & task entry.".to_string());
+    }
+    let active_agent = app
+        .data
+        .worktrees
+        .as_ref()
+        .and_then(|map| {
+            map.items
+                .iter()
+                .find(|w| w.task.as_deref() == Some(task.slug.as_str()) || w.path == task.worktree)
+        })
+        .is_some_and(super::worktrees::is_busy);
+    if active_agent {
+        lines.push("● An active agent session is running in this worktree.".to_string());
+    }
+    let mut dialog = ConfirmDialog::new("Delete task?", lines)
+        .with_marks()
+        .with_key('y', "delete")
+        .with_extra('b', "delete + branch");
+    let mut extras = vec![(
+        'b',
+        Action::DeleteTask {
+            id: task.id.clone(),
+            slug: task.slug.clone(),
+            remove_worktree: true,
+            force: false,
+            delete_branch: true,
+        },
+    )];
+    if task.status != "abandoned" {
+        dialog = dialog.with_extra('a', "abandon");
+        extras.push((
+            'a',
+            Action::AbandonTask {
+                id: task.id.clone(),
+                slug: task.slug.clone(),
+                remove_worktree: true,
+                force: false,
+            },
+        ));
+    }
+    app.confirm_with(
+        dialog,
+        Action::DeleteTask {
+            id: task.id.clone(),
+            slug: task.slug.clone(),
+            remove_worktree: true,
+            force: false,
+            delete_branch: false,
+        },
+        extras,
+    );
+    Vec::new()
+}
+
+pub(crate) fn execute_delete(
+    app: &mut App,
+    id: String,
+    slug: String,
+    remove_worktree: bool,
+    force: bool,
+    delete_branch: bool,
+) -> Vec<Effect> {
+    app.info(format!("deleting {slug}…"));
+    vec![Effect::DeleteTask {
+        id,
+        slug,
+        remove_worktree,
+        force,
+        delete_branch,
+    }]
+}
+
+pub(crate) fn execute_abandon(
+    app: &mut App,
+    id: String,
+    slug: String,
+    remove_worktree: bool,
+    force: bool,
+) -> Vec<Effect> {
+    app.info(format!("abandoning {slug}…"));
+    vec![Effect::AbandonTask {
+        id,
+        slug,
+        remove_worktree,
+        force,
+    }]
+}
+
+pub(crate) fn on_delete_failed(
+    app: &mut App,
+    id: String,
+    slug: String,
+    delete_branch: bool,
+    error: &ErrorBody,
+) -> Vec<Effect> {
+    let forceable = error.code == ErrorCode::Conflict
+        && error.hint.as_deref().is_some_and(|h| h.contains("--force"));
+    if forceable {
+        app.confirm(
+            ConfirmDialog::new(
+                "Force delete task?",
+                vec![
+                    format!("task  {slug}"),
+                    String::new(),
+                    format!("✘ {}", crate::msg::describe(error)),
+                    "Force deleting discards any uncommitted changes or unmerged commits."
+                        .to_string(),
+                ],
+            )
+            .with_marks()
+            .with_key('y', "force delete"),
+            Action::DeleteTask {
+                id,
+                slug,
+                remove_worktree: true,
+                force: true,
+                delete_branch,
+            },
+        );
+        return Vec::new();
+    }
+    app.error(format!(
+        "cannot delete {slug}: {}",
+        crate::msg::describe(error)
+    ));
+    Vec::new()
 }
 
 /// The permission mode of each task's latest launch among the events seen, by task id.
@@ -449,5 +690,146 @@ mod tests {
         update(&mut app, key('k'));
         update(&mut app, key('k'));
         assert_eq!(app.tasks.sel.cursor(), 0);
+    }
+
+    #[test]
+    fn enter_opens_task_details_and_actions_modal() {
+        use crate::app::Modal;
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(tasks) = app.data.tasks.as_mut() {
+            tasks[0].worktree = dir.path().display().to_string();
+        }
+        update(&mut app, key('5'));
+        update(&mut app, code(crossterm::event::KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        let screen = render(&app, 140, 24);
+        assert!(screen.contains("Task: fix-login"), "{screen}");
+        assert!(screen.contains("[l launch]"), "{screen}");
+        assert!(screen.contains("[t terminal]"), "{screen}");
+        assert!(screen.contains("[c vscode]"), "{screen}");
+        assert!(screen.contains("[x delete]"), "{screen}");
+
+        // Pressing `c` opens VS Code at the worktree path.
+        let fx = update(&mut app, key('c'));
+        assert_eq!(
+            fx,
+            [crate::effect::Effect::OpenVscode {
+                path: dir.path().display().to_string(),
+                project: "vett".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn x_confirms_delete_and_handles_dirty_conflict() {
+        use crate::app::Modal;
+        use crate::effect::Effect;
+        use crate::msg::Msg;
+        let mut app = app();
+        update(&mut app, key('5'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 140, 24);
+        assert!(screen.contains("Delete task?"), "{screen}");
+        assert!(screen.contains("[y delete]"), "{screen}");
+        assert!(screen.contains("[b delete + branch]"), "{screen}");
+        assert!(screen.contains("[a abandon]"), "{screen}");
+
+        let fx = update(&mut app, key('b'));
+        assert_eq!(
+            fx,
+            [Effect::DeleteTask {
+                id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                remove_worktree: true,
+                force: false,
+                delete_branch: true,
+            }]
+        );
+
+        // A dirty worktree returns Conflict with `--force` hint -> opens Force delete prompt.
+        update(
+            &mut app,
+            Msg::TaskDeleteFailed {
+                id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                delete_branch: true,
+                error: vett_api::ErrorBody::new(
+                    vett_api::ErrorCode::Conflict,
+                    "worktree has local changes",
+                )
+                .with_hint("commit or stash the changes, or pass --force to discard them"),
+            },
+        );
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        let screen = render(&app, 140, 24);
+        assert!(screen.contains("Force delete task?"), "{screen}");
+        let fx = update(&mut app, key('y'));
+        assert_eq!(
+            fx,
+            [Effect::DeleteTask {
+                id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                remove_worktree: true,
+                force: true,
+                delete_branch: true,
+            }]
+        );
+
+        // A non-forceable conflict (e.g. branch checked out in another worktree) shows an error
+        // instead of looping back into Force delete.
+        update(
+            &mut app,
+            Msg::TaskDeleteFailed {
+                id: "task-fix-login".into(),
+                slug: "fix-login".into(),
+                delete_branch: true,
+                error: vett_api::ErrorBody::new(
+                    vett_api::ErrorCode::Conflict,
+                    "branch vett/fix-login is checked out in /other",
+                )
+                .with_hint("check out another branch there, or omit --delete-branch"),
+            },
+        );
+        assert_eq!(app.modal, None);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error);
+        assert!(
+            status.text.contains("checked out in /other"),
+            "{}",
+            status.text
+        );
+
+        // If branch deletion failed after task removal, report it rather than claiming removal.
+        update(
+            &mut app,
+            Msg::Done(crate::msg::Done::TaskDeleted {
+                slug: "fix-login".into(),
+                worktree_removed: true,
+                branch_deleted: false,
+                branch_error: Some("ref lock".into()),
+            }),
+        );
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error);
+        assert!(
+            status.text.contains("branch kept: ref lock"),
+            "{}",
+            status.text
+        );
+    }
+
+    #[test]
+    fn confirm_delete_warns_when_worktree_map_shows_active_agent() {
+        use crate::msg::{Loaded, Msg};
+        let mut app = app();
+        update(&mut app, Msg::Loaded(Loaded::Worktrees(worktree_map())));
+        update(&mut app, key('5'));
+        update(&mut app, key('x'));
+        let screen = render(&app, 140, 24);
+        assert!(
+            screen.contains("An active agent session is running in this worktree."),
+            "{screen}"
+        );
     }
 }

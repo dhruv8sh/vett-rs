@@ -139,6 +139,7 @@ mod tests {
         let input = LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix-login"),
+            workspace: None,
             prompt: "hello".into(),
             attached: Vec::new(),
             mode: crate::Mode::Plan,

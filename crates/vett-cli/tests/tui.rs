@@ -58,3 +58,12 @@ fn bare_vett_without_a_terminal_still_asks_for_a_subcommand() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "usage");
 }
+
+#[test]
+fn gui_with_json_is_one_usage_document() {
+    let home = home();
+    let out = vett(home.path(), &["gui", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "usage");
+}

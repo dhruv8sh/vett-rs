@@ -11,6 +11,7 @@ pub mod forge_query;
 pub mod milestones;
 pub mod notify;
 pub mod power;
+pub mod pr_merge;
 pub mod project_views;
 pub mod projects;
 pub mod reviews;

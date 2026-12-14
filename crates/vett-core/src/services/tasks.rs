@@ -1,18 +1,20 @@
 //! Creating tasks (branch + worktree + row), finding them, moving them along (by hand, or
 //! from their pull requests) and abandoning them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::error::{CoreError, CoreResult, PortError};
+use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
-use crate::forge::{ItemState, ListQuery, PullRequest, StateFilter};
+use crate::forge::{CachedPr, ItemState, ListQuery, PullRequest, StateFilter};
 use crate::ids::{ProjectId, TaskId};
-use crate::ports::{Clock, Forge, IdGen, Store, TaskStore, Vcs};
+use crate::ports::{Clock, Forge, IdGen, Processes, Store, TaskStore, Vcs};
 use crate::project::Project;
 use crate::services::events::EventLog;
+use crate::services::settings::SettingsService;
+use crate::settings::Scope;
 use crate::task::{Task, TaskKind, TaskPriority, TaskStatus, branch_for, issue_prompt, slugify};
 
 #[derive(Debug, Clone)]
@@ -28,7 +30,9 @@ pub struct NewTask {
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
     /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
-    /// seeds `base` when `base` is `None`.
+    /// seeds `base` when `base` is `None`. A `review` task records it as its pull request
+    /// (a checkout for reviewing it), so it settles and is cleaned up with that PR, and
+    /// keeps the fetched head at [`review_head_ref`].
     pub pr: Option<u64>,
 }
 
@@ -57,6 +61,14 @@ pub struct Synced {
     pub pr: Option<u64>,
 }
 
+/// What [`TaskService::delete`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTask {
+    pub task: Task,
+    pub branch_deleted: bool,
+    pub branch_error: Option<String>,
+}
+
 /// What [`TaskService::sync_prs`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -65,17 +77,25 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// Makes a future that finishes after a pause.
+pub type MergeableWait = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct TaskService {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) tasks: Arc<dyn TaskStore>,
     pub(crate) vcs: Arc<dyn Vcs>,
-    forge: Arc<dyn Forge>,
-    clock: Arc<dyn Clock>,
+    pub(crate) forge: Arc<dyn Forge>,
+    pub(crate) clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
-    events: Arc<EventLog>,
+    pub(crate) events: Arc<EventLog>,
     worktree_root: PathBuf,
-    /// Serializes create/abandon so two requests cannot race for one slug.
-    pub(crate) write_lock: futures::lock::Mutex<()>,
+    pub(crate) settings: Option<Arc<SettingsService>>,
+    /// What `merge_pr` waits on between asks while GitHub works out mergeability after a
+    /// retarget; `None` asks again at once.
+    pub(crate) mergeable_wait: Option<MergeableWait>,
+    processes: Option<Arc<dyn Processes>>,
+    /// Serializes create/abandon/settle so two requests cannot race for one task.
+    pub(crate) write_lock: Arc<futures::lock::Mutex<()>>,
 }
 
 impl TaskService {
@@ -99,7 +119,71 @@ impl TaskService {
             ids,
             events,
             worktree_root,
-            write_lock: futures::lock::Mutex::new(()),
+            settings: None,
+            mergeable_wait: None,
+            processes: None,
+            write_lock: Arc::new(futures::lock::Mutex::new(())),
+        }
+    }
+
+    /// Shared lock serializing task writes across services.
+    #[must_use]
+    pub fn write_lock(&self) -> Arc<futures::lock::Mutex<()>> {
+        Arc::clone(&self.write_lock)
+    }
+
+    /// The wait between mergeability asks after a retarget (the daemon sleeps; core has no
+    /// runtime of its own).
+    #[must_use]
+    pub fn with_mergeable_wait(mut self, wait: MergeableWait) -> Self {
+        self.mergeable_wait = Some(wait);
+        self
+    }
+
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<SettingsService>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    #[must_use]
+    pub fn with_processes(mut self, processes: Arc<dyn Processes>) -> Self {
+        self.processes = Some(processes);
+        self
+    }
+
+    /// Resolves where a new task's worktree directory lives.
+    ///
+    /// Uses `worktree.dir` (project or global) when non-empty, otherwise
+    /// `self.worktree_root/<project>/<slug>`. Paths inside `project.root` (or relative to it)
+    /// place worktrees at `<dir>/<slug>`; external directories place them at
+    /// `<dir>/<project>/<slug>`.
+    async fn worktree_path(&self, project: &Project, slug: &str) -> CoreResult<PathBuf> {
+        let configured = match &self.settings {
+            Some(settings) => settings
+                .get(Scope::Project(project.id), "worktree.dir")
+                .await?
+                .value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            None => None,
+        };
+        let Some(raw) = configured else {
+            return Ok(self.worktree_root.join(&project.name).join(slug));
+        };
+        let expanded = expand_tilde(&raw)?;
+        let root_canon = canonical_ancestor(&project.root);
+        let base = if expanded.is_relative() {
+            canonical_ancestor(&project.root.join(expanded))
+        } else {
+            canonical_ancestor(&expanded)
+        };
+        if base.starts_with(&root_canon) {
+            Ok(base.join(slug))
+        } else {
+            Ok(base.join(&project.name).join(slug))
         }
     }
 
@@ -133,21 +217,30 @@ impl TaskService {
                     .fetch_pr_head(&project.root, project.require_repo()?, number)
                     .await?,
             ),
+            // The local default branch is often behind: start from origin's copy, as
+            // last fetched, when there is one (#143).
+            None if base == project.default_branch => {
+                let remote = self.vcs.remote_branches(&project.root, usize::MAX).await?;
+                remote
+                    .contains(&base)
+                    .then(|| format!("refs/remotes/origin/{base}"))
+            }
             None => None,
         };
+        let worktree = self.worktree_path(&project, &slug).await?;
         let task = Task {
             id: TaskId(self.ids.new_uuid()),
             project: project.id,
             name: new.name,
             branch: branch_for(&slug),
             base,
-            worktree: self.worktree_root.join(&project.name).join(&slug),
+            worktree,
             slug,
             kind: new.kind,
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: None,
+            pr_number: new.pr.filter(|_| new.kind == TaskKind::Review),
             issue: new.issue,
             priority: new.priority,
             created_at: now,
@@ -158,7 +251,9 @@ impl TaskService {
             .vcs
             .create_worktree(&project.root, &task.worktree, &task.branch, worktree_base)
             .await;
-        if let Some(number) = new.pr {
+        // A review checkout keeps the PR head's ref: `vett worktree prune` counts the
+        // reviewer's own commits past it.
+        if let Some(number) = new.pr.filter(|_| task.kind != TaskKind::Review) {
             let _ = self
                 .vcs
                 .delete_refs(&project.root, &format!("refs/vett/pr/{number}/"))
@@ -260,8 +355,7 @@ impl TaskService {
         }
         if remove_worktree {
             let project = self.project(task.project).await?;
-            self.vcs
-                .remove_worktree(&project.root, &task.worktree, force)
+            self.remove_worktree_dir(&project.root, &task.worktree, force)
                 .await?;
         }
         if !already {
@@ -286,6 +380,175 @@ impl TaskService {
             .await?;
         }
         Ok(task)
+    }
+
+    /// Deletes the task row. With `remove_worktree`, removes its worktree first (refused with
+    /// `Conflict` if an active agent is running or it has local changes, unless `force`);
+    /// with `delete_branch`, checks that no kept worktree has the branch checked out and
+    /// refuses unmerged branches unless `force`, then deletes the local branch after removing
+    /// the task. Reports whether the branch was deleted. Emits `worktree.removed` (if
+    /// removed) and `task.deleted`.
+    pub async fn delete(
+        &self,
+        id: TaskId,
+        remove_worktree: bool,
+        force: bool,
+        delete_branch: bool,
+    ) -> CoreResult<DeletedTask> {
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(id).await?;
+        let project = if remove_worktree || delete_branch {
+            Some(self.project(task.project).await?)
+        } else {
+            None
+        };
+        if let Some(project) = &project {
+            if delete_branch {
+                self.ensure_branch_deletable(&project.root, &task, remove_worktree, force)
+                    .await?;
+            }
+            if remove_worktree {
+                self.remove_worktree_dir(&project.root, &task.worktree, force)
+                    .await?;
+            }
+        }
+        if !self.tasks.delete_task(id).await? {
+            return Err(CoreError::NotFound {
+                what: format!("task {id}"),
+            });
+        }
+        if remove_worktree {
+            self.emit(
+                EventKind::WorktreeRemoved,
+                &task,
+                json!({ "task": task.id, "path": task.worktree }),
+            )
+            .await?;
+        }
+        self.emit(
+            EventKind::TaskDeleted,
+            &task,
+            json!({ "task": task.id, "slug": task.slug }),
+        )
+        .await?;
+        let (branch_deleted, branch_error) = match (&project, delete_branch) {
+            (Some(project), true) => match self
+                .vcs
+                .delete_branch_checked(&project.root, &task.branch, force)
+                .await
+            {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            },
+            _ => (false, None),
+        };
+        Ok(DeletedTask {
+            task,
+            branch_deleted,
+            branch_error,
+        })
+    }
+
+    async fn ensure_branch_deletable(
+        &self,
+        project_root: &Path,
+        task: &Task,
+        remove_worktree: bool,
+        force: bool,
+    ) -> CoreResult<()> {
+        let wt_canon = crate::services::worktrees::canonical(&task.worktree);
+        for entry in self.vcs.list_worktrees(project_root).await? {
+            if entry.branch.as_deref() == Some(task.branch.as_str())
+                && (!remove_worktree
+                    || crate::services::worktrees::canonical(&entry.path) != wt_canon)
+            {
+                return Err(CoreError::Port(
+                    PortError::new(
+                        PortErrorKind::Conflict,
+                        format!(
+                            "branch {} is checked out in {}",
+                            task.branch,
+                            entry.path.display()
+                        ),
+                    )
+                    .with_hint("check out another branch there, or omit --delete-branch"),
+                ));
+            }
+        }
+        if !force
+            && !self
+                .vcs
+                .is_branch_merged(project_root, &task.branch)
+                .await?
+        {
+            return Err(CoreError::Port(
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("branch {} has unmerged commits", task.branch),
+                )
+                .with_hint("merge it first, or pass --force to delete the unmerged branch"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn remove_worktree_dir(
+        &self,
+        project_root: &Path,
+        worktree: &Path,
+        force: bool,
+    ) -> CoreResult<()> {
+        if !force {
+            if let Some(processes) = &self.processes {
+                let wt_canon = crate::services::worktrees::canonical(worktree);
+                let active = processes
+                    .agents()
+                    .await?
+                    .into_iter()
+                    .filter(|a| {
+                        a.is_active_agent()
+                            && crate::services::worktrees::canonical(&a.cwd).starts_with(&wt_canon)
+                    })
+                    .count();
+                if active > 0 {
+                    let noun = if active == 1 {
+                        "agent session is"
+                    } else {
+                        "agent sessions are"
+                    };
+                    return Err(CoreError::Port(
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            format!("{active} active {noun} running in {}", worktree.display()),
+                        )
+                        .with_hint(
+                            "close the session first, or pass --force to remove the worktree anyway",
+                        ),
+                    ));
+                }
+            }
+            if self.vcs.is_dirty(worktree).await.unwrap_or(false) {
+                return Err(CoreError::Port(
+                    PortError::new(
+                        PortErrorKind::Conflict,
+                        format!("worktree {} has local changes", worktree.display()),
+                    )
+                    .with_hint("commit or stash the changes, or pass --force to discard them"),
+                ));
+            }
+        }
+        // A worktree directory that is already gone from disk has nothing to lose, and git
+        // refuses non-forced `git worktree remove` when the directory does not exist.
+        let force = force || !worktree.exists();
+        crate::services::worktrees::remove_worktree_and_empty_parent(
+            &*self.vcs,
+            &self.worktree_root,
+            project_root,
+            worktree,
+            force,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Sets the task's priority and emits `task.updated` (also for a finished task: it only
@@ -366,6 +629,22 @@ impl TaskService {
                     continue;
                 }
             };
+            let cached: Vec<CachedPr> = prs
+                .iter()
+                .map(|p| CachedPr {
+                    project: project.id,
+                    number: p.number,
+                    head_ref: p.head_ref.clone(),
+                    state: p.state,
+                    updated_at: p.updated_at,
+                })
+                .collect();
+            if let Err(e) = self.tasks.upsert_cached_prs(project.id, &cached).await {
+                report.warnings.push(format!(
+                    "{}: could not cache pull requests: {e}",
+                    project.name
+                ));
+            }
             for task in open.iter().filter(|t| t.project == id) {
                 let Some(pr) = task_pr(task, &prs) else {
                     if let Some(synced) = self.sync_merged_branch(&project, task).await? {
@@ -484,6 +763,18 @@ impl TaskService {
         Ok(task)
     }
 
+    /// Moves `task` to `done` (recording `pr` if given) when it still can, returning the
+    /// updated task if it moved.
+    pub async fn settle_done(&self, id: TaskId, pr: Option<u64>) -> CoreResult<Option<Task>> {
+        let _guard = self.write_lock.lock().await;
+        let task = self.get(id).await?;
+        if !task.status.can_move_to(TaskStatus::Done) {
+            return Ok(None);
+        }
+        let task = self.move_task(task, TaskStatus::Done, pr).await?;
+        Ok(Some(task))
+    }
+
     /// Records `pr` as the task's pull request without moving it.
     async fn record_pr(&self, mut task: Task, pr: u64) -> CoreResult<Task> {
         task.pr_number = Some(pr);
@@ -560,6 +851,12 @@ impl TaskService {
 
 /// The task's pull request among `prs` (open ones first): the one it recorded, or else the
 /// first whose head is its branch.
+/// The ref a review checkout of PR `number` keeps at the head it was checked out at.
+#[must_use]
+pub fn review_head_ref(number: u64) -> String {
+    format!("refs/vett/pr/{number}/head")
+}
+
 fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
     if let Some(number) = task.pr_number
         && let Some(pr) = prs.iter().find(|p| p.number == number)
@@ -567,4 +864,44 @@ fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
         return Some(pr);
     }
     prs.iter().find(|p| p.head_ref == task.branch)
+}
+
+fn expand_tilde(raw: &str) -> CoreResult<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| CoreError::Invalid {
+                message: "cannot expand `~` in `worktree.dir`: HOME is not set".to_string(),
+                hint: Some("set an absolute path for `worktree.dir`".to_string()),
+            })?;
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        return Ok(if rest.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        });
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Canonicalizes `path`, or its deepest existing ancestor with the missing tail reattached.
+fn canonical_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }

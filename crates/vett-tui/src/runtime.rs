@@ -44,6 +44,27 @@ pub struct Options {
     pub codex: Option<PathBuf>,
     /// Where launcher scripts go (for terminals that take no working directory).
     pub launchers: PathBuf,
+    /// Runs sessions in the host's own terminal instead of a terminal window (`vett-gui`);
+    /// `None`: the TUI's behaviour, a new terminal window per session.
+    pub embed: Option<Embed>,
+}
+
+/// A command for the host's own terminal: a launched agent session or a shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Embedded {
+    pub title: String,
+    pub cwd: PathBuf,
+    pub argv: Vec<std::ffi::OsString>,
+}
+
+/// Where [`Options::embed`] sends sessions.
+#[derive(Clone)]
+pub struct Embed(pub Arc<dyn Fn(Embedded) + Send + Sync>);
+
+impl std::fmt::Debug for Embed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Embed(..)")
+    }
 }
 
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
@@ -186,7 +207,7 @@ fn error_text(e: &ClientError) -> String {
 
 /// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
-fn spawn_effect(
+pub fn spawn_effect(
     client: Client,
     options: Arc<Options>,
     fetch_opts: FetchOptions,
@@ -240,12 +261,15 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::ListFiles { .. } => "a file listing",
         Effect::Launch(_) | Effect::LaunchPlain { .. } => "a claude launch",
         Effect::OpenShell { .. } => "a terminal open",
+        Effect::OpenVscode { .. } => "a VS Code open",
         Effect::PruneWorktrees { .. } => "a worktree prune",
         Effect::LaunchPlan { .. } => "a launch profile lookup",
         Effect::FetchSelection { .. } => "a profile list",
         Effect::ResolveSelection { .. } => "a selection preview",
         Effect::CreateTask { .. } => "a task creation",
         Effect::SetTaskPriority { .. } => "a task priority change",
+        Effect::AbandonTask { .. } => "a task abandon",
+        Effect::DeleteTask { .. } => "a task delete",
         Effect::SuggestBase { .. } => "a base suggestion",
         Effect::FetchMilestoneItems { .. } => "a milestone fetch",
         Effect::FetchViewItems { .. } => "a project view fetch",
@@ -353,6 +377,7 @@ async fn execute(
         }
         worktree @ (Effect::Launch(_)
         | Effect::OpenShell { .. }
+        | Effect::OpenVscode { .. }
         | Effect::LaunchPlain { .. }
         | Effect::PruneWorktrees { .. }) => execute_worktree(client, options, worktree).await,
         Effect::LaunchPlan {
@@ -381,6 +406,61 @@ async fn execute(
                 },
             }
         }
+        Effect::AbandonTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+        } => match client
+            .post::<_, TaskDto>(
+                &routes::task_abandon(&id),
+                &vett_api::AbandonTaskReq {
+                    remove_worktree,
+                    force,
+                },
+            )
+            .await
+        {
+            Ok(_) => Msg::Done(Done::TaskAbandoned {
+                slug,
+                worktree_removed: remove_worktree,
+            }),
+            Err(e) => Msg::Failed {
+                what: format!("cannot abandon {slug}"),
+                error: e.body(),
+            },
+        },
+        Effect::DeleteTask {
+            id,
+            slug,
+            remove_worktree,
+            force,
+            delete_branch,
+        } => match client
+            .delete_query::<_, vett_api::DeletedTaskDto>(
+                &routes::task(&id),
+                &vett_api::DeleteTaskQuery {
+                    project: None,
+                    remove_worktree,
+                    force,
+                    delete_branch,
+                },
+            )
+            .await
+        {
+            Ok(deleted) => Msg::Done(Done::TaskDeleted {
+                slug,
+                worktree_removed: remove_worktree,
+                branch_deleted: deleted.branch_deleted,
+                branch_error: deleted.branch_error,
+            }),
+            Err(e) => Msg::TaskDeleteFailed {
+                id,
+                slug,
+                delete_branch,
+                error: e.body(),
+            },
+        },
         Effect::SuggestBase { project, issue } => suggest_base(client, project, issue).await,
         settings @ (Effect::FetchSettings { .. }
         | Effect::SetSetting { .. }
@@ -409,20 +489,26 @@ async fn execute_worktree(client: &Client, options: &Options, effect: Effect) ->
     match effect {
         Effect::Launch(spec) => launch(client, options, spec).await,
         Effect::OpenShell { path, project } => open_shell(client, options, path, project).await,
+        Effect::OpenVscode { path, project } => open_vscode(client, path, project).await,
         Effect::LaunchPlain { path, project } => launch_plain(client, options, path, project).await,
         Effect::PruneWorktrees {
             dry_run,
             force,
+            suggested,
+            delete_branch,
             only,
         } => {
             let req = vett_api::PruneReq {
                 dry_run,
                 force,
+                suggested,
+                delete_branch,
                 only,
                 ..vett_api::PruneReq::default()
             };
             Msg::WorktreesPruned {
                 dry_run,
+                suggested,
                 result: client.worktree_prune(&req).await.map_err(|e| e.body()),
             }
         }
@@ -637,13 +723,24 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
         what: format!("cannot open a terminal in {path}"),
         error,
     };
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    if let Some(embed) = &options.embed {
+        (embed.0)(Embedded {
+            title: dir_name(&path),
+            cwd: PathBuf::from(&path),
+            argv: vec![shell.into_os_string()],
+        });
+        return Msg::Done(Done::ShellOpened {
+            terminal: "vett".to_string(),
+            path,
+        });
+    }
     let terminal = match choose_terminal(client, options, &project).await {
         Ok(t) => t,
         Err(e) => return failed(e),
     };
-    let shell = std::env::var_os("SHELL")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
     let plan = vett_launch::shell_plan(Path::new(&path), &dir_name(&path), &shell, &terminal);
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(spawn_failed(&terminal, &e));
@@ -652,6 +749,40 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
         terminal: terminal.kind.name().to_string(),
         path,
     })
+}
+
+/// Opens `apps.vscode` (default `code`) at `path`.
+async fn open_vscode(client: &Client, path: String, project: String) -> Msg {
+    let failed = |message: String| Msg::Failed {
+        what: format!("cannot open VS Code in {path}"),
+        error: ErrorBody::new(ErrorCode::DependencyMissing, message),
+    };
+    let cmd = app_setting(client, Some(&project), "apps.vscode")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "code".to_string());
+    let argv = match vett_launch::apps::editor_argv(&cmd, Path::new(&path)) {
+        Ok(a) => a,
+        Err(e) => return failed(e),
+    };
+    let program = argv[0].to_string_lossy().into_owned();
+    let mut child = match tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return failed(format!("cannot run {program}: {e}")),
+    };
+    match child.wait().await {
+        Ok(status) if status.success() => Msg::Done(Done::VscodeOpened { path }),
+        Ok(status) => failed(format!("{program} exited with {status}")),
+        Err(e) => failed(format!("{program}: {e}")),
+    }
 }
 
 async fn launch_env(
@@ -681,6 +812,18 @@ async fn launch_env(
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // Embedded sessions never open a terminal window: any terminal will do for planning.
+    let (terminal, terminal_error) = if options.embed.is_some() {
+        (
+            Some(terminal.unwrap_or(vett_launch::terminal::Terminal {
+                kind: vett_launch::terminal::Kind::Kitty,
+                program: PathBuf::from("vett-gui"),
+            })),
+            None,
+        )
+    } else {
+        (terminal, terminal_error)
+    };
     vett_launch::launcher::LaunchEnv {
         terminal,
         terminal_error,
@@ -720,9 +863,26 @@ fn launch_error_body(err: &vett_launch::launcher::LaunchError) -> ErrorBody {
 
 /// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
 async fn execute_prepared(
-    prepared: vett_launch::launcher::PreparedLaunch,
+    mut prepared: vett_launch::launcher::PreparedLaunch,
     dir: PathBuf,
+    embed: Option<&Embed>,
 ) -> Result<vett_launch::launcher::LaunchOutcome, ErrorBody> {
+    if let Some(embed) = embed {
+        // Terminal windows become sessions in the host; the other steps run as usual.
+        let title = prepared.target.clone();
+        prepared.steps.retain(|step| match step {
+            vett_launch::launcher::LaunchStep::SpawnTerminal(plan) => {
+                (embed.0)(Embedded {
+                    title: title.clone(),
+                    cwd: plan.cwd.clone(),
+                    argv: plan.claude.clone(),
+                });
+                false
+            }
+            _ => true,
+        });
+        prepared.target = "vett".to_string();
+    }
     tokio::task::spawn_blocking(move || prepared.execute(&dir))
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
@@ -736,6 +896,12 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         what: format!("cannot launch session in {path}"),
         error,
     };
+    if !Path::new(&path).is_dir() {
+        return failed(ErrorBody::new(
+            ErrorCode::NotFound,
+            format!("worktree is missing on disk: {path}"),
+        ));
+    }
     let launcher_id = app_setting(client, Some(&project), "agent.launch.launcher")
         .await
         .map(|s| s.trim().to_string())
@@ -750,6 +916,7 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
     let input = vett_launch::launcher::LaunchInput {
         task: name.clone(),
         worktree: PathBuf::from(&path),
+        workspace: None,
         prompt: String::new(),
         attached: Vec::new(),
         mode: vett_launch::Mode::Default,
@@ -762,10 +929,11 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     Msg::Done(Done::Launched {
         slug: name,
         terminal: outcome.target,
@@ -779,6 +947,18 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         what: format!("cannot launch {} for {}", spec.launcher, spec.slug),
         error,
     };
+    if !Path::new(&spec.worktree).is_dir() {
+        return failed(
+            ErrorBody::new(
+                ErrorCode::NotFound,
+                format!(
+                    "the worktree of {} is missing: {}",
+                    spec.slug, spec.worktree
+                ),
+            )
+            .with_hint("delete or abandon the task in 5 Tasks (press x)"),
+        );
+    }
     let registry = vett_launch::launchers::default_registry();
     let launcher = match registry.get(&spec.launcher) {
         Ok(l) => l,
@@ -793,6 +973,7 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
     let input = vett_launch::launcher::LaunchInput {
         task: spec.slug.clone(),
         worktree: PathBuf::from(&spec.worktree),
+        workspace: spec.workspace.map(PathBuf::from),
         prompt: spec.prompt.clone(),
         attached: spec
             .files
@@ -812,10 +993,11 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     let recorded = client
         .post_query::<_, _, TaskDto>(
             &routes::task_launched(&spec.task_id),
@@ -1470,6 +1652,11 @@ async fn fetch(
         ),
         Resource::Worktrees => Loaded::Worktrees(
             client
+                .worktree_map_quick(&vett_api::ScopeParams::default())
+                .await?,
+        ),
+        Resource::WorktreeStates => Loaded::WorktreeStates(
+            client
                 .worktree_map(&vett_api::ScopeParams::default())
                 .await?,
         ),
@@ -1518,7 +1705,7 @@ async fn open_url(client: &Client, url: &str) -> Result<(), String> {
 }
 
 /// Runs a command on the real terminal (the TUI is suspended).
-async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
+pub async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
     let status = tokio::process::Command::new(program)
         .args(args)
         .status()
@@ -1534,7 +1721,7 @@ async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
 /// Edits `initial` in the user's editor (`apps.editor`, else `$VISUAL`, `$EDITOR`, `vi`)
 /// with the TUI suspended, and returns the result. The command is split into words, never
 /// run by a shell.
-async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
+pub async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
     let file = tempfile::Builder::new()
         .prefix("vett-")
         .suffix(suffix)
@@ -1559,7 +1746,7 @@ async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, St
 
 /// Follows the daemon's event stream, reconnecting with backoff whenever it ends, and
 /// reports the connection state. Ends when the app is gone.
-async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
+pub async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
     let mut backoff = SSE_FIRST_BACKOFF;
     loop {
         let reason = match client.events(Since::Now).await {

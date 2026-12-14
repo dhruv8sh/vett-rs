@@ -12,12 +12,13 @@ use vett_core::event::Event;
 use vett_core::event::{EventKind, NewEvent};
 use vett_core::forge::{ItemState, ListQuery, StateFilter};
 use vett_core::ids::ProjectId;
-use vett_core::ports::{Store, TaskStore};
+use vett_core::ports::{Store, TaskStore, Vcs as _};
 use vett_core::project::Project;
 use vett_core::services::events::EventLog;
 use vett_core::services::forge_query::{ForgeQueryService, Scope};
 use vett_core::services::projects::ProjectService;
 use vett_core::services::worktrees::{WorktreeKind, WorktreeMap, WorktreeRow, WorktreeService};
+use vett_core::task::TaskStatus;
 use vett_testkit::builders::{issue, pr, repo_info, slug, worktree};
 use vett_testkit::fakes::{
     FakeForge, FakeProcesses, FakeVcs, FixedClock, MemStore, RecordingPublisher, SeqIds,
@@ -802,6 +803,22 @@ async fn map_classifies_kinds_and_assigns_agents_by_longest_prefix() {
 }
 
 #[tokio::test]
+async fn map_surfaces_active_task_whose_worktree_is_missing_from_git() {
+    let m = MapWorld::new().await;
+    // Remove `fix` from git's worktree list while keeping the active task row.
+    m.w.vcs
+        .remove_worktree(&m.p("src/widget"), &m.p("data/worktrees/widget/fix"), true)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(m.p("data/worktrees/widget/fix"));
+
+    let map = m.worktrees().map(Scope::All).await.unwrap();
+    let missing = row(&map, &m.p("data/worktrees/widget/fix"));
+    assert_eq!(missing.kind, WorktreeKind::Task("fix".into()));
+    assert!(missing.missing);
+}
+
+#[tokio::test]
 async fn map_with_failed_scan_has_unknown_agents() {
     let m = MapWorld::new().await;
     m.w.processes.fail(PortError::internal("no /proc"));
@@ -829,7 +846,7 @@ fn names(base: &Path, v: &[PathBuf]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn prune_removes_only_idle_non_main_clean_worktrees() {
+async fn prune_removes_only_idle_non_main_clean_non_active_worktrees() {
     let m = MapWorld::new().await;
     m.w.processes
         .set_agents(vec![agent(1, &m.p("src/widget/nested"))]);
@@ -839,15 +856,18 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
         .prune(Scope::All, false, false, None)
         .await
         .unwrap();
-    // main never; nested has an agent (kept silently); the review checkout is dirty; the
-    // task worktree and the missing one go (git is asked to prune the missing one).
-    assert_eq!(
-        names(&m.base, &report.removed),
-        vec!["data/worktrees/widget/fix", "gone/stray"]
-    );
+    // main never; nested has an agent (kept silently); active planned task `fix` is skipped
+    // (managed via TaskService); the review checkout is dirty; the missing one goes.
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
     assert_eq!(
         report.skipped,
-        vec![(m.p("data/reviews/abc/wt"), "local changes".to_string())]
+        vec![
+            (
+                m.p("data/worktrees/widget/fix"),
+                "active task fix".to_string()
+            ),
+            (m.p("data/reviews/abc/wt"), "local changes".to_string()),
+        ]
     );
     assert_eq!(report.failed, vec![]);
     let map = m.worktrees().map(Scope::All).await.unwrap();
@@ -859,13 +879,29 @@ async fn prune_removes_only_idle_non_main_clean_worktrees() {
         .collect();
     assert_eq!(
         names(&m.base, &left),
-        vec!["src/widget", "src/widget/nested", "data/reviews/abc/wt"]
+        vec![
+            "src/widget",
+            "src/widget/nested",
+            "data/worktrees/widget/fix",
+            "data/reviews/abc/wt",
+        ]
     );
 }
 
 #[tokio::test]
-async fn prune_ignores_plain_vscode_window_and_removes_worktree() {
+async fn prune_ignores_plain_vscode_window_and_removes_terminal_task_worktree() {
     let m = MapWorld::new().await;
+    let mut fix =
+        m.w.store
+            .list_tasks(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.slug == "fix")
+            .unwrap();
+    fix.status = TaskStatus::Abandoned;
+    m.w.store.update_task(&fix).await.unwrap();
+
     let mut vscode_win = agent(99, &m.p("data/worktrees/widget/fix"));
     vscode_win.launcher = "vscode".to_string();
     vscode_win.status = Some("open".to_string());
@@ -906,6 +942,26 @@ async fn prune_removes_only_the_confirmed_worktrees() {
 }
 
 #[tokio::test]
+async fn prune_of_idle_worktrees_can_delete_their_branches() {
+    let m = MapWorld::new().await;
+    let only = [m.p("gone/stray")];
+    let report = m
+        .worktrees()
+        .prune_with(
+            Scope::All,
+            vett_core::services::worktrees::PruneOpts {
+                delete_branch: true,
+                only: Some(&only),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
+    assert_eq!(report.branches_deleted, ["stray"]);
+}
+
+#[tokio::test]
 async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
     let m = MapWorld::new().await;
     m.dirty("data/reviews/abc/wt");
@@ -914,8 +970,8 @@ async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
         .prune(Scope::All, false, true, None)
         .await
         .unwrap();
-    assert_eq!(dry.removed.len(), 3, "{dry:?}");
-    assert_eq!(dry.skipped.len(), 1);
+    assert_eq!(dry.removed.len(), 2, "{dry:?}");
+    assert_eq!(dry.skipped.len(), 2);
     let map = m.worktrees().map(Scope::All).await.unwrap();
     assert_eq!(map.rows.items.len(), 5);
     let forced = m
@@ -923,8 +979,14 @@ async fn prune_force_removes_dirty_and_dry_run_removes_nothing() {
         .prune(Scope::All, true, false, None)
         .await
         .unwrap();
-    assert_eq!(forced.removed.len(), 4, "{forced:?}");
-    assert_eq!(forced.skipped, vec![]);
+    assert_eq!(forced.removed.len(), 3, "{forced:?}");
+    assert_eq!(
+        forced.skipped,
+        vec![(
+            m.p("data/worktrees/widget/fix"),
+            "active task fix".to_string()
+        )]
+    );
 }
 
 #[tokio::test]
@@ -967,7 +1029,7 @@ impl vett_core::ports::Processes for AppearingAgent {
 #[tokio::test]
 async fn prune_skips_a_worktree_that_gets_an_agent_at_the_recheck() {
     let m = MapWorld::new().await;
-    let busy = m.p("data/worktrees/widget/fix");
+    let busy = m.p("data/reviews/abc/wt");
     let service = m.service(Arc::new(AppearingAgent {
         calls: std::sync::atomic::AtomicUsize::new(0),
         then: agent(9, &busy),
@@ -992,7 +1054,412 @@ async fn prune_reports_failures_and_continues() {
         .await
         .unwrap();
     assert_eq!(report.failed.len(), 1, "{report:?}");
-    assert_eq!(report.removed.len(), 3, "{report:?}");
+    assert_eq!(report.removed.len(), 2, "{report:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn suggests_only_clean_pushed_merged_idle_worktrees_and_reports_skip_reasons() {
+    use vett_core::forge::CachedPr;
+    use vett_core::ports::Vcs as _;
+    use vett_core::services::worktrees::{PruneOpts, RemovalSuggestion};
+    use vett_core::task::TaskStatus;
+    use vett_core::vcs::WorktreeGitStatus;
+
+    let w = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let root = base.join("src/widget");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = w
+        .with_repo(&root.display().to_string(), "acme/widget")
+        .await;
+
+    let mk_task = |n: u128, slug: &str, status: TaskStatus| {
+        let mut t = vett_testkit::builders::task(n, &project, slug);
+        t.worktree = base.join(format!("wt/{slug}"));
+        t.status = status;
+        std::fs::create_dir_all(&t.worktree).unwrap();
+        t
+    };
+
+    let t_dirty = mk_task(1, "dirty", TaskStatus::InReview);
+    let t_unpushed = mk_task(2, "unpushed", TaskStatus::InReview);
+    let t_open = mk_task(3, "open", TaskStatus::InReview);
+    let t_busy = mk_task(4, "busy", TaskStatus::InReview);
+    let t_closed = mk_task(5, "closed", TaskStatus::InReview);
+    let t_abandoned = mk_task(6, "abandoned", TaskStatus::Abandoned);
+    let t_merged_pr = mk_task(7, "merged-pr", TaskStatus::InReview);
+    let t_local_merged = mk_task(8, "local-merged", TaskStatus::InProgress);
+
+    for t in [
+        &t_dirty,
+        &t_unpushed,
+        &t_open,
+        &t_busy,
+        &t_closed,
+        &t_abandoned,
+        &t_merged_pr,
+        &t_local_merged,
+    ] {
+        w.store.insert_task(t).await.unwrap();
+    }
+
+    let entries = vec![
+        worktree(&root.display().to_string(), Some("main")),
+        worktree(&t_dirty.worktree.display().to_string(), Some("vett/dirty")),
+        worktree(
+            &t_unpushed.worktree.display().to_string(),
+            Some("vett/unpushed"),
+        ),
+        worktree(&t_open.worktree.display().to_string(), Some("vett/open")),
+        worktree(&t_busy.worktree.display().to_string(), Some("vett/busy")),
+        worktree(
+            &t_closed.worktree.display().to_string(),
+            Some("vett/closed"),
+        ),
+        worktree(
+            &t_abandoned.worktree.display().to_string(),
+            Some("vett/abandoned"),
+        ),
+        worktree(
+            &t_merged_pr.worktree.display().to_string(),
+            Some("vett/merged-pr"),
+        ),
+        worktree(
+            &t_local_merged.worktree.display().to_string(),
+            Some("vett/local-merged"),
+        ),
+    ];
+    w.vcs.set_worktrees(&root.display().to_string(), entries);
+
+    let ts: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+    w.store
+        .upsert_cached_prs(
+            project.id,
+            &[
+                CachedPr {
+                    project: project.id,
+                    number: 10,
+                    head_ref: "vett/merged-pr".into(),
+                    state: ItemState::Merged,
+                    updated_at: ts,
+                },
+                CachedPr {
+                    project: project.id,
+                    number: 11,
+                    head_ref: "vett/dirty".into(),
+                    state: ItemState::Merged,
+                    updated_at: ts,
+                },
+                CachedPr {
+                    project: project.id,
+                    number: 12,
+                    head_ref: "vett/unpushed".into(),
+                    state: ItemState::Merged,
+                    updated_at: ts,
+                },
+                CachedPr {
+                    project: project.id,
+                    number: 13,
+                    head_ref: "vett/open".into(),
+                    state: ItemState::Open,
+                    updated_at: ts,
+                },
+                CachedPr {
+                    project: project.id,
+                    number: 14,
+                    head_ref: "vett/busy".into(),
+                    state: ItemState::Merged,
+                    updated_at: ts,
+                },
+                CachedPr {
+                    project: project.id,
+                    number: 15,
+                    head_ref: "vett/closed".into(),
+                    state: ItemState::Closed,
+                    updated_at: ts,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    w.vcs.set_dirty(&t_dirty.worktree.display().to_string());
+    w.vcs
+        .set_unpushed(&t_unpushed.worktree.display().to_string(), 2);
+    w.vcs
+        .set_merged(&root.display().to_string(), "vett/local-merged");
+    w.vcs.set_worktree_git_status(
+        &t_abandoned.worktree.display().to_string(),
+        WorktreeGitStatus {
+            has_remotes: false,
+            unpushed: 0,
+            merged_into_default: false,
+        },
+    );
+    w.processes.set_agents(vec![agent(9, &t_busy.worktree)]);
+
+    let wt_svc = w.worktrees();
+    let map = wt_svc.map(Scope::All).await.unwrap();
+
+    assert_eq!(
+        row(&map, &t_dirty.worktree).suggestion,
+        None,
+        "dirty worktree must not be suggested"
+    );
+    assert_eq!(
+        row(&map, &t_dirty.worktree).keep_reason.as_deref(),
+        Some("local changes")
+    );
+    assert_eq!(row(&map, &t_unpushed.worktree).suggestion, None);
+    assert_eq!(
+        row(&map, &t_unpushed.worktree).keep_reason.as_deref(),
+        Some("2 unpushed commit(s)")
+    );
+    assert_eq!(row(&map, &t_open.worktree).suggestion, None);
+    assert_eq!(
+        row(&map, &t_open.worktree).keep_reason.as_deref(),
+        Some("PR #13 open")
+    );
+    assert_eq!(row(&map, &t_busy.worktree).suggestion, None);
+    assert_eq!(
+        row(&map, &t_busy.worktree).keep_reason.as_deref(),
+        Some("agent running")
+    );
+    assert_eq!(
+        row(&map, &t_closed.worktree).suggestion,
+        Some(RemovalSuggestion::ProbablyDone {
+            reason: "PR #15 closed (not merged)".into(),
+            pr: Some(15),
+        })
+    );
+    assert_eq!(
+        row(&map, &t_abandoned.worktree).suggestion,
+        Some(RemovalSuggestion::ProbablyDone {
+            reason: "task abandoned".into(),
+            pr: None,
+        })
+    );
+    assert_eq!(
+        row(&map, &t_merged_pr.worktree).suggestion,
+        Some(RemovalSuggestion::Removable {
+            reason: "PR #10 merged".into(),
+            pr: Some(10),
+        })
+    );
+    assert_eq!(
+        row(&map, &t_local_merged.worktree).suggestion,
+        Some(RemovalSuggestion::Removable {
+            reason: "merged into main".into(),
+            pr: None,
+        })
+    );
+
+    // Even if a task is marked done locally, a cached open PR blocks suggesting it unless
+    // local git sees it merged into the default branch.
+    let mut t_done_open = vett_testkit::builders::task(9, &project, "done-open");
+    t_done_open.worktree = base.join("wt/done-open");
+    t_done_open.status = TaskStatus::Done;
+    t_done_open.pr_number = Some(16);
+    std::fs::create_dir_all(&t_done_open.worktree).unwrap();
+    w.store.insert_task(&t_done_open).await.unwrap();
+    w.store
+        .upsert_cached_prs(
+            project.id,
+            &[CachedPr {
+                project: project.id,
+                number: 16,
+                head_ref: "vett/done-open".into(),
+                state: ItemState::Open,
+                updated_at: ts,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut all_entries = w.vcs.list_worktrees(&root).await.unwrap();
+    all_entries.push(worktree(
+        &t_done_open.worktree.display().to_string(),
+        Some("vett/done-open"),
+    ));
+    w.vcs
+        .set_worktrees(&root.display().to_string(), all_entries);
+    let map_open = wt_svc.map(Scope::All).await.unwrap();
+    assert_eq!(row(&map_open, &t_done_open.worktree).suggestion, None);
+    assert_eq!(
+        row(&map_open, &t_done_open.worktree).keep_reason.as_deref(),
+        Some("PR #16 open")
+    );
+    // Restore original worktree list for subsequent assertions.
+    let mut restored = w.vcs.list_worktrees(&root).await.unwrap();
+    restored.pop();
+    w.vcs.set_worktrees(&root.display().to_string(), restored);
+
+    // Dry run matches suggested rows and skips all non-removable ones with reasons.
+    let dry = wt_svc
+        .prune_with(
+            Scope::All,
+            PruneOpts {
+                dry_run: true,
+                suggested: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dry.removed,
+        vec![
+            t_merged_pr.worktree.clone(),
+            t_local_merged.worktree.clone()
+        ]
+    );
+    assert_eq!(dry.skipped.len(), 6, "{dry:?}");
+
+    // Actual suggested prune with delete_branch removes only those two, deletes branches,
+    // and marks both tasks done.
+    let done = wt_svc
+        .prune_with(
+            Scope::All,
+            PruneOpts {
+                dry_run: false,
+                suggested: true,
+                delete_branch: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        done.removed,
+        vec![
+            t_merged_pr.worktree.clone(),
+            t_local_merged.worktree.clone()
+        ]
+    );
+    assert_eq!(
+        done.branches_deleted,
+        vec![
+            "vett/merged-pr".to_string(),
+            "vett/local-merged".to_string()
+        ]
+    );
+    assert_eq!(
+        done.tasks_done,
+        vec!["merged-pr".to_string(), "local-merged".to_string()]
+    );
+    assert_eq!(
+        w.store
+            .get_task(t_merged_pr.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
+    assert_eq!(
+        w.store
+            .get_task(t_local_merged.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn auto_remove_merged_and_notifications_respect_settings() {
+    use vett_core::services::notify::{NotifyService, Polled};
+    use vett_core::services::settings::SettingsService;
+    use vett_core::services::worktrees::AUTO_REMOVE_MERGED;
+    use vett_core::settings::Scope as SettingScope;
+    use vett_core::task::TaskStatus;
+    use vett_testkit::fakes::FakeSelectionFiles;
+
+    struct NoopNotifier;
+    impl vett_core::ports::Notifier for NoopNotifier {
+        fn notify(&self, _n: &vett_core::notify::Notification) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    let w = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let root = base.join("src/widget");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = w
+        .with_repo(&root.display().to_string(), "acme/widget")
+        .await;
+
+    let mut t = vett_testkit::builders::task(1, &project, "done-one");
+    t.worktree = base.join("wt/done-one");
+    t.status = TaskStatus::Done;
+    std::fs::create_dir_all(&t.worktree).unwrap();
+    w.store.insert_task(&t).await.unwrap();
+    w.vcs.set_worktrees(
+        &root.display().to_string(),
+        vec![
+            worktree(&root.display().to_string(), Some("main")),
+            worktree(&t.worktree.display().to_string(), Some("vett/done-one")),
+        ],
+    );
+    w.vcs
+        .set_merged(&root.display().to_string(), "vett/done-one");
+
+    let settings = Arc::new(SettingsService::new(
+        w.store.clone(),
+        Arc::new(FakeSelectionFiles::default()),
+    ));
+    let wt_svc = w.worktrees();
+    // Auto-remove is off by default.
+    let report = wt_svc.auto_remove_merged(&settings).await.unwrap();
+    assert_eq!(report.removed, Vec::<PathBuf>::new());
+
+    // Notifications check.
+    let notifier = Arc::new(NoopNotifier);
+    let notify_svc = NotifyService::new(
+        notifier.clone(),
+        settings.clone(),
+        w.store.clone(),
+        Arc::new(FixedClock::default()),
+        w.events.clone(),
+    );
+    assert_eq!(
+        notify_svc.poll_removable_worktrees(&wt_svc).await.unwrap(),
+        Polled::Off
+    );
+    settings
+        .set(
+            SettingScope::Global,
+            "notifications.enabled",
+            serde_json::json!(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        notify_svc.poll_removable_worktrees(&wt_svc).await.unwrap(),
+        Polled::New(1)
+    );
+    // Second poll does not emit again for the same worktree.
+    assert_eq!(
+        notify_svc.poll_removable_worktrees(&wt_svc).await.unwrap(),
+        Polled::New(0)
+    );
+
+    // Enabling auto_remove_merged removes it (keeping the branch).
+    settings
+        .set(
+            SettingScope::Project(project.id),
+            AUTO_REMOVE_MERGED,
+            serde_json::json!(true),
+        )
+        .await
+        .unwrap();
+    let report = wt_svc.auto_remove_merged(&settings).await.unwrap();
+    assert_eq!(report.removed, vec![t.worktree.clone()]);
+    assert_eq!(report.branches_deleted, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1334,4 +1801,110 @@ mod gc {
         assert!(stray.missing);
         assert_eq!(stray.sizes.total, 0);
     }
+}
+
+#[tokio::test]
+async fn a_review_checkout_is_removable_once_its_pr_merged_unless_the_reviewer_committed_past_its_head()
+ {
+    use vett_core::forge::CachedPr;
+    use vett_core::services::worktrees::RemovalSuggestion;
+    use vett_core::task::{TaskKind, TaskStatus};
+
+    let w = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let root = base.join("src/widget");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = w
+        .with_repo(&root.display().to_string(), "acme/widget")
+        .await;
+    let mk_task = |n: u128, slug: &str, kind: TaskKind, pr: u64| {
+        let mut t = vett_testkit::builders::task(n, &project, slug);
+        t.worktree = base.join(format!("wt/{slug}"));
+        t.status = TaskStatus::InReview;
+        t.kind = kind;
+        t.pr_number = Some(pr);
+        std::fs::create_dir_all(&t.worktree).unwrap();
+        t
+    };
+    let review = mk_task(1, "review-21", TaskKind::Review, 21);
+    let dev = mk_task(2, "dev-work", TaskKind::Dev, 22);
+    let open = mk_task(3, "review-23", TaskKind::Review, 23);
+    let fixups = mk_task(4, "review-24", TaskKind::Review, 24);
+    let no_ref = mk_task(5, "review-25", TaskKind::Review, 25);
+    let mut entries = vec![worktree(&root.display().to_string(), Some("main"))];
+    for t in [&review, &dev, &open, &fixups, &no_ref] {
+        w.store.insert_task(t).await.unwrap();
+        entries.push(worktree(&t.worktree.display().to_string(), Some(&t.branch)));
+        // The fork's commits are on no remote of the project.
+        w.vcs.set_unpushed(&t.worktree.display().to_string(), 3);
+    }
+    w.vcs.set_worktrees(&root.display().to_string(), entries);
+    let path = |t: &vett_core::task::Task| t.worktree.display().to_string();
+    w.vcs
+        .set_commits_past(&path(&review), "refs/vett/pr/21/head", 0);
+    // The reviewer committed fixups on top of the PR head.
+    w.vcs
+        .set_commits_past(&path(&fixups), "refs/vett/pr/24/head", 2);
+    let ts: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+    let cached = |number, state| CachedPr {
+        project: project.id,
+        number,
+        head_ref: "fork-feature".into(),
+        state,
+        updated_at: ts,
+    };
+    w.store
+        .upsert_cached_prs(
+            project.id,
+            &[
+                cached(21, ItemState::Merged),
+                cached(22, ItemState::Merged),
+                cached(23, ItemState::Open),
+                cached(24, ItemState::Merged),
+                cached(25, ItemState::Merged),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let map = w.worktrees().map(Scope::All).await.unwrap();
+    assert_eq!(
+        row(&map, &review.worktree).suggestion,
+        Some(RemovalSuggestion::Removable {
+            reason: "PR #21 merged".into(),
+            pr: Some(21),
+        })
+    );
+    assert_eq!(
+        row(&map, &dev.worktree).keep_reason.as_deref(),
+        Some("3 unpushed commit(s)")
+    );
+    assert_eq!(
+        row(&map, &open.worktree).keep_reason.as_deref(),
+        Some("3 unpushed commit(s)")
+    );
+    assert_eq!(row(&map, &fixups.worktree).suggestion, None);
+    assert_eq!(
+        row(&map, &fixups.worktree).keep_reason.as_deref(),
+        Some("2 unpushed commit(s) past the PR head")
+    );
+    // Without the head it was checked out at, every unpushed commit is kept.
+    assert_eq!(
+        row(&map, &no_ref.worktree).keep_reason.as_deref(),
+        Some("3 unpushed commit(s)")
+    );
+
+    let report = w
+        .worktrees()
+        .prune_with(
+            Scope::All,
+            vett_core::services::worktrees::PruneOpts {
+                suggested: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.removed, vec![review.worktree.clone()]);
 }

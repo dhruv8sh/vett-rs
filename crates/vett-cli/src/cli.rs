@@ -111,6 +111,8 @@ pub enum Command {
     },
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
+    /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
+    Gui,
     /// Print a shell completion script, e.g. `vett completions fish | source`
     #[command(after_help = COMPLETIONS_HELP)]
     Completions {
@@ -347,6 +349,9 @@ pub enum WorktreeCommand {
         /// Only worktrees without an agent
         #[arg(long)]
         idle: bool,
+        /// Only worktrees suggested for removal (clean, pushed/up-to-date, merged/done, idle)
+        #[arg(long)]
+        suggested: bool,
         /// Only the project containing the current directory
         #[arg(long, conflicts_with = "project")]
         current: bool,
@@ -393,11 +398,17 @@ pub enum WorktreeCommand {
         #[arg(long)]
         current: bool,
     },
-    /// Remove the worktrees without an agent (branches are kept)
+    /// Remove idle non-task and finished-task worktrees (branches are kept unless --delete-branch; active tasks stay)
     Prune {
         /// Also remove worktrees with uncommitted changes
         #[arg(long)]
         force: bool,
+        /// Only remove worktrees suggested for removal (clean, pushed/up-to-date, merged/done, idle)
+        #[arg(long, conflicts_with = "force")]
+        suggested: bool,
+        /// Also delete each removed worktree's local branch (when safe)
+        #[arg(long, requires = "suggested")]
+        delete_branch: bool,
         /// Do not ask before removing
         #[arg(long)]
         yes: bool,
@@ -520,6 +531,22 @@ pub enum TaskCommand {
         #[arg(long, requires = "remove_worktree")]
         force: bool,
     },
+    /// Delete a task and remove its worktree
+    Delete {
+        /// Task slug or id
+        task: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Keep the task's worktree on disk
+        #[arg(long)]
+        keep_worktree: bool,
+        /// Also delete the task's local branch
+        #[arg(long)]
+        delete_branch: bool,
+        /// Remove the worktree even if it has local changes (they are lost)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -593,6 +620,7 @@ pub struct TaskLaunchArgs {
 }
 
 #[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LaunchArgs {
     /// The prompt; may contain `@path` references
     #[arg(short = 'p', long, value_name = "TEXT", conflicts_with = "prompt_file")]
@@ -619,6 +647,9 @@ pub struct LaunchArgs {
     /// Launcher front-end (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
     #[arg(long, value_name = "LAUNCHER")]
     pub via: Option<String>,
+    /// Open VS Code at the project's main checkout instead of the task worktree (prompt points agent to worktree)
+    #[arg(long)]
+    pub at_root: bool,
     /// Attach none of the project's `context.launch` files
     #[arg(long)]
     pub no_context: bool,
@@ -903,6 +934,17 @@ pub enum ReviewCommand {
     },
     /// Start agent reviews of pull requests (each one produces a draft you can edit and post)
     Start(ReviewStartArgs),
+    /// Check out a pull request's head in a new worktree to review it by hand: a `review`
+    /// task tracking the PR, settled when it merges and removed by `vett worktree prune`
+    /// (or `vett task abandon --remove-worktree`)
+    Checkout {
+        /// `N` (in --project, or the project of the current directory) or `owner/repo#N`
+        #[arg(value_name = "PR")]
+        pr: String,
+        /// Project (name, id, root path or owner/repo); default: the current directory's project
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// List reviews, newest first
     List {
         /// Only these states, comma-separated: queued, running, drafted, posted, failed, cancelled
@@ -1164,12 +1206,57 @@ pub enum PrCommand {
     Ready(ItemRefArgs),
     /// Turn a pull request back into a draft
     Draft(ItemRefArgs),
+    /// Merge a pull request (refused while a draft, conflicting, or checks fail or are
+    /// pending), move its task to done, and offer to remove the task's worktree
+    Merge(PrMergeArgs),
     /// Add or remove existing labels of a pull request
     Label(ItemLabelArgs),
     /// Put a pull request in an open milestone, or take it out with --none
     Milestone(ItemMilestoneArgs),
     /// Set a pull request's Status on the project's board (`[projects."owner/name"] board`)
     Status(ItemStatusArgs),
+}
+
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PrMergeArgs {
+    /// `N` (in --project, or the project of the current directory), `owner/repo#N`, or a
+    /// task (slug or id) whose pull request to merge
+    #[arg(value_name = "PR|TASK")]
+    pub target: String,
+    /// Project (name, id, root path or owner/repo) for a bare `N` or a task
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Merge with a merge commit (the default when the repository allows it)
+    #[arg(long, group = "method")]
+    pub merge: bool,
+    /// Squash and merge
+    #[arg(long, group = "method")]
+    pub squash: bool,
+    /// Rebase and merge
+    #[arg(long, group = "method")]
+    pub rebase: bool,
+    /// Merge although a check is blocked (draft, conflicts, failing or pending checks,
+    /// reviews, unresolved threads, an unmerged stack base, an issue with open blockers);
+    /// recorded on the merge event
+    #[arg(long)]
+    pub force: bool,
+    /// Only check the pull request and the issues it closes, and report; merge nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also merge the open pull requests below it in its stack, bottom-up, retargeting each
+    /// onto the branch the one below merged into
+    #[arg(long)]
+    pub stack: bool,
+    /// Then remove the task's worktree without asking
+    #[arg(long, conflicts_with = "keep_worktree")]
+    pub remove_worktree: bool,
+    /// Keep the task's worktree without asking
+    #[arg(long)]
+    pub keep_worktree: bool,
+    /// With the worktree, also delete the task's local branch
+    #[arg(long)]
+    pub delete_branch: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1547,6 +1634,56 @@ mod link_tests {
                 command: PrCommand::Status(_)
             }
         ));
+    }
+
+    #[test]
+    fn pr_merge_takes_one_method_and_one_worktree_choice() {
+        let Command::Pr {
+            command: PrCommand::Merge(a),
+        } = parse(&[
+            "vett",
+            "pr",
+            "merge",
+            "fix-login",
+            "--squash",
+            "--remove-worktree",
+            "--delete-branch",
+        ])
+        else {
+            panic!("not pr merge");
+        };
+        assert_eq!(a.target, "fix-login");
+        assert!(a.squash && !a.merge && !a.rebase);
+        assert!(a.remove_worktree && a.delete_branch && !a.force);
+        assert!(Cli::try_parse_from(["vett", "pr", "merge", "7", "--squash", "--rebase"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "vett",
+                "pr",
+                "merge",
+                "7",
+                "--remove-worktree",
+                "--keep-worktree"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["vett", "pr", "merge"]).is_err());
+
+        let Command::Pr {
+            command: PrCommand::Merge(a),
+        } = parse(&[
+            "vett",
+            "pr",
+            "merge",
+            "7",
+            "--dry-run",
+            "--stack",
+            "--force",
+        ])
+        else {
+            panic!("not pr merge");
+        };
+        assert!(a.dry_run && a.stack && a.force);
     }
 }
 

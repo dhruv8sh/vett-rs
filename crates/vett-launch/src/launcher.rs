@@ -107,6 +107,9 @@ impl Default for LaunchEnv {
 pub struct LaunchInput {
     pub task: String,
     pub worktree: PathBuf,
+    /// Directory to open in the editor/IDE when different from `worktree` (e.g. the project's
+    /// main checkout, while the prompt directs the agent to `worktree`).
+    pub workspace: Option<PathBuf>,
     pub prompt: String,
     pub attached: Vec<Attached>,
     pub mode: Mode,
@@ -117,12 +120,28 @@ pub struct LaunchInput {
 }
 
 impl LaunchInput {
-    /// Persona first (under `## Persona`), then the prompt with attached `@` references.
+    /// Persona first (under `## Persona`), then the worktree note (when opened at a different
+    /// workspace root), then the prompt with attached `@` references.
     pub fn full_prompt(&self) -> String {
         let body = refs::prompt_with(&self.prompt, &self.attached);
+        let with_worktree = match &self.workspace {
+            Some(root) if root != &self.worktree => {
+                let note = format!(
+                    "Work in the task worktree at `{}` (the workspace is opened at `{}`; do not modify files there).",
+                    self.worktree.display(),
+                    root.display(),
+                );
+                if body.is_empty() {
+                    note
+                } else {
+                    format!("{note}\n\n{body}")
+                }
+            }
+            _ => body,
+        };
         match &self.persona {
-            Some(persona) => format!("## Persona\n\n{persona}\n\n{body}"),
-            None => body,
+            Some(persona) => format!("## Persona\n\n{persona}\n\n{with_worktree}"),
+            None => with_worktree,
         }
     }
 

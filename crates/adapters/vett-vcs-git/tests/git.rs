@@ -374,6 +374,66 @@ async fn dirty_worktree_needs_force() {
 }
 
 #[tokio::test]
+async fn removing_missing_worktree_directory_unregisters_it_without_force() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt-gone");
+    vcs.create_worktree(&root, &wt, "vett/gone", "main")
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert!(!wt.exists());
+
+    vcs.remove_worktree(&root, &wt, false).await.unwrap();
+    assert!(
+        !vcs.list_worktrees(&root)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.path == wt)
+    );
+}
+
+#[tokio::test]
+async fn internal_worktree_dir_is_excluded_without_dirtying_main_checkout() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = root.join(".worktrees").join("fix-login");
+    vcs.create_worktree(&root, &wt, "vett/fix-login", "main")
+        .await
+        .unwrap();
+    assert!(!vcs.is_dirty(&root).await.unwrap());
+    let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("/.worktrees/"), "{exclude}");
+}
+
+#[tokio::test]
+async fn delete_branch_checked_refuses_unmerged_commits_unless_forced() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt-branch");
+    vcs.create_worktree(&root, &wt, "vett/unmerged", "main")
+        .await
+        .unwrap();
+    commit_file(&wt, "work.txt", "wip\n", "Unmerged commit");
+    vcs.remove_worktree(&root, &wt, false).await.unwrap();
+
+    assert!(!vcs.is_branch_merged(&root, "vett/unmerged").await.unwrap());
+    let err = vcs
+        .delete_branch_checked(&root, "vett/unmerged", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Conflict, "{err:?}");
+    assert!(err.hint.as_deref().unwrap().contains("--force"));
+    assert!(vcs.branch_exists(&root, "vett/unmerged").await.unwrap());
+
+    vcs.delete_branch_checked(&root, "vett/unmerged", true)
+        .await
+        .unwrap();
+    assert!(!vcs.branch_exists(&root, "vett/unmerged").await.unwrap());
+}
+
+#[tokio::test]
 async fn removal_works_through_a_symlink_or_non_canonical_path() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");
@@ -995,6 +1055,35 @@ async fn unpushed_commits_counts_what_no_remote_has() {
 }
 
 #[tokio::test]
+async fn commits_past_counts_only_what_follows_the_ref() {
+    let (_tmp, root, _) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    git(&root, &["checkout", "-q", "-b", "pr-head"]);
+    commit_file(&root, "pr.txt", "p\n", "From the PR");
+    git(&root, &["update-ref", "refs/vett/pr/9/head", "HEAD"]);
+    assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 1);
+    assert_eq!(
+        vcs.commits_past(&root, "refs/vett/pr/9/head")
+            .await
+            .unwrap(),
+        0
+    );
+    commit_file(&root, "fix.txt", "f\n", "Reviewer fixup");
+    assert_eq!(
+        vcs.commits_past(&root, "refs/vett/pr/9/head")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        vcs.commits_past(&root, "refs/vett/pr/8/head")
+            .await
+            .is_err()
+    );
+    assert!(vcs.commits_past(&root, "HEAD~1").await.is_err());
+}
+
+#[tokio::test]
 async fn merged_since_needs_new_commits_contained_in_the_base() {
     let (_tmp, root) = repo();
     let vcs = GitVcs::new("git");
@@ -1055,4 +1144,191 @@ async fn local_branches_count_unpushed_and_ahead_commits() {
     git(&root, &["push", "-q", "origin", "work"]);
     let list = vcs.local_branches(&root, default).await.unwrap();
     assert_eq!(get(&list, "work"), (0, 1));
+}
+
+#[tokio::test]
+async fn worktree_git_status_detects_offline_merges_and_unpushed_commits() {
+    let (tmp, root) = repo();
+    git(&root, &["remote", "remove", "origin"]);
+    let vcs = GitVcs::new("git");
+    let past = vett_core::Timestamp::UNIX_EPOCH;
+    let future: vett_core::Timestamp = "2999-01-01T00:00:00Z".parse().unwrap();
+
+    // Local-only repo (no remotes).
+    let wt_empty = tmp.path().join("wt-empty");
+    vcs.create_worktree(&root, &wt_empty, "vett/empty", "main")
+        .await
+        .unwrap();
+    let st = vcs
+        .worktree_git_status(&root, &wt_empty, "main", Some(future))
+        .await
+        .unwrap();
+    assert!(!st.has_remotes);
+    assert_eq!(st.unpushed, 0);
+    assert!(!st.merged_into_default);
+
+    // Squash merge in local-only repo.
+    let wt_squash = tmp.path().join("wt-squash");
+    vcs.create_worktree(&root, &wt_squash, "vett/squash", "main")
+        .await
+        .unwrap();
+    commit_file(&wt_squash, "sq.txt", "hello\n", "Squash feature");
+    let st = vcs
+        .worktree_git_status(&root, &wt_squash, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(!st.merged_into_default);
+
+    git(&root, &["merge", "--squash", "-q", "vett/squash"]);
+    git(&root, &["commit", "-q", "-m", "Squash feature (#1)"]);
+    let st = vcs
+        .worktree_git_status(&root, &wt_squash, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.merged_into_default);
+
+    // Adding a new commit after squash merge makes it unmerged again.
+    commit_file(&wt_squash, "sq.txt", "v2\n", "Follow-up");
+    let st = vcs
+        .worktree_git_status(&root, &wt_squash, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(!st.merged_into_default);
+
+    // Merge commit (`--no-ff`) works even without `since` (`Other` worktree).
+    let wt_noff = tmp.path().join("wt-noff");
+    vcs.create_worktree(&root, &wt_noff, "feat/noff", "main")
+        .await
+        .unwrap();
+    commit_file(&wt_noff, "noff.txt", "n\n", "No-ff work");
+    git(
+        &root,
+        &[
+            "merge",
+            "--no-ff",
+            "-q",
+            "feat/noff",
+            "-m",
+            "Merge feat/noff",
+        ],
+    );
+    let st = vcs
+        .worktree_git_status(&root, &wt_noff, "main", None)
+        .await
+        .unwrap();
+    assert!(st.merged_into_default);
+
+    // Rebase / cherry-pick equivalence.
+    let wt_cherry = tmp.path().join("wt-cherry");
+    vcs.create_worktree(&root, &wt_cherry, "vett/cherry", "main")
+        .await
+        .unwrap();
+    commit_file(&wt_cherry, "ch.txt", "c\n", "Cherry");
+    git(&root, &["cherry-pick", "vett/cherry"]);
+    let st = vcs
+        .worktree_git_status(&root, &wt_cherry, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.merged_into_default);
+}
+
+#[tokio::test]
+async fn worktree_git_status_counts_unpushed_when_remotes_exist() {
+    let (tmp, root, _remote) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    let past = vett_core::Timestamp::UNIX_EPOCH;
+
+    let wt = tmp.path().join("wt-pushed");
+    vcs.create_worktree(&root, &wt, "vett/pushed", "main")
+        .await
+        .unwrap();
+    commit_file(&wt, "p.txt", "p\n", "Pushed work");
+
+    let st = vcs
+        .worktree_git_status(&root, &wt, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.has_remotes);
+    assert_eq!(st.unpushed, 1);
+    assert!(!st.merged_into_default);
+
+    git(&wt, &["push", "-q", "origin", "vett/pushed"]);
+    let st = vcs
+        .worktree_git_status(&root, &wt, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.has_remotes);
+    assert_eq!(st.unpushed, 0);
+    assert!(!st.merged_into_default);
+}
+
+#[tokio::test]
+async fn worktree_git_status_does_not_call_an_empty_branch_merged() {
+    let (tmp, root) = repo();
+    git(&root, &["remote", "remove", "origin"]);
+    let vcs = GitVcs::new("git");
+    let future: vett_core::Timestamp = "2999-01-01T00:00:00Z".parse().unwrap();
+
+    // A fresh branch with no commits of its own.
+    let wt_fresh = tmp.path().join("wt-fresh");
+    vcs.create_worktree(&root, &wt_fresh, "vett/fresh", "main")
+        .await
+        .unwrap();
+    // Meanwhile another pull request is merged into main with a merge commit.
+    git(&root, &["switch", "-q", "-c", "feat/other"]);
+    commit_file(&root, "other.txt", "o\n", "Other work");
+    git(&root, &["switch", "-q", "main"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "--no-ff",
+            "-q",
+            "feat/other",
+            "-m",
+            "Merge feat/other",
+        ],
+    );
+
+    for since in [None, Some(future)] {
+        let st = vcs
+            .worktree_git_status(&root, &wt_fresh, "main", since)
+            .await
+            .unwrap();
+        assert!(!st.merged_into_default, "since {since:?}");
+    }
+}
+
+#[tokio::test]
+async fn worktree_git_status_squash_check_writes_no_objects() {
+    let (tmp, root) = repo();
+    git(&root, &["remote", "remove", "origin"]);
+    let vcs = GitVcs::new("git");
+    let past = vett_core::Timestamp::UNIX_EPOCH;
+
+    let wt = tmp.path().join("wt-sq");
+    vcs.create_worktree(&root, &wt, "vett/sq", "main")
+        .await
+        .unwrap();
+    commit_file(&wt, "sq.txt", "hello\n", "Squash feature");
+    git(&root, &["merge", "--squash", "-q", "vett/sq"]);
+    git(&root, &["commit", "-q", "-m", "Squash feature (#1)"]);
+    // Main moves on in another file, so the merged tree differs from both inputs.
+    commit_file(&root, "later.txt", "l\n", "Later work");
+
+    let objects = || {
+        let out = std::process::Command::new("git")
+            .args(["count-objects", "-v"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = objects();
+    let st = vcs
+        .worktree_git_status(&root, &wt, "main", Some(past))
+        .await
+        .unwrap();
+    assert!(st.merged_into_default);
+    assert_eq!(objects(), before);
 }

@@ -72,6 +72,21 @@ fn other_events_have_their_own_text_and_unrelated_ones_none() {
     ))
     .unwrap();
     assert_eq!(pr.title, "vett: pull request opened — acme/widget#7");
+    let merged = notification_for(&event(
+        EventKind::PrMerged,
+        json!({"repo": "acme/widget", "number": 7, "method": "squash", "task_slug": "fix-login"}),
+    ))
+    .unwrap();
+    assert_eq!(merged.title, "vett: pull request merged — acme/widget#7");
+    assert_eq!(merged.body, "merged with squash · task fix-login is done");
+    assert_eq!(
+        merged.action_url.as_deref(),
+        Some("https://github.com/acme/widget/pull/7")
+    );
+    assert_eq!(
+        notify::toggles(EventKind::PrMerged),
+        ["notifications.merged"]
+    );
     let requested = notification_for(&event(
         EventKind::ReviewRequested,
         json!({"repo": "acme/widget", "number": 9, "title": "Add x", "author": "ana", "url": "javascript:alert(1)"}),

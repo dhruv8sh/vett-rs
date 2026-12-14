@@ -1955,3 +1955,161 @@ fn classifies_rate_limits_by_api() {
     assert_eq!(secondary.kind, PortErrorKind::RateLimited);
     assert!(secondary.message.contains("secondary"));
 }
+
+mod merging {
+    use vett_core::forge::{CiConclusion, ItemState, MergeMethod, MergeState};
+    use vett_forge_gh::args::{merge_pr_args, pr_merge_info_args, repo_merge_methods_args};
+    use vett_forge_gh::parse::parse_pr_merge_info;
+
+    use super::*;
+
+    #[test]
+    fn merge_args_pin_the_head_and_keep_the_branch() {
+        assert_eq!(
+            merge_pr_args(&repo(), 7, MergeMethod::Squash, "abc123"),
+            [
+                "pr",
+                "merge",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--squash",
+                "--match-head-commit",
+                "abc123"
+            ]
+        );
+        assert_eq!(
+            pr_merge_info_args(&repo(), 7),
+            [
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "acme/widget",
+                "--json",
+                "number,state,isDraft,headRefName,headRefOid,mergeable,statusCheckRollup"
+            ]
+        );
+        assert_eq!(
+            repo_merge_methods_args(&repo()),
+            [
+                "repo",
+                "view",
+                "acme/widget",
+                "--json",
+                "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_merge_info_with_checks_and_allowed_methods() {
+        let pr = r#"{
+            "number": 7, "state": "OPEN", "isDraft": false,
+            "headRefName": "vett/fix", "headRefOid": "abc123", "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "FAILURE"}
+            ]
+        }"#;
+        let methods = r#"{"mergeCommitAllowed": false, "squashMergeAllowed": true, "rebaseMergeAllowed": true}"#;
+        let graph = r#"{"data": {"repository": {"pullRequest": {
+            "baseRefName": "vett/base", "reviewDecision": "CHANGES_REQUESTED",
+            "reviewThreads": {"nodes": [{"isResolved": true}, {"isResolved": false}]},
+            "closingIssuesReferences": {"nodes": [
+                {"number": 3, "repository": {"nameWithOwner": "acme/widget"}},
+                {"number": 4, "repository": {"nameWithOwner": "other/repo"}}
+            ]}
+        }}}}"#;
+        let info = parse_pr_merge_info(pr, methods, graph, &repo()).unwrap();
+        assert_eq!(info.base_ref, "vett/base");
+        assert_eq!(
+            info.review_decision,
+            Some(vett_core::forge::ReviewDecision::ChangesRequested)
+        );
+        assert_eq!(info.unresolved_threads, 1);
+        assert_eq!(info.closing_issues, [3]);
+        assert_eq!(info.number, 7);
+        assert_eq!(info.state, ItemState::Open);
+        assert_eq!(info.head_ref, "vett/fix");
+        assert_eq!(info.head_sha, "abc123");
+        assert_eq!(info.mergeable, MergeState::Mergeable);
+        assert_eq!(info.methods, [MergeMethod::Squash, MergeMethod::Rebase]);
+        let states: Vec<(&str, CiConclusion)> = info
+            .checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("test", CiConclusion::Success),
+                ("lint", CiConclusion::Pending),
+                ("ci/legacy", CiConclusion::Failure)
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_a_merged_pull_request_without_checks() {
+        let pr = r#"{"number": 9, "state": "MERGED", "headRefName": "x", "headRefOid": "d", "mergeable": "UNKNOWN", "statusCheckRollup": null}"#;
+        let graph = r#"{"data": {"repository": {"pullRequest": {"baseRefName": "main", "reviewDecision": null}}}}"#;
+        let info =
+            parse_pr_merge_info(pr, r#"{"mergeCommitAllowed": true}"#, graph, &repo()).unwrap();
+        assert_eq!(info.review_decision, None);
+        assert_eq!(info.closing_issues, Vec::<u64>::new());
+        assert_eq!(info.state, ItemState::Merged);
+        assert_eq!(info.checks, Vec::new());
+        assert_eq!(info.mergeable, MergeState::Unknown);
+        assert_eq!(info.methods, [MergeMethod::Merge]);
+    }
+
+    #[test]
+    fn set_base_and_graph_queries_name_the_pull_request() {
+        use vett_forge_gh::args::{issue_links_args, pr_graph_args, set_pr_base_args};
+        assert_eq!(
+            set_pr_base_args(&repo(), 7, "main"),
+            ["pr", "edit", "7", "--repo", "acme/widget", "--base=main"]
+        );
+        for args in [pr_graph_args(&repo(), 7), issue_links_args(&repo(), 7)] {
+            assert_eq!(args[..2], ["api", "graphql"]);
+            assert!(args.contains(&"owner=acme".to_string()), "{args:?}");
+            assert!(args.contains(&"name=widget".to_string()), "{args:?}");
+            assert!(args.contains(&"n=7".to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_issue_links() {
+        use vett_forge_gh::parse::parse_issue_links;
+        let json = r#"{"data": {"repository": {"issue": {
+            "number": 5, "title": "Login", "state": "OPEN", "url": "u5",
+            "repository": {"nameWithOwner": "acme/widget"},
+            "blockedBy": {"nodes": [
+                {"number": 2, "title": "Auth", "state": "OPEN", "url": "u2",
+                 "repository": {"nameWithOwner": "acme/widget"},
+                 "closedByPullRequestsReferences": {"nodes": [{"number": 11, "state": "MERGED"}]}}
+            ]},
+            "subIssues": {"nodes": [
+                {"number": 6, "title": "Sub", "state": "CLOSED", "url": "u6", "repository": {"nameWithOwner": "acme/widget"}}
+            ]},
+            "blocking": {"nodes": [
+                {"number": 9, "title": "Next", "state": "OPEN", "url": "u9",
+                 "repository": {"nameWithOwner": "acme/widget"},
+                 "blockedBy": {"nodes": [{"number": 5, "title": "Login", "state": "OPEN", "url": "u5", "repository": {"nameWithOwner": "acme/widget"}}]}}
+            ]}
+        }}}}"#;
+        let links = parse_issue_links(json, &repo(), 5).unwrap();
+        assert_eq!(links.issue.number, 5);
+        assert_eq!(links.blocked_by[0].issue.number, 2);
+        assert_eq!(links.blocked_by[0].prs, [(11, ItemState::Merged)]);
+        assert_eq!(links.sub_issues[0].state, ItemState::Closed);
+        assert_eq!(links.blocking[0].issue.number, 9);
+        assert_eq!(links.blocking[0].blocked_by[0].number, 5);
+
+        let missing = r#"{"data": {"repository": {"issue": null}}}"#;
+        let err = parse_issue_links(missing, &repo(), 5).unwrap_err();
+        assert_eq!(err.kind, vett_core::error::PortErrorKind::NotFound);
+    }
+}

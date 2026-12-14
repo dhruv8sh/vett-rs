@@ -15,6 +15,8 @@ pub enum EventKind {
     TaskCreated,
     #[serde(rename = "task.updated")]
     TaskUpdated,
+    #[serde(rename = "task.deleted")]
+    TaskDeleted,
     /// A Claude Code session was launched for a task (from the CLI or TUI).
     #[serde(rename = "task.launched")]
     TaskLaunched,
@@ -22,6 +24,9 @@ pub enum EventKind {
     WorktreeCreated,
     #[serde(rename = "worktree.removed")]
     WorktreeRemoved,
+    /// A worktree is clean, pushed/up-to-date, merged/done, and idle (ready to remove).
+    #[serde(rename = "worktree.removable")]
+    WorktreeRemovable,
     #[serde(rename = "build.queued")]
     BuildQueued,
     #[serde(rename = "build.started")]
@@ -55,6 +60,9 @@ pub enum EventKind {
     /// vett opened a pull request for a task's branch.
     #[serde(rename = "pr.created")]
     PrCreated,
+    /// vett merged a pull request.
+    #[serde(rename = "pr.merged")]
+    PrMerged,
     /// vett created an issue.
     #[serde(rename = "issue.created")]
     IssueCreated,
@@ -70,15 +78,17 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 27] = [
+    pub const ALL: [EventKind; 30] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
         Self::TaskCreated,
         Self::TaskUpdated,
+        Self::TaskDeleted,
         Self::TaskLaunched,
         Self::WorktreeCreated,
         Self::WorktreeRemoved,
+        Self::WorktreeRemovable,
         Self::BuildQueued,
         Self::BuildStarted,
         Self::BuildSucceeded,
@@ -94,6 +104,7 @@ impl EventKind {
         Self::ReviewDeleted,
         Self::ForgeItemUpdated,
         Self::PrCreated,
+        Self::PrMerged,
         Self::IssueCreated,
         Self::KeepAwakeChanged,
         Self::ReviewRequested,
@@ -107,9 +118,11 @@ impl EventKind {
             Self::ProjectRemoved => "project.removed",
             Self::TaskCreated => "task.created",
             Self::TaskUpdated => "task.updated",
+            Self::TaskDeleted => "task.deleted",
             Self::TaskLaunched => "task.launched",
             Self::WorktreeCreated => "worktree.created",
             Self::WorktreeRemoved => "worktree.removed",
+            Self::WorktreeRemovable => "worktree.removable",
             Self::BuildQueued => "build.queued",
             Self::BuildStarted => "build.started",
             Self::BuildSucceeded => "build.succeeded",
@@ -125,6 +138,7 @@ impl EventKind {
             Self::ReviewDeleted => "review.deleted",
             Self::ForgeItemUpdated => "forge.item_updated",
             Self::PrCreated => "pr.created",
+            Self::PrMerged => "pr.merged",
             Self::IssueCreated => "issue.created",
             Self::KeepAwakeChanged => "power.keep_awake",
             Self::ReviewRequested => "review.requested",

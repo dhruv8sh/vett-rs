@@ -1,8 +1,8 @@
 use vett_api::{
     AgentDto, BoardViewsDto, EventDto, FailedDto, ForgeItemDto, IssueDto, ItemChangeDto,
     ItemKindDto, ItemStateDto, ItemUpdateDto, LabelDto, LinkedPrDto, ListDto, MilestoneDto,
-    MilestoneStateDto, ProjectDto, ProjectViewDto, PruneReportDto, PullRequestDto, SkippedDto,
-    ViewItemDto, WarningDto, WorktreeDto, WorktreeMapDto, WorktreeRowDto,
+    MilestoneStateDto, ProjectDto, ProjectViewDto, PruneReportDto, PrunedItemDto, PullRequestDto,
+    SkippedDto, ViewItemDto, WarningDto, WorktreeDto, WorktreeMapDto, WorktreeRowDto,
 };
 use vett_core::event::Event;
 use vett_core::forge::{
@@ -209,9 +209,10 @@ pub fn worktree(v: WorktreeView) -> WorktreeDto {
     }
 }
 
-pub fn worktree_map(m: WorktreeMap) -> WorktreeMapDto {
+pub fn worktree_map(m: WorktreeMap, quick: bool) -> WorktreeMapDto {
     let l = listing(m.rows, worktree_row);
     WorktreeMapDto {
+        quick,
         items: l.items,
         warnings: l.warnings,
         agents_error: m.agents_error.map(crate::error::port_body),
@@ -276,6 +277,26 @@ pub fn gc_report(r: GcReport) -> vett_api::GcReportDto {
 
 fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
     let (kind, task) = kind(r.kind);
+    let suggestion = r.suggestion.as_ref().map(|s| s.kind().to_string());
+    let suggestion_reason = r
+        .suggestion
+        .as_ref()
+        .map(|s| s.reason().to_string())
+        .or(r.keep_reason);
+    let pr_number = r
+        .suggestion
+        .as_ref()
+        .and_then(vett_core::services::worktrees::RemovalSuggestion::pr)
+        .or(r.pr.map(|(n, _)| n));
+    let pr_state =
+        r.pr.and_then(|(_, state)| state)
+            .map(|s| s.as_str().to_string());
+    let task_status = r.task_status.map(|s| s.as_str().to_string());
+    let unpushed = r
+        .git_status
+        .as_ref()
+        .filter(|g| g.has_remotes)
+        .map(|g| g.unpushed);
     WorktreeRowDto {
         project: r.project,
         path: r.entry.path.display().to_string(),
@@ -297,6 +318,12 @@ fn worktree_row(r: WorktreeRow) -> WorktreeRowDto {
                 })
                 .collect()
         }),
+        suggestion,
+        suggestion_reason,
+        pr_number,
+        pr_state,
+        task_status,
+        unpushed,
     }
 }
 
@@ -320,6 +347,18 @@ pub fn prune_report(r: PruneReport) -> PruneReportDto {
                 error: crate::error::port_body(e),
             })
             .collect(),
+        items: r
+            .items
+            .into_iter()
+            .map(|item| PrunedItemDto {
+                path: path(item.path),
+                branch: item.branch,
+                task: item.task,
+                reason: item.reason,
+            })
+            .collect(),
+        branches_deleted: r.branches_deleted,
+        tasks_done: r.tasks_done,
     }
 }
 
@@ -741,6 +780,7 @@ pub fn settings(s: &vett_core::services::settings::ScopeSettings) -> vett_api::S
         project_id: s.project.as_ref().map(|p| p.id.to_string()),
         project_root: s.project.as_ref().map(|p| p.root.display().to_string()),
         settings: s.settings.iter().map(setting).collect(),
+        problems: s.problems.clone(),
     }
 }
 

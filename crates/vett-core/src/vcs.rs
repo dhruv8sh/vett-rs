@@ -31,3 +31,19 @@ pub struct WorktreeEntry {
     pub detached: bool,
     pub bare: bool,
 }
+
+/// Offline git status of a worktree's branch/HEAD relative to remotes and the project's
+/// default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorktreeGitStatus {
+    /// Whether the repository has any configured remotes or remote-tracking refs.
+    pub has_remotes: bool,
+    /// Commits on `HEAD` not reachable from any local remote-tracking ref (`refs/remotes/*`).
+    /// Always `0` when `has_remotes` is `false`.
+    pub unpushed: u64,
+    /// Whether `HEAD`'s work is already in the offline default branch
+    /// (`refs/remotes/origin/<default>` if present, else `refs/heads/<default>`):
+    /// via ancestry (if committed after `since` or via a merge commit), patch-id
+    /// equivalence (`git cherry`), or squash-merge tree equivalence (`git merge-tree`).
+    pub merged_into_default: bool,
+}

@@ -2,6 +2,7 @@
 
 pub mod parse;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use vett_core::ids::ReviewId;
 use vett_core::ports::Vcs;
 use vett_core::project::RepoSlug;
 use vett_core::review::FetchedPr;
-use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 use vett_proc::{Cmd, ProcOutput};
 
 /// Fetching talks to the network.
@@ -41,11 +42,15 @@ pub const GIT_REPO_ENV: &[&str] = &[
 
 pub struct GitVcs {
     bin: PathBuf,
+    status_cache: std::sync::Mutex<StatusCache>,
 }
 
 impl GitVcs {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            status_cache: std::sync::Mutex::default(),
+        }
     }
 
     /// `git rev-list --count <args>` in `root`.
@@ -235,6 +240,75 @@ impl GitVcs {
         }
     }
 
+    /// When a worktree directory sits inside `root` (e.g. `worktree.dir = ".worktrees"`),
+    /// record it in `info/exclude` if not already ignored so the main checkout does not report
+    /// `?? <dir>/` as dirty.
+    async fn exclude_internal_worktree_dir(
+        &self,
+        root: &Path,
+        parent: &Path,
+    ) -> Result<(), PortError> {
+        let root_canon = canonical_or_self(root);
+        let parent_canon = canonical_or_self(parent);
+        let Ok(rel) = parent_canon.strip_prefix(&root_canon) else {
+            return Ok(());
+        };
+        if rel.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_slash = format!("{rel_str}/");
+        if self
+            .git(root, &["check-ignore", "-q", &rel_slash])
+            .await?
+            .success()
+        {
+            return Ok(());
+        }
+        let out = self
+            .git(root, &["rev-parse", "--git-path", "info/exclude"])
+            .await?;
+        if !out.success() {
+            return Ok(());
+        }
+        let rel_exclude = PathBuf::from(out.stdout.trim());
+        let exclude_path = if rel_exclude.is_absolute() {
+            rel_exclude
+        } else {
+            root.join(rel_exclude)
+        };
+        if let Some(dir) = exclude_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                PortError::internal(format!("cannot create {}: {e}", dir.display()))
+            })?;
+        }
+        let mut content = match std::fs::read_to_string(&exclude_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(PortError::internal(format!(
+                    "cannot read {}: {e}",
+                    exclude_path.display()
+                )));
+            }
+        };
+        let entry = format!("/{rel_str}/");
+        if !content
+            .lines()
+            .any(|l| matches!(l.trim(), l if l == entry || l == rel_str || l == rel_slash))
+        {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&entry);
+            content.push('\n');
+            std::fs::write(&exclude_path, content).map_err(|e| {
+                PortError::internal(format!("cannot write {}: {e}", exclude_path.display()))
+            })?;
+        }
+        Ok(())
+    }
+
     async fn default_branch(&self, root: &Path) -> Result<String, PortError> {
         let origin_head = self
             .git(
@@ -377,6 +451,27 @@ impl Vcs for GitVcs {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
+        if !rev.starts_with("refs/vett/") {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("refuse to count past `{rev}`"),
+            ));
+        }
+        let verify = format!("{rev}^{{commit}}");
+        if !self
+            .git(path, &["rev-parse", "--verify", "--quiet", &verify])
+            .await?
+            .success()
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("{rev} does not exist"),
+            ));
+        }
+        self.count(path, &["HEAD", "--not", rev, "--remotes"]).await
+    }
+
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
         let out = self
             .git(path, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
@@ -408,7 +503,8 @@ impl Vcs for GitVcs {
     async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError> {
         const PREFIX: &str = "refs/remotes/origin/";
         // One more than asked for: `origin/HEAD` may be among them.
-        let count = format!("--count={}", limit.saturating_add(1));
+        // git takes an `int`: a larger limit means no limit.
+        let count = format!("--count={}", limit.saturating_add(1).min(i32::MAX as usize));
         let out = self
             .git(
                 root,
@@ -483,12 +579,22 @@ impl Vcs for GitVcs {
             std::fs::create_dir_all(parent).map_err(|e| {
                 PortError::internal(format!("cannot create {}: {e}", parent.display()))
             })?;
+            self.exclude_internal_worktree_dir(root, parent).await?;
         }
         let path_str = path_arg(path)?;
         let out = self
             .git(
                 root,
-                &["worktree", "add", "-q", "-b", branch, path_str, base],
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--no-track",
+                    "-b",
+                    branch,
+                    path_str,
+                    base,
+                ],
             )
             .await?;
         if !out.success() {
@@ -521,7 +627,9 @@ impl Vcs for GitVcs {
         }
         let path_str = path_arg(&path)?;
         let mut args = vec!["worktree", "remove"];
-        if force {
+        // A worktree whose directory is already deleted from disk has nothing to lose,
+        // and git refuses `worktree remove` on a missing directory without `--force`.
+        if force || !path.exists() {
             args.push("--force");
         }
         args.push(path_str);
@@ -596,6 +704,46 @@ impl Vcs for GitVcs {
                 out.stderr.trim()
             )))
         }
+    }
+
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        if !self.branch_exists(root, branch).await? {
+            return Ok(true);
+        }
+        let branch_ref = format!("refs/heads/{branch}");
+        let out = self
+            .git(root, &["merge-base", "--is-ancestor", &branch_ref, "HEAD"])
+            .await?;
+        Ok(out.success())
+    }
+
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if force {
+            return self.delete_branch(root, branch).await;
+        }
+        if !self.branch_exists(root, branch).await? {
+            return Ok(());
+        }
+        let out = self.git(root, &["branch", "-d", branch]).await?;
+        if out.success() {
+            return Ok(());
+        }
+        let stderr = out.stderr.trim();
+        if stderr.contains("not fully merged") {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch {branch} has unmerged commits"),
+            )
+            .with_hint("merge it first, or pass --force to delete the unmerged branch"));
+        }
+        Err(PortError::internal(format!(
+            "git branch -d {branch} failed: {stderr}"
+        )))
     }
 
     async fn fetch_pr(
@@ -923,6 +1071,7 @@ impl Vcs for GitVcs {
             std::fs::create_dir_all(parent).map_err(|e| {
                 PortError::internal(format!("cannot create {}: {e}", parent.display()))
             })?;
+            self.exclude_internal_worktree_dir(root, parent).await?;
         }
         let path = canonical_or_self(path);
         let path_str = path_arg(&path)?;
@@ -965,6 +1114,280 @@ impl Vcs for GitVcs {
                 out.stderr.trim()
             )))
         }
+    }
+
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        default_branch: &str,
+        since: Option<vett_core::Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError> {
+        // Two cheap processes describe the repository: its remotes, and every remote-tracking
+        // ref plus the local default branch with their commits.
+        let remotes_out = self.git(root, &["remote"]).await?;
+        let has_configured_remote = remotes_out.success() && !remotes_out.stdout.trim().is_empty();
+        let local_default = format!("refs/heads/{default_branch}");
+        let origin_default = format!("refs/remotes/origin/{default_branch}");
+        let refs_out = self
+            .git(
+                root,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/remotes/",
+                    &local_default,
+                ],
+            )
+            .await?;
+        let refs: Vec<(&str, &str)> = if refs_out.success() {
+            refs_out
+                .stdout
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let remote_refs: Vec<&(&str, &str)> = refs
+            .iter()
+            .filter(|(_, name)| name.starts_with("refs/remotes/"))
+            .collect();
+        let has_remotes = has_configured_remote || !remote_refs.is_empty();
+        let mut base_shas: Vec<String> = Vec::new();
+        for candidate in [&origin_default, &local_default] {
+            if let Some((sha, _)) = refs.iter().find(|(_, name)| name == candidate)
+                && !base_shas.iter().any(|b| b == sha)
+            {
+                base_shas.push((*sha).to_string());
+            }
+        }
+
+        let head_out = self
+            .git(path, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .await?;
+        if !head_out.success() {
+            let unpushed = if has_remotes {
+                self.unpushed_commits(path).await?
+            } else {
+                0
+            };
+            return Ok(WorktreeGitStatus {
+                has_remotes,
+                unpushed,
+                merged_into_default: false,
+            });
+        }
+        let head_sha = head_out.stdout.trim().to_string();
+
+        let unpushed = if has_remotes {
+            let fingerprint = remote_refs
+                .iter()
+                .fold(String::new(), |mut acc, (sha, name)| {
+                    acc.push_str(sha);
+                    acc.push_str(name);
+                    acc.push('\n');
+                    acc
+                });
+            let key = (head_sha.clone(), fingerprint);
+            let cached = self.cache_lock().unpushed.get(&key).copied();
+            if let Some(n) = cached {
+                n
+            } else {
+                let n = self.unpushed_commits(path).await?;
+                self.cache_lock().insert_unpushed(key, n);
+                n
+            }
+        } else {
+            0
+        };
+
+        let since_secs = since.map(vett_core::Timestamp::as_second);
+        let key = (head_sha.clone(), base_shas.clone(), since_secs);
+        let cached = self.cache_lock().merged.get(&key).copied();
+        let merged_into_default = if let Some(m) = cached {
+            m
+        } else {
+            let mut merged = false;
+            for base_sha in &base_shas {
+                if self
+                    .is_merged_into_base(root, base_sha, &head_sha, since_secs)
+                    .await?
+                {
+                    merged = true;
+                    break;
+                }
+            }
+            self.cache_lock().insert_merged(key, merged);
+            merged
+        };
+
+        Ok(WorktreeGitStatus {
+            has_remotes,
+            unpushed,
+            merged_into_default,
+        })
+    }
+}
+
+/// Most cached answers kept before the caches are emptied.
+const STATUS_CACHE_LIMIT: usize = 4096;
+
+/// Answers of [`Vcs::worktree_git_status`] that cannot change while their inputs do not:
+/// whether a commit is merged into a base commit, and how many commits are unpushed given
+/// the remote-tracking refs. They save the expensive git walks on every refresh.
+#[derive(Default)]
+struct StatusCache {
+    /// (head, base commits, task creation second) → merged.
+    merged: HashMap<(String, Vec<String>, Option<i64>), bool>,
+    /// (head, remote-tracking refs listing) → unpushed commits.
+    unpushed: HashMap<(String, String), u64>,
+}
+
+impl StatusCache {
+    fn insert_merged(&mut self, key: (String, Vec<String>, Option<i64>), merged: bool) {
+        if self.merged.len() >= STATUS_CACHE_LIMIT {
+            self.merged.clear();
+        }
+        self.merged.insert(key, merged);
+    }
+
+    fn insert_unpushed(&mut self, key: (String, String), n: u64) {
+        if self.unpushed.len() >= STATUS_CACHE_LIMIT {
+            self.unpushed.clear();
+        }
+        self.unpushed.insert(key, n);
+    }
+}
+
+impl GitVcs {
+    fn cache_lock(&self) -> std::sync::MutexGuard<'_, StatusCache> {
+        self.status_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the work of `head_sha` is in `base_sha`. A branch with no commits of its own
+    /// is never merged: being an ancestor of the base only counts when the branch tip was
+    /// committed after the task started (`since`), or when a merge commit on the base took
+    /// the tip in as a merged-in (non-first) parent.
+    async fn is_merged_into_base(
+        &self,
+        root: &Path,
+        base_sha: &str,
+        head_sha: &str,
+        since: Option<i64>,
+    ) -> Result<bool, PortError> {
+        let ahead = if head_sha == base_sha {
+            0
+        } else {
+            self.count(root, &[head_sha, "--not", base_sha]).await?
+        };
+        if ahead == 0 {
+            if let Some(since) = since {
+                let time = self
+                    .git(root, &["log", "-1", "--format=%ct", head_sha])
+                    .await?;
+                let committed: i64 = time.stdout.trim().parse().unwrap_or(i64::MIN);
+                if committed > since {
+                    return Ok(true);
+                }
+            }
+            if head_sha == base_sha {
+                return Ok(false);
+            }
+            let range = format!("{head_sha}..{base_sha}");
+            let merges = self
+                .git(
+                    root,
+                    &[
+                        "rev-list",
+                        "--merges",
+                        "--ancestry-path",
+                        "--parents",
+                        &range,
+                    ],
+                )
+                .await?;
+            return Ok(merges.success()
+                && merges.stdout.lines().any(|line| {
+                    // `<merge> <first parent> <merged-in parents…>`
+                    line.split_whitespace().skip(2).any(|p| p == head_sha)
+                }));
+        }
+
+        // Rebase / cherry-pick equivalence: all commits on `head_sha` have equivalent patches in `base_sha`.
+        let cherry = self.git(root, &["cherry", base_sha, head_sha]).await?;
+        if cherry.success()
+            && !cherry.stdout.trim().is_empty()
+            && !cherry.stdout.lines().any(|l| l.starts_with('+'))
+        {
+            return Ok(true);
+        }
+
+        // Squash-merge equivalence: `head_sha` introduced real changes relative to its merge-base
+        // with `base_sha`, and merging `head_sha` into `base_sha` leaves `base_sha^{tree}` unchanged.
+        let mb_out = self.git(root, &["merge-base", base_sha, head_sha]).await?;
+        if !mb_out.success() {
+            return Ok(false);
+        }
+        let merge_base = mb_out.stdout.trim();
+        let diff = self
+            .git(root, &["diff", "--quiet", merge_base, head_sha])
+            .await?;
+        if diff.code != Some(1) {
+            return Ok(false);
+        }
+        let Some(merge_tree) = self.scratch_merge_tree(root, base_sha, head_sha).await? else {
+            return Ok(false);
+        };
+        let base_tree = self
+            .git(
+                root,
+                &["rev-parse", "--verify", &format!("{base_sha}^{{tree}}")],
+            )
+            .await?;
+        Ok(base_tree.success() && merge_tree == base_tree.stdout.trim())
+    }
+
+    /// The tree `git merge-tree --write-tree` makes of `base` and `head`, or `None` when they
+    /// conflict. The objects it writes go to a throwaway directory, so the check leaves
+    /// nothing behind in the repository.
+    async fn scratch_merge_tree(
+        &self,
+        root: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<String>, PortError> {
+        let common = self
+            .git(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .await?;
+        if !common.success() {
+            return Ok(None);
+        }
+        let objects = PathBuf::from(common.stdout.trim()).join("objects");
+        let scratch = tempfile::tempdir()
+            .map_err(|e| PortError::internal(format!("cannot create a scratch directory: {e}")))?;
+        let scratch_dir = scratch.path().display().to_string();
+        let objects_dir = objects.display().to_string();
+        let out = self
+            .git_env(
+                root,
+                &["merge-tree", "--write-tree", base, head],
+                Duration::from_secs(15),
+                &[
+                    ("GIT_OBJECT_DIRECTORY", &scratch_dir),
+                    ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects_dir),
+                ],
+            )
+            .await?;
+        if !out.success() {
+            return Ok(None);
+        }
+        Ok(out.stdout.lines().next().map(|l| l.trim().to_string()))
     }
 }
 

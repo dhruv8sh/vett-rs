@@ -86,6 +86,93 @@ pub fn pull_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// `gh pr view`: what deciding to merge needs.
+pub fn pr_merge_info_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        "--json".into(),
+        "number,state,isDraft,headRefName,headRefOid,mergeable,statusCheckRollup".into(),
+    ]
+}
+
+/// `gh repo view`: the merge methods the repository allows.
+pub fn repo_merge_methods_args(repo: &RepoSlug) -> Vec<String> {
+    vec![
+        "repo".into(),
+        "view".into(),
+        repo.to_string(),
+        "--json".into(),
+        "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed".into(),
+    ]
+}
+
+/// `gh pr merge`, only while the head is still `head_sha`. Branches are kept: the local
+/// one goes with its worktree, and GitHub deletes the remote one when the repository says so.
+pub fn merge_pr_args(
+    repo: &RepoSlug,
+    number: u64,
+    method: vett_core::forge::MergeMethod,
+    head_sha: &str,
+) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "merge".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--{}", method.as_str()),
+        "--match-head-commit".into(),
+        head_sha.into(),
+    ]
+}
+
+/// What [`pr_merge_info_args`] cannot tell: base branch, review decision, review threads
+/// and the issues the pull request closes.
+pub const PR_GRAPH_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $n) { baseRefName reviewDecision reviewThreads(first: 100) { nodes { isResolved } } closingIssuesReferences(first: 25) { nodes { number repository { nameWithOwner } } } } } }";
+
+pub fn pr_graph_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    graphql_args(PR_GRAPH_QUERY, repo, number)
+}
+
+/// An issue's blockers (with the pull requests closing them), sub-issues and dependents
+/// (with what blocks them).
+pub const ISSUE_LINKS_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { issue(number: $n) { ...I blockedBy(first: 50) { nodes { ...I closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state } } } } subIssues(first: 50) { nodes { ...I } } blocking(first: 50) { nodes { ...I blockedBy(first: 50) { nodes { ...I } } } } } } } fragment I on Issue { number title state url repository { nameWithOwner } }";
+
+pub fn issue_links_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    graphql_args(ISSUE_LINKS_QUERY, repo, number)
+}
+
+fn graphql_args(query: &str, repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("n={number}"),
+    ]
+}
+
+/// `gh pr edit N --base B`.
+pub fn set_pr_base_args(repo: &RepoSlug, number: u64, base: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "edit".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.to_string(),
+        format!("--base={base}"),
+    ]
+}
+
 pub fn pr_head_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     vec![
         "pr".into(),

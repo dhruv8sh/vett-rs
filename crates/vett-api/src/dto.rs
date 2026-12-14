@@ -318,11 +318,32 @@ pub struct WorktreeRowDto {
     /// `null` when the process scan failed (see `agents_error`).
     #[serde(default)]
     pub agents: Option<Vec<AgentDto>>,
+    /// `"removable"`, `"probably_done"`, or `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    /// Why this worktree is suggested (`removable`/`probably_done`), or why it is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_reason: Option<String>,
+    /// Linked PR number when known locally (cached or recorded on the task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    /// The linked PR's cached state (`open`, `closed`, `merged`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+    /// The linked task's status (e.g. `in_progress`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+    /// Commits not on any remote-tracking branch, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed: Option<u64>,
 }
 
 /// `GET /v1/worktrees/map`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeMapDto {
+    /// Asked with `quick`: `dirty`, `unpushed` and the suggestion fields were not computed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quick: bool,
     pub items: Vec<WorktreeRowDto>,
     pub warnings: Vec<WarningDto>,
     /// Why the process scan failed, when it did.
@@ -332,6 +353,7 @@ pub struct WorktreeMapDto {
 
 /// `POST /v1/worktrees/prune`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PruneReq {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -346,6 +368,12 @@ pub struct PruneReq {
     /// Remove at most these worktrees (the confirmed dry run's `removed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Vec<String>>,
+    /// Only remove worktrees suggested as removable (clean, pushed/up-to-date, merged/done, idle).
+    #[serde(default)]
+    pub suggested: bool,
+    /// Also delete each removed worktree's local branch (when safe).
+    #[serde(default)]
+    pub delete_branch: bool,
 }
 
 /// `POST /v1/branches/prune`.
@@ -487,12 +515,29 @@ pub struct FailedDto {
     pub error: ErrorBody,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedItemDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PruneReportDto {
     /// With `dry_run`: what would be removed.
     pub removed: Vec<String>,
     pub skipped: Vec<SkippedDto>,
     pub failed: Vec<FailedDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<PrunedItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches_deleted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks_done: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,6 +661,20 @@ pub enum StreamFrameDto<T> {
     Done {
         has_more: bool,
     },
+}
+
+/// Query for `GET /v1/worktrees/map`: [`ScopeParams`], and `quick` to skip the slow
+/// per-worktree git work (local changes, unpushed and merged state, removal suggestions).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorktreeMapParams {
+    #[serde(default)]
+    pub scope: ScopeParam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quick: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -816,6 +875,30 @@ pub struct AbandonTaskReq {
     pub force: bool,
 }
 
+/// Query parameters for `DELETE /v1/tasks/{key}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeleteTaskQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub remove_worktree: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
+/// Outcome of `DELETE /v1/tasks/{key}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedTaskDto {
+    #[serde(flatten)]
+    pub task: TaskDto,
+    #[serde(default)]
+    pub branch_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_error: Option<String>,
+}
+
 /// An interactive session the client launched for a task. The prompt is never sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunchedReq {
@@ -873,6 +956,9 @@ pub struct TaskLaunchPlanDto {
     /// What the plan had to leave out, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The project's main checkout path (used when opening VS Code at the project root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1753,6 +1839,98 @@ pub struct SetDraftReq {
     pub draft: bool,
 }
 
+/// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MergePrReq {
+    /// `merge`, `squash` or `rebase`; absent: the first the repository allows, in that order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Merge although some check is `blocked`.
+    #[serde(default)]
+    pub force: bool,
+    /// Only check and report; merge nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also merge the pull requests below it in its stack, bottom-up.
+    #[serde(default)]
+    pub stack: bool,
+}
+
+/// One check `vett pr merge` ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeCheckDto {
+    /// The pull request it is about.
+    pub pr: u64,
+    pub name: String,
+    /// `ok`, `warn` or `blocked`.
+    pub status: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// A pull request below the one asked for, merged first (`--stack`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackMergeDto {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub head_ref: String,
+    /// The branch it was retargeted onto first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retargeted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    #[serde(default)]
+    pub settled: bool,
+}
+
+/// An issue no longer blocked once the merged pull requests' issues close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnblockedIssueDto {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+}
+
+/// Answer of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Flat wire flags.
+pub struct MergedPrDto {
+    pub repo: String,
+    pub number: u64,
+    /// How it was merged; absent when it already was merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub already_merged: bool,
+    /// The pull request's head branch.
+    pub head_ref: String,
+    /// The task it belongs to, as it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    /// The task moved to `done` just now.
+    #[serde(default)]
+    pub settled: bool,
+    /// Every check, bottom of the stack first.
+    #[serde(default)]
+    pub checks: Vec<MergeCheckDto>,
+    /// Pull requests below it merged first, bottom-up.
+    #[serde(default)]
+    pub stack: Vec<StackMergeDto>,
+    /// The branch it was retargeted onto before merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retargeted: Option<String>,
+    #[serde(default)]
+    pub unblocked: Vec<UnblockedIssueDto>,
+    /// Merged although some check was `blocked`.
+    #[serde(default)]
+    pub forced: bool,
+    /// Nothing was merged: only checked.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
 /// and to remove (at least one; no name twice).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1950,6 +2128,9 @@ pub struct SettingsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
     pub settings: Vec<SettingDto>,
+    /// What is wrong with the project's `.vett/project.toml` (those parts are ignored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 impl SettingsDto {

@@ -118,18 +118,22 @@ impl Client {
         self.call(Method::GET, path, None).await
     }
 
+    fn with_query<Q: Serialize>(path: &str, query: &Q) -> Result<String, ClientError> {
+        let qs =
+            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        Ok(if qs.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{qs}")
+        })
+    }
+
     pub async fn get_query<Q: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
         query: &Q,
     ) -> Result<T, ClientError> {
-        let qs =
-            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let full = if qs.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{qs}")
-        };
+        let full = Self::with_query(path, query)?;
         self.get(&full).await
     }
 
@@ -148,13 +152,7 @@ impl Client {
         query: &Q,
         body: &B,
     ) -> Result<T, ClientError> {
-        let qs =
-            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let full = if qs.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{qs}")
-        };
+        let full = Self::with_query(path, query)?;
         self.post(&full, body).await
     }
 
@@ -173,13 +171,7 @@ impl Client {
         query: &Q,
         body: &B,
     ) -> Result<T, ClientError> {
-        let qs =
-            serde_urlencoded::to_string(query).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let full = if qs.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{qs}")
-        };
+        let full = Self::with_query(path, query)?;
         self.put(&full, body).await
     }
 
@@ -189,6 +181,15 @@ impl Client {
 
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         self.call(Method::DELETE, path, None).await
+    }
+
+    pub async fn delete_query<Q: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Result<T, ClientError> {
+        let full = Self::with_query(path, query)?;
+        self.delete(&full).await
     }
 
     /// One request, answered in full within the response timeout.

@@ -79,6 +79,7 @@ pub async fn start(
     let launcher_id = resolve_launcher_id(&opts, settings.as_ref())?;
     let registry = vett_launch::launchers::default_registry();
     let launcher = registry.get(&launcher_id).map_err(|e| launch_error(&e))?;
+    validate_at_root(launcher.id(), opts.at_root)?;
     if opts.selection.dry_run_selection {
         dry_run(ctx, &task.project_id, &opts).await?;
         return Ok(None);
@@ -115,9 +116,23 @@ pub async fn start(
     let asks = vett_launch::confirmations(effective_mode, tty, opts.yes, opts.i_understand_bypass)
         .map_err(usage)?;
 
+    let vscode_at_root = settings
+        .as_ref()
+        .and_then(|s| s.get("agent.launch.vscode_at_root"))
+        .and_then(|s| s.value.as_bool())
+        .unwrap_or(false);
+    let workspace = resolve_workspace(
+        launcher.id(),
+        opts.at_root,
+        vscode_at_root,
+        launch.project_root.as_deref(),
+        &mut warnings,
+    )?;
+
     let input = LaunchInput {
         task: task.slug.clone(),
         worktree: worktree.clone(),
+        workspace,
         prompt,
         attached: attached.clone(),
         mode,
@@ -230,6 +245,37 @@ pub(super) fn resolve_launcher_id(
         return Ok(configured.to_string());
     }
     Ok("claude".to_string())
+}
+
+pub(super) fn validate_at_root(launcher_id: &str, at_root: bool) -> Result<(), ErrorBody> {
+    if at_root && !launcher_id.starts_with("vscode") {
+        return Err(usage(format!(
+            "--at-root only applies to VS Code launchers (vscode-claude, vscode-codex), not `{launcher_id}`"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_workspace(
+    launcher_id: &str,
+    at_root: bool,
+    vscode_at_root: bool,
+    project_root: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<PathBuf>, ErrorBody> {
+    if !launcher_id.starts_with("vscode") || (!at_root && !vscode_at_root) {
+        return Ok(None);
+    }
+    if let Some(root) = project_root {
+        return Ok(Some(PathBuf::from(root)));
+    }
+    let msg = "project root is not available from daemon; opening VS Code at task worktree";
+    if at_root {
+        return Err(ErrorBody::new(ErrorCode::Invalid, msg));
+    }
+    eprintln!("warning: {msg}");
+    warnings.push(msg.to_string());
+    Ok(None)
 }
 
 pub(super) fn build_env(ctx: &Ctx, settings: Option<&SettingsDto>, config: &Config) -> LaunchEnv {
@@ -598,5 +644,31 @@ mod tests {
             Mode::ALL.map(Mode::as_str).to_vec()
         );
         assert_eq!(vett_core::settings::EFFORTS, vett_launch::EFFORTS);
+    }
+
+    #[test]
+    fn at_root_rejects_non_vscode_and_requires_project_root_when_explicit() {
+        let err = validate_at_root("claude", true).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        validate_at_root("vscode-claude", true).unwrap();
+        validate_at_root("claude", false).unwrap();
+
+        let mut warnings = Vec::new();
+        let err = resolve_workspace("vscode-claude", true, false, None, &mut warnings).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+
+        let ws = resolve_workspace("vscode-claude", false, true, None, &mut warnings).unwrap();
+        assert_eq!(ws, None);
+        assert_eq!(warnings.len(), 1);
+
+        let ws = resolve_workspace(
+            "vscode-codex",
+            true,
+            false,
+            Some("/src/widget"),
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(ws, Some(PathBuf::from("/src/widget")));
     }
 }

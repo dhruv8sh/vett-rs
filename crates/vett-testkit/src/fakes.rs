@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,9 +15,9 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, Label, LabelEdit,
-    LinkedPr, ListQuery, Milestone, MilestoneEdit, MilestoneState, NewIssue, NewLabel,
-    NewMilestone, NewPr, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
+    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
+    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -34,7 +34,7 @@ use vett_core::review::{
 use vett_core::selection::{PersonaRef, Profile, ProfileName};
 use vett_core::settings::{AgentProfile, Scope};
 use vett_core::task::Task;
-use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry};
+use vett_core::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
 
 use crate::builders::{slug, ts};
 
@@ -92,6 +92,7 @@ pub struct MemStore {
     projects: Mutex<Vec<Project>>,
     events: Mutex<Vec<Event>>,
     tasks: Mutex<Vec<Task>>,
+    cached_prs: Mutex<Vec<CachedPr>>,
     builds: Mutex<Vec<BuildJob>>,
     reviews: Mutex<Vec<ReviewRun>>,
     settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
@@ -197,6 +198,50 @@ impl TaskStore for MemStore {
             .collect();
         tasks.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
         Ok(tasks)
+    }
+
+    async fn upsert_cached_prs(
+        &self,
+        project: ProjectId,
+        prs: &[CachedPr],
+    ) -> Result<(), PortError> {
+        let mut cache = self.cached_prs.lock().unwrap();
+        for pr in prs {
+            if let Some(existing) = cache
+                .iter_mut()
+                .find(|c| c.project == project && c.number == pr.number)
+            {
+                *existing = pr.clone();
+            } else {
+                let mut entry = pr.clone();
+                entry.project = project;
+                cache.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_cached_prs(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<CachedPr>, PortError> {
+        let mut out: Vec<_> = self
+            .cached_prs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| project.is_none_or(|p| c.project == p))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.number)));
+        Ok(out)
+    }
+
+    async fn delete_task(&self, id: TaskId) -> Result<bool, PortError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let before = tasks.len();
+        tasks.retain(|t| t.id != id);
+        Ok(tasks.len() < before)
     }
 }
 
@@ -313,6 +358,18 @@ impl Store for MemStore {
 
 #[derive(Default)]
 struct ForgeData {
+    /// What `pr_merge_info` answers, by pull request.
+    merge_infos: HashMap<(RepoSlug, u64), PrMergeInfo>,
+    /// Each `merge_pr` call that merged, in order.
+    merges: Vec<(RepoSlug, u64, MergeMethod)>,
+    /// What `issue_links` answers, by issue.
+    issue_links: HashMap<(RepoSlug, u64), IssueLinks>,
+    /// Each `set_pr_base` call, in order.
+    retargets: Vec<(RepoSlug, u64, String)>,
+    /// How many `pr_merge_info` answers after a retarget say mergeability is unknown.
+    unknown_after_retarget: u32,
+    /// Per pull request: unknown answers left, and the mergeability to restore after.
+    recomputing: HashMap<(RepoSlug, u64), (u32, vett_core::forge::MergeState)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
@@ -409,6 +466,35 @@ impl FakeForge {
     /// What `rate_limits` reports (unset: an `Unavailable` error).
     pub fn set_rate_limits(&self, limits: vett_core::ratelimit::RateLimits) {
         self.0.lock().unwrap().rate_limits = Some(limits);
+    }
+    /// What `pr_merge_info` answers for `repo`#`info.number`.
+    pub fn set_merge_info(&self, repo: &str, info: PrMergeInfo) {
+        self.0
+            .lock()
+            .unwrap()
+            .merge_infos
+            .insert((slug(repo), info.number), info);
+    }
+    /// What `issue_links` answers for `repo`#`links.issue.number`.
+    pub fn set_issue_links(&self, repo: &str, links: IssueLinks) {
+        self.0
+            .lock()
+            .unwrap()
+            .issue_links
+            .insert((slug(repo), links.issue.number), links);
+    }
+    /// After each `set_pr_base`, the next `answers` `pr_merge_info` answers for that pull
+    /// request say mergeability is unknown, as GitHub's do while it recomputes.
+    pub fn unknown_after_retarget(&self, answers: u32) {
+        self.0.lock().unwrap().unknown_after_retarget = answers;
+    }
+    /// The `set_pr_base` calls so far: pull request and new base, in order.
+    pub fn retargets(&self) -> Vec<(RepoSlug, u64, String)> {
+        self.0.lock().unwrap().retargets.clone()
+    }
+    /// The pull requests `merge_pr` merged, in order.
+    pub fn merges(&self) -> Vec<(RepoSlug, u64, MergeMethod)> {
+        self.0.lock().unwrap().merges.clone()
     }
     pub fn add_pr(&self, pr: PullRequest) {
         self.0.lock().unwrap().prs.push(pr);
@@ -1179,6 +1265,104 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let key = (repo.clone(), number);
+        let unknown = match data.recomputing.get_mut(&key) {
+            Some((left, _)) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            Some(_) => {
+                data.recomputing.remove(&key);
+                false
+            }
+            None => false,
+        };
+        data.merge_infos
+            .get(&key)
+            .cloned()
+            .map(|mut info| {
+                if unknown {
+                    info.mergeable = vett_core::forge::MergeState::Unknown;
+                }
+                info
+            })
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("no pull request {repo}#{number}"),
+                )
+            })
+    }
+
+    async fn merge_pr(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        method: MergeMethod,
+        head_sha: &str,
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        if info.head_sha != head_sha {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "the head moved since it was checked",
+            ));
+        }
+        info.state = vett_core::forge::ItemState::Merged;
+        let head = info.head_ref.clone();
+        data.open_heads.remove(&(repo.clone(), head));
+        data.merges.push((repo.clone(), number, method));
+        Ok(())
+    }
+
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("no pull request {repo}#{number}"),
+            ));
+        };
+        info.base_ref = base.to_string();
+        let was = info.mergeable;
+        let answers = data.unknown_after_retarget;
+        if answers > 0 {
+            data.recomputing
+                .insert((repo.clone(), number), (answers, was));
+        }
+        data.retargets
+            .push((repo.clone(), number, base.to_string()));
+        Ok(())
+    }
+
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError> {
+        let data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.issue_links
+            .get(&(repo.clone(), number))
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("no issue #{number}")))
+    }
+
     async fn set_pr_draft(
         &self,
         repo: &RepoSlug,
@@ -1488,13 +1672,18 @@ pub struct FakeVcs {
     remote_branches: Mutex<HashMap<PathBuf, Vec<String>>>,
     dirty: Mutex<Vec<PathBuf>>,
     unpushed: Mutex<HashMap<PathBuf, u64>>,
+    past: Mutex<HashMap<(PathBuf, String), u64>>,
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
+    worktree_bases: Mutex<Vec<String>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
+    remove_calls: Mutex<Vec<(PathBuf, bool)>>,
+    unmerged_branches: Mutex<HashSet<(PathBuf, String)>>,
+    fail_next_branch_delete: Mutex<Option<PortError>>,
     git_in_flight: Mutex<(usize, usize)>,
     fail_next_fetch: Mutex<Option<PortError>>,
     fail_next_detached: Mutex<Option<PortError>>,
@@ -1503,15 +1692,45 @@ pub struct FakeVcs {
     fail_next_push: Mutex<Option<PortError>>,
     files: Mutex<HashMap<(PathBuf, String), Vec<RepoFile>>>,
     merged: Mutex<Vec<(PathBuf, String)>>,
+    no_remotes: Mutex<Vec<PathBuf>>,
+    worktree_git_status: Mutex<HashMap<PathBuf, WorktreeGitStatus>>,
 }
 
 impl FakeVcs {
+    pub fn remove_calls(&self) -> Vec<(PathBuf, bool)> {
+        self.remove_calls.lock().unwrap().clone()
+    }
+
+    pub fn set_branch_unmerged(&self, root: &str, branch: &str) {
+        self.unmerged_branches
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()));
+    }
+
+    pub fn fail_next_branch_delete(&self, error: PortError) {
+        *self.fail_next_branch_delete.lock().unwrap() = Some(error);
+    }
+
     /// Makes `merged_since` report `branch` of `root` as merged (whatever the base and time).
     pub fn set_merged(&self, root: &str, branch: &str) {
         self.merged
             .lock()
             .unwrap()
             .push((PathBuf::from(root), branch.to_string()));
+    }
+
+    /// Marks `root` as having no remotes (`has_remotes = false` in `worktree_git_status`).
+    pub fn set_no_remotes(&self, root: &str) {
+        self.no_remotes.lock().unwrap().push(PathBuf::from(root));
+    }
+
+    /// Sets an explicit offline [`WorktreeGitStatus`] for the worktree at `path`.
+    pub fn set_worktree_git_status(&self, path: &str, status: WorktreeGitStatus) {
+        self.worktree_git_status
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(path), status);
     }
 
     /// What `compare` reports for `branch` of `root` (whatever the base). Without one, an
@@ -1581,6 +1800,10 @@ impl FakeVcs {
             .cloned()
             .unwrap_or_default()
     }
+    /// The `base` each `create_worktree` started from, in order.
+    pub fn worktree_bases(&self) -> Vec<String> {
+        self.worktree_bases.lock().unwrap().clone()
+    }
     pub fn worktree_paths(&self, root: &str) -> Vec<PathBuf> {
         match self.worktrees.lock().unwrap().get(Path::new(root)) {
             Some(Ok(entries)) => entries.iter().map(|e| e.path.clone()).collect(),
@@ -1600,6 +1823,13 @@ impl FakeVcs {
         self.dirty.lock().unwrap().push(PathBuf::from(path));
     }
     /// What `unpushed_commits(path)` reports (0 when unset).
+    /// Commits the worktree at `path` has past `rev`; a pair never set fails as missing.
+    pub fn set_commits_past(&self, path: &str, rev: &str, commits: u64) {
+        self.past
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(path), rev.to_string()), commits);
+    }
     pub fn set_unpushed(&self, path: &str, commits: u64) {
         self.unpushed
             .lock()
@@ -1702,6 +1932,15 @@ impl Vcs for FakeVcs {
         Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
     }
 
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
+        self.past
+            .lock()
+            .unwrap()
+            .get(&(path.to_path_buf(), rev.to_string()))
+            .copied()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("{rev} does not exist")))
+    }
+
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
         Ok(self
             .unpushed
@@ -1751,7 +1990,14 @@ impl Vcs for FakeVcs {
                 format!("branch `{branch}` already exists"),
             ));
         }
-        if !list.iter().any(|b| b == base) {
+        let remote_known = base.strip_prefix("refs/remotes/origin/").is_some_and(|b| {
+            self.remote_branches
+                .lock()
+                .unwrap()
+                .get(root)
+                .is_some_and(|l| l.iter().any(|r| r == b))
+        });
+        if !remote_known && !list.iter().any(|b| b == base) {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("base `{base}` does not exist"),
@@ -1770,6 +2016,7 @@ impl Vcs for FakeVcs {
             ));
         }
         list.push(branch.to_string());
+        self.worktree_bases.lock().unwrap().push(base.to_string());
         entries.push(WorktreeEntry {
             path: path.to_path_buf(),
             branch: Some(branch.to_string()),
@@ -1786,6 +2033,10 @@ impl Vcs for FakeVcs {
         path: &Path,
         force: bool,
     ) -> Result<(), PortError> {
+        self.remove_calls
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), force));
         if let Some(e) = self.fail_next_remove.lock().unwrap().take() {
             return Err(e);
         }
@@ -1832,10 +2083,43 @@ impl Vcs for FakeVcs {
     }
 
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError> {
+        if let Some(e) = self.fail_next_branch_delete.lock().unwrap().take() {
+            return Err(e);
+        }
         if let Some(list) = self.branches.lock().unwrap().get_mut(root) {
             list.retain(|b| b != branch);
         }
         Ok(())
+    }
+
+    async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        Ok(!self
+            .unmerged_branches
+            .lock()
+            .unwrap()
+            .contains(&(root.to_path_buf(), branch.to_string())))
+    }
+
+    async fn delete_branch_checked(
+        &self,
+        root: &Path,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PortError> {
+        if !force
+            && self
+                .unmerged_branches
+                .lock()
+                .unwrap()
+                .contains(&(root.to_path_buf(), branch.to_string()))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("branch {branch} has unmerged commits"),
+            )
+            .with_hint("merge it first, or pass --force to delete the unmerged branch"));
+        }
+        self.delete_branch(root, branch).await
     }
 
     async fn fetch_pr(
@@ -2003,6 +2287,52 @@ impl Vcs for FakeVcs {
         let result = self.add_detached_inner(root, path, rev).await;
         self.git_end();
         result
+    }
+
+    async fn worktree_git_status(
+        &self,
+        root: &Path,
+        path: &Path,
+        _default_branch: &str,
+        _since: Option<vett_core::Timestamp>,
+    ) -> Result<WorktreeGitStatus, PortError> {
+        if let Some(status) = self.worktree_git_status.lock().unwrap().get(path).cloned() {
+            return Ok(status);
+        }
+        let has_remotes = !self
+            .no_remotes
+            .lock()
+            .unwrap()
+            .contains(&root.to_path_buf());
+        let unpushed = if has_remotes {
+            self.unpushed
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let branch = match self.worktrees.lock().unwrap().get(root) {
+            Some(Ok(list)) => list
+                .iter()
+                .find(|w| w.path == path)
+                .and_then(|w| w.branch.clone()),
+            _ => None,
+        };
+        let merged_into_default = branch.is_some_and(|b| {
+            self.merged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, br)| r == root && *br == b)
+        });
+        Ok(WorktreeGitStatus {
+            has_remotes,
+            unpushed,
+            merged_into_default,
+        })
     }
 }
 

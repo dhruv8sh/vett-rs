@@ -17,8 +17,12 @@ pub const ENABLED_KEY: &str = "notifications.enabled";
 pub const POLL_SECS_KEY: &str = "notifications.poll_secs";
 /// Toggle of [`EventKind::ReviewRequested`] (and of the poller itself).
 pub const REVIEW_REQUESTED_KEY: &str = "notifications.review_requested";
+/// Toggle of [`EventKind::WorktreeRemovable`].
+pub const WORKTREE_REMOVABLE_KEY: &str = "notifications.worktree_removable";
 /// Where the poller keeps the review requests it has seen (a JSON list of `repo#number`).
 pub const SEEN_REQUESTS_STATE: &str = "notify.seen_requests";
+/// Where the daemon keeps the removable worktree paths it has already announced.
+pub const SEEN_REMOVABLE_STATE: &str = "notify.seen_removable";
 
 /// More than this many notifications within [`BURST_WINDOW`] are coalesced into one.
 pub const BURST: usize = 3;
@@ -89,7 +93,9 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
             "notifications.build_success",
         ],
         EventKind::PrCreated | EventKind::IssueCreated => &["notifications.created"],
+        EventKind::PrMerged => &["notifications.merged"],
         EventKind::CostCap => &["notifications.cost_cap"],
+        EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
         _ => &[],
     }
 }
@@ -209,6 +215,24 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             )
             .with_url(url("url"))
         }
+        EventKind::PrMerged => {
+            let method = text(p, "method").unwrap_or("?");
+            let body = match text(p, "task_slug") {
+                Some(slug) => format!("merged with {method} · task {slug} is done"),
+                None => format!("merged with {method}"),
+            };
+            let web = match (text(p, "repo"), p.get("number").and_then(Value::as_u64)) {
+                (Some(repo), Some(n)) => Some(format!("https://github.com/{repo}/pull/{n}")),
+                _ => None,
+            };
+            Notification::new(
+                tag,
+                format!("vett: pull request merged — {}", item_ref(p)),
+                body,
+                Urgency::Low,
+            )
+            .with_url(web)
+        }
         EventKind::CostCap => {
             let reached = text(p, "level") == Some("reached");
             let cap = text(p, "cap").unwrap_or("?");
@@ -236,6 +260,17 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
                 },
             )
         }
+        EventKind::WorktreeRemovable => {
+            let project = text(p, "project").unwrap_or("?");
+            let branch = text(p, "branch");
+            let path = text(p, "path").unwrap_or("");
+            let reason = text(p, "reason").unwrap_or("merged");
+            let title = match branch {
+                Some(b) => format!("vett: worktree removable — {project} ({b})"),
+                None => format!("vett: worktree removable — {project}"),
+            };
+            Notification::new(tag, title, format!("{path} ({reason})"), Urgency::Low)
+        }
         _ => return None,
     };
     Some(n)
@@ -250,8 +285,10 @@ fn noun(tag: &str) -> (&'static str, &'static str) {
         "build.failed" => ("build failed", "builds failed"),
         "build.succeeded" => ("build succeeded", "builds succeeded"),
         "pr.created" => ("pull request opened", "pull requests opened"),
+        "pr.merged" => ("pull request merged", "pull requests merged"),
         "issue.created" => ("issue created", "issues created"),
         "cost.cap" => ("cost cap warning", "cost cap warnings"),
+        "worktree.removable" => ("worktree removable", "worktrees removable"),
         _ => ("notification", "notifications"),
     }
 }
