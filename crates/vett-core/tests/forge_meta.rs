@@ -239,7 +239,8 @@ async fn milestone_items_carry_their_parent_and_open_blockers() {
         item.milestone = Some("v2.1".into());
         w.forge.add_item(item);
     }
-    w.forge.set_issue_links("acme/widget", 1, Some(7), &[2, 9]);
+    w.forge
+        .set_issue_relations("acme/widget", 1, Some(7), &[2, 9]);
     let items = w
         .service
         .milestone_items(&slug("acme/widget"), 3)

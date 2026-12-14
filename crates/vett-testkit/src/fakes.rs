@@ -15,9 +15,9 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
-    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
-    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueRelations,
+    ItemKind, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit,
+    MilestoneState, NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -387,7 +387,7 @@ struct ForgeData {
     fail_linked: bool,
     project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
     fail_project_items: Option<PortError>,
-    issue_links: HashMap<(RepoSlug, u64), IssueLinks>,
+    issue_relations: HashMap<(RepoSlug, u64), IssueRelations>,
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
     unresolved_threads: HashMap<(RepoSlug, u64), u32>,
@@ -602,16 +602,16 @@ impl FakeForge {
         self.0.lock().unwrap().fail_project_items = Some(error);
     }
     /// Issue `number` of `repo` has sub-issue `parent` and open `blocked_by` issues.
-    pub fn set_issue_links(
+    pub fn set_issue_relations(
         &self,
         repo: &str,
         number: u64,
         parent: Option<u64>,
         blocked_by: &[u64],
     ) {
-        self.0.lock().unwrap().issue_links.insert(
+        self.0.lock().unwrap().issue_relations.insert(
             (slug(repo), number),
-            IssueLinks {
+            IssueRelations {
                 parent,
                 blocked_by: blocked_by.to_vec(),
             },
@@ -1047,16 +1047,16 @@ impl Forge for FakeForge {
             .collect())
     }
 
-    async fn issue_links(
+    async fn issue_relations(
         &self,
         repo: &RepoSlug,
         numbers: &[u64],
-    ) -> Result<HashMap<u64, IssueLinks>, PortError> {
+    ) -> Result<HashMap<u64, IssueRelations>, PortError> {
         let data = self.0.lock().unwrap();
         Ok(numbers
             .iter()
             .filter_map(|n| {
-                data.issue_links
+                data.issue_relations
                     .get(&(repo.clone(), *n))
                     .map(|l| (*n, l.clone()))
             })

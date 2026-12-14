@@ -363,7 +363,7 @@ pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
 
 /// One GraphQL query for the sub-issue parent and blockers of every one of `numbers`
 /// (issues; at most [`PROJECT_ITEMS_BATCH`]): an alias `i<N>` per issue.
-pub fn issue_links_query(numbers: &[u64]) -> String {
+pub fn issue_relations_query(numbers: &[u64]) -> String {
     let aliases: Vec<String> = numbers
         .iter()
         .map(|n| format!("i{n}: issue(number: {n}) {{ ...L }}"))
@@ -377,12 +377,12 @@ blockedBy(first: 50) {{ nodes {{ number state repository {{ nameWithOwner }} }} 
 }
 
 /// The sub-issue parents and blockers of `numbers` (at most [`PROJECT_ITEMS_BATCH`]).
-pub fn issue_links_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+pub fn issue_relations_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
     vec![
         "api".into(),
         "graphql".into(),
         "-f".into(),
-        format!("query={}", issue_links_query(numbers)),
+        format!("query={}", issue_relations_query(numbers)),
         "-f".into(),
         format!("owner={}", repo.owner),
         "-f".into(),

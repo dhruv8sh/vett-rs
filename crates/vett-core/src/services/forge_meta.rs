@@ -231,7 +231,7 @@ impl ForgeMetaService {
         }
         // Best effort: without them the items show no parent or blockers.
         let issues: Vec<u64> = items.iter().map(|i| i.number).collect();
-        if let Ok(mut links) = self.forge.issue_links(repo, &issues).await {
+        if let Ok(mut links) = self.forge.issue_relations(repo, &issues).await {
             for item in &mut items {
                 let l = links.remove(&item.number).unwrap_or_default();
                 item.parent = l.parent;

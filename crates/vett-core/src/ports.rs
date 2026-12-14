@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
-    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue,
-    NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueRelations,
+    ItemKind, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit,
+    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -220,11 +220,11 @@ pub trait Forge: Send + Sync {
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
     /// The sub-issue parent and open blockers of issues `numbers` of `repo`, fetched in
     /// batches (never one request per issue). Issues with neither may be absent.
-    async fn issue_links(
+    async fn issue_relations(
         &self,
         repo: &RepoSlug,
         numbers: &[u64],
-    ) -> Result<HashMap<u64, IssueLinks>, PortError>;
+    ) -> Result<HashMap<u64, IssueRelations>, PortError>;
     /// Creates a milestone. `Conflict` when `repo` already has one with that title.
     async fn create_milestone(
         &self,

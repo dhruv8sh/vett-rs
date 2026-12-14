@@ -8,7 +8,7 @@ use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, ForgeItem, Issue, IssueComment,
-    IssueLinks, ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone,
+    IssueRelations, ItemKind, ItemState, Label, LinkedPr, MergeMethod, MergeState, Milestone,
     MilestoneState, PrMergeInfo, PrReviewState, PrReviews, ProjectItem, PullRequest,
     SubmittedReview,
 };
@@ -806,13 +806,13 @@ struct GqlLinks {
     blocked_by: Option<GqlNodes<GqlLinkedIssue>>,
 }
 
-/// Output of `gh api graphql` with [`issue_links_query`](crate::args::issue_links_query):
+/// Output of `gh api graphql` with [`issue_relations_query`](crate::args::issue_relations_query):
 /// issue number to its parent and open blockers in `repo`. Issues with neither are left
 /// out. `NotFound` when the repository does not exist.
-pub fn parse_issue_links(
+pub fn parse_issue_relations(
     repo: &RepoSlug,
     json: &str,
-) -> Result<HashMap<u64, IssueLinks>, PortError> {
+) -> Result<HashMap<u64, IssueRelations>, PortError> {
     let response: GqlLinksResponse = decode(json)?;
     let Some(repository) = response.data.repository else {
         return Err(PortError::new(
@@ -825,11 +825,11 @@ pub fn parse_issue_links(
         .filter_map(|(alias, links)| {
             let number = alias.strip_prefix('i')?.parse().ok()?;
             let links = links?;
-            let links = IssueLinks {
+            let links = IssueRelations {
                 parent: same_repo_parent(repo, links.parent),
                 blocked_by: same_repo_blockers(repo, links.blocked_by),
             };
-            (links != IssueLinks::default()).then_some((number, links))
+            (links != IssueRelations::default()).then_some((number, links))
         })
         .collect())
 }

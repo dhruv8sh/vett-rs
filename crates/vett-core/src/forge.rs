@@ -324,7 +324,7 @@ pub struct ForgeItem {
 
 /// An issue's sub-issue parent and the open issues blocking it, in its own repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssueLinks {
+pub struct IssueRelations {
     pub parent: Option<u64>,
     pub blocked_by: Vec<u64>,
 }

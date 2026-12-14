@@ -965,8 +965,8 @@ mod milestones_and_labels {
     }
 
     #[test]
-    fn issue_links_ask_for_each_issue_by_alias() {
-        let query = vett_forge_gh::args::issue_links_query(&[4, 12]);
+    fn issue_relations_ask_for_each_issue_by_alias() {
+        let query = vett_forge_gh::args::issue_relations_query(&[4, 12]);
         for part in [
             "i4: issue(number: 4) { ...L }",
             "i12: issue(number: 12) { ...L }",
@@ -978,7 +978,7 @@ mod milestones_and_labels {
     }
 
     #[test]
-    fn parses_issue_links_of_the_same_repository_only() {
+    fn parses_issue_relations_of_the_same_repository_only() {
         let json = r#"{"data": {"repository": {
             "i4": {"parent": {"number": 1, "repository": {"nameWithOwner": "acme/widget"}},
                    "blockedBy": {"nodes": [
@@ -988,7 +988,7 @@ mod milestones_and_labels {
                    "blockedBy": {"nodes": []}},
             "i6": null
         }}}"#;
-        let found = vett_forge_gh::parse::parse_issue_links(&repo(), json).unwrap();
+        let found = vett_forge_gh::parse::parse_issue_relations(&repo(), json).unwrap();
         assert_eq!(
             found.len(),
             1,
@@ -996,9 +996,11 @@ mod milestones_and_labels {
         );
         assert_eq!(found[&4].parent, Some(1));
         assert_eq!(found[&4].blocked_by, [8]);
-        let err =
-            vett_forge_gh::parse::parse_issue_links(&repo(), r#"{"data": {"repository": null}}"#)
-                .unwrap_err();
+        let err = vett_forge_gh::parse::parse_issue_relations(
+            &repo(),
+            r#"{"data": {"repository": null}}"#,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::NotFound);
     }
 
