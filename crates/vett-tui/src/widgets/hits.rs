@@ -27,6 +27,8 @@ pub enum PaneId {
     /// Queue and recent builds (one cursor).
     Builds,
     Tasks,
+    /// The issue graph's rows.
+    Graph,
     Worktrees,
     Milestones,
     MilestoneItems,

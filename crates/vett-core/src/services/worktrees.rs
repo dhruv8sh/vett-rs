@@ -17,7 +17,8 @@ use crate::services::disk::{self, Sizes};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 use crate::services::settings::SettingsService;
-use crate::task::{Task, TaskStatus};
+use crate::services::tasks::review_head_ref;
+use crate::task::{Task, TaskKind, TaskStatus};
 use crate::vcs::{WorktreeEntry, WorktreeGitStatus};
 
 /// Most worktrees whose git state is read at once, so a scan does not start a burst of git
@@ -533,6 +534,8 @@ impl WorktreeService {
             &scan.default_branches[i],
             fresh_task.as_ref(),
             fresh_pr.as_ref(),
+            self.past_review_head(path, fresh_task.as_ref(), fresh_pr.as_ref())
+                .await,
         );
         let Some(RemovalSuggestion::Removable { reason, pr }) = fresh_sug else {
             report.skipped.push((
@@ -957,6 +960,23 @@ impl WorktreeService {
         })
     }
 
+    /// For a review checkout whose PR merged: the commits its worktree at `path` has past
+    /// the PR head it was checked out at. `None` otherwise, or when that cannot be told.
+    async fn past_review_head(
+        &self,
+        path: &Path,
+        task: Option<&Task>,
+        cached_pr: Option<&CachedPr>,
+    ) -> Option<u64> {
+        let task = task.filter(|t| t.kind == TaskKind::Review)?;
+        let pr = cached_pr
+            .filter(|p| p.state == ItemState::Merged && Some(p.number) == task.pr_number)?;
+        self.vcs
+            .commits_past(path, &review_head_ref(pr.number))
+            .await
+            .ok()
+    }
+
     async fn scan(&self, scope: Scope) -> CoreResult<Scan> {
         self.scan_with(scope, false).await
     }
@@ -979,6 +999,24 @@ impl WorktreeService {
             .await;
         }
         let agents_error = self.attach_agents(&mut raw.rows).await;
+        let past = if quick {
+            vec![None; raw.rows.len()]
+        } else {
+            join_bounded(
+                raw.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        self.past_review_head(
+                            &r.entry.path,
+                            raw.tasks[i].as_ref(),
+                            raw.prs[i].as_ref(),
+                        )
+                    })
+                    .collect(),
+            )
+            .await
+        };
         for (i, row) in raw.rows.iter_mut().enumerate() {
             let (suggestion, keep_reason) = evaluate_row(
                 row.missing,
@@ -990,6 +1028,7 @@ impl WorktreeService {
                 &raw.default_branches[i],
                 raw.tasks[i].as_ref(),
                 raw.prs[i].as_ref(),
+                past[i],
             );
             if !quick {
                 row.suggestion = suggestion;
@@ -1234,6 +1273,7 @@ fn evaluate_row(
     default_branch: &str,
     task: Option<&Task>,
     cached_pr: Option<&CachedPr>,
+    past_review_head: Option<u64>,
 ) -> (Option<RemovalSuggestion>, Option<String>) {
     if *kind == WorktreeKind::Main {
         return (None, Some("main checkout".to_string()));
@@ -1265,8 +1305,19 @@ fn evaluate_row(
     let Some(gs) = git_status else {
         return (None, Some("cannot check git status".to_string()));
     };
+    // A review checkout starts at the PR head, whose commits (a fork's) may be on no remote:
+    // once that PR merged only the reviewer's own commits past that head are kept for.
     if gs.has_remotes && gs.unpushed > 0 && !gs.merged_into_default {
-        return (None, Some(format!("{} unpushed commit(s)", gs.unpushed)));
+        match past_review_head {
+            Some(0) => {}
+            Some(n) => {
+                return (
+                    None,
+                    Some(format!("{n} unpushed commit(s) past the PR head")),
+                );
+            }
+            None => return (None, Some(format!("{} unpushed commit(s)", gs.unpushed))),
+        }
     }
     if !gs.has_remotes && !gs.merged_into_default {
         if let Some(t) = task

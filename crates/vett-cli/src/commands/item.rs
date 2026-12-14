@@ -14,7 +14,7 @@ use crate::review_fmt::parse_pr_ref;
 
 /// `owner/repo` and number of `N` (in `--project`, else the current directory's project) or
 /// `owner/repo#N`.
-async fn resolve(
+pub(super) async fn resolve(
     ctx: &Ctx,
     item: &ItemRefArgs,
     kind: ItemKindDto,
@@ -69,6 +69,7 @@ fn report(ctx: &Ctx, update: &ItemUpdateDto) {
             format!("is no longer blocked by #{by}")
         }
         ItemChangeDto::Status { board, status } => format!("is {status} on {board}"),
+        ItemChangeDto::Assignees { add } => format!("is assigned to {}", add.join(", ")),
     };
     out!("{}#{} {what}", update.repo, update.number);
 }
@@ -128,10 +129,43 @@ pub async fn merge(ctx: &Ctx, args: PrMergeArgs) -> CmdResult {
             &vett_api::MergePrReq {
                 method: method.map(str::to_string),
                 force: args.force,
+                dry_run: args.dry_run,
+                stack: args.stack,
             },
         )
         .await?;
+    if merged.dry_run {
+        if ctx.json {
+            output::print_json(&serde_json::json!({ "merged": merged }));
+        } else {
+            print_checks(&merged.checks);
+            let blocked = merged.checks.iter().any(|c| c.status == "blocked");
+            print_unblocked(&merged.unblocked, "would unblock");
+            if blocked {
+                out!("dry run: {repo}#{number} would be refused (--force merges anyway)");
+            } else {
+                out!("dry run: {repo}#{number} would merge");
+            }
+        }
+        return Ok(());
+    }
     if !ctx.json {
+        print_checks(&merged.checks);
+        if merged.forced {
+            out!("forced past the blocked checks (recorded on the merge event)");
+        }
+        for below in &merged.stack {
+            match &below.method {
+                Some(m) => out!("merged {repo}#{} ({m})", below.number),
+                None => out!("{repo}#{} was already merged", below.number),
+            }
+            if let Some(task) = below.task.as_ref().filter(|_| below.settled) {
+                out!("task {} is done", task.slug);
+            }
+        }
+        if let Some(base) = &merged.retargeted {
+            out!("retargeted {repo}#{number} onto {base}");
+        }
         match &merged.method {
             Some(m) => out!("merged {repo}#{number} ({m})"),
             None => out!("{repo}#{number} was already merged"),
@@ -143,6 +177,7 @@ pub async fn merge(ctx: &Ctx, args: PrMergeArgs) -> CmdResult {
                 out!("task {} is {}", task.slug, task.status);
             }
         }
+        print_unblocked(&merged.unblocked, "unblocked");
     }
     let worktree = match &merged.task {
         Some(task) if std::path::Path::new(&task.worktree).exists() => {
@@ -154,6 +189,35 @@ pub async fn merge(ctx: &Ctx, args: PrMergeArgs) -> CmdResult {
         output::print_json(&serde_json::json!({ "merged": merged, "worktree": worktree }));
     }
     Ok(())
+}
+
+/// One line per check: `ok`/`warn`/`blocked`, the pull request, what, why, and a link.
+fn print_checks(checks: &[vett_api::MergeCheckDto]) {
+    let many = checks
+        .iter()
+        .map(|c| c.pr)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1;
+    for c in checks {
+        let pr = if many {
+            format!("#{} ", c.pr)
+        } else {
+            String::new()
+        };
+        let url = c
+            .url
+            .as_deref()
+            .map(|u| format!("  {u}"))
+            .unwrap_or_default();
+        out!("{:<7} {pr}{}: {}{url}", c.status, c.name, c.detail);
+    }
+}
+
+fn print_unblocked(issues: &[vett_api::UnblockedIssueDto], verb: &str) {
+    for i in issues {
+        out!("{verb} {}#{} {}  {}", i.repo, i.number, i.title, i.url);
+    }
 }
 
 /// The repository and number `args.target` names: a pull request, or a task's.
