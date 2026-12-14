@@ -29,6 +29,8 @@ pub struct ScopeSettings {
     /// `None` for the global scope.
     pub project: Option<Project>,
     pub settings: Vec<Resolved>,
+    /// What is wrong with the project's [`settings::PROJECT_FILE`]; those parts are ignored.
+    pub problems: Vec<String>,
 }
 
 fn invalid(message: String) -> CoreError {
@@ -74,18 +76,20 @@ impl SettingsService {
             None => None,
         };
         let global = self.store.settings(Scope::Global).await?;
-        let own = match scope {
-            Scope::Global => None,
-            Scope::Project(_) => Some(self.store.settings(scope).await?),
-        };
+        let (file, own, problems) = self.project_layers(project.as_ref(), scope).await?;
         let settings = SETTINGS
             .iter()
             .map(|def| {
-                let layers = settings::layers_of(&self.config, &global, own.as_ref(), def);
+                let layers =
+                    settings::layers_of(&self.config, &global, file.as_ref(), own.as_ref(), def);
                 settings::resolve(def, &layers, own.is_some())
             })
             .collect();
-        Ok(ScopeSettings { project, settings })
+        Ok(ScopeSettings {
+            project,
+            settings,
+            problems,
+        })
     }
 
     /// One setting of `scope`.
@@ -96,12 +100,51 @@ impl SettingsService {
 
     async fn resolve(&self, scope: Scope, def: &'static SettingDef) -> CoreResult<Resolved> {
         let global = self.store.settings(Scope::Global).await?;
-        let own = match scope {
-            Scope::Global => None,
-            Scope::Project(_) => Some(self.store.settings(scope).await?),
+        let project = match scope.project() {
+            Some(id) => self.store.get_project(id).await?,
+            None => None,
         };
-        let layers = settings::layers_of(&self.config, &global, own.as_ref(), def);
+        let (file, own, _) = self.project_layers(project.as_ref(), scope).await?;
+        let layers = settings::layers_of(&self.config, &global, file.as_ref(), own.as_ref(), def);
         Ok(settings::resolve(def, &layers, own.is_some()))
+    }
+
+    /// The project layers of `scope`: its [`settings::PROJECT_FILE`] (from the project's
+    /// clone, checked like every other file read there), its stored values, and what is wrong
+    /// with the file. `None` for the global scope; no file is no file layer. A file that
+    /// cannot be read or parsed is a problem, not an error: it must not break every setting.
+    async fn project_layers(
+        &self,
+        project: Option<&Project>,
+        scope: Scope,
+    ) -> CoreResult<(
+        Option<BTreeMap<String, Value>>,
+        Option<BTreeMap<String, Value>>,
+        Vec<String>,
+    )> {
+        if scope == Scope::Global {
+            return Ok((None, None, Vec::new()));
+        }
+        let own = self.store.settings(scope).await?;
+        let Some(project) = project else {
+            return Ok((None, Some(own), Vec::new()));
+        };
+        let (file, problems) = match self.files.read(&project.root, settings::PROJECT_FILE).await {
+            Ok(read) => {
+                let (file, problems) = settings::parse_project_file(&read.content);
+                (Some(file), problems)
+            }
+            Err(e) if e.kind == PortErrorKind::NotFound => (None, Vec::new()),
+            Err(e) => (
+                None,
+                vec![format!("cannot be read, ignored: {}", e.message)],
+            ),
+        };
+        let problems = problems
+            .into_iter()
+            .map(|p| format!("{}: {p}", settings::PROJECT_FILE))
+            .collect();
+        Ok((file, Some(own), problems))
     }
 
     /// Checks `value` and stores it for `key` in `scope`. Files must be readable in the

@@ -97,13 +97,16 @@ pub enum Effect {
     /// Make the issue a sub-issue of `parent` (`None`: of none) on GitHub; answered with
     /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     SetParent { item: ItemRef, parent: Option<u64> },
-    /// Mark the issue blocked by `by` (`blocked`), or no longer, on GitHub; answered with
-    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    /// Mark the issue as blocked by issue `by` of its repository (`blocked`), or no longer;
+    /// answered with `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     SetBlockedBy {
         item: ItemRef,
         by: u64,
         blocked: bool,
     },
+    /// Write `text` to `path` (relative to the TUI's directory); answered with
+    /// `Msg::Done(Done::Written)` or `Msg::Failed`.
+    WriteFile { path: String, text: String },
     /// Add and remove labels of the item on GitHub, in one call; answered with
     /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     EditLabels {

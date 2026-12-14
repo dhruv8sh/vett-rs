@@ -30,7 +30,9 @@ pub struct NewTask {
     /// `name` then means the issue's title.
     pub issue: Option<u64>,
     /// Pull request number (of the project's repository) whose `refs/pull/<n>/head` commit
-    /// seeds `base` when `base` is `None`.
+    /// seeds `base` when `base` is `None`. A `review` task records it as its pull request
+    /// (a checkout for reviewing it), so it settles and is cleaned up with that PR, and
+    /// keeps the fetched head at [`review_head_ref`].
     pub pr: Option<u64>,
 }
 
@@ -75,6 +77,9 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// Makes a future that finishes after a pause.
+pub type MergeableWait = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct TaskService {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) tasks: Arc<dyn TaskStore>,
@@ -84,7 +89,10 @@ pub struct TaskService {
     ids: Arc<dyn IdGen>,
     pub(crate) events: Arc<EventLog>,
     worktree_root: PathBuf,
-    settings: Option<Arc<SettingsService>>,
+    pub(crate) settings: Option<Arc<SettingsService>>,
+    /// What `merge_pr` waits on between asks while GitHub works out mergeability after a
+    /// retarget; `None` asks again at once.
+    pub(crate) mergeable_wait: Option<MergeableWait>,
     processes: Option<Arc<dyn Processes>>,
     /// Serializes create/abandon/settle so two requests cannot race for one task.
     pub(crate) write_lock: Arc<futures::lock::Mutex<()>>,
@@ -112,6 +120,7 @@ impl TaskService {
             events,
             worktree_root,
             settings: None,
+            mergeable_wait: None,
             processes: None,
             write_lock: Arc::new(futures::lock::Mutex::new(())),
         }
@@ -121,6 +130,14 @@ impl TaskService {
     #[must_use]
     pub fn write_lock(&self) -> Arc<futures::lock::Mutex<()>> {
         Arc::clone(&self.write_lock)
+    }
+
+    /// The wait between mergeability asks after a retarget (the daemon sleeps; core has no
+    /// runtime of its own).
+    #[must_use]
+    pub fn with_mergeable_wait(mut self, wait: MergeableWait) -> Self {
+        self.mergeable_wait = Some(wait);
+        self
     }
 
     #[must_use]
@@ -200,6 +217,14 @@ impl TaskService {
                     .fetch_pr_head(&project.root, project.require_repo()?, number)
                     .await?,
             ),
+            // The local default branch is often behind: start from origin's copy, as
+            // last fetched, when there is one (#143).
+            None if base == project.default_branch => {
+                let remote = self.vcs.remote_branches(&project.root, usize::MAX).await?;
+                remote
+                    .contains(&base)
+                    .then(|| format!("refs/remotes/origin/{base}"))
+            }
             None => None,
         };
         let worktree = self.worktree_path(&project, &slug).await?;
@@ -215,7 +240,7 @@ impl TaskService {
             owner: None,
             owned_paths: new.owned_paths,
             status: TaskStatus::Planned,
-            pr_number: None,
+            pr_number: new.pr.filter(|_| new.kind == TaskKind::Review),
             issue: new.issue,
             priority: new.priority,
             created_at: now,
@@ -226,7 +251,9 @@ impl TaskService {
             .vcs
             .create_worktree(&project.root, &task.worktree, &task.branch, worktree_base)
             .await;
-        if let Some(number) = new.pr {
+        // A review checkout keeps the PR head's ref: `vett worktree prune` counts the
+        // reviewer's own commits past it.
+        if let Some(number) = new.pr.filter(|_| task.kind != TaskKind::Review) {
             let _ = self
                 .vcs
                 .delete_refs(&project.root, &format!("refs/vett/pr/{number}/"))
@@ -824,6 +851,12 @@ impl TaskService {
 
 /// The task's pull request among `prs` (open ones first): the one it recorded, or else the
 /// first whose head is its branch.
+/// The ref a review checkout of PR `number` keeps at the head it was checked out at.
+#[must_use]
+pub fn review_head_ref(number: u64) -> String {
+    format!("refs/vett/pr/{number}/head")
+}
+
 fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
     if let Some(number) = task.pr_number
         && let Some(pr) = prs.iter().find(|p| p.number == number)

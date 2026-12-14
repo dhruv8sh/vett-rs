@@ -484,6 +484,42 @@ impl Forge for GhForge {
         parse::parse_linked_prs(&json)
     }
 
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError> {
+        let cmd = Cmd::new(&self.bin)
+            .args(args::add_comment_args(repo, number))
+            .stdin(args::comment_body(body))
+            .timeout(self.post_timeout);
+        Ok(self.run(cmd).await?.trim().to_string())
+    }
+
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError> {
+        self.gh(args::add_assignees_args(repo, number, logins))
+            .await
+            .map(drop)
+    }
+
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let json = match self.gh_slow(args::issue_graph_args(repo, closed)).await {
+            Ok(json) => json,
+            Err(e) => return Err(self.with_reset(e).await),
+        };
+        parse::parse_issue_graph(repo, &json)
+    }
+
     async fn project_items(
         &self,
         repo: &RepoSlug,
@@ -504,7 +540,9 @@ impl Forge for GhForge {
     ) -> Result<HashMap<u64, IssueRelations>, PortError> {
         let mut found = HashMap::new();
         for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
-            let json = self.gh_read(args::issue_relations_args(repo, batch)).await?;
+            let json = self
+                .gh_read(args::issue_relations_args(repo, batch))
+                .await?;
             found.extend(parse::parse_issue_relations(repo, &json)?);
         }
         Ok(found)
@@ -582,7 +620,22 @@ impl Forge for GhForge {
     async fn pr_merge_info(&self, repo: &RepoSlug, number: u64) -> Result<PrMergeInfo, PortError> {
         let pr = self.gh_read(args::pr_merge_info_args(repo, number)).await?;
         let methods = self.gh_read(args::repo_merge_methods_args(repo)).await?;
-        parse::parse_pr_merge_info(&pr, &methods)
+        let graph = self.gh_read(args::pr_graph_args(repo, number)).await?;
+        parse::parse_pr_merge_info(&pr, &methods, &graph, repo)
+    }
+
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError> {
+        self.gh(args::set_pr_base_args(repo, number, base)).await?;
+        Ok(())
+    }
+
+    async fn issue_links(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<vett_core::forge::IssueLinks, PortError> {
+        let json = self.gh_read(args::issue_links_args(repo, number)).await?;
+        parse::parse_issue_links(&json, repo, number)
     }
 
     async fn merge_pr(

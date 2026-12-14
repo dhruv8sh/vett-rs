@@ -9,6 +9,7 @@ pub mod error;
 pub mod event;
 pub mod forge;
 pub mod ids;
+pub mod issue_graph;
 pub mod milestone;
 pub mod notify;
 pub mod ports;
