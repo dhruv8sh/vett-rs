@@ -94,6 +94,9 @@ pub enum Effect {
         item: ItemRef,
         milestone: Option<String>,
     },
+    /// Make the issue a sub-issue of `parent` (`None`: of none) on GitHub; answered with
+    /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
+    SetParent { item: ItemRef, parent: Option<u64> },
     /// Mark the issue as blocked by issue `by` of its repository (`blocked`), or no longer;
     /// answered with `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     SetBlockedBy {
@@ -311,6 +314,10 @@ pub struct ItemRef {
     pub number: u64,
     pub milestone: Option<String>,
     pub labels: Vec<String>,
+    /// Issues: the sub-issue parent, as last fetched.
+    pub parent: Option<u64>,
+    /// Issues: the open blockers, as last fetched.
+    pub blocked_by: Vec<u64>,
 }
 
 impl ItemRef {

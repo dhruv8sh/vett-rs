@@ -277,6 +277,7 @@ fn effect_name(effect: &Effect) -> &'static str {
             "a milestone or label lookup"
         }
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
+        Effect::SetParent { .. } => "a parent change",
         Effect::SetBlockedBy { .. } => "a dependency change",
         Effect::WriteFile { .. } => "an export",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
@@ -353,8 +354,10 @@ async fn execute(
         | Effect::LoadMilestoneChoices { .. }
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
-        | Effect::SetBlockedBy { .. }
         | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
+        link @ (Effect::SetParent { .. } | Effect::SetBlockedBy { .. }) => {
+            execute_link(client, link).await
+        }
         milestone @ (Effect::LoadNextVersions { .. }
         | Effect::PlanRoll { .. }
         | Effect::CreateMilestone { .. }
@@ -1145,16 +1148,6 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
                 error: e.body(),
             },
         },
-        Effect::SetBlockedBy { item, by, blocked } => match client
-            .set_blocked_by(&item.repo, item.number, by, blocked)
-            .await
-        {
-            Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
-            Err(e) => Msg::Failed {
-                what: format!("cannot change the blockers of {}", item.label()),
-                error: e.body(),
-            },
-        },
         Effect::EditLabels { item, add, remove } => match client
             .edit_labels(&item.repo, item.kind, item.number, &add, &remove)
             .await
@@ -1168,6 +1161,35 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
         other => Msg::Failed {
             what: format!("internal: {other:?}"),
             error: ErrorBody::internal("not a forge effect"),
+        },
+    }
+}
+
+/// An issue's parent or blocker change.
+async fn execute_link(client: &Client, effect: Effect) -> Msg {
+    let (item, result, what) = match effect {
+        Effect::SetParent { item, parent } => {
+            let result = client.set_parent(&item.repo, item.number, parent).await;
+            (item, result, "set the parent of")
+        }
+        Effect::SetBlockedBy { item, by, blocked } => {
+            let result = client
+                .set_blocked_by(&item.repo, item.number, by, blocked)
+                .await;
+            (item, result, "change the blockers of")
+        }
+        other => {
+            return Msg::Failed {
+                what: format!("internal: {other:?}"),
+                error: ErrorBody::internal("not a link effect"),
+            };
+        }
+    };
+    match result {
+        Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
+        Err(e) => Msg::Failed {
+            what: format!("cannot {what} {}", item.label()),
+            error: e.body(),
         },
     }
 }

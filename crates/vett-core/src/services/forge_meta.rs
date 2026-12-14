@@ -231,6 +231,15 @@ impl ForgeMetaService {
             }
             Err(error) => warnings.push(board_warning(repo.clone(), error)),
         }
+        // Best effort: without them the items show no parent or blockers.
+        let issues: Vec<u64> = items.iter().map(|i| i.number).collect();
+        if let Ok(mut links) = self.forge.issue_relations(repo, &issues).await {
+            for item in &mut items {
+                let l = links.remove(&item.number).unwrap_or_default();
+                item.parent = l.parent;
+                item.blocked_by = l.blocked_by;
+            }
+        }
         Ok(Listing { items, warnings })
     }
 

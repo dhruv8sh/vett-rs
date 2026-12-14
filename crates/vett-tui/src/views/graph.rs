@@ -206,7 +206,21 @@ fn item_ref(n: &GraphNodeDto) -> ItemRef {
         number: n.number,
         milestone: n.milestone.clone(),
         labels: n.labels.clone(),
+        parent: n.parent.as_deref().and_then(|k| same_repo(n, k)),
+        blocked_by: n
+            .blocked_by
+            .iter()
+            .filter_map(|k| same_repo(n, k))
+            .collect(),
     }
+}
+
+/// The issue number of graph key `key` (`owner/name#N`) when it is in `n`'s repository.
+fn same_repo(n: &GraphNodeDto, key: &str) -> Option<u64> {
+    key.strip_prefix(n.repo.as_str())?
+        .strip_prefix('#')?
+        .parse()
+        .ok()
 }
 
 /// `#N` when the graph is of one repository, else `owner/name#N`.
@@ -277,6 +291,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                     body: String::new(),
                     linked_prs: Vec::new(),
                     board_status: n.board_status.clone(),
+                    parent: n.parent.as_deref().and_then(|k| same_repo(&n, k)),
+                    blocked_by: n
+                        .blocked_by
+                        .iter()
+                        .filter_map(|k| same_repo(&n, k))
+                        .collect(),
                 };
                 super::milestones::launch_issue(app, &n.repo, &issue)
             }

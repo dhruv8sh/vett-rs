@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
-    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest, StateFilter,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, IssueRelations, ItemKind,
+    ItemState, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit,
+    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest, StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -529,6 +529,21 @@ impl Forge for GhForge {
         for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
             let json = self.gh_read(args::project_items_args(repo, batch)).await?;
             found.extend(parse::parse_project_items(&json)?);
+        }
+        Ok(found)
+    }
+
+    async fn issue_relations(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, IssueRelations>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self
+                .gh_read(args::issue_relations_args(repo, batch))
+                .await?;
+            found.extend(parse::parse_issue_relations(repo, &json)?);
         }
         Ok(found)
     }
