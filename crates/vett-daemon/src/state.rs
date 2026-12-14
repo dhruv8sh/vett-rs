@@ -109,6 +109,8 @@ pub struct Inner {
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
     pub notify: Arc<NotifyService>,
+    /// Background agent sessions the daemon started.
+    pub sessions: Arc<crate::sessions::Sessions>,
     pub update: Arc<UpdateService>,
     pub costs: Arc<CostService>,
     pub agent: Arc<dyn AgentLocator>,
@@ -469,6 +471,10 @@ impl AppState {
         let notify = notify_service(&ports, &settings, &events);
         let update = update_service(&ports, &settings, &events)?;
 
+        let sessions = Arc::new(crate::sessions::Sessions::open(
+            paths.data_dir.join("sessions"),
+            events.clone(),
+        ));
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
             projects,
@@ -486,6 +492,7 @@ impl AppState {
             settings,
             keep_awake,
             notify,
+            sessions,
             update,
             costs,
             agent: ports.agent,
@@ -1096,7 +1103,7 @@ impl AppState {
                 tokio::select! {
                     () = &mut stopping => break,
                     () = flush => {
-                        state.notify.flush();
+                        state.notify.flush().await;
                     }
                     got = rx.recv() => match got {
                         Ok(event) => {

@@ -1,0 +1,22 @@
+[package]
+name = "vett-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "View-models for the vett Android client (no UI toolkit, no I/O)"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+vett-api.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

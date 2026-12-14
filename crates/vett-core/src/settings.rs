@@ -611,6 +611,34 @@ pub const SETTINGS: &[SettingDef] = &[
         "Desktop notifications from the daemon (notify-send); each kind has its own toggle"
     ),
     def!(
+        "notifications.desktop",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Show notifications on this computer's desktop"
+    ),
+    def!(
+        "notifications.phone",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Send notifications to paired phones too (`vett device pair`)"
+    ),
+    def!(
+        "notifications.session_finished",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a background agent session ends"
+    ),
+    def!(
+        "notifications.session_launched",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a paired phone launches an agent session on this computer"
+    ),
+    def!(
         "notifications.review_drafted",
         Notifications,
         Kind::Bool,

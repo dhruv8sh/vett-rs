@@ -4,6 +4,7 @@ mod costs;
 mod events;
 mod forge;
 mod issue_graph;
+mod launch;
 mod milestones;
 mod projects;
 mod reviews;
@@ -26,6 +27,7 @@ use vett_core::services::forge_query::Scope;
 use crate::error::ApiError;
 use crate::state::AppState;
 
+#[allow(clippy::too_many_lines)] // one line per route
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route(routes::HEALTH, get(system::health))
@@ -98,6 +100,10 @@ pub fn app(state: AppState) -> Router {
         .route(routes::TASKS_SYNC_PRS, post(tasks::sync_prs))
         .route(routes::TASK_LAUNCHED, post(tasks::launched))
         .route(routes::TASK_LAUNCH_PLAN, post(tasks::launch_plan))
+        .route(routes::TASK_LAUNCH, post(launch::launch))
+        .route(routes::SESSIONS, get(launch::list))
+        .route(routes::SESSION, get(launch::show))
+        .route(routes::SESSION_LOG, get(launch::log))
         .route(routes::TASK_PR_DRAFT, post(authoring::pr_draft))
         .route(routes::TASK_PR, post(authoring::create_pr))
         .route(routes::ISSUES_DRAFT, post(authoring::issue_draft))
@@ -213,7 +219,11 @@ pub(crate) async fn resolve_scope_in(
     }
 }
 
-async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
+/// Every response says which vett answered: clients restart a daemon whose
+/// answers lack it, taking it for an older build.
+pub(crate) async fn add_version_header(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
     let headers = response.headers_mut();
     headers.insert(
         "x-vett-version",

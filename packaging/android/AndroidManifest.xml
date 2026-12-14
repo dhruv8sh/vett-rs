@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VettActivity (a NativeActivity) loads libvett_mobile_app.so; VettService keeps the
+     computer's event stream open for notifications while the app is closed. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.vett.mobile"
+    android:versionCode="1"
+    android:versionName="0.4.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Reaching the daemon over the local network (plan: remote listener). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:label="vett" android:hasCode="true" android:extractNativeLibs="true">
+        <activity android:name="dev.vett.mobile.VettActivity"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
+            android:windowSoftInputMode="adjustResize"
+            android:launchMode="singleTop">
+            <meta-data android:name="android.app.lib_name" android:value="vett_mobile_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Its own process: one that outlives the activity cannot start the UI again
+             (winit makes one event loop per process). The two share only files. -->
+        <service android:name="dev.vett.mobile.VettService"
+            android:process=":events"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

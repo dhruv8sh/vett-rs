@@ -61,6 +61,32 @@ pub struct Notification {
     /// The browser command (`apps.browser`, split); empty: the system's opener.
     #[serde(default)]
     pub open_with: Vec<String>,
+    /// What a phone opens when the notification is tapped; `None` for summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Target>,
+}
+
+/// The thing a notification is about, as a phone opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    /// `review`, `build`, `session` or `task`.
+    pub kind: String,
+    pub id: String,
+}
+
+/// The [`Target`] of `event`: its kind's family and the payload's `id`.
+pub fn target_for(event: &Event) -> Option<Target> {
+    let kind = match event.kind {
+        EventKind::ReviewDrafted | EventKind::ReviewFailed | EventKind::ReviewPosted => "review",
+        EventKind::BuildFailed | EventKind::BuildSucceeded => "build",
+        EventKind::SessionStarted | EventKind::SessionFinished => "session",
+        _ => return None,
+    };
+    let id = text(&event.payload, "id")?;
+    Some(Target {
+        kind: kind.to_string(),
+        id: id.to_string(),
+    })
 }
 
 impl Notification {
@@ -72,6 +98,7 @@ impl Notification {
             action_url: None,
             tag: tag.to_string(),
             open_with: Vec::new(),
+            target: None,
         }
     }
 
@@ -100,6 +127,8 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
         EventKind::CostCap => &["notifications.cost_cap"],
         EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
         EventKind::UpdateAvailable | EventKind::Updated => &[crate::update::NOTIFY_KEY],
+        EventKind::SessionFinished => &["notifications.session_finished"],
+        EventKind::SessionStarted => &["notifications.session_launched"],
         _ => &[],
     }
 }
@@ -328,6 +357,33 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             )
             .with_url(url("notes_url"))
         }
+        // Only launches from a phone are announced: someone else may be holding it.
+        EventKind::SessionStarted => {
+            let origin = text(p, "origin")?.strip_prefix("device:")?;
+            Notification::new(
+                tag,
+                format!("vett: {origin} launched a session"),
+                format!(
+                    "{} · {}",
+                    text(p, "task").unwrap_or("?"),
+                    text(p, "how").unwrap_or("window")
+                ),
+                Urgency::Normal,
+            )
+        }
+        EventKind::SessionFinished => {
+            let body = match p.get("exit_code").and_then(Value::as_i64) {
+                Some(0) => "finished".to_string(),
+                Some(code) => format!("exited with status {code}"),
+                None => "stopped".to_string(),
+            };
+            Notification::new(
+                tag,
+                format!("vett: session ended — {}", text(p, "task").unwrap_or("?")),
+                body,
+                Urgency::Normal,
+            )
+        }
         _ => return None,
     };
     Some(n)
@@ -337,6 +393,8 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
 fn noun(tag: &str) -> (&'static str, &'static str) {
     match tag {
         "review.drafted" => ("review drafted", "reviews drafted"),
+        "session.started" => ("session launched", "sessions launched"),
+        "session.finished" => ("session ended", "sessions ended"),
         "review.failed" => ("review failed", "reviews failed"),
         "review.posted" => ("review posted", "reviews posted"),
         "review.requested" => ("review requested", "reviews requested"),
@@ -397,6 +455,7 @@ pub fn summary(held: &[Notification]) -> Notification {
         action_url: None,
         tag,
         open_with: held[0].open_with.clone(),
+        target: None,
     }
 }
 

@@ -20,6 +20,11 @@ use crate::services::settings::SettingsService;
 use crate::services::worktrees::{RemovalSuggestion, WorktreeService};
 use crate::settings;
 
+/// Show notifications on the desktop.
+pub const DESKTOP_KEY: &str = "notifications.desktop";
+/// Send notifications to paired phones (`notification.sent` events).
+pub const PHONE_KEY: &str = "notifications.phone";
+
 pub struct NotifyService {
     notifier: Arc<dyn Notifier>,
     settings: Arc<SettingsService>,
@@ -83,11 +88,44 @@ impl NotifyService {
         }
     }
 
-    fn send(&self, out: &[Notification]) -> usize {
-        // The adapter logs its own failures; a notification is never worth failing for.
-        out.iter()
-            .filter(|n| self.notifier.notify(n).is_ok())
-            .count()
+    /// Sends `out` to the desktop (`notifications.desktop`) and to paired phones as
+    /// `notification.sent` events (`notifications.phone`). Returns how many went out
+    /// one way or the other.
+    async fn send(&self, out: &[Notification]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let desktop = self.settings.flag(None, DESKTOP_KEY).await.unwrap_or(true);
+        let phone = self.settings.flag(None, PHONE_KEY).await.unwrap_or(true);
+        let mut sent = 0;
+        for n in out {
+            // The adapter logs its own failures; a notification is never worth failing for.
+            let shown = desktop && self.notifier.notify(n).is_ok();
+            let queued = phone && self.to_phones(n).await;
+            if shown || queued {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    async fn to_phones(&self, n: &Notification) -> bool {
+        let payload = json!({
+            "title": n.title,
+            "body": n.body,
+            "tag": n.tag,
+            "url": n.action_url,
+            "target": n.target,
+        });
+        // Like the desktop adapter's failures, a lost phone notification fails nothing.
+        self.events
+            .emit(NewEvent {
+                kind: EventKind::NotificationSent,
+                project: None,
+                payload,
+            })
+            .await
+            .is_ok()
     }
 
     /// Notifies about `event` when the settings allow it. Returns how many notifications
@@ -103,12 +141,13 @@ impl NotifyService {
             return 0;
         }
         n.open_with = self.browser(event.project).await;
+        n.target = notify::target_for(event);
         let out = self
             .throttle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(self.clock.now(), n);
-        self.send(&out)
+        self.send(&out).await
     }
 
     /// When held notifications are due.
@@ -120,13 +159,13 @@ impl NotifyService {
     }
 
     /// Sends what is due now; returns how many went out.
-    pub fn flush(&self) -> usize {
+    pub async fn flush(&self) -> usize {
         let out = self
             .throttle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .flush(self.clock.now());
-        self.send(&out)
+        self.send(&out).await
     }
 
     /// One test notification, whatever the settings say.

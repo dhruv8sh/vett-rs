@@ -109,6 +109,11 @@ pub enum Command {
         #[command(subcommand)]
         command: NotifyCommand,
     },
+    /// Pair a phone with this machine's daemon over the local network, and manage paired phones
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Update vett to the newest release (or `--to` a tag), or `--rollback` to the previous one
     #[command(after_help = crate::commands::update::UPDATE_HELP)]
     Update(UpdateArgs),
@@ -217,6 +222,28 @@ pub enum GhCommand {
         #[arg(long)]
         fresh: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Show an address and a one-time code to type into the vett phone app
+    /// (starts the daemon's device listener on the local network)
+    Pair {
+        /// Let the phone act too: post and cancel reviews, cancel builds, change tasks
+        #[arg(long)]
+        write: bool,
+        /// Also let the phone start work here: start reviews and launch agent sessions
+        /// (implies --write)
+        #[arg(long)]
+        launch: bool,
+        /// What to call the phone (default: the name it sends)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List paired phones
+    List,
+    /// Unpair a phone, by id or name; it can no longer connect
+    Revoke { device: String },
 }
 
 #[derive(Debug, Subcommand)]

@@ -272,6 +272,15 @@ pub async fn launch_plan(
 ) -> Result<Json<TaskLaunchPlanDto>, ApiError> {
     let project = project_filter(&s, q.project.as_deref()).await?;
     let task = s.tasks.resolve(project, &key).await?;
+    plan_for(&s, &task, req).await.map(Json)
+}
+
+/// [`launch_plan`] for a resolved task; also what `POST /v1/tasks/{key}/launch` runs with.
+pub(crate) async fn plan_for(
+    s: &AppState,
+    task: &Task,
+    req: TaskLaunchReq,
+) -> Result<TaskLaunchPlanDto, ApiError> {
     let request = convert::selection_request(req.selection)?;
     let selection = s
         .selection
@@ -293,7 +302,7 @@ pub async fn launch_plan(
     let selection = prepared.selection;
     // A launch goes on without the issue: the session can still read it itself.
     let mut warnings = Vec::new();
-    let issue = match s.tasks.issue_context(&task).await {
+    let issue = match s.tasks.issue_context(task).await {
         Ok(text) => text,
         Err(e) => {
             warnings.push(format!(
@@ -311,7 +320,7 @@ pub async fn launch_plan(
             .display()
             .to_string(),
     );
-    Ok(Json(TaskLaunchPlanDto {
+    Ok(TaskLaunchPlanDto {
         profile: selection.profile.map(|(name, _)| name.to_string()),
         mode: selection
             .permission_mode
@@ -323,7 +332,7 @@ pub async fn launch_plan(
         issue,
         warnings,
         project_root,
-    }))
+    })
 }
 
 pub(crate) async fn project_filter(

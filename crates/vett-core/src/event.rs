@@ -81,10 +81,17 @@ pub enum EventKind {
     /// vett was updated (or rolled back) to another version.
     #[serde(rename = "vett.updated")]
     Updated,
+    #[serde(rename = "session.started")]
+    SessionStarted,
+    #[serde(rename = "session.finished")]
+    SessionFinished,
+    /// A notification went out; paired phones show it. Never itself notified.
+    #[serde(rename = "notification.sent")]
+    NotificationSent,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 32] = [
+    pub const ALL: [EventKind; 35] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -117,6 +124,9 @@ impl EventKind {
         Self::CostCap,
         Self::UpdateAvailable,
         Self::Updated,
+        Self::SessionStarted,
+        Self::SessionFinished,
+        Self::NotificationSent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -153,6 +163,9 @@ impl EventKind {
             Self::CostCap => "cost.cap",
             Self::UpdateAvailable => "vett.update_available",
             Self::Updated => "vett.updated",
+            Self::SessionStarted => "session.started",
+            Self::SessionFinished => "session.finished",
+            Self::NotificationSent => "notification.sent",
         }
     }
 
