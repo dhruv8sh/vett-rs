@@ -451,6 +451,13 @@ pub const SETTINGS: &[SettingDef] = &[
     BUILD_PROFILE[1],
     BUILD_PROFILE[2],
     def!(
+        "agent.max_concurrent",
+        Agents,
+        Kind::Int { min: 0, max: 16 },
+        DefaultValue::Int(0),
+        "Most agent reviews that run at once: globally (lowers agents.max_review), or for one project (0: no limit)"
+    ),
+    def!(
         "explain.max_concurrent",
         Agents,
         Kind::Int { min: 1, max: 16 },

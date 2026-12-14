@@ -34,6 +34,9 @@ pub struct StatusDto {
     pub reviews_running: usize,
     #[serde(default)]
     pub reviews_queued: usize,
+    /// Queued reviews in start order, each with the limit holding it.
+    #[serde(default)]
+    pub review_queue: Vec<QueuedReviewDto>,
     /// Drafted reviews waiting to be posted (or discarded).
     #[serde(default)]
     pub reviews_drafted: usize,
@@ -104,6 +107,18 @@ impl RecoveredDto {
     pub fn any(&self) -> bool {
         *self != Self::default()
     }
+}
+
+/// A queued review and why it waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedReviewDto {
+    pub id: String,
+    pub repo: String,
+    pub number: u64,
+    pub priority: String,
+    /// The limit holding it; `None` when it only waits its turn.
+    #[serde(default)]
+    pub held_by: Option<String>,
 }
 
 /// A remote build host's load.
