@@ -98,11 +98,11 @@ async fn a_notification_goes_to_the_desktop_and_to_phones() {
 async fn phone_and_desktop_have_their_own_switches() {
     let w = world(&[("notifications.phone", json!(false))]).await;
     assert_eq!(w.notify.on_event(&failed_build()).await, 1);
-    assert!(sent(&w).await.is_empty());
+    assert_eq!(sent(&w).await.len(), 0);
 
     let w = world(&[("notifications.desktop", json!(false))]).await;
     assert_eq!(w.notify.on_event(&failed_build()).await, 1);
-    assert!(w.shown.0.lock().unwrap().is_empty());
+    assert_eq!(w.shown.0.lock().unwrap().len(), 0);
     assert_eq!(sent(&w).await.len(), 1);
 }
 
@@ -110,5 +110,5 @@ async fn phone_and_desktop_have_their_own_switches() {
 async fn the_master_switch_still_rules_both() {
     let w = world(&[("notifications.enabled", json!(false))]).await;
     assert_eq!(w.notify.on_event(&failed_build()).await, 0);
-    assert!(sent(&w).await.is_empty());
+    assert_eq!(sent(&w).await.len(), 0);
 }

@@ -258,6 +258,33 @@ pub fn task_launch_plan(key: &str) -> String {
     format!("{}/launch-plan", task(key))
 }
 
+/// axum route pattern; build concrete paths with [`task_launch`].
+pub const TASK_LAUNCH: &str = "/v1/tasks/{key}/launch";
+
+/// Starts the task's Claude Code session on the daemon's computer (`POST`): a window, or a
+/// background session.
+pub fn task_launch(key: &str) -> String {
+    format!("{}/launch", task(key))
+}
+
+/// Background agent sessions (`GET`), newest first.
+pub const SESSIONS: &str = "/v1/sessions";
+
+/// axum route pattern; build concrete paths with [`session`].
+pub const SESSION: &str = "/v1/sessions/{key}";
+
+pub fn session(id: &str) -> String {
+    format!("{SESSIONS}/{id}")
+}
+
+/// axum route pattern; build concrete paths with [`session_log`].
+pub const SESSION_LOG: &str = "/v1/sessions/{key}/log";
+
+/// A session's output (`GET`, `?offset=`), like a build's log.
+pub fn session_log(id: &str) -> String {
+    format!("{}/log", session(id))
+}
+
 /// axum route pattern; build concrete paths with [`task_pr_draft`].
 pub const TASK_PR_DRAFT: &str = "/v1/tasks/{key}/pr/draft";
 /// axum route pattern; build concrete paths with [`task_pr`].

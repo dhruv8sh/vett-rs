@@ -6015,6 +6015,7 @@ dependencies = [
  "vett-client",
  "vett-core",
  "vett-forge-gh",
+ "vett-launch",
  "vett-paths",
  "vett-store-sqlite",
  "vett-system",

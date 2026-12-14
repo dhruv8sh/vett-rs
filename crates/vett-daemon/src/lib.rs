@@ -14,6 +14,7 @@ pub mod lock;
 mod routes;
 mod run;
 pub mod selection_fs;
+pub mod sessions;
 pub mod state;
 
 pub use error::startup_error_body;

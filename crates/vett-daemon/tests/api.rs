@@ -5529,3 +5529,93 @@ mod updates {
         assert!(h.state.restarting());
     }
 }
+
+// ---- sessions the daemon launches ----
+
+/// A stand-in for `claude` that prints its arguments and the task it runs for.
+fn fake_claude(dir: &std::path::Path, exit: i32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\necho \"task=$VETT_TASK\"\nfor a in \"$@\"; do echo \"arg=$a\"; done\nexit {exit}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+async fn session_when_done(h: &Harness, id: &str) -> Value {
+    for _ in 0..200 {
+        let (status, s) = call(&h.app, "GET", &format!("/v1/sessions/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{s}");
+        if s["state"] != "running" {
+            return s;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("session {id} did not finish");
+}
+
+#[tokio::test]
+async fn a_background_session_runs_claude_print_and_keeps_its_log() {
+    let bin = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.agents.claude = Some(fake_claude(bin.path(), 3));
+    let h = harness_with(config);
+    launchable(&h).await;
+    let (_, task) = call(&h.app, "GET", "/v1/tasks/fix-login", None).await;
+    std::fs::create_dir_all(task["worktree"].as_str().unwrap()).unwrap();
+
+    let (status, started) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launch",
+        Some(json!({ "prompt": "fix the bug", "how": "background" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["how"], "background");
+    let id = started["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(started["session"]["origin"], "local");
+
+    let done = session_when_done(&h, &id).await;
+    assert_eq!(done["state"], "finished");
+    assert_eq!(done["exit_code"], 3);
+    let (status, log) = call(&h.app, "GET", &format!("/v1/sessions/{id}/log"), None).await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let text = log["data"].as_str().unwrap();
+    assert!(text.contains("task=fix-login"), "{text}");
+    assert!(text.contains("arg=-p\n"), "{text}");
+    assert!(text.contains("arg=fix the bug"), "{text}");
+    assert_eq!(log["finished"], true);
+
+    let (_, list) = call(&h.app, "GET", "/v1/sessions", None).await;
+    assert_eq!(list[0]["id"], id.as_str());
+    let kinds: Vec<String> = h
+        .state
+        .events
+        .since(0, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind.as_str().to_string())
+        .collect();
+    assert!(kinds.contains(&"session.started".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"session.finished".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"task.launched".to_string()), "{kinds:?}");
+}
+
+#[tokio::test]
+async fn a_background_session_needs_a_prompt() {
+    let h = harness();
+    launchable(&h).await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/tasks/fix-login/launch",
+        Some(json!({ "how": "background" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}

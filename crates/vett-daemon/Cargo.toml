@@ -16,6 +16,7 @@ vett-agent-codex.workspace = true
 vett-api.workspace = true
 vett-build.workspace = true
 vett-core.workspace = true
+vett-launch.workspace = true
 vett-paths.workspace = true
 vett-forge-gh.workspace = true
 vett-store-sqlite.workspace = true
