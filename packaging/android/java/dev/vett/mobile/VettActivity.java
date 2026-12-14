@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.FileObserver;
 import java.io.File;
 import java.io.FileOutputStream;
 
@@ -15,6 +16,9 @@ import java.io.FileOutputStream;
  * the app (the file {@code open}, which the app reads).
  */
 public class VettActivity extends NativeActivity {
+    /** Starts the service once the app pairs, or once background notifications are turned on. */
+    private FileObserver watcher;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -25,6 +29,34 @@ public class VettActivity extends NativeActivity {
         }
         handle(getIntent());
         VettService.startIfWanted(this);
+        watcher = new Watcher(this);
+        watcher.startWatching();
+    }
+
+    /** A named class: d8 cannot convert this anonymous subclass. */
+    private static final class Watcher extends FileObserver {
+        private final VettActivity activity;
+
+        Watcher(VettActivity activity) {
+            super(activity.getFilesDir().getAbsolutePath(),
+                    FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.DELETE);
+            this.activity = activity;
+        }
+
+        @Override
+        public void onEvent(int event, String path) {
+            if ("paired.json".equals(path) || "background-off".equals(path)) {
+                VettService.startIfWanted(activity);
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (watcher != null) {
+            watcher.stopWatching();
+        }
+        super.onDestroy();
     }
 
     @Override

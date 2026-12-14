@@ -152,7 +152,7 @@ impl PairScreen {
             ui.add_space(4.0);
             ui.label(RichText::new("On the computer, run").color(theme::WEAK));
             ui.label(
-                RichText::new("vett device pair --write")
+                RichText::new("vett device pair --launch")
                     .monospace()
                     .color(theme::TEXT2),
             );

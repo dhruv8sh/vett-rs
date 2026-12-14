@@ -101,3 +101,35 @@ pub extern "system" fn Java_dev_vett_mobile_VettService_nativeNext<'caller>(
         env.with_env(|env| -> Result<_, jni::errors::Error> { JString::from_str(env, next()) });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
+
+/// The running activity, for [`move_to_back`]: set by `android_main`.
+static APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+pub fn set_app(app: winit::platform::android::activity::AndroidApp) {
+    let _ = APP.set(app);
+}
+
+/// Leaves the app like the home button does: the activity goes to the background and the
+/// UI keeps running. Ending the UI instead would leave a process the notification service
+/// keeps alive but that can never show the UI again (one `android_main` per process).
+pub fn move_to_back() {
+    let Some(app) = APP.get() else { return };
+    #[allow(unsafe_code)] // pointers android-activity hands out for exactly this
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity = app.activity_as_ptr();
+    let result = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        #[allow(unsafe_code)] // the activity outlives this call
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity.cast()) };
+        env.call_method(
+            &activity,
+            jni::jni_str!("moveTaskToBack"),
+            jni::jni_sig!("(Z)Z"),
+            &[jni::objects::JValue::Bool(true)],
+        )?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        eprintln!("vett: moving to the background: {e}");
+    }
+}

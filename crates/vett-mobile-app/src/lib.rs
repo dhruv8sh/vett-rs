@@ -146,6 +146,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let source = app
         .internal_data_path()
         .map_or(Source::Demo, Source::Paired);
+    android_service::set_app(app.clone());
     let bars = app.clone();
     let insets: InsetSource = Box::new(move || {
         let w = bars.native_window()?;

@@ -24,7 +24,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Its own process: one that outlives the activity cannot start the UI again
+             (winit makes one event loop per process). The two share only files. -->
         <service android:name="dev.vett.mobile.VettService"
+            android:process=":events"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
     </application>

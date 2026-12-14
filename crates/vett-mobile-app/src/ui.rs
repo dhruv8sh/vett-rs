@@ -212,6 +212,12 @@ impl MobileApp {
         while let Some(msg) = queue.pop() {
             for effect in self.dashboard.update(msg) {
                 if effect == Effect::Exit {
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = ctx;
+                        crate::android_service::move_to_back();
+                    }
+                    #[cfg(not(target_os = "android"))]
                     if let Some(ctx) = ctx {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
