@@ -76,7 +76,7 @@ fn first_project_is_selected_and_all_its_views_fetched() {
     let mut d = Dashboard::default();
     let fx = loaded_projects(&mut d, &["a", "b"]);
     assert_eq!(d.selected().map(|p| p.id.as_str()), Some("a"));
-    assert_eq!(fx.len(), 7);
+    assert_eq!(fx.len(), 8);
     assert!(fx.contains(&Effect::Fetch(Resource::Tasks {
         project_id: "a".into()
     })));
@@ -230,7 +230,7 @@ fn refresh_refetches_only_when_connected() {
     loaded_projects(&mut d, &["a"]);
     assert_eq!(d.update(Msg::Refresh), []);
     d.update(Msg::Connected);
-    assert_eq!(d.update(Msg::Refresh).len(), 8);
+    assert_eq!(d.update(Msg::Refresh).len(), 9);
 }
 
 #[test]
@@ -337,6 +337,7 @@ fn a_build_log_is_followed_until_finished() {
         fx,
         [Effect::FetchBuildLog {
             id: "b".into(),
+            source: LogSource::Build,
             offset: 0,
             delay_ms: 0
         }]
@@ -351,6 +352,7 @@ fn a_build_log_is_followed_until_finished() {
         fx,
         [Effect::FetchBuildLog {
             id: "b".into(),
+            source: LogSource::Build,
             offset: 4,
             delay_ms: LOG_POLL_MS
         }]
@@ -395,4 +397,55 @@ fn a_long_log_keeps_its_end() {
     let text = &d.log().unwrap().text;
     assert!(text.len() <= LOG_KEEP_BYTES + 1);
     assert!(text.ends_with("END"));
+}
+
+#[test]
+fn a_session_log_is_followed_from_the_session_route() {
+    let mut d = Dashboard::default();
+    let fx = d.update(Msg::Open(Screen::SessionLog { id: "s1".into() }));
+    assert_eq!(
+        fx,
+        [Effect::FetchBuildLog {
+            id: "s1".into(),
+            source: LogSource::Session,
+            offset: 0,
+            delay_ms: 0
+        }]
+    );
+    let fx = d.update(Msg::LogChunk {
+        id: "s1".into(),
+        data: "thinking\n".into(),
+        next_offset: 9,
+        finished: false,
+    });
+    assert_eq!(
+        fx,
+        [Effect::FetchBuildLog {
+            id: "s1".into(),
+            source: LogSource::Session,
+            offset: 9,
+            delay_ms: LOG_POLL_MS
+        }]
+    );
+    d.update(Msg::Back);
+    assert_eq!(d.log(), None);
+}
+
+#[test]
+fn starting_work_on_the_computer_is_confirmed_first() {
+    let mut d = Dashboard::default();
+    let launch = Action::LaunchAgent {
+        task_id: "t1".into(),
+        prompt: "fix it".into(),
+        background: true,
+    };
+    assert_eq!(d.update(Msg::Ask(launch.clone())), []);
+    assert!(launch.question().contains("background"));
+    assert!(!launch.destructive());
+    assert_eq!(d.update(Msg::Confirm(true)), [Effect::Act(launch)]);
+    let review = Action::StartReview {
+        repo: "acme/widget".into(),
+        number: 7,
+    };
+    assert!(review.question().contains("#7"));
 }

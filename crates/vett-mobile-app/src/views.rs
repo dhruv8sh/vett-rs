@@ -1,7 +1,9 @@
 //! One function per view and per detail screen, in the TUI's order.
 
 use eframe::egui::{self, RichText};
-use vett_api::{BuildDto, MilestoneDto, PullRequestDto, ReviewDto, TaskDto, WorktreeRowDto};
+use vett_api::{
+    BuildDto, MilestoneDto, PullRequestDto, ReviewDto, SessionDto, TaskDto, WorktreeRowDto,
+};
 use vett_mobile::badges::{self, Badge, Tone};
 use vett_mobile::{Action, Dashboard, Msg, Screen, View};
 
@@ -14,8 +16,22 @@ use crate::widgets::{
 
 pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
     match d.screen().cloned() {
-        Some(Screen::Task { id }) => detail(ui, d.task(&id), |ui, t| task_detail(ui, t, msgs)),
-        Some(Screen::Pr { repo, number }) => detail(ui, d.pr(&repo, number), pr_detail),
+        Some(Screen::Task { id }) => detail(ui, d.task(&id), |ui, t| {
+            task_detail(ui, t, &d.sessions_of(&id), msgs);
+        }),
+        Some(Screen::Pr { repo, number }) => {
+            detail(ui, d.pr(&repo, number), |ui, pr| pr_detail(ui, pr, msgs));
+        }
+        Some(Screen::Launch { task_id }) => {
+            detail(ui, d.task(&task_id), |ui, t| launch(ui, t, msgs));
+        }
+        Some(Screen::SessionLog { id }) => {
+            let title = d.session(&id).map_or_else(
+                || "agent session".to_string(),
+                |s| format!("agent · {}", s.task),
+            );
+            log_view(ui, d, &title);
+        }
         Some(Screen::Review { id }) => {
             detail(ui, d.review(&id), |ui, r| review_detail(ui, r, msgs));
         }
@@ -23,7 +39,10 @@ pub fn show(ui: &mut egui::Ui, d: &Dashboard, msgs: &mut Vec<Msg>) {
         Some(Screen::Milestone { repo, number }) => {
             detail(ui, d.milestone(&repo, number), milestone_detail);
         }
-        Some(Screen::BuildLog { id }) => build_log(ui, d, &id),
+        Some(Screen::BuildLog { id }) => {
+            let command = d.build(&id).map_or("build", |b| b.command.as_str());
+            log_view(ui, d, command);
+        }
         None => {
             ui.add_space(4.0);
             if d.view() != View::Dashboard {
@@ -484,13 +503,19 @@ fn pr_badges(ui: &mut egui::Ui, pr: &PullRequestDto) {
     }
 }
 
-fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto) {
+fn pr_detail(ui: &mut egui::Ui, pr: &PullRequestDto, msgs: &mut Vec<Msg>) {
     hero_title(
         ui,
         icons::PRS,
         &format!("#{} {}", pr.number, pr.title),
         |ui| pr_badges(ui, pr),
     );
+    if button_row(ui, &[(icons::AGENT, "Review on computer", Kind::Primary)]).is_some() {
+        msgs.push(Msg::Ask(Action::StartReview {
+            repo: pr.repo.clone(),
+            number: pr.number,
+        }));
+    }
     if let Some(ci) = &pr.ci_status
         && !ci.failed.is_empty()
     {
@@ -647,12 +672,25 @@ fn priority(p: &str) -> Badge {
     }
 }
 
-fn task_detail(ui: &mut egui::Ui, t: &TaskDto, msgs: &mut Vec<Msg>) {
+fn task_detail(ui: &mut egui::Ui, t: &TaskDto, sessions: &[&SessionDto], msgs: &mut Vec<Msg>) {
     hero_title(ui, icons::TASKS, &t.name, |ui| {
         pill(ui, &badges::task_status(&t.status));
         pill(ui, &priority(&t.priority));
         chip(ui, "", &t.kind);
     });
+    if button_row(ui, &[(icons::AGENT, "Launch agent", Kind::Primary)]).is_some() {
+        msgs.push(Msg::Open(Screen::Launch {
+            task_id: t.id.clone(),
+        }));
+    }
+    if !sessions.is_empty() {
+        section(ui, "Background sessions");
+        for s in sessions {
+            if session_row(ui, s) {
+                msgs.push(Msg::Open(Screen::SessionLog { id: s.id.clone() }));
+            }
+        }
+    }
     section(ui, "Priority");
     segmented(ui, &vett_api::PRIORITIES, &t.priority, |p| {
         msgs.push(Msg::Ask(Action::SetTaskPriority {
@@ -943,8 +981,77 @@ fn segmented(ui: &mut egui::Ui, choices: &[&str], current: &str, mut pick: impl 
 
 // --- Build log ---
 
-fn build_log(ui: &mut egui::Ui, d: &Dashboard, id: &str) {
-    let command = d.build(id).map_or("build", |b| b.command.as_str());
+fn session_row(ui: &mut egui::Ui, s: &SessionDto) -> bool {
+    let (text, tone) = match (s.state.as_str(), s.exit_code) {
+        ("running", _) => ("running".to_string(), Tone::Waiting),
+        (_, Some(0)) => ("finished".to_string(), Tone::Good),
+        (_, Some(code)) => (format!("exit {code}"), Tone::Bad),
+        (state, None) => (state.to_string(), Tone::Bad),
+    };
+    status_card(ui, Some(tone), |ui| {
+        pills(ui, |ui| {
+            pill(ui, &Badge { text, tone });
+            chip(ui, icons::WHEN, &widgets::when(&s.started_at));
+            if let Some(device) = s.origin.strip_prefix("device:") {
+                chip(ui, icons::USER, device);
+            }
+        });
+    })
+}
+
+/// The launch sheet: what to ask, and whether it runs in a window on the computer or in
+/// the background. The prompt is kept in egui's memory while the sheet is open.
+fn launch(ui: &mut egui::Ui, t: &TaskDto, msgs: &mut Vec<Msg>) {
+    hero_title(ui, icons::AGENT, &t.name, |ui| {
+        chip(ui, icons::BRANCH, t.branch.trim_start_matches("vett/"));
+    });
+    let id = egui::Id::unique(("launch-prompt", &t.id));
+    let mut prompt: String = ui.data_mut(|m| m.get_temp(id)).unwrap_or_default();
+    section(ui, "What should the agent do?");
+    ui.add(
+        egui::TextEdit::multiline(&mut prompt)
+            .hint_text("Describe the work (optional for a window)")
+            .desired_rows(6)
+            .desired_width(f32::INFINITY),
+    );
+    ui.data_mut(|m| m.insert_temp(id, prompt.clone()));
+    ui.add_space(8.0);
+    notice(
+        ui,
+        theme::WEAK,
+        icons::MACHINE,
+        "It runs on your computer with this task's profile. A window opens there to take over \
+         later; a background run prints its answer here.",
+    );
+    let ask = |background: bool| {
+        Msg::Ask(Action::LaunchAgent {
+            task_id: t.id.clone(),
+            prompt: prompt.trim().to_string(),
+            background,
+        })
+    };
+    match button_row(
+        ui,
+        &[
+            (icons::ph::MONITOR, "Window", Kind::Plain),
+            (icons::ph::TERMINAL_WINDOW, "Background", Kind::Primary),
+        ],
+    ) {
+        Some(0) => msgs.push(ask(false)),
+        Some(_) if prompt.trim().is_empty() => {
+            notice(
+                ui,
+                theme::BAD,
+                icons::WARN,
+                "A background run needs a prompt.",
+            );
+        }
+        Some(_) => msgs.push(ask(true)),
+        None => {}
+    }
+}
+
+fn log_view(ui: &mut egui::Ui, d: &Dashboard, command: &str) {
     hero_title(ui, icons::ph::SCROLL, command, |ui| match d.log() {
         Some(log) if log.finished => chip(ui, icons::OK, "finished"),
         _ => pill(

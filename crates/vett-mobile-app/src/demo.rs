@@ -92,6 +92,14 @@ pub fn load(resource: &Resource) -> Loaded {
             worktree(repo, "/home/dev/.local/share/vett/worktrees/vett-rs/android", Some("vett/android-client"), "task", false, true, 1, None),
             worktree(repo, "/home/dev/.local/share/vett/worktrees/vett-rs/gc", Some("vett/worktree-gc"), "task", false, false, 0, Some("removable")),
         ]))),
+        Resource::Sessions => Loaded::Sessions(parse(json!([{
+            "id": "s1", "task_id": "t0", "task": "t0", "project": "vett-rs",
+            "state": "running", "started_at": "2026-12-13T08:01:00Z", "origin": "device:Pixel",
+        }, {
+            "id": "s0", "task_id": "t0", "task": "t0", "project": "vett-rs",
+            "state": "finished", "started_at": "2026-12-13T07:00:00Z",
+            "finished_at": "2026-12-13T07:12:00Z", "exit_code": 0, "origin": "local",
+        }]))),
         Resource::Settings { project_id } => Loaded::Settings(Box::new(parse(json!({
             "scope": project_id,
             "settings": [
@@ -228,6 +236,7 @@ mod tests {
             Resource::Milestones { repo: repo.clone() },
             Resource::Worktrees { repo },
             Resource::Settings { project_id: id },
+            Resource::Sessions,
         ] {
             load(&r); // panics on data the API types reject
         }

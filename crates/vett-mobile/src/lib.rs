@@ -10,7 +10,7 @@ pub mod badges;
 
 use vett_api::{
     BuildDto, ItemStateDto, MilestoneDto, PRIORITIES, ProjectDto, PullRequestDto, ReviewDraftDto,
-    ReviewDto, SettingsDto, StatusDto, TaskDto, WorktreeRowDto,
+    ReviewDto, SessionDto, SettingsDto, StatusDto, TaskDto, WorktreeRowDto,
 };
 
 /// The app's views, in the TUI's tab order.
@@ -77,6 +77,14 @@ pub enum Screen {
     BuildLog {
         id: String,
     },
+    /// Launching a task's agent session on the computer: the prompt and where it runs.
+    Launch {
+        task_id: String,
+    },
+    /// A background session's output, followed while it runs.
+    SessionLog {
+        id: String,
+    },
 }
 
 /// Something that changes state in the daemon. Each is confirmed first.
@@ -105,6 +113,18 @@ pub enum Action {
         id: String,
         status: String,
     },
+    /// Queue an agent review of a pull request on the computer.
+    StartReview {
+        repo: String,
+        number: u64,
+    },
+    /// Start a Claude Code session for a task on the computer: a terminal window there,
+    /// or a background session whose output the phone follows.
+    LaunchAgent {
+        task_id: String,
+        prompt: String,
+        background: bool,
+    },
 }
 
 impl Action {
@@ -117,6 +137,13 @@ impl Action {
             Self::RerunBuild { .. } => "Run this build again?".into(),
             Self::SetTaskPriority { priority, .. } => format!("Set priority to {priority}?"),
             Self::SetTaskStatus { status, .. } => format!("Mark as {}?", status.replace('_', " ")),
+            Self::StartReview { number, .. } => {
+                format!("Start an agent review of #{number} on your computer?")
+            }
+            Self::LaunchAgent {
+                background: true, ..
+            } => "Run an agent in the background on your computer?".into(),
+            Self::LaunchAgent { .. } => "Open an agent session on your computer's screen?".into(),
         }
     }
 
@@ -136,10 +163,19 @@ pub struct Toast {
     pub ok: bool,
 }
 
-/// The build log being shown.
+/// Whose log is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogSource {
+    #[default]
+    Build,
+    Session,
+}
+
+/// The build or session log being shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildLog {
     pub id: String,
+    pub source: LogSource,
     pub text: String,
     pub next_offset: u64,
     pub finished: bool,
@@ -165,13 +201,29 @@ pub enum Connection {
 pub enum Resource {
     Status,
     Projects,
-    Tasks { project_id: String },
-    Prs { repo: String },
-    Reviews { repo: String },
-    Builds { project_id: String },
-    Milestones { repo: String },
-    Worktrees { repo: String },
-    Settings { project_id: String },
+    Tasks {
+        project_id: String,
+    },
+    Prs {
+        repo: String,
+    },
+    Reviews {
+        repo: String,
+    },
+    Builds {
+        project_id: String,
+    },
+    Milestones {
+        repo: String,
+    },
+    Worktrees {
+        repo: String,
+    },
+    Settings {
+        project_id: String,
+    },
+    /// Background agent sessions (all projects).
+    Sessions,
 }
 
 /// A fetched resource.
@@ -186,6 +238,7 @@ pub enum Loaded {
     Milestones(Vec<MilestoneDto>),
     Worktrees(Vec<WorktreeRowDto>),
     Settings(Box<SettingsDto>),
+    Sessions(Vec<SessionDto>),
 }
 
 /// An input: a daemon reply, an event, or a tap.
@@ -225,9 +278,10 @@ pub enum Msg {
 pub enum Effect {
     Fetch(Resource),
     Act(Action),
-    /// Fetch log from `offset` after `delay_ms`.
+    /// Fetch a build's (or session's) log from `offset` after `delay_ms`.
     FetchBuildLog {
         id: String,
+        source: LogSource,
         offset: u64,
         delay_ms: u64,
     },
@@ -274,6 +328,7 @@ pub struct Dashboard {
     milestones: Vec<MilestoneDto>,
     worktrees: Vec<WorktreeRowDto>,
     settings: Option<SettingsDto>,
+    sessions: Vec<SessionDto>,
     view: View,
     /// Screens opened over the views; the last one is shown.
     stack: Vec<Screen>,
@@ -469,6 +524,20 @@ impl Dashboard {
             .collect()
     }
 
+    /// A task's background sessions, newest first.
+    #[must_use]
+    pub fn sessions_of(&self, task_id: &str) -> Vec<&SessionDto> {
+        self.sessions
+            .iter()
+            .filter(|s| s.task_id == task_id)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn session(&self, id: &str) -> Option<&SessionDto> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
     #[must_use]
     pub fn settings(&self) -> Option<&SettingsDto> {
         self.settings.as_ref()
@@ -598,19 +667,26 @@ impl Dashboard {
                 if self.stack.last() == Some(&screen) {
                     return Vec::new();
                 }
-                let fx = match &screen {
-                    Screen::BuildLog { id } => {
+                let log = match &screen {
+                    Screen::BuildLog { id } => Some((id, LogSource::Build)),
+                    Screen::SessionLog { id } => Some((id, LogSource::Session)),
+                    _ => None,
+                };
+                let fx = match log {
+                    Some((id, source)) => {
                         self.log = Some(BuildLog {
                             id: id.clone(),
+                            source,
                             ..BuildLog::default()
                         });
                         vec![Effect::FetchBuildLog {
                             id: id.clone(),
+                            source,
                             offset: 0,
                             delay_ms: 0,
                         }]
                     }
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 };
                 self.stack.push(screen);
                 fx
@@ -620,7 +696,8 @@ impl Dashboard {
                 Vec::new()
             }
             Msg::Back => {
-                if let Some(Screen::BuildLog { .. }) = self.stack.last() {
+                if let Some(Screen::BuildLog { .. } | Screen::SessionLog { .. }) = self.stack.last()
+                {
                     self.log = None;
                 }
                 if self.stack.pop().is_some() {
@@ -661,6 +738,7 @@ impl Dashboard {
         } else {
             vec![Effect::FetchBuildLog {
                 id,
+                source: log.source,
                 offset: next_offset,
                 delay_ms: LOG_POLL_MS,
             }]
@@ -736,6 +814,7 @@ impl Dashboard {
                 self.worktrees = v;
             }
             Loaded::Settings(s) => self.settings = Some(*s),
+            Loaded::Sessions(v) => self.sessions = v,
         }
         Vec::new()
     }
@@ -758,6 +837,7 @@ impl Dashboard {
             Resource::Milestones { repo: repo.clone() },
             Resource::Worktrees { repo },
             Resource::Settings { project_id: id },
+            Resource::Sessions,
         ]
         .into_iter()
         .map(Effect::Fetch)
