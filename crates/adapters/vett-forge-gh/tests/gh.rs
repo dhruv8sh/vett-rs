@@ -596,6 +596,111 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn issue_graph_args_are_one_paginated_graphql_query() {
+        use vett_forge_gh::args::{issue_graph_args, issue_graph_query};
+        let args = issue_graph_args(&repo(), false);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={}", issue_graph_query(false)),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        assert!(issue_graph_query(false).contains("states: [OPEN])"));
+        assert!(issue_graph_query(true).contains("states: [OPEN, CLOSED])"));
+        for part in [
+            "$endCursor: String",
+            "pageInfo { hasNextPage endCursor }",
+            "parent { number title state url repository { nameWithOwner } }",
+            "blockedBy(first: 50)",
+            "closedByPullRequestsReferences(first: 10, includeClosedPrs: true)",
+        ] {
+            assert!(issue_graph_query(false).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn comment_and_assignee_args() {
+        use vett_forge_gh::args::{add_assignees_args, add_comment_args, comment_body};
+        assert_eq!(
+            add_comment_args(&repo(), 4),
+            [
+                "api",
+                "repos/acme/widget/issues/4/comments",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "--jq",
+                ".html_url"
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&comment_body("a \"b\"\n")).unwrap();
+        assert_eq!(body["body"], "a \"b\"\n");
+        assert_eq!(
+            add_assignees_args(&repo(), 4, &["al".into(), "bo".into()]),
+            [
+                "issue",
+                "edit",
+                "4",
+                "--repo",
+                "acme/widget",
+                "--add-assignee",
+                "al,bo"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_the_issue_graph_with_stubs_for_links() {
+        use vett_core::issue_graph::IssueKey;
+        use vett_forge_gh::parse::parse_issue_graph;
+        let issues = parse_issue_graph(&repo(), &read("issue_graph.json")).unwrap();
+        let full: Vec<u64> = issues
+            .iter()
+            .filter(|i| !i.stub)
+            .map(|i| i.key.number)
+            .collect();
+        assert_eq!(full, [1, 2, 3]);
+        let parser = issues
+            .iter()
+            .find(|i| i.key.number == 2 && !i.stub)
+            .unwrap();
+        assert_eq!(parser.author, "ghost");
+        assert_eq!(parser.assignees, ["bob"]);
+        assert_eq!(parser.size(), 3);
+        assert_eq!(parser.parent, Some(IssueKey::new(repo(), 1)));
+        let lib: RepoSlug = "acme/lib".parse().unwrap();
+        assert_eq!(
+            parser.blocked_by,
+            [IssueKey::new(repo(), 9), IssueKey::new(lib.clone(), 4)]
+        );
+        assert_eq!(parser.closing_prs[0].number, 7);
+        assert!(parser.in_progress());
+        let stubs: Vec<(String, ItemState)> = issues
+            .iter()
+            .filter(|i| i.stub)
+            .map(|i| (i.key.to_string(), i.state))
+            .collect();
+        assert_eq!(
+            stubs,
+            [
+                ("acme/widget#1".to_string(), ItemState::Open),
+                ("acme/widget#9".to_string(), ItemState::Closed),
+                ("acme/lib#4".to_string(), ItemState::Open),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_linked_prs_across_pages() {
         let linked = parse_linked_prs(&read("milestone_linked_prs.json")).unwrap();
         assert_eq!(linked.len(), 2, "issues without PRs are left out");

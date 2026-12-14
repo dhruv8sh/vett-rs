@@ -484,6 +484,42 @@ impl Forge for GhForge {
         parse::parse_linked_prs(&json)
     }
 
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError> {
+        let cmd = Cmd::new(&self.bin)
+            .args(args::add_comment_args(repo, number))
+            .stdin(args::comment_body(body))
+            .timeout(self.post_timeout);
+        Ok(self.run(cmd).await?.trim().to_string())
+    }
+
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError> {
+        self.gh(args::add_assignees_args(repo, number, logins))
+            .await
+            .map(drop)
+    }
+
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let json = match self.gh_slow(args::issue_graph_args(repo, closed)).await {
+            Ok(json) => json,
+            Err(e) => return Err(self.with_reset(e).await),
+        };
+        parse::parse_issue_graph(repo, &json)
+    }
+
     async fn project_items(
         &self,
         repo: &RepoSlug,

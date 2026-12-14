@@ -27,7 +27,7 @@ pub fn items() -> Vec<Item> {
         .enumerate()
         .map(|(i, v)| Item {
             label: format!("Go to {}", v.title()),
-            hint: ["1", "2", "3", "4", "5", "6", "7", "8"][i],
+            hint: ["1", "2", "3", "4", "5", "6", "7", "8", "9"][i],
             action: Action::View(*v),
         })
         .collect();

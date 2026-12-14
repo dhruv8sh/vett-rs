@@ -40,6 +40,8 @@ pub enum ItemChange {
     BlockedBy { by: u64, blocked: bool },
     /// The item now has Status `status` on board `board` (its title).
     Status { board: String, status: String },
+    /// These logins were added to the issue's assignees.
+    Assignees(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +426,38 @@ impl ForgeMetaService {
         Ok(update)
     }
 
+    /// Adds `logins` to the assignees of issue `number`. `Invalid` when there are none.
+    pub async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: Vec<String>,
+    ) -> CoreResult<ItemUpdate> {
+        let project = self.project_of(repo).await?;
+        if logins.iter().all(|l| l.trim().is_empty()) {
+            return Err(invalid("no one to assign".to_string()));
+        }
+        self.forge.add_assignees(repo, number, &logins).await?;
+        let update = ItemUpdate {
+            repo: repo.clone(),
+            kind: ItemKind::Issue,
+            number,
+            change: ItemChange::Assignees(logins),
+        };
+        self.emit(&project, &update).await?;
+        Ok(update)
+    }
+
+    /// Comments `body` on issue or pull request `number`; the comment's URL. `Invalid` when
+    /// the body is empty.
+    pub async fn comment(&self, repo: &RepoSlug, number: u64, body: &str) -> CoreResult<String> {
+        self.project_of(repo).await?;
+        if body.trim().is_empty() {
+            return Err(invalid("the comment is empty".to_string()));
+        }
+        Ok(self.forge.add_comment(repo, number, body).await?)
+    }
+
     /// Sets the Status of an existing issue or pull request on the board configured for
     /// `repo` (adding it to the board first when it is not on it). `Invalid` when no board
     /// is configured or the board has no such Status.
@@ -495,6 +529,7 @@ impl ForgeMetaService {
                 payload["board"] = json!(board);
                 payload["status"] = json!(status);
             }
+            ItemChange::Assignees(logins) => payload["assignees"] = json!(logins),
         }
         self.events
             .emit(NewEvent {

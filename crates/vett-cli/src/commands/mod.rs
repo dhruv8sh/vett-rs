@@ -8,6 +8,7 @@ pub mod daemon;
 mod events;
 mod gh;
 mod gui;
+mod issue_graph;
 mod item;
 mod label;
 mod launch;

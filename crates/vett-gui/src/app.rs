@@ -544,6 +544,7 @@ impl App {
             ViewId::Tasks => d.tasks.as_ref().map(Vec::len),
             ViewId::Milestones => d.milestones.as_ref().map(|l| l.items.len()),
             ViewId::Worktrees => d.worktrees.as_ref().map(|w| w.items.len()),
+            ViewId::Graph => d.issue_graph.as_ref().map(|g| g.ready.len()),
             ViewId::Dashboard | ViewId::Settings => None,
         }
     }
@@ -1009,6 +1010,7 @@ fn icon(view: ViewId) -> &'static str {
         ViewId::Milestones => "\u{E622}",
         ViewId::Worktrees => "\u{E278}",
         ViewId::Settings => "\u{E270}",
+        ViewId::Graph => egui_phosphor::regular::GRAPH,
     }
 }
 

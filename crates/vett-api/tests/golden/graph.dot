@@ -1,0 +1,15 @@
+digraph issues {
+  rankdir=LR;
+  node [shape=box, style="rounded,filled", fontname="Helvetica"];
+  "acme/widget#1" [label="#1 Epic: \"parser\" <rewrite>\nepic", fillcolor="#bbdefb", URL="https://github.com/acme/widget/issues/1"];
+  "acme/widget#2" [label="#2 Lexer\nin progress", fillcolor="#fff59d", URL="https://github.com/acme/widget/issues/2"];
+  "acme/widget#3" [label="#3 Grammar\nblocked", fillcolor="#ffcdd2", URL="https://github.com/acme/widget/issues/3"];
+  "acme/widget#4" [label="#4 Docs for a very long title that goes on and on …\nblocked", fillcolor="#ffcdd2", URL="https://github.com/acme/widget/issues/4"];
+  "acme/widget#5" [label="#5 Old fix\ndone", fillcolor="#e0e0e0", URL="https://github.com/acme/widget/issues/5"];
+  "acme/widget#6" [label="#6 Site\nready", fillcolor="#c8e6c9", URL="https://github.com/acme/widget/issues/6", style="rounded,filled,dashed"];
+  "acme/widget#1" -> "acme/widget#2" [style=dashed, arrowhead=none, color=gray50];
+  "acme/widget#1" -> "acme/widget#3" [style=dashed, arrowhead=none, color=gray50];
+  "acme/widget#2" -> "acme/widget#3";
+  "acme/widget#5" -> "acme/widget#4";
+  "acme/widget#6" -> "acme/widget#4";
+}

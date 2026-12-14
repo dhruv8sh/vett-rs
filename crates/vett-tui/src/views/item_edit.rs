@@ -246,9 +246,11 @@ pub fn on_updated(app: &mut App, update: &ItemUpdateDto) -> Vec<Effect> {
         ItemChangeDto::BlockedBy { by, blocked: true } => format!("blocked by #{by}"),
         ItemChangeDto::BlockedBy { by, blocked: false } => format!("no longer blocked by #{by}"),
         ItemChangeDto::Status { board, status } => format!("{board}: {status}"),
+        ItemChangeDto::Assignees { add } => format!("assigned {}", add.join(", ")),
     };
     app.info(format!("{}#{}: {what}", update.repo, update.number));
     views::milestones::mark_items_stale(app);
+    app.refresh.invalidate(crate::msg::Resource::IssueGraph);
     let shown = views::shown(app.view).to_vec();
     app.request(&shown)
 }
