@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::Scope;
 use vett_api::{CODE_DIGITS, ProofRole, pair_proof};
 
 pub const CODE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -23,7 +24,7 @@ pub enum PairingError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub name: Option<String>,
-    pub write: bool,
+    pub scope: Scope,
     /// The daemon's proof back to the device.
     pub proof: String,
 }
@@ -31,7 +32,7 @@ pub struct Opened {
 struct Pending {
     code: String,
     name: Option<String>,
-    write: bool,
+    scope: Scope,
     expires: Instant,
     failures: u32,
 }
@@ -43,8 +44,8 @@ pub struct Pairing {
 
 impl Pairing {
     /// Opens pairing (replacing any open one) and returns its code.
-    pub fn start(&self, name: Option<String>, write: bool) -> String {
-        self.start_at(name, write, Instant::now())
+    pub fn start(&self, name: Option<String>, scope: Scope) -> String {
+        self.start_at(name, scope, Instant::now())
     }
 
     /// Checks the device's proof against our certificate's fingerprint and,
@@ -53,11 +54,11 @@ impl Pairing {
         self.redeem_at(proof, fingerprint_hex, Instant::now())
     }
 
-    fn start_at(&self, name: Option<String>, write: bool, now: Instant) -> String {
+    fn start_at(&self, name: Option<String>, scope: Scope, now: Instant) -> String {
         *self.lock() = Some(Pending {
             code: random_digits(CODE_DIGITS),
             name,
-            write,
+            scope,
             expires: now + CODE_TTL,
             failures: 0,
         });
@@ -89,7 +90,7 @@ impl Pairing {
         Ok(Opened {
             proof: pair_proof(ProofRole::Daemon, &open.code, fp),
             name: open.name,
-            write: open.write,
+            scope: open.scope,
         })
     }
 
@@ -131,12 +132,12 @@ mod tests {
     #[test]
     fn a_code_works_once_and_answers_with_the_daemons_proof() {
         let p = Pairing::default();
-        let code = p.start(Some("Pixel".into()), true);
+        let code = p.start(Some("Pixel".into()), Scope::Write);
         assert_eq!(code.len(), CODE_DIGITS);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
         let opened = p.redeem(&proof(&code), FP).unwrap();
         assert_eq!(opened.name.as_deref(), Some("Pixel"));
-        assert!(opened.write);
+        assert_eq!(opened.scope, Scope::Write);
         assert_eq!(opened.proof, pair_proof(ProofRole::Daemon, &code, FP));
         assert_eq!(p.redeem(&proof(&code), FP), Err(PairingError::Refused));
     }
@@ -145,7 +146,7 @@ mod tests {
     fn a_proof_over_another_certificate_is_refused() {
         // What a man in the middle with its own certificate would send.
         let p = Pairing::default();
-        let code = p.start(None, false);
+        let code = p.start(None, Scope::Read);
         let relayed = pair_proof(ProofRole::Device, &code, "ffff");
         assert_eq!(p.redeem(&relayed, FP), Err(PairingError::Refused));
     }
@@ -162,7 +163,7 @@ mod tests {
     fn a_code_expires() {
         let p = Pairing::default();
         let now = Instant::now();
-        let code = p.start_at(None, false, now);
+        let code = p.start_at(None, Scope::Read, now);
         assert_eq!(
             p.redeem_at(&proof(&code), FP, now + CODE_TTL),
             Err(PairingError::Refused)
@@ -172,7 +173,7 @@ mod tests {
     #[test]
     fn wrong_proofs_close_pairing() {
         let p = Pairing::default();
-        let code = p.start(None, false);
+        let code = p.start(None, Scope::Read);
         for _ in 0..MAX_FAILURES {
             assert_eq!(p.redeem("guess", FP), Err(PairingError::Refused));
         }
@@ -182,8 +183,8 @@ mod tests {
     #[test]
     fn a_new_pairing_replaces_the_old_code() {
         let p = Pairing::default();
-        let old = p.start(None, false);
-        let new = p.start(None, false);
+        let old = p.start(None, Scope::Read);
+        let new = p.start(None, Scope::Read);
         assert_eq!(p.redeem(&proof(&old), FP), Err(PairingError::Refused));
         assert!(p.redeem(&proof(&new), FP).is_ok());
     }

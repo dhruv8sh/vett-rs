@@ -20,6 +20,8 @@ pub enum Scope {
     Read,
     /// Also post and cancel reviews, cancel builds, change tasks.
     Write,
+    /// Also start work on this computer: start reviews, launch agent sessions.
+    Launch,
 }
 
 impl Scope {
@@ -27,6 +29,29 @@ impl Scope {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Launch => "launch",
+        }
+    }
+
+    /// The scope `vett device pair` asked for; `launch` implies `write`.
+    pub fn from_flags(write: bool, launch: bool) -> Self {
+        match (write, launch) {
+            (_, true) => Self::Launch,
+            (true, false) => Self::Write,
+            (false, false) => Self::Read,
+        }
+    }
+
+    /// Whether this scope includes everything `needed` allows.
+    pub fn allows(self, needed: Self) -> bool {
+        self.rank() >= needed.rank()
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Read => 0,
+            Self::Write => 1,
+            Self::Launch => 2,
         }
     }
 }

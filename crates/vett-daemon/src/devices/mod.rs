@@ -17,6 +17,13 @@ pub use pairing::{Opened, Pairing, PairingError};
 pub use service::DeviceService;
 pub use store::{Device, DeviceStore, Scope};
 
+/// Set on every request that came in through the device listener: which paired
+/// device sent it. Handlers record it as the origin of what they start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceOrigin {
+    pub name: String,
+}
+
 /// Paired devices and the pairing in progress, if any.
 pub struct Devices {
     pub store: DeviceStore,

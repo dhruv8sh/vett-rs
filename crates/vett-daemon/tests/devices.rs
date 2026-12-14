@@ -28,7 +28,12 @@ async fn open_pairing(svc: &Arc<DeviceService>, write: bool) -> DevicePairingDto
     let req = axum::http::Request::post(routes::DEVICES_PAIRING)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
-            serde_json::to_vec(&DevicePairingReq { name: None, write }).unwrap(),
+            serde_json::to_vec(&DevicePairingReq {
+                name: None,
+                write,
+                launch: false,
+            })
+            .unwrap(),
         ))
         .unwrap();
     let res = svc.admin_routes().oneshot(req).await.unwrap();

@@ -71,6 +71,10 @@ pub struct DevicePairingReq {
     /// tasks), not only read.
     #[serde(default)]
     pub write: bool,
+    /// Also let the device start work on this computer: start reviews and
+    /// launch agent sessions. Implies `write`.
+    #[serde(default)]
+    pub launch: bool,
 }
 
 /// What a device needs to pair, as `vett device pair` shows it.
@@ -102,7 +106,7 @@ pub struct DevicePairedDto {
     pub token: String,
     /// [`pair_proof`] by the daemon: the device checks it before keeping the token.
     pub proof: String,
-    /// `read` or `write`.
+    /// `read`, `write` or `launch`.
     pub scope: String,
 }
 
@@ -120,7 +124,7 @@ impl std::fmt::Debug for DevicePairedDto {
 pub struct DeviceDto {
     pub id: String,
     pub name: String,
-    /// `read` or `write`.
+    /// `read`, `write` or `launch`.
     pub scope: String,
     pub created_at: String,
 }

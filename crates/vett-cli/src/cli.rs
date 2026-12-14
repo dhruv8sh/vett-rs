@@ -232,6 +232,10 @@ pub enum DeviceCommand {
         /// Let the phone act too: post and cancel reviews, cancel builds, change tasks
         #[arg(long)]
         write: bool,
+        /// Also let the phone start work here: start reviews and launch agent sessions
+        /// (implies --write)
+        #[arg(long)]
+        launch: bool,
         /// What to call the phone (default: the name it sends)
         #[arg(long)]
         name: Option<String>,

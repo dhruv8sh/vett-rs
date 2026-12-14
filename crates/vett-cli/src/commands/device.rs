@@ -9,10 +9,21 @@ use crate::output;
 
 pub async fn run(ctx: &Ctx, command: DeviceCommand) -> CmdResult {
     match command {
-        DeviceCommand::Pair { write, name } => {
+        DeviceCommand::Pair {
+            write,
+            launch,
+            name,
+        } => {
             let p: DevicePairingDto = ctx
                 .client
-                .post(routes::DEVICES_PAIRING, &DevicePairingReq { name, write })
+                .post(
+                    routes::DEVICES_PAIRING,
+                    &DevicePairingReq {
+                        name,
+                        write,
+                        launch,
+                    },
+                )
                 .await?;
             if ctx.json {
                 output::print_json(&p);
@@ -32,7 +43,9 @@ pub async fn run(ctx: &Ctx, command: DeviceCommand) -> CmdResult {
             out!(
                 "The code works once, for {} minutes. The phone {}.",
                 p.expires_in_secs / 60,
-                if write {
+                if launch {
+                    "may read, act, and start reviews and agent sessions on this computer"
+                } else if write {
                     "may read and act (post and cancel reviews, cancel builds, change tasks)"
                 } else {
                     "may only read; pair with --write to let it act"

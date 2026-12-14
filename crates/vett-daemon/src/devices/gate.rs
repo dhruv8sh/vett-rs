@@ -19,6 +19,7 @@ const READABLE: &[&str] = &[
     "/v1/worktrees",
     "/v1/settings",
     "/v1/events",
+    "/v1/sessions",
 ];
 
 /// Whether a device with `scope` may send `method` to `path` with `query`.
@@ -40,19 +41,20 @@ pub fn allowed(scope: Scope, method: &Method, path: &str, query: Option<&str>) -
     if *method == Method::GET {
         return READABLE.iter().any(|p| under(p));
     }
-    if scope != Scope::Write {
-        return false;
-    }
-    // `/v1/<kind>/<one segment>/<action>`: nothing that starts processes
-    // (submitting a build runs any command, so rerunning is desktop-only).
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    match (method.as_str(), parts.as_slice()) {
-        ("POST", ["v1", "reviews", id, "post" | "cancel"] | ["v1", "builds", id, "cancel"]) => {
-            !id.is_empty()
+    let needed = match (method.as_str(), parts.as_slice()) {
+        // `/v1/<kind>/<one segment>/<action>`: changes that start no process.
+        ("POST", ["v1", "reviews", id, "post" | "cancel"] | ["v1", "builds", id, "cancel"])
+        | ("PUT", ["v1", "tasks", id, "priority" | "status"]) => {
+            (!id.is_empty()).then_some(Scope::Write)
         }
-        ("PUT", ["v1", "tasks", id, "priority" | "status"]) => !id.is_empty(),
-        _ => false,
-    }
+        // Starting work: a review agent, or a Claude Code session. Submitting a
+        // build runs any command, so builds stay desktop-only.
+        ("POST", ["v1", "reviews", "start"]) => Some(Scope::Launch),
+        ("POST", ["v1", "tasks", id, "launch"]) => (!id.is_empty()).then_some(Scope::Launch),
+        _ => None,
+    };
+    needed.is_some_and(|needed| scope.allows(needed))
 }
 
 #[cfg(test)]
@@ -103,6 +105,35 @@ mod tests {
             &Method::PUT,
             "/v1/tasks/t1/priority",
             None
+        ));
+    }
+
+    #[test]
+    fn only_launch_scope_starts_work() {
+        for path in ["/v1/reviews/start", "/v1/tasks/t1/launch"] {
+            assert!(allowed(Scope::Launch, &Method::POST, path, None), "{path}");
+            assert!(!allowed(Scope::Write, &Method::POST, path, None), "{path}");
+            assert!(!allowed(Scope::Read, &Method::POST, path, None), "{path}");
+        }
+        assert!(!allowed(
+            Scope::Launch,
+            &Method::POST,
+            "/v1/tasks//launch",
+            None
+        ));
+        assert!(!allowed(Scope::Launch, &Method::POST, "/v1/builds", None));
+        assert!(allowed(
+            Scope::Launch,
+            &Method::POST,
+            "/v1/reviews/r1/post",
+            None
+        ));
+        assert!(allowed(Scope::Read, &Method::GET, "/v1/sessions", None));
+        assert!(allowed(
+            Scope::Read,
+            &Method::GET,
+            "/v1/sessions/s1/log",
+            Some("offset=0")
         ));
     }
 

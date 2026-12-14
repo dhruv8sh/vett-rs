@@ -27,7 +27,7 @@ use vett_api::{
 use super::listener::TlsListener;
 use super::pairing::CODE_TTL;
 use super::tls::Identity;
-use super::{Device, Devices, Scope, gate};
+use super::{Device, DeviceOrigin, Devices, Scope, gate};
 
 pub struct DeviceService {
     pub devices: Devices,
@@ -166,11 +166,24 @@ async fn check(State(svc): State<Arc<DeviceService>>, req: Request, next: Next) 
     ) {
         let why = if device.scope == Scope::Read && req.method() != Method::GET {
             "this device may only read; pair it with `vett device pair --write` to act"
+        } else if device.scope == Scope::Write
+            && gate::allowed(
+                Scope::Launch,
+                req.method(),
+                req.uri().path(),
+                req.uri().query(),
+            )
+        {
+            "this device may not start work on this computer; pair it with `vett device pair --launch`"
         } else {
             "not available from a paired device"
         };
         return fail(StatusCode::FORBIDDEN, ErrorCode::Refused, why).into_response();
     }
+    let mut req = req;
+    req.extensions_mut().insert(DeviceOrigin {
+        name: device.name.clone(),
+    });
     next.run(req).await
 }
 
@@ -195,7 +208,10 @@ async fn start_pairing(
             )
         })?
         .fingerprint_hex();
-    let code = svc.devices.pairing.start(req.name, req.write);
+    let code = svc
+        .devices
+        .pairing
+        .start(req.name, Scope::from_flags(req.write, req.launch));
     Ok(Json(DevicePairingDto {
         code,
         expires_in_secs: CODE_TTL.as_secs(),
@@ -253,11 +269,7 @@ async fn pair(
                 .filter(|n| !n.is_empty())
         })
         .unwrap_or_else(|| "phone".to_string());
-    let scope = if opened.write {
-        Scope::Write
-    } else {
-        Scope::Read
-    };
+    let scope = opened.scope;
     let (device, token) = svc
         .devices
         .store
