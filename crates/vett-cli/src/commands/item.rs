@@ -14,7 +14,7 @@ use crate::review_fmt::parse_pr_ref;
 
 /// `owner/repo` and number of `N` (in `--project`, else the current directory's project) or
 /// `owner/repo#N`.
-async fn resolve(
+pub(super) async fn resolve(
     ctx: &Ctx,
     item: &ItemRefArgs,
     kind: ItemKindDto,
@@ -69,6 +69,7 @@ fn report(ctx: &Ctx, update: &ItemUpdateDto) {
             format!("is no longer blocked by #{by}")
         }
         ItemChangeDto::Status { board, status } => format!("is {status} on {board}"),
+        ItemChangeDto::Assignees { add } => format!("is assigned to {}", add.join(", ")),
     };
     out!("{}#{} {what}", update.repo, update.number);
 }

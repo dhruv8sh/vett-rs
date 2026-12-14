@@ -15,9 +15,10 @@ use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, Started
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks, ItemKind,
-    Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, MilestoneState,
-    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks,
+    IssueRelations, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone,
+    MilestoneEdit, MilestoneState, NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo,
+    ProjectItem, PullRequest,
 };
 use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use vett_core::ports::{
@@ -379,6 +380,12 @@ struct ForgeData {
     fail_board_views: HashMap<(RepoSlug, u64), PortError>,
     prs: Vec<PullRequest>,
     issues: Vec<Issue>,
+    graph: Vec<vett_core::issue_graph::GraphIssue>,
+    graph_calls: u32,
+    /// Comments posted: repo, number, body.
+    comments: Vec<(RepoSlug, u64, String)>,
+    /// Assignees added: repo, number, logins.
+    assigned: Vec<(RepoSlug, u64, Vec<String>)>,
     failures: HashMap<RepoSlug, PortError>,
     user: Option<String>,
     review_requests: Vec<ReviewRequest>,
@@ -395,6 +402,7 @@ struct ForgeData {
     fail_linked: bool,
     project_items: HashMap<(RepoSlug, u64), Vec<ProjectItem>>,
     fail_project_items: Option<PortError>,
+    issue_relations: HashMap<(RepoSlug, u64), IssueRelations>,
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
     unresolved_threads: HashMap<(RepoSlug, u64), u32>,
@@ -495,6 +503,23 @@ impl FakeForge {
     }
     pub fn add_issue(&self, issue: Issue) {
         self.0.lock().unwrap().issues.push(issue);
+    }
+    /// An issue (or a stub) `issue_graph` reports for its repository: closed full issues
+    /// only when asked for closed ones.
+    pub fn add_graph_issue(&self, issue: vett_core::issue_graph::GraphIssue) {
+        self.0.lock().unwrap().graph.push(issue);
+    }
+    /// Comments posted so far.
+    pub fn comments(&self) -> Vec<(RepoSlug, u64, String)> {
+        self.0.lock().unwrap().comments.clone()
+    }
+    /// Assignees added so far.
+    pub fn assigned(&self) -> Vec<(RepoSlug, u64, Vec<String>)> {
+        self.0.lock().unwrap().assigned.clone()
+    }
+    /// How many times `issue_graph` was called.
+    pub fn graph_calls(&self) -> u32 {
+        self.0.lock().unwrap().graph_calls
     }
     pub fn fail_repo(&self, repo: &str, error: PortError) {
         self.0.lock().unwrap().failures.insert(slug(repo), error);
@@ -624,6 +649,22 @@ impl FakeForge {
     /// Every later `project_items` fails with `error`.
     pub fn fail_project_items(&self, error: PortError) {
         self.0.lock().unwrap().fail_project_items = Some(error);
+    }
+    /// Issue `number` of `repo` has sub-issue `parent` and open `blocked_by` issues.
+    pub fn set_issue_relations(
+        &self,
+        repo: &str,
+        number: u64,
+        parent: Option<u64>,
+        blocked_by: &[u64],
+    ) {
+        self.0.lock().unwrap().issue_relations.insert(
+            (slug(repo), number),
+            IssueRelations {
+                parent,
+                blocked_by: blocked_by.to_vec(),
+            },
+        );
     }
     /// The repo and numbers of each `project_items` call so far.
     pub fn project_item_calls(&self) -> Vec<(RepoSlug, Vec<u64>)> {
@@ -1055,6 +1096,22 @@ impl Forge for FakeForge {
             .collect())
     }
 
+    async fn issue_relations(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, IssueRelations>, PortError> {
+        let data = self.0.lock().unwrap();
+        Ok(numbers
+            .iter()
+            .filter_map(|n| {
+                data.issue_relations
+                    .get(&(repo.clone(), *n))
+                    .map(|l| (*n, l.clone()))
+            })
+            .collect())
+    }
+
     async fn project_items(
         &self,
         repo: &RepoSlug,
@@ -1419,6 +1476,55 @@ impl Forge for FakeForge {
         Ok(created)
     }
 
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.comments.push((repo.clone(), number, body.to_string()));
+        Ok(format!(
+            "https://github.com/{repo}/issues/{number}#issuecomment-{}",
+            data.comments.len()
+        ))
+    }
+
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.assigned.push((repo.clone(), number, logins.to_vec()));
+        Ok(())
+    }
+
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.graph_calls += 1;
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .graph
+            .iter()
+            .filter(|i| i.key.repo == *repo && (closed || i.stub || i.is_open()))
+            .cloned()
+            .collect())
+    }
+
     async fn set_parent(
         &self,
         repo: &RepoSlug,
@@ -1604,7 +1710,9 @@ pub struct FakeVcs {
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
+    worktree_bases: Mutex<Vec<String>>,
     pr_heads: Mutex<HashMap<(PathBuf, u64), String>>,
+    remote_heads: Mutex<HashMap<(PathBuf, String), String>>,
     fetches: Mutex<Vec<(PathBuf, u64, String)>>,
     deleted_refs: Mutex<Vec<(PathBuf, String)>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
@@ -1727,6 +1835,10 @@ impl FakeVcs {
             .cloned()
             .unwrap_or_default()
     }
+    /// The `base` each `create_worktree` started from, in order.
+    pub fn worktree_bases(&self) -> Vec<String> {
+        self.worktree_bases.lock().unwrap().clone()
+    }
     pub fn worktree_paths(&self, root: &str) -> Vec<PathBuf> {
         match self.worktrees.lock().unwrap().get(Path::new(root)) {
             Some(Ok(entries)) => entries.iter().map(|e| e.path.clone()).collect(),
@@ -1782,6 +1894,13 @@ impl FakeVcs {
             .lock()
             .unwrap()
             .insert((PathBuf::from(root), number), sha.to_string());
+    }
+    /// The commit branch `branch` of the remote has: `fetch_branch` then finds it.
+    pub fn set_remote_head(&self, root: &str, branch: &str, sha: &str) {
+        self.remote_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), sha.to_string());
     }
     /// `(root, number, base_ref)` of every `fetch_pr` call, in order.
     pub fn fetches(&self) -> Vec<(PathBuf, u64, String)> {
@@ -1913,7 +2032,14 @@ impl Vcs for FakeVcs {
                 format!("branch `{branch}` already exists"),
             ));
         }
-        if !list.iter().any(|b| b == base) {
+        let remote_known = base.strip_prefix("refs/remotes/origin/").is_some_and(|b| {
+            self.remote_branches
+                .lock()
+                .unwrap()
+                .get(root)
+                .is_some_and(|l| l.iter().any(|r| r == b))
+        });
+        if !remote_known && !list.iter().any(|b| b == base) {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("base `{base}` does not exist"),
@@ -1932,6 +2058,7 @@ impl Vcs for FakeVcs {
             ));
         }
         list.push(branch.to_string());
+        self.worktree_bases.lock().unwrap().push(base.to_string());
         entries.push(WorktreeEntry {
             path: path.to_path_buf(),
             branch: Some(branch.to_string()),
@@ -2071,6 +2198,33 @@ impl Vcs for FakeVcs {
         }
         self.git_end();
         result
+    }
+
+    async fn fetch_branch(
+        &self,
+        root: &Path,
+        _repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<(String, String), PortError> {
+        let sha = self
+            .remote_heads
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), branch.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("couldn't find remote ref {branch}"),
+                )
+            })?;
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let mut branches = self.branches.lock().unwrap();
+        let list = branches.entry(root.to_path_buf()).or_default();
+        if !list.contains(&tracking) {
+            list.push(tracking.clone());
+        }
+        Ok((tracking, sha))
     }
 
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError> {

@@ -49,6 +49,12 @@ impl TextField {
         &self.value
     }
 
+    /// Replaces the text, the cursor at its end (a host's own text box, such as `vett-gui`'s).
+    pub fn set_value(&mut self, value: &str) {
+        value.clone_into(&mut self.value);
+        self.cursor = self.value.chars().count();
+    }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }

@@ -18,6 +18,26 @@ members = [
   "crates/vett-proc",
   "crates/vett-testkit",
   "crates/vett-tui",
+  "crates/vett-gui",
+]
+# vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
+default-members = [
+  "crates/adapters/vett-agent-claude",
+  "crates/adapters/vett-build",
+  "crates/adapters/vett-forge-gh",
+  "crates/adapters/vett-store-sqlite",
+  "crates/adapters/vett-system",
+  "crates/adapters/vett-vcs-git",
+  "crates/vett-api",
+  "crates/vett-cli",
+  "crates/vett-client",
+  "crates/vett-core",
+  "crates/vett-daemon",
+  "crates/vett-launch",
+  "crates/vett-paths",
+  "crates/vett-proc",
+  "crates/vett-testkit",
+  "crates/vett-tui",
 ]
 
 [workspace.package]

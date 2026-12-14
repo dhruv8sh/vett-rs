@@ -8,7 +8,8 @@ use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
 pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
-pub const ISSUE_FIELDS: &str = "number,title,author,assignees,state,labels,milestone,url,updatedAt";
+pub const ISSUE_FIELDS: &str =
+    "number,title,author,assignees,state,labels,milestone,url,updatedAt,parent,blockedBy";
 
 fn base(kind: &str, repo: &RepoSlug, limit: u32, fields: &str) -> Vec<String> {
     vec![
@@ -368,6 +369,36 @@ pub fn milestone_linked_prs_args(repo: &RepoSlug, number: u64) -> Vec<String> {
     ]
 }
 
+/// The fields [`issue_graph_query`] asks about one issue it links to (a parent or a
+/// blocker).
+const GRAPH_REF: &str = "number title state url repository { nameWithOwner }";
+
+/// The GraphQL query of [`issue_graph_args`]: a repository's issues (open ones, or all with
+/// `closed`) with their parent, blockers and closing pull requests, 50 a page.
+pub fn issue_graph_query(closed: bool) -> String {
+    let states = if closed { "[OPEN, CLOSED]" } else { "[OPEN]" };
+    format!(
+        "query($owner: String!, $name: String!, $endCursor: String) {{ repository(owner: $owner, name: $name) {{ issues(first: 50, after: $endCursor, states: {states}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ number title state url author {{ login }} assignees(first: 10) {{ nodes {{ login }} }} labels(first: 30) {{ nodes {{ name }} }} milestone {{ title }} parent {{ {GRAPH_REF} }} blockedBy(first: 50) {{ nodes {{ {GRAPH_REF} }} }} closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {{ nodes {{ number title state url baseRefName author {{ login }} }} }} }} }} }} }}"
+    )
+}
+
+/// Every issue of `repo` with its links (open ones, or all with `closed`): one paginated
+/// GraphQL query (`--slurp`: one array of pages).
+pub fn issue_graph_args(repo: &RepoSlug, closed: bool) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "--paginate".into(),
+        "--slurp".into(),
+        "-f".into(),
+        format!("query={}", issue_graph_query(closed)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
 /// Most items one [`project_items_args`] query asks about (kept small to avoid GitHub
 /// GraphQL 502s when multiple repositories are queried concurrently).
 pub const PROJECT_ITEMS_BATCH: usize = 25;
@@ -396,6 +427,35 @@ pub fn project_items_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
         "graphql".into(),
         "-f".into(),
         format!("query={}", project_items_query(numbers)),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]
+}
+
+/// One GraphQL query for the sub-issue parent and blockers of every one of `numbers`
+/// (issues; at most [`PROJECT_ITEMS_BATCH`]): an alias `i<N>` per issue.
+pub fn issue_relations_query(numbers: &[u64]) -> String {
+    let aliases: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("i{n}: issue(number: {n}) {{ ...L }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }} \
+fragment L on Issue {{ parent {{ number repository {{ nameWithOwner }} }} \
+blockedBy(first: 50) {{ nodes {{ number state repository {{ nameWithOwner }} }} }} }}",
+        aliases.join(" ")
+    )
+}
+
+/// The sub-issue parents and blockers of `numbers` (at most [`PROJECT_ITEMS_BATCH`]).
+pub fn issue_relations_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={}", issue_relations_query(numbers)),
         "-f".into(),
         format!("owner={}", repo.owner),
         "-f".into(),
@@ -457,6 +517,36 @@ fn edit_base(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<String> {
         "--repo".into(),
         repo.to_string(),
     ]
+}
+
+/// `POST` a comment on issue or pull request `number` (pull requests are issues to this
+/// endpoint); the body is sent on stdin (see [`comment_body`]) and the comment's URL printed.
+pub fn add_comment_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/issues/{number}/comments",
+            repo.owner, repo.name
+        ),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+        "--jq".into(),
+        ".html_url".into(),
+    ]
+}
+
+/// The JSON request body of [`add_comment_args`].
+pub fn comment_body(body: &str) -> String {
+    serde_json::json!({ "body": body }).to_string()
+}
+
+/// `gh issue edit N --add-assignee a,b`.
+pub fn add_assignees_args(repo: &RepoSlug, number: u64, logins: &[String]) -> Vec<String> {
+    let mut args = edit_base(repo, ItemKind::Issue, number);
+    args.extend(["--add-assignee".into(), logins.join(",")]);
+    args
 }
 
 /// `gh issue|pr edit N --milestone T`, or `--remove-milestone` for `None`.
@@ -667,6 +757,7 @@ content {{ __typename \
 ... on Issue {{ number title url state stateReason createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
   assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} issueType {{ name }} \
   parent {{ number repository {{ nameWithOwner }} }} \
+  blockedBy(first: 50) {{ nodes {{ number state repository {{ nameWithOwner }} }} }} \
   closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {{ nodes {{ number title state url baseRefName author {{ login }} }} }} }} \
 ... on PullRequest {{ number title url state isDraft createdAt updatedAt closedAt repository {{ nameWithOwner }} author {{ login }} \
   assignees(first: 10) {{ nodes {{ login }} }} labels(first: 50) {{ nodes {{ name }} }} milestone {{ title }} }} }} }} }} }} }} }}"

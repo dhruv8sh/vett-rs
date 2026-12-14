@@ -8,10 +8,11 @@ use vett_core::Timestamp;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     Blocker, BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, Dependent, ForgeItem,
-    Issue, IssueComment, IssueLinks, IssueRef, ItemKind, ItemState, Label, LinkedPr, MergeMethod,
-    MergeState, Milestone, MilestoneState, PrMergeInfo, PrReviewState, PrReviews, ProjectItem,
-    PullRequest, ReviewDecision, SubmittedReview,
+    Issue, IssueComment, IssueLinks, IssueRef, IssueRelations, ItemKind, ItemState, Label,
+    LinkedPr, MergeMethod, MergeState, Milestone, MilestoneState, PrMergeInfo, PrReviewState,
+    PrReviews, ProjectItem, PullRequest, ReviewDecision, SubmittedReview,
 };
+use vett_core::issue_graph::{GraphIssue, IssueKey};
 use vett_core::project::RepoSlug;
 use vett_core::project_view::{
     ContentKind, FieldDef, FieldKind, FieldValue, Iteration, ProjectEntry, ProjectSnapshot,
@@ -274,6 +275,29 @@ struct GhIssue {
     milestone: Option<GhMilestoneRef>,
     url: String,
     updated_at: Timestamp,
+    #[serde(default)]
+    parent: Option<GhIssueRef>,
+    #[serde(default)]
+    blocked_by: Option<GqlNodes<GhIssueRef>>,
+}
+
+/// A linked issue in `gh issue list --json parent,blockedBy`.
+#[derive(Deserialize)]
+struct GhIssueRef {
+    number: u64,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// The numbers of the blockers that are still open: a closed one no longer blocks.
+fn open_blockers(raw: Option<GqlNodes<GhIssueRef>>) -> Vec<u64> {
+    raw.map(|b| b.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|i| i.state.as_deref().is_none_or(|s| s == "OPEN"))
+        .map(|i| i.number)
+        .collect()
 }
 
 fn state(raw: &str) -> ItemState {
@@ -336,6 +360,8 @@ pub fn parse_issues(repo: &RepoSlug, json: &str) -> Result<Vec<Issue>, PortError
             url: i.url,
             updated_at: i.updated_at,
             board_status: None,
+            parent: i.parent.map(|p| p.number),
+            blocked_by: open_blockers(i.blocked_by),
         })
         .collect())
 }
@@ -809,6 +835,8 @@ fn rest_issue(repo: &RepoSlug, i: GhRestIssue) -> ForgeItem {
         body: i.body.unwrap_or_default(),
         linked_prs: Vec::new(),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     }
 }
 
@@ -927,6 +955,183 @@ pub fn parse_linked_prs(json: &str) -> Result<HashMap<u64, Vec<LinkedPr>>, PortE
         }
     }
     Ok(linked)
+}
+
+/// A linked issue in GraphQL, with its repository.
+#[derive(Deserialize)]
+struct GqlLinkedIssue {
+    number: u64,
+    #[serde(default)]
+    state: Option<String>,
+    repository: GqlNameWithOwner,
+}
+
+/// The parent's number when it is in `repo`.
+fn same_repo_parent(repo: &RepoSlug, parent: Option<GqlLinkedIssue>) -> Option<u64> {
+    parent
+        .filter(|p| p.repository.name_with_owner == repo.to_string())
+        .map(|p| p.number)
+}
+
+/// The open blockers in `repo`: a closed one no longer blocks, and links within one
+/// repository are all vett edits.
+fn same_repo_blockers(repo: &RepoSlug, raw: Option<GqlNodes<GqlLinkedIssue>>) -> Vec<u64> {
+    nodes(raw)
+        .filter(|i| i.repository.name_with_owner == repo.to_string())
+        .filter(|i| i.state.as_deref().is_none_or(|s| s == "OPEN"))
+        .map(|i| i.number)
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct GqlLinksResponse {
+    data: GqlLinksData,
+}
+
+#[derive(Deserialize)]
+struct GqlLinksData {
+    /// Alias `i<N>` to the issue (`null` when there is none or it is a pull request).
+    repository: Option<HashMap<String, Option<GqlLinks>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlLinks {
+    #[serde(default)]
+    parent: Option<GqlLinkedIssue>,
+    #[serde(default)]
+    blocked_by: Option<GqlNodes<GqlLinkedIssue>>,
+}
+
+/// Output of `gh api graphql` with [`issue_relations_query`](crate::args::issue_relations_query):
+/// issue number to its parent and open blockers in `repo`. Issues with neither are left
+/// out. `NotFound` when the repository does not exist.
+pub fn parse_issue_relations(
+    repo: &RepoSlug,
+    json: &str,
+) -> Result<HashMap<u64, IssueRelations>, PortError> {
+    let response: GqlLinksResponse = decode(json)?;
+    let Some(repository) = response.data.repository else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "repository not found",
+        ));
+    };
+    Ok(repository
+        .into_iter()
+        .filter_map(|(alias, links)| {
+            let number = alias.strip_prefix('i')?.parse().ok()?;
+            let links = links?;
+            let links = IssueRelations {
+                parent: same_repo_parent(repo, links.parent),
+                blocked_by: same_repo_blockers(repo, links.blocked_by),
+            };
+            (links != IssueRelations::default()).then_some((number, links))
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GqlGraphPage {
+    data: GqlGraphData,
+}
+
+#[derive(Deserialize)]
+struct GqlGraphData {
+    repository: Option<GqlGraphRepository>,
+}
+
+#[derive(Deserialize)]
+struct GqlGraphRepository {
+    issues: GqlNodes<GqlGraphIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlGraphIssue {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    author: Option<GhUser>,
+    assignees: Option<GqlNodes<GhUser>>,
+    labels: Option<GqlNodes<GhLabel>>,
+    milestone: Option<GhMilestoneRef>,
+    parent: Option<GqlIssueRef>,
+    blocked_by: Option<GqlNodes<GqlIssueRef>>,
+    closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlIssueRef {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    repository: GqlRepoName,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlRepoName {
+    name_with_owner: String,
+}
+
+impl GqlIssueRef {
+    fn key(&self, fallback: &RepoSlug) -> IssueKey {
+        let repo = self
+            .repository
+            .name_with_owner
+            .parse()
+            .unwrap_or_else(|_| fallback.clone());
+        IssueKey::new(repo, self.number)
+    }
+
+    fn stub(self, fallback: &RepoSlug) -> GraphIssue {
+        GraphIssue::stub(self.key(fallback), self.title, state(&self.state), self.url)
+    }
+}
+
+/// Output of `gh api graphql --paginate --slurp` with
+/// [`issue_graph_query`](crate::args::issue_graph_query): every issue, and a stub of each
+/// parent and blocker (which may be closed, or in another repository). `NotFound` when the
+/// repository does not exist.
+pub fn parse_issue_graph(repo: &RepoSlug, json: &str) -> Result<Vec<GraphIssue>, PortError> {
+    let pages: Vec<GqlGraphPage> = decode(json)?;
+    let mut out = Vec::new();
+    for page in pages {
+        let Some(repository) = page.data.repository else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "repository not found",
+            ));
+        };
+        for issue in repository.issues.nodes.into_iter().flatten() {
+            let parent = issue.parent.map(|p| p.stub(repo));
+            let blockers: Vec<GraphIssue> = nodes(issue.blocked_by).map(|b| b.stub(repo)).collect();
+            out.push(GraphIssue {
+                key: IssueKey::new(repo.clone(), issue.number),
+                title: issue.title,
+                state: state(&issue.state),
+                url: issue.url,
+                author: login(issue.author),
+                assignees: nodes(issue.assignees).map(|u| u.login).collect(),
+                labels: nodes(issue.labels).map(|l| l.name).collect(),
+                milestone: issue.milestone.map(|m| m.title),
+                board_status: None,
+                parent: parent.as_ref().map(|p| p.key.clone()),
+                blocked_by: blockers.iter().map(|b| b.key.clone()).collect(),
+                closing_prs: nodes(issue.closed_by_pull_requests_references)
+                    .map(linked_pr)
+                    .collect(),
+                stub: false,
+            });
+            out.extend(parent);
+            out.extend(blockers);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1764,6 +1969,8 @@ struct GqlContentCommon {
     #[serde(default)]
     parent: Option<GqlParent>,
     #[serde(default)]
+    blocked_by: Option<GqlNodes<GqlLinkedIssue>>,
+    #[serde(default)]
     closed_by_pull_requests_references: Option<GqlNodes<GqlPr>>,
 }
 
@@ -1829,11 +2036,16 @@ fn entry(item: GqlItem) -> Option<ProjectEntry> {
         GqlContent::DraftIssue(c) => (ContentKind::Draft, c),
         GqlContent::Other => return None,
     };
+    let repo = c
+        .repository
+        .and_then(|r| r.name_with_owner.parse::<RepoSlug>().ok());
+    let blocked_by = repo
+        .as_ref()
+        .map(|r| same_repo_blockers(r, c.blocked_by))
+        .unwrap_or_default();
     Some(ProjectEntry {
         kind,
-        repo: c
-            .repository
-            .and_then(|r| r.name_with_owner.parse::<RepoSlug>().ok()),
+        repo,
         number: c.number,
         title: c.title,
         url: c.url,
@@ -1846,6 +2058,7 @@ fn entry(item: GqlItem) -> Option<ProjectEntry> {
         parent: c
             .parent
             .map(|p| format!("{}#{}", p.repository.name_with_owner, p.number)),
+        blocked_by,
         labels: nodes(c.labels).map(|l| l.name).collect(),
         assignees: nodes(c.assignees).map(|u| u.login).collect(),
         author: login(c.author),
@@ -2137,6 +2350,8 @@ pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usi
             url: i.html_url,
             updated_at: i.updated_at,
             board_status: None,
+            parent: None,
+            blocked_by: Vec::new(),
         })
         .collect();
     Ok((issues, count))

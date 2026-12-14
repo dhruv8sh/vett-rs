@@ -22,4 +22,4 @@ mod input_tests;
 #[cfg(test)]
 mod testutil;
 
-pub use runtime::{Options, run};
+pub use runtime::{Embed, Embedded, Options, run};

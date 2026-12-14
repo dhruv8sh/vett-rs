@@ -413,7 +413,10 @@ impl AppState {
             )
             .with_board_prefs(boards)
             .with_settings(settings.clone())
-            .with_costs(costs.clone()),
+            .with_costs(costs.clone())
+            .with_limits(vett_core::services::reviews::AgentLimits(
+                config.agents.limits.clone(),
+            )),
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);

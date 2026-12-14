@@ -2,8 +2,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use vett_api::{
-    ErrorBody, ErrorCode, GhBudgetDto, GhLimitsDto, HealthDto, KeepAwakeDto, ShutdownParams,
-    StatusDto, VERSION,
+    ErrorBody, ErrorCode, GhBudgetDto, GhLimitsDto, HealthDto, KeepAwakeDto, QueuedReviewDto,
+    ShutdownParams, StatusDto, VERSION,
 };
 
 use vett_core::review::ReviewState;
@@ -37,6 +37,19 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         builds_queued: s.builds.queued_count().await?,
         reviews_running: s.reviews.running_count().await,
         reviews_queued: s.reviews.queued_count().await?,
+        review_queue: s
+            .reviews
+            .queue()
+            .await?
+            .into_iter()
+            .map(|q| QueuedReviewDto {
+                id: q.run.id.to_string(),
+                repo: q.run.repo.to_string(),
+                number: q.run.number,
+                priority: q.run.priority.as_str().to_string(),
+                held_by: q.held_by,
+            })
+            .collect(),
         reviews_drafted: s
             .reviews
             .list(&[ReviewState::Drafted], DRAFTED_WINDOW)
