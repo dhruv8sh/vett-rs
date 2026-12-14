@@ -74,6 +74,9 @@ pub fn apply(ctx: &egui::Context) {
     crate::icons::install(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.global_style_mut(|style| {
+        // Selectable labels take the touch: a tap on a card's or a row's text would
+        // select it instead of opening the card.
+        style.interaction.selectable_labels = false;
         let v = &mut style.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = BG;

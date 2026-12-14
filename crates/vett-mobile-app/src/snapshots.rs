@@ -149,3 +149,11 @@ fn pairing_snapshot() {
     h.render().expect("rendered").save(&out).unwrap();
     eprintln!("wrote {}", out.display());
 }
+
+/// A tap on a card's or a row's text opens it: selectable labels would take the touch.
+#[test]
+fn labels_do_not_take_taps() {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx);
+    assert!(!ctx.global_style().interaction.selectable_labels);
+}
