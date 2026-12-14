@@ -3,9 +3,12 @@
 //! On Android, `android_main` is the `NativeActivity` entry point. Elsewhere
 //! `vett-mobile-preview` runs the same UI in a phone-sized window.
 
+#[cfg(target_os = "android")]
+mod android_service;
 mod backend;
 mod demo;
 mod icons;
+mod notifier;
 mod paired;
 mod pairing;
 mod theme;

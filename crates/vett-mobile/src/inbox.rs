@@ -117,8 +117,40 @@ pub fn notification(e: &EventDto) -> Option<PhoneNotification> {
     })
 }
 
+/// `kind:id` for what a notification opens, as Android passes it back on a tap.
+#[must_use]
+pub fn encode_open(screen: &Screen) -> Option<String> {
+    let (kind, id) = match screen {
+        Screen::Review { id } => ("review", id),
+        Screen::Build { id } => ("build", id),
+        Screen::SessionLog { id } => ("session", id),
+        Screen::Task { id } => ("task", id),
+        _ => return None,
+    };
+    Some(format!("{kind}:{id}"))
+}
+
+/// The screen [`encode_open`] wrote.
+#[must_use]
+pub fn decode_open(text: &str) -> Option<Screen> {
+    let (kind, id) = text.trim().split_once(':')?;
+    let id = id.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    Some(match kind {
+        "review" => Screen::Review { id },
+        "build" => Screen::Build { id },
+        "session" => Screen::SessionLog { id },
+        "task" => Screen::Task { id },
+        _ => return None,
+    })
+}
+
 fn unix_secs(at: &str) -> Option<i64> {
-    at.parse::<jiff::Timestamp>().ok().map(jiff::Timestamp::as_second)
+    at.parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 #[cfg(test)]
@@ -168,6 +200,20 @@ mod tests {
             notification(&event(4, "build.failed", 0, json!({"id": "b1"}))),
             None
         );
+    }
+
+    #[test]
+    fn what_a_notification_opens_survives_the_trip_through_android() {
+        for s in [
+            Screen::Review { id: "r1".into() },
+            Screen::Build { id: "b:2".into() },
+            Screen::SessionLog { id: "s3".into() },
+            Screen::Task { id: "t4".into() },
+        ] {
+            assert_eq!(decode_open(&encode_open(&s).unwrap()), Some(s));
+        }
+        assert_eq!(decode_open("pr:1"), None);
+        assert_eq!(decode_open("review:"), None);
     }
 
     #[test]

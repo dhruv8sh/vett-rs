@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- No Java code: android.app.NativeActivity loads libvett_mobile_app.so. -->
+<!-- VettActivity (a NativeActivity) loads libvett_mobile_app.so; VettService keeps the
+     computer's event stream open for notifications while the app is closed. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.vett.mobile"
     android:versionCode="1"
@@ -7,17 +8,24 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <!-- Reaching the daemon over the local network (plan: remote listener). -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="vett" android:hasCode="false" android:extractNativeLibs="true">
-        <activity android:name="android.app.NativeActivity"
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:label="vett" android:hasCode="true" android:extractNativeLibs="true">
+        <activity android:name="dev.vett.mobile.VettActivity"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize"
+            android:launchMode="singleTop">
             <meta-data android:name="android.app.lib_name" android:value="vett_mobile_app" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name="dev.vett.mobile.VettService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

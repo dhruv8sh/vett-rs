@@ -44,8 +44,15 @@ unsigned=$out/vett-mobile-$profile.unsigned.apk
 aligned=$out/vett-mobile-$profile.aligned.apk
 apk=$out/vett-mobile-$profile.apk
 "$build_tools/aapt2" link -o "$unsigned" --manifest "$here/AndroidManifest.xml" -I "$platform/android.jar"
+# The Java glue (the activity that starts the notification service, and the service).
+classes=$stage/classes
+mkdir -p "$classes"
+javac -source 8 -target 8 -nowarn -Xlint:-options -cp "$platform/android.jar" -d "$classes" \
+    $(find "$here/java" -name '*.java')
+"$build_tools/d8" --min-api 26 --lib "$platform/android.jar" --output "$stage" \
+    $(find "$classes" -name '*.class')
 # Compressed: the manifest lets Android extract the library at install.
-(cd "$stage" && zip -q -9 -r "$unsigned" lib)
+(cd "$stage" && zip -q -9 -r "$unsigned" lib classes.dex)
 "$build_tools/zipalign" -f -p 4 "$unsigned" "$aligned"
 
 key=$out/debug.keystore

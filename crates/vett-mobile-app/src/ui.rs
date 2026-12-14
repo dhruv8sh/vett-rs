@@ -227,6 +227,7 @@ impl eframe::App for MobileApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut msgs = self.backend.poll();
+        self.tapped_notification(&ctx, &mut msgs);
         let sheet_before = self.sheet;
         if self.pair.is_some() {
             return self.pairing_screen(ui, &ctx);
@@ -505,7 +506,27 @@ impl MobileApp {
         });
     }
 
+    /// A notification tapped while the app was closed or in the background: open what it
+    /// is about. Checked about once a second.
+    fn tapped_notification(&self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        let Some(dir) = &self.store else { return };
+        let now = ctx.input(|i| i.time);
+        let id = egui::Id::unique("vett-open-check");
+        let last: f64 = ctx
+            .data_mut(|d| d.get_temp(id))
+            .unwrap_or(f64::NEG_INFINITY);
+        if now - last < 1.0 {
+            return;
+        }
+        ctx.data_mut(|d| d.insert_temp(id, now));
+        if let Some(screen) = crate::notifier::take_open(dir) {
+            msgs.push(Msg::Open(screen));
+        }
+    }
+
     fn more_sheet(&mut self, ctx: &egui::Context, msgs: &mut Vec<Msg>) {
+        let toggled = std::cell::Cell::new(false);
+        let background_off = self.store.as_deref().map(crate::notifier::is_off);
         let picked = sheet(ctx, "more", |ui| {
             let mut picked = None;
             for view in SECONDARY {
@@ -524,8 +545,32 @@ impl MobileApp {
             {
                 picked = Some(None);
             }
+            if let Some(off) = background_off {
+                let label = if off {
+                    "Notifications in the background: off"
+                } else {
+                    "Notifications in the background: on"
+                };
+                if sheet_row(ui, icons::ph::BELL, label, !off) {
+                    toggled.set(true);
+                }
+            }
             picked
         });
+        if toggled.get()
+            && let (Some(dir), Some(off)) = (&self.store, background_off)
+        {
+            // The service stops on its next check; it starts again with the app.
+            if let Err(e) = crate::notifier::set_off(dir, !off) {
+                msgs.push(Msg::Done(Err(format!("cannot change the setting: {e}"))));
+            } else if off {
+                msgs.push(Msg::Done(Ok(
+                    "Background notifications on; they start with the app".into(),
+                )));
+            } else {
+                msgs.push(Msg::Done(Ok("Background notifications off".into())));
+            }
+        }
         match picked {
             SheetResult::Picked(Some(view)) => {
                 msgs.push(Msg::Show(view));

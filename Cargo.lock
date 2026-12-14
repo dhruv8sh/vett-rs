@@ -6096,6 +6096,8 @@ dependencies = [
  "egui_kittest",
  "epaint",
  "futures",
+ "jiff",
+ "jni",
  "serde",
  "serde_json",
  "tempfile",

@@ -41,6 +41,8 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# The background notification service's native methods.
+jni = "0.22"
 
 # Not `lints.workspace`: Android needs one `#[no_mangle]` entry point, which the
 # workspace's `unsafe_code = "forbid"` cannot allow. Same rules, `deny` instead.
@@ -56,5 +58,6 @@ pedantic = { level = "warn", priority = -1 }
 
 [dev-dependencies]
 axum.workspace = true
+jiff.workspace = true
 tempfile.workspace = true
 egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }
