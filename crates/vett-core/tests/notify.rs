@@ -178,3 +178,30 @@ fn the_first_poll_only_seeds_and_later_ones_report_what_is_new() {
     assert_eq!(new_requests(Some(&seen), &current), vec!["acme/widget#8"]);
     assert_eq!(new_requests(Some(&current), &current), [] as [String; 0]);
 }
+
+#[test]
+fn update_events_notify_under_their_toggle() {
+    let available = notification_for(&event(
+        EventKind::UpdateAvailable,
+        json!({"current": "0.4.0", "latest": "0.4.1", "notes_url": "https://github.com/dhruv8sh/vett-rs/releases/tag/v0.4.1", "auto": "notify"}),
+    ))
+    .unwrap();
+    assert_eq!(available.title, "vett: version 0.4.1 is available");
+    assert_eq!(
+        available.body,
+        "vett 0.4.0 is running; update with `vett update`"
+    );
+    assert_eq!(
+        available.action_url.as_deref(),
+        Some("https://github.com/dhruv8sh/vett-rs/releases/tag/v0.4.1")
+    );
+    let updated = notification_for(&event(
+        EventKind::Updated,
+        json!({"from": "0.4.0", "to": "0.4.1", "rolled_back": false}),
+    ))
+    .unwrap();
+    assert_eq!(updated.title, "vett: updated to 0.4.1");
+    for kind in [EventKind::UpdateAvailable, EventKind::Updated] {
+        assert_eq!(notify::toggles(kind), ["notifications.update"]);
+    }
+}

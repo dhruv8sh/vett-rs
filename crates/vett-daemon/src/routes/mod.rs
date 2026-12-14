@@ -43,6 +43,8 @@ pub fn app(state: AppState) -> Router {
             put(reviews::set_guide).delete(reviews::forget_guide),
         )
         .route(routes::NOTIFY_TEST, post(system::notify_test))
+        .route(routes::UPDATE_CHECK, post(system::update_check))
+        .route(routes::UPDATE_INSTALLED, post(system::update_installed))
         .route(routes::COSTS, get(costs::report))
         .route(routes::COSTS_SUMMARY, get(costs::summary))
         .route(routes::SETTINGS, get(settings::list))

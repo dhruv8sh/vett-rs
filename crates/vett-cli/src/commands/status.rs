@@ -15,6 +15,9 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
             output::fmt_uptime(status.uptime_secs)
         );
         out!("version   {}", status.version);
+        if let Some(line) = update_line(&status) {
+            out!("update    {line}");
+        }
         out!("projects  {}", status.projects);
         out!("socket    {}", status.socket);
         out!(
@@ -60,6 +63,21 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
         }
     }
     Ok(())
+}
+
+/// The update hint: a newer release, or a restart waiting on the updated binary.
+fn update_line(status: &StatusDto) -> Option<String> {
+    if status.restart_pending {
+        return Some(
+            "vett was updated; the daemon restarts on it once no work is running".to_string(),
+        );
+    }
+    status.update.as_ref().map(|u| {
+        format!(
+            "vett {} is available — `vett update` ({})",
+            u.latest, u.notes_url
+        )
+    })
 }
 
 /// Most queued reviews `vett status` lists one by one.
@@ -131,9 +149,35 @@ fn rerun_hints(r: &RecoveredDto) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use vett_api::RecoveredDto;
+    use vett_api::{RecoveredDto, StatusDto};
 
-    use super::{recovered_line, rerun_hints};
+    use super::{recovered_line, rerun_hints, update_line};
+
+    fn status() -> StatusDto {
+        serde_json::from_value(serde_json::json!({
+            "version": "0.4.0", "pid": 1, "started_at": "", "uptime_secs": 0,
+            "projects": 0, "socket": ""
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn status_hints_a_new_release_then_a_pending_restart() {
+        let mut s = status();
+        assert_eq!(update_line(&s), None);
+        s.update = Some(Box::new(vett_api::UpdateDto {
+            current: "0.4.0".into(),
+            latest: "0.4.1".into(),
+            tag: "v0.4.1".into(),
+            notes_url: "https://github.com/dhruv8sh/vett-rs/releases/tag/v0.4.1".into(),
+        }));
+        assert_eq!(
+            update_line(&s).unwrap(),
+            "vett 0.4.1 is available — `vett update` (https://github.com/dhruv8sh/vett-rs/releases/tag/v0.4.1)"
+        );
+        s.restart_pending = true;
+        assert!(update_line(&s).unwrap().contains("restarts on it once"));
+    }
 
     #[test]
     fn cancelled_builds_are_offered_a_rerun() {

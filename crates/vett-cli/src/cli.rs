@@ -109,6 +109,9 @@ pub enum Command {
         #[command(subcommand)]
         command: NotifyCommand,
     },
+    /// Update vett to the newest release (or `--to` a tag), or `--rollback` to the previous one
+    #[command(after_help = crate::commands::update::UPDATE_HELP)]
+    Update(UpdateArgs),
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
@@ -220,6 +223,26 @@ pub enum GhCommand {
 pub enum NotifyCommand {
     /// Send one test notification through the daemon (whatever the settings say)
     Test,
+}
+
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
+pub struct UpdateArgs {
+    /// Only report whether a newer release is out, and how this vett would be updated
+    #[arg(long, conflicts_with_all = ["rollback", "yes", "to"])]
+    pub check: bool,
+    /// Update without showing the release notes and asking first
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Update to this release tag (e.g. `v0.4.1`), also an older one
+    #[arg(long, value_name = "TAG", conflicts_with = "rollback")]
+    pub to: Option<String>,
+    /// Restore the version the last update replaced
+    #[arg(long)]
+    pub rollback: bool,
+    /// Started by the daemon under `updates.auto = install`: never asks, never downgrades
+    #[arg(long, hide = true)]
+    pub auto: bool,
 }
 
 #[derive(Debug, Args)]

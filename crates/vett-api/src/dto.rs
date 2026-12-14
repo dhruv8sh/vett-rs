@@ -18,6 +18,55 @@ pub struct NotifyTestDto {
     pub enabled: bool,
 }
 
+/// A vett release newer than the running daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDto {
+    /// The running version, e.g. `0.4.0`.
+    pub current: String,
+    /// The newest release, e.g. `0.4.1`.
+    pub latest: String,
+    /// Its tag, e.g. `v0.4.1`.
+    pub tag: String,
+    pub notes_url: String,
+}
+
+/// Answer of `POST /v1/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckDto {
+    /// The daemon's version.
+    pub current: String,
+    /// The newest newer release; `None` when vett is up to date.
+    pub available: Option<UpdateDto>,
+    /// `updates.auto`.
+    pub auto: String,
+    /// `updates.check`.
+    pub checks: bool,
+}
+
+/// Body of `POST /v1/update/installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstalledReq {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub rolled_back: bool,
+}
+
+/// Answer of `POST /v1/update/installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstalledDto {
+    /// The daemon restarts now (`false`: once the work in `waiting_for` ended).
+    pub restarting_now: bool,
+    /// What it waits for, e.g. `1 build running`; empty when restarting now.
+    #[serde(default)]
+    pub waiting_for: String,
+    /// The installed vett is older than the daemon (a downgrade or rollback): it may not be
+    /// able to open the daemon's database, so the daemon keeps running until restarted by
+    /// hand (`vett daemon restart`, which checks first from vett 0.4.0 on).
+    #[serde(default)]
+    pub manual: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusDto {
     pub version: String,
@@ -52,6 +101,12 @@ pub struct StatusDto {
     /// The GitHub API budgets; `None` when they could not be read.
     #[serde(default)]
     pub github: Option<GhLimitsDto>,
+    /// A newer vett release, found by the last check (boxed: rarely there).
+    #[serde(default)]
+    pub update: Option<Box<UpdateDto>>,
+    /// The binary was updated; the daemon restarts on it once idle.
+    #[serde(default)]
+    pub restart_pending: bool,
 }
 
 /// One GitHub API budget (`GET /rate_limit`).

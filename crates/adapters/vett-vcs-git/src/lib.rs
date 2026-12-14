@@ -1,6 +1,9 @@
 //! `Vcs` implemented by shelling out to the git CLI.
 
 pub mod parse;
+mod releases;
+
+pub use releases::{GitReleases, parse_ls_remote_tags};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

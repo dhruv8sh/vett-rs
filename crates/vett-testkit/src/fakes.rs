@@ -3306,6 +3306,42 @@ impl vett_core::ports::Notifier for FakeNotifier {
     }
 }
 
+/// Release tags from memory. Fails while `fail` is set.
+#[derive(Default)]
+pub struct FakeReleases {
+    tags: Mutex<Vec<String>>,
+    pub fail: std::sync::atomic::AtomicBool,
+    calls: AtomicU64,
+}
+
+impl FakeReleases {
+    pub fn with_tags(tags: &[&str]) -> Self {
+        let r = Self::default();
+        r.set(tags);
+        r
+    }
+
+    pub fn set(&self, tags: &[&str]) {
+        *self.tags.lock().unwrap() = tags.iter().map(ToString::to_string).collect();
+    }
+
+    /// How many times the tags were read.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl vett_core::ports::ReleaseSource for FakeReleases {
+    async fn release_tags(&self) -> Result<Vec<String>, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "offline"));
+        }
+        Ok(self.tags.lock().unwrap().clone())
+    }
+}
+
 #[cfg(test)]
 mod project_view_tests {
     use super::*;

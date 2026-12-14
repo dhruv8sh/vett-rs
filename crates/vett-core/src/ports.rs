@@ -782,6 +782,13 @@ pub trait Notifier: Send + Sync {
     fn notify(&self, notification: &crate::notify::Notification) -> Result<(), PortError>;
 }
 
+/// Where vett's release tags come from (`vX.Y.Z`), read without a checkout.
+#[async_trait]
+pub trait ReleaseSource: Send + Sync {
+    /// Every tag name of the release repository, e.g. `v0.4.1`.
+    async fn release_tags(&self) -> Result<Vec<String>, PortError>;
+}
+
 /// Small named values the daemon keeps across restarts (e.g. the review requests it has
 /// already notified about).
 #[async_trait]

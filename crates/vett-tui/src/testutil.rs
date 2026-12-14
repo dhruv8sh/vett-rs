@@ -183,6 +183,8 @@ pub fn status() -> StatusDto {
         remotes: Vec::new(),
         recovered: vett_api::RecoveredDto::default(),
         github: None,
+        update: None,
+        restart_pending: false,
     }
 }
 

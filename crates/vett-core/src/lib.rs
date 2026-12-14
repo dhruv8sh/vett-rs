@@ -25,6 +25,7 @@ pub mod selection;
 pub mod services;
 pub mod settings;
 pub mod task;
+pub mod update;
 pub mod vcs;
 
 pub use jiff::Timestamp;
