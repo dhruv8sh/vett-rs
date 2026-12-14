@@ -646,6 +646,8 @@ impl Dashboard {
                     },
                 });
                 if ok {
+                    // A launched agent shows up in its task's sessions: go back there.
+                    self.stack.pop_if(|s| matches!(s, Screen::Launch { .. }));
                     self.update(Msg::Refresh)
                 } else {
                     Vec::new()

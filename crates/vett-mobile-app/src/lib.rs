@@ -162,6 +162,10 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     if let Err(e) = run_with(options, source, Some(insets)) {
         eprintln!("vett: {e}");
     }
+    // The activity is gone. Android may keep this process cached and give it the next
+    // activity, but winit's event loop cannot start twice in one process: end it, so the
+    // next launch starts a fresh one.
+    std::process::exit(0);
 }
 
 #[cfg(test)]

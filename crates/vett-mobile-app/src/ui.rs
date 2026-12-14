@@ -138,10 +138,10 @@ impl MobileApp {
                 egui::Frame::new()
                     .fill(theme::BG)
                     .inner_margin(egui::Margin {
-                        left: 20 + bars.left,
-                        right: 20 + bars.right,
-                        top: 16 + bars.top,
-                        bottom: 16 + bars.bottom,
+                        left: 20i8.saturating_add(bars.left),
+                        right: 20i8.saturating_add(bars.right),
+                        top: 16i8.saturating_add(bars.top),
+                        bottom: 16i8.saturating_add(bars.bottom),
                     }),
             )
             .show(ui, |ui| {
@@ -246,9 +246,9 @@ impl eframe::App for MobileApp {
         ctx.data_mut(|d| d.insert_temp(bars_id(), bars));
         egui::Panel::top("top")
             .frame(theme::bar_frame().inner_margin(egui::Margin {
-                left: 16 + bars.left,
-                right: 16 + bars.right,
-                top: 10 + bars.top,
+                left: 16i8.saturating_add(bars.left),
+                right: 16i8.saturating_add(bars.right),
+                top: 10i8.saturating_add(bars.top),
                 bottom: 10,
             }))
             .show(ui, |ui| {
@@ -276,10 +276,10 @@ impl eframe::App for MobileApp {
                         .fill(theme::RAIL)
                         .stroke(egui::Stroke::new(1.0, theme::STROKE))
                         .inner_margin(egui::Margin {
-                            left: 6 + bars.left,
-                            right: 6 + bars.right,
+                            left: 6i8.saturating_add(bars.left),
+                            right: 6i8.saturating_add(bars.right),
                             top: 6,
-                            bottom: 6 + bars.bottom,
+                            bottom: 6i8.saturating_add(bars.bottom),
                         }),
                 )
                 .show(ui, |ui| self.bottom_nav(ui, &mut msgs));
@@ -289,11 +289,11 @@ impl eframe::App for MobileApp {
                 egui::Frame::new()
                     .fill(theme::BG)
                     .inner_margin(egui::Margin {
-                        left: 14 + bars.left,
-                        right: 14 + bars.right,
+                        left: 14i8.saturating_add(bars.left),
+                        right: 14i8.saturating_add(bars.right),
                         top: 6,
                         // On detail screens nothing else sits above the gesture bar.
-                        bottom: 6 + if detail { bars.bottom } else { 0 },
+                        bottom: 6i8.saturating_add(if detail { bars.bottom } else { 0 }),
                     }),
             )
             .show(ui, |ui| {
@@ -816,13 +816,13 @@ fn sheet<T>(
                     left: 20,
                     right: 20,
                     top: 10,
-                    bottom: 24 + bars(ctx).bottom,
+                    bottom: 24i8.saturating_add(bars(ctx).bottom),
                 })
                 .show(ui, |ui| {
                     ui.set_width(screen.width() - 40.0);
                     let b = bars(ctx);
-                    if b.left + b.right > 0 {
-                        ui.set_width(screen.width() - 40.0 - f32::from(b.left + b.right));
+                    if b.left > 0 || b.right > 0 {
+                        ui.set_width(screen.width() - 40.0 - f32::from(b.left) - f32::from(b.right));
                     }
                     ui.vertical_centered(|ui| {
                         let (r, _) =
