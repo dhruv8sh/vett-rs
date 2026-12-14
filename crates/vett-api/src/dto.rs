@@ -838,6 +838,11 @@ pub struct CreateTaskReq {
     /// seeds the worktree branch while keeping `base` (or the default branch) for PRs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    /// An open pull request (of the project's repository) to work on: the task's branch is
+    /// its head branch, so pushing it updates the pull request, and the task follows it. An
+    /// empty `name` then means its title. Not with `base` or `pr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_pr: Option<u64>,
 }
 
 /// An issue a task is started from.

@@ -449,7 +449,7 @@ pub enum BranchCommand {
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
     /// Create a task: a branch `vett/<slug>` and a worktree for it
-    New(TaskNewArgs),
+    New(Box<TaskNewArgs>),
     /// List tasks, most urgent first, then most recently updated
     List {
         /// Only this project (name, id, root or owner/name); repeatable
@@ -502,7 +502,7 @@ pub enum TaskCommand {
     },
     /// Open an interactive Claude Code session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
-    Launch(TaskLaunchArgs),
+    Launch(Box<TaskLaunchArgs>),
     /// Remove the worktrees abandoned (and, with --done, done) tasks left behind (branches are kept)
     Prune {
         /// Only this project (name or id)
@@ -551,13 +551,19 @@ pub enum TaskCommand {
 
 #[derive(Debug, Args)]
 pub struct TaskNewArgs {
-    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title)
-    #[arg(required_unless_present = "from_issue")]
+    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title;
+    /// with --pr: the pull request's)
+    #[arg(required_unless_present_any = ["from_issue", "pr"])]
     pub name: Option<String>,
     /// The issue of the project's repository the task is for, `N` or `#N`: the pull request
     /// closes it, and its sessions start with its title, labels, body and comments
     #[arg(long, value_name = "N")]
     pub from_issue: Option<String>,
+    /// Work on open pull request N (of the project's repository) on its own branch: the
+    /// worktree checks out the pull request's head branch, `git push` there updates the pull
+    /// request, and the task follows it. Its base is the pull request's
+    #[arg(long, value_name = "N", conflicts_with_all = ["base", "issue", "from_issue"])]
+    pub pr: Option<String>,
     /// Project name or id (default: the project containing the current directory)
     #[arg(long)]
     pub project: Option<String>,
@@ -1684,6 +1690,26 @@ mod link_tests {
             panic!("not pr merge");
         };
         assert!(a.dry_run && a.stack && a.force);
+    }
+
+    #[test]
+    fn task_new_pr_needs_no_name_and_no_base() {
+        let Command::Task {
+            command: super::TaskCommand::New(a),
+        } = parse(&["vett", "task", "new", "--pr", "21"])
+        else {
+            panic!("not task new");
+        };
+        assert_eq!(a.pr.as_deref(), Some("21"));
+        assert_eq!(a.name, None);
+        assert!(
+            Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--base", "main"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["vett", "task", "new"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--from-issue", "42"])
+                .is_err()
+        );
     }
 }
 

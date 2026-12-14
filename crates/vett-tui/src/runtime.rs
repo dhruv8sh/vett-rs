@@ -623,6 +623,7 @@ async fn create_task(client: &Client, effect: Effect) -> Msg {
         priority: Some(priority),
         issue,
         pr,
+        adopt_pr: None,
     };
     let untrusted = req.pr.is_some();
     match client.post::<_, TaskDto>(routes::TASKS, &req).await {
