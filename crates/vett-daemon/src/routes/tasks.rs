@@ -60,6 +60,7 @@ pub async fn create(
             priority,
             issue: req.issue,
             pr: req.pr,
+            adopt_pr: req.adopt_pr,
         })
         .await?;
     Ok(Json(convert::task(&task, Some(&project))))

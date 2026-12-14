@@ -18,16 +18,19 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::AppState;
 
-/// The agent writer, recording what each call costs against `project` and `reference`.
+/// The writer of the profile's agent, recording what each call costs against `project`
+/// and `reference`.
 fn metered(
     s: &AppState,
+    profile: &AgentProfile,
     project: vett_core::ids::ProjectId,
     reference: String,
 ) -> impl FnOnce() -> vett_core::services::authoring::WriterResult + use<> {
     let agent = s.agent.clone();
     let costs = s.costs.clone();
+    let name = profile.agent.clone();
     move || {
-        let inner = agent.writer()?;
+        let inner = agent.writer_for(&name)?;
         let writer: std::sync::Arc<dyn vett_core::ports::DraftWriter> =
             std::sync::Arc::new(vett_core::services::costs::MeteredWriter {
                 inner,
@@ -74,7 +77,7 @@ pub async fn pr_draft(
     if req.title.is_none() || req.body.is_none() {
         s.costs.gate(Some(task.project), req.force_over_cap).await?;
     }
-    let writer = metered(&s, task.project, format!("pr:{}", task.slug));
+    let writer = metered(&s, &profile, task.project, format!("pr:{}", task.slug));
     let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
@@ -196,7 +199,7 @@ pub async fn issue_draft(
     }
     let repo = project.require_repo()?.clone();
     let reference = source.clone().unwrap_or_else(|| format!("issue:{repo}"));
-    let writer = metered(&s, project.id, reference);
+    let writer = metered(&s, &profile, project.id, reference);
     let _busy = s.keep_awake.helper_call();
     let plan = s
         .authoring
@@ -249,6 +252,7 @@ pub async fn release_notes(
     s.costs.gate(Some(project.id), req.force_over_cap).await?;
     let writer = metered(
         &s,
+        &profile,
         project.id,
         format!("release-notes:{repo}:{}", brief.milestone),
     )()?;
@@ -295,6 +299,9 @@ pub async fn create_issue(
             },
         )
         .await?;
+    if let Some(repo) = &project.repo {
+        s.forge_query.invalidate_graph(repo);
+    }
     let open = s
         .settings
         .flag(Some(project.id), "open_in_browser.on_create_issue")

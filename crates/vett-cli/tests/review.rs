@@ -1818,3 +1818,26 @@ fn list_filters_by_project() {
         "{doc}"
     );
 }
+
+#[test]
+fn checkout_creates_a_review_task_at_the_pr_head_once() {
+    let f = fixture();
+    let (code, task) = f.json(&["review", "checkout", "7"]);
+    assert_eq!(code, 0, "{task}");
+    assert_eq!(task["slug"], "review-7");
+    assert_eq!(task["kind"], "review");
+    assert_eq!(task["pr_number"], 7);
+    assert_eq!(task["branch"], "vett/review-7");
+
+    let again = f
+        .vett()
+        .args(["review", "checkout", "acme/widget#7"])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        stderr.contains("vett task abandon review-7 --remove-worktree"),
+        "{stderr}"
+    );
+}

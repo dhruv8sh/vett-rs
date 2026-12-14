@@ -233,6 +233,38 @@ async fn view_items_passes_filter_sorts_and_maps() {
 }
 
 #[tokio::test]
+async fn view_items_carry_a_same_repository_parent_and_blockers() {
+    let w = world().await;
+    let mut one = issue(1, &[]);
+    one.parent = Some("acme/widget#5".into());
+    one.blocked_by = vec![8];
+    let mut two = issue(2, &[]);
+    two.parent = Some("acme/other#5".into());
+    w.forge
+        .set_snapshot("acme/widget", snapshot(vec![one, two]));
+    w.forge.add_views(
+        "acme/widget",
+        7,
+        vec![view(1, "All", ViewLayout::Table, None)],
+    );
+    let got = w
+        .service
+        .view_items(&slug("acme/widget"), 7, 1, false)
+        .await
+        .unwrap();
+    let row = |n: u64| got.items.iter().find(|i| i.number == n).unwrap();
+    assert_eq!(
+        (row(1).parent, row(1).blocked_by.clone()),
+        (Some(5), vec![8])
+    );
+    assert_eq!(
+        row(2).parent,
+        None,
+        "a parent in another repository is not editable here"
+    );
+}
+
+#[tokio::test]
 async fn github_syntax_is_passed_through_and_blank_filter_is_none() {
     let w = world().await;
     w.forge

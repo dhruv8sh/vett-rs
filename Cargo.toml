@@ -2,6 +2,27 @@
 resolver = "3"
 members = [
   "crates/adapters/vett-agent-claude",
+  "crates/adapters/vett-agent-codex",
+  "crates/adapters/vett-build",
+  "crates/adapters/vett-forge-gh",
+  "crates/adapters/vett-store-sqlite",
+  "crates/adapters/vett-system",
+  "crates/adapters/vett-vcs-git",
+  "crates/vett-api",
+  "crates/vett-cli",
+  "crates/vett-client",
+  "crates/vett-core",
+  "crates/vett-daemon",
+  "crates/vett-launch",
+  "crates/vett-paths",
+  "crates/vett-proc",
+  "crates/vett-testkit",
+  "crates/vett-tui",
+  "crates/vett-gui",
+]
+# vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
+default-members = [
+  "crates/adapters/vett-agent-claude",
   "crates/adapters/vett-build",
   "crates/adapters/vett-forge-gh",
   "crates/adapters/vett-store-sqlite",
@@ -30,6 +51,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 vett-agent-claude = { version = "0.4.0", path = "crates/adapters/vett-agent-claude" }
+vett-agent-codex = { version = "0.4.0", path = "crates/adapters/vett-agent-codex" }
 vett-api = { version = "0.4.0", path = "crates/vett-api" }
 vett-build = { version = "0.4.0", path = "crates/adapters/vett-build" }
 vett-client = { version = "0.4.0", path = "crates/vett-client" }

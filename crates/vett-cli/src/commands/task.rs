@@ -83,7 +83,7 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> CmdResult {
         TaskCommand::New(args) if args.launch_opts.selection.dry_run_selection => {
             new_dry_run(ctx, &args).await?;
         }
-        TaskCommand::New(args) => new(ctx, args).await?,
+        TaskCommand::New(args) => new(ctx, *args).await?,
         TaskCommand::List { project, sort } => list(ctx, &project, sort).await?,
         TaskCommand::Priority {
             task,
@@ -401,6 +401,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         ));
     }
     let from_issue = args.from_issue.as_deref().map(own_issue).transpose()?;
+    let adopt_pr = args.pr.as_deref().map(pr_number).transpose()?;
     let here = match args.project {
         Some(_) => None,
         None => Some(cwd()?.display().to_string()),
@@ -436,6 +437,7 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         priority: Some(args.priority.as_str().to_string()),
         issue: from_issue.map(|i| i.number),
         pr: None,
+        adopt_pr,
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await?;
     let launched = if args.launch {
@@ -468,16 +470,37 @@ async fn new(ctx: &Ctx, mut args: TaskNewArgs) -> CmdResult {
         }
         output::print_json(&doc);
     } else if !args.launch {
-        out!(
-            "Created task {} in {} on branch {} (from {})",
-            task.slug,
-            task.project,
-            task.branch,
-            task.base
-        );
-        out!("  worktree: {}", task.worktree);
+        print_created(&task, adopt_pr);
     }
     Ok(())
+}
+
+fn print_created(task: &TaskDto, adopt_pr: Option<u64>) {
+    out!(
+        "Created task {} in {} on branch {} (from {})",
+        task.slug,
+        task.project,
+        task.branch,
+        task.base
+    );
+    out!("  worktree: {}", task.worktree);
+    if let Some(n) = adopt_pr {
+        out!("  pull request: #{n}; `git push` in the worktree updates it");
+    }
+}
+
+/// `--pr`: `N` or `#N`, a pull request of the project's own repository.
+fn pr_number(raw: &str) -> Result<u64, ErrorBody> {
+    raw.trim_start_matches('#')
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::Usage,
+                format!("--pr `{raw}`: use N or #N (a pull request of the project's repository)"),
+            )
+        })
 }
 
 /// `--from-issue`: `N` or `#N`, an issue of the project's own repository.

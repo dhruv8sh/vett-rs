@@ -878,6 +878,7 @@ async fn a_task_created_from_a_pr_keeps_branch_base_for_plan_pr_and_create_pr() 
             priority: vett_core::task::TaskPriority::Normal,
             issue: None,
             pr: Some(7),
+            adopt_pr: None,
         })
         .await
         .unwrap();

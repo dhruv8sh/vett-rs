@@ -213,6 +213,7 @@ pub async fn set_milestone(
             req.milestone,
         )
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -224,6 +225,7 @@ pub async fn set_pr_draft(
 ) -> Result<Json<ItemUpdateDto>, ApiError> {
     let repo = RepoSlug::new(owner, name);
     let update = s.forge_meta.set_pr_draft(&repo, number, req.draft).await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -251,24 +253,69 @@ pub async fn merge_pr(
             vett_core::services::pr_merge::MergeOpts {
                 method,
                 force: req.force,
+                dry_run: req.dry_run,
+                stack: req.stack,
             },
         )
         .await?;
-    let project = match &report.task {
-        Some(t) => s.projects.find(&t.project.to_string()).await.ok(),
-        None => None,
-    };
+    let mut tasks_dto = Vec::new();
+    for m in &report.merged {
+        let dto = match &m.task {
+            Some(t) => {
+                let project = s.projects.find(&t.project.to_string()).await.ok();
+                Some(convert::task(t, project.as_ref()))
+            }
+            None => None,
+        };
+        tasks_dto.push(dto);
+    }
+    let mut stack: Vec<vett_api::StackMergeDto> = report
+        .merged
+        .iter()
+        .zip(tasks_dto)
+        .map(|(m, task)| vett_api::StackMergeDto {
+            number: m.number,
+            method: m.method.map(|x| x.as_str().to_string()),
+            head_ref: m.head_ref.clone(),
+            retargeted: m.retargeted.clone(),
+            task,
+            settled: m.settled,
+        })
+        .collect();
+    let target = stack.pop_if(|m| m.number == report.number);
     Ok(Json(vett_api::MergedPrDto {
         repo: report.repo.to_string(),
         number: report.number,
-        method: report.method.map(|m| m.as_str().to_string()),
-        already_merged: report.method.is_none(),
-        head_ref: report.head_ref,
-        task: report
-            .task
-            .as_ref()
-            .map(|t| convert::task(t, project.as_ref())),
-        settled: report.settled,
+        method: target.as_ref().and_then(|t| t.method.clone()),
+        already_merged: target.as_ref().is_some_and(|t| t.method.is_none()),
+        head_ref: report.head_ref.clone(),
+        settled: target.as_ref().is_some_and(|t| t.settled),
+        retargeted: target.as_ref().and_then(|t| t.retargeted.clone()),
+        task: target.and_then(|t| t.task),
+        checks: report
+            .checks
+            .iter()
+            .map(|c| vett_api::MergeCheckDto {
+                pr: c.pr,
+                name: c.name.clone(),
+                status: c.status.as_str().to_string(),
+                detail: c.detail.clone(),
+                url: c.url.clone(),
+            })
+            .collect(),
+        stack,
+        unblocked: report
+            .unblocked
+            .iter()
+            .map(|i| vett_api::UnblockedIssueDto {
+                repo: i.repo.to_string(),
+                number: i.number,
+                title: i.title.clone(),
+                url: i.url.clone(),
+            })
+            .collect(),
+        forced: report.forced,
+        dry_run: report.dry_run,
     }))
 }
 
@@ -287,6 +334,7 @@ pub async fn edit_labels(
         .forge_meta
         .edit_labels(&repo, convert::item_kind_from(req.kind), number, edit)
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -318,6 +366,7 @@ pub async fn set_parent(
 ) -> Result<Json<ItemUpdateDto>, ApiError> {
     let repo = RepoSlug::new(owner, name);
     let update = s.forge_meta.set_parent(&repo, number, req.parent).await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }
 
@@ -332,7 +381,31 @@ pub async fn set_blocked_by(
         .forge_meta
         .set_blocked_by(&repo, number, req.by, req.blocked)
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/assignees`.
+pub async fn add_assignees(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::AddAssigneesReq>,
+) -> Result<Json<ItemUpdateDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let update = s.forge_meta.add_assignees(&repo, number, req.add).await?;
+    s.forge_query.invalidate_graph(&repo);
+    Ok(Json(convert::item_update(update)))
+}
+
+/// `POST /v1/forge/items/{owner}/{name}/{number}/comment`.
+pub async fn comment(
+    State(s): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    ApiJson(req): ApiJson<vett_api::CommentReq>,
+) -> Result<Json<vett_api::CommentDto>, ApiError> {
+    let repo = RepoSlug::new(owner, name);
+    let url = s.forge_meta.comment(&repo, number, &req.body).await?;
+    Ok(Json(vett_api::CommentDto { url }))
 }
 
 /// `POST /v1/forge/items/{owner}/{name}/{number}/status`.
@@ -351,5 +424,6 @@ pub async fn set_status(
             &req.status,
         )
         .await?;
+    s.forge_query.invalidate_graph(&repo);
     Ok(Json(convert::item_update(update)))
 }

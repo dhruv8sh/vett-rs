@@ -257,6 +257,30 @@ fn forge_services(
 }
 
 /// The runner and limits of each configured `[remote.NAME]`.
+/// The build queue, with the configured limits and remote hosts.
+fn build_service(
+    ports: &Ports,
+    paths: &Paths,
+    config: &Config,
+    events: &Arc<EventLog>,
+) -> anyhow::Result<Arc<BuildService>> {
+    let limits = config.builds.limits(ports.load.snapshot().cpus)?;
+    let remotes = remote_hosts(ports, config)?;
+    Ok(Arc::new(
+        BuildService::new(
+            ports.builds.clone(),
+            ports.runner.clone(),
+            ports.load.clone(),
+            ports.clock.clone(),
+            ports.ids.clone(),
+            events.clone(),
+            paths.log_dir().join("builds"),
+            limits,
+        )
+        .with_remotes(remotes),
+    ))
+}
+
 fn remote_hosts(
     ports: &Ports,
     config: &Config,
@@ -320,6 +344,9 @@ fn task_service(
     )
     .with_settings(settings.clone())
     .with_processes(ports.processes.clone())
+    .with_mergeable_wait(std::sync::Arc::new(|| {
+        Box::pin(tokio::time::sleep(std::time::Duration::from_secs(2)))
+    }))
 }
 
 fn worktree_service(
@@ -412,21 +439,7 @@ impl AppState {
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
-        let limits = config.builds.limits(ports.load.snapshot().cpus)?;
-        let remotes = remote_hosts(&ports, &config)?;
-        let builds = Arc::new(
-            BuildService::new(
-                ports.builds.clone(),
-                ports.runner.clone(),
-                ports.load.clone(),
-                ports.clock.clone(),
-                ports.ids.clone(),
-                events.clone(),
-                paths.log_dir().join("builds"),
-                limits,
-            )
-            .with_remotes(remotes),
-        );
+        let builds = build_service(&ports, &paths, &config, &events)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let selection = selection_service(&ports, &guides, &settings);
@@ -446,7 +459,10 @@ impl AppState {
             )
             .with_board_prefs(boards)
             .with_settings(settings.clone())
-            .with_costs(costs.clone()),
+            .with_costs(costs.clone())
+            .with_limits(vett_core::services::reviews::AgentLimits(
+                config.agents.limits.clone(),
+            )),
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);

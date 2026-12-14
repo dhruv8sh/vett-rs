@@ -1,11 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vett_core::error::{CoreError, PortError, PortErrorKind};
 use vett_core::event::EventKind;
 use vett_core::forge::ItemState;
 use vett_core::ids::ProjectId;
-use vett_core::ports::{Store, TaskStore};
+use vett_core::ports::{Store, TaskStore, Vcs};
 use vett_core::services::events::EventLog;
 use vett_core::services::tasks::{NewTask, TaskService};
 use vett_core::task::{TaskKind, TaskStatus};
@@ -71,6 +71,7 @@ fn new(project: ProjectId, name: &str) -> NewTask {
         priority: vett_core::task::TaskPriority::Normal,
         issue: None,
         pr: None,
+        adopt_pr: None,
     }
 }
 
@@ -108,6 +109,36 @@ async fn create_makes_branch_worktree_row_and_events() {
     let created = &h.publisher.events()[1];
     assert_eq!(created.project, Some(h.widget));
     assert_eq!(created.payload["slug"], "fix-the-login-page");
+}
+
+#[tokio::test]
+async fn default_base_starts_from_origin_when_fetched() {
+    let h = harness().await;
+    h.vcs
+        .set_remote_branches("/src/widget", &["main", "feature"]);
+    let task = h.tasks.create(new(h.widget, "fresh")).await.unwrap();
+    assert_eq!(task.base, "main", "the recorded base stays the branch name");
+
+    let mut other = new(h.widget, "explicit");
+    other.base = Some("feature".into());
+    h.vcs.add_branch("/src/widget", "feature");
+    h.tasks.create(other).await.unwrap();
+
+    assert_eq!(
+        h.vcs.worktree_bases(),
+        vec![
+            "refs/remotes/origin/main".to_string(),
+            "feature".to_string()
+        ],
+        "the default branch starts from origin's copy; an explicit base keeps its meaning"
+    );
+}
+
+#[tokio::test]
+async fn default_base_falls_back_to_local_without_a_remote() {
+    let h = harness().await;
+    h.tasks.create(new(h.widget, "offline")).await.unwrap();
+    assert_eq!(h.vcs.worktree_bases(), vec!["main".to_string()]);
 }
 
 #[tokio::test]
@@ -694,6 +725,29 @@ async fn a_task_from_pr_fetches_pr_head_cleans_ref_and_keeps_branch_base() {
 }
 
 #[tokio::test]
+async fn a_review_task_from_a_pr_records_the_pr_it_checks_out() {
+    let h = harness().await;
+    h.vcs.set_pr_head("/src/widget", 21, "pr-head-sha");
+    let task = h
+        .tasks
+        .create(NewTask {
+            pr: Some(21),
+            kind: vett_core::task::TaskKind::Review,
+            ..new(h.widget, "review #21")
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.slug, "review-21");
+    assert_eq!(task.pr_number, Some(21));
+    // Its head ref stays, for prune to tell the reviewer's commits from the PR's.
+    assert!(
+        h.vcs.deleted_refs().is_empty(),
+        "{:?}",
+        h.vcs.deleted_refs()
+    );
+}
+
+#[tokio::test]
 async fn sync_prs_marks_a_task_done_when_its_branch_merged_without_a_pr() {
     let h = harness().await;
     let merged = h.tasks.create(new(h.widget, "Landed")).await.unwrap();
@@ -981,4 +1035,160 @@ async fn delete_reports_branch_error_when_branch_deletion_fails_after_row_delete
     let kinds: Vec<EventKind> = h.publisher.events().iter().map(|e| e.kind).collect();
     assert!(kinds.contains(&EventKind::WorktreeRemoved));
     assert!(kinds.contains(&EventKind::TaskDeleted));
+}
+
+/// Open pull request #21 of acme/widget from its branch `feat/focus`, whose remote head is
+/// `abc123`.
+fn open_pr_21(h: &Harness) {
+    let mut pull =
+        vett_testkit::builders::review_request("acme/widget", 21, "2026-12-01T00:00:00Z");
+    pull.title = "Focus streaming offline".into();
+    pull.head_ref = "feat/focus".into();
+    pull.head_sha = "abc123".into();
+    pull.base_ref = "release".into();
+    h.forge.add_pull(pull);
+    h.forge
+        .set_merge_info("acme/widget", merge_info(21, ItemState::Open));
+    h.vcs.set_remote_head("/src/widget", "feat/focus", "abc123");
+}
+
+fn merge_info(number: u64, state: ItemState) -> vett_core::forge::PrMergeInfo {
+    vett_core::forge::PrMergeInfo {
+        number,
+        state,
+        is_draft: false,
+        head_ref: "feat/focus".into(),
+        head_sha: "abc123".into(),
+        mergeable: vett_core::forge::MergeState::Unknown,
+        checks: Vec::new(),
+        methods: Vec::new(),
+        base_ref: "main".into(),
+        review_decision: None,
+        closing_issues: Vec::new(),
+        unresolved_threads: 0,
+    }
+}
+
+fn adopt(project: ProjectId, number: u64) -> NewTask {
+    NewTask {
+        adopt_pr: Some(number),
+        owned_paths: Vec::new(),
+        ..new(project, "")
+    }
+}
+
+#[tokio::test]
+async fn a_task_on_a_pr_works_on_its_head_branch_and_records_it() {
+    let h = harness().await;
+    open_pr_21(&h);
+    let task = h.tasks.create(adopt(h.widget, 21)).await.unwrap();
+    assert_eq!(task.name, "Focus streaming offline");
+    assert_eq!(task.slug, "focus-streaming-offline");
+    assert_eq!(task.branch, "feat/focus");
+    assert_eq!(task.base, "release");
+    assert_eq!(task.pr_number, Some(21));
+    assert_eq!(task.status, TaskStatus::InReview);
+    assert!(h.vcs.worktree_paths("/src/widget").contains(&task.worktree));
+    assert!(
+        h.vcs
+            .branch_exists(Path::new("/src/widget"), "feat/focus")
+            .await
+            .unwrap()
+    );
+    let stored = h.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(stored, task);
+
+    // Its status follows that pull request.
+    h.forge.add_pr(task_pr(21, ItemState::Merged, "feat/focus"));
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert_eq!(report.moved.len(), 1, "{report:?}");
+    let done = h.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn a_task_on_a_pr_is_refused_twice_and_when_the_branch_is_taken() {
+    let h = harness().await;
+    open_pr_21(&h);
+    let first = h.tasks.create(adopt(h.widget, 21)).await.unwrap();
+    let err = h
+        .tasks
+        .create(NewTask {
+            name: "again".into(),
+            ..adopt(h.widget, 21)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Conflict { message, .. } if message.contains(&first.slug)),
+        "{err:?}"
+    );
+
+    let h = harness().await;
+    open_pr_21(&h);
+    h.vcs.add_branch("/src/widget", "feat/focus");
+    let err = h.tasks.create(adopt(h.widget, 21)).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Conflict { message, .. } if message.contains("feat/focus")),
+        "{err:?}"
+    );
+    assert_eq!(h.store.list_tasks(None).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_task_on_a_pr_needs_an_open_pr_from_this_repository() {
+    let h = harness().await;
+    open_pr_21(&h);
+    h.forge
+        .set_merge_info("acme/widget", merge_info(21, ItemState::Merged));
+    let err = h.tasks.create(adopt(h.widget, 21)).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Conflict { message, .. } if message.contains("merged")),
+        "{err:?}"
+    );
+
+    // A fork's pull request: this repository's branch of that name is another commit, or
+    // there is none.
+    let h = harness().await;
+    open_pr_21(&h);
+    h.vcs.set_remote_head("/src/widget", "feat/focus", "other");
+    let err = h.tasks.create(adopt(h.widget, 21)).await.unwrap_err();
+    assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
+    assert!(
+        !h.vcs
+            .branch_exists(Path::new("/src/widget"), "feat/focus")
+            .await
+            .unwrap()
+    );
+
+    let h = harness().await;
+    open_pr_21(&h);
+    let mut pull =
+        vett_testkit::builders::review_request("acme/widget", 22, "2026-12-01T00:00:00Z");
+    pull.head_ref = "only-on-fork".into();
+    h.forge.add_pull(pull);
+    h.forge
+        .set_merge_info("acme/widget", merge_info(22, ItemState::Open));
+    let err = h.tasks.create(adopt(h.widget, 22)).await.unwrap_err();
+    assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
+
+    let err = h
+        .tasks
+        .create(NewTask {
+            base: Some("main".into()),
+            ..adopt(h.widget, 21)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
+    let err = h
+        .tasks
+        .create(NewTask {
+            issue: Some(42),
+            ..adopt(h.widget, 21)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
+    assert_eq!(h.store.list_tasks(None).await.unwrap().len(), 0);
 }

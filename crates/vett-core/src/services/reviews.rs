@@ -176,6 +176,74 @@ struct Slot {
     cancel: Option<String>,
     /// What the agent call cost, once it ended.
     usage: Option<crate::cost::AgentUsage>,
+    /// The review's project, counted against `agent.max_concurrent` of that project.
+    project: Option<ProjectId>,
+    /// The review's model, counted against `[agents.limits]`.
+    model: Option<String>,
+    /// The agent the review runs on (`agent.review.agent`), counted against `[agents.limits]`.
+    provider: Option<String>,
+}
+
+/// The review agent when a project's profile names none.
+pub const DEFAULT_PROVIDER: &str = "claude";
+
+/// The setting that limits concurrent agent runs, globally and per project.
+pub const MAX_CONCURRENT: &str = "agent.max_concurrent";
+
+/// How many agent runs may use one provider or model at once (`[agents.limits]` in
+/// `config.toml`), keyed by provider (`claude`) or model id. Applies across projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentLimits(pub std::collections::BTreeMap<String, usize>);
+
+impl AgentLimits {
+    /// The keys a run on `provider` with `model` counts against: its provider, then its
+    /// model.
+    fn keys<'a>(provider: &'a str, model: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        std::iter::once(provider).chain(model.filter(move |m| !m.is_empty() && *m != provider))
+    }
+}
+
+/// A queued review and why it waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedReview {
+    pub run: ReviewRun,
+    /// The limit holding it, e.g. `project widget: 1 of 1 running (agent.max_concurrent)`;
+    /// `None` when no limit does and it waits for its turn.
+    pub held_by: Option<String>,
+}
+
+/// A project's own `agent.max_concurrent` and the agent its reviews run on.
+#[derive(Clone)]
+struct ProjectLimits {
+    max: Option<usize>,
+    provider: String,
+}
+
+/// What runs now, counted per limit.
+#[derive(Default)]
+struct Load {
+    total: usize,
+    by_project: HashMap<ProjectId, usize>,
+    by_key: HashMap<String, usize>,
+}
+
+impl Load {
+    fn of(running: &HashMap<ReviewId, Slot>) -> Self {
+        let mut load = Self {
+            total: running.len(),
+            ..Self::default()
+        };
+        for slot in running.values() {
+            if let Some(p) = slot.project {
+                *load.by_project.entry(p).or_default() += 1;
+            }
+            let provider = slot.provider.as_deref().unwrap_or(DEFAULT_PROVIDER);
+            for key in AgentLimits::keys(provider, slot.model.as_deref()) {
+                *load.by_key.entry(key.to_string()).or_default() += 1;
+            }
+        }
+        load
+    }
 }
 
 pub struct ReviewService {
@@ -210,6 +278,8 @@ pub struct ReviewService {
     /// Reviews posted on GitHub whose `posted` state could not be saved, with the review's
     /// URL: never posted again, and saved at the next post, edit or cancel.
     unrecorded: std::sync::Mutex<HashMap<ReviewId, String>>,
+    /// Limits per provider and model.
+    limits: AgentLimits,
 }
 
 impl ReviewService {
@@ -252,7 +322,151 @@ impl ReviewService {
             git_locks: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             unrecorded: std::sync::Mutex::new(HashMap::new()),
+            limits: AgentLimits::default(),
         }
+    }
+
+    /// Limits concurrent runs per provider and model, across projects.
+    #[must_use]
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// How many reviews may run at once: `max_running`, lowered by a global
+    /// `agent.max_concurrent` (0: no lower limit).
+    async fn capacity(&self) -> usize {
+        match self.settings.int(None, MAX_CONCURRENT).await {
+            Ok(n) if n > 0 => self
+                .max_running
+                .min(usize::try_from(n).unwrap_or(usize::MAX)),
+            _ => self.max_running,
+        }
+    }
+
+    /// `agent.max_concurrent` set on `project` itself (0 or unset: none).
+    async fn project_limit(&self, project: ProjectId) -> Option<usize> {
+        let r = self
+            .settings
+            .value(Some(project), MAX_CONCURRENT)
+            .await
+            .ok()?;
+        if r.source != Source::Project {
+            return None;
+        }
+        r.value
+            .as_i64()
+            .filter(|n| *n > 0)
+            .and_then(|n| usize::try_from(n).ok())
+    }
+
+    /// `project`'s limit and review agent, read once per `names` cache.
+    async fn project_limits(
+        &self,
+        project: ProjectId,
+        names: &mut HashMap<ProjectId, ProjectLimits>,
+    ) -> ProjectLimits {
+        if let Some(known) = names.get(&project) {
+            return known.clone();
+        }
+        let provider = match self
+            .settings
+            .profile(Some(project), AgentClass::Review)
+            .await
+        {
+            Ok(p) if !p.agent.is_empty() => p.agent,
+            _ => DEFAULT_PROVIDER.to_string(),
+        };
+        let known = ProjectLimits {
+            max: self.project_limit(project).await,
+            provider,
+        };
+        names.insert(project, known.clone());
+        known
+    }
+
+    /// The limit that keeps `run` from starting under `load`, if any.
+    async fn held_by(
+        &self,
+        run: &ReviewRun,
+        load: &Load,
+        capacity: usize,
+        names: &mut HashMap<ProjectId, ProjectLimits>,
+    ) -> Option<String> {
+        if load.total >= capacity {
+            return Some(format!("all {capacity} agent slots are busy"));
+        }
+        let ProjectLimits {
+            max: limit,
+            provider,
+        } = self.project_limits(run.project, names).await;
+        if let Some(max) = limit {
+            let busy = load.by_project.get(&run.project).copied().unwrap_or(0);
+            if busy >= max {
+                let name = match self.projects.get_project(run.project).await {
+                    Ok(Some(p)) => p.name,
+                    _ => run.project.to_string(),
+                };
+                return Some(format!(
+                    "project {name}: {busy} of {max} running ({MAX_CONCURRENT})"
+                ));
+            }
+        }
+        for key in AgentLimits::keys(&provider, run.model.as_deref()) {
+            if let Some(&max) = self.limits.0.get(key) {
+                let busy = load.by_key.get(key).copied().unwrap_or(0);
+                if busy >= max {
+                    return Some(format!("{key}: {busy} of {max} running (agents.limits)"));
+                }
+            }
+        }
+        None
+    }
+
+    /// The projects past their daily cost cap among `queued` (none without cost tracking).
+    async fn over_cap(&self, queued: &[ReviewRun]) -> HashSet<ProjectId> {
+        let mut held = HashSet::new();
+        if let Some(costs) = &self.costs {
+            let mut checked = HashSet::new();
+            for r in queued.iter().filter(|r| !r.force_over_cap) {
+                if checked.insert(r.project) && costs.gate(Some(r.project), false).await.is_err() {
+                    held.insert(r.project);
+                }
+            }
+        }
+        held
+    }
+
+    /// Queued reviews in the order they would start, each with the limit holding it.
+    pub async fn queue(&self) -> CoreResult<Vec<QueuedReview>> {
+        let running = self.running.lock().await;
+        let mut queued = self
+            .store
+            .list_reviews(&[ReviewState::Queued], QUEUE_WINDOW)
+            .await?;
+        queued.retain(|r| r.state == ReviewState::Queued && !running.contains_key(&r.id));
+        let load = Load::of(&running);
+        let capacity = self.capacity().await;
+        let capped = self.over_cap(&queued).await;
+        queued.sort_by_key(|r| {
+            (
+                r.priority.rank(),
+                load.by_project.get(&r.project).copied().unwrap_or(0),
+                r.queued_at,
+                r.id,
+            )
+        });
+        let mut names = HashMap::new();
+        let mut out = Vec::with_capacity(queued.len());
+        for run in queued {
+            let held_by = if !run.force_over_cap && capped.contains(&run.project) {
+                Some("daily cost cap (cost.daily_cap_usd)".to_string())
+            } else {
+                self.held_by(&run, &load, capacity, &mut names).await
+            };
+            out.push(QueuedReview { run, held_by });
+        }
+        Ok(out)
     }
 
     /// Prefers these boards when a review request is on several projects.
@@ -903,11 +1117,12 @@ impl ReviewService {
     pub async fn pump(self: &Arc<Self>) -> Pumped {
         let mut running = self.running.lock().await;
         let mut started = Vec::new();
+        let capacity = self.capacity().await;
         let error = loop {
-            if self.is_closed() || running.len() >= self.max_running {
+            if self.is_closed() || running.len() >= capacity {
                 break None;
             }
-            match self.admit_one(&mut running).await {
+            match self.admit_one(&mut running, capacity).await {
                 Ok(Some(future)) => started.push(future),
                 Ok(None) => break None,
                 Err(e) => break Some(e),
@@ -919,6 +1134,7 @@ impl ReviewService {
     async fn admit_one(
         self: &Arc<Self>,
         running: &mut HashMap<ReviewId, Slot>,
+        capacity: usize,
     ) -> CoreResult<Option<BoxFuture<'static, CoreResult<()>>>> {
         let queued = self
             .store
@@ -926,20 +1142,36 @@ impl ReviewService {
             .await?;
         // Past the daily cost cap only forced runs start; the others wait (until midnight
         // or a higher cap).
-        let mut held: HashSet<ProjectId> = HashSet::new();
-        if let Some(costs) = &self.costs {
-            let mut checked = HashSet::new();
-            for r in queued.iter().filter(|r| !r.force_over_cap) {
-                if checked.insert(r.project) && costs.gate(Some(r.project), false).await.is_err() {
-                    held.insert(r.project);
-                }
+        let held = self.over_cap(&queued).await;
+        let load = Load::of(running);
+        // Runs no limit holds. A row whose `running` write failed may still say queued;
+        // never start it twice.
+        let mut names = HashMap::new();
+        let mut free = Vec::new();
+        for r in &queued {
+            if r.state != ReviewState::Queued
+                || running.contains_key(&r.id)
+                || (!r.force_over_cap && held.contains(&r.project))
+            {
+                continue;
+            }
+            if self.held_by(r, &load, capacity, &mut names).await.is_none() {
+                free.push(r);
             }
         }
-        // A row whose `running` write failed may still say queued; never start it twice.
-        let Some(mut run) = crate::review::next_queued(&queued, |r| {
-            running.contains_key(&r.id) || (!r.force_over_cap && held.contains(&r.project))
-        })
-        .cloned() else {
+        // Most urgent first; among equals the project running the fewest, then the oldest.
+        let Some(mut run) = free
+            .into_iter()
+            .min_by_key(|r| {
+                (
+                    r.priority.rank(),
+                    load.by_project.get(&r.project).copied().unwrap_or(0),
+                    r.queued_at,
+                    r.id,
+                )
+            })
+            .cloned()
+        else {
             return Ok(None);
         };
         let mut started = run.clone();
@@ -951,7 +1183,19 @@ impl ReviewService {
                 .await;
             return Err(e);
         }
-        running.insert(started.id, Slot::default());
+        running.insert(
+            started.id,
+            Slot {
+                project: Some(started.project),
+                model: started.model.clone(),
+                provider: Some(
+                    self.project_limits(started.project, &mut names)
+                        .await
+                        .provider,
+                ),
+                ..Slot::default()
+            },
+        );
         Ok(Some(self.drive(started)))
     }
 

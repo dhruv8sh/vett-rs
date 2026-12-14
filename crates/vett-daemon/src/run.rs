@@ -125,6 +125,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         agent: Arc::new(ClaudeLocator {
             configured: config.agents.claude.clone(),
             user_settings: config.agents.claude_user_settings,
+            codex: config.agents.codex.clone(),
         }),
         runner: Arc::new(vett_build::LocalRunner::new()),
         load: Arc::new(vett_system::SysinfoLoad::new()),

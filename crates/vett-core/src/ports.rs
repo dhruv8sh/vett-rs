@@ -16,9 +16,9 @@ use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
 use crate::forge::{
-    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, ItemKind, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
-    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
+    BoardInfo, BoardRef, CachedPr, Created, ForgeItem, Issue, IssueComment, IssueLinks,
+    IssueRelations, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone,
+    MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
 use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
 use crate::project::{Project, RepoSlug};
@@ -210,6 +210,30 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<HashMap<u64, Vec<LinkedPr>>, PortError>;
+    /// Comments `body` on issue or pull request `number` of `repo`; the comment's URL.
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError>;
+    /// Adds `logins` to the assignees of issue `number` of `repo` (keeping the others).
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError>;
+    /// Every open issue of `repo` (all issues with `closed`) with its parent, blockers and
+    /// closing pull requests, plus a stub ([`GraphIssue::stub`]) of each parent and blocker
+    /// it names, which may be closed or in another repository.
+    ///
+    /// [`GraphIssue::stub`]: crate::issue_graph::GraphIssue::stub
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<crate::issue_graph::GraphIssue>, PortError>;
     /// The projects (boards) that issues and pull requests `numbers` of `repo` are on, each
     /// with the item's Status, fetched in batches (never one request per item): number to
     /// its project items, in the forge's order. Numbers on no project may be absent.
@@ -218,6 +242,13 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, Vec<ProjectItem>>, PortError>;
+    /// The sub-issue parent and open blockers of issues `numbers` of `repo`, fetched in
+    /// batches (never one request per issue). Issues with neither may be absent.
+    async fn issue_relations(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, IssueRelations>, PortError>;
     /// Creates a milestone. `Conflict` when `repo` already has one with that title.
     async fn create_milestone(
         &self,
@@ -263,6 +294,11 @@ pub trait Forge: Send + Sync {
         method: MergeMethod,
         head_sha: &str,
     ) -> Result<(), PortError>;
+    /// Changes the branch pull request `number` merges into.
+    async fn set_pr_base(&self, repo: &RepoSlug, number: u64, base: &str) -> Result<(), PortError>;
+    /// Issue `number`'s blockers, sub-issues and dependents. `NotFound` when there is no
+    /// such issue.
+    async fn issue_links(&self, repo: &RepoSlug, number: u64) -> Result<IssueLinks, PortError>;
     /// Marks pull request `number` as a draft (`true`) or ready for review (`false`).
     async fn set_pr_draft(
         &self,
@@ -358,6 +394,9 @@ pub trait Vcs: Send + Sync {
     /// Commits reachable from the worktree at `path`'s `HEAD` that no remote-tracking branch
     /// has (as last fetched). A branch never pushed counts all its commits.
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError>;
+    /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
+    /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
+    async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
@@ -366,7 +405,8 @@ pub trait Vcs: Send + Sync {
     async fn remote_branches(&self, root: &Path, limit: usize) -> Result<Vec<String>, PortError>;
     /// Creates `branch` from `base` and checks it out in a new worktree at `path`, creating
     /// missing parent directories. A `base` that is no local ref but a branch of `origin`
-    /// (`refs/remotes/origin/<base>`) starts from that remote branch. `Conflict` when the branch or a non-empty `path` already
+    /// (`refs/remotes/origin/<base>`) starts from that remote branch; a `base` given as a
+    /// remote-tracking ref (`refs/remotes/...`) also becomes the branch's upstream. `Conflict` when the branch or a non-empty `path` already
     /// exists, `NotFound` when `base` does not exist. On failure nothing is left behind.
     async fn create_worktree(
         &self,
@@ -419,6 +459,16 @@ pub trait Vcs: Send + Sync {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<String, PortError>;
+    /// Fetches branch `branch` from the remote whose URL names `repo` (the remote `origin`
+    /// when none does) into its remote-tracking ref; returns that ref
+    /// (`refs/remotes/<remote>/<branch>`) and the commit it points at. `NotFound` when the
+    /// remote has no such branch, `Invalid` when `branch` starts with `-`.
+    async fn fetch_branch(
+        &self,
+        root: &Path,
+        repo: &RepoSlug,
+        branch: &str,
+    ) -> Result<(String, String), PortError>;
     /// Deletes every ref under `prefix` (which must start with `refs/vett/`). Succeeds when
     /// there are none.
     async fn delete_refs(&self, root: &Path, prefix: &str) -> Result<(), PortError>;

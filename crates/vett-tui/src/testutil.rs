@@ -177,6 +177,7 @@ pub fn status() -> StatusDto {
         builds_queued: 1,
         reviews_running: 1,
         reviews_queued: 0,
+        review_queue: Vec::new(),
         reviews_drafted: 1,
         keep_awake: vett_api::KeepAwakeDto::default(),
         remotes: Vec::new(),
@@ -568,6 +569,8 @@ pub fn milestone_items() -> Vec<vett_api::ForgeItemDto> {
         body: String::new(),
         linked_prs: Vec::new(),
         board_status: None,
+        parent: None,
+        blocked_by: Vec::new(),
     };
     let mut issue = item(
         vett_api::ItemKindDto::Issue,
@@ -698,6 +701,7 @@ pub fn settings_dto(project: Option<(&str, &str, &str)>) -> SettingsDto {
                 json!(300),
             ),
         ],
+        problems: Vec::new(),
     }
 }
 
@@ -804,6 +808,8 @@ pub fn view_items() -> vett_api::ViewItemsDto {
                     color: "RED".into(),
                 }),
                 linked_prs: vec![30, 31],
+                parent: None,
+                blocked_by: Vec::new(),
             },
             ViewItemDto {
                 repo: "o/a".into(),
@@ -817,6 +823,8 @@ pub fn view_items() -> vett_api::ViewItemsDto {
                 status: None,
                 priority: None,
                 linked_prs: vec![],
+                parent: None,
+                blocked_by: Vec::new(),
             },
         ],
     }

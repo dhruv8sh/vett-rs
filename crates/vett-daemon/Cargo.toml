@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 vett-agent-claude.workspace = true
+vett-agent-codex.workspace = true
 vett-api.workspace = true
 vett-build.workspace = true
 vett-core.workspace = true

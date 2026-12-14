@@ -38,6 +38,12 @@ impl Filter {
         !self.text.is_empty()
     }
 
+    /// Replaces the text (a host's own search box, such as `vett-gui`'s), input closed.
+    pub fn set_text(&mut self, text: &str) {
+        text.clone_into(&mut self.text);
+        self.editing = false;
+    }
+
     /// `/`: opens the input on the current text.
     pub fn open(&mut self) {
         self.editing = true;

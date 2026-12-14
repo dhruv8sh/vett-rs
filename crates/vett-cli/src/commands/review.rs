@@ -6,9 +6,10 @@ use std::time::Duration;
 use serde::Serialize;
 use vett_api::posting::{self, PostOutcome};
 use vett_api::{
-    ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto, RegisterProjectReq,
-    ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewPrRef,
-    ReviewRequestDto, ReviewRequestsParams, SettingsDto, StartReviewsRequest, routes,
+    CreateTaskReq, ErrorBody, ErrorCode, GuideSelectionDto, ListDto, ProjectDto,
+    RegisterProjectReq, ReviewDraftDto, ReviewDto, ReviewListParams, ReviewLogDto, ReviewLogParams,
+    ReviewPrRef, ReviewRequestDto, ReviewRequestsParams, SettingsDto, StartReviewsRequest, TaskDto,
+    routes,
 };
 
 use super::apps;
@@ -63,6 +64,7 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             output::review_requests(ctx.json, &list);
         }
         ReviewCommand::Start(args) => start(ctx, args).await?,
+        ReviewCommand::Checkout { pr, project } => checkout(ctx, &pr, project).await?,
         ReviewCommand::List {
             state,
             limit,
@@ -129,6 +131,56 @@ pub async fn run(ctx: &Ctx, command: ReviewCommand) -> CmdResult {
             agents,
         } => retry(ctx, &review, force_over_cap, agents).await?,
         ReviewCommand::Guide(args) => review_guide::run(ctx, args).await?,
+    }
+    Ok(())
+}
+
+// ---- checkout ----
+
+/// Creates a `review` task whose worktree starts at the pull request's head.
+async fn checkout(ctx: &Ctx, text: &str, project: Option<String>) -> CmdResult {
+    let pr = parse_pr_ref(text)?;
+    let project = pr.repo.or(project);
+    let cwd = match project {
+        Some(_) => None,
+        None => Some(cwd()?.display().to_string()),
+    };
+    let req = CreateTaskReq {
+        name: format!("review #{}", pr.number),
+        project,
+        cwd,
+        kind: Some("review".to_string()),
+        base: None,
+        owned_paths: Vec::new(),
+        priority: None,
+        issue: None,
+        pr: Some(pr.number),
+        adopt_pr: None,
+    };
+    let task: TaskDto = ctx.client.post(routes::TASKS, &req).await.map_err(|e| {
+        let mut body = ErrorBody::from(e);
+        if body.code == ErrorCode::Conflict {
+            body.hint = Some(format!(
+                "it is already checked out: see `vett task show review-{n}`; to start over, `vett task abandon review-{n} --remove-worktree` first",
+                n = pr.number
+            ));
+        }
+        body
+    })?;
+    if ctx.json {
+        output::print_json(&task);
+    } else {
+        out!(
+            "Checked out #{} of {} at {} (branch {})",
+            pr.number,
+            task.project,
+            task.worktree,
+            task.branch
+        );
+        out!(
+            "Remove it with `vett task abandon {} --remove-worktree`, or `vett worktree prune` once the PR merged",
+            task.slug
+        );
     }
     Ok(())
 }

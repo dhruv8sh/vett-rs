@@ -1,0 +1,42 @@
+[package]
+name = "vett-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+description = "Desktop UI (egui) for the vett daemon"
+publish = false
+
+[[bin]]
+name = "vett-gui"
+path = "src/main.rs"
+
+[dependencies]
+vett-api.workspace = true
+vett-launch.workspace = true
+vett-client.workspace = true
+vett-paths.workspace = true
+vett-tui.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+jiff.workspace = true
+ratatui.workspace = true
+base64 = "0.22"
+eframe = { version = "0.38", features = ["persistence"] }
+egui_extras = "0.38"
+egui-phosphor = "0.15"
+egui_commonmark = "0.27"
+serde_json.workspace = true
+portable-pty = "0.9"
+vt100 = "0.18"
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
+

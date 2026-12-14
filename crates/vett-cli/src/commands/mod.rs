@@ -7,6 +7,8 @@ mod cost;
 pub mod daemon;
 mod events;
 mod gh;
+mod gui;
+mod issue_graph;
 mod item;
 mod label;
 mod launch;
@@ -76,6 +78,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
         Command::Tui => tui::run(&ctx).await,
+        Command::Gui => gui::run(&ctx).await,
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {

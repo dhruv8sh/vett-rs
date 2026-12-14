@@ -165,8 +165,8 @@ pub struct NotesArgs {
     /// Write the notes to this file (asks before replacing one) instead of printing them
     #[arg(long, short, value_name = "FILE")]
     pub output: Option<std::path::PathBuf>,
-    /// The agent (only `claude`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    /// The agent: `claude` or `codex`
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
     pub agent: Option<String>,
     /// The model (default: the project's `agent.pr_issue.model`)
     #[arg(long, value_name = "MODEL")]

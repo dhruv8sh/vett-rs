@@ -65,13 +65,11 @@ worktrees and builds work in it; pull requests, reviews and issues need a GitHub
 
 ## Install
 
-From [crates.io](https://crates.io/crates/vett-rs), with Rust 1.89 or newer:
+~~From [crates.io](https://crates.io/crates/vett-rs), with Rust 1.89 or newer:~~
 
-```sh
-cargo install --locked vett-rs
-```
+~~```cargo install --locked vett-rs```~~
 
-This installs the `vett` binary into `~/.cargo/bin`.
+~~This installs the `vett` binary into `~/.cargo/bin`.~~
 
 **Prebuilt binaries:** each [release](https://github.com/dhruv8sh/vett-rs/releases) has `vett`
 for Linux (static, so any distribution) and macOS, on x86_64 and arm64, with a shell installer.
@@ -145,10 +143,12 @@ vett review post <id>                 # post it (asks first)
 vett review retry <id>                # start a failed or cancelled review again
 vett review retry <id> --agents 3     # a PR too large for one agent: split it among 3
 vett review open <id>                 # its pull request in the browser
+vett review checkout 123              # PR #123's head in a worktree, to review it by hand
 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
 vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
+vett task new --pr 21                 # work on open PR #21 on its own branch: `git push` in the worktree updates it
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review
@@ -169,6 +169,21 @@ vett issue block 46 --by 44           # 46 is blocked by 44; `--unblock` removes
 vett issue status 46 Ready            # board Status of an existing issue (`vett pr status` too)
 vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
+
+# The dependency graph across issues (parents and blockers)
+vett issue graph --current --milestone v0.5.0   # tree with status, ready list and critical path
+vett issue graph --root 44 --format mermaid     # 44's sub-tree and what blocks or depends on it
+vett issue graph --label bug --diagram graph.md # Mermaid in Markdown; .svg/.png need Graphviz
+vett issue ready --assignee @me                 # open issues nothing open blocks
+vett issue plan --milestone v0.5.0 --devs 3     # waves and one lane per developer, few hand-offs
+vett issue plan --devs alice,bob --diagram plan.md   # assigned issues stay with their assignee
+vett issue plan --devs alice,bob --save plan.json    # later: --since plan.json keeps lanes, lists changes
+vett issue plan --devs alice,bob --assign       # assign unassigned issues to their lane (asks first)
+vett issue graph --milestone v0.5.0 --post 120  # comment the diagram on #120 (shows it, asks first)
+# TUI: tab 9 (Graph) shows the same graph; f filters, o opens, l starts a task, b/u set blockers,
+# x exports Mermaid or dot.
+# Filters combine: --project, --milestone, --label, --state, --assignee, --author, --status,
+# --root, -q TEXT. Closed issues show only while they block an open one (--state all: all).
 
 # Milestones
 vett milestone create v0.5.0 --due 2027-01-31
@@ -385,7 +400,9 @@ vett worktree gc --dry-run                             # what would go, and why
 ## Settings
 
 Settings live in the daemon's database at two levels: global, and per project (a project value
-wins). Change them with `vett config set` or in the TUI's settings view. Some examples:
+wins). Change them with `vett config set` or in the TUI's settings view. A project can also commit
+its review guide, drafting style and agent/model choices in a neutral `.vett/project.toml`
+([docs/project-config.md](docs/project-config.md)). Some examples:
 
 | Setting | What it does |
 |---|---|
