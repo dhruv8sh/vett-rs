@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
-    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, ItemKind, ItemState, Label,
-    LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit, NewIssue, NewLabel,
-    NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest, StateFilter,
+    BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, IssueRelations, ItemKind,
+    ItemState, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone, MilestoneEdit,
+    NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest, StateFilter,
 };
 use vett_core::ports::Forge;
 use vett_core::project::RepoSlug;
@@ -484,6 +484,42 @@ impl Forge for GhForge {
         parse::parse_linked_prs(&json)
     }
 
+    async fn add_comment(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        body: &str,
+    ) -> Result<String, PortError> {
+        let cmd = Cmd::new(&self.bin)
+            .args(args::add_comment_args(repo, number))
+            .stdin(args::comment_body(body))
+            .timeout(self.post_timeout);
+        Ok(self.run(cmd).await?.trim().to_string())
+    }
+
+    async fn add_assignees(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+        logins: &[String],
+    ) -> Result<(), PortError> {
+        self.gh(args::add_assignees_args(repo, number, logins))
+            .await
+            .map(drop)
+    }
+
+    async fn issue_graph(
+        &self,
+        repo: &RepoSlug,
+        closed: bool,
+    ) -> Result<Vec<vett_core::issue_graph::GraphIssue>, PortError> {
+        let json = match self.gh_slow(args::issue_graph_args(repo, closed)).await {
+            Ok(json) => json,
+            Err(e) => return Err(self.with_reset(e).await),
+        };
+        parse::parse_issue_graph(repo, &json)
+    }
+
     async fn project_items(
         &self,
         repo: &RepoSlug,
@@ -493,6 +529,21 @@ impl Forge for GhForge {
         for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
             let json = self.gh_read(args::project_items_args(repo, batch)).await?;
             found.extend(parse::parse_project_items(&json)?);
+        }
+        Ok(found)
+    }
+
+    async fn issue_relations(
+        &self,
+        repo: &RepoSlug,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, IssueRelations>, PortError> {
+        let mut found = HashMap::new();
+        for batch in numbers.chunks(args::PROJECT_ITEMS_BATCH) {
+            let json = self
+                .gh_read(args::issue_relations_args(repo, batch))
+                .await?;
+            found.extend(parse::parse_issue_relations(repo, &json)?);
         }
         Ok(found)
     }

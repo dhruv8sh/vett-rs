@@ -79,10 +79,12 @@ pub enum Section {
     Github,
     /// The terminal UI.
     Ui,
+    /// New vett releases.
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Self::Context,
         Self::Agents,
         Self::Apps,
@@ -92,6 +94,7 @@ impl Section {
         Self::Cost,
         Self::Github,
         Self::Ui,
+        Self::Updates,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -105,6 +108,7 @@ impl Section {
             Self::Cost => "cost",
             Self::Github => "github",
             Self::Ui => "ui",
+            Self::Updates => "updates",
         }
     }
 
@@ -119,6 +123,7 @@ impl Section {
             Self::Cost => "Cost",
             Self::Github => "GitHub",
             Self::Ui => "Interface",
+            Self::Updates => "Updates",
         }
     }
 }
@@ -216,8 +221,10 @@ pub const CONTEXT_ACTIONS: [&str; 7] = [
     "build",
 ];
 
-/// The agents vett can run. Only Claude Code today.
+/// The agents vett can run for most work. Only Claude Code today.
 pub const AGENTS: &[&str] = &["claude"];
+/// The agents that can write pull request, issue and release texts (`agent.pr_issue.agent`).
+pub const DRAFT_AGENTS: &[&str] = &["claude", "codex"];
 /// `claude --effort` levels.
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Effort levels where `""` (pass none: the agent's default) is allowed.
@@ -307,11 +314,14 @@ macro_rules! def {
 
 macro_rules! profile {
     ($class:literal, $effort_kind:expr, $effort:literal) => {
+        profile!($class, AGENTS, $effort_kind, $effort)
+    };
+    ($class:literal, $agents:expr, $effort_kind:expr, $effort:literal) => {
         [
             def!(
                 concat!("agent.", $class, ".agent"),
                 Agents,
-                Kind::Enum(AGENTS),
+                Kind::Enum($agents),
                 DefaultValue::Str("claude"),
                 "The agent that runs this kind of work"
             ),
@@ -345,7 +355,8 @@ const fn files(key: &'static str, description: &'static str) -> SettingDef {
 
 const REVIEW_PROFILE: [SettingDef; 3] = profile!("review", EFFORTS, "medium");
 const PLANNING_PROFILE: [SettingDef; 3] = profile!("planning", EFFORTS_OR_DEFAULT, "");
-const PR_ISSUE_PROFILE: [SettingDef; 3] = profile!("pr_issue", EFFORTS_OR_DEFAULT, "");
+const PR_ISSUE_PROFILE: [SettingDef; 3] =
+    profile!("pr_issue", DRAFT_AGENTS, EFFORTS_OR_DEFAULT, "");
 const LAUNCH_PROFILE: [SettingDef; 3] = profile!("launch", EFFORTS_OR_DEFAULT, "");
 const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
 const BUILD_PROFILE: [SettingDef; 3] = profile!("build", EFFORTS, "medium");
@@ -450,6 +461,13 @@ pub const SETTINGS: &[SettingDef] = &[
     BUILD_PROFILE[0],
     BUILD_PROFILE[1],
     BUILD_PROFILE[2],
+    def!(
+        "agent.max_concurrent",
+        Agents,
+        Kind::Int { min: 0, max: 16 },
+        DefaultValue::Int(0),
+        "Most agent reviews that run at once: globally (lowers agents.max_review), or for one project (0: no limit)"
+    ),
     def!(
         "explain.max_concurrent",
         Agents,
@@ -607,6 +625,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Notify when an agent review fails"
     ),
     def!(
+        "notifications.posted",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a review and its comments are posted to GitHub"
+    ),
+    def!(
         "notifications.review_requested",
         Notifications,
         Kind::Bool,
@@ -666,6 +691,13 @@ pub const SETTINGS: &[SettingDef] = &[
         "Notify when merged, clean, idle worktrees are ready to remove"
     ),
     def!(
+        "notifications.update",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a new vett release is out (updates.auto) and after vett updated itself"
+    ),
+    def!(
         "cost.daily_cap_usd",
         Cost,
         Kind::Money,
@@ -713,6 +745,34 @@ pub const SETTINGS: &[SettingDef] = &[
         DefaultValue::NoFiles,
         "Projects the terminal UI starts focused on (names, ids, roots or owner/name; empty: all; global only)"
     ),
+    def!(
+        "updates.check",
+        Updates,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Check for new vett releases (on start, then every updates.check_hours; global only)"
+    ),
+    def!(
+        "updates.auto",
+        Updates,
+        Kind::Enum(crate::update::AUTO_MODES),
+        DefaultValue::Str("notify"),
+        "What a new release leads to: off (only the status hint), notify, or install (without asking, once idle; global only)"
+    ),
+    def!(
+        "updates.check_hours",
+        Updates,
+        Kind::Int { min: 1, max: 720 },
+        DefaultValue::Int(24),
+        "Hours between checks for new vett releases (global only)"
+    ),
+    def!(
+        "updates.prereleases",
+        Updates,
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        "Count pre-releases (v1.2.0-rc.1) as new releases (global only)"
+    ),
 ];
 
 /// How often the daemon syncs tasks with their pull requests.
@@ -726,7 +786,15 @@ pub const GITHUB_FLOOR_PCT: &str = "github.floor_pct";
 pub fn global_only(key: &str) -> bool {
     matches!(
         key,
-        "explain.max_concurrent" | "ui.default_projects" | GITHUB_MAX_CALLS | GITHUB_FLOOR_PCT
+        "explain.max_concurrent"
+            | "ui.default_projects"
+            | GITHUB_MAX_CALLS
+            | GITHUB_FLOOR_PCT
+            | crate::update::CHECK_KEY
+            | crate::update::AUTO_KEY
+            | crate::update::CHECK_HOURS_KEY
+            | crate::update::PRERELEASES_KEY
+            | crate::update::NOTIFY_KEY
     )
 }
 

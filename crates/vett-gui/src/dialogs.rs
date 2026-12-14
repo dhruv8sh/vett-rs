@@ -93,7 +93,11 @@ pub fn show(ctx: &egui::Context, eng: &mut Engine) -> bool {
                         lines(ui, &n.lines);
                         footer_only(ui, &mut keys, "OK", key(KeyCode::Enter));
                     }
-                    Modal::Input { dialog, .. } => input(ui, dialog, &mut keys),
+                    Modal::Input { dialog, .. }
+                    | Modal::GraphInput { dialog, .. }
+                    | Modal::LinkInput { dialog, .. } => {
+                        input(ui, dialog, &mut keys);
+                    }
                     Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker) => {
                         checklist(ui, picker, &mut keys);
                     }

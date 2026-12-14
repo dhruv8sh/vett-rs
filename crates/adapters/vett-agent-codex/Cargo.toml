@@ -1,0 +1,25 @@
+[package]
+name = "vett-agent-codex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Codex CLI agent adapter for vett"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vett-core.workspace = true
+vett-proc.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+which.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

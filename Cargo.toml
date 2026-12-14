@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/adapters/vett-agent-claude",
+  "crates/adapters/vett-agent-codex",
   "crates/adapters/vett-build",
   "crates/adapters/vett-forge-gh",
   "crates/adapters/vett-store-sqlite",
@@ -54,6 +55,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 vett-agent-claude = { version = "0.4.0", path = "crates/adapters/vett-agent-claude" }
+vett-agent-codex = { version = "0.4.0", path = "crates/adapters/vett-agent-codex" }
 vett-api = { version = "0.4.0", path = "crates/vett-api" }
 vett-build = { version = "0.4.0", path = "crates/adapters/vett-build" }
 vett-client = { version = "0.4.0", path = "crates/vett-client" }
@@ -88,9 +90,11 @@ percent-encoding = "2"
 ratatui = "0.30"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
+sha2 = "0.10"
 shlex = "2.0.1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = "2"
@@ -105,7 +109,6 @@ which = "8.0.7"
 
 assert_cmd = "2"
 tempfile = "3"
-sha2 = "0.10"
 getrandom = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

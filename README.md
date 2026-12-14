@@ -95,6 +95,31 @@ run's **Artifacts** on the [bins workflow](https://github.com/dhruv8sh/vett-rs/a
 page (signed in to GitHub; kept 14 days). On macOS, clear the quarantine flag of a downloaded
 binary first: `xattr -d com.apple.quarantine vett`.
 
+### Updating
+
+The daemon checks for a new release tag on start and every `updates.check_hours` (24), shows
+it in `vett status` and the TUI's status line, and notifies once per release
+(`notifications.update`). `vett update` updates vett the way it was installed:
+
+- **release binary** (the shell installer): downloads the release archive for this machine,
+  checks its checksum and replaces the binary in one step;
+- **source checkout** (`cargo install --path`, or a clone's `target/` binary): fetches the tag
+  and builds it with `--locked` in a separate worktree, never touching your checkout;
+- **package manager** (Arch, Homebrew, crates.io): changes nothing and prints the command to run.
+
+```sh
+vett update --check        # is a newer release out, and how would this vett update?
+vett update                # show the release notes, ask, update
+vett update --to v0.4.1    # a specific release (also an older one)
+vett update --rollback     # restore the version the last update replaced
+```
+
+The daemon restarts on the new binary once no builds, reviews or agent calls are running;
+running TUIs reconnect. With `updates.auto = install` vett updates itself at the next idle
+moment and notifies afterwards. A failed download, checksum or build leaves the installed
+vett as it was. After a downgrade or rollback the daemon keeps running until you run
+`vett daemon restart`, since an older vett may not open a newer database.
+
 ## Quick start
 
 ```sh
@@ -123,6 +148,7 @@ vett review checkout 123              # PR #123's head in a worktree, to review 
 # Tasks
 vett task new "Fix login"             # branch vett/fix-login + worktree
 vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
+vett task new --pr 21                 # work on open PR #21 on its own branch: `git push` in the worktree updates it
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
 vett pr create fix-login              # push and open the PR (asks first); the task is in_review
@@ -143,6 +169,21 @@ vett issue block 46 --by 44           # 46 is blocked by 44; `--unblock` removes
 vett issue status 46 Ready            # board Status of an existing issue (`vett pr status` too)
 vett issue create --parent 45 --blocked-by 44 --title "…"
 vett pr open 123                      # in the browser; --print just prints the URL
+
+# The dependency graph across issues (parents and blockers)
+vett issue graph --current --milestone v0.5.0   # tree with status, ready list and critical path
+vett issue graph --root 44 --format mermaid     # 44's sub-tree and what blocks or depends on it
+vett issue graph --label bug --diagram graph.md # Mermaid in Markdown; .svg/.png need Graphviz
+vett issue ready --assignee @me                 # open issues nothing open blocks
+vett issue plan --milestone v0.5.0 --devs 3     # waves and one lane per developer, few hand-offs
+vett issue plan --devs alice,bob --diagram plan.md   # assigned issues stay with their assignee
+vett issue plan --devs alice,bob --save plan.json    # later: --since plan.json keeps lanes, lists changes
+vett issue plan --devs alice,bob --assign       # assign unassigned issues to their lane (asks first)
+vett issue graph --milestone v0.5.0 --post 120  # comment the diagram on #120 (shows it, asks first)
+# TUI: tab 9 (Graph) shows the same graph; f filters, o opens, l starts a task, b/u set blockers,
+# x exports Mermaid or dot.
+# Filters combine: --project, --milestone, --label, --state, --assignee, --author, --status,
+# --root, -q TEXT. Closed issues show only while they block an open one (--state all: all).
 
 # Milestones
 vett milestone create v0.5.0 --due 2027-01-31
@@ -167,6 +208,7 @@ vett build rerun <id>                 # same command, place and target again
 
 # Everything else
 vett status                           # daemon status, build and review queues, GitHub budget
+vett update                           # update vett to the newest release (see Updating)
 vett gh limits                        # GitHub REST and GraphQL budgets left, reset times
 vett daemon restart                   # e.g. after installing a new vett
 vett stop                             # stop the daemon (same as `vett daemon stop`)
@@ -369,6 +411,10 @@ its review guide, drafting style and agent/model choices in a neutral `.vett/pro
 | `cost.daily_cap_usd` | Refuse new agent runs past this daily spend |
 | `power.keep_awake` | Keep the machine awake: `while_busy` (default), `always` or `off` (Linux) |
 | `notifications.*` | Which events send desktop notifications |
+| `updates.check` | Check for new vett releases (default on) |
+| `updates.auto` | On a new release: `off` (status hint only), `notify` (default) or `install` |
+| `updates.check_hours` | Hours between release checks (default 24) |
+| `updates.prereleases` | Count pre-releases as new releases (default off) |
 | `github.poll.task_sync_secs` | How often tasks follow their pull requests (default 300) |
 | `github.max_calls_per_hour` | vett's own cap on each GitHub budget (0: GitHub's 5,000) |
 | `github.floor_pct` | Below this percent left, background polling pauses (default 10) |

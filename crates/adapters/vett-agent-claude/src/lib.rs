@@ -129,6 +129,33 @@ impl ClaudeReviewAgent {
     }
 }
 
+/// Claude Code supports everything vett does. Reviews meet the review contract: read-only
+/// tools scoped to the checkout, no project or local settings, hooks, MCP servers or slash
+/// commands, and a draft as structured output.
+impl vett_core::agent_adapter::AgentAdapter for ClaudeReviewAgent {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+    fn capabilities(&self) -> vett_core::agent_adapter::AgentCapabilities {
+        vett_core::agent_adapter::AgentCapabilities {
+            review: true,
+            draft: true,
+            advise: true,
+            cost: true,
+            interactive: true,
+        }
+    }
+    fn review(&self) -> Option<std::sync::Arc<dyn ReviewAgent>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+    fn advisor(&self) -> Option<std::sync::Arc<dyn vett_core::ports::BaseAdvisor>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+    fn writer(&self) -> Option<std::sync::Arc<dyn vett_core::ports::DraftWriter>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+}
+
 /// The JSON Schema the agent's structured output must follow (a `ReviewDraft`).
 pub fn draft_schema() -> Value {
     json!({

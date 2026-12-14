@@ -3,6 +3,7 @@ mod builds;
 mod costs;
 mod events;
 mod forge;
+mod issue_graph;
 mod milestones;
 mod projects;
 mod reviews;
@@ -42,6 +43,8 @@ pub fn app(state: AppState) -> Router {
             put(reviews::set_guide).delete(reviews::forget_guide),
         )
         .route(routes::NOTIFY_TEST, post(system::notify_test))
+        .route(routes::UPDATE_CHECK, post(system::update_check))
+        .route(routes::UPDATE_INSTALLED, post(system::update_installed))
         .route(routes::COSTS, get(costs::report))
         .route(routes::COSTS_SUMMARY, get(costs::summary))
         .route(routes::SETTINGS, get(settings::list))
@@ -60,6 +63,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_PRS_STREAM, get(forge::prs_stream))
         .route(routes::FORGE_ISSUES, get(forge::issues))
+        .route(routes::FORGE_ISSUE_GRAPH, get(issue_graph::graph))
+        .route(routes::FORGE_ISSUE_PLAN, get(issue_graph::plan))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
         .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))
@@ -77,6 +82,8 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ITEM_LABELS, post(forge::edit_labels))
         .route(routes::FORGE_ITEM_PARENT, post(forge::set_parent))
         .route(routes::FORGE_ITEM_BLOCKED_BY, post(forge::set_blocked_by))
+        .route(routes::FORGE_ITEM_COMMENT, post(forge::comment))
+        .route(routes::FORGE_ITEM_ASSIGNEES, post(forge::add_assignees))
         .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .merge(worktrees::routes())
         .merge(milestones::routes())

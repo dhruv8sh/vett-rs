@@ -20,8 +20,8 @@ use crate::theme;
 use crate::widgets;
 
 /// Whether `view` has a native drawing (the rest show the TUI's own).
-pub fn native(_view: ViewId) -> bool {
-    true
+pub fn native(view: ViewId) -> bool {
+    !matches!(view, ViewId::Graph)
 }
 
 pub fn show(ui: &mut Ui, eng: &mut Engine) {
@@ -34,6 +34,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         ViewId::Milestones => milestones::show(ui, eng),
         ViewId::Worktrees => worktrees::show(ui, eng),
         ViewId::Settings => settings::show(ui, eng),
+        // Drawn by the TUI canvas (`native` is false).
+        ViewId::Graph => {}
     }
 }
 

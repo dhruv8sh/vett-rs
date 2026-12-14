@@ -17,6 +17,8 @@ pub const ENABLED_KEY: &str = "notifications.enabled";
 pub const POLL_SECS_KEY: &str = "notifications.poll_secs";
 /// Toggle of [`EventKind::ReviewRequested`] (and of the poller itself).
 pub const REVIEW_REQUESTED_KEY: &str = "notifications.review_requested";
+/// Toggle of [`EventKind::ReviewPosted`]: a review and its comments sent to GitHub.
+pub const POSTED_KEY: &str = "notifications.posted";
 /// Toggle of [`EventKind::WorktreeRemovable`].
 pub const WORKTREE_REMOVABLE_KEY: &str = "notifications.worktree_removable";
 /// Where the poller keeps the review requests it has seen (a JSON list of `repo#number`).
@@ -86,6 +88,7 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
     match kind {
         EventKind::ReviewDrafted => &["notifications.review_drafted"],
         EventKind::ReviewFailed => &["notifications.review_failed"],
+        EventKind::ReviewPosted => &[POSTED_KEY],
         EventKind::ReviewRequested => &[REVIEW_REQUESTED_KEY],
         EventKind::BuildFailed => &["notifications.build_finished"],
         EventKind::BuildSucceeded => &[
@@ -96,6 +99,7 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
         EventKind::PrMerged => &["notifications.merged"],
         EventKind::CostCap => &["notifications.cost_cap"],
         EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
+        EventKind::UpdateAvailable | EventKind::Updated => &[crate::update::NOTIFY_KEY],
         _ => &[],
     }
 }
@@ -165,6 +169,20 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             Urgency::Normal,
         )
         .with_url(url("pr_url")),
+        EventKind::ReviewPosted => {
+            let verdict = verdict_words(text(p, "verdict").unwrap_or("posted"));
+            let comments = p.get("comments").and_then(Value::as_u64).unwrap_or(0);
+            Notification::new(
+                tag,
+                format!("vett: review posted — {}", item_ref(p)),
+                format!(
+                    "{verdict} · {} sent",
+                    plural(comments, "comment", "comments")
+                ),
+                Urgency::Low,
+            )
+            .with_url(url("url").or_else(|| url("pr_url")))
+        }
         EventKind::ReviewRequested => Notification::new(
             tag,
             format!("vett: review requested — {}", item_ref(p)),
@@ -271,6 +289,45 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
             };
             Notification::new(tag, title, format!("{path} ({reason})"), Urgency::Low)
         }
+        EventKind::UpdateAvailable => {
+            let latest = text(p, "latest").unwrap_or("?");
+            let current = text(p, "current").unwrap_or("?");
+            let body = if text(p, "auto") == Some("install") {
+                format!("vett {current} is running; it updates itself once vett is idle")
+            } else {
+                format!("vett {current} is running; update with `vett update`")
+            };
+            Notification::new(
+                tag,
+                format!("vett: version {latest} is available"),
+                body,
+                Urgency::Low,
+            )
+            .with_url(url("notes_url"))
+        }
+        EventKind::Updated => {
+            let from = text(p, "from").unwrap_or("?");
+            let to = text(p, "to").unwrap_or("?");
+            let rolled_back = p.get("rolled_back").and_then(Value::as_bool) == Some(true);
+            Notification::new(
+                tag,
+                if rolled_back {
+                    format!("vett: rolled back to {to}")
+                } else {
+                    format!("vett: updated to {to}")
+                },
+                format!(
+                    "from {from}; the daemon restarts on it once idle{}",
+                    if rolled_back {
+                        ""
+                    } else {
+                        " · see what changed"
+                    }
+                ),
+                Urgency::Low,
+            )
+            .with_url(url("notes_url"))
+        }
         _ => return None,
     };
     Some(n)
@@ -281,6 +338,7 @@ fn noun(tag: &str) -> (&'static str, &'static str) {
     match tag {
         "review.drafted" => ("review drafted", "reviews drafted"),
         "review.failed" => ("review failed", "reviews failed"),
+        "review.posted" => ("review posted", "reviews posted"),
         "review.requested" => ("review requested", "reviews requested"),
         "build.failed" => ("build failed", "builds failed"),
         "build.succeeded" => ("build succeeded", "builds succeeded"),
@@ -289,6 +347,8 @@ fn noun(tag: &str) -> (&'static str, &'static str) {
         "issue.created" => ("issue created", "issues created"),
         "cost.cap" => ("cost cap warning", "cost cap warnings"),
         "worktree.removable" => ("worktree removable", "worktrees removable"),
+        "vett.update_available" => ("update available", "updates available"),
+        "vett.updated" => ("update installed", "updates installed"),
         _ => ("notification", "notifications"),
     }
 }

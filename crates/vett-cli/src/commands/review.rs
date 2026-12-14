@@ -155,6 +155,7 @@ async fn checkout(ctx: &Ctx, text: &str, project: Option<String>) -> CmdResult {
         priority: None,
         issue: None,
         pr: Some(pr.number),
+        adopt_pr: None,
     };
     let task: TaskDto = ctx.client.post(routes::TASKS, &req).await.map_err(|e| {
         let mut body = ErrorBody::from(e);

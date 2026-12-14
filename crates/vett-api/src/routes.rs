@@ -13,6 +13,10 @@ pub const PROJECT: &str = "/v1/projects/{selector}";
 pub const FORGE_PRS: &str = "/v1/forge/prs";
 pub const FORGE_PRS_STREAM: &str = "/v1/forge/prs/stream";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
+/// The dependency graph across issues, filtered, with its views.
+pub const FORGE_ISSUE_GRAPH: &str = "/v1/forge/issues/graph";
+/// The open issues split into waves and lanes for parallel work.
+pub const FORGE_ISSUE_PLAN: &str = "/v1/forge/issues/plan";
 pub const FORGE_MILESTONES: &str = "/v1/forge/milestones";
 pub const FORGE_MILESTONE_ITEMS: &str = "/v1/forge/milestones/items";
 pub const FORGE_MILESTONE_SHOW: &str = "/v1/forge/milestones/show";
@@ -55,6 +59,19 @@ pub fn forge_item_labels(repo: &str, number: u64) -> String {
 pub const FORGE_ITEM_PARENT: &str = "/v1/forge/items/{owner}/{name}/{number}/parent";
 /// axum route pattern; build concrete paths with [`forge_item_blocked_by`].
 pub const FORGE_ITEM_BLOCKED_BY: &str = "/v1/forge/items/{owner}/{name}/{number}/blocked-by";
+/// axum route pattern; build concrete paths with [`forge_item_comment`].
+pub const FORGE_ITEM_COMMENT: &str = "/v1/forge/items/{owner}/{name}/{number}/comment";
+/// axum route pattern; build concrete paths with [`forge_item_assignees`].
+pub const FORGE_ITEM_ASSIGNEES: &str = "/v1/forge/items/{owner}/{name}/{number}/assignees";
+
+pub fn forge_item_comment(repo: &str, number: u64) -> String {
+    format!("{}/comment", forge_item(repo, number))
+}
+
+pub fn forge_item_assignees(repo: &str, number: u64) -> String {
+    format!("{}/assignees", forge_item(repo, number))
+}
+
 /// axum route pattern; build concrete paths with [`forge_item_status`].
 pub const FORGE_ITEM_STATUS: &str = "/v1/forge/items/{owner}/{name}/{number}/status";
 
@@ -164,6 +181,13 @@ pub fn user_default(kind: &str) -> String {
 
 /// Sends one test desktop notification (`POST`), whatever the settings say.
 pub const NOTIFY_TEST: &str = "/v1/notify/test";
+
+/// Checks for a new vett release now, even with `updates.check` off (`POST`,
+/// [`crate::UpdateCheckDto`]).
+pub const UPDATE_CHECK: &str = "/v1/update/check";
+/// `vett update` replaced the binary (`POST` [`crate::UpdateInstalledReq`],
+/// [`crate::UpdateInstalledDto`]): records it and restarts the daemon once idle.
+pub const UPDATE_INSTALLED: &str = "/v1/update/installed";
 
 /// Agent cost totals (`GET`, [`crate::CostParams`]).
 pub const COSTS: &str = "/v1/costs";

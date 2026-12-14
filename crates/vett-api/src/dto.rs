@@ -18,6 +18,55 @@ pub struct NotifyTestDto {
     pub enabled: bool,
 }
 
+/// A vett release newer than the running daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDto {
+    /// The running version, e.g. `0.4.0`.
+    pub current: String,
+    /// The newest release, e.g. `0.4.1`.
+    pub latest: String,
+    /// Its tag, e.g. `v0.4.1`.
+    pub tag: String,
+    pub notes_url: String,
+}
+
+/// Answer of `POST /v1/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckDto {
+    /// The daemon's version.
+    pub current: String,
+    /// The newest newer release; `None` when vett is up to date.
+    pub available: Option<UpdateDto>,
+    /// `updates.auto`.
+    pub auto: String,
+    /// `updates.check`.
+    pub checks: bool,
+}
+
+/// Body of `POST /v1/update/installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstalledReq {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub rolled_back: bool,
+}
+
+/// Answer of `POST /v1/update/installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstalledDto {
+    /// The daemon restarts now (`false`: once the work in `waiting_for` ended).
+    pub restarting_now: bool,
+    /// What it waits for, e.g. `1 build running`; empty when restarting now.
+    #[serde(default)]
+    pub waiting_for: String,
+    /// The installed vett is older than the daemon (a downgrade or rollback): it may not be
+    /// able to open the daemon's database, so the daemon keeps running until restarted by
+    /// hand (`vett daemon restart`, which checks first from vett 0.4.0 on).
+    #[serde(default)]
+    pub manual: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusDto {
     pub version: String,
@@ -34,6 +83,9 @@ pub struct StatusDto {
     pub reviews_running: usize,
     #[serde(default)]
     pub reviews_queued: usize,
+    /// Queued reviews in start order, each with the limit holding it.
+    #[serde(default)]
+    pub review_queue: Vec<QueuedReviewDto>,
     /// Drafted reviews waiting to be posted (or discarded).
     #[serde(default)]
     pub reviews_drafted: usize,
@@ -49,6 +101,12 @@ pub struct StatusDto {
     /// The GitHub API budgets; `None` when they could not be read.
     #[serde(default)]
     pub github: Option<GhLimitsDto>,
+    /// A newer vett release, found by the last check (boxed: rarely there).
+    #[serde(default)]
+    pub update: Option<Box<UpdateDto>>,
+    /// The binary was updated; the daemon restarts on it once idle.
+    #[serde(default)]
+    pub restart_pending: bool,
 }
 
 /// One GitHub API budget (`GET /rate_limit`).
@@ -104,6 +162,18 @@ impl RecoveredDto {
     pub fn any(&self) -> bool {
         *self != Self::default()
     }
+}
+
+/// A queued review and why it waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedReviewDto {
+    pub id: String,
+    pub repo: String,
+    pub number: u64,
+    pub priority: String,
+    /// The limit holding it; `None` when it only waits its turn.
+    #[serde(default)]
+    pub held_by: Option<String>,
 }
 
 /// A remote build host's load.
@@ -255,6 +325,12 @@ pub struct IssueDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// The sub-issue parent's number; `null` when it has none.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -817,6 +893,11 @@ pub struct CreateTaskReq {
     /// seeds the worktree branch while keeping `base` (or the default branch) for PRs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    /// An open pull request (of the project's repository) to work on: the task's branch is
+    /// its head branch, so pushing it updates the pull request, and the task follows it. An
+    /// empty `name` then means its title. Not with `base` or `pr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_pr: Option<u64>,
 }
 
 /// An issue a task is started from.
@@ -1726,6 +1807,12 @@ pub struct ForgeItemDto {
     /// Where it sits on its GitHub Projects board; `null` when on none or unknown.
     #[serde(default)]
     pub board_status: Option<BoardStatusDto>,
+    /// Issues only: the sub-issue parent's number; `null` when none or unknown.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// Issues only: the open issues blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 /// A pull request linked to (closing) an issue.
@@ -1797,6 +1884,12 @@ pub struct ViewItemDto {
     pub priority: Option<BoardStatusDto>,
     #[serde(default)]
     pub linked_prs: Vec<u64>,
+    /// The sub-issue parent, when in the same repository.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The open issues of the same repository blocking it.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 /// Body of `GET /v1/forge/project-views/items`: the view's issues, filtered by GitHub and
@@ -1968,6 +2061,10 @@ pub enum ItemChangeDto {
         by: u64,
         blocked: bool,
     },
+    /// These logins were added to the issue's assignees.
+    Assignees {
+        add: Vec<String>,
+    },
     /// The item now has Status `status` on board `board` (its title).
     Status {
         board: String,
@@ -1994,7 +2091,25 @@ pub struct SetParentReq {
     pub parent: Option<u64>,
 }
 
-/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: marks the issue as
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/assignees`: logins to add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddAssigneesReq {
+    pub add: Vec<String>,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/comment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentReq {
+    pub body: String,
+}
+
+/// A posted comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentDto {
+    pub url: String,
+}
+
+/// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: issue `number` is
 /// blocked by issue `by` (`blocked`), or no longer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetBlockedByReq {

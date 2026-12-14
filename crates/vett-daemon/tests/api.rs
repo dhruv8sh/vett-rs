@@ -33,6 +33,7 @@ pub struct Harness {
     pub notifier: Arc<vett_testkit::fakes::FakeNotifier>,
     pub processes: Arc<vett_testkit::fakes::FakeProcesses>,
     pub clock: Arc<FixedClock>,
+    pub releases: Arc<vett_testkit::fakes::FakeReleases>,
     /// The fake runner of each configured remote, by name.
     pub remotes: Remotes,
 }
@@ -77,6 +78,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let clock = Arc::new(FixedClock::default());
     let remotes = Remotes::default();
     let processes = Arc::new(vett_testkit::fakes::FakeProcesses::default());
+    let releases = Arc::new(vett_testkit::fakes::FakeReleases::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
@@ -105,6 +107,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
                 Ok(runner as Arc<dyn vett_core::ports::RemoteBuildRunner>)
             })
         },
+        releases: releases.clone(),
     };
     let state = AppState::new(ports, Paths::from_home(home.path()), config).unwrap();
     let app = vett_daemon::app(state.clone());
@@ -123,6 +126,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         notifier,
         processes,
         clock,
+        releases,
         remotes,
     }
 }
@@ -5185,4 +5189,343 @@ async fn github_poll_delay_backs_off_as_the_budget_drops() {
     // Both below the floor: wait for the reset.
     h.forge.set_rate_limits(gh_limits(0, 0));
     assert!(h.state.github_poll_delay(base).await > Duration::from_secs(3600));
+}
+
+mod issue_graph {
+    use vett_core::issue_graph::{GraphIssue, IssueKey};
+
+    use super::*;
+
+    fn gi(n: u64, blocked_by: &[u64]) -> GraphIssue {
+        let repo: vett_core::project::RepoSlug = "acme/widget".parse().unwrap();
+        GraphIssue {
+            stub: false,
+            author: "ann".into(),
+            milestone: Some("v1".into()),
+            blocked_by: blocked_by
+                .iter()
+                .map(|b| IssueKey::new(repo.clone(), *b))
+                .collect(),
+            ..GraphIssue::stub(
+                IssueKey::new(repo.clone(), n),
+                format!("Issue {n}"),
+                ItemState::Open,
+                format!("https://github.com/acme/widget/issues/{n}"),
+            )
+        }
+    }
+
+    /// 1 ← 2 ← 3 (chain), 4 alone and assigned to octocat, 5 blocked by closed 6.
+    async fn seeded() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.forge.add_graph_issue(gi(1, &[]));
+        h.forge.add_graph_issue(gi(2, &[1]));
+        h.forge.add_graph_issue(gi(3, &[2]));
+        h.forge.add_graph_issue(GraphIssue {
+            assignees: vec!["octocat".into()],
+            ..gi(4, &[])
+        });
+        h.forge.add_graph_issue(gi(5, &[6]));
+        let mut six = gi(6, &[]);
+        six.state = ItemState::Closed;
+        six.stub = true;
+        h.forge.add_graph_issue(six);
+        h
+    }
+
+    #[tokio::test]
+    async fn the_graph_has_ready_blocked_and_the_critical_path() {
+        let h = seeded().await;
+        let (status, body) = call(&h.app, "GET", "/v1forge/issues/graph", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|k| {
+                    k.as_str()
+                        .unwrap()
+                        .trim_start_matches("acme/widget")
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(keys(&body["ready"]), ["#1", "#4", "#5"]);
+        assert_eq!(body["blocked"][0]["key"], "acme/widget#2");
+        assert_eq!(body["blocked"][0]["by"], json!(["acme/widget#1"]));
+        assert_eq!(body["critical_paths"][0]["milestone"], "v1");
+        assert_eq!(keys(&body["critical_paths"][0]["path"]), ["#1", "#2", "#3"]);
+        let nodes: Vec<(u64, &str)> = body["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["number"].as_u64().unwrap(), n["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (1, "ready"),
+                (2, "blocked"),
+                (3, "blocked"),
+                (4, "ready"),
+                (5, "ready"),
+                (6, "done")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_root_and_me() {
+        let h = seeded().await;
+        let (_, body) = call(&h.app, "GET", "/v1/forge/issues/graph?assignee=%40me", None).await;
+        assert_eq!(body["nodes"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["nodes"][0]["number"], 4);
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/issues/graph?projects=acme%2Fwidget&root=2",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let numbers: Vec<u64> = body["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        let (status, body) = call(&h.app, "GET", "/v1/forge/issues/graph?root=2", None).await;
+        assert_eq!(status, StatusCode::OK, "one repository registered: {body}");
+        h.register("/src/gadget", "acme/gadget").await;
+        let (status, body) = call(&h.app, "GET", "/v1/forge/issues/graph?root=2", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            "/v1/forge/issues/graph?root=acme%2Fwidget%2399",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_fetch_is_cached_until_refresh_or_a_link_changes() {
+        let h = seeded().await;
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        call(&h.app, "GET", "/v1/forge/issues/graph?milestone=v1", None).await;
+        assert_eq!(h.forge.graph_calls(), 1);
+        call(&h.app, "GET", "/v1/forge/issues/graph?refresh=true", None).await;
+        assert_eq!(h.forge.graph_calls(), 2);
+        // Closed issues are not in the open fetch.
+        call(&h.app, "GET", "/v1/forge/issues/graph?state=all", None).await;
+        assert_eq!(h.forge.graph_calls(), 3);
+        call(&h.app, "GET", "/v1/forge/issues/graph?state=open", None).await;
+        assert_eq!(
+            h.forge.graph_calls(),
+            3,
+            "the full fetch serves open requests"
+        );
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/3/blocked-by",
+            Some(json!({"by": 4, "blocked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        assert_eq!(h.forge.graph_calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn comments_and_assignees_go_to_registered_repositories_only() {
+        let h = seeded().await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/5/comment",
+            Some(json!({"body": "graph"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["url"].as_str().unwrap().contains("issuecomment"),
+            "{body}"
+        );
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/5/comment",
+            Some(json!({"body": "  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/other/5/comment",
+            Some(json!({"body": "x"})),
+        )
+        .await;
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(h.forge.comments().len(), 1);
+
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/v1/forge/items/acme/widget/2/assignees",
+            Some(json!({"add": ["bob"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["change"].as_str(), &body["add"]),
+            (Some("assignees"), &json!(["bob"])),
+            "{body}"
+        );
+        assert_eq!(h.forge.assigned()[0].2, ["bob"]);
+        call(&h.app, "GET", "/v1/forge/issues/graph", None).await;
+        assert_eq!(
+            h.forge.graph_calls(),
+            2,
+            "assigning clears the cached graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plan_splits_open_work_into_lanes() {
+        let h = seeded().await;
+        let (status, body) = call(&h.app, "GET", "/v1/forge/issues/plan?devs=2", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lanes"][0]["name"], "octocat");
+        assert_eq!(body["lanes"][1]["name"], "lane 2");
+        assert_eq!(body["waves"], 3);
+        assert_eq!(body["items"].as_array().unwrap().len(), 5);
+        let loads: Vec<u64> = body["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["load"].as_u64().unwrap())
+            .collect();
+        assert!(
+            loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1,
+            "{loads:?}"
+        );
+        let (status, _) = call(&h.app, "GET", "/v1/forge/issues/plan?devs=0", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+mod updates {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_check_finds_a_release_and_status_hints_it() {
+        let h = harness();
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["update"], Value::Null);
+        h.releases.set(&["v0.1.0", "v99.0.0"]);
+        let (code, body) = call(&h.app, "POST", "/v1/update/check", None).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["available"]["latest"], "99.0.0");
+        assert_eq!(body["auto"], "notify");
+        assert_eq!(body["checks"], true);
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["update"]["tag"], "v99.0.0");
+        let events = h.state.events.since(0, 100).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind.as_str() == "vett.update_available")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_install_restarts_the_daemon_only_once_idle() {
+        let h = harness();
+        // A build is running: the restart waits.
+        let (code, build) = call(&h.app, "POST", "/v1/builds", Some(submit("make a"))).await;
+        assert_eq!(code, StatusCode::OK, "{build}");
+        wait_for_state(&h.app, build["id"].as_str().unwrap(), "running").await;
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": "99.0.0"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["restarting_now"], false, "{body}");
+        assert!(
+            body["waiting_for"].as_str().unwrap().contains("build"),
+            "{body}"
+        );
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["restart_pending"], true);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!h.state.is_shutting_down());
+        assert!(!h.state.restarting());
+
+        h.runner
+            .finish("make a", vett_core::build::BuildOutcome::Exited(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !h.state.is_shutting_down() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(h.state.is_shutting_down());
+        assert!(h.state.restarting());
+        let events = h.state.events.since(0, 100).await.unwrap();
+        let updated: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind.as_str() == "vett.updated")
+            .collect();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].payload["to"], "99.0.0");
+    }
+
+    #[tokio::test]
+    async fn an_older_vett_does_not_take_over_on_its_own() {
+        let h = harness();
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": "0.3.1", "rolled_back": true})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manual"], true, "{body}");
+        assert_eq!(body["restarting_now"], false);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!h.state.is_shutting_down());
+        let (_, status) = call(&h.app, "GET", "/v1/status", None).await;
+        assert_eq!(status["restart_pending"], false);
+    }
+
+    #[tokio::test]
+    async fn an_idle_daemon_restarts_at_once() {
+        let h = harness();
+        let (code, body) = call(
+            &h.app,
+            "POST",
+            "/v1/update/installed",
+            Some(json!({"from": "0.4.0", "to": vett_api::VERSION})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["restarting_now"], true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !h.state.is_shutting_down() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(h.state.restarting());
+    }
 }

@@ -5898,6 +5898,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vett-agent-codex"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vett-core",
+ "vett-proc",
+ "which",
+]
+
+[[package]]
 name = "vett-api"
 version = "0.4.0"
 dependencies = [
@@ -5954,6 +5967,7 @@ dependencies = [
  "async-trait",
  "futures",
  "jiff",
+ "semver",
  "serde",
  "serde_json",
  "shlex",
@@ -5982,6 +5996,7 @@ dependencies = [
  "rcgen",
  "rustix 1.1.6",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -5994,6 +6009,7 @@ dependencies = [
  "tower",
  "tracing",
  "vett-agent-claude",
+ "vett-agent-codex",
  "vett-api",
  "vett-build",
  "vett-client",
@@ -6121,9 +6137,12 @@ dependencies = [
  "dialoguer",
  "futures",
  "jiff",
+ "percent-encoding",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",

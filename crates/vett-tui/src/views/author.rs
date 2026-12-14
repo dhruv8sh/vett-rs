@@ -318,6 +318,8 @@ pub fn key(app: &mut App, mut form: Box<AuthorForm>, key: KeyEvent) -> Vec<Effec
                     body: form.body.clone(),
                     linked_prs: Vec::new(),
                     board_status: None,
+                    parent: None,
+                    blocked_by: Vec::new(),
                 };
                 app.modal = None;
                 return super::milestones::launch_issue(app, &issue.repo.clone(), &issue);

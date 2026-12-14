@@ -114,6 +114,9 @@ pub enum Command {
         #[command(subcommand)]
         command: DeviceCommand,
     },
+    /// Update vett to the newest release (or `--to` a tag), or `--rollback` to the previous one
+    #[command(after_help = crate::commands::update::UPDATE_HELP)]
+    Update(UpdateArgs),
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
@@ -243,6 +246,26 @@ pub enum DeviceCommand {
 pub enum NotifyCommand {
     /// Send one test notification through the daemon (whatever the settings say)
     Test,
+}
+
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
+pub struct UpdateArgs {
+    /// Only report whether a newer release is out, and how this vett would be updated
+    #[arg(long, conflicts_with_all = ["rollback", "yes", "to"])]
+    pub check: bool,
+    /// Update without showing the release notes and asking first
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Update to this release tag (e.g. `v0.4.1`), also an older one
+    #[arg(long, value_name = "TAG", conflicts_with = "rollback")]
+    pub to: Option<String>,
+    /// Restore the version the last update replaced
+    #[arg(long)]
+    pub rollback: bool,
+    /// Started by the daemon under `updates.auto = install`: never asks, never downgrades
+    #[arg(long, hide = true)]
+    pub auto: bool,
 }
 
 #[derive(Debug, Args)]
@@ -472,7 +495,7 @@ pub enum BranchCommand {
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
     /// Create a task: a branch `vett/<slug>` and a worktree for it
-    New(TaskNewArgs),
+    New(Box<TaskNewArgs>),
     /// List tasks, most urgent first, then most recently updated
     List {
         /// Only this project (name, id, root or owner/name); repeatable
@@ -525,7 +548,7 @@ pub enum TaskCommand {
     },
     /// Open an interactive Claude Code session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
-    Launch(TaskLaunchArgs),
+    Launch(Box<TaskLaunchArgs>),
     /// Remove the worktrees abandoned (and, with --done, done) tasks left behind (branches are kept)
     Prune {
         /// Only this project (name or id)
@@ -574,13 +597,19 @@ pub enum TaskCommand {
 
 #[derive(Debug, Args)]
 pub struct TaskNewArgs {
-    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title)
-    #[arg(required_unless_present = "from_issue")]
+    /// What the task is, e.g. "Fix login" (default with --from-issue: the issue's title;
+    /// with --pr: the pull request's)
+    #[arg(required_unless_present_any = ["from_issue", "pr"])]
     pub name: Option<String>,
     /// The issue of the project's repository the task is for, `N` or `#N`: the pull request
     /// closes it, and its sessions start with its title, labels, body and comments
     #[arg(long, value_name = "N")]
     pub from_issue: Option<String>,
+    /// Work on open pull request N (of the project's repository) on its own branch: the
+    /// worktree checks out the pull request's head branch, `git push` there updates the pull
+    /// request, and the task follows it. Its base is the pull request's
+    #[arg(long, value_name = "N", conflicts_with_all = ["base", "issue", "from_issue"])]
+    pub pr: Option<String>,
     /// Project name or id (default: the project containing the current directory)
     #[arg(long)]
     pub project: Option<String>,
@@ -1342,6 +1371,147 @@ pub enum IssueCommand {
     Block(IssueBlockArgs),
     /// Set an issue's Status on the project's board (`[projects."owner/name"] board`)
     Status(ItemStatusArgs),
+    /// The dependency graph across issues (parents and blockers), as a tree, dot, Mermaid
+    /// or JSON, or drawn to a file with --diagram
+    #[command(after_help = GRAPH_HELP)]
+    Graph(IssueGraphArgs),
+    /// Open issues you can start now: nothing open blocks them and they have no open
+    /// sub-issues
+    Ready(IssueReadyArgs),
+    /// Split the open issues among developers: waves that can run in parallel, and one
+    /// lane per developer with few hand-offs
+    #[command(after_help = PLAN_HELP)]
+    Plan(IssuePlanArgs),
+}
+
+const GRAPH_HELP: &str = "\
+By default the graph shows open issues of every registered project, and closed issues only
+while they block an open one. Blockers outside the filters are shown dashed.
+
+Examples:
+  vett issue graph --current --milestone v0.5.0
+  vett issue graph --root 44 --format mermaid
+  vett issue graph --label bug --diagram graph.svg   (needs Graphviz `dot`)
+  vett issue graph --milestone v0.5.0 --diagram graph.md";
+
+const PLAN_HELP: &str = "\
+Sizes come from `size:N`, `size:S|M|L|XL`, `estimate:N` or `points:N` labels (1 otherwise).
+Issues already assigned to a named developer stay in that developer's lane.
+
+Examples:
+  vett issue plan --current --milestone v0.5.0 --devs 3
+  vett issue plan --devs alice,bob --diagram plan.md";
+
+/// Which issues the graph, ready list and plan cover. Filters combine.
+#[derive(Debug, Args)]
+pub struct IssueGraphFilterArgs {
+    /// Only the project containing the current directory
+    #[arg(long, conflicts_with = "project")]
+    pub current: bool,
+    /// Only this project (name, id, root or owner/name); repeatable
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Vec<String>,
+    /// Only issues in this milestone
+    #[arg(long)]
+    pub milestone: Option<String>,
+    /// Only issues with this label; repeatable (all must match)
+    #[arg(long = "label", value_name = "LABEL")]
+    pub labels: Vec<String>,
+    /// Issues by state (default: open, and closed ones that block an open one)
+    #[arg(long, value_enum)]
+    pub state: Option<GraphStateArg>,
+    /// Only issues assigned to this login (`@me` for you)
+    #[arg(long)]
+    pub assignee: Option<String>,
+    /// Only issues opened by this login (`@me` for you)
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Only issues in this board Status, e.g. `Todo`
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Only this issue's sub-tree and what blocks or depends on it (`N` or `owner/name#N`)
+    #[arg(long, value_name = "ISSUE")]
+    pub root: Option<String>,
+    /// Only issues whose title contains this text (or `#N`)
+    #[arg(long, short = 'q')]
+    pub query: Option<String>,
+    /// Fetch from GitHub now instead of reusing the last two minutes' fetch
+    #[arg(long)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GraphStateArg {
+    Open,
+    Closed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphFormat {
+    Tree,
+    Dot,
+    Mermaid,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueGraphArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = GraphFormat::Tree)]
+    pub format: GraphFormat,
+    /// Draw it to FILE: `.svg`/`.png`/`.pdf` (Graphviz), `.dot`/`.gv`, `.mmd` (Mermaid), or
+    /// `.md` (Mermaid in Markdown)
+    #[arg(long, value_name = "FILE")]
+    pub diagram: Option<PathBuf>,
+    /// Comment the graph (Mermaid) on this issue or pull request (`N` or `owner/name#N`),
+    /// after showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Do not ask before posting
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueReadyArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct IssuePlanArgs {
+    #[command(flatten)]
+    pub filter: IssueGraphFilterArgs,
+    /// How many developers, or their comma-separated logins
+    #[arg(long, default_value = "1", value_name = "N|LOGINS")]
+    pub devs: String,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = GraphFormat::Tree)]
+    pub format: GraphFormat,
+    /// Draw the swimlanes to FILE (as for `vett issue graph --diagram`)
+    #[arg(long, value_name = "FILE")]
+    pub diagram: Option<PathBuf>,
+    /// Comment the plan on this issue or pull request (`N` or `owner/name#N`), after
+    /// showing it and asking
+    #[arg(long, value_name = "ISSUE")]
+    pub post: Option<String>,
+    /// Re-plan from a previous plan (`--format json` output, or `--save`'s file): its issues
+    /// stay in their lanes where balance allows, and what changed is listed
+    #[arg(long, value_name = "PLAN.json")]
+    pub since: Option<PathBuf>,
+    /// Also write the plan as JSON to FILE, for a later `--since`
+    #[arg(long, value_name = "PLAN.json")]
+    pub save: Option<PathBuf>,
+    /// Assign each unassigned issue on GitHub to its lane's developer (needs --devs with
+    /// logins), after listing them and asking
+    #[arg(long)]
+    pub assign: bool,
+    /// Do not ask before posting or assigning
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1567,6 +1737,26 @@ mod link_tests {
         };
         assert!(a.dry_run && a.stack && a.force);
     }
+
+    #[test]
+    fn task_new_pr_needs_no_name_and_no_base() {
+        let Command::Task {
+            command: super::TaskCommand::New(a),
+        } = parse(&["vett", "task", "new", "--pr", "21"])
+        else {
+            panic!("not task new");
+        };
+        assert_eq!(a.pr.as_deref(), Some("21"));
+        assert_eq!(a.name, None);
+        assert!(
+            Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--base", "main"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["vett", "task", "new"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vett", "task", "new", "--pr", "21", "--from-issue", "42"])
+                .is_err()
+        );
+    }
 }
 
 pub const AUTHOR_HELP: &str = "\
@@ -1577,8 +1767,8 @@ creating anything; elsewhere pass --yes.";
 /// The agent that drafts the text.
 #[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
 pub struct AuthorArgs {
-    /// The agent (only `claude`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    /// The agent: `claude` or `codex`
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
     pub agent: Option<String>,
     /// The model (default: the project's `agent.pr_issue.model`)
     #[arg(long, value_name = "MODEL")]

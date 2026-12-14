@@ -9,7 +9,7 @@ use vett_core::Timestamp;
 use vett_core::error::PortError;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, Processes,
+    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, Processes, ReleaseSource,
     RemoteBuildRunner, ReviewStore, SleepInhibitor, StateStore, Store, SystemLoad, TaskStore, Vcs,
 };
 use vett_core::services::authoring::AuthoringService;
@@ -29,6 +29,7 @@ use vett_core::services::reviews::{self, ReviewPaths, ReviewService};
 use vett_core::services::selection::SelectionService;
 use vett_core::services::settings::SettingsService;
 use vett_core::services::tasks::TaskService;
+use vett_core::services::update::{Checked, UpdateService};
 use vett_core::services::worktrees::WorktreeService;
 use vett_paths::Paths;
 
@@ -47,6 +48,14 @@ pub const WORKTREE_EVAL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const WORKTREE_EVAL_FIRST: Duration = Duration::from_secs(3);
 /// How long after starting the daemon first applies it, so startup stays quick.
 const WORKTREE_GC_FIRST: Duration = Duration::from_secs(5 * 60);
+/// How often the daemon looks whether a release check is due (`updates.check_hours`).
+const UPDATE_TICK: Duration = Duration::from_secs(15 * 60);
+/// How often it looks again while an automatic install waits for the work to end.
+const UPDATE_WAIT_TICK: Duration = Duration::from_secs(60);
+/// How long after starting the daemon first checks for a release, so startup stays quick.
+const UPDATE_FIRST: Duration = Duration::from_secs(10);
+/// How often a pending restart looks whether the work has ended.
+const RESTART_TICK: Duration = Duration::from_secs(2);
 
 pub struct Ports {
     pub store: Arc<dyn Store>,
@@ -73,6 +82,8 @@ pub struct Ports {
     pub costs: Arc<dyn CostStore>,
     /// Makes the runner of each configured `[remote.NAME]`.
     pub remotes: RemoteFactory,
+    /// vett's release tags, for `updates.*`.
+    pub releases: Arc<dyn ReleaseSource>,
 }
 
 /// Makes a remote build runner from its name and `[remote.NAME]` settings.
@@ -98,6 +109,7 @@ pub struct Inner {
     pub settings: Arc<SettingsService>,
     pub keep_awake: Arc<KeepAwakeService>,
     pub notify: Arc<NotifyService>,
+    pub update: Arc<UpdateService>,
     pub costs: Arc<CostService>,
     pub agent: Arc<dyn AgentLocator>,
     pub events: Arc<EventLog>,
@@ -117,6 +129,15 @@ pub struct Inner {
     worktree_eval_lock: tokio::sync::Mutex<()>,
     /// An evaluation requested by an event is waiting to run.
     worktree_eval_pending: std::sync::atomic::AtomicBool,
+    /// The binary was updated: restart once idle.
+    restart_pending: std::sync::atomic::AtomicBool,
+    /// The daemon is stopping to restart on the updated binary.
+    restarting: std::sync::atomic::AtomicBool,
+    /// Restarts run the updated binary's `vett daemon restart` (off in tests, where the
+    /// binary is a test harness: the daemon then only stops).
+    self_restart: std::sync::atomic::AtomicBool,
+    /// This daemon's binary, recorded at start: after an update it names the new one.
+    pub exe: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -236,6 +257,30 @@ fn forge_services(
 }
 
 /// The runner and limits of each configured `[remote.NAME]`.
+/// The build queue, with the configured limits and remote hosts.
+fn build_service(
+    ports: &Ports,
+    paths: &Paths,
+    config: &Config,
+    events: &Arc<EventLog>,
+) -> anyhow::Result<Arc<BuildService>> {
+    let limits = config.builds.limits(ports.load.snapshot().cpus)?;
+    let remotes = remote_hosts(ports, config)?;
+    Ok(Arc::new(
+        BuildService::new(
+            ports.builds.clone(),
+            ports.runner.clone(),
+            ports.load.clone(),
+            ports.clock.clone(),
+            ports.ids.clone(),
+            events.clone(),
+            paths.log_dir().join("builds"),
+            limits,
+        )
+        .with_remotes(remotes),
+    ))
+}
+
 fn remote_hosts(
     ports: &Ports,
     config: &Config,
@@ -353,6 +398,21 @@ fn notify_service(
     ))
 }
 
+fn update_service(
+    ports: &Ports,
+    settings: &Arc<SettingsService>,
+    events: &Arc<EventLog>,
+) -> anyhow::Result<Arc<UpdateService>> {
+    Ok(Arc::new(UpdateService::new(
+        ports.releases.clone(),
+        settings.clone(),
+        ports.state.clone(),
+        ports.clock.clone(),
+        events.clone(),
+        semver::Version::parse(vett_api::VERSION)?,
+    )))
+}
+
 impl AppState {
     /// Fails when the config's `[builds]` limits are invalid.
     pub fn new(ports: Ports, paths: Paths, config: Config) -> anyhow::Result<Self> {
@@ -379,21 +439,7 @@ impl AppState {
 
         let base = BaseService::new(ports.store.clone(), ports.forge.clone(), ports.vcs.clone());
 
-        let limits = config.builds.limits(ports.load.snapshot().cpus)?;
-        let remotes = remote_hosts(&ports, &config)?;
-        let builds = Arc::new(
-            BuildService::new(
-                ports.builds.clone(),
-                ports.runner.clone(),
-                ports.load.clone(),
-                ports.clock.clone(),
-                ports.ids.clone(),
-                events.clone(),
-                paths.log_dir().join("builds"),
-                limits,
-            )
-            .with_remotes(remotes),
-        );
+        let builds = build_service(&ports, &paths, &config, &events)?;
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let selection = selection_service(&ports, &guides, &settings);
@@ -413,11 +459,15 @@ impl AppState {
             )
             .with_board_prefs(boards)
             .with_settings(settings.clone())
-            .with_costs(costs.clone()),
+            .with_costs(costs.clone())
+            .with_limits(vett_core::services::reviews::AgentLimits(
+                config.agents.limits.clone(),
+            )),
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);
         let notify = notify_service(&ports, &settings, &events);
+        let update = update_service(&ports, &settings, &events)?;
 
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
@@ -436,6 +486,7 @@ impl AppState {
             settings,
             keep_awake,
             notify,
+            update,
             costs,
             agent: ports.agent,
             events,
@@ -451,6 +502,10 @@ impl AppState {
             recovered: std::sync::Mutex::default(),
             worktree_eval_lock: tokio::sync::Mutex::new(()),
             worktree_eval_pending: std::sync::atomic::AtomicBool::new(false),
+            restart_pending: std::sync::atomic::AtomicBool::new(false),
+            restarting: std::sync::atomic::AtomicBool::new(false),
+            self_restart: std::sync::atomic::AtomicBool::new(false),
+            exe: std::env::current_exe().ok(),
         })))
     }
 
@@ -605,6 +660,188 @@ impl AppState {
             builds_running: self.builds.running_count().await,
             builds_queued: self.builds.queued_count().await.unwrap_or(0),
             helpers: 0,
+        }
+    }
+
+    /// All the work that must end before the daemon restarts on an updated binary: queued
+    /// and running reviews and builds, and agent helper calls.
+    pub async fn work(&self) -> vett_core::power::Busy {
+        let mut busy = self.busy().await;
+        busy.helpers = self.keep_awake.helper_count();
+        busy
+    }
+
+    /// Whether the binary was updated and the daemon waits to restart on it.
+    pub fn restart_pending(&self) -> bool {
+        self.restart_pending.load(Ordering::SeqCst)
+    }
+
+    /// Whether the daemon is stopping to restart on the updated binary.
+    pub fn restarting(&self) -> bool {
+        self.restarting.load(Ordering::SeqCst)
+    }
+
+    /// Restarts the daemon on the updated binary once no work is left (see [`Self::work`]).
+    /// `None` when it restarts now, else what it waits for.
+    pub async fn restart_when_idle(&self) -> Option<String> {
+        let waiting = self.work().await.reason();
+        if self.restart_pending.swap(true, Ordering::SeqCst) {
+            return waiting;
+        }
+        if let Some(reason) = &waiting {
+            tracing::info!(%reason, "vett was updated: restarting once idle");
+        } else {
+            tracing::info!("vett was updated: restarting");
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            loop {
+                if state.work().await.total() == 0 {
+                    state.restart_now().await;
+                    break;
+                }
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(RESTART_TICK) => {}
+                }
+            }
+        });
+        waiting
+    }
+
+    /// Lets restarts run the updated binary (see [`Self::restart_now`]).
+    pub fn enable_self_restart(&self) {
+        self.self_restart.store(true, Ordering::SeqCst);
+    }
+
+    /// Restarts on the updated binary: its own `vett daemon restart` checks first that it
+    /// can start here (config, database schema) and only then stops this daemon and starts
+    /// itself, so a binary that cannot take over (an older one, after a rollback across a
+    /// schema change) leaves this daemon running.
+    async fn restart_now(&self) {
+        self.restarting.store(true, Ordering::SeqCst);
+        let exe = match &self.exe {
+            Some(exe) if self.self_restart.load(Ordering::SeqCst) => exe.clone(),
+            _ => {
+                self.request_shutdown();
+                return;
+            }
+        };
+        tracing::info!(exe = %exe.display(), "restarting on the updated vett");
+        let out = tokio::process::Command::new(&exe)
+            .args(["daemon", "restart"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        // On success this daemon was stopped (it is shutting down by now).
+        let reason = match out {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        self.restarting.store(false, Ordering::SeqCst);
+        self.restart_pending.store(false, Ordering::SeqCst);
+        tracing::warn!(
+            exe = %exe.display(),
+            %reason,
+            "the updated vett cannot take over; this daemon keeps running"
+        );
+    }
+
+    /// Checks for new vett releases [`UPDATE_FIRST`] after starting and then whenever
+    /// `updates.check_hours` passed (while `updates.check` is on), and under
+    /// `updates.auto = install` starts `vett update` once nothing is running.
+    pub fn start_updates(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let stopping = state.shutdown_requested();
+            tokio::pin!(stopping);
+            let mut wait = UPDATE_FIRST;
+            loop {
+                tokio::select! {
+                    () = &mut stopping => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                wait = state.update_tick().await;
+            }
+        });
+    }
+
+    /// One round of [`Self::start_updates`]; returns how long to wait for the next.
+    async fn update_tick(&self) -> Duration {
+        match self.update.due().await {
+            Ok(true) => match self.update.check(false).await {
+                Ok(Checked::Available { info, .. }) => {
+                    tracing::info!(latest = %info.latest, "a new vett release is available");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::info!(%e, "checking for a new vett release failed"),
+            },
+            Ok(false) => {}
+            Err(e) => tracing::debug!(%e, "reading the release check state failed"),
+        }
+        let pending = self.update.auto().await == vett_core::update::AutoMode::Install
+            && !self.restart_pending()
+            && matches!(self.update.available().await, Ok(Some(_)));
+        if !pending {
+            return UPDATE_TICK;
+        }
+        if self.work().await.total() > 0 {
+            return UPDATE_WAIT_TICK;
+        }
+        match self.update.take_auto_install().await {
+            Ok(Some(info)) => self.spawn_auto_update(&info.tag),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%e, "starting the automatic update failed"),
+        }
+        UPDATE_TICK
+    }
+
+    /// Runs `vett update --auto --to <tag>` from this daemon's binary, its output in the
+    /// daemon's log directory (`update.log`).
+    fn spawn_auto_update(&self, tag: &str) {
+        let Some(exe) = self.exe.clone() else {
+            tracing::warn!("cannot update automatically: this daemon's binary is unknown");
+            return;
+        };
+        let log = self.paths.log_dir().join("update.log");
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log);
+        let Ok(out) = out else {
+            tracing::warn!(log = %log.display(), "cannot update automatically: cannot open the log");
+            return;
+        };
+        let err = match out.try_clone() {
+            Ok(err) => err,
+            Err(e) => {
+                tracing::warn!(%e, "cannot update automatically");
+                return;
+            }
+        };
+        tracing::info!(%tag, log = %log.display(), "updating vett automatically");
+        let child = tokio::process::Command::new(&exe)
+            .args(["update", "--auto", "--to", tag])
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn();
+        match child {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    match child.wait().await {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => {
+                            tracing::warn!(%status, "the automatic update failed; see update.log");
+                        }
+                        Err(e) => tracing::warn!(%e, "the automatic update failed"),
+                    }
+                });
+            }
+            Err(e) => tracing::warn!(%e, exe = %exe.display(), "cannot start the automatic update"),
         }
     }
 

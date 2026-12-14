@@ -75,10 +75,16 @@ pub enum EventKind {
     /// Today's agent cost reached 80% of `cost.daily_cap_usd`, or all of it (once a day each).
     #[serde(rename = "cost.cap")]
     CostCap,
+    /// A newer vett release is out (once per release).
+    #[serde(rename = "vett.update_available")]
+    UpdateAvailable,
+    /// vett was updated (or rolled back) to another version.
+    #[serde(rename = "vett.updated")]
+    Updated,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 30] = [
+    pub const ALL: [EventKind; 32] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -109,6 +115,8 @@ impl EventKind {
         Self::KeepAwakeChanged,
         Self::ReviewRequested,
         Self::CostCap,
+        Self::UpdateAvailable,
+        Self::Updated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -143,6 +151,8 @@ impl EventKind {
             Self::KeepAwakeChanged => "power.keep_awake",
             Self::ReviewRequested => "review.requested",
             Self::CostCap => "cost.cap",
+            Self::UpdateAvailable => "vett.update_available",
+            Self::Updated => "vett.updated",
         }
     }
 

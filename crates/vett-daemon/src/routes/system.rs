@@ -2,8 +2,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use vett_api::{
-    ErrorBody, ErrorCode, GhBudgetDto, GhLimitsDto, HealthDto, KeepAwakeDto, ShutdownParams,
-    StatusDto, VERSION,
+    ErrorBody, ErrorCode, GhBudgetDto, GhLimitsDto, HealthDto, KeepAwakeDto, QueuedReviewDto,
+    ShutdownParams, StatusDto, VERSION,
 };
 
 use vett_core::review::ReviewState;
@@ -37,6 +37,19 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         builds_queued: s.builds.queued_count().await?,
         reviews_running: s.reviews.running_count().await,
         reviews_queued: s.reviews.queued_count().await?,
+        review_queue: s
+            .reviews
+            .queue()
+            .await?
+            .into_iter()
+            .map(|q| QueuedReviewDto {
+                id: q.run.id.to_string(),
+                repo: q.run.repo.to_string(),
+                number: q.run.number,
+                priority: q.run.priority.as_str().to_string(),
+                held_by: q.held_by,
+            })
+            .collect(),
         reviews_drafted: s
             .reviews
             .list(&[ReviewState::Drafted], DRAFTED_WINDOW)
@@ -50,6 +63,14 @@ pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiErr
         remotes: remote_status(&s).await?,
         recovered: s.recovered(),
         github: limits_dto(&s, false).await.ok(),
+        update: s
+            .update
+            .available()
+            .await
+            .ok()
+            .flatten()
+            .map(|a| Box::new(update_dto(a))),
+        restart_pending: s.restart_pending(),
     }))
 }
 
@@ -132,6 +153,58 @@ pub async fn shutdown(
     }
     s.request_shutdown();
     Ok(StatusCode::ACCEPTED)
+}
+
+fn update_dto(a: vett_core::update::Available) -> vett_api::UpdateDto {
+    vett_api::UpdateDto {
+        current: a.current,
+        latest: a.latest,
+        tag: a.tag,
+        notes_url: a.notes_url,
+    }
+}
+
+/// Checks for a new release now, whatever `updates.check` says.
+pub async fn update_check(
+    State(s): State<AppState>,
+) -> Result<Json<vett_api::UpdateCheckDto>, ApiError> {
+    use vett_core::services::update::Checked;
+    let available = match s.update.check(true).await? {
+        Checked::Available { info, .. } => Some(update_dto(info)),
+        Checked::UpToDate | Checked::Off => None,
+    };
+    Ok(Json(vett_api::UpdateCheckDto {
+        current: s.update.current().to_string(),
+        available,
+        auto: s.update.auto().await.as_str().to_string(),
+        checks: s.update.enabled().await,
+    }))
+}
+
+/// `vett update` replaced the binary: records it and restarts the daemon once idle.
+pub async fn update_installed(
+    State(s): State<AppState>,
+    Json(req): Json<vett_api::UpdateInstalledReq>,
+) -> Result<Json<vett_api::UpdateInstalledDto>, ApiError> {
+    s.update
+        .installed(&req.from, &req.to, req.rolled_back)
+        .await?;
+    // Older versions may not open this database, and before 0.4.0 their `daemon restart`
+    // did not check first: only the same or a newer vett takes over on its own.
+    let older = semver::Version::parse(&req.to).map_or(true, |to| to < *s.update.current());
+    if older {
+        return Ok(Json(vett_api::UpdateInstalledDto {
+            restarting_now: false,
+            waiting_for: String::new(),
+            manual: true,
+        }));
+    }
+    let waiting_for = s.restart_when_idle().await;
+    Ok(Json(vett_api::UpdateInstalledDto {
+        restarting_now: waiting_for.is_none(),
+        waiting_for: waiting_for.unwrap_or_default(),
+        manual: false,
+    }))
 }
 
 pub async fn notify_test(

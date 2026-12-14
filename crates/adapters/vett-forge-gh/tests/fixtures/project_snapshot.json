@@ -163,6 +163,11 @@
            "nameWithOwner": "acme/widget"
           }
          },
+         "blockedBy": {"nodes": [
+          {"number": 8, "state": "OPEN", "repository": {"nameWithOwner": "acme/widget"}},
+          {"number": 9, "state": "CLOSED", "repository": {"nameWithOwner": "acme/widget"}},
+          {"number": 2, "state": "OPEN", "repository": {"nameWithOwner": "acme/other"}}
+         ]},
          "closedByPullRequestsReferences": {
           "nodes": [
            {
