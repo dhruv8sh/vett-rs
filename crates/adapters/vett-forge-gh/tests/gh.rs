@@ -122,6 +122,13 @@ fn parses_issues() {
     assert_eq!(issues[1].state, ItemState::Closed);
     assert_eq!(issues[0].milestone.as_deref(), Some("v2.1"));
     assert_eq!(issues[1].milestone, None);
+    assert_eq!(issues[0].parent, Some(7));
+    assert_eq!(
+        issues[0].blocked_by,
+        [9],
+        "a closed blocker no longer blocks"
+    );
+    assert_eq!((issues[1].parent, issues[1].blocked_by.len()), (None, 0));
 }
 
 #[test]
@@ -596,6 +603,111 @@ mod milestones_and_labels {
     }
 
     #[test]
+    fn issue_graph_args_are_one_paginated_graphql_query() {
+        use vett_forge_gh::args::{issue_graph_args, issue_graph_query};
+        let args = issue_graph_args(&repo(), false);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={}", issue_graph_query(false)),
+                "-f",
+                "owner=acme",
+                "-f",
+                "name=widget",
+            ]
+        );
+        assert!(issue_graph_query(false).contains("states: [OPEN])"));
+        assert!(issue_graph_query(true).contains("states: [OPEN, CLOSED])"));
+        for part in [
+            "$endCursor: String",
+            "pageInfo { hasNextPage endCursor }",
+            "parent { number title state url repository { nameWithOwner } }",
+            "blockedBy(first: 50)",
+            "closedByPullRequestsReferences(first: 10, includeClosedPrs: true)",
+        ] {
+            assert!(issue_graph_query(false).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn comment_and_assignee_args() {
+        use vett_forge_gh::args::{add_assignees_args, add_comment_args, comment_body};
+        assert_eq!(
+            add_comment_args(&repo(), 4),
+            [
+                "api",
+                "repos/acme/widget/issues/4/comments",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "--jq",
+                ".html_url"
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&comment_body("a \"b\"\n")).unwrap();
+        assert_eq!(body["body"], "a \"b\"\n");
+        assert_eq!(
+            add_assignees_args(&repo(), 4, &["al".into(), "bo".into()]),
+            [
+                "issue",
+                "edit",
+                "4",
+                "--repo",
+                "acme/widget",
+                "--add-assignee",
+                "al,bo"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_the_issue_graph_with_stubs_for_links() {
+        use vett_core::issue_graph::IssueKey;
+        use vett_forge_gh::parse::parse_issue_graph;
+        let issues = parse_issue_graph(&repo(), &read("issue_graph.json")).unwrap();
+        let full: Vec<u64> = issues
+            .iter()
+            .filter(|i| !i.stub)
+            .map(|i| i.key.number)
+            .collect();
+        assert_eq!(full, [1, 2, 3]);
+        let parser = issues
+            .iter()
+            .find(|i| i.key.number == 2 && !i.stub)
+            .unwrap();
+        assert_eq!(parser.author, "ghost");
+        assert_eq!(parser.assignees, ["bob"]);
+        assert_eq!(parser.size(), 3);
+        assert_eq!(parser.parent, Some(IssueKey::new(repo(), 1)));
+        let lib: RepoSlug = "acme/lib".parse().unwrap();
+        assert_eq!(
+            parser.blocked_by,
+            [IssueKey::new(repo(), 9), IssueKey::new(lib.clone(), 4)]
+        );
+        assert_eq!(parser.closing_prs[0].number, 7);
+        assert!(parser.in_progress());
+        let stubs: Vec<(String, ItemState)> = issues
+            .iter()
+            .filter(|i| i.stub)
+            .map(|i| (i.key.to_string(), i.state))
+            .collect();
+        assert_eq!(
+            stubs,
+            [
+                ("acme/widget#1".to_string(), ItemState::Open),
+                ("acme/widget#9".to_string(), ItemState::Closed),
+                ("acme/lib#4".to_string(), ItemState::Open),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_linked_prs_across_pages() {
         let linked = parse_linked_prs(&read("milestone_linked_prs.json")).unwrap();
         assert_eq!(linked.len(), 2, "issues without PRs are left out");
@@ -955,6 +1067,46 @@ mod milestones_and_labels {
             [(1, None), (3, Some("In Review")), (7, Some("Done"))]
         );
         assert_eq!(found[&44][0].status, None);
+    }
+
+    #[test]
+    fn issue_relations_ask_for_each_issue_by_alias() {
+        let query = vett_forge_gh::args::issue_relations_query(&[4, 12]);
+        for part in [
+            "i4: issue(number: 4) { ...L }",
+            "i12: issue(number: 12) { ...L }",
+            "fragment L on Issue",
+            "blockedBy(first: 50)",
+        ] {
+            assert!(query.contains(part), "{part}: {query}");
+        }
+    }
+
+    #[test]
+    fn parses_issue_relations_of_the_same_repository_only() {
+        let json = r#"{"data": {"repository": {
+            "i4": {"parent": {"number": 1, "repository": {"nameWithOwner": "acme/widget"}},
+                   "blockedBy": {"nodes": [
+                     {"number": 8, "state": "OPEN", "repository": {"nameWithOwner": "acme/widget"}},
+                     {"number": 9, "state": "CLOSED", "repository": {"nameWithOwner": "acme/widget"}}]}},
+            "i5": {"parent": {"number": 2, "repository": {"nameWithOwner": "acme/other"}},
+                   "blockedBy": {"nodes": []}},
+            "i6": null
+        }}}"#;
+        let found = vett_forge_gh::parse::parse_issue_relations(&repo(), json).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "#5 links elsewhere, #6 is no issue: {found:?}"
+        );
+        assert_eq!(found[&4].parent, Some(1));
+        assert_eq!(found[&4].blocked_by, [8]);
+        let err = vett_forge_gh::parse::parse_issue_relations(
+            &repo(),
+            r#"{"data": {"repository": null}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
     }
 
     #[test]
@@ -1396,6 +1548,7 @@ mod project_views {
         assert_eq!(e.assignees, vec!["ann".to_string()]);
         assert_eq!(e.linked_prs[0].number, 30);
         assert_eq!(e.parent.as_deref(), Some("acme/widget#5"));
+        assert_eq!(e.blocked_by, [8], "open blockers of the same repository");
         assert_eq!(e.issue_type.as_deref(), Some("Bug"));
         assert_eq!(e.repo, Some(slug("acme/widget")));
         assert!(s.entries[1].is_draft_pr);
@@ -1909,7 +2062,22 @@ mod merging {
             ]
         }"#;
         let methods = r#"{"mergeCommitAllowed": false, "squashMergeAllowed": true, "rebaseMergeAllowed": true}"#;
-        let info = parse_pr_merge_info(pr, methods).unwrap();
+        let graph = r#"{"data": {"repository": {"pullRequest": {
+            "baseRefName": "vett/base", "reviewDecision": "CHANGES_REQUESTED",
+            "reviewThreads": {"nodes": [{"isResolved": true}, {"isResolved": false}]},
+            "closingIssuesReferences": {"nodes": [
+                {"number": 3, "repository": {"nameWithOwner": "acme/widget"}},
+                {"number": 4, "repository": {"nameWithOwner": "other/repo"}}
+            ]}
+        }}}}"#;
+        let info = parse_pr_merge_info(pr, methods, graph, &repo()).unwrap();
+        assert_eq!(info.base_ref, "vett/base");
+        assert_eq!(
+            info.review_decision,
+            Some(vett_core::forge::ReviewDecision::ChangesRequested)
+        );
+        assert_eq!(info.unresolved_threads, 1);
+        assert_eq!(info.closing_issues, [3]);
         assert_eq!(info.number, 7);
         assert_eq!(info.state, ItemState::Open);
         assert_eq!(info.head_ref, "vett/fix");
@@ -1934,10 +2102,62 @@ mod merging {
     #[test]
     fn parses_a_merged_pull_request_without_checks() {
         let pr = r#"{"number": 9, "state": "MERGED", "headRefName": "x", "headRefOid": "d", "mergeable": "UNKNOWN", "statusCheckRollup": null}"#;
-        let info = parse_pr_merge_info(pr, r#"{"mergeCommitAllowed": true}"#).unwrap();
+        let graph = r#"{"data": {"repository": {"pullRequest": {"baseRefName": "main", "reviewDecision": null}}}}"#;
+        let info =
+            parse_pr_merge_info(pr, r#"{"mergeCommitAllowed": true}"#, graph, &repo()).unwrap();
+        assert_eq!(info.review_decision, None);
+        assert_eq!(info.closing_issues, Vec::<u64>::new());
         assert_eq!(info.state, ItemState::Merged);
         assert_eq!(info.checks, Vec::new());
         assert_eq!(info.mergeable, MergeState::Unknown);
         assert_eq!(info.methods, [MergeMethod::Merge]);
+    }
+
+    #[test]
+    fn set_base_and_graph_queries_name_the_pull_request() {
+        use vett_forge_gh::args::{issue_links_args, pr_graph_args, set_pr_base_args};
+        assert_eq!(
+            set_pr_base_args(&repo(), 7, "main"),
+            ["pr", "edit", "7", "--repo", "acme/widget", "--base=main"]
+        );
+        for args in [pr_graph_args(&repo(), 7), issue_links_args(&repo(), 7)] {
+            assert_eq!(args[..2], ["api", "graphql"]);
+            assert!(args.contains(&"owner=acme".to_string()), "{args:?}");
+            assert!(args.contains(&"name=widget".to_string()), "{args:?}");
+            assert!(args.contains(&"n=7".to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_issue_links() {
+        use vett_forge_gh::parse::parse_issue_links;
+        let json = r#"{"data": {"repository": {"issue": {
+            "number": 5, "title": "Login", "state": "OPEN", "url": "u5",
+            "repository": {"nameWithOwner": "acme/widget"},
+            "blockedBy": {"nodes": [
+                {"number": 2, "title": "Auth", "state": "OPEN", "url": "u2",
+                 "repository": {"nameWithOwner": "acme/widget"},
+                 "closedByPullRequestsReferences": {"nodes": [{"number": 11, "state": "MERGED"}]}}
+            ]},
+            "subIssues": {"nodes": [
+                {"number": 6, "title": "Sub", "state": "CLOSED", "url": "u6", "repository": {"nameWithOwner": "acme/widget"}}
+            ]},
+            "blocking": {"nodes": [
+                {"number": 9, "title": "Next", "state": "OPEN", "url": "u9",
+                 "repository": {"nameWithOwner": "acme/widget"},
+                 "blockedBy": {"nodes": [{"number": 5, "title": "Login", "state": "OPEN", "url": "u5", "repository": {"nameWithOwner": "acme/widget"}}]}}
+            ]}
+        }}}}"#;
+        let links = parse_issue_links(json, &repo(), 5).unwrap();
+        assert_eq!(links.issue.number, 5);
+        assert_eq!(links.blocked_by[0].issue.number, 2);
+        assert_eq!(links.blocked_by[0].prs, [(11, ItemState::Merged)]);
+        assert_eq!(links.sub_issues[0].state, ItemState::Closed);
+        assert_eq!(links.blocking[0].issue.number, 9);
+        assert_eq!(links.blocking[0].blocked_by[0].number, 5);
+
+        let missing = r#"{"data": {"repository": {"issue": null}}}"#;
+        let err = parse_issue_links(missing, &repo(), 5).unwrap_err();
+        assert_eq!(err.kind, vett_core::error::PortErrorKind::NotFound);
     }
 }

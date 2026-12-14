@@ -349,12 +349,17 @@ pub struct AgentsConfig {
     /// keychain, `ANTHROPIC_API_KEY`) work without it. Settings from the pull request's
     /// checkout are never loaded either way.
     pub claude_user_settings: bool,
+    /// `[agents.limits]`: most agent runs at once per provider (`claude`) or model id,
+    /// across all projects. Each at least 1.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, usize>,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
             max_review: 2,
+            limits: BTreeMap::new(),
             claude: None,
             codex: None,
             claude_user_settings: false,
@@ -363,6 +368,16 @@ impl Default for AgentsConfig {
 }
 
 impl AgentsConfig {
+    /// Every `[agents.limits]` value is at least 1.
+    pub fn check_limits(&self) -> Result<(), ConfigError> {
+        match self.limits.iter().find(|(_, n)| **n == 0) {
+            Some((key, _)) => Err(ConfigError(format!(
+                "agents.limits.{key} must be at least 1"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// `max_review` clamped to [`MAX_REVIEW_RANGE`].
     pub fn max_review(&self) -> usize {
         self.max_review
@@ -401,6 +416,9 @@ impl Config {
                 cfg.board_prefs()
                     .with_context(|| format!("invalid config file {}", path.display()))?;
                 cfg.check_remotes()
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                cfg.agents
+                    .check_limits()
                     .with_context(|| format!("invalid config file {}", path.display()))?;
                 Ok(cfg)
             }

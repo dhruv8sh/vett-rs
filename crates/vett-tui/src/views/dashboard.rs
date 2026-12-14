@@ -31,7 +31,7 @@ pub struct DashboardState {
     pub sel: ListSelection,
 }
 
-fn sorted_projects(app: &App) -> Vec<&ProjectDto> {
+pub fn sorted_projects(app: &App) -> Vec<&ProjectDto> {
     let mut list: Vec<&ProjectDto> = app.data.projects.as_deref().unwrap_or(&[]).iter().collect();
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list

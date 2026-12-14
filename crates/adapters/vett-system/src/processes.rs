@@ -95,61 +95,93 @@ fn is_vscode_extension_spawned(ancestors: &[&ProcInfo]) -> bool {
     false
 }
 
-fn is_claude(p: &ProcInfo) -> bool {
-    if p.name == "claude" {
-        return true;
-    }
-    p.name == "node"
-        && p.cmd.iter().skip(1).any(|arg| {
-            file_name(arg) == Some(OsStr::new("claude")) || arg.ends_with("claude-code/cli.js")
-        })
+/// How one agent CLI's processes are recognised: the table that makes session detection
+/// adapter-driven. An agent adapter adds its row here; the launcher name is the agent's name.
+pub struct AgentSignature {
+    /// The launcher name sessions get (the agent's name, e.g. `claude`).
+    pub launcher: &'static str,
+    /// The launcher name when a VS Code extension spawned it; `None`: same as `launcher`.
+    pub vscode_launcher: Option<&'static str>,
+    /// Process names of the native binary.
+    pub names: &'static [&'static str],
+    /// Interpreters the CLI may run under (`node`, `python3`, ...).
+    pub interpreters: &'static [&'static str],
+    /// Under an interpreter: an argument whose file name is one of these...
+    pub scripts: &'static [&'static str],
+    /// ...or that ends with one of these.
+    pub script_suffixes: &'static [&'static str],
 }
 
-fn is_codex(p: &ProcInfo) -> bool {
-    if matches!(p.name.as_str(), "codex" | "codex-app-server") {
-        return true;
+impl AgentSignature {
+    fn matches(&self, p: &ProcInfo) -> bool {
+        if self.names.contains(&p.name.as_str()) {
+            return true;
+        }
+        self.interpreters.contains(&p.name.as_str())
+            && p.cmd.iter().skip(1).any(|arg| {
+                file_name(arg)
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|f| self.scripts.contains(&f))
+                    || self.script_suffixes.iter().any(|s| arg.ends_with(s))
+            })
     }
-    p.name == "node"
-        && p.cmd.iter().skip(1).any(|arg| {
-            file_name(arg) == Some(OsStr::new("codex"))
-                || arg.ends_with("codex/bin/codex.js")
-                || arg.ends_with("@openai/codex/bin/codex.js")
-        })
 }
 
-struct ClaudeMatcher;
+const PYTHON: &[&str] = &["python", "python3"];
 
-impl ProcessMatcher for ClaudeMatcher {
+/// Every agent CLI vett recognises, tried in order.
+pub const AGENT_SIGNATURES: &[AgentSignature] = &[
+    AgentSignature {
+        launcher: "claude",
+        vscode_launcher: Some("vscode-claude"),
+        names: &["claude"],
+        interpreters: &["node"],
+        scripts: &["claude"],
+        script_suffixes: &["claude-code/cli.js"],
+    },
+    AgentSignature {
+        launcher: "codex",
+        vscode_launcher: Some("vscode-codex"),
+        names: &["codex", "codex-app-server"],
+        interpreters: &["node"],
+        scripts: &["codex"],
+        script_suffixes: &["codex/bin/codex.js"],
+    },
+    AgentSignature {
+        launcher: "gemini",
+        vscode_launcher: None,
+        names: &["gemini"],
+        interpreters: &["node"],
+        scripts: &["gemini"],
+        script_suffixes: &["@google/gemini-cli/dist/index.js"],
+    },
+    AgentSignature {
+        launcher: "opencode",
+        vscode_launcher: None,
+        names: &["opencode"],
+        interpreters: &["node", "bun"],
+        scripts: &["opencode"],
+        script_suffixes: &[],
+    },
+    AgentSignature {
+        launcher: "aider",
+        vscode_launcher: None,
+        names: &["aider"],
+        interpreters: PYTHON,
+        scripts: &["aider"],
+        script_suffixes: &[],
+    },
+];
+
+impl ProcessMatcher for AgentSignature {
     fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession> {
-        if !is_claude(proc) {
+        if !self.matches(proc) {
             return None;
         }
         let cwd = proc.cwd.clone()?;
-        let launcher = if is_vscode_extension_spawned(ancestors) {
-            "vscode-claude"
-        } else {
-            "claude"
-        };
-        Some(MatchedSession {
-            launcher,
-            cwd,
-            status: None,
-        })
-    }
-}
-
-struct CodexMatcher;
-
-impl ProcessMatcher for CodexMatcher {
-    fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession> {
-        if !is_codex(proc) {
-            return None;
-        }
-        let cwd = proc.cwd.clone()?;
-        let launcher = if is_vscode_extension_spawned(ancestors) {
-            "vscode-codex"
-        } else {
-            "codex"
+        let launcher = match self.vscode_launcher {
+            Some(vscode) if is_vscode_extension_spawned(ancestors) => vscode,
+            _ => self.launcher,
         };
         Some(MatchedSession {
             launcher,
@@ -172,12 +204,12 @@ fn vscode_folder_uri(proc: &ProcInfo) -> Option<PathBuf> {
     })
 }
 
-static CLAUDE_MATCHER: ClaudeMatcher = ClaudeMatcher;
-static CODEX_MATCHER: CodexMatcher = CodexMatcher;
-
-/// Default process matchers tried in order for agent processes.
+/// Default process matchers tried in order for agent processes: one per agent signature.
 pub fn default_matchers() -> Vec<&'static dyn ProcessMatcher> {
-    vec![&CLAUDE_MATCHER, &CODEX_MATCHER]
+    AGENT_SIGNATURES
+        .iter()
+        .map(|s| s as &'static dyn ProcessMatcher)
+        .collect()
 }
 
 fn ancestor_chain<'a>(p: &ProcInfo, by_pid: &HashMap<u32, &'a ProcInfo>) -> Vec<&'a ProcInfo> {
@@ -384,6 +416,30 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].launcher, "codex");
         assert_eq!(found[1].launcher, "codex");
+    }
+
+    #[test]
+    fn matches_every_agent_in_the_signature_table() {
+        let procs = [
+            proc(10, None, "gemini", &["gemini"]),
+            proc(11, None, "node", &["node", "/usr/bin/gemini", "-p", "x"]),
+            proc(12, None, "opencode", &["opencode"]),
+            proc(13, None, "bun", &["bun", "/home/u/.bun/bin/opencode"]),
+            proc(14, None, "aider", &["aider", "--model", "sonnet"]),
+            proc(
+                15,
+                None,
+                "python3",
+                &["python3", "/home/u/.local/bin/aider"],
+            ),
+            proc(16, None, "python3", &["python3", "manage.py", "runserver"]),
+        ];
+        let found = sessions(&procs);
+        let launchers: Vec<&str> = found.iter().map(|s| s.launcher.as_str()).collect();
+        assert_eq!(
+            launchers,
+            ["gemini", "gemini", "opencode", "opencode", "aider", "aider"]
+        );
     }
 
     #[test]

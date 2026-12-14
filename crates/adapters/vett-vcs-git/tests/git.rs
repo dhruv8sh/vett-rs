@@ -1055,6 +1055,35 @@ async fn unpushed_commits_counts_what_no_remote_has() {
 }
 
 #[tokio::test]
+async fn commits_past_counts_only_what_follows_the_ref() {
+    let (_tmp, root, _) = repo_with_pull();
+    let vcs = GitVcs::new("git");
+    git(&root, &["checkout", "-q", "-b", "pr-head"]);
+    commit_file(&root, "pr.txt", "p\n", "From the PR");
+    git(&root, &["update-ref", "refs/vett/pr/9/head", "HEAD"]);
+    assert_eq!(vcs.unpushed_commits(&root).await.unwrap(), 1);
+    assert_eq!(
+        vcs.commits_past(&root, "refs/vett/pr/9/head")
+            .await
+            .unwrap(),
+        0
+    );
+    commit_file(&root, "fix.txt", "f\n", "Reviewer fixup");
+    assert_eq!(
+        vcs.commits_past(&root, "refs/vett/pr/9/head")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        vcs.commits_past(&root, "refs/vett/pr/8/head")
+            .await
+            .is_err()
+    );
+    assert!(vcs.commits_past(&root, "HEAD~1").await.is_err());
+}
+
+#[tokio::test]
 async fn merged_since_needs_new_commits_contained_in_the_base() {
     let (_tmp, root) = repo();
     let vcs = GitVcs::new("git");

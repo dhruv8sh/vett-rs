@@ -299,6 +299,9 @@ fn task_service(
     )
     .with_settings(settings.clone())
     .with_processes(ports.processes.clone())
+    .with_mergeable_wait(std::sync::Arc::new(|| {
+        Box::pin(tokio::time::sleep(std::time::Duration::from_secs(2)))
+    }))
 }
 
 fn worktree_service(
@@ -410,7 +413,10 @@ impl AppState {
             )
             .with_board_prefs(boards)
             .with_settings(settings.clone())
-            .with_costs(costs.clone()),
+            .with_costs(costs.clone())
+            .with_limits(vett_core::services::reviews::AgentLimits(
+                config.agents.limits.clone(),
+            )),
         );
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);

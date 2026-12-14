@@ -44,6 +44,27 @@ pub struct Options {
     pub codex: Option<PathBuf>,
     /// Where launcher scripts go (for terminals that take no working directory).
     pub launchers: PathBuf,
+    /// Runs sessions in the host's own terminal instead of a terminal window (`vett-gui`);
+    /// `None`: the TUI's behaviour, a new terminal window per session.
+    pub embed: Option<Embed>,
+}
+
+/// A command for the host's own terminal: a launched agent session or a shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Embedded {
+    pub title: String,
+    pub cwd: PathBuf,
+    pub argv: Vec<std::ffi::OsString>,
+}
+
+/// Where [`Options::embed`] sends sessions.
+#[derive(Clone)]
+pub struct Embed(pub Arc<dyn Fn(Embedded) + Send + Sync>);
+
+impl std::fmt::Debug for Embed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Embed(..)")
+    }
 }
 
 /// Runs the TUI until the user quits. Takes over the terminal (raw mode, alternate screen)
@@ -186,7 +207,7 @@ fn error_text(e: &ClientError) -> String {
 
 /// Runs `effect` on its own task. A panic there (a bug) is reported in the status line
 /// instead of taking the TUI down; the panic hook leaves the terminal alone for it.
-fn spawn_effect(
+pub fn spawn_effect(
     client: Client,
     options: Arc<Options>,
     fetch_opts: FetchOptions,
@@ -256,6 +277,9 @@ fn effect_name(effect: &Effect) -> &'static str {
             "a milestone or label lookup"
         }
         Effect::SetMilestone { .. } | Effect::EditLabels { .. } => "a milestone or label change",
+        Effect::SetParent { .. } => "a parent change",
+        Effect::SetBlockedBy { .. } => "a dependency change",
+        Effect::WriteFile { .. } => "an export",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
         Effect::CreateMilestone { .. }
         | Effect::EditMilestone(_)
@@ -331,12 +355,22 @@ async fn execute(
         | Effect::LoadLabelChoices { .. }
         | Effect::SetMilestone { .. }
         | Effect::EditLabels { .. }) => execute_forge(client, forge).await,
+        link @ (Effect::SetParent { .. } | Effect::SetBlockedBy { .. }) => {
+            execute_link(client, link).await
+        }
         milestone @ (Effect::LoadNextVersions { .. }
         | Effect::PlanRoll { .. }
         | Effect::CreateMilestone { .. }
         | Effect::EditMilestone(_)
         | Effect::RollMilestone { .. }
         | Effect::CloseMilestone { .. }) => execute_milestone(client, milestone).await,
+        Effect::WriteFile { path, text } => match tokio::fs::write(&path, text).await {
+            Ok(()) => Msg::Done(Done::Written(path)),
+            Err(e) => Msg::Failed {
+                what: format!("cannot write {path}"),
+                error: ErrorBody::internal(e.to_string()),
+            },
+        },
         Effect::ListFiles { worktree } => {
             let dir = PathBuf::from(&worktree);
             let entries = tokio::task::spawn_blocking(move || vett_launch::files::list(&dir))
@@ -693,13 +727,24 @@ async fn open_shell(client: &Client, options: &Options, path: String, project: S
         what: format!("cannot open a terminal in {path}"),
         error,
     };
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    if let Some(embed) = &options.embed {
+        (embed.0)(Embedded {
+            title: dir_name(&path),
+            cwd: PathBuf::from(&path),
+            argv: vec![shell.into_os_string()],
+        });
+        return Msg::Done(Done::ShellOpened {
+            terminal: "vett".to_string(),
+            path,
+        });
+    }
     let terminal = match choose_terminal(client, options, &project).await {
         Ok(t) => t,
         Err(e) => return failed(e),
     };
-    let shell = std::env::var_os("SHELL")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
     let plan = vett_launch::shell_plan(Path::new(&path), &dir_name(&path), &shell, &terminal);
     if let Err(e) = vett_launch::spawn(&plan) {
         return failed(spawn_failed(&terminal, &e));
@@ -771,6 +816,18 @@ async fn launch_env(
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // Embedded sessions never open a terminal window: any terminal will do for planning.
+    let (terminal, terminal_error) = if options.embed.is_some() {
+        (
+            Some(terminal.unwrap_or(vett_launch::terminal::Terminal {
+                kind: vett_launch::terminal::Kind::Kitty,
+                program: PathBuf::from("vett-gui"),
+            })),
+            None,
+        )
+    } else {
+        (terminal, terminal_error)
+    };
     vett_launch::launcher::LaunchEnv {
         terminal,
         terminal_error,
@@ -810,9 +867,26 @@ fn launch_error_body(err: &vett_launch::launcher::LaunchError) -> ErrorBody {
 
 /// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
 async fn execute_prepared(
-    prepared: vett_launch::launcher::PreparedLaunch,
+    mut prepared: vett_launch::launcher::PreparedLaunch,
     dir: PathBuf,
+    embed: Option<&Embed>,
 ) -> Result<vett_launch::launcher::LaunchOutcome, ErrorBody> {
+    if let Some(embed) = embed {
+        // Terminal windows become sessions in the host; the other steps run as usual.
+        let title = prepared.target.clone();
+        prepared.steps.retain(|step| match step {
+            vett_launch::launcher::LaunchStep::SpawnTerminal(plan) => {
+                (embed.0)(Embedded {
+                    title: title.clone(),
+                    cwd: plan.cwd.clone(),
+                    argv: plan.claude.clone(),
+                });
+                false
+            }
+            _ => true,
+        });
+        prepared.target = "vett".to_string();
+    }
     tokio::task::spawn_blocking(move || prepared.execute(&dir))
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
@@ -859,10 +933,11 @@ async fn launch_plain(client: &Client, options: &Options, path: String, project:
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     Msg::Done(Done::Launched {
         slug: name,
         terminal: outcome.target,
@@ -922,10 +997,11 @@ async fn launch(client: &Client, options: &Options, spec: crate::effect::LaunchS
         Ok(p) => p,
         Err(e) => return failed(launch_error_body(&e)),
     };
-    let outcome = match execute_prepared(prepared, options.launchers.clone()).await {
-        Ok(o) => o,
-        Err(e) => return failed(e),
-    };
+    let outcome =
+        match execute_prepared(prepared, options.launchers.clone(), options.embed.as_ref()).await {
+            Ok(o) => o,
+            Err(e) => return failed(e),
+        };
     let recorded = client
         .post_query::<_, _, TaskDto>(
             &routes::task_launched(&spec.task_id),
@@ -1086,6 +1162,35 @@ async fn execute_forge(client: &Client, effect: Effect) -> Msg {
         other => Msg::Failed {
             what: format!("internal: {other:?}"),
             error: ErrorBody::internal("not a forge effect"),
+        },
+    }
+}
+
+/// An issue's parent or blocker change.
+async fn execute_link(client: &Client, effect: Effect) -> Msg {
+    let (item, result, what) = match effect {
+        Effect::SetParent { item, parent } => {
+            let result = client.set_parent(&item.repo, item.number, parent).await;
+            (item, result, "set the parent of")
+        }
+        Effect::SetBlockedBy { item, by, blocked } => {
+            let result = client
+                .set_blocked_by(&item.repo, item.number, by, blocked)
+                .await;
+            (item, result, "change the blockers of")
+        }
+        other => {
+            return Msg::Failed {
+                what: format!("internal: {other:?}"),
+                error: ErrorBody::internal("not a link effect"),
+            };
+        }
+    };
+    match result {
+        Ok(update) => Msg::Done(Done::ItemUpdated(Box::new(update))),
+        Err(e) => Msg::Failed {
+            what: format!("cannot {what} {}", item.label()),
+            error: e.body(),
         },
     }
 }
@@ -1578,6 +1683,13 @@ async fn fetch(
                 .worktree_map(&vett_api::ScopeParams::default())
                 .await?,
         ),
+        Resource::IssueGraph => {
+            let mut params = fetch_opts.graph.clone();
+            if params.projects.is_none() {
+                params.projects = fetch_opts.projects_csv();
+            }
+            Loaded::IssueGraph(client.issue_graph(&params).await?)
+        }
         Resource::WorktreeSizes => Loaded::WorktreeSizes(
             client
                 .worktree_du(&vett_api::ScopeParams::default())
@@ -1616,7 +1728,7 @@ async fn open_url(client: &Client, url: &str) -> Result<(), String> {
 }
 
 /// Runs a command on the real terminal (the TUI is suspended).
-async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
+pub async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
     let status = tokio::process::Command::new(program)
         .args(args)
         .status()
@@ -1632,7 +1744,7 @@ async fn run_interactive(program: &str, args: &[String]) -> Result<(), String> {
 /// Edits `initial` in the user's editor (`apps.editor`, else `$VISUAL`, `$EDITOR`, `vi`)
 /// with the TUI suspended, and returns the result. The command is split into words, never
 /// run by a shell.
-async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
+pub async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, String> {
     let file = tempfile::Builder::new()
         .prefix("vett-")
         .suffix(suffix)
@@ -1657,7 +1769,7 @@ async fn edit(client: &Client, initial: &str, suffix: &str) -> Result<String, St
 
 /// Follows the daemon's event stream, reconnecting with backoff whenever it ends, and
 /// reports the connection state. Ends when the app is gone.
-async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
+pub async fn sse_loop(client: Client, tx: UnboundedSender<Msg>) {
     let mut backoff = SSE_FIRST_BACKOFF;
     loop {
         let reason = match client.events(Since::Now).await {

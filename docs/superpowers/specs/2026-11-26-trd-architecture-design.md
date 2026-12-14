@@ -214,6 +214,7 @@ The OpenAPI document is served at `/v1/openapi.json` and `vett api schema` print
 ### 6.4 Scheduler and resource governance
 
 - **Agent slots:** `agents.max_dev`, `agents.max_review`, `agents.max_total` (global), with optional per-project overrides. Starts beyond a limit join a FIFO queue whose position is visible in `/status`.
+  - *As built (#41):* `agents.max_review` (config) caps reviews; the setting `agent.max_concurrent` lowers it globally or limits one project; `[agents.limits]` caps a provider or model across projects. Among equally urgent queued reviews the project running the fewest starts first, and `vett status` lists each queued review with the limit holding it.
 - **Build lock:** one machine-wide build queue covering all projects.
   - `builds.max_concurrent` (default `max(1, cpus/8)`).
   - A load guard admits a queued build only when the 1-minute load average is below `builds.max_load_factor × cpus` (default 0.8) and available memory is at least `builds.min_free_mem` (default 2 GiB).
@@ -699,7 +700,7 @@ board = 3           # or "Roadmap": the GitHub Projects board whose Status to sh
 
 User-editable settings resolve **project → global → system default**, and every value reports where it came from (`source`: `system`, `global` or `project`; `from_config` when the global value comes from `config.toml`). They are edited with `vett config list|get|set|unset [--project P] [--json]` and in the TUI Settings tab (key 7). The model is pure and lives in `vett-core::settings` (`SETTINGS`: key, section, type, default, description); `SettingsService` validates and stores; the daemon serves `GET /v1/settings[?project=P]`, `PUT /v1/settings/{key}[?project=P]` (body `{"value": …}`; a string is converted to the setting's type, so `"12"`, `"true"`, `"a.md,b.md"` work) and `DELETE /v1/settings/{key}[?project=P]`.
 
-**Where values live.** UI-editable settings are stored in SQLite (`settings(scope, key, value JSON)`, scope `global` or a project id; migration 5 also moved the remembered review guide into `context.review` and dropped `project_settings`). `config.toml` keeps everything that only the daemon reads (`[agents] max_review|claude|claude_user_settings`, `[builds]`, `[tools]`, `[user]`, `[projects] board`) and supplies the global layer of one setting: `[terminal] command` is `apps.terminal` (shown as `config`; a stored global value wins). The daemon reads the config file at start; the CLI reads `[terminal]` fresh when it launches.
+**Where values live.** UI-editable settings are stored in SQLite (`settings(scope, key, value JSON)`, scope `global` or a project id; migration 5 also moved the remembered review guide into `context.review` and dropped `project_settings`). `config.toml` keeps everything that only the daemon reads (`[agents] max_review|claude|claude_user_settings`, `[agents.limits]` (most runs per provider or model, e.g. `claude = 2`), `[builds]`, `[tools]`, `[user]`, `[projects] board`) and supplies the global layer of one setting: `[terminal] command` is `apps.terminal` (shown as `config`; a stored global value wins). The daemon reads the config file at start; the CLI reads `[terminal]` fresh when it launches.
 
 | Key | Type | Default |
 |---|---|---|

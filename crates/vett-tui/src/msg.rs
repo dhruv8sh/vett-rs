@@ -36,6 +36,8 @@ pub enum Resource {
     /// The disk each worktree uses (walks every directory: only fetched while the Worktrees
     /// tab is open, and seldom).
     WorktreeSizes,
+    /// The dependency graph across issues (asks GitHub; the Graph tab).
+    IssueGraph,
     /// The worktree map with its slow git state (local changes, unpushed and merged state,
     /// removal suggestions). `Worktrees` asks quickly without it and shows rows at once;
     /// this fills the status in when it arrives, less often.
@@ -43,7 +45,7 @@ pub enum Resource {
 }
 
 impl Resource {
-    pub const ALL: [Resource; 12] = [
+    pub const ALL: [Resource; 13] = [
         Self::Status,
         Self::Projects,
         Self::Builds,
@@ -55,12 +57,16 @@ impl Resource {
         Self::Costs,
         Self::Worktrees,
         Self::WorktreeSizes,
+        Self::IssueGraph,
         Self::WorktreeStates,
     ];
 
     /// Backed by GitHub (`gh`): slow and rate limited, so only fetched while a view shows it.
     pub fn is_forge(self) -> bool {
-        matches!(self, Self::MyPrs | Self::ReviewRequests | Self::Milestones)
+        matches!(
+            self,
+            Self::MyPrs | Self::ReviewRequests | Self::Milestones | Self::IssueGraph
+        )
     }
 
     /// Only fetched while a view shows it (it asks GitHub, or scans processes).
@@ -85,6 +91,7 @@ impl Resource {
             Self::Costs => "costs",
             Self::Worktrees => "worktrees",
             Self::WorktreeSizes => "worktree sizes",
+            Self::IssueGraph => "issue graph",
             Self::WorktreeStates => "worktree status",
         }
     }
@@ -119,11 +126,16 @@ impl Resource {
             ],
             // `pr.created` records the number on the task; `issue.created` adds to milestones.
             "pr" => &[Self::Tasks, Self::MyPrs],
-            "issue" => &[Self::Milestones],
+            "issue" => &[Self::Milestones, Self::IssueGraph],
             // Keeping the machine awake: the status line and the dashboard.
             "power" => &[Self::Status],
             // A milestone or label change: PR rows and milestone counts show it.
-            "forge" => &[Self::MyPrs, Self::ReviewRequests, Self::Milestones],
+            "forge" => &[
+                Self::MyPrs,
+                Self::ReviewRequests,
+                Self::Milestones,
+                Self::IssueGraph,
+            ],
             "project" | "daemon" => &Self::ALL,
             _ => &[],
         }
@@ -147,6 +159,7 @@ pub enum Loaded {
     Worktrees(vett_api::WorktreeMapDto),
     WorktreeStates(vett_api::WorktreeMapDto),
     WorktreeSizes(ListDto<vett_api::DiskUsageDto>),
+    IssueGraph(vett_api::IssueGraphDto),
 }
 
 impl Loaded {
@@ -164,6 +177,7 @@ impl Loaded {
             Self::Worktrees(_) => Resource::Worktrees,
             Self::WorktreeStates(_) => Resource::WorktreeStates,
             Self::WorktreeSizes(_) => Resource::WorktreeSizes,
+            Self::IssueGraph(_) => Resource::IssueGraph,
         }
     }
 }
@@ -212,6 +226,8 @@ pub enum Done {
     MilestoneChanged(String),
     /// An item's milestone or labels were changed on GitHub.
     ItemUpdated(Box<ItemUpdateDto>),
+    /// A file was written (an export); the path.
+    Written(String),
     /// A claude window was opened for task `slug` in `terminal`; `warning` if the daemon
     /// did not record it.
     Launched {

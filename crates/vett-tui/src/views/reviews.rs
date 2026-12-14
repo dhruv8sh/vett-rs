@@ -391,6 +391,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 number: r.number,
                 milestone: r.milestone.clone(),
                 labels: r.labels.clone(),
+                parent: None,
+                blocked_by: Vec::new(),
             });
             if c == 'm' {
                 super::item_edit::pick_milestone(app, item)
@@ -1809,6 +1811,7 @@ pub fn on_done(app: &mut App, done: Done) -> Vec<Effect> {
         Done::BuildCancelled(_)
         | Done::BuildQueued(_)
         | Done::ItemUpdated(_)
+        | Done::Written(_)
         | Done::MilestoneChanged(_)
         | Done::Launched { .. }
         | Done::ShellOpened { .. }

@@ -122,6 +122,7 @@ mod tests {
             state_reason: String::new(),
             issue_type: None,
             parent: None,
+            blocked_by: Vec::new(),
             labels: vec![],
             assignees: vec![],
             author: "a".into(),
