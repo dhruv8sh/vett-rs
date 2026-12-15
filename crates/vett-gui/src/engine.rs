@@ -80,6 +80,21 @@ impl Engine {
         };
         let effects = engine.app.init();
         engine.run(effects);
+        // Prefetch tab data at launch so sidebar badges and tabs are populated without waiting
+        // for the user to open each view. (`WorktreeSizes` is skipped: it walks every directory.)
+        let now = Instant::now();
+        let prefetch: Vec<Effect> = [
+            vett_tui::msg::Resource::MyPrs,
+            vett_tui::msg::Resource::ReviewRequests,
+            vett_tui::msg::Resource::Milestones,
+            vett_tui::msg::Resource::Worktrees,
+            vett_tui::msg::Resource::IssueGraph,
+        ]
+        .into_iter()
+        .filter(|&r| engine.app.refresh.request(r, now))
+        .map(Effect::Fetch)
+        .collect();
+        engine.run(prefetch);
         let _ = tx; // the forwarder holds its own sender
         Ok(engine)
     }

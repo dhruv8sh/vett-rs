@@ -56,21 +56,23 @@ jobs:
           "$bin" --version
           "$bin" completions bash > /dev/null
           tmp_home=$(mktemp -d)
-          doctor_json=$(VETT_HOME="$tmp_home" "$bin" --json doctor)
+          bin_copy="$tmp_home/vett"
+          cp "$bin" "$bin_copy"
+          doctor_json=$(VETT_HOME="$tmp_home" PATH="$tmp_home:/usr/bin:/bin" "$bin_copy" --json doctor)
           echo "$doctor_json" | grep -Eq '"channel": *"beta"'
           echo "$doctor_json" | grep -Eq '"install": *"release binary \('
-          if VETT_HOME="$tmp_home" "$bin" gui 2>"$tmp_home/gui.err"; then
+          if VETT_HOME="$tmp_home" PATH="$tmp_home:/usr/bin:/bin" "$bin_copy" gui 2>"$tmp_home/gui.err"; then
             echo "expected vett gui to fail without vett-gui" >&2
             exit 1
           fi
           grep -q "vett-gui is not installed" "$tmp_home/gui.err"
-          if VETT_HOME="$tmp_home" "$bin" gui --install 2>"$tmp_home/install.err"; then
+          if VETT_HOME="$tmp_home" PATH="$tmp_home:/usr/bin:/bin" "$bin_copy" gui --install 2>"$tmp_home/install.err"; then
             echo "expected vett gui --install to refuse on beta release binary" >&2
             exit 1
           fi
           grep -q "cannot download a release binary" "$tmp_home/install.err"
-          VETT_HOME="$tmp_home" VETT_NO_AUTOSTART=1 "$bin" --json gui --uninstall | grep -Eq '"uninstalled": *false'
-          VETT_HOME="$tmp_home" "$bin" stop || true
+          VETT_HOME="$tmp_home" VETT_NO_AUTOSTART=1 PATH="$tmp_home:/usr/bin:/bin" "$bin_copy" --json gui --uninstall | grep -Eq '"uninstalled": *false'
+          VETT_HOME="$tmp_home" "$bin_copy" stop || true
           rm -rf "$tmp_home"
       - name: Static check
         if: matrix.musl
