@@ -4,8 +4,8 @@
 //! command to run. The replaced binary is kept for `--rollback`; the daemon restarts on the
 //! new one once idle.
 
-mod detect;
-mod swap;
+pub(crate) mod detect;
+pub(crate) mod swap;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use crate::ctx::Ctx;
 use crate::output;
 
 /// The repository vett is released from (as `vett_core::update::RELEASE_REPO`).
-const RELEASE_REPO: &str = "dhruv8sh/vett-rs";
+pub(crate) const RELEASE_REPO: &str = "dhruv8sh/vett-rs";
 /// The release notes shown before an update, at most this many lines.
 const NOTES_LINES: usize = 40;
 /// Reading the release notes must not hold up the update for long.
@@ -324,7 +324,7 @@ fn lock(dir: &Path) -> Result<vett_daemon::lock::InstanceLock, ErrorBody> {
     })
 }
 
-fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ErrorBody {
+pub(crate) fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ErrorBody {
     ErrorBody::internal(format!("{what} {}: {e}", path.display()))
 }
 
@@ -363,7 +363,7 @@ async fn show_notes(tag: &str) {
 }
 
 /// Runs `cmd`, failing with what it printed.
-async fn run_cmd(mut cmd: Command, what: &str) -> Result<(), ErrorBody> {
+pub(crate) async fn run_cmd(mut cmd: Command, what: &str) -> Result<(), ErrorBody> {
     let out = cmd
         .stdin(Stdio::null())
         .output()
@@ -404,7 +404,7 @@ fn release_target() -> Option<&'static str> {
     }
 }
 
-async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
+pub(crate) async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "--proto",
@@ -439,22 +439,26 @@ async fn verify_binary(path: &Path, version: &str) -> Result<(), ErrorBody> {
     )))
 }
 
-/// The file named `vett` under `dir` (an unpacked archive), at most a few levels down.
-fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
+/// The file named `name` under `dir` (an unpacked archive), at most a few levels down.
+pub(crate) fn find_binary_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         let kind = entry.file_type().ok()?;
-        if kind.is_file() && entry.file_name() == "vett" {
+        if kind.is_file() && entry.file_name() == name {
             return Some(path);
         }
         if kind.is_dir()
             && depth > 0
-            && let Some(found) = find_binary(&path, depth - 1)
+            && let Some(found) = find_binary_named(&path, name, depth - 1)
         {
             return Some(found);
         }
     }
     None
+}
+
+fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
+    find_binary_named(dir, "vett", depth)
 }
 
 /// Replaces the release binary `exe` with the archive of `tag` for this machine.

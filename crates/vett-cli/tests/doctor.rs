@@ -1,0 +1,603 @@
+//! Runtime verification integration tests for `vett doctor` and `vett gui`.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn write_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+struct StopDaemon(std::path::PathBuf, std::path::PathBuf);
+
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.0)
+            .arg("stop")
+            .env("VETT_HOME", &self.1)
+            .env_remove("VETT_RUNTIME_DIR")
+            .stdin(Stdio::null())
+            .output();
+    }
+}
+
+#[test]
+fn doctor_json_reports_channel_and_does_not_start_daemon() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["build"]["version"].is_string(), "{v}");
+    let channel = v["build"]["channel"].as_str().unwrap();
+    assert!(
+        ["release", "prerelease", "main", "beta"].contains(&channel),
+        "unexpected channel {channel}: {v}"
+    );
+    assert_eq!(v["daemon"]["running"], false, "{v}");
+    assert!(v["tools"].is_array(), "{v}");
+    assert!(v["paths"]["socket_len"].is_number(), "{v}");
+
+    // Must not spawn a daemon or create a database during diagnostic inspection.
+    assert!(!home.path().join("run/vett.sock").exists());
+    assert!(!home.path().join("data/vett.db").exists());
+}
+
+#[test]
+fn doctor_is_in_shell_completions() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["completions", "bash"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("doctor"), "{stdout}");
+}
+
+#[test]
+fn doctor_human_output_has_no_ansi_when_piped() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .arg("doctor")
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Build & Channel"), "{stdout}");
+    assert!(stdout.contains("Daemon & Paths"), "{stdout}");
+    assert!(stdout.contains("Doctor summary:"), "{stdout}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "unexpected ANSI escape: {stdout}"
+    );
+}
+
+#[test]
+fn doctor_detects_invalid_config_and_remote_use_mise() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cfg_dir = home.path().join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    // Invalid config.toml
+    std::fs::write(cfg_dir.join("config.toml"), "not_a_known_key = true\n").unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["config"]["valid"], false, "{v}");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(
+        v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "config.invalid"),
+        "{v}"
+    );
+
+    // Valid config.toml with remote use_mise = true
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[remote.box]\nhost = \"box\"\nroot = \"/srv/builds\"\nuse_mise = true\n",
+    )
+    .unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["config"]["valid"], true, "{v}");
+    assert_eq!(v["config"]["remote_use_mise"], true, "{v}");
+}
+
+#[test]
+fn doctor_detects_tools_and_gh_auth_on_isolated_path() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    write_executable(&bin.join("gh"), "#!/bin/sh\nexit 1\n");
+
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["gh_authenticated"], false, "{v}");
+    assert!(
+        v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "gh.auth"),
+        "{v}"
+    );
+
+    // Flip `gh auth status` to succeed and verify `gh_authenticated` updates.
+    write_executable(&bin.join("gh"), "#!/bin/sh\nexit 0\n");
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["gh_authenticated"], true, "{v}");
+    assert!(
+        !v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "gh.auth"),
+        "{v}"
+    );
+}
+
+#[test]
+fn gui_reports_missing_and_surfaces_immediate_startup_crash() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Copy the built `vett` binary into an isolated directory with no `vett-gui` beside it, so
+    // `find()` inspects `PATH` cleanly regardless of host cargo/target directories.
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+
+    // Start an isolated daemon so `vett gui` reaches GUI discovery and launch.
+    let start = Command::new(&vett_copy)
+        .args(["daemon", "--detach"])
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{start:?}");
+
+    let _guard = StopDaemon(vett_copy.clone(), home.path().to_path_buf());
+
+    // 1. Missing `vett-gui` fails with clear error and hint.
+    let missing = Command::new(&vett_copy)
+        .arg("gui")
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("vett-gui is not installed"), "{stderr}");
+
+    // 2. Immediate crash of `vett-gui` surfaces its stderr output instead of failing silently.
+    write_executable(
+        &bin.join("vett-gui"),
+        "#!/bin/sh\necho 'boom: missing libGL.so' >&2\nexit 1\n",
+    );
+    let crashed = Command::new(&vett_copy)
+        .arg("gui")
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!crashed.status.success());
+    let stderr = String::from_utf8_lossy(&crashed.stderr);
+    assert!(stderr.contains("boom: missing libGL.so"), "{stderr}");
+
+    // 3. Healthy `vett-gui` process staying alive beyond the startup watch succeeds.
+    write_executable(&bin.join("vett-gui"), "#!/bin/sh\nsleep 1\nexit 0\n");
+    let ok = Command::new(&vett_copy)
+        .arg("gui")
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+}
+
+#[test]
+fn gui_uninstall_removes_binary_without_daemon_and_is_idempotent() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    let gui_copy = bin.join("vett-gui");
+    write_executable(&gui_copy, "#!/bin/sh\nexit 0\n");
+
+    let out = Command::new(&vett_copy)
+        .args(["--json", "gui", "--uninstall"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["uninstalled"], true, "{v}");
+    assert!(!gui_copy.exists());
+    assert!(!home.path().join("run/vett.sock").exists());
+
+    // Running again when already absent is a clean no-op.
+    let again = Command::new(&vett_copy)
+        .args(["--json", "gui", "--uninstall"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{again:?}");
+    let v: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(v["uninstalled"], false, "{v}");
+    assert!(v["path"].is_null(), "{v}");
+}
+
+#[test]
+fn doctor_fix_stops_mismatched_daemon() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let run_dir = home.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = run_dir.join("vett.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_srv = Arc::clone(&stopped);
+    let sock_str = sock_path.display().to_string();
+
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !stopped_srv.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let is_shutdown =
+                req.starts_with(&format!("POST {} ", vett_api::routes::SHUTDOWN_IF_IDLE));
+            let (body, is_shutdown) = if is_shutdown {
+                stopped_srv.store(true, Ordering::SeqCst);
+                ("{}".to_string(), true)
+            } else {
+                (
+                    serde_json::json!({
+                        "version": "0.3.9",
+                        "pid": 99999,
+                        "started_at": "2026-12-15T00:00:00Z",
+                        "uptime_secs": 10,
+                        "projects": 0,
+                        "socket": sock_str,
+                    })
+                    .to_string(),
+                    false,
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-vett-version: 0.3.9\r\nx-vett-build: stale000000000000\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if is_shutdown {
+                let _ = std::fs::remove_file(&sock_path);
+                break;
+            }
+        }
+    });
+
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
+
+    let out = Command::new(&vett_copy)
+        .args(["--json", "doctor", "--fix", "--yes"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(stopped.load(Ordering::SeqCst));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["daemon"]["running"], false, "{v}");
+    assert!(
+        v["fixes_applied"].as_array().unwrap().iter().any(|f| f
+            .as_str()
+            .unwrap_or("")
+            .contains("stopped mismatched daemon")),
+        "{v}"
+    );
+}
+
+#[test]
+fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let vett_release = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_release).unwrap();
+
+    // Start an isolated daemon so `vett gui --install` reaches install logic.
+    let start = Command::new(&vett_release)
+        .args(["daemon", "--detach"])
+        .env("VETT_HOME", home.path())
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{start:?}");
+
+    let _guard = StopDaemon(vett_release.clone(), home.path().to_path_buf());
+
+    // 1. On `main` / `beta` builds, `Install::Release` must refuse to download a release GUI.
+    let doc = Command::new(&vett_release)
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let doc_v: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    let channel = doc_v["build"]["channel"].as_str().unwrap();
+    if matches!(channel, "beta" | "main") {
+        let refused = Command::new(&vett_release)
+            .args(["gui", "--install"])
+            .env("VETT_HOME", home.path())
+            .env("PATH", &bin)
+            .env_remove("VETT_RUNTIME_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("cannot download a release binary"),
+            "{stderr}"
+        );
+    }
+
+    // 2. For a local `Install::Source` checkout (`target/debug/vett`):
+    //    - missing `cargo` surfaces an explicit dependency error
+    //    - stub `cargo` receives `build --locked -p vett-gui` and installs `target/debug/vett-gui`
+    let repo = home.path().join("repo");
+    let target_debug = repo.join("target/debug");
+    std::fs::create_dir_all(&target_debug).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let vett_source = target_debug.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_source).unwrap();
+
+    let no_cargo = Command::new(&vett_source)
+        .args(["gui", "--install"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!no_cargo.status.success());
+    let stderr = String::from_utf8_lossy(&no_cargo.stderr);
+    assert!(stderr.contains("`cargo` is not installed"), "{stderr}");
+
+    let args_log = home.path().join("cargo.args");
+    write_executable(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" > \"{}\"\nmkdir -p target/debug\ncat <<'EOF' > target/debug/vett-gui\n#!/bin/sh\nsleep 1\nexit 0\nEOF\nchmod +x target/debug/vett-gui\n",
+            args_log.display()
+        ),
+    );
+
+    let ok = Command::new(&vett_source)
+        .args(["--json", "gui", "--install"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let v: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(
+        v["installed"].as_str().unwrap(),
+        std::fs::canonicalize(&target_debug)
+            .unwrap()
+            .join("vett-gui")
+            .display()
+            .to_string()
+    );
+    let recorded = std::fs::read_to_string(&args_log).unwrap();
+    assert_eq!(recorded.trim(), "build --locked -p vett-gui");
+}
+
+#[test]
+fn build_rs_emits_provenance_for_real_git_states() {
+    let dir = tempfile::Builder::new()
+        .prefix("vett-build")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let probe = dir.path().join("build_probe");
+    let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+    let compiled = Command::new("rustc")
+        .args(["--edition", "2024"])
+        .arg(&build_rs)
+        .arg("-o")
+        .arg(&probe)
+        .status()
+        .unwrap();
+    assert!(compiled.success());
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let run_probe = || {
+        let out = Command::new(&probe)
+            .current_dir(&repo)
+            .env_remove("GITHUB_REF_NAME")
+            .env_remove("GITHUB_REF_TYPE")
+            .env_remove("GITHUB_SHA")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let on_main = run_probe();
+    assert!(on_main.contains("VETT_BUILD_BRANCH=main\n"), "{on_main}");
+    assert!(on_main.contains("VETT_BUILD_TAG=\n"), "{on_main}");
+    assert!(on_main.contains("VETT_BUILD_DIRTY=0\n"), "{on_main}");
+
+    git(&["checkout", "-q", "-b", "feat/doctor"]);
+    let on_branch = run_probe();
+    assert!(
+        on_branch.contains("VETT_BUILD_BRANCH=feat/doctor\n"),
+        "{on_branch}"
+    );
+    assert!(on_branch.contains("VETT_BUILD_DIRTY=0\n"), "{on_branch}");
+
+    git(&["tag", "v0.4.0"]);
+    git(&["checkout", "-q", "--detach", "v0.4.0"]);
+    let on_tag = run_probe();
+    assert!(on_tag.contains("VETT_BUILD_TAG=v0.4.0\n"), "{on_tag}");
+    assert!(on_tag.contains("VETT_BUILD_BRANCH=\n"), "{on_tag}");
+    assert!(on_tag.contains("VETT_BUILD_DIRTY=0\n"), "{on_tag}");
+
+    std::fs::write(repo.join("f.txt"), "two\n").unwrap();
+    let dirty = run_probe();
+    assert!(dirty.contains("VETT_BUILD_DIRTY=1\n"), "{dirty}");
+}
