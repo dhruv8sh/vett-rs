@@ -12,6 +12,7 @@ pub mod captures;
 pub mod effect;
 pub mod fmt;
 pub mod msg;
+pub mod open_target;
 pub mod refresh;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod repro;

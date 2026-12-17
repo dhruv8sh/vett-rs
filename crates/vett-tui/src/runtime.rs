@@ -151,30 +151,19 @@ pub fn configure_app(app: &mut App, client: &Client, options: &Options) -> anyho
         }
     }
     if let Some(open) = &options.open {
-        apply_open_target(app, open).map_err(|e| anyhow::anyhow!("{e}"))?;
+        // A bad target must not stop the window from opening (the GUI is launched detached, so
+        // a startup error would vanish): show it in the app instead. Scripts still fail fast.
+        if let Err(e) = apply_open_target(app, open) {
+            if options.script.is_some() {
+                anyhow::bail!("{e}");
+            }
+            app.error(format!("--open: {e}"));
+        }
     }
     Ok(())
 }
 
-/// Applies a `--open` target (`vett://...`, path to a flow JSON file, or a tab/view name).
-pub fn apply_open_target(app: &mut App, target: &str) -> Result<(), String> {
-    if target.starts_with("vett://") {
-        let link = vett_api::flow::DeepLink::parse(target)?;
-        return crate::script::apply_deep_link(app, &link);
-    }
-    let path = Path::new(target);
-    if path.is_file() {
-        let spec = vett_client::flow::load_tab_spec(path)?;
-        app.open_transient_tab(spec);
-        return Ok(());
-    }
-    if app.select_tab_id(target) {
-        return Ok(());
-    }
-    Err(format!(
-        "cannot open '{target}': not a vett:// URI, flow file, or tab name"
-    ))
-}
+pub use crate::open_target::apply_open_target;
 
 /// Runs a `--script` headlessly against the live daemon without needing a TTY terminal.
 pub async fn run_script(
