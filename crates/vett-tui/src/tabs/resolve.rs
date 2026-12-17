@@ -161,6 +161,34 @@ pub fn filter_with_tab<'a, T: Row>(
     matched
 }
 
+/// The one filtering path of a list: the active custom tab's query, sort and rule chip, then
+/// the host's query box (`app.host_queries[list_id]`, the GUI textbox). Cursor, selection and
+/// every action index this result, so a row the query hides can never be acted on.
+#[must_use]
+pub fn filter_for_list<'a, T: Row>(
+    app: &App,
+    list_id: &str,
+    tab: Option<&TabSpec>,
+    rows: Vec<&'a T>,
+) -> Vec<&'a T> {
+    let mut matched = filter_with_tab(tab, rows);
+    if let Some(spec) = tab
+        && !spec.rules.is_empty()
+        && let Some(want) = app.active_rule
+    {
+        matched.retain(|(_, m)| m.as_ref().is_some_and(|m| m.rule_index == Some(want)));
+    }
+    let mut out: Vec<&'a T> = matched.into_iter().map(|(r, _)| r).collect();
+    if let Some(text) = app.host_queries.get(list_id) {
+        let q = Query::parse(text);
+        out.retain(|r| q.matches(*r));
+        if q.sort.is_some() {
+            out.sort_by(|a, b| q.sort_cmp(*a, *b).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
+    out
+}
+
 /// Format the pane row count, showing `shown/total` whenever `/` OR an active custom tab
 /// narrows the list.
 #[must_use]
@@ -190,13 +218,37 @@ pub fn view_title(app: &App, default_name: &str) -> String {
 /// `/` filter. `None` when that data isn't loaded yet or the base view has no list.
 #[must_use]
 pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
+    tab_matched(app, spec).map(|m| m.len())
+}
+
+/// How many rows each of `spec`'s rules matches (first match wins), in rule order; the
+/// counts the rule chips show, independent of the transient filters and the chosen chip.
+#[must_use]
+pub fn tab_rule_counts(app: &App, spec: &TabSpec) -> Vec<usize> {
+    let matched = tab_matched(app, spec).unwrap_or_default();
+    (0..spec.rules.len())
+        .map(|i| {
+            matched
+                .iter()
+                .filter(|m| m.as_ref().is_some_and(|m| m.rule_index == Some(i)))
+                .count()
+        })
+        .collect()
+}
+
+#[allow(clippy::unnecessary_wraps)] // the arms of `tab_matched` return it as is
+fn n<T>(rows: Vec<(T, Option<MatchedRule>)>) -> Option<Vec<Option<MatchedRule>>> {
+    Some(rows.into_iter().map(|(_, m)| m).collect())
+}
+
+/// The rule each row the tab shows matched, from [`tab_match_count`]'s rows.
+fn tab_matched(app: &App, spec: &TabSpec) -> Option<Vec<Option<MatchedRule>>> {
     let d = &app.data;
     let scope: &[String] = if spec.projects.is_empty() {
         &app.focused_projects
     } else {
         &spec.projects
     };
-    let n = |rows: usize| Some(rows);
     match spec.base_view {
         TabBaseView::Reviews => {
             let reqs = d.review_requests.as_ref()?;
@@ -208,7 +260,7 @@ pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
                         || app.matches_repo_in(scope, &r.repo)
                 })
                 .collect();
-            n(filter_with_tab(Some(spec), rows).len())
+            n(filter_with_tab(Some(spec), rows))
         }
         TabBaseView::Prs => {
             let rows: Vec<_> = d
@@ -218,7 +270,7 @@ pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
                 .iter()
                 .filter(|p| app.matches_repo_in(scope, &p.repo))
                 .collect();
-            n(filter_with_tab(Some(spec), rows).len())
+            n(filter_with_tab(Some(spec), rows))
         }
         TabBaseView::Builds => {
             let rows: Vec<_> = d
@@ -227,7 +279,7 @@ pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
                 .iter()
                 .filter(|b| app.matches_project_name_in(scope, b.project.as_deref()))
                 .collect();
-            n(filter_with_tab(Some(spec), rows).len())
+            n(filter_with_tab(Some(spec), rows))
         }
         TabBaseView::Tasks => {
             let rows: Vec<_> = d
@@ -236,7 +288,7 @@ pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
                 .iter()
                 .filter(|t| app.matches_project_id_in(scope, &t.project_id))
                 .collect();
-            n(filter_with_tab(Some(spec), rows).len())
+            n(filter_with_tab(Some(spec), rows))
         }
         TabBaseView::Worktrees => {
             let rows: Vec<_> = d
@@ -246,16 +298,20 @@ pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
                 .iter()
                 .filter(|w| app.matches_project_name_in(scope, Some(&w.project)))
                 .collect();
-            n(filter_with_tab(Some(spec), rows).len())
+            n(filter_with_tab(Some(spec), rows))
         }
-        // The TUI doesn't apply a tab's query to milestones (they aren't queryable rows).
-        TabBaseView::Milestones => n(d
-            .milestones
-            .as_ref()?
-            .items
-            .iter()
-            .filter(|m| app.matches_repo_in(scope, &m.repo))
-            .count()),
+        TabBaseView::Milestones => {
+            use crate::views::milestones::ListRow;
+            let rows: Vec<ListRow> = d
+                .milestones
+                .as_ref()?
+                .items
+                .iter()
+                .filter(|m| app.matches_repo_in(scope, &m.repo))
+                .map(ListRow::Milestone)
+                .collect();
+            n(filter_with_tab(Some(spec), rows.iter().collect()))
+        }
         TabBaseView::Dashboard | TabBaseView::Settings | TabBaseView::Graph => None,
     }
 }

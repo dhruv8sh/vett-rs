@@ -88,17 +88,14 @@ pub fn visible(app: &App) -> Vec<&WorktreeRowDto> {
         .map_or(&[][..], |m| m.items.as_slice());
     let base: Vec<&WorktreeRowDto> = rows
         .iter()
-        .filter(|r| app.matches_project_name(Some(&r.project)))
+        .filter(|r| app.matches_project_name(crate::app::ViewId::Worktrees, Some(&r.project)))
         .filter(|r| !app.worktrees.idle_only || is_idle(r))
         .filter(|r| app.worktrees.filter.matches(fields(r)))
         .collect();
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Worktrees);
-    crate::tabs::filter_with_tab(tab, base)
-        .into_iter()
-        .map(|(w, _)| w)
-        .collect()
+    crate::tabs::filter_for_list(app, "worktrees", tab, base)
 }
 
 fn selected(app: &App) -> Option<WorktreeRowDto> {
@@ -831,7 +828,9 @@ fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize
         let missing = map
             .items
             .iter()
-            .filter(|r| app.matches_project_name(Some(r.project.as_str())))
+            .filter(|r| {
+                app.matches_project_name(crate::app::ViewId::Worktrees, Some(r.project.as_str()))
+            })
             .filter(|r| r.kind == "task" && r.missing)
             .count();
         if missing == 1 {

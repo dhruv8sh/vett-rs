@@ -28,11 +28,13 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         &format!("{running} running · {} listed", list.len()),
         |_| {},
     );
-    let shown = super::filter_bar(
+    let facets: Vec<BuildDto> =
+        super::unrefined(eng, "builds", |a| ordered(a).into_iter().cloned().collect());
+    super::filter_bar(
         ui,
         eng,
         "builds",
-        &list,
+        &facets,
         &[
             super::menu("State", "state"),
             super::menu("Project", "project"),
@@ -45,7 +47,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Project", "project"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if list.is_empty() {
             if eng.app.data.builds.is_none() {
@@ -68,8 +69,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             col("WHERE", Width::Fixed(90.0)),
             col("QUEUED", Width::Fixed(96.0)),
         ];
-        let clicked = widgets::table(ui, "builds", &cols, shown.len(), tsel, |ui, i, c| {
-            let b = &list[shown[i]];
+        let clicked = widgets::table(ui, "builds", &cols, list.len(), sel, |ui, i, c| {
+            let b = &list[i];
             match c {
                 0 => {
                     widgets::status(ui, &b.state);
@@ -89,7 +90,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         });
         if let Some((i, _)) = clicked {
-            eng.app.builds.sel.set_cursor(shown[i], list.len());
+            eng.app.builds.sel.set_cursor(i, list.len());
         }
     });
 }

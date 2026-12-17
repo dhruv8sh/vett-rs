@@ -125,16 +125,13 @@ pub fn entries(app: &App) -> Vec<&PullRequestDto> {
         .as_ref()
         .map_or(&[][..], |l| l.items.as_slice())
         .iter()
-        .filter(|pr| app.matches_repo(&pr.repo))
+        .filter(|pr| app.matches_repo(crate::app::ViewId::Prs, &pr.repo))
         .filter(|pr| matches(pr, &app.prs.filter))
         .collect();
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Prs);
-    crate::tabs::filter_with_tab(tab, base)
-        .into_iter()
-        .map(|(pr, _)| pr)
-        .collect()
+    crate::tabs::filter_for_list(app, "prs", tab, base)
 }
 
 fn selected(app: &App) -> Option<&PullRequestDto> {
@@ -558,7 +555,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         if app.active_tab_spec().is_some() || app.is_focused() {
             l.items
                 .iter()
-                .filter(|pr| app.matches_repo(&pr.repo))
+                .filter(|pr| app.matches_repo(crate::app::ViewId::Prs, &pr.repo))
                 .count()
         } else {
             l.items.len()

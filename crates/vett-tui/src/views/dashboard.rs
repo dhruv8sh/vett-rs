@@ -296,24 +296,39 @@ fn summary_line(app: &App) -> Line<'static> {
             let (queue, _) = builds::split(&app.data);
             let b_run = queue
                 .iter()
-                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "running")
+                .filter(|b| {
+                    app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref())
+                        && b.state == "running"
+                })
                 .count();
             let b_que = queue
                 .iter()
-                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "queued")
+                .filter(|b| {
+                    app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref())
+                        && b.state == "queued"
+                })
                 .count();
             let runs = app.data.reviews.as_deref().unwrap_or(&[]);
             let r_run = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "running")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "running"
+                })
                 .count();
             let r_que = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "queued")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "queued"
+                })
                 .count();
             let r_dra = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "drafted")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "drafted"
+                })
                 .count();
             (
                 app.focused_projects.len(),
@@ -364,7 +379,7 @@ fn uptime(secs: u64) -> String {
 
 fn draw_builds(app: &App, frame: &mut Frame, area: Rect) {
     let (mut queue, _) = builds::split(&app.data);
-    queue.retain(|b| app.matches_project_name(b.project.as_deref()));
+    queue.retain(|b| app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref()));
     let lines: Vec<Line> = if app.data.builds.is_none() {
         vec![Line::from("loading…".dim())]
     } else if queue.is_empty() {
@@ -406,7 +421,7 @@ fn draw_reviews(app: &App, frame: &mut Frame, area: Rect) {
         Some(runs) => {
             let runs: Vec<&ReviewDto> = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id))
+                .filter(|r| app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id))
                 .collect();
             if runs.is_empty() {
                 lines.push(Line::from("no review runs yet".dim()));
@@ -469,7 +484,7 @@ fn draw_events(app: &App, frame: &mut Frame, area: Rect) {
     let visible: Vec<&EventDto> = app
         .events
         .iter()
-        .filter(|e| app.matches_event(e))
+        .filter(|e| app.matches_event(crate::app::ViewId::Dashboard, e))
         .take(EVENTS_SHOWN)
         .collect();
     let lines: Vec<Line> = if visible.is_empty() {

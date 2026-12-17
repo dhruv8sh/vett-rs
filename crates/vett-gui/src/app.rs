@@ -100,7 +100,6 @@ impl App {
             Action::View(v) => {
                 if self.engine.app.modal.is_none() {
                     self.engine.app.select_builtin_view(v);
-                    self.engine.active_rule = None;
                     self.terminal_page = false;
                 }
             }
@@ -120,7 +119,6 @@ impl App {
                     for e in fx {
                         self.engine.effect(e);
                     }
-                    self.engine.active_rule = None;
                     self.engine.dirty = true;
                     self.terminal_page = false;
                 }
@@ -132,7 +130,6 @@ impl App {
                     for e in fx {
                         self.engine.effect(e);
                     }
-                    self.engine.active_rule = None;
                     self.engine.dirty = true;
                     self.terminal_page = false;
                 }

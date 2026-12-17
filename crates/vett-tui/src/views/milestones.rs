@@ -171,7 +171,22 @@ fn warning_text(w: &vett_api::WarningDto) -> String {
 
 /// The milestones the filter shows, then each board's heading (with its warning, if any)
 /// and its views (matched on their name and the board title).
+///
+/// Then the active custom tab's query and rules and the host's query box apply (see
+/// [`crate::tabs::filter_for_list`]); a qualifier drops the headings and views, which have
+/// no qualifier values.
 pub fn list_rows(app: &App) -> Vec<ListRow<'_>> {
+    let rows = unfiltered_rows(app);
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Milestones);
+    crate::tabs::filter_for_list(app, "milestones", tab, rows.iter().collect())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn unfiltered_rows(app: &App) -> Vec<ListRow<'_>> {
     let mut rows: Vec<ListRow> = listed(app).into_iter().map(ListRow::Milestone).collect();
     let Some(data) = app.data.project_views.as_ref() else {
         return rows;
@@ -182,7 +197,11 @@ pub fn list_rows(app: &App) -> Vec<ListRow<'_>> {
             .find(|w| w.repo == repo)
             .map(warning_text)
     };
-    for board in data.items.iter().filter(|b| app.matches_repo(&b.repo)) {
+    for board in data
+        .items
+        .iter()
+        .filter(|b| app.matches_repo(crate::app::ViewId::Milestones, &b.repo))
+    {
         let views: Vec<&ProjectViewDto> = board
             .views
             .iter()
@@ -215,6 +234,33 @@ pub fn list_rows(app: &App) -> Vec<ListRow<'_>> {
         }
     }
     rows
+}
+
+impl vett_api::query::Row for ListRow<'_> {
+    fn values(&self, key: &str) -> Vec<String> {
+        use vett_api::query::{one, opt};
+        let ListRow::Milestone(m) = self else {
+            return Vec::new();
+        };
+        let open = m.state == vett_api::MilestoneStateDto::Open;
+        match key {
+            "repo" => one(&m.repo),
+            "is" | "state" => one(if open { "open" } else { "closed" }),
+            "due" => opt(m.due_on.as_deref()),
+            "progress" => one(&m.percent_complete.to_string()),
+            "open" => one(&m.open_issues.to_string()),
+            "title" => one(&m.title),
+            _ => Vec::new(),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            ListRow::Milestone(m) => format!("{} {} {}", m.title, m.repo, m.description),
+            ListRow::Heading { title, .. } => (*title).to_string(),
+            ListRow::View { board, view } => format!("{} {}", board.repo, view.name),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -342,7 +388,7 @@ fn milestone_state_text(state: MilestoneStateDto) -> &'static str {
 pub(crate) fn listed(app: &App) -> Vec<&MilestoneDto> {
     all_listed(app)
         .iter()
-        .filter(|m| app.matches_repo(&m.repo))
+        .filter(|m| app.matches_repo(crate::app::ViewId::Milestones, &m.repo))
         .filter(|m| {
             let (due, open, closed) = (
                 day(m.due_on.as_deref()),

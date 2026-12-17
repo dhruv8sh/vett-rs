@@ -607,6 +607,9 @@ pub struct App {
     pub tab_view_state: HashMap<String, crate::tabs::SavedViewState>,
     /// The GUI's per-list query text boxes (live state of the shown tab).
     pub host_queries: HashMap<&'static str, String>,
+    /// The selected rule chip of the active custom tab with `rules` (`None`: all matching).
+    /// Per tab: saved and restored with the rest of the tab's view state.
+    pub active_rule: Option<usize>,
     /// Ephemeral custom tab opened via `--open` / deep link without modifying `tabs.json`.
     pub transient_tab: Option<TabSpec>,
     /// Where `tabs.json` is persisted.
@@ -666,6 +669,7 @@ impl App {
             active_tab: None,
             tab_view_state: HashMap::new(),
             host_queries: HashMap::new(),
+            active_rule: None,
             transient_tab: None,
             tabs_path: None,
             workflows_dir: None,
@@ -698,19 +702,19 @@ impl App {
         match effect {
             Effect::Fetch(Resource::MyPrs) => {
                 self.prs_seq += 1;
-                let has_visible = self
-                    .data
-                    .my_prs
-                    .as_ref()
-                    .is_some_and(|l| l.items.iter().any(|p| self.matches_repo(&p.repo)));
+                let has_visible = self.data.my_prs.as_ref().is_some_and(|l| {
+                    l.items
+                        .iter()
+                        .any(|p| self.matches_repo(ViewId::Prs, &p.repo))
+                });
                 self.prs.mine.streaming = !has_visible;
             }
             Effect::Fetch(Resource::ReviewRequests) => {
                 self.requests_seq += 1;
                 let has_visible = self.data.review_requests.as_ref().is_some_and(|l| {
-                    l.items
-                        .iter()
-                        .any(|r| self.matches_project_or_repo(&r.project_id, &r.repo))
+                    l.items.iter().any(|r| {
+                        self.matches_project_or_repo(ViewId::Reviews, &r.project_id, &r.repo)
+                    })
                 });
                 self.prs.requested.streaming = !has_visible;
             }
@@ -804,11 +808,13 @@ impl App {
         fx
     }
 
-    /// Effective project filter list: active custom tab's `projects` override if non-empty,
-    /// otherwise the session's `focused_projects`.
+    /// The project filter list of `view`: the active custom tab's `projects` when that tab is
+    /// based on `view` and sets any, otherwise the session's `focused_projects`. A tab's scope
+    /// never leaks to other views (hidden ones compute their rows and cursors too).
     #[must_use]
-    pub fn effective_projects(&self) -> &[String] {
+    pub fn effective_projects(&self, view: ViewId) -> &[String] {
         if let Some(spec) = self.active_tab_spec()
+            && crate::tabs::to_view(spec.base_view) == view
             && !spec.projects.is_empty()
         {
             return &spec.projects;
@@ -829,12 +835,12 @@ impl App {
 
     /// Whether the session (or active custom tab) is narrowed to a subset of projects.
     pub fn is_focused(&self) -> bool {
-        !self.effective_projects().is_empty()
+        !self.effective_projects(self.view).is_empty()
     }
 
     /// The [`ProjectDto`]s currently focused, in project list order.
     pub fn focused_project_list(&self) -> Vec<&ProjectDto> {
-        self.projects_in(self.effective_projects())
+        self.projects_in(self.effective_projects(self.view))
     }
 
     /// The [`ProjectDto`]s selected by `active`, in project list order.
@@ -853,7 +859,7 @@ impl App {
     pub fn focused_labels(&self) -> Vec<String> {
         let resolved = self.focused_project_list();
         if resolved.is_empty() {
-            return self.effective_projects().to_vec();
+            return self.effective_projects(self.view).to_vec();
         }
         resolved
             .into_iter()
@@ -901,8 +907,8 @@ impl App {
     }
 
     /// Whether `project_id` is in the focused set (or no focus is set).
-    pub fn matches_project_id(&self, project_id: &str) -> bool {
-        self.matches_project_id_in(self.effective_projects(), project_id)
+    pub fn matches_project_id(&self, view: ViewId, project_id: &str) -> bool {
+        self.matches_project_id_in(self.effective_projects(view), project_id)
     }
 
     pub(crate) fn matches_project_id_in(&self, active: &[String], project_id: &str) -> bool {
@@ -916,8 +922,8 @@ impl App {
     }
 
     /// Whether a project named `name` is in the focused set (or no focus is set).
-    pub fn matches_project_name(&self, name: Option<&str>) -> bool {
-        self.matches_project_name_in(self.effective_projects(), name)
+    pub fn matches_project_name(&self, view: ViewId, name: Option<&str>) -> bool {
+        self.matches_project_name_in(self.effective_projects(view), name)
     }
 
     pub(crate) fn matches_project_name_in(&self, active: &[String], name: Option<&str>) -> bool {
@@ -931,8 +937,8 @@ impl App {
     }
 
     /// Whether GitHub repository `repo` belongs to a focused project (or no focus is set).
-    pub fn matches_repo(&self, repo: &str) -> bool {
-        self.matches_repo_in(self.effective_projects(), repo)
+    pub fn matches_repo(&self, view: ViewId, repo: &str) -> bool {
+        self.matches_repo_in(self.effective_projects(view), repo)
     }
 
     pub(crate) fn matches_repo_in(&self, active: &[String], repo: &str) -> bool {
@@ -951,8 +957,8 @@ impl App {
 
     /// Matches by known project ID if `project_id` belongs to a registered project in
     /// [`Data::projects`], falling back to `repo` otherwise.
-    pub fn matches_project_or_repo(&self, project_id: &str, repo: &str) -> bool {
-        if self.effective_projects().is_empty() {
+    pub fn matches_project_or_repo(&self, view: ViewId, project_id: &str, repo: &str) -> bool {
+        if self.effective_projects(view).is_empty() {
             return true;
         }
         if !project_id.is_empty()
@@ -962,23 +968,23 @@ impl App {
                 .as_ref()
                 .is_some_and(|ps| ps.iter().any(|p| p.id == project_id))
         {
-            return self.matches_project_id(project_id);
+            return self.matches_project_id(view, project_id);
         }
-        self.matches_repo(repo)
+        self.matches_repo(view, repo)
     }
 
     /// Whether an event belongs to a focused project (or no focus is set).
-    pub fn matches_event(&self, e: &EventDto) -> bool {
-        if self.effective_projects().is_empty() {
+    pub fn matches_event(&self, view: ViewId, e: &EventDto) -> bool {
+        if self.effective_projects(view).is_empty() {
             return true;
         }
         if let Some(pid) = e.project.as_deref() {
-            return self.matches_project_id(pid);
+            return self.matches_project_id(view, pid);
         }
         e.payload
             .get("repo")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|r| self.matches_repo(r))
+            .is_some_and(|r| self.matches_repo(view, r))
     }
 
     /// Sets the current filter text (or custom tab query when on a transient tab).

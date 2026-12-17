@@ -42,8 +42,6 @@ pub struct Engine {
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
     /// The app's state changed in a way that shows: its frame must be drawn again.
     pub dirty: bool,
-    /// Selected rule chip index when viewing a custom tab with `rules`.
-    pub active_rule: Option<usize>,
     /// Active `--script` runner and shared result slot.
     pub script: Option<ScriptRunner>,
     pub script_result: Option<Arc<std::sync::Mutex<Option<ScriptReport>>>>,
@@ -105,7 +103,6 @@ impl Engine {
             last_tick: Instant::now(),
             sessions,
             dirty: true,
-            active_rule: None,
             script,
             script_result: launch.script_result,
         };
@@ -117,7 +114,6 @@ impl Engine {
 
     pub fn select_tab_index(&mut self, idx: usize) {
         self.app.select_tab_index(idx);
-        self.active_rule = None;
         self.dirty = true;
     }
 

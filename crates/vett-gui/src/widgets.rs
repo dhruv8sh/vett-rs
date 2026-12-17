@@ -254,7 +254,7 @@ pub fn table(
     let mut clicked = None;
     // Scroll to the selection only when it moved (keys, a click elsewhere): scrolling
     // the list by hand must not be pulled back to it.
-    let last_id = egui::Id::unique(("table-selected", id));
+    let last_id = egui::Id::unique(("table-selected", id, ui.scope_id()));
     let last: Option<Option<usize>> = ui.data(|d| d.get_temp(last_id));
     let follow = last.is_some_and(|l| l != selected);
     ui.data_mut(|d| d.insert_temp(last_id, selected));

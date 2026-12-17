@@ -303,7 +303,10 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
     let filter = &app.reviews.requests_filter;
     let base: Vec<&ReviewRequestDto> = requests(&app.data)
         .iter()
-        .filter(|r| app.matches_project_id(&r.project_id) || app.matches_repo(&r.repo))
+        .filter(|r| {
+            app.matches_project_id(crate::app::ViewId::Reviews, &r.project_id)
+                || app.matches_repo(crate::app::ViewId::Reviews, &r.repo)
+        })
         .filter(|r| {
             let pr = format!("{}#{}", r.repo, r.number);
             let checks = fmt::checks_text(&r.mergeable, r.ci_status.as_ref());
@@ -327,10 +330,7 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Reviews);
-    crate::tabs::filter_with_tab(tab, base)
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect()
+    crate::tabs::filter_for_list(app, "requests", tab, base)
 }
 
 /// The runs the pane's filter (and any active custom tab) shows.
@@ -338,7 +338,7 @@ pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
     let filter = &app.reviews.runs_filter;
     let base: Vec<&ReviewDto> = runs(&app.data)
         .iter()
-        .filter(|r| app.matches_project_id(&r.project_id))
+        .filter(|r| app.matches_project_id(crate::app::ViewId::Reviews, &r.project_id))
         .filter(|r| {
             let pr = format!("{}#{}", r.repo, r.number);
             let guide = r.guide.as_ref().map_or("", |g| guide_name(&g.path));
@@ -356,10 +356,7 @@ pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Reviews);
-    crate::tabs::filter_with_tab(tab, base)
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect()
+    crate::tabs::filter_for_list(app, "runs", tab, base)
 }
 
 fn highlighted_request(app: &App) -> Option<&ReviewRequestDto> {

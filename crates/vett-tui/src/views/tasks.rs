@@ -437,7 +437,7 @@ pub fn visible(app: &App) -> Vec<&TaskDto> {
     let tasks = app.data.tasks.as_deref().unwrap_or_default();
     let mut shown: Vec<&TaskDto> = tasks
         .iter()
-        .filter(|t| app.matches_project_id(&t.project_id))
+        .filter(|t| app.matches_project_id(crate::app::ViewId::Tasks, &t.project_id))
         .filter(|t| app.tasks.filter.matches(fields(t)))
         .collect();
     let updated = |t: &TaskDto| t.updated_at.parse::<jiff::Timestamp>().ok();
@@ -450,10 +450,7 @@ pub fn visible(app: &App) -> Vec<&TaskDto> {
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Tasks);
-    crate::tabs::filter_with_tab(tab, shown)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect()
+    crate::tabs::filter_for_list(app, "tasks", tab, shown)
 }
 
 fn len(app: &App) -> usize {

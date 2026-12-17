@@ -233,8 +233,12 @@ fn matches(filter: &Filter, b: &BuildDto) -> bool {
 pub fn visible_split(app: &App) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
     let f = &app.builds.filter;
     let (mut queue, mut recent) = split(&app.data);
-    queue.retain(|b| app.matches_project_name(b.project.as_deref()) && matches(f, b));
-    recent.retain(|b| app.matches_project_name(b.project.as_deref()) && matches(f, b));
+    queue.retain(|b| {
+        app.matches_project_name(crate::app::ViewId::Builds, b.project.as_deref()) && matches(f, b)
+    });
+    recent.retain(|b| {
+        app.matches_project_name(crate::app::ViewId::Builds, b.project.as_deref()) && matches(f, b)
+    });
     (queue, recent)
 }
 
@@ -245,10 +249,7 @@ pub fn ordered(app: &App) -> Vec<&BuildDto> {
     let tab = app
         .active_tab_spec()
         .filter(|t| t.base_view == vett_api::flow::TabBaseView::Builds);
-    crate::tabs::filter_with_tab(tab, queue)
-        .into_iter()
-        .map(|(b, _)| b)
-        .collect()
+    crate::tabs::filter_for_list(app, "builds", tab, queue)
 }
 
 pub fn selected(app: &App) -> Option<&BuildDto> {

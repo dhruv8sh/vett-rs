@@ -16,16 +16,20 @@ enum Row {
     View(String, String),
 }
 
-#[allow(clippy::too_many_lines)] // one table of three row kinds and its inspector
-pub fn show(ui: &mut Ui, eng: &mut Engine) {
-    let rows: Vec<Row> = list_rows(&eng.app)
+fn owned_rows(app: &vett_tui::app::App) -> Vec<Row> {
+    list_rows(app)
         .into_iter()
         .map(|r| match r {
             ListRow::Milestone(m) => Row::Milestone(m.clone()),
             ListRow::Heading { title, warning } => Row::Heading(title.to_string(), warning),
             ListRow::View { board, view } => Row::View(board.repo.clone(), view.name.clone()),
         })
-        .collect();
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)] // one table of three row kinds and its inspector
+pub fn show(ui: &mut Ui, eng: &mut Engine) {
+    let rows = owned_rows(&eng.app);
     let open = rows
         .iter()
         .filter(|r| matches!(r, Row::Milestone(m) if m.state == MilestoneStateDto::Open))
@@ -57,11 +61,12 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             eng.press('n');
         }
     });
-    let shown = super::filter_bar(
+    let facets = super::unrefined(eng, "milestones", owned_rows);
+    super::filter_bar(
         ui,
         eng,
         "milestones",
-        &rows,
+        &facets,
         &[super::menu("Repo", "repo"), super::menu("State", "is")],
         &[
             ("Due date", "due"),
@@ -70,7 +75,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Title", "title"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if rows.is_empty() {
             if eng.app.data.milestones.is_none() {
@@ -96,9 +100,9 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
                 ui,
                 "milestones",
                 &cols,
-                shown.len(),
-                tsel,
-                |ui, i, c| match &rows[shown[i]] {
+                rows.len(),
+                sel,
+                |ui, i, c| match &rows[i] {
                     Row::Milestone(m) => match c {
                         0 => {
                             if m.state == MilestoneStateDto::Closed {
@@ -155,7 +159,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
                 },
             );
         if let Some((i, double)) = clicked {
-            eng.app.milestones.sel.set_cursor(shown[i], rows.len());
+            eng.app.milestones.sel.set_cursor(i, rows.len());
             if double {
                 eng.press_code(crossterm::event::KeyCode::Enter);
             }

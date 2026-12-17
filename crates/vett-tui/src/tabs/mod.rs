@@ -2,6 +2,7 @@
 
 pub(crate) mod chord;
 mod state;
+pub(crate) mod view_state;
 
 mod form;
 mod form_ui;
@@ -10,6 +11,8 @@ mod presets;
 mod resolve;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_isolation;
 
 pub(crate) use state::tab_query_picker_key;
 
@@ -21,7 +24,7 @@ pub use form_ui::render_save_tab_form;
 pub use persist::persist_tab_config;
 pub use presets::{build_picker_query, current_view_count, query_presets, strip_preset_tokens};
 pub use resolve::{
-    ResolvedTab, count_text, filter_with_tab, from_view, resolve_tabs, tab_match_count, to_view,
-    view_title,
+    ResolvedTab, count_text, filter_for_list, filter_with_tab, from_view, resolve_tabs,
+    tab_match_count, tab_rule_counts, to_view, view_title,
 };
 pub use state::SavedViewState;

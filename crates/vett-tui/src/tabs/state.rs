@@ -7,16 +7,20 @@ use vett_api::flow::TabSpec;
 
 use crate::app::{Action, App, Modal, ViewId, nav_of, tab_picker_title};
 use crate::effect::Effect;
+use crate::tabs::view_state::ViewTab;
 use crate::views;
 use crate::widgets::{ChecklistPicker, ConfirmDialog, Filter, Picker};
 
-/// What a tab owns of its base view's state: the filter text(s) and, for the GUI, the query
-/// text boxes. Saved when leaving a tab and restored (default: empty) on entering it, so two
-/// tabs on the same base view never share a textbox.
-#[derive(Debug, Clone, Default)]
+/// What a tab owns of its base view's state: the filter text(s), the GUI's query text boxes and
+/// rule chip, and the view's cursors, toggles and drill-ins ([`ViewTab`]). Saved when leaving a
+/// tab and restored (default: empty) on entering it, so two tabs on the same base view never
+/// share any of it.
+#[derive(Debug, Default)]
 pub struct SavedViewState {
     filters: Vec<Filter>,
     host_queries: std::collections::HashMap<&'static str, String>,
+    active_rule: Option<usize>,
+    view: ViewTab,
 }
 
 impl App {
@@ -63,6 +67,13 @@ impl App {
         active_tab.map_or_else(|| format!("builtin:{view:?}"), str::to_string)
     }
 
+    /// Key of the tab being shown (custom/transient tab id, else `builtin:<view>`), for host
+    /// state that must not be shared between tabs (the GUI's widget ids).
+    #[must_use]
+    pub fn tab_key(&self) -> String {
+        Self::tab_key_of(self.view, self.active_tab.as_deref())
+    }
+
     fn capture_view_state(&mut self) -> SavedViewState {
         let filters = views::view_filters_mut(self, self.view)
             .into_iter()
@@ -75,16 +86,21 @@ impl App {
         SavedViewState {
             filters,
             host_queries: self.host_queries.clone(),
+            active_rule: self.active_rule.take(),
+            view: ViewTab::capture(self, self.view),
         }
     }
 
-    fn restore_view_state(&mut self, saved: Option<SavedViewState>) {
+    /// Puts the incoming tab's state in. Returns whether the issue graph's query changed.
+    fn restore_view_state(&mut self, saved: Option<SavedViewState>) -> bool {
         let saved = saved.unwrap_or_default();
         let mut stored = saved.filters.into_iter();
         for slot in views::view_filters_mut(self, self.view) {
             *slot = stored.next().unwrap_or_default();
         }
         self.host_queries = saved.host_queries;
+        self.active_rule = saved.active_rule;
+        ViewTab::restore(self, self.view, Some(saved.view))
     }
 
     /// The one place the shown tab changes: saves the outgoing tab's filter state (unless it
@@ -104,7 +120,12 @@ impl App {
         self.view = view;
         self.active_tab = active_tab;
         let incoming = self.tab_view_state.remove(&to);
-        self.restore_view_state(incoming);
+        if self.restore_view_state(incoming) {
+            // The graph shown was fetched with the other tab's query.
+            self.data.issue_graph = None;
+            self.refresh.invalidate(crate::msg::Resource::IssueGraph);
+        }
+        views::refollow(self);
     }
 
     /// Drops saved state of custom tabs that no longer exist.
@@ -201,6 +222,8 @@ impl App {
         let view = crate::tabs::to_view(spec.base_view);
         self.transient_tab = Some(spec);
         self.switch_tab(view, Some(id), true);
+        // A replaced transient tab is gone: drop what was saved for it.
+        self.prune_tab_view_state();
     }
 
     pub fn next_tab(&mut self) {
@@ -317,6 +340,7 @@ impl App {
             if !self.tab_config.tabs.iter().any(|t| t.id == spec.id) {
                 self.transient_tab = None;
                 self.select_builtin_view(crate::tabs::to_view(spec.base_view));
+                self.prune_tab_view_state();
                 self.info("closed transient tab");
                 return;
             }

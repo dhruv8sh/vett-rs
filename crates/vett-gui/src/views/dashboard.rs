@@ -130,7 +130,7 @@ fn reviews(ui: &mut Ui, eng: &mut Engine) {
         },
     );
     if go {
-        eng.app.view = vett_tui::app::ViewId::Reviews;
+        eng.app.select_builtin_view(vett_tui::app::ViewId::Reviews);
     }
 }
 
