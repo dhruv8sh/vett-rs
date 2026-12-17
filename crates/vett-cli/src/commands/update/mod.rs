@@ -5,7 +5,7 @@
 //! new one once idle.
 
 pub(crate) mod detect;
-pub(crate) mod swap;
+mod swap;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -404,7 +404,7 @@ fn release_target() -> Option<&'static str> {
     }
 }
 
-pub(crate) async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
+async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "--proto",
@@ -439,26 +439,22 @@ async fn verify_binary(path: &Path, version: &str) -> Result<(), ErrorBody> {
     )))
 }
 
-/// The file named `name` under `dir` (an unpacked archive), at most a few levels down.
-pub(crate) fn find_binary_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+/// The file named `vett` under `dir` (an unpacked archive), at most a few levels down.
+fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         let kind = entry.file_type().ok()?;
-        if kind.is_file() && entry.file_name() == name {
+        if kind.is_file() && entry.file_name() == "vett" {
             return Some(path);
         }
         if kind.is_dir()
             && depth > 0
-            && let Some(found) = find_binary_named(&path, name, depth - 1)
+            && let Some(found) = find_binary(&path, depth - 1)
         {
             return Some(found);
         }
     }
     None
-}
-
-fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
-    find_binary_named(dir, "vett", depth)
 }
 
 /// Replaces the release binary `exe` with the archive of `tag` for this machine.

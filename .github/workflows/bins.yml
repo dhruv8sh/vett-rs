@@ -70,7 +70,7 @@ jobs:
             echo "expected vett gui --install to refuse on beta release binary" >&2
             exit 1
           fi
-          grep -q "cannot download a release binary" "$tmp_home/install.err"
+          grep -q "cannot install a release build of vett-gui" "$tmp_home/install.err"
           VETT_HOME="$tmp_home" VETT_NO_AUTOSTART=1 PATH="$tmp_home:/usr/bin:/bin" "$bin_copy" --json gui --uninstall | grep -Eq '"uninstalled": *false'
           VETT_HOME="$tmp_home" "$bin_copy" stop || true
           rm -rf "$tmp_home"

@@ -5,11 +5,11 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
 use tokio::process::Command;
-use vett_api::{ErrorBody, ErrorCode, StatusDto, VERSION, routes};
+use vett_api::{ErrorBody, ErrorCode, StatusDto, routes};
 
 use super::CmdResult;
 use super::update::detect::{self, Install};
-use super::update::{RELEASE_REPO, download, find_binary_named, io_error, run_cmd, swap};
+use super::update::{RELEASE_REPO, io_error, run_cmd};
 use crate::build_info::BuildInfo;
 use crate::cli::GuiArgs;
 use crate::ctx::Ctx;
@@ -39,13 +39,7 @@ pub async fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
     let program = if let Some(path) = find(&install) {
         path
     } else if args.install || (should_prompt(ctx.json) && ask_to_install(&install, &build)) {
-        install_gui(
-            ctx.json,
-            &ctx.paths.data_dir.join("update"),
-            &install,
-            &build,
-        )
-        .await?
+        install_gui(ctx.json, &install, &build).await?
     } else {
         return Err(
             ErrorBody::new(ErrorCode::Usage, "vett-gui is not installed")
@@ -76,6 +70,8 @@ pub(crate) fn detect_install() -> Install {
     detect::detect(&detect::gather(&exe))
 }
 
+/// Locates `vett-gui` beside this binary, on PATH, or (when running directly from `target/`)
+/// across `target/` profiles of that local checkout.
 pub(crate) fn find(install: &Install) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let on_path = which::which("vett-gui").ok();
@@ -124,7 +120,23 @@ fn source_profiles(exe: &Path) -> [&'static str; 3] {
     }
 }
 
+pub(crate) fn can_fix_missing_gui(install: &Install, build: &BuildInfo) -> bool {
+    can_fix_missing_gui_with(install, build, which::which("cargo").is_ok())
+}
+
+fn can_fix_missing_gui_with(install: &Install, build: &BuildInfo, has_cargo: bool) -> bool {
+    match install {
+        Install::Source { .. } => has_cargo,
+        Install::Release { .. } => build.channel.is_released() && has_cargo,
+        Install::Package { .. } => false,
+    }
+}
+
 pub(crate) fn install_hint(install: &Install, build: &BuildInfo) -> String {
+    install_hint_with(install, build, which::which("cargo").is_ok())
+}
+
+fn install_hint_with(install: &Install, build: &BuildInfo, has_cargo: bool) -> String {
     match install {
         Install::Source {
             repo,
@@ -138,9 +150,14 @@ pub(crate) fn install_hint(install: &Install, build: &BuildInfo) -> String {
             "run `vett gui --install` or `cargo build -p vett-gui` in {}",
             repo.display()
         ),
-        Install::Release { .. } if build.channel.is_released() => {
-            "run `vett gui --install` or `vett doctor --fix`".to_string()
-        }
+        Install::Release { .. } if build.channel.is_released() && has_cargo => format!(
+            "run `vett gui --install` or `cargo install --locked --git https://github.com/{RELEASE_REPO} --tag v{} vett-gui`",
+            build.version
+        ),
+        Install::Release { .. } if build.channel.is_released() => format!(
+            "prebuilt vett-gui binaries are not published yet; install Rust (https://rustup.rs) and run `cargo install --locked --git https://github.com/{RELEASE_REPO} --tag v{} vett-gui`",
+            build.version
+        ),
         Install::Release { .. } => format!(
             "this is a {} build ({}) with no matching release tag; build from source with `cargo build -p vett-gui` or run `vett update` to switch to a release",
             build.channel.as_str(),
@@ -161,6 +178,9 @@ fn should_prompt(json: bool) -> bool {
 }
 
 fn ask_to_install(install: &Install, build: &BuildInfo) -> bool {
+    if !can_fix_missing_gui(install, build) {
+        return false;
+    }
     let prompt = match install {
         Install::Source {
             cargo_root: Some(_),
@@ -169,10 +189,10 @@ fn ask_to_install(install: &Install, build: &BuildInfo) -> bool {
         Install::Source { .. } => {
             "vett-gui is not built yet. Build it with `cargo build -p vett-gui` now?"
         }
-        Install::Release { .. } if build.channel.is_released() => {
-            "vett-gui is not installed. Download and install the matching release now?"
+        Install::Release { .. } => {
+            "vett-gui is not installed. Build and install it from the matching release tag with `cargo` now?"
         }
-        _ => return false,
+        Install::Package { .. } => return false,
     };
     dialoguer::Confirm::new()
         .with_prompt(prompt)
@@ -186,7 +206,6 @@ fn ask_to_install(install: &Install, build: &BuildInfo) -> bool {
 /// Installs `vett-gui` using the same method `vett` itself was installed.
 pub(crate) async fn install_gui(
     json: bool,
-    work_parent: &Path,
     install: &Install,
     build: &BuildInfo,
 ) -> Result<PathBuf, ErrorBody> {
@@ -196,10 +215,12 @@ pub(crate) async fn install_gui(
             exe,
             cargo_root,
         } => install_from_source(json, repo, exe, cargo_root.as_deref(), build).await,
-        Install::Release { exe } => install_from_release(json, work_parent, exe, build).await,
+        Install::Release { exe } => install_from_release(json, exe, build).await,
         Install::Package { manager, .. } => Err(ErrorBody::new(
             ErrorCode::Refused,
-            format!("this vett is managed by {manager}; refusing to write vett-gui into system directories"),
+            format!(
+                "this vett is managed by {manager}; refusing to write vett-gui into system directories"
+            ),
         )
         .with_hint(install_hint(install, build))),
     }
@@ -264,60 +285,258 @@ async fn install_from_source(
     )))
 }
 
-async fn uninstall_gui(json: bool, install: &Install) -> CmdResult {
-    let Some(path) = find(install) else {
-        if json {
-            crate::output::print_json(&serde_json::json!({
-                "uninstalled": false,
-                "path": serde_json::Value::Null,
-            }));
-        } else {
-            out!("vett-gui is not installed");
-        }
-        return Ok(());
-    };
-
-    if let Install::Package { manager, .. } = install
-        && is_system_managed_gui(&path)
-    {
+async fn install_from_release(
+    json: bool,
+    exe: &Path,
+    build: &BuildInfo,
+) -> Result<PathBuf, ErrorBody> {
+    if !build.channel.is_released() {
         return Err(ErrorBody::new(
             ErrorCode::Refused,
             format!(
-                "vett-gui at {} is managed by {manager}; refusing to remove system files",
+                "cannot install a release build of vett-gui for a {} build ({})",
+                build.channel.as_str(),
+                build.summary()
+            ),
+        )
+        .with_hint(install_hint(
+            &Install::Release {
+                exe: exe.to_path_buf(),
+            },
+            build,
+        )));
+    }
+
+    let tag = format!("v{}", build.version);
+    let url = format!("https://github.com/{RELEASE_REPO}");
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "install", "--locked", "--git", &url, "--tag", &tag, "vett-gui",
+    ]);
+    run_cargo(json, cmd, &format!("installing vett-gui {tag} from git")).await?;
+
+    if let Some(bin) = default_cargo_bin("vett-gui").filter(|p| p.is_file()) {
+        return Ok(bin);
+    }
+    which::which("vett-gui")
+        .map_err(|_| ErrorBody::internal("cargo install finished, but vett-gui was not found"))
+}
+
+fn default_cargo_bin(name: &str) -> Option<PathBuf> {
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(cargo_home).join("bin").join(name));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo/bin").join(name))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UninstallTarget {
+    Cargo { root: PathBuf, bin: PathBuf },
+    File(PathBuf),
+    Refuse { path: PathBuf, hint: String },
+    Missing,
+}
+
+async fn uninstall_gui(json: bool, install: &Install) -> CmdResult {
+    let exe = std::env::current_exe().ok();
+    let on_path = which::which("vett-gui").ok();
+    let target = resolve_uninstall(
+        install,
+        exe.as_deref(),
+        on_path.as_deref(),
+        Path::is_file,
+        is_system_managed_gui,
+        is_cargo_installed_gui,
+    );
+
+    match target {
+        UninstallTarget::Missing => {
+            if json {
+                crate::output::print_json(&serde_json::json!({
+                    "uninstalled": false,
+                    "path": serde_json::Value::Null,
+                }));
+            } else {
+                out!("vett-gui is not installed");
+            }
+            Ok(())
+        }
+        UninstallTarget::Refuse { path, hint } => Err(ErrorBody::new(
+            ErrorCode::Refused,
+            format!(
+                "vett-gui at {} is not managed by this vett; refusing to remove it",
                 path.display()
             ),
         )
-        .with_hint(format!("remove `vett-gui` using {manager}")));
-    }
-
-    if let Install::Source {
-        cargo_root: Some(root),
-        ..
-    } = install
-        && path == root.join("bin").join("vett-gui")
-    {
-        let mut cmd = Command::new("cargo");
-        cmd.args(["uninstall", "vett-gui", "--root"]).arg(root);
-        // If cargo uninstall succeeds, we're done; if `.crates.toml` didn't track it, fall back
-        // to removing the binary directly.
-        if run_cargo(json, cmd, "uninstalling vett-gui").await.is_ok() && !path.exists() {
+        .with_hint(hint)),
+        UninstallTarget::Cargo { root, bin } => {
+            let mut cmd = Command::new("cargo");
+            cmd.args(["uninstall", "vett-gui", "--root"]).arg(&root);
+            run_cargo(json, cmd, "uninstalling vett-gui").await?;
+            if bin.exists() {
+                fs::remove_file(&bin).map_err(|e| io_error("cannot remove", &bin, &e))?;
+            }
+            report_uninstalled(json, &bin);
+            Ok(())
+        }
+        UninstallTarget::File(path) => {
+            fs::remove_file(&path).map_err(|e| io_error("cannot remove", &path, &e))?;
             report_uninstalled(json, &path);
-            return Ok(());
+            Ok(())
         }
     }
+}
 
-    fs::remove_file(&path).map_err(|e| io_error("cannot remove", &path, &e))?;
-    report_uninstalled(json, &path);
-    Ok(())
+fn resolve_uninstall(
+    install: &Install,
+    current_exe: Option<&Path>,
+    on_path: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+    system_managed: impl Fn(&Path) -> bool,
+    cargo_owned: impl Fn(&Path) -> bool,
+) -> UninstallTarget {
+    match install {
+        Install::Package { manager, .. } => {
+            let candidate = current_exe
+                .map(|e| e.with_file_name("vett-gui"))
+                .filter(|p| exists(p))
+                .or_else(|| on_path.filter(|p| exists(p)).map(Path::to_path_buf));
+            match candidate {
+                Some(path) => UninstallTarget::Refuse {
+                    path,
+                    hint: format!("remove `vett-gui` using {manager}"),
+                },
+                None => UninstallTarget::Missing,
+            }
+        }
+        Install::Source {
+            cargo_root: Some(root),
+            ..
+        } => {
+            let owned = root.join("bin").join("vett-gui");
+            if exists(&owned) {
+                if system_managed(&owned) {
+                    return UninstallTarget::Refuse {
+                        path: owned,
+                        hint: "remove system-managed `vett-gui` with your package manager".into(),
+                    };
+                }
+                return UninstallTarget::Cargo {
+                    root: root.clone(),
+                    bin: owned,
+                };
+            }
+            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
+        }
+        Install::Source {
+            repo,
+            exe,
+            cargo_root: None,
+        } => {
+            let profile_bin = repo
+                .join("target")
+                .join(source_profiles(exe)[0])
+                .join("vett-gui");
+            let beside = exe.with_file_name("vett-gui");
+            let owned = [profile_bin, beside].into_iter().find(|p| exists(p));
+            if let Some(path) = owned {
+                if system_managed(&path) {
+                    return UninstallTarget::Refuse {
+                        path,
+                        hint: "remove system-managed `vett-gui` with your package manager".into(),
+                    };
+                }
+                return UninstallTarget::File(path);
+            }
+            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
+        }
+        Install::Release { exe } => {
+            let beside = exe.with_file_name("vett-gui");
+            if exists(&beside) {
+                if system_managed(&beside) {
+                    return UninstallTarget::Refuse {
+                        path: beside,
+                        hint: "remove system-managed `vett-gui` with your package manager".into(),
+                    };
+                }
+                if cargo_owned(&beside)
+                    && let Some(root) = detect::cargo_root(&beside)
+                {
+                    return UninstallTarget::Cargo {
+                        root: root.to_path_buf(),
+                        bin: beside,
+                    };
+                }
+                return UninstallTarget::File(beside);
+            }
+            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
+        }
+    }
+}
+
+fn unowned_or_missing(
+    on_path: Option<&Path>,
+    exists: &impl Fn(&Path) -> bool,
+    system_managed: &impl Fn(&Path) -> bool,
+    cargo_owned: &impl Fn(&Path) -> bool,
+) -> UninstallTarget {
+    let Some(path) = on_path.filter(|p| exists(p)) else {
+        return UninstallTarget::Missing;
+    };
+    let hint = if system_managed(path) {
+        "remove `vett-gui` with its system package manager".to_string()
+    } else if cargo_owned(path) {
+        "run `cargo uninstall vett-gui`".to_string()
+    } else {
+        format!(
+            "remove {} manually if you installed it yourself",
+            path.display()
+        )
+    };
+    UninstallTarget::Refuse {
+        path: path.to_path_buf(),
+        hint,
+    }
 }
 
 fn is_system_managed_gui(path: &Path) -> bool {
-    if let Ok(exe) = std::env::current_exe()
-        && exe.parent() == path.parent()
+    if path.starts_with("/usr/")
+        || path.starts_with("/opt/homebrew/")
+        || path.starts_with("/home/linuxbrew/")
     {
         return true;
     }
-    path.starts_with("/usr/") || path.starts_with("/opt/homebrew/")
+    if path.starts_with("/usr")
+        && let Ok(pacman) = which::which("pacman")
+        && StdCommand::new(pacman)
+            .args(["-Qqo"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_cargo_installed_gui(bin: &Path) -> bool {
+    let Some(root) = detect::cargo_root(bin) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(root.join(".crates2.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v.get("installs")
+        .and_then(|i| i.as_object())
+        .is_some_and(|map| map.keys().any(|k| k.starts_with("vett-gui ")))
 }
 
 fn report_uninstalled(json: bool, path: &Path) {
@@ -361,126 +580,6 @@ fn cargo_spawn_err(what: &str, e: &std::io::Error) -> ErrorBody {
         .with_hint("install the Rust toolchain from https://rustup.rs")
     } else {
         ErrorBody::internal(format!("{what}: {e}"))
-    }
-}
-
-async fn install_from_release(
-    json: bool,
-    work_parent: &Path,
-    exe: &Path,
-    build: &BuildInfo,
-) -> Result<PathBuf, ErrorBody> {
-    if !build.channel.is_released() {
-        return Err(ErrorBody::new(
-            ErrorCode::Refused,
-            format!(
-                "cannot download a release binary of vett-gui for a {} build ({})",
-                build.channel.as_str(),
-                build.summary()
-            ),
-        )
-        .with_hint(install_hint(
-            &Install::Release {
-                exe: exe.to_path_buf(),
-            },
-            build,
-        )));
-    }
-
-    let target = gui_release_target().ok_or_else(|| {
-        ErrorBody::new(
-            ErrorCode::Refused,
-            format!(
-                "vett publishes no prebuilt vett-gui binary for {}-{}",
-                std::env::consts::ARCH,
-                std::env::consts::OS
-            ),
-        )
-    })?;
-    let tag = format!("v{}", build.version);
-    let name = format!("vett-gui-{target}.tar.xz");
-    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}");
-
-    fs::create_dir_all(work_parent).map_err(|e| io_error("cannot create", work_parent, &e))?;
-    let work = tempfile::Builder::new()
-        .prefix("gui-download-")
-        .tempdir_in(work_parent)
-        .map_err(|e| io_error("cannot create a download directory in", work_parent, &e))?;
-
-    let archive = work.path().join(&name);
-    let sums = work.path().join(format!("{name}.sha256"));
-    if !json {
-        eprintln!("vett: downloading {base}/{name}");
-    }
-    let fallback_hint = format!(
-        "no prebuilt {name} may be published on {tag}; if `cargo` is installed, try `cargo install --locked --git https://github.com/{RELEASE_REPO} --tag {tag} vett-gui`"
-    );
-    download(&format!("{base}/{name}"), &archive)
-        .await
-        .map_err(|e| e.with_hint(fallback_hint.clone()))?;
-    download(&format!("{base}/{name}.sha256"), &sums)
-        .await
-        .map_err(|e| e.with_hint(fallback_hint))?;
-
-    let want = fs::read_to_string(&sums)
-        .ok()
-        .as_deref()
-        .and_then(swap::parse_sha256)
-        .ok_or_else(|| ErrorBody::internal(format!("{name}.sha256 holds no checksum")))?;
-    let got = swap::sha256_file(&archive).map_err(|e| io_error("cannot read", &archive, &e))?;
-    if got != want {
-        return Err(ErrorBody::new(
-            ErrorCode::Invalid,
-            format!("the checksum of {name} does not match: expected {want}, got {got}"),
-        ));
-    }
-
-    let unpacked = work.path().join("unpacked");
-    fs::create_dir_all(&unpacked).map_err(|e| io_error("cannot create", &unpacked, &e))?;
-    let mut tar = Command::new("tar");
-    tar.arg("-xJf").arg(&archive).arg("-C").arg(&unpacked);
-    run_cmd(tar, &format!("unpacking {name}")).await?;
-
-    let bin = find_binary_named(&unpacked, "vett-gui", 3)
-        .ok_or_else(|| ErrorBody::internal(format!("{name} holds no `vett-gui` binary")))?;
-
-    let dest = install_destination(exe);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| io_error("cannot create", parent, &e))?;
-    }
-    swap::replace_atomically(&bin, &dest).map_err(|e| io_error("cannot install", &dest, &e))?;
-    if !json {
-        eprintln!("vett: installed vett-gui {VERSION} to {}", dest.display());
-    }
-    Ok(dest)
-}
-
-fn install_destination(exe: &Path) -> PathBuf {
-    let beside = exe.with_file_name("vett-gui");
-    if let Some(dir) = beside.parent()
-        && is_dir_writable(dir)
-    {
-        return beside;
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/bin/vett-gui");
-    }
-    beside
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    tempfile::NamedTempFile::new_in(dir).is_ok()
-}
-
-/// Release archive target for `vett-gui` (uses `gnu` rather than `musl` on Linux because
-/// `eframe` links dynamic windowing/OpenGL libraries).
-pub(crate) fn gui_release_target() -> Option<&'static str> {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
-        ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
-        ("x86_64", "macos") => Some("x86_64-apple-darwin"),
-        ("aarch64", "macos") => Some("aarch64-apple-darwin"),
-        _ => None,
     }
 }
 
@@ -570,38 +669,56 @@ mod tests {
     #[test]
     fn beta_release_hint_warns_about_missing_release_tag() {
         let beta = BuildInfo::from_parts(
-            "0.4.0",
+            "0.5.0",
             None,
             Some("feat/x".into()),
             Some("abc".into()),
             false,
         );
-        let hint = install_hint(
+        let hint = install_hint_with(
             &Install::Release {
                 exe: "/usr/local/bin/vett".into(),
             },
             &beta,
+            true,
         );
         assert!(hint.contains("beta"), "{hint}");
         assert!(hint.contains("cargo build -p vett-gui"), "{hint}");
     }
 
     #[test]
-    fn release_build_points_to_install_command() {
+    fn release_fixability_requires_cargo_and_release_channel() {
         let rel = BuildInfo::from_parts(
-            "0.4.0",
-            Some("v0.4.0".into()),
+            "0.5.0",
+            Some("v0.5.0".into()),
             None,
             Some("abc".into()),
             false,
         );
-        let hint = install_hint(
-            &Install::Release {
-                exe: "/usr/local/bin/vett".into(),
-            },
-            &rel,
+        let beta = BuildInfo::from_parts(
+            "0.5.0",
+            None,
+            Some("feat/x".into()),
+            Some("abc".into()),
+            false,
         );
-        assert!(hint.contains("vett gui --install"), "{hint}");
+        let inst = Install::Release {
+            exe: "/home/me/.local/bin/vett".into(),
+        };
+        assert!(can_fix_missing_gui_with(&inst, &rel, true));
+        assert!(!can_fix_missing_gui_with(&inst, &rel, false));
+        assert!(!can_fix_missing_gui_with(&inst, &beta, true));
+        let hint_no_cargo = install_hint_with(&inst, &rel, false);
+        assert!(
+            hint_no_cargo.contains("not published yet"),
+            "{hint_no_cargo}"
+        );
+        assert!(
+            hint_no_cargo.contains("cargo install --locked --git"),
+            "{hint_no_cargo}"
+        );
+        let hint_cargo = install_hint_with(&inst, &rel, true);
+        assert!(hint_cargo.contains("vett gui --install"), "{hint_cargo}");
     }
 
     #[test]
@@ -635,5 +752,92 @@ mod tests {
             cargo_root: None,
         };
         assert_eq!(find_with(&local_target, None, None), Some(target_gui));
+    }
+
+    #[test]
+    fn uninstall_refuses_unowned_or_system_paths_and_targets_owned_only() {
+        let source_target = Install::Source {
+            repo: "/src/vett-rs".into(),
+            exe: "/src/vett-rs/target/debug/vett".into(),
+            cargo_root: None,
+        };
+        // Running from target/debug/vett must NOT delete ~/.cargo/bin/vett-gui on PATH.
+        let t = resolve_uninstall(
+            &source_target,
+            Some(Path::new("/src/vett-rs/target/debug/vett")),
+            Some(Path::new("/home/me/.cargo/bin/vett-gui")),
+            |p| p == Path::new("/home/me/.cargo/bin/vett-gui"),
+            is_system_managed_gui,
+            |p| p == Path::new("/home/me/.cargo/bin/vett-gui"),
+        );
+        assert!(
+            matches!(
+                t,
+                UninstallTarget::Refuse { ref path, ref hint }
+                    if path == Path::new("/home/me/.cargo/bin/vett-gui") && hint.contains("cargo uninstall")
+            ),
+            "{t:?}"
+        );
+
+        // Release install must NOT delete /usr/bin/vett-gui on PATH.
+        let rel = Install::Release {
+            exe: "/home/me/.local/bin/vett".into(),
+        };
+        let t = resolve_uninstall(
+            &rel,
+            Some(Path::new("/home/me/.local/bin/vett")),
+            Some(Path::new("/usr/bin/vett-gui")),
+            |p| p == Path::new("/usr/bin/vett-gui"),
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert!(matches!(t, UninstallTarget::Refuse { .. }), "{t:?}");
+
+        // Release install must NOT delete an unrelated ~/.cargo/bin/vett-gui on PATH.
+        let t = resolve_uninstall(
+            &rel,
+            Some(Path::new("/home/me/.local/bin/vett")),
+            Some(Path::new("/home/me/.cargo/bin/vett-gui")),
+            |p| p == Path::new("/home/me/.cargo/bin/vett-gui"),
+            is_system_managed_gui,
+            |_| true,
+        );
+        assert!(matches!(t, UninstallTarget::Refuse { .. }), "{t:?}");
+
+        // Release install DOES delete ~/.local/bin/vett-gui beside exe.
+        let t = resolve_uninstall(
+            &rel,
+            Some(Path::new("/home/me/.local/bin/vett")),
+            Some(Path::new("/home/me/.local/bin/vett-gui")),
+            |p| p == Path::new("/home/me/.local/bin/vett-gui"),
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert_eq!(
+            t,
+            UninstallTarget::File(PathBuf::from("/home/me/.local/bin/vett-gui"))
+        );
+
+        // Cargo-root install runs cargo uninstall on its root.
+        let cargo_inst = Install::Source {
+            repo: "/src/vett-rs".into(),
+            exe: "/home/me/.cargo/bin/vett".into(),
+            cargo_root: Some("/home/me/.cargo".into()),
+        };
+        let t = resolve_uninstall(
+            &cargo_inst,
+            Some(Path::new("/home/me/.cargo/bin/vett")),
+            Some(Path::new("/home/me/.cargo/bin/vett-gui")),
+            |p| p == Path::new("/home/me/.cargo/bin/vett-gui"),
+            is_system_managed_gui,
+            |_| true,
+        );
+        assert_eq!(
+            t,
+            UninstallTarget::Cargo {
+                root: PathBuf::from("/home/me/.cargo"),
+                bin: PathBuf::from("/home/me/.cargo/bin/vett-gui"),
+            }
+        );
     }
 }

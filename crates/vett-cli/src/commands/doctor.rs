@@ -101,6 +101,8 @@ pub struct DoctorReport {
     pub issues: Vec<DoctorIssue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixes_applied: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fix_errors: Vec<String>,
 }
 
 pub async fn run(ctx: &Ctx, args: DoctorArgs) -> CmdResult {
@@ -108,11 +110,16 @@ pub async fn run(ctx: &Ctx, args: DoctorArgs) -> CmdResult {
 
     let interactive = is_interactive(ctx.json);
     if args.fix {
-        apply_fixes(ctx, &mut report, args.yes, interactive).await?;
+        apply_fixes(ctx, &mut report, args.yes, interactive).await;
         // Re-evaluate after fixes so the final report reflects current state.
         let fixes_applied = std::mem::take(&mut report.fixes_applied);
+        let fix_errors = std::mem::take(&mut report.fix_errors);
         report = gather(ctx).await;
         report.fixes_applied = fixes_applied;
+        report.fix_errors = fix_errors;
+        if !report.fix_errors.is_empty() {
+            output::set_exit_code(1);
+        }
     }
 
     if ctx.json {
@@ -179,6 +186,7 @@ async fn gather(ctx: &Ctx) -> DoctorReport {
         gh_authenticated,
         issues,
         fixes_applied: Vec::new(),
+        fix_errors: Vec::new(),
     }
 }
 
@@ -354,7 +362,7 @@ fn collect_build_issues(
     {
         issues.push(DoctorIssue {
             id: "build.source_drift".to_string(),
-            severity: Severity::Warning,
+            severity: Severity::Info,
             message: format!(
                 "installed CLI was built at {built}, but {} is now at {head}",
                 repo.display()
@@ -424,8 +432,7 @@ fn collect_runtime_issues(
     }
 
     if gui_health.path.is_none() {
-        let fixable = matches!(install, Install::Source { .. })
-            || (matches!(install, Install::Release { .. }) && build.channel.is_released());
+        let fixable = gui::can_fix_missing_gui(install, build);
         issues.push(DoctorIssue {
             id: "gui.missing".to_string(),
             severity: Severity::Warning,
@@ -502,12 +509,7 @@ fn collect_tool_issues(
     }
 }
 
-async fn apply_fixes(
-    ctx: &Ctx,
-    report: &mut DoctorReport,
-    yes: bool,
-    interactive: bool,
-) -> Result<(), ErrorBody> {
+async fn apply_fixes(ctx: &Ctx, report: &mut DoctorReport, yes: bool, interactive: bool) {
     let install = gui::detect_install();
 
     if report.daemon.running
@@ -520,11 +522,15 @@ async fn apply_fixes(
             .await
             .is_ok()
         {
+            crate::commands::daemon::wait_for_exit(&ctx.paths.pid_file(), Duration::from_secs(5))
+                .await;
             report
                 .fixes_applied
                 .push("stopped mismatched daemon (next command starts matching build)".into());
         } else {
-            eprintln!("vett: daemon is busy; restart later with `vett daemon restart`");
+            report
+                .fix_errors
+                .push("daemon is busy; restart later with `vett daemon restart`".into());
         }
     }
 
@@ -535,66 +541,72 @@ async fn apply_fixes(
             .any(|i| i.id == "gui.missing" && i.fixable)
         && confirm_fix("Install `vett-gui` now?", yes, interactive)
     {
-        let installed = gui::install_gui(
-            ctx.json,
-            &ctx.paths.data_dir.join("update"),
-            &install,
-            &report.build,
-        )
-        .await?;
-        report
-            .fixes_applied
-            .push(format!("installed vett-gui to {}", installed.display()));
-    }
-
-    for tool in &report.tools {
-        if tool.path.is_some() {
-            continue;
-        }
-        if !(tool.required || tool.name == "gh") {
-            continue;
-        }
-        let Some((prog, args)) = package_install_cmd(tool.name) else {
-            continue;
-        };
-        let display = format!("{prog} {}", args.join(" "));
-        if confirm_fix(
-            &format!("Install `{}` using `{display}`?", tool.name),
-            yes,
-            interactive,
-        ) {
-            run_fix_cmd(ctx.json, prog, &args, &display).await?;
-            report
-                .fixes_applied
-                .push(format!("installed {}", tool.name));
+        match gui::install_gui(ctx.json, &install, &report.build).await {
+            Ok(installed) => {
+                report
+                    .fixes_applied
+                    .push(format!("installed vett-gui to {}", installed.display()));
+            }
+            Err(e) => {
+                report.fix_errors.push(format!("vett-gui: {}", e.message));
+            }
         }
     }
 
-    if report.gh_authenticated == Some(false)
-        && interactive
-        && confirm_fix(
-            "Authenticate GitHub CLI with `gh auth login` now?",
-            yes,
-            interactive,
-        )
-    {
-        let status = Command::new("gh")
-            .args(["auth", "login"])
-            .status()
-            .await
-            .map_err(|e| ErrorBody::internal(format!("cannot start `gh auth login`: {e}")))?;
-        if status.success() {
-            report
-                .fixes_applied
-                .push("authenticated `gh` CLI".to_string());
-        } else {
-            return Err(ErrorBody::internal(format!(
-                "`gh auth login` exited with {status}"
-            )));
+    if interactive {
+        for tool in &report.tools {
+            if tool.path.is_some() {
+                continue;
+            }
+            if !(tool.required || tool.name == "gh") {
+                continue;
+            }
+            let Some((prog, args)) = package_install_cmd(tool.name) else {
+                continue;
+            };
+            let display = format!("{prog} {}", args.join(" "));
+            if confirm_fix(
+                &format!("Install `{}` using `{display}`?", tool.name),
+                yes,
+                interactive,
+            ) {
+                match run_fix_cmd(ctx.json, prog, &args, &display).await {
+                    Ok(()) => report
+                        .fixes_applied
+                        .push(format!("installed {}", tool.name)),
+                    Err(e) => report
+                        .fix_errors
+                        .push(format!("{}: {}", tool.name, e.message)),
+                }
+            }
+        }
+
+        if report.gh_authenticated == Some(false)
+            && confirm_fix(
+                "Authenticate GitHub CLI with `gh auth login` now?",
+                yes,
+                interactive,
+            )
+        {
+            match Command::new("gh").args(["auth", "login"]).status().await {
+                Ok(status) if status.success() => {
+                    report
+                        .fixes_applied
+                        .push("authenticated `gh` CLI".to_string());
+                }
+                Ok(status) => {
+                    report
+                        .fix_errors
+                        .push(format!("`gh auth login` exited with {status}"));
+                }
+                Err(e) => {
+                    report
+                        .fix_errors
+                        .push(format!("cannot start `gh auth login`: {e}"));
+                }
+            }
         }
     }
-
-    Ok(())
 }
 
 fn confirm_fix(prompt: &str, yes: bool, interactive: bool) -> bool {
@@ -816,6 +828,13 @@ fn render_fixes_and_summary(
             let _ = writeln!(s, "  {ok} {fix}");
         }
     }
+    if !r.fix_errors.is_empty() {
+        let _ = writeln!(s);
+        let _ = writeln!(s, "{}", bold("Fix errors", color));
+        for e in &r.fix_errors {
+            let _ = writeln!(s, "  {err} {e}");
+        }
+    }
 
     let actionable: Vec<&DoctorIssue> = r
         .issues
@@ -1006,6 +1025,7 @@ mod tests {
             gh_authenticated: Some(true),
             issues: Vec::new(),
             fixes_applied: Vec::new(),
+            fix_errors: Vec::new(),
         };
         let plain = render_human(&report, false, false);
         let colored = render_human(&report, false, true);

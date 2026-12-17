@@ -54,7 +54,7 @@ pub fn parse_sha256(text: &str) -> Option<String> {
 
 /// Copies `from` to a new file next to `exe` and renames it over `exe`, so `exe` is always
 /// either the old or the new binary.
-pub(crate) fn replace_atomically(from: &Path, exe: &Path) -> io::Result<()> {
+fn replace_atomically(from: &Path, exe: &Path) -> io::Result<()> {
     let name = exe
         .file_name()
         .ok_or_else(|| io::Error::other("the binary has no file name"))?

@@ -318,6 +318,33 @@ fn gui_uninstall_removes_binary_without_daemon_and_is_idempotent() {
     let v: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(v["uninstalled"], false, "{v}");
     assert!(v["path"].is_null(), "{v}");
+
+    // Running from a local `target/debug/vett` must REFUSE to delete an unrelated `vett-gui` on PATH.
+    let repo = home.path().join("repo");
+    let target_debug = repo.join("target/debug");
+    std::fs::create_dir_all(&target_debug).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let vett_source = target_debug.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_source).unwrap();
+    write_executable(&gui_copy, "#!/bin/sh\nexit 0\n");
+
+    let refused = Command::new(&vett_source)
+        .args(["gui", "--uninstall"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        gui_copy.exists(),
+        "must not delete unowned vett-gui on PATH"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("not managed by this vett"), "{stderr}");
 }
 
 #[test]
@@ -461,7 +488,7 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
         assert!(!refused.status.success());
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(
-            stderr.contains("cannot download a release binary"),
+            stderr.contains("cannot install a release build of vett-gui"),
             "{stderr}"
         );
     }
@@ -566,6 +593,8 @@ fn build_rs_emits_provenance_for_real_git_states() {
             .env_remove("GITHUB_REF_NAME")
             .env_remove("GITHUB_REF_TYPE")
             .env_remove("GITHUB_SHA")
+            .env_remove("VETT_BUILD_BRANCH")
+            .env_remove("VETT_BUILD_TAG")
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -600,4 +629,89 @@ fn build_rs_emits_provenance_for_real_git_states() {
     std::fs::write(repo.join("f.txt"), "two\n").unwrap();
     let dirty = run_probe();
     assert!(dirty.contains("VETT_BUILD_DIRTY=1\n"), "{dirty}");
+
+    assert_makepkg_and_worktree_provenance(&repo, dir.path(), &probe, &git, &run_probe);
+}
+
+fn assert_makepkg_and_worktree_provenance(
+    repo: &Path,
+    base: &Path,
+    probe: &Path,
+    git: &dyn Fn(&[&str]),
+    run_probe: &dyn Fn() -> String,
+) {
+    // `makepkg` branch at `refs/remotes/origin/main` resolves as `main`; elsewhere it stays detached (`beta`).
+    git(&["checkout", "-q", "-f", "main"]);
+    let head_sha = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let sha = String::from_utf8_lossy(&head_sha.stdout).trim().to_string();
+    git(&["update-ref", "refs/remotes/origin/main", &sha]);
+    git(&["checkout", "-q", "-b", "makepkg"]);
+    let aur_main = run_probe();
+    assert!(aur_main.contains("VETT_BUILD_BRANCH=main\n"), "{aur_main}");
+
+    std::fs::write(repo.join("f.txt"), "three\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "pr-commit"]);
+    let aur_pr = run_probe();
+    assert!(aur_pr.contains("VETT_BUILD_BRANCH=\n"), "{aur_pr}");
+
+    // Worktree checkout emits `cargo:rerun-if-changed=` for the worktree HEAD, branch ref, packed-refs, and index.
+    git(&["pack-refs", "--all"]);
+    let wt = base.join("wt");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "wt-branch",
+        wt.to_str().unwrap(),
+    ]);
+    let out = Command::new(probe)
+        .current_dir(&wt)
+        .env_remove("GITHUB_REF_NAME")
+        .env_remove("GITHUB_REF_TYPE")
+        .env_remove("GITHUB_SHA")
+        .env_remove("VETT_BUILD_BRANCH")
+        .env_remove("VETT_BUILD_TAG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let wt_out = String::from_utf8_lossy(&out.stdout);
+    assert!(wt_out.contains("VETT_BUILD_BRANCH=wt-branch\n"), "{wt_out}");
+    assert!(wt_out.contains("refs/heads/wt-branch"), "{wt_out}");
+    assert!(wt_out.contains("packed-refs"), "{wt_out}");
+    assert!(wt_out.contains("index\n"), "{wt_out}");
+}
+
+#[test]
+fn doctor_fix_json_does_not_run_interactive_sudo_on_missing_tools() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    // Stub `sudo` that fails immediately if invoked, plus `pacman` so `package_install_cmd` exists.
+    write_executable(&bin.join("pacman"), "#!/bin/sh\nexit 0\n");
+    write_executable(&bin.join("sudo"), "#!/bin/sh\nexit 99\n");
+
+    let out = Command::new(&vett_copy)
+        .args(["--json", "doctor", "--fix", "--yes"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["fix_errors"].is_null(), "{v}");
 }
