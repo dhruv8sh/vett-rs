@@ -95,10 +95,16 @@ pub fn show(ctx: &egui::Context, eng: &mut Engine) -> bool {
                     }
                     Modal::Input { dialog, .. }
                     | Modal::GraphInput { dialog, .. }
-                    | Modal::LinkInput { dialog, .. } => {
+                    | Modal::LinkInput { dialog, .. }
+                    | Modal::CaptureInput(dialog)
+                    | Modal::WorkflowInput { dialog, .. } => {
                         input(ui, dialog, &mut keys);
                     }
-                    Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker) => {
+                    Modal::SaveTabForm(form) => save_tab_form(ui, form, eng.app.view, &mut keys),
+                    Modal::LabelPicker { picker, .. }
+                    | Modal::FocusProjects(picker)
+                    | Modal::TabQueryPicker { picker, .. }
+                    | Modal::TabRepoPicker { picker, .. } => {
                         checklist(ui, picker, &mut keys);
                     }
                     Modal::Launch(f) => launch_form(ui, f, &mut keys),
@@ -268,6 +274,104 @@ fn capital(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+fn text_field_row(
+    ui: &mut Ui,
+    field: &mut vett_tui::widgets::TextField,
+    focused: &mut usize,
+    idx: usize,
+) {
+    label(ui, &field.label.to_uppercase());
+    let mut v = field.value().to_string();
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut v)
+            .hint_text(field.hint.clone())
+            .desired_width(f32::INFINITY),
+    );
+    if r.changed() {
+        field.set_value(&v);
+    }
+    if r.gained_focus() {
+        *focused = idx;
+    }
+}
+
+fn save_tab_form(
+    ui: &mut Ui,
+    form: &mut vett_tui::tabs::SaveTabForm,
+    active_view: vett_tui::app::ViewId,
+    keys: &mut Keys,
+) {
+    use vett_tui::tabs::{TabScope, query_presets, to_view};
+    let title = match (&form.editing_id, form.title.value().trim()) {
+        (Some(_), name) if !name.is_empty() => format!("Edit custom tab '{name}'"),
+        (Some(id), _) => format!("Edit custom tab '{id}'"),
+        (None, _) => "Save custom tab".to_string(),
+    };
+    heading(ui, &title, "");
+    text_field_row(ui, &mut form.title, &mut form.focus, 0);
+    text_field_row(ui, &mut form.position, &mut form.focus, 1);
+
+    label(ui, "SCOPE");
+    if let Some(i) = segmented(
+        ui,
+        &["general", "focused", "pick repos…"],
+        Some(form.scope.index()),
+    ) {
+        form.focus = 2;
+        form.error = None;
+        form.scope = match i {
+            0 => TabScope::General,
+            1 => TabScope::Focused,
+            _ => TabScope::Repos,
+        };
+    }
+    ui.horizontal(|ui| {
+        widgets::dim(ui, &form.scope_detail());
+        if form.scope == TabScope::Repos
+            && widgets::button(ui, Kind::Normal, "Choose repos…").clicked()
+        {
+            form.focus = 2;
+            keys.push(ch('p'));
+        }
+    });
+
+    text_field_row(ui, &mut form.query, &mut form.focus, 3);
+    let base_view = form.base_view.map_or(active_view, to_view);
+    if !query_presets(base_view).is_empty() {
+        ui.horizontal(|ui| {
+            if widgets::button(ui, Kind::Normal, "Pick filters…").clicked() {
+                form.focus = 3;
+                keys.push(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+            }
+        });
+    }
+    text_field_row(ui, &mut form.shortcut, &mut form.focus, 4);
+
+    if let Some(e) = &form.error {
+        ui.add_space(6.0);
+        ui.label(RichText::new(e).color(theme::RED));
+    }
+    let submit = capital(&form.submit);
+    if form.editing_id.is_some() {
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, Kind::Danger, "Delete tab").clicked() {
+                keys.push(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button(ui, Kind::Primary, &submit).clicked() {
+                    keys.push(key(KeyCode::Enter));
+                }
+                if widgets::button(ui, Kind::Ghost, "Cancel").clicked() {
+                    keys.push(key(KeyCode::Esc));
+                }
+            });
+        });
+    } else {
+        footer(ui, keys, &submit, Kind::Primary, key(KeyCode::Enter));
+    }
 }
 
 fn input(ui: &mut Ui, d: &mut InputDialog, keys: &mut Keys) {

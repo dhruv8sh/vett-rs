@@ -51,6 +51,10 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         });
         ui.add_space(6.0);
     }
+    if vett_tui::views::settings::is_workflows(&eng.app) {
+        show_workflows(ui, eng);
+        return;
+    }
     let Some(loaded) = loaded else {
         widgets::loading(ui, "settings");
         return;
@@ -364,6 +368,191 @@ fn control(
                     }
                 }
             });
+        }
+    }
+}
+
+fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
+    use vett_tui::workflows::{PreviewMode, WorkflowAction, list_len, perform, selected, sync};
+
+    sync(&mut eng.app);
+    let entry = selected(&eng.app);
+    let saved = &eng.app.workflows.saved;
+    let full = eng.app.workflows.preview == PreviewMode::Full;
+    let cursor = eng
+        .app
+        .settings
+        .sel
+        .selected(list_len(&eng.app))
+        .unwrap_or(0);
+    let current_tabs = eng.app.tab_config.tabs.len();
+    let active = eng.app.active_workflow.as_deref();
+    let json = eng.app.workflows.preview_json.as_str();
+    let is_active =
+        matches!(&entry, vett_tui::workflows::Entry::Saved(n) if active == Some(n.as_str()));
+
+    let mut trigger: Option<WorkflowAction> = None;
+    let mut pick: Option<usize> = None;
+    let mut toggle = false;
+
+    ui.horizontal_top(|ui| {
+        if !full {
+            ui.allocate_ui_with_layout(
+                egui::vec2(280.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("wf-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            workflow_list(ui, saved, cursor, current_tabs, active, &mut pick);
+                        });
+                },
+            );
+            ui.add_space(8.0);
+        }
+        ui.vertical(|ui| {
+            workflow_toolbar(ui, &entry, full, is_active, &mut trigger, &mut toggle);
+            ui.add_space(4.0);
+            widgets::dim(ui, &format!("JSON — {}", entry.label()));
+            egui::ScrollArea::both()
+                .id_salt(("wf-json", entry.label().to_string()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut text: &str = json;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+        });
+    });
+
+    if let Some(i) = pick {
+        let len = list_len(&eng.app);
+        eng.app.settings.sel.set_cursor(i, len);
+        sync(&mut eng.app);
+        eng.dirty = true;
+    }
+    if toggle {
+        eng.app.workflows.preview = if full {
+            PreviewMode::Half
+        } else {
+            PreviewMode::Full
+        };
+    }
+    if let Some(action) = trigger {
+        let fx = perform(&mut eng.app, action);
+        eng.dirty = true;
+        for e in fx {
+            eng.effect(e);
+        }
+    }
+}
+
+fn workflow_toolbar(
+    ui: &mut Ui,
+    entry: &vett_tui::workflows::Entry,
+    full: bool,
+    is_active: bool,
+    trigger: &mut Option<vett_tui::workflows::WorkflowAction>,
+    toggle: &mut bool,
+) {
+    use vett_tui::workflows::{Entry, WorkflowAction, WorkflowInputKind};
+    let is_current = matches!(entry, Entry::Current);
+    ui.horizontal_wrapped(|ui| {
+        let switch = ui.add_enabled_ui(!is_current && !is_active, |ui| {
+            widgets::button(ui, Kind::Primary, "Switch")
+        });
+        if switch.inner.clicked() {
+            *trigger = Some(WorkflowAction::Switch(entry.label().to_string()));
+        }
+        let actions = [
+            (
+                "Save as…",
+                WorkflowAction::OpenInput(WorkflowInputKind::SaveAs),
+            ),
+            ("Copy JSON", WorkflowAction::CopyJson),
+            ("Copy link", WorkflowAction::CopyLink),
+            (
+                "Paste…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Paste),
+            ),
+            (
+                "Import…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Import),
+            ),
+            (
+                "Export…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Export),
+            ),
+        ];
+        for (label, action) in actions {
+            if widgets::button(ui, Kind::Normal, label).clicked() {
+                *trigger = Some(action);
+            }
+        }
+        let delete = ui.add_enabled_ui(!is_current, |ui| {
+            widgets::button(ui, Kind::Danger, "Delete")
+        });
+        if delete.inner.clicked() {
+            *trigger = Some(WorkflowAction::Delete(entry.label().to_string()));
+        }
+        let label = if full { "Collapse" } else { "Expand" };
+        if widgets::button(ui, Kind::Ghost, label).clicked() {
+            *toggle = true;
+        }
+    });
+}
+
+fn workflow_list(
+    ui: &mut Ui,
+    saved: &[vett_tui::workflows::SavedWorkflowSummary],
+    cursor: usize,
+    current_tabs: usize,
+    active: Option<&str>,
+    pick: &mut Option<usize>,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(cursor == 0, theme::strong("Current workspace"))
+            .clicked()
+        {
+            *pick = Some(0);
+        }
+        match active {
+            Some(name) => theme::pill(ui, name, theme::GREEN),
+            None => theme::pill(ui, "unsaved", theme::YELLOW),
+        };
+    });
+    widgets::dim(ui, &format!("{current_tabs} custom tab(s)"));
+    ui.separator();
+    if saved.is_empty() {
+        widgets::dim(
+            ui,
+            "No saved profiles yet. Save as… or Paste… to create one.",
+        );
+        return;
+    }
+    for (i, w) in saved.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(cursor == i + 1, theme::strong(&w.name))
+                .clicked()
+            {
+                *pick = Some(i + 1);
+            }
+            if w.tab_count.is_none() {
+                theme::pill(ui, "invalid", theme::RED);
+            } else if w.active {
+                theme::pill(ui, "active", theme::GREEN);
+            }
+        });
+        match w.tab_count {
+            Some(n) => widgets::dim(ui, &format!("{n} custom tab(s)")),
+            None => widgets::dim(ui, "fails to load; see the JSON preview"),
         }
     }
 }

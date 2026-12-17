@@ -150,26 +150,3 @@ fn build_inspector(ui: &mut Ui, eng: &mut Engine, b: &BuildDto) {
         None => widgets::dim(ui, "loading…"),
     }
 }
-
-impl crate::query::Row for BuildDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "state" | "is" => one(&self.state),
-            "project" => opt(self.project.as_deref()),
-            "where" => one(&self.ran_on),
-            "by" => one(&self.requested_by),
-            "task" => opt(self.task.as_deref()),
-            "queued" => one(&self.queued_at),
-            "exit" => self
-                .exit_code
-                .map(|c| vec![c.to_string()])
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!("{} {} {}", self.command, self.short_id, self.cwd)
-    }
-}

@@ -6,16 +6,20 @@
 //! [`vett_client`].
 
 pub mod app;
+pub mod capture;
 pub mod effect;
 pub mod fmt;
 pub mod msg;
 pub mod refresh;
 pub mod runtime;
+pub mod script;
+pub mod tabs;
 pub mod terminal;
 pub mod theme;
 pub mod ui;
 pub mod views;
 pub mod widgets;
+pub mod workflows;
 
 #[cfg(test)]
 mod input_tests;

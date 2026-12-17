@@ -124,6 +124,8 @@ pub(super) const fn menu(label: &'static str, key: &'static str) -> Menu {
 /// a dropdown per qualifier listing the values the rows have (ticking one adds or removes
 /// it from the query), a sort dropdown and a clear button. Returns the indices of `rows`
 /// the query keeps, in the order it sorts them.
+/// Active custom tab rule strip (when the current custom tab defines ordered `rules`)
+/// and query bar + dropdowns.
 #[allow(clippy::too_many_lines)] // query field, one dropdown per qualifier, sort menu
 pub(super) fn filter_bar<T: Row>(
     ui: &mut Ui,
@@ -133,6 +135,52 @@ pub(super) fn filter_bar<T: Row>(
     menus: &[Menu],
     sorts: &[(&str, &str)],
 ) -> Vec<usize> {
+    let active_tab = eng.app.active_tab_spec().cloned();
+    if let Some(spec) = active_tab.as_ref().filter(|t| !t.rules.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{} rules:", spec.title))
+                    .small()
+                    .color(theme::TEXT3),
+            );
+            let mut active_rule = eng.active_rule;
+            let all_on = active_rule.is_none();
+            if widgets::action(
+                ui,
+                if all_on {
+                    widgets::Kind::Primary
+                } else {
+                    widgets::Kind::Ghost
+                },
+                "All matching",
+                "",
+            ) {
+                active_rule = None;
+            }
+            for (i, rule) in spec.rules.iter().enumerate() {
+                let count = rows
+                    .iter()
+                    .filter(|r| spec.match_row(*r).is_some_and(|m| m.rule_index == Some(i)))
+                    .count();
+                let on = active_rule == Some(i);
+                if widgets::action(
+                    ui,
+                    if on {
+                        widgets::Kind::Primary
+                    } else {
+                        widgets::Kind::Ghost
+                    },
+                    &format!("{} ({count})", rule.name),
+                    "",
+                ) {
+                    active_rule = Some(i);
+                }
+            }
+            eng.active_rule = active_rule;
+        });
+        ui.add_space(4.0);
+    }
+
     let text = eng.queries.entry(id).or_default();
     egui::Frame::new()
         .fill(theme::BG2)
@@ -244,6 +292,19 @@ pub(super) fn filter_bar<T: Row>(
     let shown: Vec<usize> = Query::parse(text)
         .apply(rows)
         .into_iter()
+        .filter(|(i, _)| {
+            let Some(spec) = active_tab.as_ref() else {
+                return true;
+            };
+            if spec.rules.is_empty() {
+                return true;
+            }
+            let Some(matched) = spec.match_row(&rows[*i]) else {
+                return false;
+            };
+            eng.active_rule
+                .is_none_or(|wanted| matched.rule_index == Some(wanted))
+        })
         .map(|(i, _)| i)
         .collect();
     if shown.len() != rows.len() {
@@ -262,19 +323,4 @@ pub(super) fn position(shown: &[usize], sel: Option<usize>) -> Option<usize> {
     sel.and_then(|s| shown.iter().position(|&j| j == s))
 }
 
-/// Lowercased `true` key names for `is:` qualifiers.
-pub(super) fn is(flags: &[(&str, bool)]) -> Vec<String> {
-    flags
-        .iter()
-        .filter(|(_, on)| *on)
-        .map(|(k, _)| (*k).to_string())
-        .collect()
-}
-
-pub(super) fn one(v: &str) -> Vec<String> {
-    vec![v.to_string()]
-}
-
-pub(super) fn opt(v: Option<&str>) -> Vec<String> {
-    v.map(|s| vec![s.to_string()]).unwrap_or_default()
-}
+pub(super) use vett_api::query::{one, opt};

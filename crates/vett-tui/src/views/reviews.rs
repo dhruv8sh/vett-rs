@@ -298,11 +298,10 @@ fn review_text(data: &Data, r: &ReviewRequestDto) -> Option<(String, String)> {
     request_review(data, r).map(|(state, short)| (format!("{state} {short}"), state))
 }
 
-/// The requests the pane's filter shows: matched on the columns (but the relative age),
-/// board Status, labels and milestone.
+/// The requests the pane's filter (and any active custom tab) shows.
 pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
     let filter = &app.reviews.requests_filter;
-    requests(&app.data)
+    let base: Vec<&ReviewRequestDto> = requests(&app.data)
         .iter()
         .filter(|r| app.matches_project_id(&r.project_id) || app.matches_repo(&r.repo))
         .filter(|r| {
@@ -324,13 +323,20 @@ pub fn visible_requests(app: &App) -> Vec<&ReviewRequestDto> {
             fields.extend(r.milestone.as_deref());
             filter.matches(fields)
         })
+        .collect();
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Reviews);
+    crate::tabs::filter_with_tab(tab, base)
+        .into_iter()
+        .map(|(r, _)| r)
         .collect()
 }
 
-/// The runs the pane's filter shows: matched on the columns (but the relative age).
+/// The runs the pane's filter (and any active custom tab) shows.
 pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
     let filter = &app.reviews.runs_filter;
-    runs(&app.data)
+    let base: Vec<&ReviewDto> = runs(&app.data)
         .iter()
         .filter(|r| app.matches_project_id(&r.project_id))
         .filter(|r| {
@@ -346,6 +352,13 @@ pub fn visible_runs(app: &App) -> Vec<&ReviewDto> {
                 &r.title,
             ])
         })
+        .collect();
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Reviews);
+    crate::tabs::filter_with_tab(tab, base)
+        .into_iter()
+        .map(|(r, _)| r)
         .collect()
 }
 
@@ -2215,7 +2228,7 @@ fn draw_requests(app: &App, frame: &mut Frame, area: Rect) {
     let keys: Vec<String> = reqs.iter().map(|r| request_key(r)).collect();
     let mut title = format!(
         " Review requests ({}",
-        filter.count(reqs.len(), requests(&app.data).len())
+        crate::tabs::count_text(app, filter, reqs.len(), requests(&app.data).len())
     );
     title.push_str(&selected_note(&app.reviews.requests, &keys));
     title.push(')');
@@ -2357,7 +2370,7 @@ fn draw_runs(app: &App, frame: &mut Frame, area: Rect) {
         .collect();
     let mut title = format!(
         " Review runs ({}",
-        filter.count(runs.len(), self::runs(&app.data).len())
+        crate::tabs::count_text(app, filter, runs.len(), self::runs(&app.data).len())
     );
     let keys: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
     title.push_str(&selected_note(&app.reviews.runs, &keys));

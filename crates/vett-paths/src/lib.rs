@@ -103,6 +103,18 @@ impl Paths {
         self.config_dir.join("config.toml")
     }
 
+    pub fn tabs_file(&self) -> PathBuf {
+        self.config_dir.join("tabs.json")
+    }
+
+    pub fn workflows_dir(&self) -> PathBuf {
+        self.config_dir.join("workflows")
+    }
+
+    pub fn captures_dir(&self) -> PathBuf {
+        self.data_dir.join("captures")
+    }
+
     pub fn db_file(&self) -> PathBuf {
         self.data_dir.join("vett.db")
     }

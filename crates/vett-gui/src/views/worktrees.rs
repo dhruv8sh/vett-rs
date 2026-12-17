@@ -203,37 +203,3 @@ fn wt_inspector(ui: &mut Ui, eng: &mut Engine, w: &WorktreeRowDto) {
         }
     }
 }
-
-impl crate::query::Row for WorktreeRowDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        let agents = self.agents.as_ref().map_or(0, Vec::len);
-        match key {
-            "project" => one(&self.project),
-            "kind" => one(&self.kind),
-            "is" | "state" => super::is(&[
-                ("missing", self.missing),
-                ("dirty", self.dirty == Some(true)),
-                ("clean", self.dirty == Some(false)),
-                ("detached", self.detached),
-                ("active", agents > 0),
-                ("idle", agents == 0),
-                ("unpushed", self.unpushed.is_some_and(|n| n > 0)),
-            ]),
-            "suggestion" => opt(self.suggestion.as_deref()),
-            "task" => opt(self.task.as_deref()),
-            "branch" => opt(self.branch.as_deref()),
-            "agents" => one(&agents.to_string()),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} {}",
-            self.branch.as_deref().unwrap_or(""),
-            self.path,
-            self.project
-        )
-    }
-}

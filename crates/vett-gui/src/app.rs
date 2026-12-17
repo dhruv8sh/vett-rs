@@ -98,7 +98,14 @@ impl App {
             // Like the view's number key: never under a dialog.
             Action::View(v) => {
                 if self.engine.app.modal.is_none() {
-                    self.engine.app.view = v;
+                    self.engine.app.select_builtin_view(v);
+                    self.engine.active_rule = None;
+                    self.terminal_page = false;
+                }
+            }
+            Action::Tab(i) => {
+                if self.engine.app.modal.is_none() {
+                    self.engine.select_tab_index(i);
                     self.terminal_page = false;
                 }
             }
@@ -106,6 +113,18 @@ impl App {
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewShell => self.new_shell(),
+            Action::Workflows => {
+                if self.engine.app.modal.is_none() {
+                    use vett_tui::workflows::{WorkflowAction, perform};
+                    let fx = perform(&mut self.engine.app, WorkflowAction::OpenManager);
+                    for e in fx {
+                        self.engine.effect(e);
+                    }
+                    self.engine.active_rule = None;
+                    self.engine.dirty = true;
+                    self.terminal_page = false;
+                }
+            }
         }
     }
 
@@ -552,7 +571,6 @@ impl App {
     /// The navigation bar: icons, and at `t` > 0 (hovered or pinned) their labels, counts
     /// and the daemon's numbers. Each row is one hit target, icon and label on one line.
     fn nav(&mut self, ui: &mut egui::Ui, t: f32) {
-        let current = self.engine.app.view;
         let label_color = |c: Color32| c.gamma_multiply(t);
         ui.add_space(6.0);
         let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -583,7 +601,7 @@ impl App {
             }
         }
         ui.add_space(4.0);
-        let mut pick = None;
+        let mut pick: Option<usize> = None;
         let mut term = false;
         let room = (ui.available_height() - 2.0 * NAV_ROW - 12.0).max(NAV_ROW);
         egui::ScrollArea::vertical()
@@ -591,13 +609,7 @@ impl App {
             .max_height(room)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
-                for (i, view) in ViewId::ALL.iter().copied().enumerate() {
-                    let on = view == current && !self.terminal_page;
-                    let tip = format!("{}  ·  {}", view.title(), i + 1);
-                    if nav_row(ui, icon(view), view.title(), self.count(view), on, t, &tip) {
-                        pick = Some(view);
-                    }
-                }
+                pick = self.nav_tab_rows(ui, t);
                 ui.add_space(6.0);
                 let n = self.dock.sessions.len();
                 term = nav_row(
@@ -631,8 +643,8 @@ impl App {
             t,
             "Keep the bar open  ·  Ctrl+B",
         );
-        if let Some(v) = pick {
-            self.run(Action::View(v));
+        if let Some(i) = pick {
+            self.run(Action::Tab(i));
         }
         if term {
             self.open_terminal_page();
@@ -646,6 +658,32 @@ impl App {
         if pin {
             self.sidebar = !self.sidebar;
         }
+    }
+
+    fn nav_tab_rows(&self, ui: &mut egui::Ui, t: f32) -> Option<usize> {
+        let mut pick = None;
+        let tabs = self.engine.app.tabs();
+        let active_idx = self.engine.app.active_tab_index();
+        for (i, tab) in tabs.iter().enumerate() {
+            let on = i == active_idx && !self.terminal_page;
+            let tip = if tab.is_custom() {
+                format!("{} (custom · {})", tab.title, tab.base_view.title())
+            } else {
+                format!("{}  ·  {}", tab.title, i + 1)
+            };
+            let tab_icon = if tab.is_custom() {
+                "\u{E46C}"
+            } else {
+                icon(tab.base_view)
+            };
+            let cnt = (!tab.is_custom())
+                .then(|| self.count(tab.base_view))
+                .flatten();
+            if nav_row(ui, tab_icon, &tab.title, cnt, on, t, &tip) {
+                pick = Some(i);
+            }
+        }
+        pick
     }
 
     /// The navigation bar, pinned (a panel) or an overlay that opens on hover.
@@ -821,7 +859,7 @@ impl App {
         if !self.palette.open {
             return;
         }
-        let items = palette::items();
+        let items = palette::items(Some(&self.engine.app));
         let mut chosen = None;
         let mut close = false;
         egui::Area::new(egui::Id::unique("palette"))
@@ -889,7 +927,7 @@ impl App {
                             p.text(
                                 rect.right_center() - vec2(10.0, 0.0),
                                 Align2::RIGHT_CENTER,
-                                item.hint,
+                                &item.hint,
                                 egui::FontId::monospace(11.0),
                                 theme::TEXT3,
                             );

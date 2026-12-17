@@ -154,32 +154,3 @@ fn task_inspector(ui: &mut Ui, eng: &mut Engine, t: &TaskDto) {
     widgets::kv_text(ui, "created", &widgets::when(&t.created_at));
     widgets::kv_text(ui, "updated", &widgets::when(&t.updated_at));
 }
-
-impl crate::query::Row for TaskDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "status" | "is" => one(&self.status),
-            "priority" => one(&self.priority),
-            "project" => one(&self.project),
-            "kind" => one(&self.kind),
-            "owner" => opt(self.owner.as_deref()),
-            "updated" => one(&self.updated_at),
-            "created" => one(&self.created_at),
-            "name" => one(&self.name),
-            "pr" => self
-                .pr_number
-                .map(|n| vec![n.to_string()])
-                .unwrap_or_default(),
-            "has" => super::is(&[
-                ("pr", self.pr_number.is_some()),
-                ("issue", self.issue.is_some()),
-            ]),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!("{} {} {}", self.name, self.branch, self.project)
-    }
-}

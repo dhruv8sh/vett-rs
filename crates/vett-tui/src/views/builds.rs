@@ -238,11 +238,17 @@ pub fn visible_split(app: &App) -> (Vec<&BuildDto>, Vec<&BuildDto>) {
     (queue, recent)
 }
 
-/// All rows the filter shows, in display order.
+/// All rows the filter (and any active custom tab) shows, in display order.
 pub fn ordered(app: &App) -> Vec<&BuildDto> {
     let (mut queue, recent) = visible_split(app);
     queue.extend(recent);
-    queue
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Builds);
+    crate::tabs::filter_with_tab(tab, queue)
+        .into_iter()
+        .map(|(b, _)| b)
+        .collect()
 }
 
 pub fn selected(app: &App) -> Option<&BuildDto> {
@@ -516,7 +522,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     SelectableTable::new(
         format!(
             " Queue ({}){}{} ",
-            filter.count(queue_len, all_queue.len()),
+            crate::tabs::count_text(app, filter, queue_len, all_queue.len()),
             hosts_text(app),
             filter.suffix()
         ),
@@ -538,7 +544,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     SelectableTable::new(
         format!(
             " Recent ({}){} ",
-            filter.count(recent.len(), all_recent.len()),
+            crate::tabs::count_text(app, filter, recent.len(), all_recent.len()),
             filter.suffix()
         ),
         HEADER,

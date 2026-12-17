@@ -38,7 +38,7 @@ fn main() -> ExitCode {
         Some(command) => command,
         // Bare `vett`: the TUI for a person at a terminal, else what it always did.
         None if !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
-            cli::Command::Tui
+            cli::Command::Tui(cli::LaunchUiArgs::default())
         }
         None => {
             let e = missing_subcommand();

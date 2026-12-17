@@ -107,6 +107,11 @@ pub enum Effect {
     /// Write `text` to `path` (relative to the TUI's directory); answered with
     /// `Msg::Done(Done::Written)` or `Msg::Failed`.
     WriteFile { path: String, text: String },
+    /// Copy `text` to the system clipboard (off the UI thread); answered with
+    /// `Msg::ClipboardCopied` where `what` names the copied thing.
+    ClipboardCopy { text: String, what: String },
+    /// Read the system clipboard (off the UI thread); answered with `Msg::ClipboardPasted`.
+    ClipboardPaste,
     /// Add and remove labels of the item on GitHub, in one call; answered with
     /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     EditLabels {

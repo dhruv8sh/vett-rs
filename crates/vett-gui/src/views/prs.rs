@@ -166,39 +166,3 @@ fn pr_inspector(ui: &mut Ui, eng: &mut Engine, pr: &PullRequestDto) {
         }
     }
 }
-
-impl crate::query::Row for PullRequestDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "repo" => one(short(&self.repo)),
-            "status" => opt(self.board_status.as_ref().map(|b| b.name.as_str())),
-            "ci" => opt(self.ci_status.as_ref().and_then(|c| c.state.as_deref())),
-            "review" => opt(self.review_status.as_ref().map(|r| r.status.as_str())),
-            "label" => self.labels.clone(),
-            "milestone" => opt(self.milestone.as_deref()),
-            "is" => super::is(&[
-                ("draft", self.draft),
-                ("ready", !self.draft),
-                ("open", true),
-                (
-                    "conflicting",
-                    self.mergeable.eq_ignore_ascii_case("conflicting"),
-                ),
-            ]),
-            "updated" => one(&self.updated_at),
-            "number" => one(&self.number.to_string()),
-            "title" => one(&self.title),
-            "head" | "branch" => one(&self.head_ref),
-            "base" => one(&self.base_ref),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} #{} {}",
-            self.title, self.repo, self.number, self.head_ref
-        )
-    }
-}

@@ -23,7 +23,7 @@ use crate::msg::describe;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, Picker, SelectableTable, TableRow};
 
 /// Sections, in order: (`section` of [`SettingDto`], title).
-pub const SECTIONS: [(&str, &str); 8] = [
+pub const SECTIONS: [(&str, &str); 9] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
@@ -32,6 +32,7 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("notifications", "Notifications"),
     ("cost", "Cost"),
     ("ui", "Interface"),
+    ("workflows", "Workflows"),
 ];
 
 /// `@` suggestions shown at once in the file list editor.
@@ -50,6 +51,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "reset to the inherited value (project → global → system)",
     ),
     ("s", "scope: global, or a project's own settings"),
+    (
+        "  workflows",
+        "enter switch/save · n save as · c copy JSON · l link · p paste · i import · e export · x delete · v full JSON · J/K PgUp/PgDn scroll",
+    ),
     ("/", "filter every setting by name, value or description"),
     (
         "  a",
@@ -189,6 +194,15 @@ fn row_fields(s: &SettingDto) -> [String; 3] {
     [s.key.clone(), show_value(s), s.description.clone()]
 }
 
+/// Whether Settings is currently showing the Workflows management section.
+#[must_use]
+pub fn is_workflows(app: &App) -> bool {
+    !app.settings.filter.is_active()
+        && SECTIONS
+            .get(app.settings.section)
+            .is_some_and(|(k, _)| *k == "workflows")
+}
+
 /// The rows shown: the section's settings, or with a filter every match.
 pub fn rows(app: &App) -> Vec<&SettingDto> {
     let Some(all) = current(app) else {
@@ -252,6 +266,7 @@ fn badge(s: &SettingDto) -> &'static str {
 
 /// The tab opened: fetch what it shows.
 pub fn on_show(app: &mut App) -> Vec<Effect> {
+    crate::workflows::sync(app);
     let project = app.settings.scope.project_id();
     let mut effects = ensure(app, None);
     effects.extend(ensure(app, project.as_deref()));
@@ -280,6 +295,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
         return None;
+    }
+    if is_workflows(app)
+        && app.settings.focus == Pane::Rows
+        && let Some(effects) = crate::workflows::on_settings_key(app, key)
+    {
+        return Some(effects);
     }
     let effects = match key.code {
         KeyCode::Char('h') | KeyCode::Left => {
@@ -315,6 +336,10 @@ pub fn nav(app: &mut App, nav: Nav) {
         }
         return;
     }
+    if is_workflows(app) {
+        crate::workflows::nav(app, nav);
+        return;
+    }
     let len = rows(app).len();
     app.settings.sel.nav(nav, len);
 }
@@ -322,6 +347,7 @@ pub fn nav(app: &mut App, nav: Nav) {
 pub fn pane_len(app: &App, pane: PaneId) -> usize {
     match pane {
         PaneId::SettingsSections => SECTIONS.len(),
+        _ if is_workflows(app) => crate::workflows::list_len(app),
         _ => rows(app).len(),
     }
 }
@@ -372,6 +398,9 @@ pub fn choose_scope(app: &mut App, scope: ScopeRef) -> Vec<Effect> {
 }
 
 fn edit(app: &mut App) -> Vec<Effect> {
+    if is_workflows(app) {
+        return crate::workflows::activate(app);
+    }
     let Some(s) = highlighted(app) else {
         app.info("no setting selected");
         return Vec::new();
@@ -462,6 +491,9 @@ pub fn on_files(app: &mut App, root: &str, entries: Vec<String>) {
 }
 
 fn reset(app: &mut App) -> Vec<Effect> {
+    if is_workflows(app) {
+        return Vec::new();
+    }
     let Some(s) = highlighted(app) else {
         app.info("no setting selected");
         return Vec::new();
@@ -758,6 +790,10 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     };
     let [table_area, editor_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(editor_height)]).areas(right);
+    if is_workflows(app) {
+        crate::workflows::draw(app, frame, table_area);
+        return;
+    }
     let shown = rows(app);
     let title = if filtering {
         format!(" Settings{} ", st.filter.suffix())
@@ -1490,5 +1526,70 @@ mod tests {
             fx.iter().any(|e| matches!(e, Effect::PostReviews { items, allow_stale: false } if items.len() == 2)),
             "{fx:?}"
         );
+    }
+
+    #[test]
+    fn workflows_section_shows_current_available_and_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = on_settings();
+        app.tabs_path = Some(dir.path().join("tabs.json"));
+
+        let mut wf_a = vett_api::flow::TabConfigFile::default();
+        wf_a.upsert(vett_api::flow::TabSpec {
+            id: "pr-prep".into(),
+            title: "PR Prep".into(),
+            position: Some(2),
+            base_view: vett_api::flow::TabBaseView::Prs,
+            projects: Vec::new(),
+            query: "is:conflicting".into(),
+            rules: Vec::new(),
+            shortcut: None,
+            hidden: false,
+        })
+        .unwrap();
+        let wf_dir = dir.path().join("workflows");
+        vett_client::flow::save_workflow(&wf_dir, "triage", &wf_a).unwrap();
+        let mut wf_b = vett_api::flow::TabConfigFile::default();
+        wf_b.upsert(vett_api::flow::TabSpec {
+            id: "stale-wt".into(),
+            title: "Stale WT".into(),
+            position: None,
+            base_view: vett_api::flow::TabBaseView::Worktrees,
+            projects: Vec::new(),
+            query: "is:stale".into(),
+            rules: Vec::new(),
+            shortcut: None,
+            hidden: false,
+        })
+        .unwrap();
+        vett_client::flow::save_workflow(&wf_dir, "cleanup", &wf_b).unwrap();
+        vett_client::flow::set_active_workflow(&wf_dir, Some("triage")).unwrap();
+        app.active_workflow = Some("triage".into());
+        app.tab_config = wf_a;
+
+        let wf_section = SECTIONS.len() - 1;
+        select_section(&mut app, wf_section);
+        assert!(is_workflows(&app));
+        crate::workflows::refresh(&mut app);
+        let screen = crate::capture::render_screen_text(&app, 120, 30);
+        assert!(screen.contains("Workflows (active: triage)"), "{screen}");
+        assert!(screen.contains("Current workspace"), "{screen}");
+        assert!(
+            screen.contains("triage") && screen.contains("cleanup"),
+            "{screen}"
+        );
+        assert!(screen.contains("JSON — current workspace"), "{screen}");
+        assert!(screen.contains("pr-prep"), "{screen}");
+        assert!(!screen.contains("Copy workflow JSON"), "{screen}");
+
+        // Into the list, down to `cleanup` (row 1; profiles sort alphabetically): its JSON shows.
+        update(&mut app, code(KeyCode::Right));
+        update(&mut app, code(KeyCode::Down));
+        let screen = crate::capture::render_screen_text(&app, 120, 30);
+        assert!(screen.contains("JSON — cleanup"), "{screen}");
+        assert!(screen.contains("stale-wt"), "{screen}");
+        update(&mut app, code(KeyCode::Enter));
+        assert_eq!(app.active_workflow.as_deref(), Some("cleanup"));
+        assert_eq!(app.tab_config.tabs[0].id, "stale-wt");
     }
 }

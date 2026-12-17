@@ -113,9 +113,29 @@ pub enum Command {
     #[command(after_help = crate::commands::update::UPDATE_HELP)]
     Update(UpdateArgs),
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
-    Tui,
+    Tui(LaunchUiArgs),
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
-    Gui,
+    Gui(LaunchUiArgs),
+    /// Manage saved custom tabs (`tabs.json`)
+    Tab {
+        #[command(subcommand)]
+        command: TabCommand,
+    },
+    /// Find and open bug capture bundles written by `!` in the TUI/GUI
+    Capture {
+        #[command(subcommand)]
+        command: CaptureCommand,
+    },
+    /// Run or link shareable declarative workflows (`flow.json` or `vett://...`)
+    Flow {
+        #[command(subcommand)]
+        command: FlowCommand,
+    },
+    /// Export, copy, paste, import, save, and switch full workspace workflows (`tabs.json`)
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommand,
+    },
     /// Print a shell completion script, e.g. `vett completions fish | source`
     #[command(after_help = COMPLETIONS_HELP)]
     Completions {
@@ -1781,6 +1801,161 @@ pub struct PrCreateArgs {
     pub body_file: Option<PathBuf>,
     #[command(flatten)]
     pub author: AuthorArgs,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct LaunchUiArgs {
+    /// Open a deep link (`vett://...`), flow JSON file, or tab name immediately
+    #[arg(long, value_name = "TARGET")]
+    pub open: Option<String>,
+    /// Run a declarative UI/flow verification script JSON
+    #[arg(long, value_name = "FILE")]
+    pub script: Option<PathBuf>,
+    /// Stream trace events (UI + network + SSE) to a JSONL file
+    #[arg(long, value_name = "FILE")]
+    pub trace_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TabCommand {
+    /// List configured custom tabs
+    List,
+    /// Import or update a custom tab from a JSON spec file
+    Add {
+        /// Path to the tab/flow JSON file
+        file: PathBuf,
+        /// Override the tab id
+        #[arg(long)]
+        id: Option<String>,
+        /// Override the tab title
+        #[arg(long)]
+        title: Option<String>,
+        /// Override the 0-based tab position
+        #[arg(long)]
+        position: Option<usize>,
+    },
+    /// Remove a custom tab by id
+    Remove { id: String },
+    /// Export one custom tab (`id`) or the entire workflow (no `id`) as JSON
+    Export {
+        id: Option<String>,
+        /// Write JSON output to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Import a full workflow or single custom tab from a file, `-` (stdin), JSON, or `vett://...` URI
+    Import {
+        /// File path, `-` for stdin, raw JSON, or `vett://...` deep link
+        source: String,
+        /// Merge imported tabs into the current workflow instead of replacing it
+        #[arg(long)]
+        merge: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkflowCommand {
+    /// List saved workflow profiles (`<config>/workflows`)
+    List,
+    /// Export the active workflow (`tabs.json`) as shareable JSON or copy to clipboard
+    Export {
+        /// Write JSON output to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Also copy the exported JSON to the system clipboard
+        #[arg(long)]
+        clipboard: bool,
+    },
+    /// Copy the active workflow to the system clipboard (JSON by default, or `vett://` with `--link`)
+    Copy {
+        /// Copy a compact `vett://workflow?json=...` deep-link URI instead of pretty JSON
+        #[arg(long)]
+        link: bool,
+    },
+    /// Import a workflow from a file path, `-` (stdin), inline JSON, or `vett://...` link.
+    /// Without `--name` the active workflow marker is cleared (the imported tabs no longer
+    /// match any saved profile) so the active profile is never silently overwritten
+    Import {
+        /// File path, `-` for stdin, inline JSON, or `vett://...` URI
+        source: String,
+        /// Also save as a named workflow profile under `<config>/workflows` and make it active
+        #[arg(long)]
+        name: Option<String>,
+        /// Merge into the current workflow instead of replacing it
+        #[arg(long)]
+        merge: bool,
+    },
+    /// Paste a workflow (JSON, tab spec, or `vett://...` link) from the system clipboard
+    Paste {
+        /// Optional name to save the pasted workflow profile as (and mark active)
+        name: Option<String>,
+        /// Merge into the current workflow instead of replacing it
+        #[arg(long)]
+        merge: bool,
+    },
+    /// Save the current active workflow (`tabs.json`) under a profile name
+    Save { name: String },
+    /// Switch active workflow (`tabs.json`) to a saved profile name
+    Switch {
+        name: String,
+        /// Switch even if the current tabs are not saved as a workflow (they are discarded)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete a saved workflow profile by name
+    Delete { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CaptureCommand {
+    /// List saved capture bundles, newest first
+    List {
+        /// Show at most this many bundles
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Summarize the newest capture bundle
+    Last {
+        /// Print only the absolute path (for scripts)
+        #[arg(long)]
+        path_only: bool,
+    },
+    /// Open a capture bundle with the system default app (default: newest)
+    Open {
+        /// File name, `capture-<ms>` stem, or 1-based index from `vett capture list`
+        target: Option<String>,
+        /// Reveal the file in Finder instead of opening it (macOS)
+        #[arg(long)]
+        reveal: bool,
+        /// Print the command instead of running it
+        #[arg(long, hide = true)]
+        dry_run: bool,
+    },
+    /// Print the captures directory
+    Dir,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlowCommand {
+    /// Evaluate a flow JSON, saved tab id, or `vett://...` deep link headlessly
+    Run {
+        /// Flow JSON file, saved tab id, or `vett://...` URI
+        target: String,
+        /// Focus on these project names/repos (repeatable)
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<String>,
+    },
+    /// Build a shareable `vett://...` deep-link URI
+    Link {
+        /// View name (`prs`, `worktrees`, ...), saved tab id, or flow JSON path
+        target: String,
+        /// Optional query filter (`is:conflicting OR review:changes_requested`)
+        #[arg(long)]
+        query: Option<String>,
+        /// Optional project scope (repeatable)
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]

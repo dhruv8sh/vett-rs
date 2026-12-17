@@ -447,7 +447,13 @@ pub fn visible(app: &App) -> Vec<&TaskDto> {
             .then_with(|| updated(b).cmp(&updated(a)))
             .then_with(|| a.slug.cmp(&b.slug))
     });
-    shown
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Tasks);
+    crate::tabs::filter_with_tab(tab, shown)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect()
 }
 
 fn len(app: &App) -> usize {
@@ -505,8 +511,9 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         .collect();
     SelectableTable::new(
         format!(
-            " Tasks ({}){} ",
-            filter.count(tasks.len(), total),
+            " {} ({}){} ",
+            crate::tabs::view_title(app, "Tasks"),
+            crate::tabs::count_text(app, filter, tasks.len(), total),
             filter.suffix()
         ),
         &[

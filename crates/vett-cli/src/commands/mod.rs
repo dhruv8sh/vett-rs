@@ -2,10 +2,12 @@ mod apps;
 mod author;
 mod branch;
 mod build;
+mod capture;
 mod config;
 mod cost;
 pub mod daemon;
 mod events;
+mod flow;
 mod gh;
 mod gui;
 mod issue_graph;
@@ -42,7 +44,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     // The TUI checks the daemon version itself, before it opens.
     let check_version = !matches!(
         command,
-        Command::Daemon(_) | Command::Stop | Command::Tui | Command::Update(_)
+        Command::Daemon(_) | Command::Stop | Command::Tui(_) | Command::Update(_)
     );
     let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
@@ -77,8 +79,12 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Gh { command } => gh::run(&ctx, command).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
-        Command::Tui => tui::run(&ctx).await,
-        Command::Gui => gui::run(&ctx).await,
+        Command::Tui(args) => tui::run(&ctx, args).await,
+        Command::Gui(args) => gui::run(&ctx, args).await,
+        Command::Tab { command } => flow::tab(&ctx, command),
+        Command::Capture { command } => capture::run(&ctx, command),
+        Command::Flow { command } => flow::flow(&ctx, command).await,
+        Command::Workflow { command } => flow::workflow(&ctx, command),
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {

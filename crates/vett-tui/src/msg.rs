@@ -385,6 +385,13 @@ pub enum Msg {
         item: ItemRef,
         result: Result<Vec<LabelDto>, ErrorBody>,
     },
+    /// The answer to `Effect::ClipboardCopy`: what was copied, or why it failed.
+    ClipboardCopied {
+        what: String,
+        result: Result<(), String>,
+    },
+    /// The answer to `Effect::ClipboardPaste`: the clipboard text, or why it could not be read.
+    ClipboardPasted(Result<String, String>),
     /// The files of `worktree` (answering `Effect::ListFiles`).
     Files {
         worktree: String,
