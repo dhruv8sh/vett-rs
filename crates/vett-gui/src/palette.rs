@@ -61,12 +61,12 @@ pub fn items(app: Option<&App>) -> Vec<Item> {
             action: key('T'),
         },
         Item {
-            label: "Edit custom tab".into(),
+            label: "Tab: edit current".into(),
             hint: "E".into(),
             action: key('E'),
         },
         Item {
-            label: "Delete custom tab".into(),
+            label: "Tab: delete current".into(),
             hint: "X".into(),
             action: key('X'),
         },

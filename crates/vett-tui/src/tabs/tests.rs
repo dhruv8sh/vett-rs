@@ -602,3 +602,87 @@ fn normalize_active_tab_clears_a_removed_tab() {
     app.normalize_active_tab();
     assert!(app.active_tab.is_none());
 }
+
+fn count_spec(query: &str, rules: Vec<FlowRule>, projects: Vec<String>) -> TabSpec {
+    TabSpec {
+        id: "t".into(),
+        title: "T".into(),
+        position: None,
+        base_view: TabBaseView::Prs,
+        projects,
+        query: query.into(),
+        rules,
+        shortcut: None,
+        hidden: false,
+    }
+}
+
+fn app_with_prs() -> App {
+    let mut app = crate::testutil::app();
+    step(
+        &mut app,
+        Msg::Loaded(Loaded::MyPrs(ListDto {
+            items: vec![
+                pr(1, "conflicting", "none", 0),
+                pr(2, "mergeable", "changes_requested", 1),
+                pr(3, "mergeable", "approved", 0),
+            ],
+            warnings: Vec::new(),
+        })),
+    );
+    app
+}
+
+#[test]
+fn tab_match_count_is_none_until_the_base_view_is_loaded() {
+    let app = crate::testutil::app();
+    assert_eq!(
+        tab_match_count(&app, &count_spec("", Vec::new(), Vec::new())),
+        None
+    );
+}
+
+#[test]
+fn tab_match_count_is_none_for_views_without_a_list() {
+    let app = app_with_prs();
+    let mut spec = count_spec("", Vec::new(), Vec::new());
+    spec.base_view = TabBaseView::Dashboard;
+    assert_eq!(tab_match_count(&app, &spec), None);
+}
+
+#[test]
+fn tab_match_count_applies_the_query() {
+    let app = app_with_prs();
+    assert_eq!(
+        tab_match_count(&app, &count_spec("", Vec::new(), Vec::new())),
+        Some(3)
+    );
+    assert_eq!(
+        tab_match_count(&app, &count_spec("title:\"PR #2\"", Vec::new(), Vec::new())),
+        Some(1)
+    );
+}
+
+#[test]
+fn tab_match_count_applies_the_rules() {
+    let app = app_with_prs();
+    let rule = FlowRule {
+        name: "two".into(),
+        query: "title:\"PR #2\"".into(),
+        action: None,
+        prompt: None,
+    };
+    assert_eq!(
+        tab_match_count(&app, &count_spec("", vec![rule], Vec::new())),
+        Some(1)
+    );
+}
+
+#[test]
+fn tab_match_count_applies_the_tab_project_scope() {
+    let app = app_with_prs();
+    let spec = count_spec("", Vec::new(), vec!["dhruv8sh/vett-rs".into()]);
+    assert_eq!(tab_match_count(&app, &spec), Some(3));
+    let other = count_spec("", Vec::new(), vec!["someone/else".into()]);
+    assert_eq!(tab_match_count(&app, &other), Some(0));
+}

@@ -275,6 +275,8 @@ impl TabSpec {
                 "tab '{id}' query is longer than {MAX_QUERY_CHARS} characters"
             ));
         }
+        crate::query::validate_query(&self.query, self.base_view)
+            .map_err(|e| format!("tab '{id}' query: {e}"))?;
         if self.rules.len() > MAX_RULES {
             return Err(format!("tab '{id}' has more than {MAX_RULES} rules"));
         }
@@ -287,6 +289,8 @@ impl TabSpec {
             {
                 return Err(format!("tab '{id}' rule '{}' is too long", rule.name));
             }
+            crate::query::validate_query(&rule.query, self.base_view)
+                .map_err(|e| format!("tab '{id}' rule `{}`: {e}", rule.name))?;
         }
         if let Some(c) = self.shortcut
             && (RESERVED_SHORTCUTS.contains(&c) || c.is_whitespace() || c.is_control())

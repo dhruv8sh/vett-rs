@@ -21,5 +21,6 @@ pub use form_ui::render_save_tab_form;
 pub use persist::persist_tab_config;
 pub use presets::{build_picker_query, current_view_count, query_presets, strip_preset_tokens};
 pub use resolve::{
-    ResolvedTab, count_text, filter_with_tab, from_view, resolve_tabs, to_view, view_title,
+    ResolvedTab, count_text, filter_with_tab, from_view, resolve_tabs, tab_match_count, to_view,
+    view_title,
 };

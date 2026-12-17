@@ -358,4 +358,7 @@ pub enum EditTarget {
     ReviewSummary { review_id: String, session: u64 },
     /// The body in author form `session` (a pull request or issue being written).
     AuthorBody { session: u64 },
+    /// The JSON of a workflow in Settings › Workflows: a saved profile, or `None` for the
+    /// current workspace.
+    Workflow(Option<String>),
 }

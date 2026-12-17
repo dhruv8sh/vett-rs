@@ -124,7 +124,11 @@ fn store_import(
 
 /// Puts the config and active profile back after a failed change (including `tabs.json`).
 /// Returns `e` with any secondary rollback failure appended.
-fn restore(app: &mut App, (config, active): (TabConfigFile, Option<String>), e: String) -> String {
+pub(super) fn restore(
+    app: &mut App,
+    (config, active): (TabConfigFile, Option<String>),
+    e: String,
+) -> String {
     app.tab_config = config;
     let mut secondary = None;
     if app.active_workflow != active
@@ -146,7 +150,7 @@ fn restore(app: &mut App, (config, active): (TabConfigFile, Option<String>), e: 
 }
 
 /// Bookkeeping after `tab_config` was replaced.
-fn after_replace(app: &mut App) {
+pub(super) fn after_replace(app: &mut App) {
     app.transient_tab = None;
     app.normalize_active_tab();
     if app.view != ViewId::Settings {

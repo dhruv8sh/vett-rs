@@ -2126,7 +2126,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
             review_id, session, ..
         }
         | EditTarget::ReviewSummary { review_id, session } => (review_id, *session),
-        EditTarget::AuthorBody { .. } => return Vec::new(),
+        EditTarget::AuthorBody { .. } | EditTarget::Workflow(_) => return Vec::new(),
     };
     let Some(ed) = app.reviews.editor.as_mut().filter(|e| {
         &e.id == review_id && e.session == session && e.state == "drafted" && e.busy.is_none()
@@ -2146,7 +2146,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
                 app.info("comment edited (unsaved: w saves)");
             }
         }
-        EditTarget::AuthorBody { .. } => {}
+        EditTarget::AuthorBody { .. } | EditTarget::Workflow(_) => {}
         EditTarget::ReviewSummary { .. } => {
             if ed.draft.summary != text {
                 ed.draft.summary = text;

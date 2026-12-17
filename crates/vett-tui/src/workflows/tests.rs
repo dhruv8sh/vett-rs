@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vett_api::flow::{TabBaseView, TabConfigFile, TabSpec};
 
 use vett_api::flow::DeepLink;
-use vett_client::flow::{save_workflow, set_active_workflow, workflow_json};
+use vett_client::flow::{load_workflow, save_workflow, set_active_workflow, workflow_json};
 
 use super::draw::tint;
 use super::*;
@@ -493,4 +493,172 @@ fn tint_marks_keys_strings_and_numbers() {
     assert_eq!(line.spans[4].style.fg, Some(ratatui::style::Color::Yellow));
     let line = tint("\"q\": \"a \\\" b\"");
     assert_eq!(line.spans[4].content, "\"a \\\" b\"");
+}
+
+/// The real startup path: `configure_app` loads `tabs.json`, then plain key presses reach
+/// Settings › Workflows. The current workspace JSON must be drawn.
+#[test]
+fn real_startup_path_shows_current_workspace_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let tabs = dir.path().join("tabs.json");
+    let mut config = cfg("pr-prep", TabBaseView::Prs, "is:conflicting");
+    config
+        .upsert(spec("stale-wt", TabBaseView::Worktrees, "is:stale"))
+        .unwrap();
+    std::fs::write(&tabs, workflow_json(&config)).unwrap();
+
+    let mut app = crate::testutil::app();
+    let client = vett_client::Client::new(dir.path().join("none.sock"));
+    let options = crate::runtime::Options {
+        tabs_file: Some(tabs),
+        ..Default::default()
+    };
+    crate::runtime::configure_app(&mut app, &client, &options).unwrap();
+    assert_eq!(app.tab_config.tabs.len(), 2);
+
+    step(&mut app, key('8'));
+    assert_eq!(app.view, ViewId::Settings);
+    // Sections pane has focus: walk down to Workflows (the last section) with `j`.
+    for _ in 0..SECTIONS.len() {
+        step(&mut app, key('j'));
+    }
+    assert!(crate::views::settings::is_workflows(&app));
+    step(&mut app, key('l'));
+    for (w, h) in [(120, 30), (100, 24), (80, 24), (80, 20), (60, 16)] {
+        let text = crate::capture::render_screen_text(&app, w, h);
+        assert!(text.contains("JSON — current workspace"), "{w}x{h}\n{text}");
+        assert!(text.contains("pr-prep"), "{w}x{h}\n{text}");
+    }
+}
+
+/// `W` → "Manage workflows…" from a custom tab (real startup config).
+#[test]
+fn manage_workflows_from_menu_shows_current_workspace_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let tabs = dir.path().join("tabs.json");
+    let config = cfg("pr-prep", TabBaseView::Prs, "is:conflicting");
+    std::fs::write(&tabs, workflow_json(&config)).unwrap();
+    let mut app = crate::testutil::app();
+    let client = vett_client::Client::new(dir.path().join("none.sock"));
+    let options = crate::runtime::Options {
+        tabs_file: Some(tabs),
+        ..Default::default()
+    };
+    crate::runtime::configure_app(&mut app, &client, &options).unwrap();
+    assert!(app.select_tab_id("pr-prep"));
+    step(&mut app, key('W'));
+    step(&mut app, enter());
+    assert_eq!(app.view, ViewId::Settings);
+    let text = screen(&app);
+    assert!(text.contains("JSON — current workspace"), "{text}");
+    assert!(text.contains("pr-prep"), "{text}");
+}
+
+fn edited_json(id: &str, query: &str) -> String {
+    let mut config = TabConfigFile::default();
+    config.tabs.push(spec(id, TabBaseView::Prs, query));
+    workflow_json(&config)
+}
+
+#[test]
+fn apply_edited_json_reports_line_and_column_for_syntax_errors() {
+    let (_dir, mut app) = manager();
+    let e = apply_edited_json(&mut app, &Entry::Current, "{\n  \"tabs\": [\n    1\n  ]\n}")
+        .unwrap_err();
+    assert!(e.starts_with("line 3, column "), "{e}");
+    let e = apply_edited_json(&mut app, &Entry::Current, "{\"tabs\": [}").unwrap_err();
+    assert!(e.starts_with("line 1, column "), "{e}");
+    assert_eq!(app.tab_config.tabs[0].id, "pr-prep", "nothing was applied");
+}
+
+#[test]
+fn apply_edited_json_rejects_unknown_query_key_naming_the_tab() {
+    let (_dir, mut app) = manager();
+    let e = apply_edited_json(
+        &mut app,
+        &Entry::Current,
+        &edited_json("mine", "staus:open"),
+    )
+    .unwrap_err();
+    assert!(e.contains("mine") && e.contains("`status`"), "{e}");
+    assert_eq!(app.tab_config.tabs[0].id, "pr-prep");
+}
+
+#[test]
+fn apply_edited_json_current_workspace_replaces_and_persists() {
+    let (dir, mut app) = manager();
+    let same = workflow_json(&app.tab_config);
+    assert_eq!(
+        apply_edited_json(&mut app, &Entry::Current, &same),
+        Ok("no changes".to_string())
+    );
+    apply_edited_json(&mut app, &Entry::Current, &edited_json("mine", "is:ready")).unwrap();
+    assert_eq!(app.tab_config.tabs[0].id, "mine");
+    let on_disk = std::fs::read_to_string(dir.path().join("tabs.json")).unwrap();
+    assert!(on_disk.contains("mine"), "{on_disk}");
+    // `triage` is active, so the write-through updated the profile as well.
+    let wf = dir.path().join("workflows");
+    assert_eq!(load_workflow(&wf, "triage").unwrap().tabs[0].id, "mine");
+}
+
+#[test]
+fn apply_edited_json_saved_non_active_profile_keeps_workspace() {
+    let (dir, mut app) = manager();
+    let target = Entry::Saved("cleanup".into());
+    apply_edited_json(&mut app, &target, &edited_json("other", "is:ready")).unwrap();
+    let wf = dir.path().join("workflows");
+    assert_eq!(load_workflow(&wf, "cleanup").unwrap().tabs[0].id, "other");
+    assert_eq!(app.tab_config.tabs[0].id, "pr-prep");
+}
+
+#[test]
+fn apply_edited_json_active_profile_replaces_tabs() {
+    let (dir, mut app) = manager();
+    let target = Entry::Saved("triage".into());
+    apply_edited_json(&mut app, &target, &edited_json("fresh", "is:ready")).unwrap();
+    assert_eq!(app.tab_config.tabs[0].id, "fresh");
+    let wf = dir.path().join("workflows");
+    assert_eq!(load_workflow(&wf, "triage").unwrap().tabs[0].id, "fresh");
+}
+
+#[test]
+fn editor_return_with_error_keeps_text_for_reedit() {
+    let (_dir, mut app) = manager();
+    let bad = edited_json("mine", "staus:open");
+    on_edited(&mut app, None, &bad);
+    assert_eq!(
+        app.workflows.pending_edit,
+        Some((Entry::Current, bad.clone()))
+    );
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    let fx = step(&mut app, key('e')).0;
+    match fx.first() {
+        Some(Effect::Edit {
+            initial, target, ..
+        }) => {
+            assert_eq!(initial, &bad);
+            assert_eq!(target, &crate::effect::EditTarget::Workflow(None));
+        }
+        other => panic!("expected the editor to re-open, got {other:?}"),
+    }
+}
+
+#[test]
+fn o_opens_the_selected_workflow_in_the_editor() {
+    let (_dir, mut app) = manager();
+    let fx = step(&mut app, key('o')).0;
+    assert!(matches!(
+        fx.first(),
+        Some(Effect::Edit {
+            target: crate::effect::EditTarget::Workflow(None),
+            ..
+        })
+    ));
+    step(&mut app, key('j'));
+    let fx = step(&mut app, key('o')).0;
+    assert!(matches!(
+        fx.first(),
+        Some(Effect::Edit { initial, target: crate::effect::EditTarget::Workflow(Some(n)), .. })
+            if n == "cleanup" && initial.contains("stale-wt")
+    ));
 }

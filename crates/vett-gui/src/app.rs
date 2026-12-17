@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, RichText, Sense,
     Stroke, vec2,
@@ -601,7 +602,7 @@ impl App {
             }
         }
         ui.add_space(4.0);
-        let mut pick: Option<usize> = None;
+        let mut pick: Option<NavPick> = None;
         let mut term = false;
         let room = (ui.available_height() - 2.0 * NAV_ROW - 12.0).max(NAV_ROW);
         egui::ScrollArea::vertical()
@@ -643,8 +644,12 @@ impl App {
             t,
             "Keep the bar open  ·  Ctrl+B",
         );
-        if let Some(i) = pick {
-            self.run(Action::Tab(i));
+        match pick {
+            Some(NavPick::Go(i)) => self.run(Action::Tab(i)),
+            Some(NavPick::Edit(i)) => self.tab_key(i, 'E'),
+            Some(NavPick::Delete(i)) => self.tab_key(i, 'X'),
+            Some(NavPick::CopyLink(i)) => self.copy_tab_link(ui.ctx(), i),
+            None => {}
         }
         if term {
             self.open_terminal_page();
@@ -660,27 +665,82 @@ impl App {
         }
     }
 
-    fn nav_tab_rows(&self, ui: &mut egui::Ui, t: f32) -> Option<usize> {
+    /// Selects tab `i`, then presses `c` (`E` edit, `X` delete: both act on the active tab).
+    fn tab_key(&mut self, i: usize, c: char) {
+        self.run(Action::Tab(i));
+        self.run(Action::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn copy_tab_link(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(tab) = self.engine.app.tabs().into_iter().nth(i) else {
+            return;
+        };
+        let link = vett_api::flow::DeepLink::Tab { id: tab.id }.to_uri();
+        ctx.copy_text(link);
+        self.toasts.push(Toast {
+            text: "Copied tab link".into(),
+            error: false,
+            at: Instant::now(),
+        });
+    }
+
+    /// Rows of the rail's tabs. Custom tabs wear their base view's glyph in the custom accent
+    /// with a dot, show their own match count, and have a right-click menu.
+    fn nav_tab_rows(&self, ui: &mut egui::Ui, t: f32) -> Option<NavPick> {
         let mut pick = None;
         let tabs = self.engine.app.tabs();
         let active_idx = self.engine.app.active_tab_index();
         for (i, tab) in tabs.iter().enumerate() {
             let on = i == active_idx && !self.terminal_page;
-            let tip = if tab.is_custom() {
-                format!("{} (custom · {})", tab.title, tab.base_view.title())
+            let custom = tab.is_custom();
+            let tip = if custom {
+                format!(
+                    "{} \u{b7} custom {} \u{b7} E edit \u{b7} right-click for more",
+                    tab.title,
+                    tab.base_view.title()
+                )
             } else {
-                format!("{}  ·  {}", tab.title, i + 1)
+                format!("{}  \u{b7}  {}", tab.title, i + 1)
             };
-            let tab_icon = if tab.is_custom() {
-                "\u{E46C}"
+            // Counts only show when the labels do (`t` > 0), so only then are they computed.
+            let cnt = if t <= 0.0 {
+                None
+            } else if let Some(spec) = &tab.custom {
+                vett_tui::tabs::tab_match_count(&self.engine.app, spec)
             } else {
-                icon(tab.base_view)
+                self.count(tab.base_view)
             };
-            let cnt = (!tab.is_custom())
-                .then(|| self.count(tab.base_view))
-                .flatten();
-            if nav_row(ui, tab_icon, &tab.title, cnt, on, t, &tip) {
-                pick = Some(i);
+            let resp = nav_row_ex(
+                ui,
+                icon(tab.base_view),
+                &tab.title,
+                cnt,
+                on,
+                t,
+                &tip,
+                custom,
+            );
+            if resp.clicked() {
+                pick = Some(NavPick::Go(i));
+            }
+            if custom {
+                resp.context_menu(|ui| {
+                    if ui.button("Edit tab\u{2026}    E").clicked() {
+                        pick = Some(NavPick::Edit(i));
+                        ui.close();
+                    }
+                    if ui.button("Delete tab\u{2026}    X").clicked() {
+                        pick = Some(NavPick::Delete(i));
+                        ui.close();
+                    }
+                    if ui.button("Copy link").clicked() {
+                        pick = Some(NavPick::CopyLink(i));
+                        ui.close();
+                    }
+                });
             }
         }
         pick
@@ -790,6 +850,12 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let mut open_palette = false;
+        let mut edit_tab = false;
+        let totals = self
+            .engine
+            .app
+            .active_tab_spec()
+            .and_then(|spec| self.count(spec_view(spec)));
         let app = &self.engine.app;
         let (color, label) = match &app.connection {
             Connection::Connecting => (theme::YELLOW, "connecting".to_string()),
@@ -802,7 +868,17 @@ impl App {
             } else {
                 app.view.title()
             };
-            ui.label(theme::strong(title).size(15.0));
+            let custom = (!self.terminal_page)
+                .then(|| app.active_tab_spec().cloned())
+                .flatten();
+            match &custom {
+                Some(spec) => {
+                    edit_tab = custom_tab_title(ui, spec, app, totals);
+                }
+                None => {
+                    ui.label(theme::strong(title).size(15.0));
+                }
+            }
             if app.is_focused() {
                 ui.add_space(6.0);
                 for l in app.focused_labels() {
@@ -847,6 +923,12 @@ impl App {
                 }
             });
         });
+        if edit_tab {
+            self.run(Action::Key(KeyEvent::new(
+                KeyCode::Char('E'),
+                KeyModifiers::NONE,
+            )));
+        }
         if open_palette {
             self.palette = Palette {
                 open: true,
@@ -1038,6 +1120,44 @@ fn status_overlay(p: &egui::Painter, inner: egui::Rect, s: &Session) {
     }
 }
 
+/// Header of an active custom tab: `title (shown/total)`, a `custom · <base>` pill and the
+/// Edit button. Returns whether Edit was clicked.
+fn custom_tab_title(
+    ui: &mut egui::Ui,
+    spec: &vett_api::flow::TabSpec,
+    app: &vett_tui::app::App,
+    total: Option<usize>,
+) -> bool {
+    let text = match (vett_tui::tabs::tab_match_count(app, spec), total) {
+        (Some(s), Some(t)) => format!("{} ({s}/{t})", spec.title),
+        (Some(s), None) => format!("{} ({s})", spec.title),
+        _ => spec.title.clone(),
+    };
+    ui.label(theme::strong(&text).size(15.0));
+    ui.add_space(6.0);
+    theme::pill(
+        ui,
+        &format!("custom \u{b7} {}", app.view.title()),
+        theme::VIOLET,
+    );
+    ui.add_space(4.0);
+    ui.add(
+        egui::Button::new(
+            RichText::new("\u{270E} Edit tab  E")
+                .color(theme::VIOLET)
+                .small(),
+        )
+        .fill(theme::BG2)
+        .stroke(Stroke::new(1.0, theme::LINE)),
+    )
+    .on_hover_text("Edit this custom tab (E); delete with X")
+    .clicked()
+}
+
+fn spec_view(spec: &vett_api::flow::TabSpec) -> ViewId {
+    vett_tui::tabs::to_view(spec.base_view)
+}
+
 fn icon(view: ViewId) -> &'static str {
     match view {
         ViewId::Dashboard => "\u{E464}",
@@ -1170,6 +1290,14 @@ const NAV_OPEN: f32 = 216.0;
 const NAV_ICON_X: f32 = 28.0;
 const NAV_LABEL_X: f32 = 50.0;
 
+/// What a click in the rail's tab rows asks for.
+enum NavPick {
+    Go(usize),
+    Edit(usize),
+    Delete(usize),
+    CopyLink(usize),
+}
+
 /// One navigation row: icon, label (faded in by `t`) and count on one 36 px line.
 fn nav_row(
     ui: &mut egui::Ui,
@@ -1180,6 +1308,22 @@ fn nav_row(
     t: f32,
     tip: &str,
 ) -> bool {
+    nav_row_ex(ui, glyph, title, count, on, t, tip, false).clicked()
+}
+
+/// [`nav_row`] returning its response; a `custom` row tints its glyph violet and pins a dot
+/// to the glyph's top-right corner.
+#[allow(clippy::too_many_arguments)] // one paint routine; every argument is a distinct input
+fn nav_row_ex(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    title: &str,
+    count: Option<usize>,
+    on: bool,
+    t: f32,
+    tip: &str,
+    custom: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), NAV_ROW), Sense::click());
     let painter = ui.painter();
     let backdrop = rect.shrink2(vec2(7.0, 2.0));
@@ -1196,10 +1340,12 @@ fn nav_row(
             theme::RAIL_HI.gamma_multiply(0.55),
         );
     }
-    let fg = if on || resp.hovered() {
-        theme::RAIL_TEXT
-    } else {
-        theme::RAIL_TEXT2
+    let lit = on || resp.hovered();
+    let fg = match (custom, lit) {
+        (true, true) => theme::VIOLET,
+        (true, false) => theme::VIOLET.gamma_multiply(0.75),
+        (false, true) => theme::RAIL_TEXT,
+        (false, false) => theme::RAIL_TEXT2,
     };
     let mid = rect.left_center();
     painter.text(
@@ -1209,6 +1355,11 @@ fn nav_row(
         egui::FontId::proportional(18.0),
         fg,
     );
+    if custom {
+        let at = mid + vec2(NAV_ICON_X + 10.0, -9.0);
+        painter.circle_filled(at, 4.0, theme::RAIL);
+        painter.circle_filled(at, 2.5, theme::VIOLET);
+    }
     if t > 0.0 {
         let text = if on {
             theme::RAIL_TEXT
@@ -1242,12 +1393,11 @@ fn nav_row(
             );
         }
     }
-    let resp = if t < 0.5 {
+    if t < 0.5 {
         resp.on_hover_text(tip)
     } else {
         resp
-    };
-    resp.clicked()
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to 0..=255

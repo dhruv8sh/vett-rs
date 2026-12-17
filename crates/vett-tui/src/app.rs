@@ -826,7 +826,11 @@ impl App {
 
     /// The [`ProjectDto`]s currently focused, in project list order.
     pub fn focused_project_list(&self) -> Vec<&ProjectDto> {
-        let active = self.effective_projects();
+        self.projects_in(self.effective_projects())
+    }
+
+    /// The [`ProjectDto`]s selected by `active`, in project list order.
+    fn projects_in(&self, active: &[String]) -> Vec<&ProjectDto> {
         let Some(projects) = &self.data.projects else {
             return Vec::new();
         };
@@ -890,33 +894,40 @@ impl App {
 
     /// Whether `project_id` is in the focused set (or no focus is set).
     pub fn matches_project_id(&self, project_id: &str) -> bool {
-        let active = self.effective_projects();
+        self.matches_project_id_in(self.effective_projects(), project_id)
+    }
+
+    pub(crate) fn matches_project_id_in(&self, active: &[String], project_id: &str) -> bool {
         if active.is_empty() {
             return true;
         }
         if active.iter().any(|id| id == project_id) {
             return true;
         }
-        self.focused_project_list()
-            .iter()
-            .any(|p| p.id == project_id)
+        self.projects_in(active).iter().any(|p| p.id == project_id)
     }
 
     /// Whether a project named `name` is in the focused set (or no focus is set).
     pub fn matches_project_name(&self, name: Option<&str>) -> bool {
-        let active = self.effective_projects();
+        self.matches_project_name_in(self.effective_projects(), name)
+    }
+
+    pub(crate) fn matches_project_name_in(&self, active: &[String], name: Option<&str>) -> bool {
         if active.is_empty() {
             return true;
         }
         name.is_some_and(|n| {
             active.iter().any(|f| f.eq_ignore_ascii_case(n))
-                || self.focused_project_list().iter().any(|p| p.name == n)
+                || self.projects_in(active).iter().any(|p| p.name == n)
         })
     }
 
     /// Whether GitHub repository `repo` belongs to a focused project (or no focus is set).
     pub fn matches_repo(&self, repo: &str) -> bool {
-        let active = self.effective_projects();
+        self.matches_repo_in(self.effective_projects(), repo)
+    }
+
+    pub(crate) fn matches_repo_in(&self, active: &[String], repo: &str) -> bool {
         if active.is_empty() {
             return true;
         }
@@ -925,7 +936,7 @@ impl App {
             .iter()
             .any(|f| f.eq_ignore_ascii_case(repo) || f.eq_ignore_ascii_case(short))
             || self
-                .focused_project_list()
+                .projects_in(active)
                 .iter()
                 .any(|p| !p.repo.is_empty() && p.repo == repo)
     }

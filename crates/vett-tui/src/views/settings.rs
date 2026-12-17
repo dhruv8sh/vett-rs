@@ -53,7 +53,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("s", "scope: global, or a project's own settings"),
     (
         "  workflows",
-        "enter switch/save · n save as · c copy JSON · l link · p paste · i import · e export · x delete · v full JSON · J/K PgUp/PgDn scroll",
+        "enter switch/save · n save as · c copy JSON · l link · o edit JSON in $EDITOR · p paste · i import · e export · x delete · v full JSON · J/K PgUp/PgDn scroll",
     ),
     ("/", "filter every setting by name, value or description"),
     (

@@ -10,7 +10,8 @@ use crate::widgets::{PaneId, SelectableTable, TableRow};
 
 use super::state::{PreviewMode, list_len, selected};
 
-const HINT: &str = "Enter switch · n save as · c copy · l link · p paste · i import · e export · x delete · v full";
+// Most-used keys first: on narrow terminals the tail is what gets clipped (`?` lists all keys).
+const HINT: &str = "Enter switch · o edit · n save · v full · c copy · l link · p paste · i/e import/export · x del";
 const HINT_UNFOCUSED: &str = "→ / l focus the list to manage workflows";
 const HINT_FULL: &str = "j/k J/K PgUp/PgDn scroll · c copy · l link · e export · v/Esc back";
 

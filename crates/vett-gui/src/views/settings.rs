@@ -377,6 +377,7 @@ fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
 
     sync(&mut eng.app);
     let entry = selected(&eng.app);
+    let mut edit = eng.app.workflows.edit.take();
     let saved = &eng.app.workflows.saved;
     let full = eng.app.workflows.preview == PreviewMode::Full;
     let cursor = eng
@@ -394,6 +395,7 @@ fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
     let mut trigger: Option<WorkflowAction> = None;
     let mut pick: Option<usize> = None;
     let mut toggle = false;
+    let mut edit_cmd: Option<EditCmd> = None;
 
     ui.horizontal_top(|ui| {
         if !full {
@@ -412,24 +414,41 @@ fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
             ui.add_space(8.0);
         }
         ui.vertical(|ui| {
-            workflow_toolbar(ui, &entry, full, is_active, &mut trigger, &mut toggle);
+            let editing = edit.is_some();
+            ui.add_enabled_ui(!editing, |ui| {
+                workflow_toolbar(ui, &entry, full, is_active, &mut trigger, &mut toggle);
+            });
             ui.add_space(4.0);
-            widgets::dim(ui, &format!("JSON — {}", entry.label()));
-            egui::ScrollArea::both()
-                .id_salt(("wf-json", entry.label().to_string()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut text: &str = json;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor()
-                            .desired_width(f32::INFINITY),
-                    );
+            if let Some(ed) = edit.as_mut() {
+                json_editor(ui, ed, &mut edit_cmd);
+            } else {
+                ui.horizontal(|ui| {
+                    widgets::dim(ui, &format!("JSON — {}", entry.label()));
+                    if widgets::button(ui, Kind::Normal, "Edit")
+                        .on_hover_text("Edit this workflow's JSON; it is validated when saved")
+                        .clicked()
+                    {
+                        edit_cmd = Some(EditCmd::Start);
+                    }
                 });
+                egui::ScrollArea::both()
+                    .id_salt(("wf-json", entry.label().to_string()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut text: &str = json;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .code_editor()
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            }
         });
     });
 
+    resolve_edit(eng, &mut edit, edit_cmd, &entry, &mut pick);
+    eng.app.workflows.edit = edit;
     if let Some(i) = pick {
         let len = list_len(&eng.app);
         eng.app.settings.sel.set_cursor(i, len);
@@ -450,6 +469,102 @@ fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
             eng.effect(e);
         }
     }
+}
+
+/// Applies the editor's command of this frame (start, save, cancel, discard) and holds back a
+/// list click that would drop unsaved edits.
+fn resolve_edit(
+    eng: &mut Engine,
+    edit: &mut Option<vett_tui::workflows::JsonEdit>,
+    edit_cmd: Option<EditCmd>,
+    entry: &vett_tui::workflows::Entry,
+    pick: &mut Option<usize>,
+) {
+    use vett_tui::workflows::{JsonEdit, apply_edited_json};
+    let json_now = eng.app.workflows.preview_json.clone();
+    match edit_cmd {
+        Some(EditCmd::Start) => *edit = Some(JsonEdit::new(entry.clone(), &json_now)),
+        Some(EditCmd::Cancel) => *edit = None,
+        Some(EditCmd::Save) => {
+            if let Some(ed) = edit.as_mut() {
+                match apply_edited_json(&mut eng.app, &ed.entry, &ed.buffer) {
+                    Ok(summary) => {
+                        eng.app.info(summary);
+                        *edit = None;
+                    }
+                    Err(e) => ed.error = Some(e),
+                }
+                eng.dirty = true;
+            }
+        }
+        Some(EditCmd::DiscardAndPick) => {
+            *pick = edit.as_ref().and_then(|ed| ed.pending_pick);
+            *edit = None;
+        }
+        None => {}
+    }
+    // A row clicked with unsaved edits asks first; with none it just moves.
+    if let (Some(ed), Some(i)) = (edit.as_mut(), *pick) {
+        if ed.dirty() && !matches!(edit_cmd, Some(EditCmd::DiscardAndPick)) {
+            ed.pending_pick = Some(i);
+            *pick = None;
+        } else {
+            *edit = None;
+        }
+    }
+}
+
+/// What the JSON editor asked for this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditCmd {
+    Start,
+    Save,
+    Cancel,
+    DiscardAndPick,
+}
+
+/// The editable JSON buffer with live validation, Save and Cancel.
+fn json_editor(ui: &mut Ui, ed: &mut vett_tui::workflows::JsonEdit, cmd: &mut Option<EditCmd>) {
+    ui.horizontal(|ui| {
+        widgets::dim(ui, &format!("Editing JSON — {}", ed.entry.label()));
+        let valid = ed.error.is_none();
+        let save = ui.add_enabled_ui(valid, |ui| widgets::button(ui, Kind::Primary, "Save"));
+        if save.inner.clicked() {
+            *cmd = Some(EditCmd::Save);
+        }
+        if widgets::button(ui, Kind::Normal, "Cancel").clicked() {
+            *cmd = Some(EditCmd::Cancel);
+        }
+    });
+    if ed.pending_pick.is_some() {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::YELLOW, "Discard your unsaved edits?");
+            if widgets::button(ui, Kind::Danger, "Discard").clicked() {
+                *cmd = Some(EditCmd::DiscardAndPick);
+            }
+            if widgets::button(ui, Kind::Normal, "Keep editing").clicked() {
+                ed.pending_pick = None;
+            }
+        });
+    }
+    match &ed.error {
+        Some(e) => ui.colored_label(theme::RED, e),
+        None => ui.colored_label(theme::GREEN, "valid"),
+    };
+    egui::ScrollArea::both()
+        .id_salt("wf-json-edit")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut ed.buffer)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            );
+            if response.changed() {
+                ed.revalidate();
+            }
+        });
 }
 
 fn workflow_toolbar(

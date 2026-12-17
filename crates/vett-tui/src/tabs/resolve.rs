@@ -184,3 +184,78 @@ pub fn view_title(app: &App, default_name: &str) -> String {
         _ => default_name.to_string(),
     }
 }
+
+/// How many rows of `spec`'s base view the tab shows: its project scope (falling back to the
+/// session focus), query and rules applied. This is the TUI header count minus the transient
+/// `/` filter. `None` when that data isn't loaded yet or the base view has no list.
+#[must_use]
+pub fn tab_match_count(app: &App, spec: &TabSpec) -> Option<usize> {
+    let d = &app.data;
+    let scope: &[String] = if spec.projects.is_empty() {
+        &app.focused_projects
+    } else {
+        &spec.projects
+    };
+    let n = |rows: usize| Some(rows);
+    match spec.base_view {
+        TabBaseView::Reviews => {
+            let reqs = d.review_requests.as_ref()?;
+            let rows: Vec<_> = reqs
+                .items
+                .iter()
+                .filter(|r| {
+                    app.matches_project_id_in(scope, &r.project_id)
+                        || app.matches_repo_in(scope, &r.repo)
+                })
+                .collect();
+            n(filter_with_tab(Some(spec), rows).len())
+        }
+        TabBaseView::Prs => {
+            let rows: Vec<_> = d
+                .my_prs
+                .as_ref()?
+                .items
+                .iter()
+                .filter(|p| app.matches_repo_in(scope, &p.repo))
+                .collect();
+            n(filter_with_tab(Some(spec), rows).len())
+        }
+        TabBaseView::Builds => {
+            let rows: Vec<_> = d
+                .builds
+                .as_ref()?
+                .iter()
+                .filter(|b| app.matches_project_name_in(scope, b.project.as_deref()))
+                .collect();
+            n(filter_with_tab(Some(spec), rows).len())
+        }
+        TabBaseView::Tasks => {
+            let rows: Vec<_> = d
+                .tasks
+                .as_ref()?
+                .iter()
+                .filter(|t| app.matches_project_id_in(scope, &t.project_id))
+                .collect();
+            n(filter_with_tab(Some(spec), rows).len())
+        }
+        TabBaseView::Worktrees => {
+            let rows: Vec<_> = d
+                .worktrees
+                .as_ref()?
+                .items
+                .iter()
+                .filter(|w| app.matches_project_name_in(scope, Some(&w.project)))
+                .collect();
+            n(filter_with_tab(Some(spec), rows).len())
+        }
+        // The TUI doesn't apply a tab's query to milestones (they aren't queryable rows).
+        TabBaseView::Milestones => n(d
+            .milestones
+            .as_ref()?
+            .items
+            .iter()
+            .filter(|m| app.matches_repo_in(scope, &m.repo))
+            .count()),
+        TabBaseView::Dashboard | TabBaseView::Settings | TabBaseView::Graph => None,
+    }
+}

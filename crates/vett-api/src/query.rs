@@ -555,6 +555,172 @@ impl Row for ProjectDto {
     }
 }
 
+// ---- validation ----
+
+const PR_KEYS: &[&str] = &[
+    "repo",
+    "status",
+    "ci",
+    "review",
+    "mergeable",
+    "threads",
+    "label",
+    "milestone",
+    "is",
+    "has",
+    "updated",
+    "number",
+    "title",
+    "head",
+    "branch",
+    "base",
+];
+const WORKTREE_KEYS: &[&str] = &[
+    "project",
+    "kind",
+    "is",
+    "state",
+    "suggestion",
+    "task",
+    "task_status",
+    "pr_state",
+    "branch",
+    "agents",
+];
+const TASK_KEYS: &[&str] = &[
+    "status", "is", "priority", "project", "kind", "owner", "updated", "created", "name", "pr",
+    "has",
+];
+const BUILD_KEYS: &[&str] = &[
+    "state", "is", "project", "where", "by", "task", "queued", "exit",
+];
+/// Reviews lists review requests and agent reviews: the union of both row types.
+const REVIEW_KEYS: &[&str] = &[
+    "repo",
+    "author",
+    "ci",
+    "agent",
+    "label",
+    "milestone",
+    "is",
+    "updated",
+    "number",
+    "state",
+    "verdict",
+    "effort",
+    "model",
+    "queued",
+    "cost",
+];
+
+/// Qualifier keys the parser itself understands in any query.
+const GENERIC_KEYS: &[&str] = &["sort", "no"];
+
+/// The qualifier keys rows of `base` answer to (`None`: the view's rows are not filtered by
+/// queries, so keys are not checked).
+fn known_keys(base: crate::flow::TabBaseView) -> Option<&'static [&'static str]> {
+    use crate::flow::TabBaseView as B;
+    match base {
+        B::Prs => Some(PR_KEYS),
+        B::Worktrees => Some(WORKTREE_KEYS),
+        B::Tasks => Some(TASK_KEYS),
+        B::Builds => Some(BUILD_KEYS),
+        B::Reviews => Some(REVIEW_KEYS),
+        B::Dashboard | B::Milestones | B::Settings | B::Graph => None,
+    }
+}
+
+/// Levenshtein distance (small inputs only).
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn unknown_key(key: &str, keys: &[&str], base: crate::flow::TabBaseView) -> String {
+    let best = keys
+        .iter()
+        .chain(GENERIC_KEYS)
+        .map(|k| (distance(key, k), *k))
+        .min();
+    let hint = match best {
+        Some((d, k)) if d <= 2 => format!(" (did you mean `{k}`?)"),
+        _ => String::new(),
+    };
+    format!(
+        "unknown qualifier `{key}` for {}{hint}; known: {}",
+        base.as_str(),
+        keys.join(", ")
+    )
+}
+
+/// Checks a tab/rule query for mistakes [`Query::parse`] silently tolerates: unbalanced
+/// quotes, `key:` without a value, comparisons without a right-hand side, and qualifier keys
+/// the `base` view's rows do not have. The message names the offending token.
+///
+/// # Errors
+/// The first problem found.
+pub fn validate_query(text: &str, base: crate::flow::TabBaseView) -> Result<(), String> {
+    if text.chars().filter(|c| *c == '"').count() % 2 == 1 {
+        return Err("unbalanced quote `\"`".to_string());
+    }
+    let keys = known_keys(base);
+    for (token, was_quoted) in tokens_quoted(text) {
+        if !was_quoted && (token == "OR" || token == "||") {
+            continue;
+        }
+        let body = match token.strip_prefix('-') {
+            Some(rest) if rest.contains(':') => rest,
+            _ => token.as_str(),
+        };
+        let Some((key, value)) = body.split_once(':') else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let key = key.to_ascii_lowercase();
+        if value.trim().is_empty() {
+            return Err(format!("empty value after `{key}:`"));
+        }
+        if parse_cmp_prefix(value) && parse_cmp(value).is_none() {
+            return Err(format!(
+                "comparison `{key}:{value}` has no value to compare"
+            ));
+        }
+        let Some(keys) = keys else {
+            continue;
+        };
+        if !keys.contains(&key.as_str()) && !GENERIC_KEYS.contains(&key.as_str()) {
+            return Err(unknown_key(&key, keys, base));
+        }
+        if key == "sort" {
+            let field = match value.rsplit_once('-') {
+                Some((f, "asc" | "desc")) => f,
+                _ => value,
+            };
+            if !keys.contains(&field.to_ascii_lowercase().as_str()) {
+                return Err(unknown_key(&field.to_ascii_lowercase(), keys, base));
+            }
+        } else if key == "no" && !keys.contains(&value.to_ascii_lowercase().as_str()) {
+            return Err(unknown_key(&value.to_ascii_lowercase(), keys, base));
+        }
+    }
+    Ok(())
+}
+
+fn parse_cmp_prefix(v: &str) -> bool {
+    v.starts_with(['>', '<'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +876,67 @@ mod tests {
         let q = Query::parse("OR OR ||");
         assert_eq!(q.terms().count(), 0);
         assert_eq!(count("OR OR", &[C("1"), C("2")]), 2);
+    }
+
+    #[test]
+    fn validate_query_accepts_known_keys_and_presets() {
+        use crate::flow::TabBaseView as B;
+        for (q, b) in [
+            ("is:conflicting OR review:changes_requested", B::Prs),
+            ("review:approved threads:>0 sort:updated-desc", B::Prs),
+            ("title:\"PR #2\" -label:wip no:milestone", B::Prs),
+            ("is:clean -kind:main agents:>=1", B::Worktrees),
+            ("", B::Prs),
+            ("anything:goes", B::Dashboard),
+        ] {
+            assert_eq!(validate_query(q, b), Ok(()), "{q}");
+        }
+    }
+
+    #[test]
+    fn validate_query_reports_unknown_key_with_suggestion() {
+        use crate::flow::TabBaseView as B;
+        let e = validate_query("is:open staus:open", B::Prs).unwrap_err();
+        assert!(e.contains("unknown qualifier `staus`"), "{e}");
+        assert!(e.contains("did you mean `status`?"), "{e}");
+        let e = validate_query("zzzzzz:1", B::Tasks).unwrap_err();
+        assert!(!e.contains("did you mean"), "{e}");
+        assert!(validate_query("sort:bogus", B::Prs).is_err());
+        assert!(validate_query("no:bogus", B::Prs).is_err());
+    }
+
+    #[test]
+    fn validate_query_reports_syntax_problems() {
+        use crate::flow::TabBaseView as B;
+        assert!(
+            validate_query("title:\"open", B::Prs)
+                .unwrap_err()
+                .contains("unbalanced quote")
+        );
+        assert!(
+            validate_query("is:", B::Prs)
+                .unwrap_err()
+                .contains("empty value after `is:`")
+        );
+        assert!(
+            validate_query("threads:>", B::Prs)
+                .unwrap_err()
+                .contains("no value to compare")
+        );
+        assert!(validate_query("threads:>=", B::Prs).is_err());
+    }
+
+    #[test]
+    fn tab_spec_validation_names_the_rule() {
+        use crate::flow::TabSpec;
+        let spec: TabSpec = serde_json::from_str(
+            r#"{"id":"t","title":"T","base_view":"prs","rules":[{"name":"conflicts","query":"staus:x","action":"inspect"}]}"#,
+        )
+        .unwrap();
+        let e = spec.validate().unwrap_err();
+        assert!(
+            e.contains("rule `conflicts`") && e.contains("`status`"),
+            "{e}"
+        );
     }
 }

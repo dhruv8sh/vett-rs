@@ -8,6 +8,7 @@
 mod clipboard;
 mod dialogs;
 mod draw;
+mod edit;
 mod keys;
 mod profiles;
 mod state;
@@ -17,11 +18,12 @@ mod tests;
 pub use clipboard::on_clipboard;
 pub use dialogs::{input_key, open_input};
 pub use draw::draw;
+pub use edit::{apply_edited_json, edit_effect, on_edited, parse_edited};
 pub use keys::{activate, on_settings_key, open_menu};
 pub use profiles::{delete, open_delete_picker, switch};
 pub use state::{
-    Entry, PreviewMode, SavedWorkflowSummary, WorkflowsState, list_len, nav, refresh, selected,
-    sync,
+    Entry, JsonEdit, PreviewMode, SavedWorkflowSummary, WorkflowsState, list_len, nav, refresh,
+    selected, sync,
 };
 
 use crate::app::App;
@@ -30,6 +32,12 @@ use clipboard::{copy_json, copy_link};
 use dialogs::{confirm_delete, export_effect};
 use keys::open_manager;
 use profiles::{Applied, apply_payload, save_as, switch_inner};
+
+/// The workflows directory, or why there is none.
+pub(crate) fn workflows_dir_of(app: &App) -> Result<std::path::PathBuf, String> {
+    app.effective_workflows_dir()
+        .ok_or_else(|| "no workflows directory configured".to_string())
+}
 
 /// Lines a page key scrolls the JSON pane by.
 const PAGE: u16 = 10;
@@ -58,6 +66,10 @@ pub enum WorkflowAction {
     Delete(String),
     /// Ask before deleting the profile (picker, page key and GUI button all land here).
     DeleteConfirmed(String),
+    /// Open the selected workflow's JSON in `$EDITOR`.
+    EditSelected,
+    /// Re-open the editor with the text of the last edit that failed validation.
+    ReopenEditor,
     /// Jump to Settings › Workflows.
     OpenManager,
     /// Save the current workflow under this name, replacing a profile of that name.
@@ -98,6 +110,8 @@ pub fn perform(app: &mut App, action: WorkflowAction) -> Vec<Effect> {
             delete(app, &name);
             Vec::new()
         }
+        WorkflowAction::EditSelected => edit_effect(app),
+        WorkflowAction::ReopenEditor => edit::reopen(app),
         WorkflowAction::OpenManager => open_manager(app),
         WorkflowAction::SaveAsOverwrite(name) => {
             if let Err(e) = save_as(app, &name, true) {

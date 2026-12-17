@@ -280,6 +280,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
             reviews::on_edited(app, target, text)
         }
         EditTarget::AuthorBody { session } => author::on_edited(app, *session, text),
+        EditTarget::Workflow(name) => crate::workflows::on_edited(app, name.as_deref(), text),
     }
 }
 

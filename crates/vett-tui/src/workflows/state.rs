@@ -68,6 +68,53 @@ pub struct WorkflowsState {
     pub preview_json: String,
     /// The workspace `preview_json` was last serialized from (skips re-serializing unchanged).
     pub last_serialized: Option<TabConfigFile>,
+    /// Text of the last editor session that failed to validate, kept for "re-open with my
+    /// edits" (never dropped silently).
+    pub pending_edit: Option<(Entry, String)>,
+    /// The inline JSON editor of the GUI (`None`: the JSON is read-only).
+    pub edit: Option<JsonEdit>,
+}
+
+/// An inline JSON editing session (GUI): the buffer, and what it was started from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonEdit {
+    /// The entry being edited.
+    pub entry: Entry,
+    /// The JSON as it was when editing started (to tell unsaved changes).
+    pub original: String,
+    /// The text being edited.
+    pub buffer: String,
+    /// Why `buffer` cannot be saved (`line L, column C: …`), `None` when it can.
+    pub error: Option<String>,
+    /// A list row clicked while there were unsaved edits, awaiting a discard decision.
+    pub pending_pick: Option<usize>,
+}
+
+impl JsonEdit {
+    /// Starts editing `entry` whose JSON is `json`.
+    #[must_use]
+    pub fn new(entry: Entry, json: &str) -> Self {
+        let mut edit = Self {
+            entry,
+            original: json.to_string(),
+            buffer: json.to_string(),
+            error: None,
+            pending_pick: None,
+        };
+        edit.revalidate();
+        edit
+    }
+
+    /// Re-checks `buffer` (cheap; call after it changed).
+    pub fn revalidate(&mut self) {
+        self.error = super::parse_edited(&self.buffer).err();
+    }
+
+    /// Whether the buffer differs from what editing started with.
+    #[must_use]
+    pub fn dirty(&self) -> bool {
+        self.buffer != self.original
+    }
 }
 
 /// Number of rows in the list: the current workspace plus the saved profiles.
