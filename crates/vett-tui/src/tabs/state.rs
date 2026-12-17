@@ -23,6 +23,14 @@ pub struct SavedViewState {
     view: ViewTab,
 }
 
+impl SavedViewState {
+    /// The saved filter texts, in the base view's filter order.
+    #[must_use]
+    pub fn filter_texts(&self) -> Vec<String> {
+        self.filters.iter().map(|f| f.text().to_string()).collect()
+    }
+}
+
 impl App {
     /// Ordered visible tabs (built-in views + custom tabs + transient deep-link tab).
     #[must_use]

@@ -1931,6 +1931,17 @@ pub enum CaptureCommand {
         #[arg(long, hide = true)]
         dry_run: bool,
     },
+    /// Replay a bundle's steps headlessly on synthetic data and report which oracle fires
+    Repro {
+        /// A bundle file path, file name, `capture-<ms>` stem, 1-based index, or `last`
+        target: String,
+        /// Fail (oracle) unless this text is on the screen after the last step
+        #[arg(long)]
+        expect: Option<String>,
+        /// Delta-debug the steps down to a minimal failing sequence
+        #[arg(long)]
+        minimize: bool,
+    },
     /// Print the captures directory
     Dir,
 }

@@ -41,18 +41,18 @@ pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 ///
 /// The TUI tries a view's own `on_key` before the custom-tab shortcut match, so any key a view
 /// handles would silently shadow the shortcut. This is therefore the union of:
-/// - global keys in `vett-tui/src/app.rs` `on_key` (`q ? F r ! T E X W / 0-9`, and the `j k g G`
+/// - global keys in `vett-tui/src/app.rs` `on_key` (`q ? F r ! Z T E X W / 0-9`, and the `j k g G`
 ///   navigation keys);
 /// - the single-character keys handled by the view `on_key`s in `vett-tui/src/views/` (builds,
 ///   dashboard, graph, milestones, project views, PRs, reviews, settings, tasks, worktrees) and
 ///   the workflows manager in `vett-tui/src/workflows.rs`.
 ///
 /// Keep it in step when a new view key is added. Free: lowercase `y`/`z`, most uppercase letters
-/// (e.g. `A`, `C`, `H`, `M`, `N`, `O`, `Q`, `U`, `V`, `Y`, `Z`) and punctuation.
+/// (e.g. `A`, `C`, `H`, `M`, `N`, `O`, `Q`, `U`, `V`, `Y`) and punctuation.
 pub const RESERVED_SHORTCUTS: &[char] = &[
     // Global (app.rs).
-    'q', 'r', 'F', '?', 'T', 'E', 'X', 'W', '!', '/', 'j', 'k', 'g', 'G', '0', '1', '2', '3', '4',
-    '5', '6', '7', '8', '9', // View-local (views/*.rs, workflows.rs).
+    'q', 'r', 'F', '?', 'T', 'E', 'X', 'W', '!', 'Z', '/', 'j', 'k', 'g', 'G', '0', '1', '2', '3',
+    '4', '5', '6', '7', '8', '9', // View-local (views/*.rs, workflows.rs).
     'a', 'b', 'c', 'd', 'e', 'f', 'h', 'i', 'l', 'm', 'n', 'o', 'p', 's', 't', 'u', 'v', 'w', 'x',
     'B', 'D', 'I', 'J', 'K', 'L', 'P', 'R', 'S',
 ];

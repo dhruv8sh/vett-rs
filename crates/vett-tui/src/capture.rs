@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
-use vett_api::trace::{CaptureBundle, TraceKind, TraceSource, redact_input};
+use vett_api::trace::{CaptureBundle, TraceKind, TraceSource};
 use vett_client::TraceTap;
 use vett_client::trace::save_bundle;
 
@@ -44,12 +44,14 @@ pub fn render_screen_text(app: &App, width: u16, height: u16) -> String {
 /// Records a `step` transition (input/message/navigation/effects) into `tap`, skipping high-frequency noise.
 pub fn record_step(
     tap: &TraceTap,
+    app: &mut App,
+    ctx: &crate::capture_input::StepCtx,
     before_tab: &str,
     msg: &Msg,
     effects: &[Effect],
-    after_tab: &str,
-    text_input: bool,
 ) {
+    let after_tab = app.active_tab_label();
+    let after_view = from_view(app.view).as_str().to_string();
     match msg {
         Msg::Tick { .. } => return,
         Msg::Mouse { event, .. }
@@ -57,15 +59,7 @@ pub fn record_step(
         {
             return;
         }
-        Msg::Key(k) => {
-            tap.record(
-                TraceSource::Tui,
-                TraceKind::Input {
-                    surface: "tui".into(),
-                    input: key_input(k, text_input),
-                },
-            );
-        }
+        Msg::Key(k) => crate::capture_input::record_key(tap, app, k, ctx, effects),
         Msg::Mouse { event, .. } => {
             tap.record(
                 TraceSource::Tui,
@@ -88,11 +82,13 @@ pub fn record_step(
     }
 
     if before_tab != after_tab {
+        let after_tab = after_tab.as_str();
         tap.record(
             TraceSource::Tui,
             TraceKind::Navigation {
                 from: before_tab.to_string(),
                 to: after_tab.to_string(),
+                to_view: Some(after_view),
             },
         );
     }
@@ -112,16 +108,8 @@ pub fn record_step(
     }
 }
 
-/// A readable key description ("Ctrl+c", "Enter", "a") passed through [`redact_input`], so typed
-/// text never lands in a trace. While `text_input` (a modal, filter or editor is open) every plain
-/// character is recorded as `<text>`; only Ctrl/Alt chords keep their key.
-fn key_input(k: &KeyEvent, text_input: bool) -> String {
-    let chord = k
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    if text_input && !chord && matches!(k.code, KeyCode::Char(_)) {
-        return "<text>".to_string();
-    }
+/// A readable name of `k` ("Ctrl+c", "Enter", "j"); `None` for keys with no name.
+pub(crate) fn raw_key_name(k: &KeyEvent) -> Option<String> {
     let mut out = String::new();
     if k.modifiers.contains(KeyModifiers::CONTROL) {
         out.push_str("Ctrl+");
@@ -148,10 +136,10 @@ fn key_input(k: &KeyEvent, text_input: bool) -> String {
         KeyCode::PageUp => "PageUp".into(),
         KeyCode::PageDown => "PageDown".into(),
         KeyCode::F(n) => format!("F{n}"),
-        _ => return "<text>".to_string(),
+        _ => return None,
     };
     out.push_str(&name);
-    redact_input(&out)
+    Some(out)
 }
 
 /// `app.captures_dir`, else the platform captures directory (never the working directory).
@@ -235,6 +223,7 @@ pub fn build_bundle(
             "worktrees": app.data.worktrees.as_ref().map(|w| w.items.len()),
         },
         "script_errors": app.script_errors.iter().collect::<Vec<_>>(),
+        "tab_state": crate::capture_input::tab_state(app),
     });
     tap.capture_bundle(
         surface,
@@ -306,21 +295,19 @@ mod tests {
         let joined = records.join("|");
         assert!(!joined.contains("secret"), "{joined}");
         assert!(!records.iter().any(|r| r == "s" || r == "e"), "{joined}");
-        assert!(records.iter().any(|r| r == "<text>"), "{joined}");
-        assert!(records.iter().any(|r| r == "Enter"), "{joined}");
+        let all_events = format!("{:?}", app.trace.as_ref().unwrap().snapshot());
+        assert!(all_events.contains("modal:capture-note"), "{all_events}");
+        assert!(all_events.contains("Enter"), "{all_events}");
         let all = format!("{:?}", app.trace.as_ref().unwrap().snapshot());
         assert!(!all.contains("secret"), "{all}");
     }
 
     #[test]
-    fn key_input_names_chords_and_redacts_plain_chars() {
+    fn raw_key_names_chords_and_named_keys() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(key_input(&ctrl_c, true), "Ctrl+c");
-        let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert_eq!(key_input(&a, false), "<text>");
-        assert_eq!(key_input(&a, true), "<text>");
+        assert_eq!(raw_key_name(&ctrl_c).as_deref(), Some("Ctrl+c"));
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(key_input(&esc, true), "Esc");
+        assert_eq!(raw_key_name(&esc).as_deref(), Some("Esc"));
     }
 
     #[test]

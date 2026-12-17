@@ -221,6 +221,41 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
     })
 }
 
+/// `pane`'s cursor row (read-only twin of the selection lookup).
+#[must_use]
+pub fn pane_cursor(app: &App, pane: PaneId) -> Option<usize> {
+    Some(match pane {
+        PaneId::Projects => app.dashboard.sel.cursor(),
+        PaneId::Prs => app.prs.sel.cursor(),
+        PaneId::Builds => app.builds.sel.cursor(),
+        PaneId::Tasks => app.tasks.sel.cursor(),
+        PaneId::Graph => app.graph.sel.cursor(),
+        PaneId::Worktrees => app.worktrees.sel.cursor(),
+        PaneId::Milestones => app.milestones.sel.cursor(),
+        PaneId::Requests => app.reviews.requests.cursor(),
+        PaneId::Runs => app.reviews.runs.cursor(),
+        PaneId::SettingsRows => app.settings.sel.cursor(),
+        _ => return None,
+    })
+}
+
+/// The texts of every filter the base `view` owns, in [`view_filters_mut`] order.
+#[must_use]
+pub fn view_filter_texts(app: &App, view: ViewId) -> Vec<String> {
+    let t = |f: &Filter| f.text().to_string();
+    match view {
+        ViewId::Dashboard => Vec::new(),
+        ViewId::Reviews => vec![t(&app.reviews.requests_filter), t(&app.reviews.runs_filter)],
+        ViewId::Prs => vec![t(&app.prs.filter)],
+        ViewId::Builds => vec![t(&app.builds.filter)],
+        ViewId::Tasks => vec![t(&app.tasks.filter)],
+        ViewId::Worktrees => vec![t(&app.worktrees.filter)],
+        ViewId::Milestones => vec![t(&app.milestones.filter)],
+        ViewId::Settings => vec![t(&app.settings.filter)],
+        ViewId::Graph => vec![t(&app.graph.filter)],
+    }
+}
+
 /// Moves `pane`'s cursor (the wheel over it), without focusing it.
 pub fn pane_nav(app: &mut App, pane: PaneId, nav: Nav) {
     if pane == PaneId::SettingsSections {

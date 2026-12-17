@@ -225,7 +225,7 @@ const fn is_disturbing(step_def: &ScriptStep) -> bool {
     )
 }
 
-fn execute_step(
+pub(crate) fn execute_step(
     app: &mut App,
     step_def: &ScriptStep,
     surface: &str,
@@ -424,7 +424,7 @@ pub fn apply_deep_link(app: &mut App, link: &DeepLink) -> Result<(), String> {
     }
 }
 
-fn primary_pane(view: ViewId) -> crate::widgets::PaneId {
+pub(crate) fn primary_pane(view: ViewId) -> crate::widgets::PaneId {
     use crate::widgets::PaneId;
     match view {
         ViewId::Dashboard => PaneId::Projects,

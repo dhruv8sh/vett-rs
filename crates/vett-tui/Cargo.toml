@@ -24,5 +24,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+[features]
+# Synthetic data fixtures (`testutil`), used by `vett capture repro`.
+fixtures = []
+
 [lints]
 workspace = true

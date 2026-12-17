@@ -11,8 +11,46 @@ use crate::widgets::{PaneId, SelectableTable, TableRow};
 
 use super::{list_len, selected};
 
-/// Lines of the summary above the JSON in the preview.
-pub(super) const SUMMARY_LINES: usize = 6;
+/// Most steps the preview lists (the JSON has them all).
+const MAX_STEPS_SHOWN: usize = 30;
+
+/// The summary lines above the JSON in the preview: metadata, then the reproduction steps.
+pub(super) fn summary_lines(l: &vett_client::trace::LoadedCapture) -> Vec<String> {
+    let s = &l.summary;
+    let kinds: Vec<String> = l
+        .event_counts
+        .iter()
+        .map(|(k, n)| format!("{k}={n}"))
+        .collect();
+    let mut out = vec![
+        format!("path:    {}", s.path.display()),
+        format!("created: {}", s.created),
+        format!(
+            "note:    {} · {} · tab {}",
+            s.note.as_deref().unwrap_or("-"),
+            s.surface,
+            s.active_tab.as_deref().unwrap_or("-")
+        ),
+        format!("events:  {} ({})", s.events, kinds.join(" ")),
+        format!("size:    {}", human_size(s.size_bytes)),
+    ];
+    if l.steps.is_empty() {
+        out.push("steps:   (none recorded)".to_string());
+    } else {
+        out.push(format!(
+            "steps:   {} (vett capture repro --minimize)",
+            l.steps.len()
+        ));
+        for (i, st) in l.steps.iter().take(MAX_STEPS_SHOWN).enumerate() {
+            out.push(format!("  {}. {st}", i + 1));
+        }
+        if l.steps.len() > MAX_STEPS_SHOWN {
+            out.push(format!("  … {} more", l.steps.len() - MAX_STEPS_SHOWN));
+        }
+    }
+    out.push("── JSON ──".to_string());
+    out
+}
 
 const HINT: &str =
     "c path · y JSON · m model prompt · o open · r reveal · x delete · v full · Enter actions";
@@ -95,26 +133,7 @@ fn draw_preview(app: &App, frame: &mut Frame, area: Rect) {
         None => vec![Line::from("(select a bug report)".dim())],
         Some(Err(e)) => vec![Line::from(Span::from(e.clone()).red())],
         Some(Ok(l)) => {
-            let s = &l.summary;
-            let kinds: Vec<String> = l
-                .event_counts
-                .iter()
-                .map(|(k, n)| format!("{k}={n}"))
-                .collect();
-            let summary = [
-                format!("path:    {}", s.path.display()),
-                format!("created: {}", s.created),
-                format!(
-                    "note:    {} · {} · tab {}",
-                    s.note.as_deref().unwrap_or("-"),
-                    s.surface,
-                    s.active_tab.as_deref().unwrap_or("-")
-                ),
-                format!("events:  {} ({})", s.events, kinds.join(" ")),
-                format!("size:    {}", human_size(s.size_bytes)),
-                "── JSON ──".to_string(),
-            ];
-            debug_assert_eq!(summary.len(), SUMMARY_LINES);
+            let summary = summary_lines(l);
             summary
                 .into_iter()
                 .map(|l| Line::from(l).dim())

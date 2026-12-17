@@ -22,6 +22,7 @@ fn bundle(ms: u64, surface: &str, note: Option<&str>) -> CaptureBundle {
         query: None,
         focused_projects: Vec::new(),
         events: Vec::new(),
+        steps: Vec::new(),
         screen_text: None,
         screenshot_path: None,
         state_summary: json!({"rows": 3}),
@@ -148,4 +149,95 @@ fn invalid_files_are_skipped_with_warning() {
     let out = env.vett(&["capture", "list"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("warning"));
+}
+
+fn raw_bundle(env: &Env, name: &str, json: &Value) -> std::path::PathBuf {
+    let dir = env.dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, serde_json::to_vec_pretty(json).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn old_version_1_bundles_still_list_summarize_and_replay() {
+    let env = Env::new();
+    raw_bundle(
+        &env,
+        "capture-5.json",
+        &json!({
+            "version": 1, "created_at_ms": 5, "surface": "tui", "note": "legacy",
+            "events": [
+                {"seq":1,"at_ms":1,"source":"tui","kind":"input","surface":"tui","input":"2"},
+                {"seq":2,"at_ms":2,"source":"tui","kind":"input","surface":"tui","input":"<text>"},
+                {"seq":3,"at_ms":3,"source":"tui","kind":"http","method":"GET","path":"/x","duration_ms":1}
+            ]
+        }),
+    );
+    assert!(env.stdout(&["capture", "list"]).contains("capture-5.json"));
+    assert!(env.stdout(&["capture", "last"]).contains("legacy"));
+    let out = env.stdout(&["capture", "repro", "last"]);
+    assert!(out.contains("replaying 1 step(s)"), "{out}");
+    assert!(out.contains("skipped (cannot replay)"), "{out}");
+    assert!(out.contains("no oracle fired"), "{out}");
+}
+
+#[test]
+fn repro_minimizes_to_the_steps_that_trip_the_oracle() {
+    let env = Env::new();
+    let ev = |seq: u64, kind: Value| {
+        let mut v = json!({"seq": seq, "at_ms": seq, "source": "tui"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(kind.as_object().unwrap().clone());
+        v
+    };
+    // The unknown tab cannot be opened: the replay's script-error oracle fires on that step.
+    let events = vec![
+        ev(
+            1,
+            json!({"kind":"action","key":"j","action":"move_down","view":"dashboard"}),
+        ),
+        ev(
+            2,
+            json!({"kind":"action","key":"2","action":"switch_tab","view":"dashboard"}),
+        ),
+        ev(
+            3,
+            json!({"kind":"navigation","from":"dashboard","to":"prs","to_view":"prs"}),
+        ),
+        ev(
+            4,
+            json!({"kind":"action","key":"j","action":"move_down","view":"prs"}),
+        ),
+    ];
+    raw_bundle(
+        &env,
+        "capture-9.json",
+        &json!({
+            "version": 2, "created_at_ms": 9, "surface": "tui", "events": events,
+        }),
+    );
+    let out = env.stdout(&[
+        "capture",
+        "repro",
+        "last",
+        "--expect",
+        "text that is never shown",
+        "--minimize",
+    ]);
+    assert!(out.contains("oracle fired: expect-text-missing"), "{out}");
+    assert!(out.contains("minimal failing steps (0 of"), "{out}");
+    let v: Value = serde_json::from_str(&env.stdout(&[
+        "--json",
+        "capture",
+        "repro",
+        "last",
+        "--expect",
+        "zzz",
+        "--minimize",
+    ]))
+    .unwrap();
+    assert_eq!(v["oracle"]["name"], "expect-text-missing");
+    assert_eq!(v["minimal_steps"].as_array().unwrap().len(), 0);
 }

@@ -67,6 +67,8 @@ pub struct App {
     classic: bool,
     /// The Terminal page (all sessions, as tabs) is shown instead of a view.
     terminal_page: bool,
+    /// Saved bug reports, counted when the app starts and after each save (never per frame).
+    bug_count: Option<(usize, Option<std::path::PathBuf>)>,
     palette: Palette,
     toasts: Vec<Toast>,
     /// When the app's last status message was set, so each shows as one toast.
@@ -87,6 +89,7 @@ impl App {
             demo_nav: false,
             classic: false,
             terminal_page: false,
+            bug_count: None,
             palette: Palette::default(),
             toasts: Vec::new(),
             seen_status: None,
@@ -856,8 +859,25 @@ impl App {
         self.focus = Focus::Term;
     }
 
+    /// The number of saved bug reports, re-read only when a new one was saved.
+    fn bug_report_count(&mut self) -> usize {
+        let saved = self.engine.app.last_capture.clone();
+        if self
+            .bug_count
+            .as_ref()
+            .is_none_or(|(_, seen)| *seen != saved)
+        {
+            let dir = vett_tui::capture::captures_dir_or_default(&self.engine.app);
+            let n = vett_client::trace::list_captures(&dir).len();
+            self.bug_count = Some((n, saved));
+        }
+        self.bug_count.as_ref().map_or(0, |(n, _)| *n)
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
         let mut open_palette = false;
+        let mut open_bugs = false;
+        let bugs = self.bug_report_count();
         let mut edit_tab = false;
         let totals = self
             .engine
@@ -911,6 +931,8 @@ impl App {
                 if chip.clicked() {
                     open_palette = true;
                 }
+                ui.add_space(6.0);
+                open_bugs = bug_reports_button(ui, bugs);
                 if views::native(self.engine.app.view) {
                     ui.add_space(6.0);
                     let label = if self.classic {
@@ -936,6 +958,9 @@ impl App {
                 KeyCode::Char('E'),
                 KeyModifiers::NONE,
             )));
+        }
+        if open_bugs {
+            self.run(Action::BugReports);
         }
         if open_palette {
             self.palette = Palette {
@@ -1425,4 +1450,19 @@ fn rail_frame(t: f32) -> egui::Frame {
             spread: 0,
             color: Color32::from_black_alpha(f32_alpha(70.0 + 60.0 * t)),
         })
+}
+
+/// The header's "Bug reports (N)" button; true when clicked.
+fn bug_reports_button(ui: &mut egui::Ui, count: usize) -> bool {
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("Bug reports ({count})"))
+                .color(theme::TEXT3)
+                .small(),
+        )
+        .fill(theme::BG2)
+        .stroke(Stroke::new(1.0, theme::LINE)),
+    )
+    .on_hover_text("Browse saved bug reports (Z) · ! captures a new one")
+    .clicked()
 }

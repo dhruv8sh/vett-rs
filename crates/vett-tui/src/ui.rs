@@ -38,6 +38,7 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("X", "delete custom tab (active or pick)"),
     ("W", "workflows (copy, paste, export, import, switch)"),
     ("!", "capture bug bundle (UI trace + network + snapshot)"),
+    ("Z", "browse saved bug reports (copy, open, repro steps)"),
     ("?", "this help"),
     ("q, ctrl-c", "quit"),
 ];
@@ -192,7 +193,12 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
     } else {
         Span::from("  [F] focus").dim()
     };
-    right.extend([conn, focus_hint, Span::from("  ? help ").dim()]);
+    right.extend([
+        conn,
+        focus_hint,
+        Span::from("  Z bugs").dim(),
+        Span::from("  ? help ").dim(),
+    ]);
     let right_w: usize = right.iter().map(Span::width).sum();
     let room = usize::from(width).saturating_sub(right_w + 1);
     let left = match &app.status {
@@ -208,7 +214,14 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
             Connection::Disconnected { reason } => {
                 Span::from(reason.chars().take(room).collect::<String>()).dim()
             }
-            _ => Span::from(""),
+            _ => app.last_capture.as_ref().map_or_else(
+                || Span::from(""),
+                |p| {
+                    let full = format!("bug report: {}", p.display());
+                    let skip = full.chars().count().saturating_sub(room);
+                    Span::from(full.chars().skip(skip).collect::<String>()).dim()
+                },
+            ),
         },
     };
     let pad = usize::from(width).saturating_sub(left.width() + right_w);

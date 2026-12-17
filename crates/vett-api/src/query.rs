@@ -679,6 +679,89 @@ fn closed_values(base: crate::flow::TabBaseView, key: &str) -> Option<&'static [
     })
 }
 
+/// A redacted skeleton of a query: known qualifier keys, operators (`AND`/`OR`/`NOT`, `-`,
+/// parentheses) and closed values (`is:conflicting`, `review:changes_requested`, sort fields)
+/// stay verbatim; free text and open values become `<text>`.
+///
+/// `author:alice fix login` becomes `author:<text> <text>`. Without a `base` view no key is
+/// known, so only operators survive.
+#[must_use]
+pub fn query_shape(text: &str, base: Option<crate::flow::TabBaseView>) -> String {
+    let keys = base.and_then(known_keys);
+    let mut out: Vec<String> = Vec::new();
+    for (token, was_quoted) in tokens_quoted(text) {
+        let shaped = token_shape(&token, was_quoted, base, keys);
+        // Adjacent free words are one run of text.
+        if shaped == "<text>" && out.last().is_some_and(|l| l == "<text>") {
+            continue;
+        }
+        out.push(shaped);
+    }
+    out.join(" ")
+}
+
+fn token_shape(
+    token: &str,
+    was_quoted: bool,
+    base: Option<crate::flow::TabBaseView>,
+    keys: Option<&[&str]>,
+) -> String {
+    let open = token.len() - token.trim_start_matches('(').len();
+    let core_end = token.trim_end_matches(')');
+    let close = token.len() - core_end.len();
+    if open + close >= token.len() {
+        return token.to_string();
+    }
+    let core = &token[open..token.len() - close];
+    let (lead, trail) = ("(".repeat(open), ")".repeat(close));
+    let shaped = if !was_quoted && matches!(core, "AND" | "OR" | "NOT" | "||" | "&&" | "-" | "!") {
+        core.to_string()
+    } else {
+        qualifier_shape(core, base, keys)
+    };
+    format!("{lead}{shaped}{trail}")
+}
+
+fn qualifier_shape(
+    core: &str,
+    base: Option<crate::flow::TabBaseView>,
+    keys: Option<&[&str]>,
+) -> String {
+    let (neg, body) = match core.strip_prefix('-') {
+        Some(rest) if rest.contains(':') => ("-", rest),
+        _ => ("", core),
+    };
+    let Some((key, value)) = body.split_once(':') else {
+        return "<text>".to_string();
+    };
+    let key = key.to_ascii_lowercase();
+    let known =
+        keys.is_some_and(|k| k.contains(&key.as_str()) || GENERIC_KEYS.contains(&key.as_str()));
+    if !known || value.is_empty() {
+        return "<text>".to_string();
+    }
+    let v = value.to_ascii_lowercase();
+    let keep = if key == "sort" {
+        let field = match v.rsplit_once('-') {
+            Some((f, "asc" | "desc")) => f,
+            _ => v.as_str(),
+        };
+        keys.is_some_and(|k| k.contains(&field))
+    } else if key == "no" {
+        keys.is_some_and(|k| k.contains(&v.as_str()))
+    } else if parse_cmp_prefix(&v) {
+        parse_cmp(&v).is_some_and(|(_, rhs)| matches!(rhs, CmpRhs::Num(_)))
+    } else {
+        base.and_then(|b| closed_values(b, &key))
+            .is_some_and(|allowed| allowed.contains(&v.as_str()))
+    };
+    if keep {
+        format!("{neg}{key}:{v}")
+    } else {
+        format!("{neg}{key}:<text>")
+    }
+}
+
 fn unknown_value(key: &str, value: &str, allowed: &[&str]) -> String {
     let best = allowed.iter().map(|v| (distance(value, v), *v)).min();
     let hint = match best {
@@ -1047,5 +1130,29 @@ mod tests {
             e.contains("rule `conflicts`") && e.contains("`status`"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn shape_keeps_closed_values_and_redacts_free_text() {
+        use crate::flow::TabBaseView::Prs;
+        let q = "is:conflicting OR review:changes_requested AND sort:updated";
+        assert_eq!(query_shape(q, Some(Prs)), q);
+        assert_eq!(
+            query_shape("label:alice fix login", Some(Prs)),
+            "label:<text> <text>"
+        );
+        assert_eq!(
+            query_shape(
+                "-is:draft (label:secret OR NOT has:threads) threads:>2",
+                Some(Prs)
+            ),
+            "-is:draft (label:<text> OR NOT has:threads) threads:>2"
+        );
+        assert_eq!(
+            query_shape("is:nonsense \"quoted OR\"", Some(Prs)),
+            "is:<text> <text>"
+        );
+        assert_eq!(query_shape("is:draft", None), "<text>");
+        assert_eq!(query_shape("", Some(Prs)), "");
     }
 }

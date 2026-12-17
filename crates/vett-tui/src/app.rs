@@ -569,6 +569,8 @@ pub struct App {
     pub settings: settings::SettingsState,
     pub modal: Option<Modal>,
     pub status: Option<StatusMessage>,
+    /// Where the newest bug report of this session was saved (shown in the status line).
+    pub last_capture: Option<PathBuf>,
     pub connection: Connection,
     /// Daemon events seen, newest first (at most [`EVENT_HISTORY`]).
     pub events: VecDeque<EventDto>,
@@ -648,6 +650,7 @@ impl App {
             settings: settings::SettingsState::default(),
             modal: None,
             status: None,
+            last_capture: None,
             connection: Connection::Connecting,
             events: VecDeque::new(),
             refresh: Refresh::default(),
@@ -1186,16 +1189,12 @@ pub fn step(app: &mut App, msg: Msg) -> (Vec<Effect>, bool) {
     );
     let before = app.hovered();
     let before_tab = app.active_tab_label();
-    let text_input = app.modal.is_some()
-        || app.reviews.editor.is_some()
-        || app.settings.editor.is_some()
-        || views::filter_mut(app).is_some_and(|f| f.is_editing());
     let tap = app.trace.clone();
+    let ctx = tap.as_ref().map(|_| crate::capture_input::before(app));
     let traced_msg = tap.as_ref().map(|_| msg.clone());
     let effects = update(app, msg);
-    if let (Some(tap), Some(m)) = (&tap, &traced_msg) {
-        let after_tab = app.active_tab_label();
-        crate::capture::record_step(tap, &before_tab, m, &effects, &after_tab, text_input);
+    if let (Some(tap), Some(m), Some(ctx)) = (&tap, &traced_msg, &ctx) {
+        crate::capture::record_step(tap, app, ctx, &before_tab, m, &effects);
     }
     let redraw = !moved || !effects.is_empty() || app.hovered() != before;
     (effects, redraw)
@@ -1872,6 +1871,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             return effects;
         }
         KeyCode::Char('!') => app.open_capture_modal(),
+        KeyCode::Char('Z') => return crate::captures::open_browser(app),
         KeyCode::Char('T') => app.open_save_tab_modal(),
         KeyCode::Char('E') => app.open_edit_tab_modal(),
         KeyCode::Char('X') => app.confirm_delete_tab(),

@@ -7,11 +7,14 @@
 
 pub mod app;
 pub mod capture;
+pub mod capture_input;
 pub mod captures;
 pub mod effect;
 pub mod fmt;
 pub mod msg;
 pub mod refresh;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod repro;
 pub mod runtime;
 pub mod script;
 pub mod tabs;
@@ -24,7 +27,7 @@ pub mod workflows;
 
 #[cfg(test)]
 mod input_tests;
-#[cfg(test)]
-mod testutil;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod testutil;
 
 pub use runtime::{Embed, Embedded, Options, run};

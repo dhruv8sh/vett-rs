@@ -179,6 +179,109 @@ fn open(ctx: &Ctx, dir: &Path, target: Option<&str>, reveal: bool, dry_run: bool
     Ok(())
 }
 
+/// A bundle path for `repro`: an existing file, `last`, or anything [`resolve`] accepts.
+fn resolve_repro(dir: &Path, target: &str) -> Result<PathBuf, ErrorBody> {
+    let as_path = Path::new(target);
+    if as_path.is_file() {
+        return Ok(as_path.to_path_buf());
+    }
+    resolve(dir, (target != "last").then_some(target))
+}
+
+fn step_lines(steps: &[vett_api::trace::steps::ReproStep]) -> Vec<String> {
+    use vett_api::trace::steps::ReproStep as S;
+    steps
+        .iter()
+        .map(|s| match s {
+            S::OpenTab { id, .. } => format!("open tab {id}"),
+            S::Key(k) => format!("press {k}"),
+            S::Text { field, shape } => format!("type into {field}: {shape}"),
+            S::Unreplayable(w) => format!("({w})"),
+        })
+        .collect()
+}
+
+fn repro(ctx: &Ctx, dir: &Path, target: &str, expect: Option<&str>, minimize: bool) -> CmdResult {
+    use vett_tui::repro::{load_bundle, minimize as shrink, plan_from_bundle, replay, to_script};
+    let path = resolve_repro(dir, target)?;
+    let bundle = load_bundle(&path).map_err(|e| ErrorBody::new(ErrorCode::Invalid, e))?;
+    let plan = plan_from_bundle(&bundle);
+    let verdict = replay(&plan.tabs, &plan.steps, expect);
+    let minimal = match (&verdict, minimize) {
+        (Some(v), true) => Some(shrink(&plan.tabs, &plan.steps, expect, &v.oracle)),
+        _ => None,
+    };
+    let shown = minimal.as_deref().unwrap_or(&plan.steps);
+    let script = to_script(shown, expect);
+    if ctx.json {
+        output::print_json(&json!({
+            "path": path,
+            "reported_steps": bundle.steps,
+            "replayed_steps": step_lines(&plan.steps),
+            "skipped": plan.skipped,
+            "oracle": verdict.as_ref().map(|v| json!({
+                "name": v.oracle.name(), "detail": v.detail, "at_step": v.at_step,
+            })),
+            "minimal_steps": minimal.as_ref().map(|m| step_lines(m)),
+            "script": script,
+        }));
+        return Ok(());
+    }
+    out!("bundle: {}", path.display());
+    if !bundle.steps.is_empty() {
+        out!("steps recorded in the bundle:");
+        for (i, s) in bundle.steps.iter().enumerate() {
+            out!("  {}. {s}", i + 1);
+        }
+    }
+    out!(
+        "replaying {} step(s) on synthetic fixture data (no real PR/worktree data is in a bundle)",
+        plan.steps.len()
+    );
+    // Collapse runs of the same reason (an old bundle has one per keystroke).
+    let mut i = 0;
+    while i < plan.skipped.len() {
+        let s = &plan.skipped[i];
+        let n = plan.skipped[i..].iter().take_while(|x| *x == s).count();
+        if n > 1 {
+            out!("  skipped (cannot replay): {s} x{n}");
+        } else {
+            out!("  skipped (cannot replay): {s}");
+        }
+        i += n;
+    }
+    match &verdict {
+        None => {
+            out!("no oracle fired (panic, script error, invariants, --expect).");
+            out!(
+                "This only means the replay did not fail on fixture data; it does not prove the bug is gone."
+            );
+            if minimize {
+                out!("nothing to minimize.");
+            }
+        }
+        Some(v) => {
+            out!("oracle fired: {} - {}", v.oracle.name(), v.detail);
+            if let Some(m) = &minimal {
+                out!(
+                    "minimal failing steps ({} of {}):",
+                    m.len(),
+                    plan.steps.len()
+                );
+                for (i, s) in step_lines(m).iter().enumerate() {
+                    out!("  {}. {s}", i + 1);
+                }
+            }
+            out!("script:");
+            out!(
+                "{}",
+                serde_json::to_string_pretty(&script).unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn run(ctx: &Ctx, command: CaptureCommand) -> CmdResult {
     let dir = ctx.paths.captures_dir();
     match command {
@@ -192,6 +295,11 @@ pub fn run(ctx: &Ctx, command: CaptureCommand) -> CmdResult {
             reveal,
             dry_run,
         } => open(ctx, &dir, target.as_deref(), reveal, dry_run),
+        CaptureCommand::Repro {
+            target,
+            expect,
+            minimize,
+        } => repro(ctx, &dir, &target, expect.as_deref(), minimize),
         CaptureCommand::Dir => {
             if ctx.json {
                 output::print_json(&json!({ "path": dir }));

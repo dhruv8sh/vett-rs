@@ -146,6 +146,39 @@ impl TraceTap {
         seq
     }
 
+    /// Replaces the newest event's kind with `kind` when `matches` accepts the current one
+    /// (coalescing keystrokes into one text event); otherwise records `kind` as new.
+    pub fn record_or_update_last(
+        &self,
+        source: TraceSource,
+        kind: TraceKind,
+        matches: impl Fn(&TraceKind) -> bool,
+    ) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(last) = inner.events.back_mut()
+                && matches(&last.kind)
+            {
+                last.kind = kind;
+                return;
+            }
+        }
+        self.record(source, kind);
+    }
+
+    /// The newest event's kind.
+    #[must_use]
+    pub fn last_kind(&self) -> Option<TraceKind> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.events.back().map(|e| e.kind.clone())
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> Vec<TraceEvent> {
         let inner = self
@@ -192,6 +225,8 @@ impl TraceTap {
         screenshot_path: Option<String>,
         state_summary: Value,
     ) -> CaptureBundle {
+        let events = self.snapshot();
+        let steps = vett_api::trace::steps::derive_steps(&events);
         CaptureBundle {
             version: CAPTURE_VERSION,
             created_at_ms: now_ms(),
@@ -201,7 +236,8 @@ impl TraceTap {
             active_view,
             query,
             focused_projects,
-            events: self.snapshot(),
+            events,
+            steps,
             screen_text,
             screenshot_path,
             state_summary,
@@ -282,6 +318,8 @@ pub struct LoadedCapture {
     pub json: String,
     /// Count of events per `kind`.
     pub event_counts: std::collections::BTreeMap<String, usize>,
+    /// The bundle's reproduction steps (empty for bundles saved before they existed).
+    pub steps: Vec<String>,
 }
 
 /// Local `YYYY-MM-DD HH:MM:SS` of `ms` since the epoch (`?` when out of range).
@@ -381,10 +419,12 @@ pub fn load_capture(path: &Path) -> Result<LoadedCapture, String> {
         *event_counts.entry(kind.to_string()).or_default() += 1;
     }
     let json = String::from_utf8_lossy(&bytes).into_owned();
+    let steps = serde_json::from_value(value["steps"].clone()).unwrap_or_default();
     Ok(LoadedCapture {
         summary,
         json,
         event_counts,
+        steps,
     })
 }
 
@@ -406,6 +446,26 @@ pub fn delete_capture(path: &Path) -> std::io::Result<()> {
 /// Most JSON bytes a model prompt carries.
 pub const MODEL_PROMPT_MAX_JSON: usize = 200 * 1024;
 
+/// "\nSteps to reproduce:\n1. ..." from the bundle's `steps` (empty when it has none).
+fn steps_block(json: &str) -> String {
+    let steps: Vec<String> = serde_json::from_str::<Value>(json)
+        .ok()
+        .and_then(|v| serde_json::from_value(v["steps"].clone()).ok())
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {s}", i + 1))
+        .collect();
+    format!(
+        "\nSteps to reproduce (derived from the trace; try `vett capture repro` to minimize):\n{}\n",
+        list.join("\n")
+    )
+}
+
 /// A ready-to-paste prompt for a model: note, path and the bundle's JSON (cut at
 /// [`MODEL_PROMPT_MAX_JSON`] with a marker).
 #[must_use]
@@ -420,8 +480,9 @@ pub fn model_prompt(note: Option<&str>, path: &Path, json: &str) -> String {
         body = &body[..end];
         marker = "\n... [truncated: open the path above for the full bundle]";
     }
+    let steps = steps_block(json);
     format!(
-        "Here is a vett bug report captured with `!`. Note: {}. Path: {}. Contents:\n```json\n{body}{marker}\n```",
+        "Here is a vett bug report captured with `!`. Note: {}. Path: {}.{steps} Contents:\n```json\n{body}{marker}\n```",
         note.filter(|n| !n.is_empty()).unwrap_or("(none)"),
         path.display()
     )
@@ -602,6 +663,11 @@ mod tests {
         assert_eq!(loaded.summary.note.as_deref(), Some("boom"));
         let prompt = model_prompt(Some("boom"), &p, &loaded.json);
         assert!(prompt.starts_with("Here is a vett bug report captured with `!`. Note: boom."));
+        let with_steps = model_prompt(None, &p, r#"{"steps":["Open tab x","Press Enter"]}"#);
+        assert!(with_steps.contains("1. Open tab x\n2. Press Enter"));
+        assert!(
+            with_steps.find("Steps to reproduce").unwrap() < with_steps.find("```json").unwrap()
+        );
         assert!(prompt.contains(&p.display().to_string()));
         let big = "x".repeat(MODEL_PROMPT_MAX_JSON + 10);
         assert!(model_prompt(None, &p, &big).contains("[truncated"));

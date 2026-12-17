@@ -22,6 +22,8 @@ use crate::widgets::{ConfirmDialog, Filter, ListSelection};
 
 pub use draw::draw;
 
+/// Steps the saved dialog lists.
+const DIALOG_STEPS: usize = 6;
 /// Lines a page key scrolls the preview by.
 const PAGE: usize = 10;
 /// Most preview bytes kept in memory (the file and the copy keys use the whole bundle).
@@ -123,7 +125,7 @@ pub fn nav(app: &mut App, nav: crate::widgets::Nav) {
 
 fn preview_lines(app: &App) -> usize {
     match &app.settings.captures.preview {
-        Some(Ok(l)) => l.json.lines().count() + draw::SUMMARY_LINES,
+        Some(Ok(l)) => l.json.lines().count() + draw::summary_lines(l).len(),
         _ => 0,
     }
 }
@@ -191,13 +193,17 @@ pub fn on_settings_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
 fn open_selected(app: &mut App) {
     match selected(app).cloned() {
         Some(s) => {
-            app.modal = Some(Modal::CaptureSaved(SavedDialog::new(
-                "Bug report",
-                &s.path,
-                s.note.as_deref(),
-                s.events,
-                s.size_bytes,
-            )));
+            let steps = load_capture(&s.path).map(|l| l.steps).unwrap_or_default();
+            app.modal = Some(Modal::CaptureSaved(
+                SavedDialog::new(
+                    "Bug report",
+                    &s.path,
+                    s.note.as_deref(),
+                    s.events,
+                    s.size_bytes,
+                )
+                .with_steps(&steps),
+            ));
         }
         None => app.info("no bug report selected"),
     }
@@ -252,6 +258,7 @@ pub fn open_browser(app: &mut App) -> Vec<Effect> {
 
 /// A bundle was just saved at `path`: copy the path, open the dialog.
 pub fn on_saved(app: &mut App, path: &Path) -> Vec<Effect> {
+    app.last_capture = Some(path.to_path_buf());
     let loaded = load_capture(path).ok();
     let (note, events, size) = loaded.as_ref().map_or((None, 0, 0), |l| {
         (
@@ -260,13 +267,10 @@ pub fn on_saved(app: &mut App, path: &Path) -> Vec<Effect> {
             l.summary.size_bytes,
         )
     });
-    app.modal = Some(Modal::CaptureSaved(SavedDialog::new(
-        "Bug report saved",
-        path,
-        note,
-        events,
-        size,
-    )));
+    app.modal = Some(Modal::CaptureSaved(
+        SavedDialog::new("Bug report saved", path, note, events, size)
+            .with_steps(loaded.as_ref().map_or(&[], |l| l.steps.as_slice())),
+    ));
     if is_section(app) {
         refresh(app);
     }
@@ -314,6 +318,35 @@ impl SavedDialog {
             info,
             dialog,
         }
+    }
+
+    /// Adds the first reproduction `steps` under the event count.
+    #[must_use]
+    pub fn with_steps(mut self, steps: &[String]) -> Self {
+        if steps.is_empty() {
+            return self;
+        }
+        let mut extra = vec![format!("Steps to reproduce ({}):", steps.len())];
+        extra.extend(
+            steps
+                .iter()
+                .take(DIALOG_STEPS)
+                .enumerate()
+                .map(|(i, s)| format!("  {}. {s}", i + 1)),
+        );
+        if steps.len() > DIALOG_STEPS {
+            extra.push(format!(
+                "  … {} more (browse: Z)",
+                steps.len() - DIALOG_STEPS
+            ));
+        }
+        // After the note and event lines (index 5 is the blank line before the key hints).
+        let at = 5.min(self.dialog.lines.len());
+        for (i, l) in extra.iter().enumerate() {
+            self.dialog.lines.insert(at + i, l.clone());
+        }
+        self.info.extend(extra);
+        self
     }
 
     /// Asks whether to delete the bundle.

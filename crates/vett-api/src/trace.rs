@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const CAPTURE_VERSION: u32 = 1;
+pub mod steps;
+
+/// Bundle format version. 2 added `action`/`text` events, `steps` and per-tab state; version 1
+/// bundles (plain `input` events) still load everywhere.
+pub const CAPTURE_VERSION: u32 = 2;
 
 /// Which subsystem emitted a [`TraceEvent`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +44,21 @@ pub enum TraceKind {
         surface: String,
         input: String,
     },
+    /// A key that ran an action: the resolved action name and where it ran.
+    Action {
+        key: String,
+        action: String,
+        view: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
+    /// Consecutive keystrokes into one named field. `shape` is a redacted query skeleton
+    /// (closed values kept, free text `<text>`); never the typed text.
+    Text {
+        field: String,
+        len: usize,
+        shape: String,
+    },
     Msg {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +72,9 @@ pub enum TraceKind {
     Navigation {
         from: String,
         to: String,
+        /// The base view of the tab navigated to (`prs`, `worktrees`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_view: Option<String>,
     },
     ScriptStep {
         index: usize,
@@ -100,6 +122,9 @@ pub struct CaptureBundle {
     pub focused_projects: Vec<String>,
     #[serde(default)]
     pub events: Vec<TraceEvent>,
+    /// Human-readable minimal-ish reproduction steps derived from `events`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
