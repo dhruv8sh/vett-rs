@@ -22,14 +22,17 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # Git identity via env, not `git config --global`: the smoke gate points HOME at a temp
+    # dir, which hides ~/.gitconfig (Linux git then refuses to commit with an empty ident).
+    env:
+      GIT_AUTHOR_NAME: vett-ci
+      GIT_AUTHOR_EMAIL: ci@example.com
+      GIT_COMMITTER_NAME: vett-ci
+      GIT_COMMITTER_EMAIL: ci@example.com
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
-      - name: Configure git identity for integration repos
-        run: |
-          git config --global user.name "vett-ci"
-          git config --global user.email "ci@example.com"
       - name: Build vett binary
         run: cargo build -p vett-rs --locked --bin vett
       - name: Live binary script & trace smoke gate
