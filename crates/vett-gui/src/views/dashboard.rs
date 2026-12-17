@@ -2,6 +2,9 @@
 
 use eframe::egui::{self, RichText, Ui};
 use vett_tui::views::dashboard::sorted_projects;
+use vett_tui::views::dashboard_cards::{
+    ReportCard, TabCard, report_cards, report_total, tab_cards,
+};
 
 use crate::engine::Engine;
 use crate::theme;
@@ -23,6 +26,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         .show(ui, |ui| {
             stats(ui, eng);
             ui.add_space(10.0);
+            cards(ui, eng);
             ui.columns(2, |cols| {
                 reviews(&mut cols[0], eng);
                 cols[0].add_space(10.0);
@@ -276,4 +280,109 @@ fn events(ui: &mut Ui, eng: &Engine) {
             }
         },
     );
+}
+
+/// Custom-tab cards (hidden without custom tabs) beside the newest bug reports.
+fn cards(ui: &mut Ui, eng: &mut Engine) {
+    let tabs = tab_cards(&eng.app);
+    let reports = report_cards(&eng.app);
+    let total = report_total(&eng.app);
+    let (mut open_tab, mut open_report, mut all) = (None, None, false);
+    let mut bug_card = |ui: &mut Ui| {
+        widgets::titled_card(
+            ui,
+            &format!("Recent bug reports ({total})"),
+            |ui| {
+                all = widgets::button(ui, Kind::Ghost, "All (Z) \u{2192}").clicked();
+            },
+            |ui| {
+                if reports.is_empty() {
+                    widgets::dim(ui, "No bug reports \u{2014} press ! to save one");
+                }
+                for (i, r) in reports.iter().enumerate() {
+                    if report_row(ui, r).clicked() {
+                        open_report = Some(i);
+                    }
+                }
+            },
+        );
+    };
+    if tabs.is_empty() {
+        bug_card(ui);
+    } else {
+        ui.columns(2, |cols| {
+            widgets::titled_card(
+                &mut cols[0],
+                &format!("Custom tabs ({})", tabs.len()),
+                |_| {},
+                |ui| {
+                    for t in &tabs {
+                        if tab_row(ui, t).clicked() {
+                            open_tab = Some(t.id.clone());
+                        }
+                    }
+                },
+            );
+            bug_card(&mut cols[1]);
+        });
+    }
+    ui.add_space(10.0);
+    if let Some(id) = open_tab {
+        eng.app.select_tab_id(&id);
+        eng.dirty = true;
+    }
+    if let Some(i) = open_report {
+        if let Some(r) = reports.get(i) {
+            for e in vett_tui::captures::open_browser_at(&mut eng.app, &r.path) {
+                eng.effect(e);
+            }
+            eng.dirty = true;
+        }
+    } else if all {
+        for e in vett_tui::captures::open_browser(&mut eng.app) {
+            eng.effect(e);
+        }
+        eng.dirty = true;
+    }
+}
+
+/// One clickable custom-tab row: violet dot (as the nav rail), title, base view, shortcut,
+/// match count and per-rule counts.
+fn tab_row(ui: &mut Ui, t: &TabCard) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.label(RichText::new("\u{25CF}").color(theme::VIOLET));
+            ui.label(theme::strong(&t.title).color(theme::VIOLET));
+            widgets::dim(ui, t.base.title());
+            if let Some(k) = t.shortcut {
+                widgets::mono(ui, &format!("[{k}]"));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !t.rule_counts.is_empty() {
+                    let chips: Vec<String> =
+                        t.rule_counts.iter().map(ToString::to_string).collect();
+                    widgets::dim(ui, &chips.join(" / "));
+                }
+                ui.label(theme::strong(
+                    t.count.map_or("\u{2026}".to_string(), |n| n.to_string()),
+                ));
+            });
+        })
+        .response;
+    resp.interact(egui::Sense::click())
+        .on_hover_text(format!("Open {}", t.title))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One clickable bug report row: age, note, tab and step count.
+fn report_row(ui: &mut Ui, r: &ReportCard) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            widgets::dim(ui, &r.age);
+            ui.label(theme::strong(r.note.as_deref().unwrap_or("(no note)")));
+            widgets::dim(ui, &format!("{} \u{b7} {} steps", r.context, r.steps));
+        })
+        .response;
+    resp.interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

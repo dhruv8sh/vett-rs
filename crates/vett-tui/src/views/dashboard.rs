@@ -14,6 +14,7 @@ use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::builds;
+use crate::views::dashboard_cards;
 use crate::views::new_task::NewTaskForm;
 use crate::widgets::{ConfirmDialog, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
@@ -24,11 +25,15 @@ pub const KEYS: &[(&str, &str)] = &[
     ("space", "focus / unfocus the highlighted repo"),
     ("a", "toggle all repos"),
     ("c", "clear focus (show all repos)"),
+    ("] / [", "step through the custom tab and bug report cards"),
+    ("enter", "on a card: open that tab or bug report"),
 ];
 
 #[derive(Debug, Default)]
 pub struct DashboardState {
     pub sel: ListSelection,
+    /// Focused entry among the custom-tab and bug-report cards (`None` = Projects list).
+    pub card: Option<usize>,
 }
 
 pub fn sorted_projects(app: &App) -> Vec<&ProjectDto> {
@@ -64,6 +69,10 @@ pub fn remember(app: &mut App) {
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
+    if app.dashboard.card.is_some() {
+        dashboard_cards::nav(app, nav);
+        return;
+    }
     let len = projects_len(app);
     app.dashboard.sel.nav(nav, len);
 }
@@ -131,6 +140,9 @@ fn inspect_project(app: &mut App) {
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if let Some(fx) = dashboard_cards::on_key(app, key) {
+        return Some(fx);
+    }
     if key.code == KeyCode::Enter {
         inspect_project(app);
         return Some(Vec::new());
@@ -171,13 +183,18 @@ const PER_STATE: usize = 3;
 const REVIEW_GROUPS: &[&str] = &["running", "queued", "drafted", "failed", "posted"];
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    let [summary, top, bottom] = Layout::vertical([
+    let cards_h = dashboard_cards::height(app, area.height);
+    let [summary, cards, top, bottom] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(cards_h),
         Constraint::Fill(1),
         Constraint::Fill(1),
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(summary_line(app)), summary);
+    if cards_h > 0 {
+        dashboard_cards::draw(app, frame, cards);
+    }
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(top);
     draw_builds(app, frame, left);
     draw_reviews(app, frame, right);

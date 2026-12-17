@@ -65,7 +65,9 @@ impl ViewTab {
     pub fn capture(app: &mut App, view: ViewId) -> Self {
         match view {
             ViewId::Dashboard => {
-                let DashboardState { sel } = &mut app.dashboard;
+                let DashboardState { sel, card } = &mut app.dashboard;
+                // The card cursor is not saved per tab: a tab opens on the Projects list.
+                *card = None;
                 Self::Dashboard(take(sel))
             }
             ViewId::Prs => {

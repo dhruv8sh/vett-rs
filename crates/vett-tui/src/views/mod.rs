@@ -11,6 +11,7 @@
 pub mod author;
 pub mod builds;
 pub mod dashboard;
+pub mod dashboard_cards;
 pub mod graph;
 pub mod item_edit;
 pub mod launch;
@@ -317,6 +318,10 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
             fx
         }
         ViewId::Settings => settings::on_show(app),
+        ViewId::Dashboard => {
+            dashboard_cards::on_show(app);
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }

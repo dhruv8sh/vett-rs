@@ -48,13 +48,15 @@ pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 ///   the workflows manager in `vett-tui/src/workflows.rs`.
 ///
 /// Keep it in step when a new view key is added. Free: lowercase `y`/`z`, most uppercase letters
-/// (e.g. `A`, `C`, `H`, `M`, `N`, `O`, `Q`, `U`, `V`, `Y`) and punctuation.
+/// (e.g. `A`, `C`, `H`, `M`, `N`, `O`, `Q`, `U`, `V`, `Y`) and punctuation other than `[`/`]`
+/// (dashboard card focus).
 pub const RESERVED_SHORTCUTS: &[char] = &[
     // Global (app.rs).
     'q', 'r', 'F', '?', 'T', 'E', 'X', 'W', '!', 'Z', '/', 'j', 'k', 'g', 'G', '0', '1', '2', '3',
     '4', '5', '6', '7', '8', '9', // View-local (views/*.rs, workflows.rs).
     'a', 'b', 'c', 'd', 'e', 'f', 'h', 'i', 'l', 'm', 'n', 'o', 'p', 's', 't', 'u', 'v', 'w', 'x',
-    'B', 'D', 'I', 'J', 'K', 'L', 'P', 'R', 'S',
+    'B', 'D', 'I', 'J', 'K', 'L', 'P', 'R', 'S', // Dashboard card focus (views/dashboard.rs).
+    '[', ']',
 ];
 
 const MAX_TITLE_CHARS: usize = 80;

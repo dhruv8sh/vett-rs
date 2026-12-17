@@ -296,6 +296,8 @@ pub struct CaptureSummary {
     pub note: Option<String>,
     pub active_tab: Option<String>,
     pub events: usize,
+    /// Reproduction steps the bundle holds (0 for bundles saved before they existed).
+    pub steps: usize,
     pub size_bytes: u64,
 }
 
@@ -308,6 +310,8 @@ struct CaptureHeader {
     active_tab: Option<String>,
     #[serde(default)]
     events: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    steps: Vec<serde::de::IgnoredAny>,
 }
 
 /// A bundle read in full: its summary, its text and the event kinds it holds.
@@ -364,6 +368,7 @@ fn summarize(path: &Path, bytes: &[u8]) -> Result<CaptureSummary, String> {
         note: h.note,
         active_tab: h.active_tab,
         events: h.events.len(),
+        steps: h.steps.len(),
         size_bytes: bytes.len() as u64,
     })
 }

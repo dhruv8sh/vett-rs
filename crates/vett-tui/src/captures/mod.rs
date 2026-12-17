@@ -34,6 +34,8 @@ const PREVIEW_MAX: usize = 2 * 1024 * 1024;
 pub struct CapturesState {
     /// Bundles, newest first, as of the last [`refresh`].
     pub list: Vec<CaptureSummary>,
+    /// Whether `list` was read at least once (the dashboard loads it lazily).
+    pub loaded: bool,
     /// The bundle `preview` belongs to.
     pub preview_for: Option<PathBuf>,
     pub preview: Option<Result<LoadedCapture, String>>,
@@ -67,6 +69,7 @@ pub fn selected(app: &App) -> Option<&CaptureSummary> {
 pub fn refresh(app: &mut App) {
     let dir = crate::capture::captures_dir_or_default(app);
     app.settings.captures.list = list_captures(&dir);
+    app.settings.captures.loaded = true;
     app.settings.captures.preview_for = None;
     sync_preview(app);
 }
@@ -242,6 +245,25 @@ pub fn ask_delete(app: &mut App, path: &Path) {
     app.modal = Some(Modal::CaptureSaved(SavedDialog::confirm_delete(path)));
 }
 
+/// Reads the directory once, when nothing has yet (the dashboard's bug report card).
+pub fn ensure_loaded(app: &mut App) {
+    if !app.settings.captures.loaded {
+        refresh(app);
+    }
+}
+
+/// Jumps to Settings › Bug reports with the bundle at `path` highlighted.
+pub fn open_browser_at(app: &mut App, path: &Path) -> Vec<Effect> {
+    let fx = open_browser(app);
+    let list = &app.settings.captures.list;
+    if let Some(i) = list.iter().position(|s| s.path == path) {
+        let len = list.len();
+        app.settings.sel.set_cursor(i, len);
+        sync_preview(app);
+    }
+    fx
+}
+
 /// Jumps to Settings › Bug reports.
 pub fn open_browser(app: &mut App) -> Vec<Effect> {
     app.select_builtin_view(ViewId::Settings);
@@ -271,7 +293,7 @@ pub fn on_saved(app: &mut App, path: &Path) -> Vec<Effect> {
         SavedDialog::new("Bug report saved", path, note, events, size)
             .with_steps(loaded.as_ref().map_or(&[], |l| l.steps.as_slice())),
     ));
-    if is_section(app) {
+    if is_section(app) || app.settings.captures.loaded {
         refresh(app);
     }
     vec![Effect::ClipboardCopy {
