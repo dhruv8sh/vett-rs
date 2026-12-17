@@ -243,7 +243,30 @@ impl TabSpec {
         None
     }
 
+    /// [`Self::validate_structure`] plus [`Self::validate_queries`]: what every save and
+    /// import must pass.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        self.validate_queries()
+    }
+
+    /// Checks the tab's and its rules' queries with [`crate::query::validate_query`]
+    /// (syntax, qualifier keys and closed values for the base view).
+    pub fn validate_queries(&self) -> Result<(), String> {
+        let id = &self.id;
+        crate::query::validate_query(&self.query, self.base_view)
+            .map_err(|e| format!("tab '{id}' query: {e}"))?;
+        for rule in &self.rules {
+            crate::query::validate_query(&rule.query, self.base_view)
+                .map_err(|e| format!("tab '{id}' rule `{}`: {e}", rule.name))?;
+        }
+        Ok(())
+    }
+
+    /// Ids, titles, lengths and shortcuts: what a file must pass to be loaded at all. Query
+    /// problems are deliberately not here, so a typo (or a value a newer daemon added) in one
+    /// query never makes the whole `tabs.json` unloadable.
+    pub fn validate_structure(&self) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() {
             return Err("tab id cannot be empty".into());
@@ -275,8 +298,6 @@ impl TabSpec {
                 "tab '{id}' query is longer than {MAX_QUERY_CHARS} characters"
             ));
         }
-        crate::query::validate_query(&self.query, self.base_view)
-            .map_err(|e| format!("tab '{id}' query: {e}"))?;
         if self.rules.len() > MAX_RULES {
             return Err(format!("tab '{id}' has more than {MAX_RULES} rules"));
         }
@@ -289,8 +310,6 @@ impl TabSpec {
             {
                 return Err(format!("tab '{id}' rule '{}' is too long", rule.name));
             }
-            crate::query::validate_query(&rule.query, self.base_view)
-                .map_err(|e| format!("tab '{id}' rule `{}`: {e}", rule.name))?;
         }
         if let Some(c) = self.shortcut
             && (RESERVED_SHORTCUTS.contains(&c) || c.is_whitespace() || c.is_control())
@@ -362,12 +381,29 @@ impl TabConfigFile {
         self.tabs.len() != before
     }
 
-    /// Validates all contained custom tabs and checks for duplicate tab ids.
+    /// Validates all contained custom tabs (structure and queries) and checks for duplicate
+    /// tab ids and shortcuts: what every save and import must pass.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        self.tabs.iter().try_for_each(TabSpec::validate_queries)
+    }
+
+    /// Every tab's query problems, one message each (empty when all are fine).
+    #[must_use]
+    pub fn query_problems(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.validate_queries().err())
+            .collect()
+    }
+
+    /// [`TabSpec::validate_structure`] for every tab plus duplicate ids and shortcuts: what a
+    /// file must pass to be loaded. See [`Self::query_problems`] for the rest.
+    pub fn validate_structure(&self) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         let mut shortcuts = std::collections::HashMap::new();
         for tab in &self.tabs {
-            tab.validate()?;
+            tab.validate_structure()?;
             if !seen.insert(tab.id.as_str()) {
                 return Err(format!("duplicate tab id '{}'", tab.id));
             }

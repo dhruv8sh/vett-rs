@@ -686,3 +686,27 @@ fn tab_match_count_applies_the_tab_project_scope() {
     let other = count_spec("", Vec::new(), vec!["someone/else".into()]);
     assert_eq!(tab_match_count(&app, &other), Some(0));
 }
+
+/// Every filter preset offered by the save-tab form must pass the same validation a save
+/// runs; a preset with a value the rows never carry would match nothing and refuse to save.
+#[test]
+fn every_query_preset_passes_validation() {
+    for view in [
+        ViewId::Prs,
+        ViewId::Worktrees,
+        ViewId::Tasks,
+        ViewId::Builds,
+        ViewId::Reviews,
+    ] {
+        let presets = query_presets(view);
+        assert!(!presets.is_empty(), "{view:?}");
+        for p in presets {
+            assert_eq!(
+                vett_api::query::validate_query(&p.key, from_view(view)),
+                Ok(()),
+                "{view:?} preset `{}`",
+                p.key
+            );
+        }
+    }
+}

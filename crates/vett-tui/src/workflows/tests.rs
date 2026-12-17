@@ -365,7 +365,7 @@ fn paste_save_and_export_refuse_to_overwrite_silently() {
 fn switching_away_from_unsaved_tabs_asks_first() {
     let (_dir, mut app) = manager();
     app.active_workflow = None;
-    app.tab_config = cfg("scratch", TabBaseView::Tasks, "is:open");
+    app.tab_config = cfg("scratch", TabBaseView::Tasks, "is:in_progress");
     step(&mut app, key('j'));
     step(&mut app, enter());
     assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
@@ -407,7 +407,7 @@ fn blank_name_import_detaches_instead_of_overwriting_the_active_profile() {
     let wf = dir.path().join("workflows");
     let profile = wf.join("triage.json");
     let before = std::fs::read(&profile).unwrap();
-    let payload = workflow_json(&cfg("other", TabBaseView::Builds, "is:red"));
+    let payload = workflow_json(&cfg("other", TabBaseView::Builds, "is:failed"));
     match apply_payload(&mut app, "", &payload, false, false) {
         Ok(Applied::Done(_)) => {}
         Ok(Applied::NeedsConfirm(_)) => panic!("unexpected confirm"),

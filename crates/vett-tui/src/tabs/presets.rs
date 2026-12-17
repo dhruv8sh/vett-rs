@@ -58,7 +58,7 @@ pub fn query_presets(view: ViewId) -> Vec<ChecklistItem> {
             item("is:missing", "Missing directory", "Directory gone on disk"),
         ],
         ViewId::Tasks => vec![
-            item("is:open", "Open tasks", "Tasks in open state"),
+            item("is:planned", "Planned tasks", "Not started yet"),
             item("is:in_progress", "In progress", "Active tasks"),
             item("is:in_review", "In review", "Tasks awaiting PR review"),
             item("is:done", "Done", "Completed tasks"),

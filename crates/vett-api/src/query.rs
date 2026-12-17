@@ -630,6 +630,67 @@ fn known_keys(base: crate::flow::TabBaseView) -> Option<&'static [&'static str]>
     }
 }
 
+const CI_STATES: &[&str] = &["success", "failure", "pending", "neutral"];
+const PR_STATES: &[&str] = &["open", "closed", "merged"];
+/// `vett-core`'s `BuildState::as_str` values.
+const BUILD_STATES: &[&str] = &["queued", "running", "succeeded", "failed", "cancelled"];
+const REVIEW_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const REVIEW_IS: &[&str] = &[
+    "draft",
+    "ready",
+    "reviewed",
+    // `ReviewDto` maps `is:` to its state.
+    "queued",
+    "running",
+    "drafted",
+    "posted",
+    "failed",
+    "cancelled",
+];
+
+/// The closed value set of `key` on `base`'s rows, mirroring the `Row` impls above and the
+/// DTO docs. `None` for free-form keys (labels, repo, title, board status, dates, numbers).
+/// Matching is exact, so a typo in one of these values silently matches nothing: keep in
+/// step when a DTO gains a value.
+fn closed_values(base: crate::flow::TabBaseView, key: &str) -> Option<&'static [&'static str]> {
+    use crate::dto::{PRIORITIES, REVIEW_STATES, TASK_STATUSES};
+    use crate::flow::TabBaseView as B;
+    Some(match (base, key) {
+        (B::Prs, "is") => &["draft", "ready", "open", "conflicting"],
+        (B::Prs, "has") => &["conflicts", "threads", "milestone", "labels"],
+        (B::Prs, "review") => &["approved", "changes_requested", "pending", "none"],
+        (B::Prs, "mergeable") => &["mergeable", "conflicting", "unknown"],
+        (B::Prs | B::Reviews, "ci") => CI_STATES,
+        (B::Worktrees, "is" | "state") => &[
+            "missing", "dirty", "clean", "detached", "active", "idle", "unpushed", "stale",
+        ],
+        (B::Worktrees, "kind") => &["main", "task", "review", "other"],
+        (B::Worktrees, "suggestion") => &["removable", "probably_done"],
+        (B::Worktrees, "pr_state") => PR_STATES,
+        (B::Worktrees, "task_status") | (B::Tasks, "status" | "is") => &TASK_STATUSES,
+        (B::Tasks, "priority") => &PRIORITIES,
+        (B::Tasks, "has") => &["pr", "issue"],
+        (B::Builds, "state" | "is") => BUILD_STATES,
+        (B::Reviews, "is") => REVIEW_IS,
+        (B::Reviews, "state" | "agent") => REVIEW_STATES,
+        (B::Reviews, "verdict") => &["approve", "request_changes"],
+        (B::Reviews, "effort") => REVIEW_EFFORTS,
+        _ => return None,
+    })
+}
+
+fn unknown_value(key: &str, value: &str, allowed: &[&str]) -> String {
+    let best = allowed.iter().map(|v| (distance(value, v), *v)).min();
+    let hint = match best {
+        Some((d, v)) if d <= 3 => format!(" (did you mean `{key}:{v}`?)"),
+        _ => String::new(),
+    };
+    format!(
+        "unknown value `{value}` for `{key}:`{hint}; expected one of: {}",
+        allowed.join(", ")
+    )
+}
+
 /// Levenshtein distance (small inputs only).
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -712,6 +773,13 @@ pub fn validate_query(text: &str, base: crate::flow::TabBaseView) -> Result<(), 
             }
         } else if key == "no" && !keys.contains(&value.to_ascii_lowercase().as_str()) {
             return Err(unknown_key(&value.to_ascii_lowercase(), keys, base));
+        } else if let Some(allowed) = closed_values(base, &key)
+            && !parse_cmp_prefix(value)
+        {
+            let v = value.to_ascii_lowercase();
+            if !allowed.contains(&v.as_str()) {
+                return Err(unknown_value(&key, &v, allowed));
+            }
         }
     }
     Ok(())
@@ -888,6 +956,47 @@ mod tests {
             ("is:clean -kind:main agents:>=1", B::Worktrees),
             ("", B::Prs),
             ("anything:goes", B::Dashboard),
+        ] {
+            assert_eq!(validate_query(q, b), Ok(()), "{q}");
+        }
+    }
+
+    #[test]
+    fn validate_query_reports_unknown_values_of_closed_keys() {
+        use crate::flow::TabBaseView as B;
+        // The user's typo: the OR branch silently matched nothing before.
+        let e = validate_query("is:conflicting OR review:changes_requeste", B::Prs).unwrap_err();
+        assert!(
+            e.contains("unknown value `changes_requeste` for `review:`"),
+            "{e}"
+        );
+        assert!(
+            e.contains("did you mean `review:changes_requested`?"),
+            "{e}"
+        );
+        assert!(validate_query("is:conflictng", B::Prs).is_err());
+        assert!(validate_query("-ci:sucess", B::Prs).is_err());
+        assert!(validate_query("is:dirtyy", B::Worktrees).is_err());
+        assert!(validate_query("status:in-progress", B::Tasks).is_err());
+        assert!(validate_query("state:passed", B::Builds).is_err());
+        assert!(validate_query("verdict:approved", B::Reviews).is_err());
+        // Closed values are case-insensitive, like matching; free-form keys stay free.
+        for (q, b) in [
+            (
+                "review:Changes_Requested -ci:failure mergeable:conflicting",
+                B::Prs,
+            ),
+            ("label:anything status:\"In Review\" repo:x", B::Prs),
+            (
+                "is:stale kind:task pr_state:merged task_status:in_progress",
+                B::Worktrees,
+            ),
+            ("status:in_progress priority:urgent has:pr", B::Tasks),
+            ("state:succeeded", B::Builds),
+            (
+                "is:reviewed state:drafted verdict:request_changes effort:xhigh",
+                B::Reviews,
+            ),
         ] {
             assert_eq!(validate_query(q, b), Ok(()), "{q}");
         }

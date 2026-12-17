@@ -21,13 +21,15 @@ use crate::{Client, ClientError};
 
 /// Loads `tabs.json` if it exists; returns an empty [`TabConfigFile`] when missing.
 ///
-/// A file that parses but fails [`TabConfigFile::validate`] is an error naming the path.
+/// A file that parses but fails [`TabConfigFile::validate_structure`] is an error naming
+/// the path. Query problems do not block loading (see [`TabConfigFile::query_problems`]):
+/// the tab still shows, its broken clause just matches nothing, and saving requires a fix.
 pub fn load_tab_config(path: &Path) -> Result<TabConfigFile, String> {
     match fs::read(path) {
         Ok(bytes) => {
             let cfg: TabConfigFile = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-            cfg.validate()
+            cfg.validate_structure()
                 .map_err(|e| format!("invalid {}: {e}", path.display()))?;
             Ok(cfg)
         }
@@ -113,7 +115,18 @@ pub fn save_tabs_write_through(
 #[must_use]
 pub fn load_tab_config_or_quarantine(path: &Path) -> (TabConfigFile, Option<String>) {
     let err = match load_tab_config(path) {
-        Ok(cfg) => return (cfg, None),
+        Ok(cfg) => {
+            // Loaded, but a query has a mistake: keep the file, say what to fix.
+            let problems = cfg.query_problems();
+            let warning = (!problems.is_empty()).then(|| {
+                format!(
+                    "{}: {} (fix it in Settings › Workflows; until then that clause matches nothing)",
+                    path.display(),
+                    problems.join("; ")
+                )
+            });
+            return (cfg, warning);
+        }
         Err(e) => e,
     };
     if !path.exists() {
@@ -978,6 +991,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&moved[0]).unwrap(), "{ not json");
         assert!(warning.contains("tabs.json"));
         assert!(warning.contains(&moved[0].display().to_string()));
+    }
+
+    #[test]
+    fn a_query_typo_loads_with_a_warning_but_blocks_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = dir.path().join("tabs.json");
+        let text = r#"{"version":1,"tabs":[{"id":"t","title":"T","base_view":"prs",
+            "query":"is:conflicting OR review:changes_requeste"}]}"#;
+        fs::write(&tabs, text).unwrap();
+        let (cfg, warning) = load_tab_config_or_quarantine(&tabs);
+        assert_eq!(cfg.tabs.len(), 1, "the file is kept and loaded");
+        assert!(tabs.exists(), "never quarantined for a query typo");
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("did you mean `review:changes_requested`?"),
+            "{warning}"
+        );
+        let err = save_tabs_write_through(&tabs, &dir.path().join("wf"), &cfg, None).unwrap_err();
+        assert!(err.contains("changes_requeste"), "{err}");
+        assert_eq!(fs::read_to_string(&tabs).unwrap(), text, "unchanged");
     }
 
     #[test]
