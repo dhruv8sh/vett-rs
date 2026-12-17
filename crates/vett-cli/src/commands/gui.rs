@@ -25,7 +25,10 @@ pub async fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
     if args.uninstall {
         return uninstall_gui(ctx.json, &detect_install()).await;
     }
-    if ctx.json && !args.install {
+    if args.install {
+        return ensure_installed(ctx.json, &detect_install()).await;
+    }
+    if ctx.json {
         return Err(ErrorBody::new(
             ErrorCode::Usage,
             "`vett gui` opens a window and has no --json output",
@@ -38,7 +41,7 @@ pub async fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
 
     let program = if let Some(path) = find(&install) {
         path
-    } else if args.install || (should_prompt(ctx.json) && ask_to_install(&install, &build)) {
+    } else if should_prompt(ctx.json) && ask_to_install(&install, &build) {
         install_gui(ctx.json, &install, &build).await?
     } else {
         return Err(
@@ -47,18 +50,33 @@ pub async fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
         );
     };
 
-    if ctx.json && args.install {
-        crate::output::print_json(&serde_json::json!({
-            "installed": program.display().to_string(),
-        }));
-        return Ok(());
-    }
-
-    // Stop any older/mismatched daemon before spawning `vett-gui` so the desktop UI connects
-    // to a matching daemon immediately.
+    // Replace an older daemon before spawning `vett-gui`. The check only stops it, and the GUI
+    // can start one only when `vett` is beside it, so the second request starts the new one.
     crate::version::check(ctx).await;
+    ctx.client.get::<StatusDto>(routes::STATUS).await?;
 
     spawn_gui(&program, &ctx.paths.log_dir()).await
+}
+
+/// `vett gui --install`: needs no daemon, and does nothing if `vett-gui` is already there.
+async fn ensure_installed(json: bool, install: &Install) -> CmdResult {
+    let found = find(install);
+    let already_present = found.is_some();
+    let path = match found {
+        Some(path) => path,
+        None => install_gui(json, install, &BuildInfo::current()).await?,
+    };
+    if json {
+        crate::output::print_json(&serde_json::json!({
+            "installed": path.display().to_string(),
+            "already_present": already_present,
+        }));
+    } else if already_present {
+        out!("vett-gui is already installed ({})", path.display());
+    } else {
+        out!("installed vett-gui ({})", path.display());
+    }
+    Ok(())
 }
 
 pub(crate) fn detect_install() -> Install {
@@ -84,6 +102,13 @@ fn find_with(
     on_path: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if let Some(exe) = current_exe {
+        let beside = exe.with_file_name("vett-gui");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    // `install` has symlinks resolved: a release install puts vett-gui beside the real binary.
+    if let Install::Release { exe } = install {
         let beside = exe.with_file_name("vett-gui");
         if beside.is_file() {
             return Some(beside);
@@ -150,14 +175,12 @@ fn install_hint_with(install: &Install, build: &BuildInfo, has_cargo: bool) -> S
             "run `vett gui --install` or `cargo build -p vett-gui` in {}",
             repo.display()
         ),
-        Install::Release { .. } if build.channel.is_released() && has_cargo => format!(
-            "run `vett gui --install` or `cargo install --locked --git https://github.com/{RELEASE_REPO} --tag v{} vett-gui`",
-            build.version
-        ),
-        Install::Release { .. } if build.channel.is_released() => format!(
-            "prebuilt vett-gui binaries are not published yet; install Rust (https://rustup.rs) and run `cargo install --locked --git https://github.com/{RELEASE_REPO} --tag v{} vett-gui`",
-            build.version
-        ),
+        Install::Release { .. } if build.channel.is_released() && has_cargo => {
+            "run `vett gui --install`".to_string()
+        }
+        Install::Release { .. } if build.channel.is_released() => {
+            "prebuilt vett-gui binaries are not published yet; install Rust (https://rustup.rs) and run `vett gui --install`".to_string()
+        }
         Install::Release { .. } => format!(
             "this is a {} build ({}) with no matching release tag; build from source with `cargo build -p vett-gui` or run `vett update` to switch to a release",
             build.channel.as_str(),
@@ -215,7 +238,7 @@ pub(crate) async fn install_gui(
             exe,
             cargo_root,
         } => install_from_source(json, repo, exe, cargo_root.as_deref(), build).await,
-        Install::Release { exe } => install_from_release(json, exe, build).await,
+        Install::Release { exe } => install_from_release(json, Path::new("cargo"), exe, build).await,
         Install::Package { manager, .. } => Err(ErrorBody::new(
             ErrorCode::Refused,
             format!(
@@ -285,8 +308,12 @@ async fn install_from_source(
     )))
 }
 
+/// Builds `vett-gui` from the release tag into the root `exe` is in (`<root>/bin/vett`), so it
+/// lands beside `vett`, where [`find`] and `--uninstall` look. An `exe` outside a `bin`
+/// directory has no such root: cargo's default one is used.
 async fn install_from_release(
     json: bool,
+    cargo: &Path,
     exe: &Path,
     build: &BuildInfo,
 ) -> Result<PathBuf, ErrorBody> {
@@ -309,13 +336,27 @@ async fn install_from_release(
 
     let tag = format!("v{}", build.version);
     let url = format!("https://github.com/{RELEASE_REPO}");
-    let mut cmd = Command::new("cargo");
+    let root = detect::cargo_root(exe);
+    let mut cmd = Command::new(cargo);
     cmd.args([
         "install", "--locked", "--git", &url, "--tag", &tag, "vett-gui",
     ]);
+    if let Some(root) = root {
+        cmd.arg("--root").arg(root);
+    }
     run_cargo(json, cmd, &format!("installing vett-gui {tag} from git")).await?;
 
-    if let Some(bin) = default_cargo_bin("vett-gui").filter(|p| p.is_file()) {
+    let bin = match root {
+        Some(root) => Some(root.join("bin/vett-gui")),
+        None => default_cargo_bin("vett-gui"),
+    };
+    if let Some(bin) = bin.filter(|p| p.is_file()) {
+        if root.is_none() && which::which("vett-gui").is_err() {
+            eprintln!(
+                "vett: warning: {} is not on PATH; add its directory so `vett gui` finds it",
+                bin.display()
+            );
+        }
         return Ok(bin);
     }
     which::which("vett-gui")
@@ -350,7 +391,10 @@ async fn uninstall_gui(json: bool, install: &Install) -> CmdResult {
         is_system_managed_gui,
         is_cargo_installed_gui,
     );
+    uninstall_target(json, Path::new("cargo"), target).await
+}
 
+async fn uninstall_target(json: bool, cargo: &Path, target: UninstallTarget) -> CmdResult {
     match target {
         UninstallTarget::Missing => {
             if json {
@@ -372,7 +416,7 @@ async fn uninstall_gui(json: bool, install: &Install) -> CmdResult {
         )
         .with_hint(hint)),
         UninstallTarget::Cargo { root, bin } => {
-            let mut cmd = Command::new("cargo");
+            let mut cmd = Command::new(cargo);
             cmd.args(["uninstall", "vett-gui", "--root"]).arg(&root);
             run_cargo(json, cmd, "uninstalling vett-gui").await?;
             if bin.exists() {
@@ -501,27 +545,14 @@ fn unowned_or_missing(
     }
 }
 
+/// Whether a package manager put `path` there: Homebrew, or anything under `/usr` except
+/// `/usr/local`, which is for files installed by hand. Symlinks are followed, as Homebrew on
+/// Intel macOS links `/usr/local/bin` into its Cellar.
 fn is_system_managed_gui(path: &Path) -> bool {
-    if path.starts_with("/usr/")
-        || path.starts_with("/opt/homebrew/")
-        || path.starts_with("/home/linuxbrew/")
-    {
-        return true;
-    }
-    if path.starts_with("/usr")
-        && let Ok(pacman) = which::which("pacman")
-        && StdCommand::new(pacman)
-            .args(["-Qqo"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    {
-        return true;
-    }
-    false
+    let managed = |p: &Path| {
+        detect::is_homebrew(p) || (p.starts_with("/usr") && !p.starts_with("/usr/local"))
+    };
+    managed(path) || fs::canonicalize(path).is_ok_and(|real| managed(&real))
 }
 
 fn is_cargo_installed_gui(bin: &Path) -> bool {
@@ -713,10 +744,9 @@ mod tests {
             hint_no_cargo.contains("not published yet"),
             "{hint_no_cargo}"
         );
-        assert!(
-            hint_no_cargo.contains("cargo install --locked --git"),
-            "{hint_no_cargo}"
-        );
+        assert!(hint_no_cargo.contains("rustup.rs"), "{hint_no_cargo}");
+        // A bare `cargo install` would put vett-gui where `--uninstall` does not own it.
+        assert!(!hint_no_cargo.contains("cargo install"), "{hint_no_cargo}");
         let hint_cargo = install_hint_with(&inst, &rel, true);
         assert!(hint_cargo.contains("vett gui --install"), "{hint_cargo}");
     }
@@ -839,5 +869,115 @@ mod tests {
                 bin: PathBuf::from("/home/me/.cargo/bin/vett-gui"),
             }
         );
+    }
+
+    #[test]
+    fn usr_local_is_not_system_managed_unless_homebrew_links_it() {
+        for managed in [
+            "/usr/bin/vett-gui",
+            "/opt/homebrew/bin/vett-gui",
+            "/home/linuxbrew/.linuxbrew/bin/vett-gui",
+            "/usr/local/Cellar/vett/0.5.0/bin/vett-gui",
+        ] {
+            assert!(is_system_managed_gui(Path::new(managed)), "{managed}");
+        }
+        for unmanaged in ["/usr/local/bin/vett-gui", "/home/me/.local/bin/vett-gui"] {
+            assert!(!is_system_managed_gui(Path::new(unmanaged)), "{unmanaged}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cellar = dir.path().join("Cellar/vett/0.5.0/bin");
+        fs::create_dir_all(&cellar).unwrap();
+        fs::write(cellar.join("vett-gui"), "").unwrap();
+        let link = dir.path().join("vett-gui");
+        std::os::unix::fs::symlink(cellar.join("vett-gui"), &link).unwrap();
+        assert!(is_system_managed_gui(&link));
+
+        // A release unpacked into /usr/local/bin can be uninstalled.
+        let gui = Path::new("/usr/local/bin/vett-gui");
+        let target = resolve_uninstall(
+            &Install::Release {
+                exe: "/usr/local/bin/vett".into(),
+            },
+            None,
+            Some(gui),
+            |p| p == gui,
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert_eq!(target, UninstallTarget::File(gui.to_path_buf()));
+    }
+
+    /// A `cargo` that, like the real one, installs into `--root` (else a directory that is not
+    /// on PATH) and records it in `.crates2.json`.
+    fn stub_cargo(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let cargo = dir.join("cargo");
+        let script = format!(
+            r#"#!/bin/sh
+cmd=$1
+root="{}/default-root"
+while [ $# -gt 0 ]; do
+  [ "$1" = --root ] && root=$2
+  shift
+done
+case $cmd in
+  install)
+    mkdir -p "$root/bin"
+    echo gui > "$root/bin/vett-gui"
+    echo '{{"installs":{{"vett-gui 0.5.0 (git+https://example.invalid)":{{}}}}}}' > "$root/.crates2.json"
+    ;;
+  uninstall)
+    rm "$root/bin/vett-gui" && echo '{{"installs":{{}}}}' > "$root/.crates2.json"
+    ;;
+esac
+"#,
+            dir.display()
+        );
+        fs::write(&cargo, script).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        cargo
+    }
+
+    #[tokio::test]
+    async fn a_release_install_is_found_and_uninstalled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = stub_cargo(dir.path());
+        let root = dir.path().join(".local");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("bin/vett");
+        fs::write(&exe, "").unwrap();
+        let install = Install::Release { exe: exe.clone() };
+        let build = BuildInfo::from_parts("0.5.0", Some("v0.5.0".into()), None, None, false);
+
+        let bin = install_from_release(true, &cargo, &exe, &build)
+            .await
+            .unwrap();
+        assert_eq!(bin, root.join("bin/vett-gui"));
+        // Found with neither PATH nor the unresolved path of the running binary pointing at it.
+        let symlinked = dir.path().join("elsewhere/vett");
+        assert_eq!(
+            find_with(&install, Some(&symlinked), None),
+            Some(bin.clone())
+        );
+
+        let target = resolve_uninstall(
+            &install,
+            Some(&exe),
+            None,
+            Path::is_file,
+            is_system_managed_gui,
+            is_cargo_installed_gui,
+        );
+        assert_eq!(
+            target,
+            UninstallTarget::Cargo {
+                root: root.clone(),
+                bin: bin.clone()
+            }
+        );
+        uninstall_target(true, &cargo, target).await.unwrap();
+        assert!(!bin.exists());
+        assert!(!is_cargo_installed_gui(&bin), "cargo still lists vett-gui");
     }
 }

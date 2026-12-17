@@ -19,6 +19,7 @@ use crate::build_info::{BuildInfo, Channel};
 use crate::cli::DoctorArgs;
 use crate::ctx::Ctx;
 use crate::output;
+use crate::version::{self, StopOutcome, VersionAction, WarnReason};
 
 const TOOL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -55,6 +56,9 @@ pub struct DaemonHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub matches_cli: bool,
+    /// What to do about a mismatch: only a daemon to `Restart` may be stopped.
+    #[serde(skip)]
+    pub action: VersionAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<String>,
 }
@@ -232,10 +236,18 @@ async fn check_daemon(ctx: &Ctx) -> DaemonHealth {
                 ctx.plain_client.daemon_build().as_deref(),
             );
             let matches_cli = status.version == VERSION && same_build;
+            let busy = status.builds_running + status.builds_queued > 0;
+            let action = version::decide(
+                &ctx.plain_client.daemon_version(),
+                VERSION,
+                busy,
+                same_build,
+            );
             DaemonHealth {
                 running: true,
                 version: Some(status.version),
                 matches_cli,
+                action,
                 startup_error,
             }
         }
@@ -243,6 +255,7 @@ async fn check_daemon(ctx: &Ctx) -> DaemonHealth {
             running: false,
             version: None,
             matches_cli: true,
+            action: VersionAction::Nothing,
             startup_error,
         },
     }
@@ -426,8 +439,8 @@ fn collect_runtime_issues(
                 "running daemon ({}) does not match this CLI ({VERSION})",
                 daemon.version.as_deref().unwrap_or("unknown")
             ),
-            fixable: true,
-            hint: Some("run `vett daemon restart` or `vett doctor --fix`".into()),
+            fixable: daemon.action == VersionAction::Restart,
+            hint: Some(mismatch_hint(daemon.action).into()),
         });
     }
 
@@ -449,6 +462,24 @@ fn collect_runtime_issues(
             fixable: false,
             hint: Some("use `vett tui` over SSH/headless sessions".into()),
         });
+    }
+}
+
+fn mismatch_hint(action: VersionAction) -> &'static str {
+    match action {
+        // An older vett must not stop a daemon whose database it cannot read.
+        VersionAction::Warn(WarnReason::Newer) => {
+            "this vett is older than the daemon; upgrade it with `vett update`"
+        }
+        VersionAction::Warn(WarnReason::Unparsable) => {
+            "cannot tell which of the two is newer; use the vett that started the daemon"
+        }
+        VersionAction::Warn(WarnReason::Busy | WarnReason::DifferentBuild) => {
+            "builds are queued or running; run `vett doctor --fix` once they finish"
+        }
+        VersionAction::Restart | VersionAction::Nothing => {
+            "run `vett daemon restart` or `vett doctor --fix`"
+        }
     }
 }
 
@@ -512,25 +543,29 @@ fn collect_tool_issues(
 async fn apply_fixes(ctx: &Ctx, report: &mut DoctorReport, yes: bool, interactive: bool) {
     let install = gui::detect_install();
 
-    if report.daemon.running
-        && !report.daemon.matches_cli
+    if report.daemon.action == VersionAction::Restart
         && confirm_fix("Restart the mismatched daemon now?", yes, interactive)
+        // Another daemon may have started while the prompt was open.
+        && check_daemon(ctx).await.action == VersionAction::Restart
     {
-        if ctx
-            .plain_client
-            .post_empty::<serde_json::Value>(routes::SHUTDOWN_IF_IDLE)
-            .await
-            .is_ok()
-        {
-            crate::commands::daemon::wait_for_exit(&ctx.paths.pid_file(), Duration::from_secs(5))
-                .await;
-            report
+        match version::stop_idle(ctx, &ctx.plain_client).await {
+            StopOutcome::Stopped => report
                 .fixes_applied
-                .push("stopped mismatched daemon (next command starts matching build)".into());
-        } else {
-            report
+                .push("stopped mismatched daemon (next command starts matching build)".into()),
+            StopOutcome::StillRunning => report.fix_errors.push(
+                "asked the daemon to stop, but it is still running; stop it with `vett daemon stop`"
+                    .into(),
+            ),
+            StopOutcome::Busy => report
                 .fix_errors
-                .push("daemon is busy; restart later with `vett daemon restart`".into());
+                .push("daemon is busy; restart later with `vett daemon restart`".into()),
+            StopOutcome::CannotReplace(e) => report.fix_errors.push(format!(
+                "left the daemon running: this vett could not start one: {}",
+                e.message
+            )),
+            StopOutcome::Failed(e) => report
+                .fix_errors
+                .push(format!("cannot stop the daemon: {}", e.message)),
         }
     }
 
@@ -903,6 +938,7 @@ mod tests {
             running: false,
             version: None,
             matches_cli: true,
+            action: VersionAction::Nothing,
             startup_error: None,
         };
         let gui = GuiHealth {
@@ -961,6 +997,7 @@ mod tests {
             running: true,
             version: Some("0.3.9".into()),
             matches_cli: false,
+            action: VersionAction::Restart,
             startup_error: None,
         };
         let gui = GuiHealth {
@@ -1015,6 +1052,7 @@ mod tests {
                 running: false,
                 version: None,
                 matches_cli: true,
+                action: VersionAction::Nothing,
                 startup_error: None,
             },
             gui: GuiHealth {

@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn write_executable(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
@@ -347,98 +347,245 @@ fn gui_uninstall_removes_binary_without_daemon_and_is_idempotent() {
     assert!(stderr.contains("not managed by this vett"), "{stderr}");
 }
 
-#[test]
-fn doctor_fix_stops_mismatched_daemon() {
-    let home = tempfile::Builder::new()
-        .prefix("vett")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let run_dir = home.path().join("run");
-    std::fs::create_dir_all(&run_dir).unwrap();
-    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let sock_path = run_dir.join("vett.sock");
-    let listener = UnixListener::bind(&sock_path).unwrap();
+/// A daemon of another version listening at `<home>/run/vett.sock`. It answers the idle-only
+/// shutdown with `shutdown_status`, and goes away only if that is a success.
+struct FakeDaemon {
+    shutdown_requests: Arc<AtomicUsize>,
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
-    let stopped = Arc::new(AtomicBool::new(false));
-    let stopped_srv = Arc::clone(&stopped);
-    let sock_str = sock_path.display().to_string();
-
-    let server = std::thread::spawn(move || {
+impl FakeDaemon {
+    fn start(home: &Path, version: &str, shutdown_status: u16) -> Self {
+        let run_dir = home.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = run_dir.join("vett.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !stopped_srv.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            let mut stream = match listener.accept() {
-                Ok((s, _)) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+
+        let shutdown_requests = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (requests, stop) = (Arc::clone(&shutdown_requests), Arc::clone(&done));
+        let version = version.to_string();
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
-                }
-                Err(_) => break,
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let is_shutdown =
-                req.starts_with(&format!("POST {} ", vett_api::routes::SHUTDOWN_IF_IDLE));
-            let (body, is_shutdown) = if is_shutdown {
-                stopped_srv.store(true, Ordering::SeqCst);
-                ("{}".to_string(), true)
-            } else {
-                (
-                    serde_json::json!({
-                        "version": "0.3.9",
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_shutdown =
+                    req.starts_with(&format!("POST {} ", vett_api::routes::SHUTDOWN_IF_IDLE));
+                let (status, body) = if is_shutdown {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body = match shutdown_status {
+                        200 => serde_json::json!({}),
+                        409 => {
+                            serde_json::json!({"error": {"code": "conflict", "message": "builds running"}})
+                        }
+                        _ => {
+                            serde_json::json!({"error": {"code": "internal", "message": "disk on fire"}})
+                        }
+                    };
+                    (shutdown_status, body)
+                } else {
+                    let body = serde_json::json!({
+                        "version": version,
                         "pid": 99999,
                         "started_at": "2026-12-15T00:00:00Z",
                         "uptime_secs": 10,
                         "projects": 0,
-                        "socket": sock_str,
-                    })
-                    .to_string(),
-                    false,
-                )
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-vett-version: 0.3.9\r\nx-vett-build: stale000000000000\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            if is_shutdown {
-                let _ = std::fs::remove_file(&sock_path);
-                break;
+                        "socket": sock.display().to_string(),
+                    });
+                    (200, body)
+                };
+                let body = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-vett-version: {version}\r\nx-vett-build: stale000000000000\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // Unreachable before it answers, so the client's next request cannot hit it.
+                let stopping = is_shutdown && status == 200;
+                if stopping {
+                    let _ = std::fs::remove_file(&sock);
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                if stopping {
+                    break;
+                }
             }
+        });
+        Self {
+            shutdown_requests,
+            done,
+            thread: Some(thread),
         }
-    });
+    }
 
-    let bin = home.path().join("bin");
+    fn shutdown_requests(&self) -> usize {
+        self.shutdown_requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Runs `vett --json doctor --fix --yes` against `home`, with only a stub `vett-gui` on PATH.
+fn doctor_fix(home: &Path) -> (std::process::Output, serde_json::Value) {
+    let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let vett_copy = bin.join("vett");
     std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
-
     let out = Command::new(&vett_copy)
         .args(["--json", "doctor", "--fix", "--yes"])
-        .env("VETT_HOME", home.path())
+        .env("VETT_HOME", home)
         .env("VETT_NO_AUTOSTART", "1")
         .env("PATH", &bin)
         .env_remove("VETT_RUNTIME_DIR")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    server.join().unwrap();
+    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    (out, v)
+}
+
+fn temp_home() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn mismatch(report: &serde_json::Value) -> &serde_json::Value {
+    report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "daemon.mismatch")
+        .unwrap_or_else(|| panic!("no daemon.mismatch: {report}"))
+}
+
+#[test]
+fn doctor_fix_stops_an_older_daemon() {
+    let home = temp_home();
+    let daemon = FakeDaemon::start(home.path(), "0.3.9", 200);
+    let (out, v) = doctor_fix(home.path());
 
     assert!(out.status.success(), "{out:?}");
-    assert!(stopped.load(Ordering::SeqCst));
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(daemon.shutdown_requests(), 1);
     assert_eq!(v["daemon"]["running"], false, "{v}");
     assert!(
-        v["fixes_applied"].as_array().unwrap().iter().any(|f| f
+        v["fixes_applied"][0]
             .as_str()
-            .unwrap_or("")
-            .contains("stopped mismatched daemon")),
+            .unwrap()
+            .contains("stopped mismatched daemon"),
         "{v}"
     );
+}
+
+#[test]
+fn doctor_fix_never_stops_a_newer_or_unrecognisable_daemon() {
+    for version in ["999.0.0", "banana"] {
+        let home = temp_home();
+        let daemon = FakeDaemon::start(home.path(), version, 200);
+        let (out, v) = doctor_fix(home.path());
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(daemon.shutdown_requests(), 0, "{version}: {v}");
+        assert_eq!(v["daemon"]["running"], true, "{v}");
+        assert!(v["fixes_applied"].is_null(), "{v}");
+        let issue = mismatch(&v);
+        assert_eq!(issue["fixable"], false, "{v}");
+        let hint = issue["hint"].as_str().unwrap();
+        assert!(
+            !hint.contains("restart") && !hint.contains("--fix"),
+            "{hint}"
+        );
+    }
+}
+
+#[test]
+fn doctor_fix_keeps_the_daemon_when_this_vett_could_not_start_one() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::write(home.path().join("config/config.toml"), "not = [valid").unwrap();
+    let daemon = FakeDaemon::start(home.path(), "0.3.9", 200);
+    let (out, v) = doctor_fix(home.path());
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(daemon.shutdown_requests(), 0, "{v}");
+    assert!(
+        v["fix_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("could not start one"),
+        "{v}"
+    );
+}
+
+#[test]
+fn doctor_fix_says_busy_only_for_a_busy_daemon() {
+    for (status, expected) in [(409, "busy"), (500, "disk on fire")] {
+        let home = temp_home();
+        let _daemon = FakeDaemon::start(home.path(), "0.3.9", status);
+        let (out, v) = doctor_fix(home.path());
+
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let error = v["fix_errors"][0].as_str().unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(error.contains("busy"), status == 409, "{error}");
+    }
+}
+
+/// The GUI can only start a daemon when `vett` is beside it, so one found elsewhere on PATH
+/// needs a running daemon after the mismatched one was stopped.
+#[test]
+fn gui_starts_a_matching_daemon_after_stopping_a_mismatched_one() {
+    let home = temp_home();
+    let bin = home.path().join("bin");
+    let gui_bin = home.path().join("elsewhere");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&gui_bin).unwrap();
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    let seen = home.path().join("seen.json");
+    write_executable(
+        &gui_bin.join("vett-gui"),
+        &format!(
+            "#!/bin/sh\nVETT_NO_AUTOSTART=1 \"{}\" --json status > \"{}\"\n",
+            vett_copy.display(),
+            seen.display()
+        ),
+    );
+
+    let daemon = FakeDaemon::start(home.path(), "0.3.9", 200);
+    let _guard = StopDaemon(vett_copy.clone(), home.path().to_path_buf());
+    let out = Command::new(&vett_copy)
+        .arg("gui")
+        .env("VETT_HOME", home.path())
+        .env("PATH", &gui_bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .env_remove("VETT_NO_AUTOSTART")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(daemon.shutdown_requests(), 1);
+    let status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&seen).unwrap()).expect("no daemon for the GUI");
+    assert_eq!(status["version"], vett_api::VERSION, "{status}");
 }
 
 #[test]
@@ -453,17 +600,9 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
     let vett_release = bin.join("vett");
     std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_release).unwrap();
 
-    // Start an isolated daemon so `vett gui --install` reaches install logic.
-    let start = Command::new(&vett_release)
-        .args(["daemon", "--detach"])
-        .env("VETT_HOME", home.path())
-        .env_remove("VETT_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(start.status.success(), "{start:?}");
-
-    let _guard = StopDaemon(vett_release.clone(), home.path().to_path_buf());
+    // A daemon could not start with this config: installing must not need one.
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::write(home.path().join("config/config.toml"), "not = [valid").unwrap();
 
     // 1. On `main` / `beta` builds, `Install::Release` must refuse to download a release GUI.
     let doc = Command::new(&vett_release)
@@ -544,8 +683,28 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
             .display()
             .to_string()
     );
+    assert_eq!(v["already_present"], false, "{v}");
     let recorded = std::fs::read_to_string(&args_log).unwrap();
     assert_eq!(recorded.trim(), "build --locked -p vett-gui");
+
+    // 3. Installing again does nothing, and says so.
+    std::fs::remove_file(&args_log).unwrap();
+    let again = Command::new(&vett_source)
+        .args(["--json", "gui", "--install"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{again:?}");
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["already_present"], true, "{again}");
+    // Symlinks are resolved in only one of them (`/tmp` on macOS).
+    let real = |v: &serde_json::Value| std::fs::canonicalize(v["installed"].as_str().unwrap());
+    assert_eq!(real(&again).unwrap(), real(&v).unwrap());
+    assert!(!args_log.exists(), "cargo ran for an installed vett-gui");
+    assert!(!home.path().join("run/vett.sock").exists());
 }
 
 #[test]

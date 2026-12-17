@@ -24,8 +24,8 @@ pub enum WarnReason {
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use vett_api::{ErrorCode, StatusDto, VERSION, routes};
-use vett_client::DaemonVersion;
+use vett_api::{ErrorBody, ErrorCode, StatusDto, VERSION, routes};
+use vett_client::{Client, DaemonVersion};
 
 use crate::commands::daemon::{STOP_REQUEST_TIMEOUT, wait_for_exit};
 use crate::ctx::Ctx;
@@ -154,38 +154,56 @@ pub async fn check(ctx: &Ctx) {
     match decide(&seen, VERSION, busy, same_build) {
         VersionAction::Nothing => {}
         VersionAction::Warn(reason) => warn(&theirs, reason),
-        VersionAction::Restart => {
-            // A daemon this build could not replace is left running (#17).
-            if let Err(e) = vett_daemon::preflight(&ctx.paths) {
+        VersionAction::Restart => match stop_idle(ctx, &client).await {
+            StopOutcome::Stopped => eprintln!(
+                "vett: stopped the daemon from {theirs}; the next command starts vett {VERSION}"
+            ),
+            StopOutcome::StillRunning => eprintln!(
+                "vett: asked the daemon from {theirs} to stop, but it is still running; \
+                 stop it with `vett daemon stop`"
+            ),
+            StopOutcome::Busy => warn(&theirs, WarnReason::Busy),
+            StopOutcome::CannotReplace(e) => {
                 let hint = e.hint.map(|h| format!("; {h}")).unwrap_or_default();
                 eprintln!(
                     "vett: left the daemon from {theirs} running: this vett ({VERSION}) could not \
                      start one: {}{hint}",
                     e.message
                 );
-                return;
             }
-            // The daemon re-checks that it is idle: a build may have been submitted since.
-            match client
-                .post_empty::<serde_json::Value>(routes::SHUTDOWN_IF_IDLE)
-                .await
-            {
-                Ok(_) => {
-                    if wait_for_exit(&ctx.paths.pid_file(), EXIT_WAIT).await {
-                        eprintln!(
-                            "vett: stopped the daemon from {theirs}; the next command starts vett {VERSION}"
-                        );
-                    } else {
-                        eprintln!(
-                            "vett: asked the daemon from {theirs} to stop, but it is still running; \
-                             stop it with `vett daemon stop`"
-                        );
-                    }
-                }
-                Err(e) if e.body().code == ErrorCode::Conflict => warn(&theirs, WarnReason::Busy),
-                Err(_) => {}
-            }
-        }
+            StopOutcome::Failed(_) => {}
+        },
+    }
+}
+
+/// What came of asking a daemon to make way for this build.
+pub enum StopOutcome {
+    Stopped,
+    /// It accepted the request but still holds its lock.
+    StillRunning,
+    /// Builds are queued or running.
+    Busy,
+    /// Left running: this build could not start a daemon in its place (#17).
+    CannotReplace(ErrorBody),
+    /// The request itself failed.
+    Failed(ErrorBody),
+}
+
+/// Stops an idle daemon that [`decide`] said to [`VersionAction::Restart`], unless this build
+/// could not start one in its place.
+pub async fn stop_idle(ctx: &Ctx, client: &Client) -> StopOutcome {
+    if let Err(e) = vett_daemon::preflight(&ctx.paths) {
+        return StopOutcome::CannotReplace(e);
+    }
+    // The daemon re-checks that it is idle: a build may have been submitted since.
+    match client
+        .post_empty::<serde_json::Value>(routes::SHUTDOWN_IF_IDLE)
+        .await
+    {
+        Ok(_) if wait_for_exit(&ctx.paths.pid_file(), EXIT_WAIT).await => StopOutcome::Stopped,
+        Ok(_) => StopOutcome::StillRunning,
+        Err(e) if e.body().code == ErrorCode::Conflict => StopOutcome::Busy,
+        Err(e) => StopOutcome::Failed(e.body()),
     }
 }
 

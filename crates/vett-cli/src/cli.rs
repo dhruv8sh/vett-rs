@@ -239,7 +239,7 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct GuiArgs {
-    /// Install `vett-gui` if missing (without prompting)
+    /// Install `vett-gui` if missing, without prompting or opening it
     #[arg(long, conflicts_with = "uninstall")]
     pub install: bool,
     /// Uninstall `vett-gui`
