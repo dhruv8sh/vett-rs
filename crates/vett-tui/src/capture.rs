@@ -293,11 +293,10 @@ mod tests {
         }
         step(&mut app, code(KeyCode::Enter));
         // The bundle must land in the test scratch directory, not the user's real one.
-        let status = app
-            .status
-            .as_ref()
-            .map(|s| s.text.clone())
-            .unwrap_or_default();
+        let status = match &app.modal {
+            Some(crate::app::Modal::CaptureSaved(d)) => d.path.display().to_string(),
+            _ => String::new(),
+        };
         let scratch = crate::testutil::test_captures_dir();
         assert!(
             status.contains(&scratch.display().to_string()),

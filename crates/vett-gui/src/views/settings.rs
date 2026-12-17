@@ -55,6 +55,10 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         show_workflows(ui, eng);
         return;
     }
+    if vett_tui::captures::is_section(&eng.app) {
+        show_bug_reports(ui, eng);
+        return;
+    }
     let Some(loaded) = loaded else {
         widgets::loading(ui, "settings");
         return;
@@ -668,6 +672,152 @@ fn workflow_list(
         match w.tab_count {
             Some(n) => widgets::dim(ui, &format!("{n} custom tab(s)")),
             None => widgets::dim(ui, "fails to load; see the JSON preview"),
+        }
+    }
+}
+
+/// Settings › Bug reports: the saved `!` bundles (list left, details and JSON right) with
+/// copy / open / delete actions. Reads cached state only.
+fn show_bug_reports(ui: &mut Ui, eng: &mut Engine) {
+    use vett_tui::captures::{ask_delete, list_len, perform, selected, sync_preview};
+
+    let cursor = eng.app.settings.sel.selected(list_len(&eng.app));
+    let mut pick: Option<usize> = None;
+    let mut act: Option<char> = None;
+    let mut delete = false;
+    let chosen = selected(&eng.app).map(|s| s.path.clone());
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(320.0, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bug-list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        bug_list(ui, &eng.app.settings.captures.list, cursor, &mut pick);
+                    });
+            },
+        );
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.add_enabled_ui(chosen.is_some(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (c, label) in [
+                        ('c', "Copy path"),
+                        ('y', "Copy JSON"),
+                        ('m', "Copy for model"),
+                        ('o', "Open"),
+                        ('r', "Reveal"),
+                    ] {
+                        if widgets::button(ui, Kind::Normal, label).clicked() {
+                            act = Some(c);
+                        }
+                    }
+                    if widgets::button(ui, Kind::Danger, "Delete").clicked() {
+                        delete = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            bug_preview(ui, eng.app.settings.captures.preview.as_ref());
+        });
+    });
+
+    if let Some(i) = pick {
+        let len = list_len(&eng.app);
+        eng.app.settings.sel.set_cursor(i, len);
+        sync_preview(&mut eng.app);
+        eng.dirty = true;
+    }
+    if let Some(path) = chosen {
+        if let Some(c) = act {
+            for e in perform(&mut eng.app, c, &path) {
+                eng.effect(e);
+            }
+            eng.dirty = true;
+        }
+        if delete {
+            ask_delete(&mut eng.app, &path);
+            eng.dirty = true;
+        }
+    }
+}
+
+fn bug_list(
+    ui: &mut Ui,
+    list: &[vett_client::trace::CaptureSummary],
+    cursor: Option<usize>,
+    pick: &mut Option<usize>,
+) {
+    use vett_client::trace::human_size;
+    if list.is_empty() {
+        widgets::dim(ui, "No bug reports yet. Press ! to capture one.");
+    }
+    for (i, c) in list.iter().enumerate() {
+        if ui
+            .selectable_label(cursor == Some(i), theme::strong(&c.created))
+            .clicked()
+        {
+            *pick = Some(i);
+        }
+        widgets::dim(
+            ui,
+            &format!(
+                "{} · {} · {} events · {}",
+                c.note.as_deref().unwrap_or("(no note)"),
+                c.surface,
+                c.events,
+                human_size(c.size_bytes)
+            ),
+        );
+    }
+}
+
+fn bug_preview(ui: &mut Ui, preview: Option<&Result<vett_client::trace::LoadedCapture, String>>) {
+    match preview {
+        None => widgets::dim(ui, "Select a bug report."),
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(theme::RED));
+        }
+        Some(Ok(l)) => {
+            let s = &l.summary;
+            let mut path = s.path.display().to_string();
+            ui.add(
+                egui::TextEdit::singleline(&mut path)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            let kinds: Vec<String> = l
+                .event_counts
+                .iter()
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect();
+            widgets::dim(
+                ui,
+                &format!(
+                    "{} · note: {} · {} · tab {} · {} events ({})",
+                    s.created,
+                    s.note.as_deref().unwrap_or("-"),
+                    s.surface,
+                    s.active_tab.as_deref().unwrap_or("-"),
+                    s.events,
+                    kinds.join(" ")
+                ),
+            );
+            egui::ScrollArea::both()
+                .id_salt(("bug-json", s.name.clone()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut text: &str = &l.json;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         }
     }
 }

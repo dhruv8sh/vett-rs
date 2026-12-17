@@ -23,7 +23,7 @@ use crate::msg::describe;
 use crate::widgets::{Filter, ListSelection, Nav, PaneId, Picker, SelectableTable, TableRow};
 
 /// Sections, in order: (`section` of [`SettingDto`], title).
-pub const SECTIONS: [(&str, &str); 9] = [
+pub const SECTIONS: [(&str, &str); 10] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
@@ -33,6 +33,7 @@ pub const SECTIONS: [(&str, &str); 9] = [
     ("cost", "Cost"),
     ("ui", "Interface"),
     ("workflows", "Workflows"),
+    ("bugreports", "Bug reports"),
 ];
 
 /// `@` suggestions shown at once in the file list editor.
@@ -54,6 +55,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "  workflows",
         "enter switch/save · n save as · c copy JSON · l link · o edit JSON in $EDITOR · p paste · i import · e export · x delete · v full JSON · J/K PgUp/PgDn scroll",
+    ),
+    (
+        "  bug reports",
+        "enter actions · c copy path · y copy JSON · m copy prompt for a model · o open · r reveal · x delete · v full · J/K PgUp/PgDn scroll",
     ),
     ("/", "filter every setting by name, value or description"),
     (
@@ -147,6 +152,8 @@ pub struct SettingsState {
     pub files: HashMap<String, Vec<String>>,
     /// A fetch of each scope is in flight.
     pub loading: Vec<String>,
+    /// Saved bug bundles (Settings › Bug reports), cached.
+    pub captures: crate::captures::CapturesState,
 }
 
 // ---- reading settings (for the whole TUI) ----
@@ -267,6 +274,7 @@ fn badge(s: &SettingDto) -> &'static str {
 /// The tab opened: fetch what it shows.
 pub fn on_show(app: &mut App) -> Vec<Effect> {
     crate::workflows::sync(app);
+    crate::captures::on_enter(app);
     let project = app.settings.scope.project_id();
     let mut effects = ensure(app, None);
     effects.extend(ensure(app, project.as_deref()));
@@ -302,6 +310,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     {
         return Some(effects);
     }
+    if crate::captures::is_section(app)
+        && app.settings.focus == Pane::Rows
+        && let Some(effects) = crate::captures::on_settings_key(app, key)
+    {
+        return Some(effects);
+    }
     let effects = match key.code {
         KeyCode::Char('h') | KeyCode::Left => {
             app.settings.focus = Pane::Sections;
@@ -333,7 +347,12 @@ pub fn nav(app: &mut App, nav: Nav) {
         if sections.cursor() != app.settings.section {
             app.settings.section = sections.cursor();
             app.settings.sel = ListSelection::default();
+            crate::captures::on_enter(app);
         }
+        return;
+    }
+    if crate::captures::is_section(app) {
+        crate::captures::nav(app, nav);
         return;
     }
     if is_workflows(app) {
@@ -348,6 +367,7 @@ pub fn pane_len(app: &App, pane: PaneId) -> usize {
     match pane {
         PaneId::SettingsSections => SECTIONS.len(),
         _ if is_workflows(app) => crate::workflows::list_len(app),
+        _ if crate::captures::is_section(app) => crate::captures::list_len(app),
         _ => rows(app).len(),
     }
 }
@@ -358,6 +378,7 @@ pub fn select_section(app: &mut App, index: usize) {
     if index < SECTIONS.len() && index != app.settings.section {
         app.settings.section = index;
         app.settings.sel = ListSelection::default();
+        crate::captures::on_enter(app);
     }
 }
 
@@ -400,6 +421,9 @@ pub fn choose_scope(app: &mut App, scope: ScopeRef) -> Vec<Effect> {
 fn edit(app: &mut App) -> Vec<Effect> {
     if is_workflows(app) {
         return crate::workflows::activate(app);
+    }
+    if crate::captures::is_section(app) {
+        return Vec::new();
     }
     let Some(s) = highlighted(app) else {
         app.info("no setting selected");
@@ -491,7 +515,7 @@ pub fn on_files(app: &mut App, root: &str, entries: Vec<String>) {
 }
 
 fn reset(app: &mut App) -> Vec<Effect> {
-    if is_workflows(app) {
+    if is_workflows(app) || crate::captures::is_section(app) {
         return Vec::new();
     }
     let Some(s) = highlighted(app) else {
@@ -755,6 +779,18 @@ pub fn on_projects(app: &mut App, result: Result<Vec<ProjectDto>, ErrorBody>) ->
 
 // ---- drawing ----
 
+/// Draws the Workflows / Bug reports sections (true when it did).
+fn draw_managed(app: &App, frame: &mut Frame, area: Rect) -> bool {
+    if is_workflows(app) {
+        crate::workflows::draw(app, frame, area);
+    } else if crate::captures::is_section(app) {
+        crate::captures::draw(app, frame, area);
+    } else {
+        return false;
+    }
+    true
+}
+
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Length(20), Constraint::Fill(1)]).areas(area);
@@ -790,8 +826,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     };
     let [table_area, editor_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(editor_height)]).areas(right);
-    if is_workflows(app) {
-        crate::workflows::draw(app, frame, table_area);
+    if draw_managed(app, frame, table_area) {
         return;
     }
     let shown = rows(app);
@@ -1567,7 +1602,10 @@ mod tests {
         app.active_workflow = Some("triage".into());
         app.tab_config = wf_a;
 
-        let wf_section = SECTIONS.len() - 1;
+        let wf_section = SECTIONS
+            .iter()
+            .position(|(k, _)| *k == "workflows")
+            .unwrap();
         select_section(&mut app, wf_section);
         assert!(is_workflows(&app));
         crate::workflows::refresh(&mut app);

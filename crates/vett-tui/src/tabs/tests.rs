@@ -337,6 +337,9 @@ fn assert_capture_bundle(app: &mut App, dir: &std::path::Path) {
     assert_eq!(json["active_tab"], "urgent-prs");
     assert_ne!(json["events"].as_array().unwrap().len(), 0);
     assert_ne!(json["screen_text"].as_str().unwrap(), "");
+    // The "Bug report saved" dialog stays open until dismissed.
+    step(app, crate::testutil::code(crossterm::event::KeyCode::Esc));
+    assert!(app.modal.is_none());
 }
 
 #[test]
@@ -709,4 +712,53 @@ fn every_query_preset_passes_validation() {
             );
         }
     }
+}
+
+#[test]
+fn filter_text_is_per_tab_not_per_view() {
+    let (mut app, _dir) = app_with_custom_tabs(&[("alpha", "Alpha"), ("beta", "Beta")]);
+    app.select_builtin_view(ViewId::Prs);
+    assert!(app.select_tab_id("alpha"));
+    app.prs.filter.set_text("is:conflicting AND sort:updated");
+
+    app.select_builtin_view(ViewId::Prs);
+    assert_eq!(app.prs.filter.text(), "", "built-in PRs must not inherit");
+    app.prs.filter.set_text("author:bob");
+
+    assert!(app.select_tab_id("beta"));
+    assert_eq!(app.prs.filter.text(), "", "never-visited tab starts empty");
+
+    assert!(app.select_tab_id("alpha"));
+    assert_eq!(app.prs.filter.text(), "is:conflicting AND sort:updated");
+    app.select_builtin_view(ViewId::Prs);
+    assert_eq!(app.prs.filter.text(), "author:bob");
+}
+
+#[test]
+fn filter_state_follows_a_renamed_tab_and_dies_with_a_removed_one() {
+    let (mut app, _dir) = app_with_custom_tabs(&[("alpha", "Alpha")]);
+    assert!(app.select_tab_id("alpha"));
+    app.prs.filter.set_text("draft:true");
+    retitle(&mut app, "Gamma");
+    assert_eq!(app.active_tab.as_deref(), Some("gamma"));
+    assert_eq!(app.prs.filter.text(), "draft:true");
+
+    app.select_builtin_view(ViewId::Prs);
+    assert_eq!(app.prs.filter.text(), "");
+    assert!(app.tab_view_state.contains_key("gamma"));
+    app.tab_config.remove("gamma");
+    app.normalize_active_tab();
+    assert!(!app.tab_view_state.contains_key("gamma"));
+}
+
+#[test]
+fn gui_query_text_is_per_tab_too() {
+    let (mut app, _dir) = app_with_custom_tabs(&[("alpha", "Alpha")]);
+    app.select_builtin_view(ViewId::Prs);
+    assert!(app.select_tab_id("alpha"));
+    app.host_queries.insert("prs", "is:conflicting".into());
+    app.select_builtin_view(ViewId::Prs);
+    assert!(app.host_queries.get("prs").is_none_or(String::is_empty));
+    assert!(app.select_tab_id("alpha"));
+    assert_eq!(app.host_queries["prs"], "is:conflicting");
 }

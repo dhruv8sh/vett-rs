@@ -469,6 +469,8 @@ pub enum Modal {
     Author(Box<author::AuthorForm>),
     /// Capture a diagnostic bug bundle (`!` globally).
     CaptureInput(crate::widgets::InputDialog),
+    /// A saved bug bundle: copy / open / browse actions (`!` success, Settings › Bug reports).
+    CaptureSaved(crate::captures::SavedDialog),
     /// Interactive condition picker for a custom tab (`T` globally, or `Ctrl+P` inside the form).
     TabQueryPicker {
         base_view: ViewId,
@@ -601,6 +603,10 @@ pub struct App {
     pub tab_config: TabConfigFile,
     /// Active custom tab id (`None` = built-in view `self.view`).
     pub active_tab: Option<String>,
+    /// Saved filter state of tabs not currently shown (see `tabs::state::SavedViewState`).
+    pub tab_view_state: HashMap<String, crate::tabs::SavedViewState>,
+    /// The GUI's per-list query text boxes (live state of the shown tab).
+    pub host_queries: HashMap<&'static str, String>,
     /// Ephemeral custom tab opened via `--open` / deep link without modifying `tabs.json`.
     pub transient_tab: Option<TabSpec>,
     /// Where `tabs.json` is persisted.
@@ -658,6 +664,8 @@ impl App {
             requests_stream: StreamMerge::default(),
             tab_config: TabConfigFile::default(),
             active_tab: None,
+            tab_view_state: HashMap::new(),
+            host_queries: HashMap::new(),
             transient_tab: None,
             tabs_path: None,
             workflows_dir: None,
@@ -1990,6 +1998,7 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             item_edit::link_input_key(app, dialog, item, link, key)
         }
         Modal::CaptureInput(dialog) => capture_input_key(app, dialog, key),
+        Modal::CaptureSaved(dialog) => crate::captures::saved_key(app, dialog, key),
         Modal::TabQueryPicker {
             base_view,
             picker,
@@ -2032,16 +2041,7 @@ fn capture_input_key(
             let note = (!dialog.value(0).is_empty()).then(|| dialog.value(0).to_string());
             let dir = crate::capture::captures_dir_or_default(app);
             match crate::capture::write_bundle(app, "tui", note, &dir, None, None, None) {
-                Ok(path) => {
-                    let text = path.display().to_string();
-                    app.info(format!(
-                        "captured bug bundle (path copied): {text} · `vett capture last` to find it again"
-                    ));
-                    vec![Effect::ClipboardCopy {
-                        text,
-                        what: "capture path".into(),
-                    }]
-                }
+                Ok(path) => crate::captures::on_saved(app, &path),
                 Err(e) => {
                     app.error(format!("capture failed: {e}"));
                     Vec::new()
@@ -2255,6 +2255,7 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Help(scroll)) => scroll.nav(nav),
             Some(Modal::Confirm { dialog, .. }) => dialog.scroll.nav(nav),
             Some(Modal::Notice(notice)) => notice.scroll.nav(nav),
+            Some(Modal::CaptureSaved(d)) => d.dialog.scroll.nav(nav),
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
             Some(
                 Modal::LabelPicker { picker, .. }

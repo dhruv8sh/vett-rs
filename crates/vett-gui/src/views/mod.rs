@@ -181,7 +181,22 @@ pub(super) fn filter_bar<T: Row>(
         ui.add_space(4.0);
     }
 
-    let text = eng.queries.entry(id).or_default();
+    // The tab's own saved query: shown read-only, applied underneath the textbox (which is
+    // this tab's extra refinement; editing the saved tab is `E`).
+    if let Some(spec) = active_tab.as_ref().filter(|t| !t.query.trim().is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("tab:").small().color(theme::TEXT3));
+            ui.label(
+                RichText::new(&spec.query)
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT2),
+            )
+            .on_hover_text("This tab's saved query. Press E to edit the tab.");
+        });
+        ui.add_space(2.0);
+    }
+    let text = eng.app.host_queries.entry(id).or_default();
     egui::Frame::new()
         .fill(theme::BG2)
         .stroke(Stroke::new(1.0, theme::LINE))
@@ -289,19 +304,25 @@ pub(super) fn filter_bar<T: Row>(
             );
         }
     });
-    let shown: Vec<usize> = Query::parse(text)
+    let mut parsed = Query::parse(text);
+    if parsed.sort.is_none()
+        && let Some(spec) = active_tab.as_ref()
+    {
+        parsed.sort = Query::parse(&spec.query).sort;
+    }
+    let shown: Vec<usize> = parsed
         .apply(rows)
         .into_iter()
         .filter(|(i, _)| {
             let Some(spec) = active_tab.as_ref() else {
                 return true;
             };
-            if spec.rules.is_empty() {
-                return true;
-            }
             let Some(matched) = spec.match_row(&rows[*i]) else {
                 return false;
             };
+            if spec.rules.is_empty() {
+                return true;
+            }
             eng.active_rule
                 .is_none_or(|wanted| matched.rule_index == Some(wanted))
         })

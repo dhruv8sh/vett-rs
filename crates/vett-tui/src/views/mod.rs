@@ -145,6 +145,24 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
     }
 }
 
+/// Every filter the base `view` owns, in a fixed order (what a tab saves and restores).
+pub fn view_filters_mut(app: &mut App, view: ViewId) -> Vec<&mut Filter> {
+    match view {
+        ViewId::Dashboard => Vec::new(),
+        ViewId::Reviews => vec![
+            &mut app.reviews.requests_filter,
+            &mut app.reviews.runs_filter,
+        ],
+        ViewId::Prs => vec![&mut app.prs.filter],
+        ViewId::Builds => vec![&mut app.builds.filter],
+        ViewId::Tasks => vec![&mut app.tasks.filter],
+        ViewId::Worktrees => vec![&mut app.worktrees.filter],
+        ViewId::Milestones => vec![&mut app.milestones.filter],
+        ViewId::Settings => vec![&mut app.settings.filter],
+        ViewId::Graph => vec![&mut app.graph.filter],
+    }
+}
+
 /// Puts every list's cursor back on its row among the rows now shown (a filter changed).
 pub fn refollow(app: &mut App) {
     dashboard::on_loaded(app);

@@ -518,8 +518,8 @@ fn real_startup_path_shows_current_workspace_json() {
 
     step(&mut app, key('8'));
     assert_eq!(app.view, ViewId::Settings);
-    // Sections pane has focus: walk down to Workflows (the last section) with `j`.
-    for _ in 0..SECTIONS.len() {
+    // Sections pane has focus: walk down to Workflows (the section before Bug reports) with `j`.
+    for _ in 0..SECTIONS.len() - 2 {
         step(&mut app, key('j'));
     }
     assert!(crate::views::settings::is_workflows(&app));

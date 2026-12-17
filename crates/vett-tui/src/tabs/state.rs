@@ -8,7 +8,16 @@ use vett_api::flow::TabSpec;
 use crate::app::{Action, App, Modal, ViewId, nav_of, tab_picker_title};
 use crate::effect::Effect;
 use crate::views;
-use crate::widgets::{ChecklistPicker, ConfirmDialog, Picker};
+use crate::widgets::{ChecklistPicker, ConfirmDialog, Filter, Picker};
+
+/// What a tab owns of its base view's state: the filter text(s) and, for the GUI, the query
+/// text boxes. Saved when leaving a tab and restored (default: empty) on entering it, so two
+/// tabs on the same base view never share a textbox.
+#[derive(Debug, Clone, Default)]
+pub struct SavedViewState {
+    filters: Vec<Filter>,
+    host_queries: std::collections::HashMap<&'static str, String>,
+}
 
 impl App {
     /// Ordered visible tabs (built-in views + custom tabs + transient deep-link tab).
@@ -49,18 +58,83 @@ impl App {
             .unwrap_or_else(|| crate::tabs::from_view(self.view).as_str().to_string())
     }
 
+    /// Key of the tab being shown: the custom/transient tab id, else `builtin:<view>`.
+    fn tab_key_of(view: ViewId, active_tab: Option<&str>) -> String {
+        active_tab.map_or_else(|| format!("builtin:{view:?}"), str::to_string)
+    }
+
+    fn capture_view_state(&mut self) -> SavedViewState {
+        let filters = views::view_filters_mut(self, self.view)
+            .into_iter()
+            .map(|f| {
+                let mut f = f.clone();
+                f.close();
+                f
+            })
+            .collect();
+        SavedViewState {
+            filters,
+            host_queries: self.host_queries.clone(),
+        }
+    }
+
+    fn restore_view_state(&mut self, saved: Option<SavedViewState>) {
+        let saved = saved.unwrap_or_default();
+        let mut stored = saved.filters.into_iter();
+        for slot in views::view_filters_mut(self, self.view) {
+            *slot = stored.next().unwrap_or_default();
+        }
+        self.host_queries = saved.host_queries;
+    }
+
+    /// The one place the shown tab changes: saves the outgoing tab's filter state (unless it
+    /// no longer exists) and restores the incoming one's.
+    fn switch_tab(&mut self, view: ViewId, active_tab: Option<String>, save_outgoing: bool) {
+        let from = Self::tab_key_of(self.view, self.active_tab.as_deref());
+        let to = Self::tab_key_of(view, active_tab.as_deref());
+        if from == to {
+            self.view = view;
+            self.active_tab = active_tab;
+            return;
+        }
+        if save_outgoing {
+            let saved = self.capture_view_state();
+            self.tab_view_state.insert(from, saved);
+        }
+        self.view = view;
+        self.active_tab = active_tab;
+        let incoming = self.tab_view_state.remove(&to);
+        self.restore_view_state(incoming);
+    }
+
+    /// Drops saved state of custom tabs that no longer exist.
+    fn prune_tab_view_state(&mut self) {
+        let ids: std::collections::HashSet<String> =
+            self.tabs().into_iter().map(|t| t.id).collect();
+        self.tab_view_state
+            .retain(|k, _| k.starts_with("builtin:") || ids.contains(k));
+    }
+
+    /// Moves a renamed tab's saved state (and the live state when it is the active tab).
+    pub fn rename_tab_state(&mut self, old: &str, new: &str) {
+        if let Some(s) = self.tab_view_state.remove(old) {
+            self.tab_view_state.insert(new.to_string(), s);
+        }
+        if self.active_tab.as_deref() == Some(old) {
+            self.active_tab = Some(new.to_string());
+        }
+    }
+
     pub fn select_builtin_view(&mut self, view: ViewId) {
         self.tab_digit = None;
-        self.active_tab = None;
-        self.view = view;
+        self.switch_tab(view, None, true);
     }
 
     pub fn select_tab_index(&mut self, idx: usize) {
         self.tab_digit = None;
         let tabs = self.tabs();
         if let Some(tab) = tabs.get(idx) {
-            self.view = tab.base_view;
-            self.active_tab = tab.is_custom().then(|| tab.id.clone());
+            self.switch_tab(tab.base_view, tab.is_custom().then(|| tab.id.clone()), true);
             views::on_loaded(self, crate::msg::Resource::MyPrs);
             views::on_loaded(self, crate::msg::Resource::Worktrees);
         }
@@ -103,6 +177,7 @@ impl App {
     /// config replacement or removal), falling back to the current built-in view, or the first
     /// visible tab when that view is hidden.
     pub fn normalize_active_tab(&mut self) {
+        self.prune_tab_view_state();
         let Some(id) = self.active_tab.as_deref() else {
             return;
         };
@@ -110,7 +185,7 @@ impl App {
             return;
         }
         self.tab_digit = None;
-        self.active_tab = None;
+        self.switch_tab(self.view, None, false);
         let tabs = self.tabs();
         if !tabs
             .iter()
@@ -123,9 +198,9 @@ impl App {
 
     pub fn open_transient_tab(&mut self, spec: TabSpec) {
         let id = spec.id.clone();
-        self.view = crate::tabs::to_view(spec.base_view);
-        self.active_tab = Some(id);
+        let view = crate::tabs::to_view(spec.base_view);
         self.transient_tab = Some(spec);
+        self.switch_tab(view, Some(id), true);
     }
 
     pub fn next_tab(&mut self) {

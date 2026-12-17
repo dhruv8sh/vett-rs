@@ -137,7 +137,7 @@ fn string_len(s: &str) -> usize {
 }
 
 /// One pretty-printed JSON line with keys, strings, numbers and literals tinted.
-pub(super) fn tint(line: &str) -> Line<'static> {
+pub(crate) fn tint(line: &str) -> Line<'static> {
     let rest = line.trim_start();
     let (indent, rest) = line.split_at(line.len() - rest.len());
     let mut spans = vec![Span::from(indent.to_string())];

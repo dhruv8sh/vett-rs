@@ -15,6 +15,8 @@ pub enum Action {
     NewShell,
     /// Settings › Workflows.
     Workflows,
+    /// Settings › Bug reports.
+    BugReports,
 }
 
 pub struct Item {
@@ -23,6 +25,7 @@ pub struct Item {
     pub action: Action,
 }
 
+#[allow(clippy::too_many_lines)] // a flat table of entries
 pub fn items(app: Option<&App>) -> Vec<Item> {
     let key = |c| Action::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     let mut out: Vec<Item> = match app {
@@ -81,7 +84,12 @@ pub fn items(app: Option<&App>) -> Vec<Item> {
             action: key('W'),
         },
         Item {
-            label: "Capture bug bundle".into(),
+            label: "Bug reports: show".into(),
+            hint: String::new(),
+            action: Action::BugReports,
+        },
+        Item {
+            label: "Bug report: capture now".into(),
             hint: "!".into(),
             action: key('!'),
         },

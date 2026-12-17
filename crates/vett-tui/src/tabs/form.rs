@@ -508,6 +508,9 @@ fn submit_save_tab_form(app: &mut App, mut form: SaveTabForm) -> Vec<Effect> {
         app.modal = Some(Modal::SaveTabForm(Box::new(form)));
         return Vec::new();
     }
+    if let Some(old) = &old_id {
+        app.rename_tab_state(old, &id);
+    }
     app.normalize_active_tab();
     if is_edit {
         app.info(format!("updated custom tab '{id}'"));

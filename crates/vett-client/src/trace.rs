@@ -247,6 +247,222 @@ pub fn now_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+// ---- browsing saved bundles ----
+
+/// What a bundle listing needs; the (large) event bodies are skipped while reading.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaptureSummary {
+    pub name: String,
+    pub path: PathBuf,
+    pub created_at_ms: u64,
+    pub created: String,
+    pub surface: String,
+    pub note: Option<String>,
+    pub active_tab: Option<String>,
+    pub events: usize,
+    pub size_bytes: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct CaptureHeader {
+    created_at_ms: u64,
+    #[serde(default)]
+    surface: String,
+    note: Option<String>,
+    active_tab: Option<String>,
+    #[serde(default)]
+    events: Vec<serde::de::IgnoredAny>,
+}
+
+/// A bundle read in full: its summary, its text and the event kinds it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCapture {
+    pub summary: CaptureSummary,
+    /// The file's pretty JSON, as saved.
+    pub json: String,
+    /// Count of events per `kind`.
+    pub event_counts: std::collections::BTreeMap<String, usize>,
+}
+
+/// Local `YYYY-MM-DD HH:MM:SS` of `ms` since the epoch (`?` when out of range).
+#[must_use]
+pub fn human_time(ms: u64) -> String {
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map_or_else(
+            || "?".to_string(),
+            |ts| {
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            },
+        )
+}
+
+/// `1.5 KB` style size.
+#[must_use]
+pub fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{}.{} MB", bytes >> 20, ((bytes % (1 << 20)) * 10) >> 20)
+    } else if bytes >= 1024 {
+        format!("{}.{} KB", bytes >> 10, ((bytes % 1024) * 10) >> 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn summarize(path: &Path, bytes: &[u8]) -> Result<CaptureSummary, String> {
+    let h: CaptureHeader = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    Ok(CaptureSummary {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.to_path_buf(),
+        created_at_ms: h.created_at_ms,
+        created: human_time(h.created_at_ms),
+        surface: h.surface,
+        note: h.note,
+        active_tab: h.active_tab,
+        events: h.events.len(),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+/// All bundles in `dir`, newest first, and the files skipped (path, why) because they could
+/// not be read or parsed.
+#[must_use]
+pub fn scan_captures(dir: &Path) -> (Vec<CaptureSummary>, Vec<(PathBuf, String)>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut ok, mut bad) = (Vec::new(), Vec::new());
+    for item in rd.flatten() {
+        let path = item.path();
+        let is_bundle = path.extension().is_some_and(|e| e == "json")
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("capture-"));
+        if !is_bundle {
+            continue;
+        }
+        match fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| summarize(&path, &b))
+        {
+            Ok(s) => ok.push(s),
+            Err(e) => bad.push((path, e)),
+        }
+    }
+    ok.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    (ok, bad)
+}
+
+/// The readable bundles in `dir`, newest first (invalid files are skipped).
+#[must_use]
+pub fn list_captures(dir: &Path) -> Vec<CaptureSummary> {
+    scan_captures(dir).0
+}
+
+/// Reads and validates one bundle.
+pub fn load_capture(path: &Path) -> Result<LoadedCapture, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let summary = summarize(path, &bytes)
+        .map_err(|e| format!("{} is not a valid capture: {e}", path.display()))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut event_counts = std::collections::BTreeMap::new();
+    for ev in value["events"].as_array().into_iter().flatten() {
+        let kind = ev["kind"].as_str().unwrap_or("unknown");
+        *event_counts.entry(kind.to_string()).or_default() += 1;
+    }
+    let json = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(LoadedCapture {
+        summary,
+        json,
+        event_counts,
+    })
+}
+
+/// Deletes one bundle file (only `capture-*.json` names).
+pub fn delete_capture(path: &Path) -> std::io::Result<()> {
+    let ok = path.extension().is_some_and(|e| e == "json")
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("capture-"));
+    if !ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a capture bundle",
+        ));
+    }
+    fs::remove_file(path)
+}
+
+/// Most JSON bytes a model prompt carries.
+pub const MODEL_PROMPT_MAX_JSON: usize = 200 * 1024;
+
+/// A ready-to-paste prompt for a model: note, path and the bundle's JSON (cut at
+/// [`MODEL_PROMPT_MAX_JSON`] with a marker).
+#[must_use]
+pub fn model_prompt(note: Option<&str>, path: &Path, json: &str) -> String {
+    let mut body = json;
+    let mut marker = "";
+    if body.len() > MODEL_PROMPT_MAX_JSON {
+        let mut end = MODEL_PROMPT_MAX_JSON;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body = &body[..end];
+        marker = "\n... [truncated: open the path above for the full bundle]";
+    }
+    format!(
+        "Here is a vett bug report captured with `!`. Note: {}. Path: {}. Contents:\n```json\n{body}{marker}\n```",
+        note.filter(|n| !n.is_empty()).unwrap_or("(none)"),
+        path.display()
+    )
+}
+
+/// The command that opens `path` with the default app, or (`reveal`) shows it in the file
+/// manager (macOS `open -R`; elsewhere the parent directory).
+#[must_use]
+pub fn open_argv(path: &Path, reveal: bool) -> Vec<String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut argv = vec![opener.to_string()];
+    if reveal && cfg!(target_os = "macos") {
+        argv.push("-R".into());
+        argv.push(path.to_string_lossy().into_owned());
+    } else if reveal {
+        let parent = path.parent().unwrap_or(path);
+        argv.push(parent.to_string_lossy().into_owned());
+    } else {
+        argv.push(path.to_string_lossy().into_owned());
+    }
+    argv
+}
+
+/// Runs [`open_argv`], waiting for the opener (it returns at once).
+pub fn open_path(path: &Path, reveal: bool) -> Result<(), String> {
+    let argv = open_argv(path, reveal);
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .map_err(|e| format!("cannot run `{}`: {e}", argv[0]))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{}` exited with {status}", argv[0]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +562,58 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("truncated"));
         assert_eq!(tap.len(), 2, "ring buffer keeps recording");
+    }
+
+    fn write_capture(dir: &Path, ms: u64, note: &str) -> PathBuf {
+        let mut b = TraceTap::new(4).capture_bundle(
+            "tui",
+            Some(note.into()),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            Value::Null,
+        );
+        b.created_at_ms = ms;
+        save_bundle(dir, None, &b).unwrap()
+    }
+
+    #[test]
+    fn list_captures_is_newest_first_and_skips_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_capture(dir.path(), 100, "old");
+        write_capture(dir.path(), 300, "new");
+        fs::write(dir.path().join("capture-5.json"), "not json").unwrap();
+        fs::write(dir.path().join("other.json"), "{}").unwrap();
+        let list = list_captures(dir.path());
+        let notes: Vec<_> = list.iter().map(|c| c.note.clone().unwrap()).collect();
+        assert_eq!(notes, ["new", "old"]);
+        assert_eq!(scan_captures(dir.path()).1.len(), 1);
+        assert_eq!(list_captures(&dir.path().join("missing")).len(), 0);
+    }
+
+    #[test]
+    fn load_delete_and_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_capture(dir.path(), 7, "boom");
+        let loaded = load_capture(&p).unwrap();
+        assert_eq!(loaded.summary.note.as_deref(), Some("boom"));
+        let prompt = model_prompt(Some("boom"), &p, &loaded.json);
+        assert!(prompt.starts_with("Here is a vett bug report captured with `!`. Note: boom."));
+        assert!(prompt.contains(&p.display().to_string()));
+        let big = "x".repeat(MODEL_PROMPT_MAX_JSON + 10);
+        assert!(model_prompt(None, &p, &big).contains("[truncated"));
+        assert!(delete_capture(&dir.path().join("x.txt")).is_err());
+        delete_capture(&p).unwrap();
+        assert!(load_capture(&p).is_err());
+    }
+
+    #[test]
+    fn reveal_argv_targets_file_or_parent() {
+        let argv = open_argv(Path::new("/a/b/capture-1.json"), true);
+        assert!(argv.iter().any(|a| a == "-R" || a == "/a/b"));
+        assert_eq!(open_argv(Path::new("/a/c.json"), false).len(), 2);
     }
 }

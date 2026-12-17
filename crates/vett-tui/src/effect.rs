@@ -110,6 +110,9 @@ pub enum Effect {
     /// Copy `text` to the system clipboard (off the UI thread); answered with
     /// `Msg::ClipboardCopied` where `what` names the copied thing.
     ClipboardCopy { text: String, what: String },
+    /// Open `path` with the default app (`reveal`: show it in the file manager); failures
+    /// answer with `Msg::Failed`.
+    OpenPath { path: String, reveal: bool },
     /// Read the system clipboard (off the UI thread); answered with `Msg::ClipboardPasted`.
     ClipboardPaste,
     /// Add and remove labels of the item on GitHub, in one call; answered with

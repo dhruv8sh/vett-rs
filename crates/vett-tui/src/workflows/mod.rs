@@ -18,6 +18,7 @@ mod tests;
 pub use clipboard::on_clipboard;
 pub use dialogs::{input_key, open_input};
 pub use draw::draw;
+pub(crate) use draw::tint;
 pub use edit::{apply_edited_json, edit_effect, on_edited, parse_edited};
 pub use keys::{activate, on_settings_key, open_menu};
 pub use profiles::{delete, open_delete_picker, switch};

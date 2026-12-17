@@ -88,6 +88,7 @@ pub fn show(ctx: &egui::Context, eng: &mut Engine) -> bool {
                         }
                         footer(ui, &mut keys, "Choose", Kind::Primary, key(KeyCode::Enter));
                     }
+                    Modal::CaptureSaved(d) => capture_saved(ui, d, &mut keys),
                     Modal::Notice(n) => {
                         heading(ui, &n.title, "");
                         lines(ui, &n.lines);
@@ -225,6 +226,45 @@ fn help(ui: &mut Ui, view_keys: (&str, &[(&str, &str)]), keys: &mut Keys) {
         grid(ui, "help-view", rows);
     }
     footer_only(ui, keys, "Close", key(KeyCode::Esc));
+}
+
+fn capture_saved(ui: &mut Ui, d: &mut vett_tui::captures::SavedDialog, keys: &mut Keys) {
+    if d.deleting {
+        confirm(ui, &mut d.dialog, false, false, keys);
+        return;
+    }
+    heading(
+        ui,
+        &d.dialog.title,
+        "Path (copied to the clipboard when saved)",
+    );
+    let mut path = d.path.display().to_string();
+    ui.add(
+        egui::TextEdit::multiline(&mut path)
+            .font(egui::TextStyle::Monospace)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+    ui.add_space(6.0);
+    lines(ui, &d.info);
+    ui.add_space(14.0);
+    ui.horizontal_wrapped(|ui| {
+        for (c, label, kind) in [
+            ('c', "Copy path", Kind::Primary),
+            ('y', "Copy JSON", Kind::Normal),
+            ('m', "Copy for model", Kind::Normal),
+            ('o', "Open", Kind::Normal),
+            ('r', "Reveal", Kind::Normal),
+            ('b', "Browse all", Kind::Normal),
+        ] {
+            if widgets::button(ui, kind, label).clicked() {
+                keys.push(ch(c));
+            }
+        }
+        if widgets::button(ui, Kind::Ghost, "Close").clicked() {
+            keys.push(key(KeyCode::Esc));
+        }
+    });
 }
 
 fn confirm(

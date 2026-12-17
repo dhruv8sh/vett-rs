@@ -386,6 +386,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetBlockedBy { .. } => "a dependency change",
         Effect::WriteFile { .. } => "an export",
         Effect::ClipboardCopy { .. } | Effect::ClipboardPaste => "a clipboard access",
+        Effect::OpenPath { .. } => "a file open",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
         Effect::CreateMilestone { .. }
         | Effect::EditMilestone(_)
@@ -484,6 +485,21 @@ async fn execute(
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
             Msg::ClipboardCopied { what, result }
+        }
+        Effect::OpenPath { path, reveal } => {
+            let shown = path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                vett_client::trace::open_path(std::path::Path::new(&path), reveal)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match result {
+                Ok(()) => return None,
+                Err(e) => Msg::Failed {
+                    what: format!("cannot open {shown}"),
+                    error: ErrorBody::new(ErrorCode::Unavailable, e),
+                },
+            }
         }
         Effect::ClipboardPaste => {
             let result = tokio::task::spawn_blocking(|| {

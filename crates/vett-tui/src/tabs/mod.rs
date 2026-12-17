@@ -24,3 +24,4 @@ pub use resolve::{
     ResolvedTab, count_text, filter_with_tab, from_view, resolve_tabs, tab_match_count, to_view,
     view_title,
 };
+pub use state::SavedViewState;

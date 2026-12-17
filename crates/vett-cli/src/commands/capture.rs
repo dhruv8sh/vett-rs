@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vett_api::{ErrorBody, ErrorCode};
 
@@ -13,99 +12,14 @@ use crate::cli::CaptureCommand;
 use crate::ctx::Ctx;
 use crate::output;
 
-/// The bundle fields `list` needs; the (large) event bodies are skipped.
-#[derive(Deserialize)]
-struct Header {
-    created_at_ms: u64,
-    #[serde(default)]
-    surface: String,
-    note: Option<String>,
-    active_tab: Option<String>,
-    #[serde(default)]
-    events: Vec<serde::de::IgnoredAny>,
-}
-
-#[derive(Serialize)]
-struct Entry {
-    name: String,
-    path: PathBuf,
-    created_at_ms: u64,
-    created: String,
-    surface: String,
-    note: Option<String>,
-    active_tab: Option<String>,
-    events: usize,
-    size_bytes: u64,
-}
-
-fn human_time(ms: u64) -> String {
-    i64::try_from(ms)
-        .ok()
-        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-        .map_or_else(
-            || "?".to_string(),
-            |ts| {
-                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
-                    .strftime("%Y-%m-%d %H:%M:%S")
-                    .to_string()
-            },
-        )
-}
-
-fn human_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{}.{} MB", bytes >> 20, ((bytes % (1 << 20)) * 10) >> 20)
-    } else if bytes >= 1024 {
-        format!("{}.{} KB", bytes >> 10, ((bytes % 1024) * 10) >> 10)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn read_entry(path: &Path) -> Result<Entry, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let h: Header = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(Entry {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: path.to_path_buf(),
-        created_at_ms: h.created_at_ms,
-        created: human_time(h.created_at_ms),
-        surface: h.surface,
-        note: h.note,
-        active_tab: h.active_tab,
-        events: h.events.len(),
-        size_bytes: bytes.len() as u64,
-    })
-}
+use vett_client::trace::{CaptureSummary as Entry, human_size, human_time, scan_captures};
 
 /// All readable bundles in `dir`, newest first. Unreadable files warn on stderr.
 fn scan(dir: &Path) -> Vec<Entry> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for item in rd.flatten() {
-        let path = item.path();
-        let is_bundle = path.extension().is_some_and(|e| e == "json")
-            && path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("capture-"));
-        if !is_bundle {
-            continue;
-        }
-        match read_entry(&path) {
-            Ok(e) => entries.push(e),
-            Err(e) => eprintln!("warning: skipping {}: {e}", path.display()),
-        }
+    let (entries, skipped) = scan_captures(dir);
+    for (path, why) in skipped {
+        eprintln!("warning: skipping {}: {why}", path.display());
     }
-    entries.sort_by(|a, b| {
-        b.created_at_ms
-            .cmp(&a.created_at_ms)
-            .then_with(|| b.name.cmp(&a.name))
-    });
     entries
 }
 

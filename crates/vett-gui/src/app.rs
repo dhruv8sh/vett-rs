@@ -114,6 +114,17 @@ impl App {
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewShell => self.new_shell(),
+            Action::BugReports => {
+                if self.engine.app.modal.is_none() {
+                    let fx = vett_tui::captures::open_browser(&mut self.engine.app);
+                    for e in fx {
+                        self.engine.effect(e);
+                    }
+                    self.engine.active_rule = None;
+                    self.engine.dirty = true;
+                    self.terminal_page = false;
+                }
+            }
             Action::Workflows => {
                 if self.engine.app.modal.is_none() {
                     use vett_tui::workflows::{WorkflowAction, perform};
@@ -812,7 +823,7 @@ impl App {
     }
 
     pub fn demo_query(&mut self, list: &'static str, text: &str) {
-        self.engine.queries.insert(list, text.to_string());
+        self.engine.app.host_queries.insert(list, text.to_string());
     }
 
     pub fn demo_terminal(&mut self) {

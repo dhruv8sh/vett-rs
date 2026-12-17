@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vett_api::flow::ScriptReport;
 use vett_client::{Client, TraceTap};
 use vett_paths::Paths;
-use vett_tui::app::{App, ViewId, step};
+use vett_tui::app::{App, step};
 use vett_tui::effect::Effect;
 use vett_tui::msg::Msg;
 use vett_tui::runtime::{self, Embed, Embedded, Options};
@@ -42,8 +42,6 @@ pub struct Engine {
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
     /// The app's state changed in a way that shows: its frame must be drawn again.
     pub dirty: bool,
-    /// Each list's GitHub-style query text, by list id.
-    pub queries: std::collections::HashMap<&'static str, String>,
     /// Selected rule chip index when viewing a custom tab with `rules`.
     pub active_rule: Option<usize>,
     /// Active `--script` runner and shared result slot.
@@ -107,36 +105,19 @@ impl Engine {
             last_tick: Instant::now(),
             sessions,
             dirty: true,
-            queries: std::collections::HashMap::new(),
             active_rule: None,
             script,
             script_result: launch.script_result,
         };
-        if let Some(spec) = engine.app.active_tab_spec().cloned() {
-            engine.seed_tab_query(&spec);
-        }
         let effects = engine.app.init();
         engine.run(effects);
         let _ = tx; // the forwarder holds its own sender
         Ok(engine)
     }
 
-    fn seed_tab_query(&mut self, spec: &vett_api::flow::TabSpec) {
-        if let Some(list_id) = list_id_for_view(self.app.view) {
-            if spec.query.is_empty() {
-                self.queries.remove(list_id);
-            } else {
-                self.queries.insert(list_id, spec.query.clone());
-            }
-        }
-    }
-
     pub fn select_tab_index(&mut self, idx: usize) {
         self.app.select_tab_index(idx);
         self.active_rule = None;
-        if let Some(spec) = self.app.active_tab_spec().cloned() {
-            self.seed_tab_query(&spec);
-        }
         self.dirty = true;
     }
 
@@ -276,17 +257,5 @@ fn options(paths: &Paths, embed: Embed) -> Options {
         captures_dir: None,
         open: None,
         script: None,
-    }
-}
-
-fn list_id_for_view(view: ViewId) -> Option<&'static str> {
-    match view {
-        ViewId::Prs => Some("prs"),
-        ViewId::Worktrees => Some("worktrees"),
-        ViewId::Tasks => Some("tasks"),
-        ViewId::Builds => Some("builds"),
-        ViewId::Reviews => Some("runs"),
-        ViewId::Milestones => Some("milestones"),
-        ViewId::Dashboard | ViewId::Settings | ViewId::Graph => None,
     }
 }
