@@ -10,8 +10,7 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph};
 use vett_api::{
-    CiStatusDto, ItemKindDto, ListDto, PullRequestDto, ReviewPrRef, ReviewStatusDto, TaskDto,
-    WarningDto,
+    CiStatusDto, ItemKindDto, PullRequestDto, ReviewPrRef, ReviewStatusDto, TaskDto, WarningDto,
 };
 
 use crate::app::{Action, App};
@@ -118,16 +117,21 @@ fn matches(pr: &PullRequestDto, filter: &Filter) -> bool {
     filter.matches(fields.iter().map(String::as_str))
 }
 
-/// The rows the filter shows.
+/// The rows the filter (and any active custom tab) shows.
 pub fn entries(app: &App) -> Vec<&PullRequestDto> {
-    app.data
+    let base: Vec<&PullRequestDto> = app
+        .data
         .my_prs
         .as_ref()
         .map_or(&[][..], |l| l.items.as_slice())
         .iter()
-        .filter(|pr| app.matches_repo(&pr.repo))
+        .filter(|pr| app.matches_repo(crate::app::ViewId::Prs, &pr.repo))
         .filter(|pr| matches(pr, &app.prs.filter))
-        .collect()
+        .collect();
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Prs);
+    crate::tabs::filter_for_list(app, "prs", tab, base)
 }
 
 fn selected(app: &App) -> Option<&PullRequestDto> {
@@ -353,7 +357,20 @@ fn start_review(app: &mut App) -> Vec<Effect> {
 
 fn pr_task_action(app: &App, pr: &SelectedPr<'_>) -> (&'static str, Action) {
     let (project_id, project_name) = resolve_project(app, pr);
-    let prompt = pr_fix_prompt(pr);
+    let mut prompt = pr_fix_prompt(pr);
+    if let Some(tab) = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Prs)
+        && let Some(full_pr) = selected(app)
+        && let Some(matched) = tab.match_row(full_pr)
+        && let Some(custom_prompt) = matched.prompt
+    {
+        let prefix = match matched.rule_name {
+            Some(name) => format!("[{name}] {custom_prompt}"),
+            None => custom_prompt,
+        };
+        prompt = format!("{prefix}\n\n{prompt}");
+    }
     if let Some(task) = matching_task(app, pr, project_id.as_deref()).cloned() {
         return (
             "launch task",
@@ -457,14 +474,11 @@ pub fn repo_warnings(warnings: &[WarningDto]) -> impl Iterator<Item = &WarningDt
     warnings.iter().filter(|w| !w.board)
 }
 
-fn title(
-    name: &str,
-    list: Option<&ListDto<impl Sized>>,
-    shown: usize,
-    filter: &Filter,
-    streaming: bool,
-    has_more: bool,
-) -> String {
+fn title(app: &App, name: &str, shown: usize, total_scoped: usize) -> String {
+    let list = app.data.my_prs.as_ref();
+    let filter = &app.prs.filter;
+    let streaming = app.prs.mine.streaming;
+    let has_more = app.prs.mine.has_more;
     let warned = list.map_or(0, |l| repo_warnings(&l.warnings).count());
     let tail = if streaming {
         " · streaming…"
@@ -473,17 +487,13 @@ fn title(
     } else {
         ""
     };
+    let count = crate::tabs::count_text(app, filter, shown, total_scoped);
     match list {
         None if streaming => format!(" {name} (streaming…){} ", filter.suffix()),
         None => format!(" {name}{} ", filter.suffix()),
-        Some(l) if warned == 0 => format!(
-            " {name} ({}{tail}){} ",
-            filter.count(shown, l.items.len()),
-            filter.suffix()
-        ),
-        Some(l) => format!(
-            " {name} ({}, {warned} warning{}{tail}){} ",
-            filter.count(shown, l.items.len()),
+        Some(_) if warned == 0 => format!(" {name} ({count}{tail}){} ", filter.suffix()),
+        Some(_) => format!(
+            " {name} ({count}, {warned} warning{}{tail}){} ",
             if warned == 1 { "" } else { "s" },
             filter.suffix()
         ),
@@ -541,15 +551,19 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             )
         })
         .collect();
+    let total_scoped = data.my_prs.as_ref().map_or(0, |l| {
+        if app.active_tab_spec().is_some() || app.is_focused() {
+            l.items
+                .iter()
+                .filter(|pr| app.matches_repo(crate::app::ViewId::Prs, &pr.repo))
+                .count()
+        } else {
+            l.items.len()
+        }
+    });
+    let table_name = crate::tabs::view_title(app, "Mine");
     SelectableTable::new(
-        title(
-            "Mine",
-            data.my_prs.as_ref(),
-            mine.len(),
-            filter,
-            app.prs.mine.streaming,
-            app.prs.mine.has_more,
-        ),
+        title(app, &table_name, mine.len(), total_scoped),
         &[
             "repo", "#", "title", "", "status", "checks", "reviews", "branch", "updated",
         ],
@@ -573,6 +587,8 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         "loading…"
     } else if filter.is_active() {
         NO_MATCH
+    } else if app.active_tab_spec().is_some() {
+        "no PRs match this custom tab"
     } else {
         "no open PRs of yours"
     })
@@ -589,6 +605,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use ratatui::style::Color;
+    use vett_api::ListDto;
 
     use super::*;
     use crate::app::update;

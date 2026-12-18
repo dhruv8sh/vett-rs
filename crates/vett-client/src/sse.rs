@@ -7,6 +7,7 @@ use hyper::body::Frame;
 use serde::de::DeserializeOwned;
 use vett_api::EventDto;
 use vett_api::routes::SHUTDOWN_EVENT;
+use vett_api::trace::{TraceKind, TraceSource};
 
 use crate::{Client, ClientError};
 
@@ -177,6 +178,13 @@ pub(crate) fn resuming(client: Client, first: Blocks, since: Since) -> EventStre
                     s.last = Some(event.seq);
                     s.give_up_at = None;
                     s.backoff = Duration::ZERO;
+                    s.client.record_trace(
+                        TraceSource::Sse,
+                        TraceKind::Sse {
+                            event: event.kind.clone(),
+                            detail: Some(format!("seq={}", event.seq)),
+                        },
+                    );
                     return Some((Ok(event), s));
                 }
                 Some(Block::Id(seq)) => {

@@ -51,6 +51,14 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         });
         ui.add_space(6.0);
     }
+    if vett_tui::views::settings::is_workflows(&eng.app) {
+        show_workflows(ui, eng);
+        return;
+    }
+    if vett_tui::captures::is_section(&eng.app) {
+        show_bug_reports(ui, eng);
+        return;
+    }
     let Some(loaded) = loaded else {
         widgets::loading(ui, "settings");
         return;
@@ -364,6 +372,452 @@ fn control(
                     }
                 }
             });
+        }
+    }
+}
+
+fn show_workflows(ui: &mut Ui, eng: &mut Engine) {
+    use vett_tui::workflows::{PreviewMode, WorkflowAction, list_len, perform, selected, sync};
+
+    sync(&mut eng.app);
+    let entry = selected(&eng.app);
+    let mut edit = eng.app.workflows.edit.take();
+    let saved = &eng.app.workflows.saved;
+    let full = eng.app.workflows.preview == PreviewMode::Full;
+    let cursor = eng
+        .app
+        .settings
+        .sel
+        .selected(list_len(&eng.app))
+        .unwrap_or(0);
+    let current_tabs = eng.app.tab_config.tabs.len();
+    let active = eng.app.active_workflow.as_deref();
+    let json = eng.app.workflows.preview_json.as_str();
+    let is_active =
+        matches!(&entry, vett_tui::workflows::Entry::Saved(n) if active == Some(n.as_str()));
+
+    let mut trigger: Option<WorkflowAction> = None;
+    let mut pick: Option<usize> = None;
+    let mut toggle = false;
+    let mut edit_cmd: Option<EditCmd> = None;
+
+    ui.horizontal_top(|ui| {
+        if !full {
+            ui.allocate_ui_with_layout(
+                egui::vec2(280.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("wf-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            workflow_list(ui, saved, cursor, current_tabs, active, &mut pick);
+                        });
+                },
+            );
+            ui.add_space(8.0);
+        }
+        ui.vertical(|ui| {
+            let editing = edit.is_some();
+            ui.add_enabled_ui(!editing, |ui| {
+                workflow_toolbar(ui, &entry, full, is_active, &mut trigger, &mut toggle);
+            });
+            ui.add_space(4.0);
+            if let Some(ed) = edit.as_mut() {
+                json_editor(ui, ed, &mut edit_cmd);
+            } else {
+                ui.horizontal(|ui| {
+                    widgets::dim(ui, &format!("JSON — {}", entry.label()));
+                    if widgets::button(ui, Kind::Normal, "Edit")
+                        .on_hover_text("Edit this workflow's JSON; it is validated when saved")
+                        .clicked()
+                    {
+                        edit_cmd = Some(EditCmd::Start);
+                    }
+                });
+                egui::ScrollArea::both()
+                    .id_salt(("wf-json", entry.label().to_string()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut text: &str = json;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .code_editor()
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            }
+        });
+    });
+
+    resolve_edit(eng, &mut edit, edit_cmd, &entry, &mut pick);
+    eng.app.workflows.edit = edit;
+    if let Some(i) = pick {
+        let len = list_len(&eng.app);
+        eng.app.settings.sel.set_cursor(i, len);
+        sync(&mut eng.app);
+        eng.dirty = true;
+    }
+    if toggle {
+        eng.app.workflows.preview = if full {
+            PreviewMode::Half
+        } else {
+            PreviewMode::Full
+        };
+    }
+    if let Some(action) = trigger {
+        let fx = perform(&mut eng.app, action);
+        eng.dirty = true;
+        for e in fx {
+            eng.effect(e);
+        }
+    }
+}
+
+/// Applies the editor's command of this frame (start, save, cancel, discard) and holds back a
+/// list click that would drop unsaved edits.
+fn resolve_edit(
+    eng: &mut Engine,
+    edit: &mut Option<vett_tui::workflows::JsonEdit>,
+    edit_cmd: Option<EditCmd>,
+    entry: &vett_tui::workflows::Entry,
+    pick: &mut Option<usize>,
+) {
+    use vett_tui::workflows::{JsonEdit, apply_edited_json};
+    let json_now = eng.app.workflows.preview_json.clone();
+    match edit_cmd {
+        Some(EditCmd::Start) => *edit = Some(JsonEdit::new(entry.clone(), &json_now)),
+        Some(EditCmd::Cancel) => *edit = None,
+        Some(EditCmd::Save) => {
+            if let Some(ed) = edit.as_mut() {
+                match apply_edited_json(&mut eng.app, &ed.entry, &ed.buffer) {
+                    Ok(summary) => {
+                        eng.app.info(summary);
+                        *edit = None;
+                    }
+                    Err(e) => ed.error = Some(e),
+                }
+                eng.dirty = true;
+            }
+        }
+        Some(EditCmd::DiscardAndPick) => {
+            *pick = edit.as_ref().and_then(|ed| ed.pending_pick);
+            *edit = None;
+        }
+        None => {}
+    }
+    // A row clicked with unsaved edits asks first; with none it just moves.
+    if let (Some(ed), Some(i)) = (edit.as_mut(), *pick) {
+        if ed.dirty() && !matches!(edit_cmd, Some(EditCmd::DiscardAndPick)) {
+            ed.pending_pick = Some(i);
+            *pick = None;
+        } else {
+            *edit = None;
+        }
+    }
+}
+
+/// What the JSON editor asked for this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditCmd {
+    Start,
+    Save,
+    Cancel,
+    DiscardAndPick,
+}
+
+/// The editable JSON buffer with live validation, Save and Cancel.
+fn json_editor(ui: &mut Ui, ed: &mut vett_tui::workflows::JsonEdit, cmd: &mut Option<EditCmd>) {
+    ui.horizontal(|ui| {
+        widgets::dim(ui, &format!("Editing JSON — {}", ed.entry.label()));
+        let valid = ed.error.is_none();
+        let save = ui.add_enabled_ui(valid, |ui| widgets::button(ui, Kind::Primary, "Save"));
+        if save.inner.clicked() {
+            *cmd = Some(EditCmd::Save);
+        }
+        if widgets::button(ui, Kind::Normal, "Cancel").clicked() {
+            *cmd = Some(EditCmd::Cancel);
+        }
+    });
+    if ed.pending_pick.is_some() {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::YELLOW, "Discard your unsaved edits?");
+            if widgets::button(ui, Kind::Danger, "Discard").clicked() {
+                *cmd = Some(EditCmd::DiscardAndPick);
+            }
+            if widgets::button(ui, Kind::Normal, "Keep editing").clicked() {
+                ed.pending_pick = None;
+            }
+        });
+    }
+    match &ed.error {
+        Some(e) => ui.colored_label(theme::RED, e),
+        None => ui.colored_label(theme::GREEN, "valid"),
+    };
+    egui::ScrollArea::both()
+        .id_salt("wf-json-edit")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut ed.buffer)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            );
+            if response.changed() {
+                ed.revalidate();
+            }
+        });
+}
+
+fn workflow_toolbar(
+    ui: &mut Ui,
+    entry: &vett_tui::workflows::Entry,
+    full: bool,
+    is_active: bool,
+    trigger: &mut Option<vett_tui::workflows::WorkflowAction>,
+    toggle: &mut bool,
+) {
+    use vett_tui::workflows::{Entry, WorkflowAction, WorkflowInputKind};
+    let is_current = matches!(entry, Entry::Current);
+    ui.horizontal_wrapped(|ui| {
+        let switch = ui.add_enabled_ui(!is_current && !is_active, |ui| {
+            widgets::button(ui, Kind::Primary, "Switch")
+        });
+        if switch.inner.clicked() {
+            *trigger = Some(WorkflowAction::Switch(entry.label().to_string()));
+        }
+        let actions = [
+            (
+                "Save as…",
+                WorkflowAction::OpenInput(WorkflowInputKind::SaveAs),
+            ),
+            ("Copy JSON", WorkflowAction::CopyJson),
+            ("Copy link", WorkflowAction::CopyLink),
+            (
+                "Paste…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Paste),
+            ),
+            (
+                "Import…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Import),
+            ),
+            (
+                "Export…",
+                WorkflowAction::OpenInput(WorkflowInputKind::Export),
+            ),
+        ];
+        for (label, action) in actions {
+            if widgets::button(ui, Kind::Normal, label).clicked() {
+                *trigger = Some(action);
+            }
+        }
+        let delete = ui.add_enabled_ui(!is_current, |ui| {
+            widgets::button(ui, Kind::Danger, "Delete")
+        });
+        if delete.inner.clicked() {
+            *trigger = Some(WorkflowAction::Delete(entry.label().to_string()));
+        }
+        let label = if full { "Collapse" } else { "Expand" };
+        if widgets::button(ui, Kind::Ghost, label).clicked() {
+            *toggle = true;
+        }
+    });
+}
+
+fn workflow_list(
+    ui: &mut Ui,
+    saved: &[vett_tui::workflows::SavedWorkflowSummary],
+    cursor: usize,
+    current_tabs: usize,
+    active: Option<&str>,
+    pick: &mut Option<usize>,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(cursor == 0, theme::strong("Current workspace"))
+            .clicked()
+        {
+            *pick = Some(0);
+        }
+        match active {
+            Some(name) => theme::pill(ui, name, theme::GREEN),
+            None => theme::pill(ui, "unsaved", theme::YELLOW),
+        };
+    });
+    widgets::dim(ui, &format!("{current_tabs} custom tab(s)"));
+    ui.separator();
+    if saved.is_empty() {
+        widgets::dim(
+            ui,
+            "No saved profiles yet. Save as… or Paste… to create one.",
+        );
+        return;
+    }
+    for (i, w) in saved.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(cursor == i + 1, theme::strong(&w.name))
+                .clicked()
+            {
+                *pick = Some(i + 1);
+            }
+            if w.tab_count.is_none() {
+                theme::pill(ui, "invalid", theme::RED);
+            } else if w.active {
+                theme::pill(ui, "active", theme::GREEN);
+            }
+        });
+        match w.tab_count {
+            Some(n) => widgets::dim(ui, &format!("{n} custom tab(s)")),
+            None => widgets::dim(ui, "fails to load; see the JSON preview"),
+        }
+    }
+}
+
+/// Settings › Bug reports: the saved `!` bundles (list left, details and JSON right) with
+/// copy / open / delete actions. Reads cached state only.
+fn show_bug_reports(ui: &mut Ui, eng: &mut Engine) {
+    use vett_tui::captures::{ask_delete, list_len, perform, selected, sync_preview};
+
+    let cursor = eng.app.settings.sel.selected(list_len(&eng.app));
+    let mut pick: Option<usize> = None;
+    let mut act: Option<char> = None;
+    let mut delete = false;
+    let chosen = selected(&eng.app).map(|s| s.path.clone());
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(320.0, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bug-list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        bug_list(ui, &eng.app.settings.captures.list, cursor, &mut pick);
+                    });
+            },
+        );
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.add_enabled_ui(chosen.is_some(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (c, label) in [
+                        ('c', "Copy path"),
+                        ('y', "Copy JSON"),
+                        ('m', "Copy for model"),
+                        ('o', "Open"),
+                        ('r', "Reveal"),
+                    ] {
+                        if widgets::button(ui, Kind::Normal, label).clicked() {
+                            act = Some(c);
+                        }
+                    }
+                    if widgets::button(ui, Kind::Danger, "Delete").clicked() {
+                        delete = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            bug_preview(ui, eng.app.settings.captures.preview.as_ref());
+        });
+    });
+
+    if let Some(i) = pick {
+        let len = list_len(&eng.app);
+        eng.app.settings.sel.set_cursor(i, len);
+        sync_preview(&mut eng.app);
+        eng.dirty = true;
+    }
+    if let Some(path) = chosen {
+        if let Some(c) = act {
+            for e in perform(&mut eng.app, c, &path) {
+                eng.effect(e);
+            }
+            eng.dirty = true;
+        }
+        if delete {
+            ask_delete(&mut eng.app, &path);
+            eng.dirty = true;
+        }
+    }
+}
+
+fn bug_list(
+    ui: &mut Ui,
+    list: &[vett_client::trace::CaptureSummary],
+    cursor: Option<usize>,
+    pick: &mut Option<usize>,
+) {
+    use vett_client::trace::human_size;
+    if list.is_empty() {
+        widgets::dim(ui, "No bug reports yet. Press ! to capture one.");
+    }
+    for (i, c) in list.iter().enumerate() {
+        if ui
+            .selectable_label(cursor == Some(i), theme::strong(&c.created))
+            .clicked()
+        {
+            *pick = Some(i);
+        }
+        widgets::dim(
+            ui,
+            &format!(
+                "{} · {} · {} events · {}",
+                c.note.as_deref().unwrap_or("(no note)"),
+                c.surface,
+                c.events,
+                human_size(c.size_bytes)
+            ),
+        );
+    }
+}
+
+fn bug_preview(ui: &mut Ui, preview: Option<&Result<vett_client::trace::LoadedCapture, String>>) {
+    match preview {
+        None => widgets::dim(ui, "Select a bug report."),
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(theme::RED));
+        }
+        Some(Ok(l)) => {
+            let s = &l.summary;
+            let mut path = s.path.display().to_string();
+            ui.add(
+                egui::TextEdit::singleline(&mut path)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            let kinds: Vec<String> = l
+                .event_counts
+                .iter()
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect();
+            widgets::dim(
+                ui,
+                &format!(
+                    "{} · note: {} · {} · tab {} · {} events ({})",
+                    s.created,
+                    s.note.as_deref().unwrap_or("-"),
+                    s.surface,
+                    s.active_tab.as_deref().unwrap_or("-"),
+                    s.events,
+                    kinds.join(" ")
+                ),
+            );
+            egui::ScrollArea::both()
+                .id_salt(("bug-json", s.name.clone()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut text: &str = &l.json;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         }
     }
 }

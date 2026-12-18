@@ -25,6 +25,13 @@ pub fn native(view: ViewId) -> bool {
 }
 
 pub fn show(ui: &mut Ui, eng: &mut Engine) {
+    // Every widget id below the view includes the shown tab, so two tabs on one base view
+    // keep their own scroll positions and column widths.
+    let tab = eng.app.tab_key();
+    ui.push_id(tab, |ui| show_view(ui, eng));
+}
+
+fn show_view(ui: &mut Ui, eng: &mut Engine) {
     match eng.app.view {
         ViewId::Dashboard => dashboard::show(ui, eng),
         ViewId::Reviews => reviews::show(ui, eng),
@@ -41,7 +48,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
 
 /// The right-hand inspector of a view, `width` wide.
 fn inspector(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    let r = egui::Panel::right(egui::Id::unique(("inspector", id)))
+    let r = egui::Panel::right(egui::Id::unique(("inspector", id, ui.scope_id())))
         .resizable(true)
         .default_size(360.0)
         .size_range(280.0..=560.0)
@@ -122,18 +129,81 @@ pub(super) const fn menu(label: &'static str, key: &'static str) -> Menu {
 
 /// GitHub's list filter bar: a query field (`is:open label:bug -author:bot sort:updated`),
 /// a dropdown per qualifier listing the values the rows have (ticking one adds or removes
-/// it from the query), a sort dropdown and a clear button. Returns the indices of `rows`
-/// the query keeps, in the order it sorts them.
+/// it from the query), a sort dropdown and a clear button, plus the active custom tab's rule
+/// strip. It only edits the app's `host_queries[id]` and `active_rule`: the TUI side applies
+/// them (see `vett_tui::tabs::filter_for_list`), so `rows` (the TUI's own list, already
+/// narrowed and sorted) is the one list the cursor and the actions index. `facets` is the same
+/// list without this bar's own query (see [`unrefined`]); the dropdowns list its values.
 #[allow(clippy::too_many_lines)] // query field, one dropdown per qualifier, sort menu
 pub(super) fn filter_bar<T: Row>(
     ui: &mut Ui,
     eng: &mut Engine,
     id: &'static str,
-    rows: &[T],
+    facets: &[T],
     menus: &[Menu],
     sorts: &[(&str, &str)],
-) -> Vec<usize> {
-    let text = eng.queries.entry(id).or_default();
+) {
+    let active_tab = eng.app.active_tab_spec().cloned();
+    if let Some(spec) = active_tab.as_ref().filter(|t| !t.rules.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{} rules:", spec.title))
+                    .small()
+                    .color(theme::TEXT3),
+            );
+            let counts = vett_tui::tabs::tab_rule_counts(&eng.app, spec);
+            let mut active_rule = eng.app.active_rule;
+            let all_on = active_rule.is_none();
+            if widgets::action(
+                ui,
+                if all_on {
+                    widgets::Kind::Primary
+                } else {
+                    widgets::Kind::Ghost
+                },
+                "All matching",
+                "",
+            ) {
+                active_rule = None;
+            }
+            for (i, rule) in spec.rules.iter().enumerate() {
+                let count = counts.get(i).copied().unwrap_or(0);
+                let on = active_rule == Some(i);
+                if widgets::action(
+                    ui,
+                    if on {
+                        widgets::Kind::Primary
+                    } else {
+                        widgets::Kind::Ghost
+                    },
+                    &format!("{} ({count})", rule.name),
+                    "",
+                ) {
+                    active_rule = Some(i);
+                }
+            }
+            eng.app.active_rule = active_rule;
+        });
+        ui.add_space(4.0);
+    }
+
+    // The tab's own saved query: shown read-only, applied underneath the textbox (which is
+    // this tab's extra refinement; editing the saved tab is `E`).
+    if let Some(spec) = active_tab.as_ref().filter(|t| !t.query.trim().is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("tab:").small().color(theme::TEXT3));
+            ui.label(
+                RichText::new(&spec.query)
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT2),
+            )
+            .on_hover_text("This tab's saved query. Press E to edit the tab.");
+        });
+        ui.add_space(2.0);
+    }
+    let text = eng.app.host_queries.entry(id).or_default();
+    let before = text.clone();
     egui::Frame::new()
         .fill(theme::BG2)
         .stroke(Stroke::new(1.0, theme::LINE))
@@ -168,7 +238,7 @@ pub(super) fn filter_bar<T: Row>(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         for m in menus {
-            let mut values: Vec<String> = rows
+            let mut values: Vec<String> = facets
                 .iter()
                 .flat_map(|r| r.values(m.key))
                 .filter(|v| !v.is_empty())
@@ -197,7 +267,7 @@ pub(super) fn filter_bar<T: Row>(
                     .show(ui, |ui| {
                         for v in &values {
                             let mut on = query::has(text, m.key, v);
-                            let n = rows
+                            let n = facets
                                 .iter()
                                 .filter(|r| {
                                     r.values(m.key).iter().any(|x| x.eq_ignore_ascii_case(v))
@@ -241,40 +311,26 @@ pub(super) fn filter_bar<T: Row>(
             );
         }
     });
-    let shown: Vec<usize> = Query::parse(text)
-        .apply(rows)
-        .into_iter()
-        .map(|(i, _)| i)
-        .collect();
-    if shown.len() != rows.len() {
-        ui.label(
-            RichText::new(format!("{} of {} match", shown.len(), rows.len()))
-                .small()
-                .color(theme::TEXT3),
-        );
+    if *text != before {
+        // The list now shown differs: keep the cursor on its row, or snap to a visible one.
+        vett_tui::views::refollow(&mut eng.app);
     }
     ui.add_space(4.0);
-    shown
 }
 
-/// The row of `shown` that holds original index `sel`.
-pub(super) fn position(shown: &[usize], sel: Option<usize>) -> Option<usize> {
-    sel.and_then(|s| shown.iter().position(|&j| j == s))
+/// Run `f` with list `id`'s textbox query switched off. The filter dropdowns list values from
+/// that wider list, so ticking one value does not hide the others from its menu.
+pub(super) fn unrefined<R>(
+    eng: &mut Engine,
+    id: &'static str,
+    f: impl FnOnce(&vett_tui::app::App) -> R,
+) -> R {
+    let saved = eng.app.host_queries.remove(id);
+    let out = f(&eng.app);
+    if let Some(q) = saved {
+        eng.app.host_queries.insert(id, q);
+    }
+    out
 }
 
-/// Lowercased `true` key names for `is:` qualifiers.
-pub(super) fn is(flags: &[(&str, bool)]) -> Vec<String> {
-    flags
-        .iter()
-        .filter(|(_, on)| *on)
-        .map(|(k, _)| (*k).to_string())
-        .collect()
-}
-
-pub(super) fn one(v: &str) -> Vec<String> {
-    vec![v.to_string()]
-}
-
-pub(super) fn opt(v: Option<&str>) -> Vec<String> {
-    v.map(|s| vec![s.to_string()]).unwrap_or_default()
-}
+pub(super) use vett_api::query::{one, opt};

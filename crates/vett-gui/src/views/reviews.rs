@@ -75,11 +75,14 @@ fn requests(ui: &mut Ui, eng: &mut Engine) {
             let sel = (eng.app.reviews.focus == Pane::Requests)
                 .then(|| eng.app.reviews.requests.selected(list.len()))
                 .flatten();
-            let shown = super::filter_bar(
+            let facets: Vec<ReviewRequestDto> = super::unrefined(eng, "requests", |a| {
+                visible_requests(a).into_iter().cloned().collect()
+            });
+            super::filter_bar(
                 ui,
                 eng,
                 "requests",
-                &list,
+                &facets,
                 &[
                     super::menu("Repo", "repo"),
                     super::menu("Author", "author"),
@@ -89,7 +92,6 @@ fn requests(ui: &mut Ui, eng: &mut Engine) {
                 ],
                 &[("Recently updated", "updated"), ("Number", "number")],
             );
-            let sel = super::position(&shown, sel);
             let cols = [
                 col("PR", Width::Fixed(150.0)),
                 col("TITLE", Width::Fill),
@@ -97,8 +99,8 @@ fn requests(ui: &mut Ui, eng: &mut Engine) {
                 col("CI", Width::Fixed(80.0)),
                 col("AGENT", Width::Fixed(90.0)),
             ];
-            let clicked = widgets::table(ui, "requests", &cols, shown.len(), sel, |ui, i, c| {
-                let r = &list[shown[i]];
+            let clicked = widgets::table(ui, "requests", &cols, list.len(), sel, |ui, i, c| {
+                let r = &list[i];
                 match c {
                     0 => widgets::mono(ui, &format!("{}#{}", short(&r.repo), r.number)),
                     1 => {
@@ -119,7 +121,7 @@ fn requests(ui: &mut Ui, eng: &mut Engine) {
             });
             if let Some((i, double)) = clicked {
                 eng.app.reviews.focus = Pane::Requests;
-                eng.app.reviews.requests.set_cursor(shown[i], list.len());
+                eng.app.reviews.requests.set_cursor(i, list.len());
                 if double {
                     eng.press('v');
                 }
@@ -151,11 +153,14 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
             let sel = (eng.app.reviews.focus == Pane::Runs)
                 .then(|| eng.app.reviews.runs.selected(list.len()))
                 .flatten();
-            let shown = super::filter_bar(
+            let facets: Vec<ReviewDto> = super::unrefined(eng, "runs", |a| {
+                visible_runs(a).into_iter().cloned().collect()
+            });
+            super::filter_bar(
                 ui,
                 eng,
                 "runs",
-                &list,
+                &facets,
                 &[
                     super::menu("State", "state"),
                     super::menu("Repo", "repo"),
@@ -164,7 +169,6 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
                 ],
                 &[("Queued", "queued"), ("Cost", "cost"), ("State", "state")],
             );
-            let sel = super::position(&shown, sel);
             let cols = [
                 col("STATE", Width::Fixed(90.0)),
                 col("PR", Width::Fixed(150.0)),
@@ -173,8 +177,8 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
                 col("COST", Width::Fixed(64.0)),
                 col("QUEUED", Width::Fixed(96.0)),
             ];
-            let clicked = widgets::table(ui, "runs", &cols, shown.len(), sel, |ui, i, c| {
-                let r = &list[shown[i]];
+            let clicked = widgets::table(ui, "runs", &cols, list.len(), sel, |ui, i, c| {
+                let r = &list[i];
                 match c {
                     0 => {
                         widgets::status(ui, &r.state);
@@ -188,7 +192,7 @@ fn runs_table(ui: &mut Ui, eng: &mut Engine) {
             });
             if let Some((i, double)) = clicked {
                 eng.app.reviews.focus = Pane::Runs;
-                eng.app.reviews.runs.set_cursor(shown[i], list.len());
+                eng.app.reviews.runs.set_cursor(i, list.len());
                 if double {
                     eng.press_code(crossterm::event::KeyCode::Enter);
                 }
@@ -353,61 +357,4 @@ pub(super) fn ci(ui: &mut Ui, ci: Option<&vett_api::CiStatusDto>) {
 /// `owner/name` → `name`.
 pub(super) fn short(repo: &str) -> &str {
     repo.rsplit('/').next().unwrap_or(repo)
-}
-
-impl crate::query::Row for ReviewRequestDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use crate::views::{one, opt};
-        match key {
-            "repo" => one(short(&self.repo)),
-            "author" => one(&self.author),
-            "ci" => opt(self.ci_status.as_ref().and_then(|c| c.state.as_deref())),
-            "agent" => opt(self.review.as_ref().map(|r| r.state.as_str())),
-            "label" => self.labels.clone(),
-            "milestone" => opt(self.milestone.as_deref()),
-            "is" => crate::views::is(&[
-                ("draft", self.is_draft),
-                ("ready", !self.is_draft),
-                ("reviewed", self.review.is_some()),
-            ]),
-            "updated" => one(&self.updated_at),
-            "number" => one(&self.number.to_string()),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} #{} {}",
-            self.title, self.repo, self.number, self.author
-        )
-    }
-}
-
-impl crate::query::Row for ReviewDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use crate::views::{one, opt};
-        match key {
-            "state" | "is" => one(&self.state),
-            "repo" => one(short(&self.repo)),
-            "author" => one(&self.author),
-            "verdict" => opt(self.draft.as_ref().map(|d| d.verdict.as_str())),
-            "effort" => one(&self.effort),
-            "model" => opt(self.model.as_deref()),
-            "queued" => one(&self.queued_at),
-            "cost" => self
-                .cost_usd
-                .map(|c| vec![format!("{c:.4}")])
-                .unwrap_or_default(),
-            "number" => one(&self.number.to_string()),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} #{} {}",
-            self.title, self.repo, self.number, self.short_id
-        )
-    }
 }

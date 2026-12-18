@@ -14,6 +14,7 @@ use crate::effect::Effect;
 use crate::fmt;
 use crate::msg::Resource;
 use crate::views::builds;
+use crate::views::dashboard_cards;
 use crate::views::new_task::NewTaskForm;
 use crate::widgets::{ConfirmDialog, ListSelection, Nav, PaneId, SelectableTable, TableRow};
 
@@ -24,11 +25,15 @@ pub const KEYS: &[(&str, &str)] = &[
     ("space", "focus / unfocus the highlighted repo"),
     ("a", "toggle all repos"),
     ("c", "clear focus (show all repos)"),
+    ("] / [", "step through the custom tab and bug report cards"),
+    ("enter", "on a card: open that tab or bug report"),
 ];
 
 #[derive(Debug, Default)]
 pub struct DashboardState {
     pub sel: ListSelection,
+    /// Focused entry among the custom-tab and bug-report cards (`None` = Projects list).
+    pub card: Option<usize>,
 }
 
 pub fn sorted_projects(app: &App) -> Vec<&ProjectDto> {
@@ -64,6 +69,10 @@ pub fn remember(app: &mut App) {
 }
 
 pub fn nav(app: &mut App, nav: Nav) {
+    if app.dashboard.card.is_some() {
+        dashboard_cards::nav(app, nav);
+        return;
+    }
     let len = projects_len(app);
     app.dashboard.sel.nav(nav, len);
 }
@@ -131,6 +140,9 @@ fn inspect_project(app: &mut App) {
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    if let Some(fx) = dashboard_cards::on_key(app, key) {
+        return Some(fx);
+    }
     if key.code == KeyCode::Enter {
         inspect_project(app);
         return Some(Vec::new());
@@ -171,13 +183,18 @@ const PER_STATE: usize = 3;
 const REVIEW_GROUPS: &[&str] = &["running", "queued", "drafted", "failed", "posted"];
 
 pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
-    let [summary, top, bottom] = Layout::vertical([
+    let cards_h = dashboard_cards::height(app, area.height);
+    let [summary, cards, top, bottom] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(cards_h),
         Constraint::Fill(1),
         Constraint::Fill(1),
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(summary_line(app)), summary);
+    if cards_h > 0 {
+        dashboard_cards::draw(app, frame, cards);
+    }
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(top);
     draw_builds(app, frame, left);
     draw_reviews(app, frame, right);
@@ -296,24 +313,39 @@ fn summary_line(app: &App) -> Line<'static> {
             let (queue, _) = builds::split(&app.data);
             let b_run = queue
                 .iter()
-                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "running")
+                .filter(|b| {
+                    app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref())
+                        && b.state == "running"
+                })
                 .count();
             let b_que = queue
                 .iter()
-                .filter(|b| app.matches_project_name(b.project.as_deref()) && b.state == "queued")
+                .filter(|b| {
+                    app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref())
+                        && b.state == "queued"
+                })
                 .count();
             let runs = app.data.reviews.as_deref().unwrap_or(&[]);
             let r_run = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "running")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "running"
+                })
                 .count();
             let r_que = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "queued")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "queued"
+                })
                 .count();
             let r_dra = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id) && r.state == "drafted")
+                .filter(|r| {
+                    app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id)
+                        && r.state == "drafted"
+                })
                 .count();
             (
                 app.focused_projects.len(),
@@ -364,7 +396,7 @@ fn uptime(secs: u64) -> String {
 
 fn draw_builds(app: &App, frame: &mut Frame, area: Rect) {
     let (mut queue, _) = builds::split(&app.data);
-    queue.retain(|b| app.matches_project_name(b.project.as_deref()));
+    queue.retain(|b| app.matches_project_name(crate::app::ViewId::Dashboard, b.project.as_deref()));
     let lines: Vec<Line> = if app.data.builds.is_none() {
         vec![Line::from("loading…".dim())]
     } else if queue.is_empty() {
@@ -406,7 +438,7 @@ fn draw_reviews(app: &App, frame: &mut Frame, area: Rect) {
         Some(runs) => {
             let runs: Vec<&ReviewDto> = runs
                 .iter()
-                .filter(|r| app.matches_project_id(&r.project_id))
+                .filter(|r| app.matches_project_id(crate::app::ViewId::Dashboard, &r.project_id))
                 .collect();
             if runs.is_empty() {
                 lines.push(Line::from("no review runs yet".dim()));
@@ -469,7 +501,7 @@ fn draw_events(app: &App, frame: &mut Frame, area: Rect) {
     let visible: Vec<&EventDto> = app
         .events
         .iter()
-        .filter(|e| app.matches_event(e))
+        .filter(|e| app.matches_event(crate::app::ViewId::Dashboard, e))
         .take(EVENTS_SHOWN)
         .collect();
     let lines: Vec<Line> = if visible.is_empty() {

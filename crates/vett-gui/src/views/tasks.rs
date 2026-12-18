@@ -26,11 +26,13 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             eng.press('n');
         }
     });
-    let shown = super::filter_bar(
+    let facets: Vec<TaskDto> =
+        super::unrefined(eng, "tasks", |a| visible(a).into_iter().cloned().collect());
+    super::filter_bar(
         ui,
         eng,
         "tasks",
-        &list,
+        &facets,
         &[
             super::menu("Status", "status"),
             super::menu("Priority", "priority"),
@@ -45,7 +47,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Name", "name"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if list.is_empty() {
             if eng.app.data.tasks.is_none() {
@@ -63,8 +64,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             col("PR", Width::Fixed(64.0)),
             col("UPDATED", Width::Fixed(96.0)),
         ];
-        let clicked = widgets::table(ui, "tasks", &cols, shown.len(), tsel, |ui, i, c| {
-            let t = &list[shown[i]];
+        let clicked = widgets::table(ui, "tasks", &cols, list.len(), sel, |ui, i, c| {
+            let t = &list[i];
             match c {
                 0 => {
                     widgets::status(ui, &t.status);
@@ -79,7 +80,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         });
         if let Some((i, double)) = clicked {
-            eng.app.tasks.sel.set_cursor(shown[i], list.len());
+            eng.app.tasks.sel.set_cursor(i, list.len());
             if double {
                 eng.press('l');
             }
@@ -153,33 +154,4 @@ fn task_inspector(ui: &mut Ui, eng: &mut Engine, t: &TaskDto) {
     }
     widgets::kv_text(ui, "created", &widgets::when(&t.created_at));
     widgets::kv_text(ui, "updated", &widgets::when(&t.updated_at));
-}
-
-impl crate::query::Row for TaskDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "status" | "is" => one(&self.status),
-            "priority" => one(&self.priority),
-            "project" => one(&self.project),
-            "kind" => one(&self.kind),
-            "owner" => opt(self.owner.as_deref()),
-            "updated" => one(&self.updated_at),
-            "created" => one(&self.created_at),
-            "name" => one(&self.name),
-            "pr" => self
-                .pr_number
-                .map(|n| vec![n.to_string()])
-                .unwrap_or_default(),
-            "has" => super::is(&[
-                ("pr", self.pr_number.is_some()),
-                ("issue", self.issue.is_some()),
-            ]),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!("{} {} {}", self.name, self.branch, self.project)
-    }
 }

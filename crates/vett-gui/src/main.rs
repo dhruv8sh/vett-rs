@@ -40,7 +40,30 @@ fn vett_binary() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn main() -> eframe::Result {
+fn parse_launch_args() -> engine::LaunchArgs {
+    let mut args = engine::LaunchArgs::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--open" => args.open = it.next(),
+            "--script" => args.script = it.next().map(PathBuf::from),
+            "--trace-out" => args.trace_out = it.next().map(PathBuf::from),
+            other if other.starts_with("vett://") && args.open.is_none() => {
+                args.open = Some(other.to_string());
+            }
+            _ => {}
+        }
+    }
+    args
+}
+
+fn main() -> std::process::ExitCode {
+    let mut launch = parse_launch_args();
+    let script_slot = launch
+        .script
+        .as_ref()
+        .map(|_| std::sync::Arc::new(std::sync::Mutex::new(None)));
+    launch.script_result.clone_from(&script_slot);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vett")
@@ -51,13 +74,30 @@ fn main() -> eframe::Result {
         multisampling: 4,
         ..Default::default()
     };
-    eframe::run_native(
+    if let Err(e) = eframe::run_native(
         "vett",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let engine = engine::Engine::start(cc.egui_ctx.clone())?;
+            let engine = engine::Engine::start_with(cc.egui_ctx.clone(), launch)?;
             Ok(Box::new(app::App::new(engine, cc.egui_ctx.clone())))
         }),
-    )
+    ) {
+        eprintln!("vett-gui failed: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    if let Some(slot) = script_slot
+        && let Some(report) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    {
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+        if !report.passed {
+            return std::process::ExitCode::FAILURE;
+        }
+    }
+    std::process::ExitCode::SUCCESS
 }

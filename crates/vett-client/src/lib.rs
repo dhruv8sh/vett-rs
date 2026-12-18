@@ -2,6 +2,7 @@
 
 mod authoring;
 mod error;
+pub mod flow;
 mod forge;
 mod milestones;
 mod reviews;
@@ -9,6 +10,7 @@ mod selection;
 mod settings;
 mod sse;
 mod tasks;
+pub mod trace;
 mod worktrees;
 
 use std::fs::OpenOptions;
@@ -46,6 +48,8 @@ const GIT_REPO_ENV: &[&str] = &[
 ];
 pub use sse::{EventStream, Since};
 pub use tasks::SUGGEST_BASE_TIMEOUT;
+pub use trace::TraceTap;
+use vett_api::trace::{TraceKind, TraceSource};
 
 /// What the daemon said about its version on the last response this client received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,6 +89,7 @@ pub struct Client {
     response_timeout: Duration,
     daemon_version: std::sync::Arc<std::sync::Mutex<DaemonVersion>>,
     daemon_build: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    trace: Option<TraceTap>,
 }
 
 impl Client {
@@ -96,6 +101,24 @@ impl Client {
             response_timeout: RESPONSE_TIMEOUT,
             daemon_version: std::sync::Arc::default(),
             daemon_build: std::sync::Arc::default(),
+            trace: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_trace(mut self, trace: TraceTap) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    #[must_use]
+    pub fn trace(&self) -> Option<&TraceTap> {
+        self.trace.as_ref()
+    }
+
+    pub fn record_trace(&self, source: TraceSource, kind: TraceKind) {
+        if let Some(tap) = &self.trace {
+            tap.record(source, kind);
         }
     }
 
@@ -211,10 +234,41 @@ impl Client {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<T, ClientError> {
-        let answered = async { decode(self.send(method, path, body).await?).await };
-        tokio::time::timeout(limit, answered)
+        let started = Instant::now();
+        let method_name = method.to_string();
+        let answered = async {
+            let resp = self.send(method, path, body).await?;
+            let status = resp.status().as_u16();
+            decode(resp).await.map(|v| (status, v))
+        };
+        let res = tokio::time::timeout(limit, answered)
             .await
-            .map_err(|_| self.not_responding(limit))?
+            .map_err(|_| self.not_responding(limit))
+            .and_then(|r| r);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &res {
+            Ok((status, _)) => self.record_trace(
+                TraceSource::Client,
+                TraceKind::Http {
+                    method: method_name,
+                    path: path.split('?').next().unwrap_or(path).to_string(),
+                    status: Some(*status),
+                    duration_ms,
+                    error: None,
+                },
+            ),
+            Err(err) => self.record_trace(
+                TraceSource::Client,
+                TraceKind::Http {
+                    method: method_name,
+                    path: path.split('?').next().unwrap_or(path).to_string(),
+                    status: None,
+                    duration_ms,
+                    error: Some(err.to_string()),
+                },
+            ),
+        }
+        res.map(|(_, v)| v)
     }
 
     fn not_responding(&self, waited: Duration) -> ClientError {

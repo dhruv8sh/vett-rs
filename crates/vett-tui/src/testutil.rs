@@ -35,7 +35,18 @@ pub fn app() -> App {
 
 /// An app before anything was fetched.
 pub fn app_fresh() -> App {
-    App::new(Instant::now(), WALL.parse().unwrap())
+    let mut app = App::new(Instant::now(), WALL.parse().unwrap());
+    // Tests must never write capture bundles into the real user directory.
+    app.captures_dir = Some(test_captures_dir());
+    app
+}
+
+/// A per-process scratch directory for capture bundles written by tests.
+pub fn test_captures_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().expect("temp dir"))
+        .path()
+        .join("captures")
 }
 
 pub fn key(c: char) -> Msg {

@@ -107,6 +107,14 @@ pub enum Effect {
     /// Write `text` to `path` (relative to the TUI's directory); answered with
     /// `Msg::Done(Done::Written)` or `Msg::Failed`.
     WriteFile { path: String, text: String },
+    /// Copy `text` to the system clipboard (off the UI thread); answered with
+    /// `Msg::ClipboardCopied` where `what` names the copied thing.
+    ClipboardCopy { text: String, what: String },
+    /// Open `path` with the default app (`reveal`: show it in the file manager); failures
+    /// answer with `Msg::Failed`.
+    OpenPath { path: String, reveal: bool },
+    /// Read the system clipboard (off the UI thread); answered with `Msg::ClipboardPasted`.
+    ClipboardPaste,
     /// Add and remove labels of the item on GitHub, in one call; answered with
     /// `Msg::Done(Done::ItemUpdated)` or `Msg::Failed`.
     EditLabels {
@@ -353,4 +361,7 @@ pub enum EditTarget {
     ReviewSummary { review_id: String, session: u64 },
     /// The body in author form `session` (a pull request or issue being written).
     AuthorBody { session: u64 },
+    /// The JSON of a workflow in Settings › Workflows: a saved profile, or `None` for the
+    /// current workspace.
+    Workflow(Option<String>),
 }

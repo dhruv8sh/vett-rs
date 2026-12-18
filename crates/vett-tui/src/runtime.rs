@@ -47,6 +47,14 @@ pub struct Options {
     /// Runs sessions in the host's own terminal instead of a terminal window (`vett-gui`);
     /// `None`: the TUI's behaviour, a new terminal window per session.
     pub embed: Option<Embed>,
+    /// Custom tabs configuration (`tabs.json`).
+    pub tabs_file: Option<PathBuf>,
+    /// Directory where diagnostic bug bundles are saved.
+    pub captures_dir: Option<PathBuf>,
+    /// Initial deep link (`vett://...`), flow JSON file, or tab id.
+    pub open: Option<String>,
+    /// Declarative UI/flow test script JSON (`--script`).
+    pub script: Option<PathBuf>,
 }
 
 /// A command for the host's own terminal: a launched agent session or a shell.
@@ -118,6 +126,91 @@ impl Signals {
     }
 }
 
+/// Applies `options.tabs_file`, `options.captures_dir`, `client.trace()`, and `options.open`
+/// onto `app`.
+pub fn configure_app(app: &mut App, client: &Client, options: &Options) -> anyhow::Result<()> {
+    app.tabs_path.clone_from(&options.tabs_file);
+    app.workflows_dir = options
+        .tabs_file
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("workflows"));
+    app.active_workflow = app
+        .workflows_dir
+        .as_deref()
+        .and_then(vett_client::flow::active_workflow);
+    app.captures_dir.clone_from(&options.captures_dir);
+    app.trace = client.trace().cloned();
+    if let Some(path) = &options.tabs_file {
+        // An unreadable tabs.json is moved aside (never silently dropped) and the app starts
+        // with defaults, so one bad file cannot lock the user out of the UI.
+        let (config, warning) = vett_client::flow::load_tab_config_or_quarantine(path);
+        app.tab_config = config;
+        if let Some(warning) = warning {
+            app.error(warning);
+        }
+    }
+    if let Some(open) = &options.open {
+        // A bad target must not stop the window from opening (the GUI is launched detached, so
+        // a startup error would vanish): show it in the app instead. Scripts still fail fast.
+        if let Err(e) = apply_open_target(app, open) {
+            if options.script.is_some() {
+                anyhow::bail!("{e}");
+            }
+            app.error(format!("--open: {e}"));
+        }
+    }
+    Ok(())
+}
+
+pub use crate::open_target::apply_open_target;
+
+/// Runs a `--script` headlessly against the live daemon without needing a TTY terminal.
+pub async fn run_script(
+    client: Client,
+    options: Options,
+    script_path: &Path,
+) -> anyhow::Result<vett_api::flow::ScriptReport> {
+    let mut runner =
+        crate::script::ScriptRunner::load(script_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let options = Arc::new(options);
+    let (tx, mut rx) = unbounded_channel::<Msg>();
+    let sse = tokio::spawn(sse_loop(client.clone(), tx.clone()));
+    let mut app = App::new(Instant::now(), jiff::Timestamp::now());
+    configure_app(&mut app, &client, &options)?;
+    let mut pending = app.init();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let report = loop {
+        for effect in std::mem::take(&mut pending) {
+            let fetch_opts = app.prepare_fetch_for(&effect);
+            spawn_effect(
+                client.clone(),
+                options.clone(),
+                fetch_opts,
+                tx.clone(),
+                effect,
+            );
+        }
+        match runner.tick(&mut app, "tui-script", options.captures_dir.as_deref()) {
+            crate::script::ScriptTick::Continue(fx) => {
+                pending.extend(fx);
+                continue;
+            }
+            crate::script::ScriptTick::Wait => {}
+            crate::script::ScriptTick::Finished(report) => break report,
+        }
+        let msg = tokio::select! {
+            _ = tick.tick() => Msg::Tick { now: Instant::now(), wall: jiff::Timestamp::now() },
+            Some(msg) = rx.recv() => msg,
+        };
+        (pending, _) = step(&mut app, msg);
+    };
+    sse.abort();
+    Ok(report)
+}
+
 async fn event_loop(
     guard: &mut TerminalGuard,
     signals: &mut Signals,
@@ -127,6 +220,7 @@ async fn event_loop(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
 ) -> anyhow::Result<()> {
     let mut app = App::new(Instant::now(), jiff::Timestamp::now());
+    configure_app(&mut app, client, options)?;
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -178,6 +272,7 @@ async fn event_loop(
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Msg::Key(key),
                 Some(Ok(Event::Mouse(event))) => Msg::Mouse { event, at: Instant::now() },
                 Some(Ok(Event::FocusLost)) => Msg::FocusLost,
+                Some(Ok(Event::Paste(text))) => Msg::Paste(text),
                 Some(Ok(_)) => {
                     // Resize and the like: just redraw.
                     redraw = true;
@@ -280,6 +375,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetParent { .. } => "a parent change",
         Effect::SetBlockedBy { .. } => "a dependency change",
         Effect::WriteFile { .. } => "an export",
+        Effect::ClipboardCopy { .. } | Effect::ClipboardPaste => "a clipboard access",
+        Effect::OpenPath { .. } => "a file open",
         Effect::LoadNextVersions { .. } | Effect::PlanRoll { .. } => "a milestone lookup",
         Effect::CreateMilestone { .. }
         | Effect::EditMilestone(_)
@@ -371,6 +468,37 @@ async fn execute(
                 error: ErrorBody::internal(e.to_string()),
             },
         },
+        Effect::ClipboardCopy { text, what } => {
+            let result = tokio::task::spawn_blocking(move || {
+                vett_launch::clipboard::copy(&text).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            Msg::ClipboardCopied { what, result }
+        }
+        Effect::OpenPath { path, reveal } => {
+            let shown = path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                vett_client::trace::open_path(std::path::Path::new(&path), reveal)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match result {
+                Ok(()) => return None,
+                Err(e) => Msg::Failed {
+                    what: format!("cannot open {shown}"),
+                    error: ErrorBody::new(ErrorCode::Unavailable, e),
+                },
+            }
+        }
+        Effect::ClipboardPaste => {
+            let result = tokio::task::spawn_blocking(|| {
+                vett_launch::clipboard::paste().map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            Msg::ClipboardPasted(result)
+        }
         Effect::ListFiles { worktree } => {
             let dir = PathBuf::from(&worktree);
             let entries = tokio::task::spawn_blocking(move || vett_launch::files::list(&dir))

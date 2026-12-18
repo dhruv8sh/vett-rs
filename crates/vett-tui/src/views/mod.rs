@@ -11,6 +11,7 @@
 pub mod author;
 pub mod builds;
 pub mod dashboard;
+pub mod dashboard_cards;
 pub mod graph;
 pub mod item_edit;
 pub mod launch;
@@ -145,6 +146,24 @@ pub fn filter_mut(app: &mut App) -> Option<&mut Filter> {
     }
 }
 
+/// Every filter the base `view` owns, in a fixed order (what a tab saves and restores).
+pub fn view_filters_mut(app: &mut App, view: ViewId) -> Vec<&mut Filter> {
+    match view {
+        ViewId::Dashboard => Vec::new(),
+        ViewId::Reviews => vec![
+            &mut app.reviews.requests_filter,
+            &mut app.reviews.runs_filter,
+        ],
+        ViewId::Prs => vec![&mut app.prs.filter],
+        ViewId::Builds => vec![&mut app.builds.filter],
+        ViewId::Tasks => vec![&mut app.tasks.filter],
+        ViewId::Worktrees => vec![&mut app.worktrees.filter],
+        ViewId::Milestones => vec![&mut app.milestones.filter],
+        ViewId::Settings => vec![&mut app.settings.filter],
+        ViewId::Graph => vec![&mut app.graph.filter],
+    }
+}
+
 /// Puts every list's cursor back on its row among the rows now shown (a filter changed).
 pub fn refollow(app: &mut App) {
     dashboard::on_loaded(app);
@@ -201,6 +220,41 @@ fn pane_sel(app: &mut App, pane: PaneId) -> Option<&mut ListSelection> {
         PaneId::SettingsRows => &mut app.settings.sel,
         PaneId::SettingsSections => return None,
     })
+}
+
+/// `pane`'s cursor row (read-only twin of the selection lookup).
+#[must_use]
+pub fn pane_cursor(app: &App, pane: PaneId) -> Option<usize> {
+    Some(match pane {
+        PaneId::Projects => app.dashboard.sel.cursor(),
+        PaneId::Prs => app.prs.sel.cursor(),
+        PaneId::Builds => app.builds.sel.cursor(),
+        PaneId::Tasks => app.tasks.sel.cursor(),
+        PaneId::Graph => app.graph.sel.cursor(),
+        PaneId::Worktrees => app.worktrees.sel.cursor(),
+        PaneId::Milestones => app.milestones.sel.cursor(),
+        PaneId::Requests => app.reviews.requests.cursor(),
+        PaneId::Runs => app.reviews.runs.cursor(),
+        PaneId::SettingsRows => app.settings.sel.cursor(),
+        _ => return None,
+    })
+}
+
+/// The texts of every filter the base `view` owns, in [`view_filters_mut`] order.
+#[must_use]
+pub fn view_filter_texts(app: &App, view: ViewId) -> Vec<String> {
+    let t = |f: &Filter| f.text().to_string();
+    match view {
+        ViewId::Dashboard => Vec::new(),
+        ViewId::Reviews => vec![t(&app.reviews.requests_filter), t(&app.reviews.runs_filter)],
+        ViewId::Prs => vec![t(&app.prs.filter)],
+        ViewId::Builds => vec![t(&app.builds.filter)],
+        ViewId::Tasks => vec![t(&app.tasks.filter)],
+        ViewId::Worktrees => vec![t(&app.worktrees.filter)],
+        ViewId::Milestones => vec![t(&app.milestones.filter)],
+        ViewId::Settings => vec![t(&app.settings.filter)],
+        ViewId::Graph => vec![t(&app.graph.filter)],
+    }
 }
 
 /// Moves `pane`'s cursor (the wheel over it), without focusing it.
@@ -264,6 +318,10 @@ pub fn poll(app: &mut App) -> Vec<Effect> {
             fx
         }
         ViewId::Settings => settings::on_show(app),
+        ViewId::Dashboard => {
+            dashboard_cards::on_show(app);
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }
@@ -280,6 +338,7 @@ pub fn on_edited(app: &mut App, target: &EditTarget, text: &str) -> Vec<Effect> 
             reviews::on_edited(app, target, text)
         }
         EditTarget::AuthorBody { session } => author::on_edited(app, *session, text),
+        EditTarget::Workflow(name) => crate::workflows::on_edited(app, name.as_deref(), text),
     }
 }
 

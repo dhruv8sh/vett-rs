@@ -48,11 +48,14 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         },
     );
-    let shown = super::filter_bar(
+    let facets: Vec<WorktreeRowDto> = super::unrefined(eng, "worktrees", |a| {
+        visible(a).into_iter().cloned().collect()
+    });
+    super::filter_bar(
         ui,
         eng,
         "worktrees",
-        &list,
+        &facets,
         &[
             super::menu("Project", "project"),
             super::menu("State", "is"),
@@ -65,7 +68,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Agents", "agents"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if list.is_empty() {
             if eng.app.data.worktrees.is_none() {
@@ -83,8 +85,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             col("PR", Width::Fixed(70.0)),
             col("SUGGESTION", Width::Fixed(110.0)),
         ];
-        let clicked = widgets::table(ui, "worktrees", &cols, shown.len(), tsel, |ui, i, c| {
-            let w = &list[shown[i]];
+        let clicked = widgets::table(ui, "worktrees", &cols, list.len(), sel, |ui, i, c| {
+            let w = &list[i];
             match c {
                 0 => {
                     let b = w.branch.as_deref().unwrap_or(if w.detached {
@@ -115,7 +117,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         });
         if let Some((i, double)) = clicked {
-            eng.app.worktrees.sel.set_cursor(shown[i], list.len());
+            eng.app.worktrees.sel.set_cursor(i, list.len());
             if double {
                 eng.press('t');
             }
@@ -201,39 +203,5 @@ fn wt_inspector(ui: &mut Ui, eng: &mut Engine, w: &WorktreeRowDto) {
                 }
             });
         }
-    }
-}
-
-impl crate::query::Row for WorktreeRowDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        let agents = self.agents.as_ref().map_or(0, Vec::len);
-        match key {
-            "project" => one(&self.project),
-            "kind" => one(&self.kind),
-            "is" | "state" => super::is(&[
-                ("missing", self.missing),
-                ("dirty", self.dirty == Some(true)),
-                ("clean", self.dirty == Some(false)),
-                ("detached", self.detached),
-                ("active", agents > 0),
-                ("idle", agents == 0),
-                ("unpushed", self.unpushed.is_some_and(|n| n > 0)),
-            ]),
-            "suggestion" => opt(self.suggestion.as_deref()),
-            "task" => opt(self.task.as_deref()),
-            "branch" => opt(self.branch.as_deref()),
-            "agents" => one(&agents.to_string()),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} {}",
-            self.branch.as_deref().unwrap_or(""),
-            self.path,
-            self.project
-        )
     }
 }

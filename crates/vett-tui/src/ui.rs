@@ -7,7 +7,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
 
-use crate::app::{App, Modal, ViewId};
+use crate::app::{App, Modal};
 use crate::msg::Connection;
 use crate::theme;
 use crate::views;
@@ -16,7 +16,10 @@ use crate::widgets::{ModalHit, Scroll};
 
 /// Global keys, for the help overlay.
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
-    ("1-7", "switch view (tab / shift-tab cycle)"),
+    (
+        "1-9 / 10+ / 0",
+        "switch tab by number (auto-waits for 10+ when >9 tabs; 0 opens switcher)",
+    ),
     (
         "/",
         "filter the focused list (any column, labels, milestone)",
@@ -30,6 +33,12 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("g/G", "first / last"),
     ("r", "refresh this view"),
     ("F", "focus repos for this session (empty = all)"),
+    ("T", "save view as custom tab (with condition picker)"),
+    ("E", "rename / edit custom tab"),
+    ("X", "delete custom tab (active or pick)"),
+    ("W", "workflows (copy, paste, export, import, switch)"),
+    ("!", "capture bug bundle (UI trace + network + snapshot)"),
+    ("Z", "browse saved bug reports (copy, open, repro steps)"),
     ("?", "this help"),
     ("q, ctrl-c", "quit"),
 ];
@@ -78,10 +87,21 @@ pub fn draw(app: &App, frame: &mut Frame) {
         .areas(frame.area());
         (tabs, body, status)
     };
-    let titles: Vec<String> = ViewId::ALL
+    let resolved_tabs = app.tabs();
+    let titles: Vec<String> = resolved_tabs
         .iter()
         .enumerate()
-        .map(|(i, v)| format!("{} {}", i + 1, v.title()))
+        .map(|(i, t)| {
+            let prefix = match t.shortcut {
+                Some(sc) => format!("{sc} "),
+                None => format!("{} ", i + 1),
+            };
+            if t.is_custom() {
+                format!("{prefix}*{}", t.title)
+            } else {
+                format!("{prefix}{}", t.title)
+            }
+        })
         .collect();
     // `Tabs` draws ` title ` per tab, a one-cell divider between.
     let mut x = tabs.x;
@@ -95,7 +115,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     }
     frame.render_widget(
         Tabs::new(titles)
-            .select(app.view.index())
+            .select(app.active_tab_index())
             .highlight_style(Style::new().bold().reversed()),
         tabs,
     );
@@ -107,14 +127,23 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Some(Modal::Confirm { dialog, .. }) => Some(dialog.render(frame)),
         Some(Modal::Picker { picker, .. }) => Some(picker.render(frame)),
         Some(Modal::Notice(notice)) => Some(notice.render(frame)),
+        Some(Modal::CaptureSaved(d)) => Some(d.dialog.render(frame)),
         Some(
             Modal::Input { dialog, .. }
             | Modal::LinkInput { dialog, .. }
-            | Modal::GraphInput { dialog, .. },
+            | Modal::GraphInput { dialog, .. }
+            | Modal::CaptureInput(dialog)
+            | Modal::WorkflowInput { dialog, .. },
         ) => Some(dialog.render(frame)),
-        Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
-            Some(picker.render(frame))
+        Some(Modal::SaveTabForm(form)) => {
+            Some(crate::tabs::render_save_tab_form(form, app.view, frame))
         }
+        Some(
+            Modal::LabelPicker { picker, .. }
+            | Modal::FocusProjects(picker)
+            | Modal::TabQueryPicker { picker, .. }
+            | Modal::TabRepoPicker { picker, .. },
+        ) => Some(picker.render(frame)),
         Some(Modal::Launch(form)) => Some(crate::views::launch::render(form, frame)),
         Some(Modal::ReviewStart(form)) => Some(crate::views::review_start::render(form, frame)),
         Some(Modal::NewTask(form)) => Some(crate::views::new_task::render(form, frame, app.now)),
@@ -164,7 +193,12 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
     } else {
         Span::from("  [F] focus").dim()
     };
-    right.extend([conn, focus_hint, Span::from("  ? help ").dim()]);
+    right.extend([
+        conn,
+        focus_hint,
+        Span::from("  Z bugs").dim(),
+        Span::from("  ? help ").dim(),
+    ]);
     let right_w: usize = right.iter().map(Span::width).sum();
     let room = usize::from(width).saturating_sub(right_w + 1);
     let left = match &app.status {
@@ -180,7 +214,14 @@ fn status_line(app: &App, width: u16) -> Paragraph<'static> {
             Connection::Disconnected { reason } => {
                 Span::from(reason.chars().take(room).collect::<String>()).dim()
             }
-            _ => Span::from(""),
+            _ => app.last_capture.as_ref().map_or_else(
+                || Span::from(""),
+                |p| {
+                    let full = format!("bug report: {}", p.display());
+                    let skip = full.chars().count().saturating_sub(room);
+                    Span::from(full.chars().skip(skip).collect::<String>()).dim()
+                },
+            ),
         },
     };
     let pad = usize::from(width).saturating_sub(left.width() + right_w);

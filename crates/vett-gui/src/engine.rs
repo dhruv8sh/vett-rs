@@ -9,15 +9,25 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use eframe::egui;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use vett_client::Client;
+use vett_api::flow::ScriptReport;
+use vett_client::{Client, TraceTap};
 use vett_paths::Paths;
 use vett_tui::app::{App, step};
 use vett_tui::effect::Effect;
 use vett_tui::msg::Msg;
 use vett_tui::runtime::{self, Embed, Embedded, Options};
+use vett_tui::script::{ScriptRunner, ScriptTick};
 
 /// How often the app gets a tick (it drives refreshes and log polling).
 pub const TICK: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Default)]
+pub struct LaunchArgs {
+    pub open: Option<String>,
+    pub script: Option<PathBuf>,
+    pub trace_out: Option<PathBuf>,
+    pub script_result: Option<Arc<std::sync::Mutex<Option<ScriptReport>>>>,
+}
 
 pub struct Engine {
     pub app: App,
@@ -32,23 +42,38 @@ pub struct Engine {
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
     /// The app's state changed in a way that shows: its frame must be drawn again.
     pub dirty: bool,
+    /// Active `--script` runner and shared result slot.
+    pub script: Option<ScriptRunner>,
+    pub script_result: Option<Arc<std::sync::Mutex<Option<ScriptReport>>>>,
     /// Whether cheap GitHub list counts were prefetched once status reported headroom.
     prefetched_forge: bool,
-    /// Each list's GitHub-style query text, by list id.
-    pub queries: std::collections::HashMap<&'static str, String>,
 }
 
 impl Engine {
-    pub fn start(wake: egui::Context) -> anyhow::Result<Self> {
+    pub fn start_with(wake: egui::Context, launch: LaunchArgs) -> anyhow::Result<Self> {
         let paths = Paths::resolve().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let client = crate::client(&paths);
+        let tap = TraceTap::default();
+        if let Some(trace_path) = &launch.trace_out {
+            tap.enable_jsonl(trace_path)
+                .with_context(|| format!("cannot open trace file {}", trace_path.display()))?;
+        }
+        let client = crate::client(&paths).with_trace(tap);
         let (session_tx, sessions) = std::sync::mpsc::channel();
         let session_wake = wake.clone();
         let embed = Embed(Arc::new(move |e: Embedded| {
             let _ = session_tx.send(e);
             session_wake.request_repaint();
         }));
-        let options = Arc::new(options(&paths, embed));
+        let mut opts = options(&paths, embed);
+        opts.tabs_file = Some(paths.tabs_file());
+        opts.captures_dir = Some(paths.captures_dir());
+        opts.open = launch.open;
+        opts.script.clone_from(&launch.script);
+        let options = Arc::new(opts);
+        let script = match &launch.script {
+            Some(path) => Some(ScriptRunner::load(path).map_err(|e| anyhow::anyhow!("{e}"))?),
+            None => None,
+        };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("vett-gui-io")
@@ -68,8 +93,10 @@ impl Engine {
             }
         });
         rt.spawn(runtime::sse_loop(client.clone(), inner_tx.clone()));
+        let mut app = App::new(Instant::now(), jiff::Timestamp::now());
+        runtime::configure_app(&mut app, &client, &options)?;
         let mut engine = Self {
-            app: App::new(Instant::now(), jiff::Timestamp::now()),
+            app,
             client,
             options,
             rt,
@@ -78,8 +105,9 @@ impl Engine {
             last_tick: Instant::now(),
             sessions,
             dirty: true,
+            script,
+            script_result: launch.script_result,
             prefetched_forge: false,
-            queries: std::collections::HashMap::new(),
         };
         let effects = engine.app.init();
         engine.run(effects);
@@ -95,6 +123,11 @@ impl Engine {
         }
         let _ = tx; // the forwarder holds its own sender
         Ok(engine)
+    }
+
+    pub fn select_tab_index(&mut self, idx: usize) {
+        self.app.select_tab_index(idx);
+        self.dirty = true;
     }
 
     /// Feeds `msg` to the app and runs what it asks for.
@@ -125,6 +158,27 @@ impl Engine {
     pub fn pump(&mut self) -> Duration {
         while let Ok(msg) = self.rx.try_recv() {
             self.send(msg);
+        }
+        if let Some(mut runner) = self.script.take() {
+            let cap_dir = self.app.captures_dir.clone();
+            match runner.tick(&mut self.app, "gui-script", cap_dir.as_deref()) {
+                ScriptTick::Continue(fx) => {
+                    self.run(fx);
+                    self.script = Some(runner);
+                    self.dirty = true;
+                }
+                ScriptTick::Wait => {
+                    self.script = Some(runner);
+                }
+                ScriptTick::Finished(report) => {
+                    if let Some(slot) = &self.script_result {
+                        *slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+                    }
+                    self.app.quit = true;
+                }
+            }
         }
         self.maybe_prefetch_forge();
         let since = self.last_tick.elapsed();
@@ -236,5 +290,9 @@ fn options(paths: &Paths, embed: Embed) -> Options {
         codex: config.agents.codex,
         launchers: paths.data_dir.join("launchers"),
         embed: Some(embed),
+        tabs_file: None,
+        captures_dir: None,
+        open: None,
+        script: None,
     }
 }

@@ -2,11 +2,13 @@ mod apps;
 mod author;
 mod branch;
 mod build;
+mod capture;
 mod config;
 mod cost;
 pub mod daemon;
 mod doctor;
 mod events;
+mod flow;
 mod gh;
 mod gui;
 mod issue_graph;
@@ -45,7 +47,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         command,
         Command::Daemon(_)
             | Command::Stop
-            | Command::Tui
+            | Command::Tui(_)
             | Command::Gui(_)
             | Command::Update(_)
             | Command::Doctor(_)
@@ -84,8 +86,12 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Gh { command } => gh::run(&ctx, command).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
-        Command::Tui => tui::run(&ctx).await,
+        Command::Tui(args) => tui::run(&ctx, args).await,
         Command::Gui(args) => gui::run(&ctx, args).await,
+        Command::Tab { command } => flow::tab(&ctx, command),
+        Command::Capture { command } => capture::run(&ctx, command),
+        Command::Flow { command } => flow::flow(&ctx, command).await,
+        Command::Workflow { command } => flow::workflow(&ctx, command),
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {

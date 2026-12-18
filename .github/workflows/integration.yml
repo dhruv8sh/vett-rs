@@ -1,0 +1,112 @@
+# Integration CI gate: smoke-tests the real `vett` binary (daemon + CLI + TUI script with live
+# trace capture) on Linux and macOS, and verifies the native `vett-gui` crate (excluded from
+# Cargo's default-members) passes clippy + tests. Workspace tests/clippy/fmt live in ci.yml.
+name: integration
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  flow-e2e:
+    name: flow & script smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # Git identity via env, not `git config --global`: the smoke gate points HOME at a temp
+    # dir, which hides ~/.gitconfig (Linux git then refuses to commit with an empty ident).
+    env:
+      GIT_AUTHOR_NAME: vett-ci
+      GIT_AUTHOR_EMAIL: ci@example.com
+      GIT_COMMITTER_NAME: vett-ci
+      GIT_COMMITTER_EMAIL: ci@example.com
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Build vett binary
+        run: cargo build -p vett-rs --locked --bin vett
+      - name: Live binary script & trace smoke gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          gate_dir="$(mktemp -d /tmp/vett-ci-gate.XXXXXX)"
+          art_dir="/tmp/vett-ci-artifacts"
+          rm -rf "$art_dir"
+          trap 'VETT_HOME="$gate_dir/home" VETT_NO_AUTOSTART=1 target/debug/vett daemon stop >/dev/null 2>&1 || true' EXIT
+
+          export VETT_HOME="$gate_dir/home"
+          export HOME="$gate_dir/user"
+          mkdir -p "$HOME" "$gate_dir/repo" "$art_dir"
+          git -C "$gate_dir/repo" init -q -b main
+          echo "gate" > "$gate_dir/repo/README.md"
+          git -C "$gate_dir/repo" add .
+          git -C "$gate_dir/repo" commit -q -m "init"
+
+          bin="target/debug/vett"
+          "$bin" --json project add "$gate_dir/repo" > /dev/null
+
+          cat > "$gate_dir/wt.json" <<'JSON'
+          {
+            "id": "ci-wt",
+            "title": "CI WTs",
+            "position": 1,
+            "base_view": "worktrees",
+            "query": "is:clean"
+          }
+          JSON
+          "$bin" --json tab add "$gate_dir/wt.json" > /dev/null
+          "$bin" --json flow run ci-wt | grep -q '"tab_id": "ci-wt"'
+
+          cat > "$gate_dir/script.json" <<JSON
+          {
+            "version": 1,
+            "name": "ci-smoke",
+            "steps": [
+              { "op": "open_tab", "target": "ci-wt" },
+              { "op": "wait_loaded", "resource": "worktree_states", "timeout_ms": 20000 },
+              { "op": "assert_tab", "target": "ci-wt" },
+              { "op": "assert_count", "min": 1 },
+              { "op": "assert_no_errors" },
+              { "op": "capture_trace", "note": "ci smoke", "out": "$art_dir/bundle.json" }
+            ]
+          }
+          JSON
+          "$bin" --json tui --script "$gate_dir/script.json" --trace-out "$art_dir/trace.jsonl" > "$art_dir/script-report.json"
+          jq -e '.passed == true' "$art_dir/script-report.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: integration-trace-artifacts-${{ matrix.os }}
+          path: /tmp/vett-ci-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gui-gate:
+    name: gui build, clippy & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Install Linux windowing and OpenGL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev libgl1-mesa-dev
+      - name: Clippy and test vett-gui
+        run: |
+          cargo clippy -p vett-gui --locked --all-targets -- -D warnings
+          cargo test -p vett-gui --locked

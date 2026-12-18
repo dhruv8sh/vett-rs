@@ -28,11 +28,13 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         &format!("{running} running · {} listed", list.len()),
         |_| {},
     );
-    let shown = super::filter_bar(
+    let facets: Vec<BuildDto> =
+        super::unrefined(eng, "builds", |a| ordered(a).into_iter().cloned().collect());
+    super::filter_bar(
         ui,
         eng,
         "builds",
-        &list,
+        &facets,
         &[
             super::menu("State", "state"),
             super::menu("Project", "project"),
@@ -45,7 +47,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Project", "project"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if list.is_empty() {
             if eng.app.data.builds.is_none() {
@@ -68,8 +69,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             col("WHERE", Width::Fixed(90.0)),
             col("QUEUED", Width::Fixed(96.0)),
         ];
-        let clicked = widgets::table(ui, "builds", &cols, shown.len(), tsel, |ui, i, c| {
-            let b = &list[shown[i]];
+        let clicked = widgets::table(ui, "builds", &cols, list.len(), sel, |ui, i, c| {
+            let b = &list[i];
             match c {
                 0 => {
                     widgets::status(ui, &b.state);
@@ -89,7 +90,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         });
         if let Some((i, _)) = clicked {
-            eng.app.builds.sel.set_cursor(shown[i], list.len());
+            eng.app.builds.sel.set_cursor(i, list.len());
         }
     });
 }
@@ -148,28 +149,5 @@ fn build_inspector(ui: &mut Ui, eng: &mut Engine, b: &BuildDto) {
     match eng.app.builds.log.as_ref().filter(|l| l.id == b.id) {
         Some(l) => log(ui, "build", &l.text, l.complete),
         None => widgets::dim(ui, "loading…"),
-    }
-}
-
-impl crate::query::Row for BuildDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "state" | "is" => one(&self.state),
-            "project" => opt(self.project.as_deref()),
-            "where" => one(&self.ran_on),
-            "by" => one(&self.requested_by),
-            "task" => opt(self.task.as_deref()),
-            "queued" => one(&self.queued_at),
-            "exit" => self
-                .exit_code
-                .map(|c| vec![c.to_string()])
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!("{} {} {}", self.command, self.short_id, self.cwd)
     }
 }

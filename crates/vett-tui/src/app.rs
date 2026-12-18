@@ -4,18 +4,26 @@
 //! the app wants done is returned as [`Effect`]s for the [runtime](crate::runtime).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
+use vett_api::flow::{TabConfigFile, TabSpec};
+use vett_api::trace::{TraceKind, TraceSource};
 use vett_api::{
     BuildDto, EventDto, ListDto, MilestoneDto, ProjectDto, PullRequestDto, ReviewDraftDto,
     ReviewDto, ReviewPrRef, ReviewRequestDto, StatusDto, StreamFrameDto, TaskDto, WarningDto,
 };
+use vett_client::TraceTap;
 
 use crate::effect::{Effect, ItemRef};
 use crate::msg::{Connection, Done, Loaded, Msg, Resource};
 use crate::refresh::Refresh;
+use crate::tabs::chord::{
+    clear_tab_digit_hint, flush_expired_tab_digit, handle_pending_tab_digit, press_tab_digit,
+};
+use crate::tabs::tab_query_picker_key;
 use crate::views::{
     self, author, builds, dashboard, graph, item_edit, launch, milestones, new_task, prs,
     review_start, reviews, settings, tasks, worktrees,
@@ -31,6 +39,8 @@ const INFO_TTL: Duration = Duration::from_secs(6);
 const ERROR_TTL: Duration = Duration::from_secs(20);
 /// Two clicks on the same row within this time are a double click.
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// How long to wait for a second digit (e.g. `1` -> `0` for tab 10) when >9 tabs exist.
+pub const TAB_CHORD_DELAY: Duration = Duration::from_millis(450);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewId {
@@ -393,6 +403,16 @@ pub enum Action {
     PickMilestone(ItemRef),
     /// Open the label picker for `item` (from Milestone / View inspect popup).
     PickLabels(ItemRef),
+    /// Open the edit modal for custom tab `id`.
+    EditCustomTab(String),
+    /// Ask to remove saved custom tab `id` from `tabs.json`.
+    ConfirmDeleteCustomTab(String),
+    /// Remove custom tab `id` from `tabs.json`.
+    DeleteCustomTab(String),
+    /// Switch active tab to `id` (from the `0` tab switcher).
+    SwitchTab(String),
+    /// Execute a workflow menu action (`W`).
+    Workflow(crate::workflows::WorkflowAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +467,29 @@ pub enum Modal {
     },
     /// A pull request or issue being written (`p` in Tasks, `I`, `i` in a review draft).
     Author(Box<author::AuthorForm>),
+    /// Capture a diagnostic bug bundle (`!` globally).
+    CaptureInput(crate::widgets::InputDialog),
+    /// A saved bug bundle: copy / open / browse actions (`!` success, Settings › Bug reports).
+    CaptureSaved(crate::captures::SavedDialog),
+    /// Interactive condition picker for a custom tab (`T` globally, or `Ctrl+P` inside the form).
+    TabQueryPicker {
+        base_view: ViewId,
+        picker: ChecklistPicker,
+        match_any: bool,
+        return_to_form: Option<Box<crate::tabs::SaveTabForm>>,
+    },
+    /// Save or edit a custom tab (`T` / `E` globally).
+    SaveTabForm(Box<crate::tabs::SaveTabForm>),
+    /// Pick repositories for a custom tab's `Repos` scope (`p` inside [`Modal::SaveTabForm`]).
+    TabRepoPicker {
+        form: Box<crate::tabs::SaveTabForm>,
+        picker: ChecklistPicker,
+    },
+    /// Workflow paste, import, export, or save-as dialog (`W`).
+    WorkflowInput {
+        kind: crate::workflows::WorkflowInputKind,
+        dialog: crate::widgets::InputDialog,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,6 +569,8 @@ pub struct App {
     pub settings: settings::SettingsState,
     pub modal: Option<Modal>,
     pub status: Option<StatusMessage>,
+    /// Where the newest bug report of this session was saved (shown in the status line).
+    pub last_capture: Option<PathBuf>,
     pub connection: Connection,
     /// Daemon events seen, newest first (at most [`EVENT_HISTORY`]).
     pub events: VecDeque<EventDto>,
@@ -556,6 +601,37 @@ pub struct App {
     pub requests_seq: u64,
     pub prs_stream: StreamMerge<PullRequestDto>,
     pub requests_stream: StreamMerge<ReviewRequestDto>,
+    /// User-configured custom tabs and built-in tab customization (`tabs.json`).
+    pub tab_config: TabConfigFile,
+    /// Active custom tab id (`None` = built-in view `self.view`).
+    pub active_tab: Option<String>,
+    /// Saved filter state of tabs not currently shown (see `tabs::state::SavedViewState`).
+    pub tab_view_state: HashMap<String, crate::tabs::SavedViewState>,
+    /// The GUI's per-list query text boxes (live state of the shown tab).
+    pub host_queries: HashMap<&'static str, String>,
+    /// The selected rule chip of the active custom tab with `rules` (`None`: all matching).
+    /// Per tab: saved and restored with the rest of the tab's view state.
+    pub active_rule: Option<usize>,
+    /// Ephemeral custom tab opened via `--open` / deep link without modifying `tabs.json`.
+    pub transient_tab: Option<TabSpec>,
+    /// Where `tabs.json` is persisted.
+    pub tabs_path: Option<PathBuf>,
+    /// Directory storing named workflow profiles (`<config>/workflows`).
+    pub workflows_dir: Option<PathBuf>,
+    /// Currently active named workflow profile, if any.
+    pub active_workflow: Option<String>,
+    /// Cached saved-workflow list + Settings › Workflows preview state (owned by `workflows`).
+    pub workflows: crate::workflows::WorkflowsState,
+    /// Where bug capture bundles are written.
+    pub captures_dir: Option<PathBuf>,
+    /// Pending numeric tab prefix while waiting for a second digit (e.g. `1` -> `10`/`11`).
+    pub tab_digit: Option<(String, Instant)>,
+    /// Shared event tap (`Client` HTTP/SSE + TUI/GUI inputs/messages/effects).
+    pub trace: Option<TraceTap>,
+    /// Recent error strings observed during this session (for script assertions/captures).
+    pub script_errors: VecDeque<String>,
+    /// Total errors ever reported (the deque above is capped); scripts diff it per step.
+    pub script_error_count: u64,
 }
 
 impl App {
@@ -574,6 +650,7 @@ impl App {
             settings: settings::SettingsState::default(),
             modal: None,
             status: None,
+            last_capture: None,
             connection: Connection::Connecting,
             events: VecDeque::new(),
             refresh: Refresh::default(),
@@ -591,6 +668,21 @@ impl App {
             requests_seq: 0,
             prs_stream: StreamMerge::default(),
             requests_stream: StreamMerge::default(),
+            tab_config: TabConfigFile::default(),
+            active_tab: None,
+            tab_view_state: HashMap::new(),
+            host_queries: HashMap::new(),
+            active_rule: None,
+            transient_tab: None,
+            tabs_path: None,
+            workflows_dir: None,
+            active_workflow: None,
+            workflows: crate::workflows::WorkflowsState::default(),
+            captures_dir: None,
+            tab_digit: None,
+            trace: None,
+            script_errors: VecDeque::new(),
+            script_error_count: 0,
         }
     }
 
@@ -613,19 +705,19 @@ impl App {
         match effect {
             Effect::Fetch(Resource::MyPrs) => {
                 self.prs_seq += 1;
-                let has_visible = self
-                    .data
-                    .my_prs
-                    .as_ref()
-                    .is_some_and(|l| l.items.iter().any(|p| self.matches_repo(&p.repo)));
+                let has_visible = self.data.my_prs.as_ref().is_some_and(|l| {
+                    l.items
+                        .iter()
+                        .any(|p| self.matches_repo(ViewId::Prs, &p.repo))
+                });
                 self.prs.mine.streaming = !has_visible;
             }
             Effect::Fetch(Resource::ReviewRequests) => {
                 self.requests_seq += 1;
                 let has_visible = self.data.review_requests.as_ref().is_some_and(|l| {
-                    l.items
-                        .iter()
-                        .any(|r| self.matches_project_or_repo(&r.project_id, &r.repo))
+                    l.items.iter().any(|r| {
+                        self.matches_project_or_repo(ViewId::Reviews, &r.project_id, &r.repo)
+                    })
                 });
                 self.prs.requested.streaming = !has_visible;
             }
@@ -719,19 +811,49 @@ impl App {
         fx
     }
 
-    /// Whether the session is narrowed to a subset of projects.
+    /// The project filter list of `view`: the active custom tab's `projects` when that tab is
+    /// based on `view` and sets any, otherwise the session's `focused_projects`. A tab's scope
+    /// never leaks to other views (hidden ones compute their rows and cursors too).
+    #[must_use]
+    pub fn effective_projects(&self, view: ViewId) -> &[String] {
+        if let Some(spec) = self.active_tab_spec()
+            && crate::tabs::to_view(spec.base_view) == view
+            && !spec.projects.is_empty()
+        {
+            return &spec.projects;
+        }
+        &self.focused_projects
+    }
+
+    fn matches_project_entry(p: &ProjectDto, filter: &str) -> bool {
+        p.id == filter
+            || p.name.eq_ignore_ascii_case(filter)
+            || (!p.repo.is_empty()
+                && (p.repo.eq_ignore_ascii_case(filter)
+                    || p.repo
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|short| short.eq_ignore_ascii_case(filter))))
+    }
+
+    /// Whether the session (or active custom tab) is narrowed to a subset of projects.
     pub fn is_focused(&self) -> bool {
-        !self.focused_projects.is_empty()
+        !self.effective_projects(self.view).is_empty()
     }
 
     /// The [`ProjectDto`]s currently focused, in project list order.
     pub fn focused_project_list(&self) -> Vec<&ProjectDto> {
+        self.projects_in(self.effective_projects(self.view))
+    }
+
+    /// The [`ProjectDto`]s selected by `active`, in project list order.
+    fn projects_in(&self, active: &[String]) -> Vec<&ProjectDto> {
         let Some(projects) = &self.data.projects else {
             return Vec::new();
         };
         projects
             .iter()
-            .filter(|p| self.focused_projects.iter().any(|id| id == &p.id))
+            .filter(|p| active.iter().any(|f| Self::matches_project_entry(p, f)))
             .collect()
     }
 
@@ -740,7 +862,7 @@ impl App {
     pub fn focused_labels(&self) -> Vec<String> {
         let resolved = self.focused_project_list();
         if resolved.is_empty() {
-            return self.focused_projects.clone();
+            return self.effective_projects(self.view).to_vec();
         }
         resolved
             .into_iter()
@@ -754,33 +876,92 @@ impl App {
             .collect()
     }
 
+    /// Resolves any mix of project IDs, names, or `owner/repo` strings into `(portable_key, label)` pairs
+    /// so custom tabs store and display human-readable names rather than raw UUIDs.
+    #[must_use]
+    pub fn resolve_project_entries(&self, raw: &[String]) -> Vec<(String, String)> {
+        let projects = self.data.projects.as_deref().unwrap_or(&[]);
+        raw.iter()
+            .map(|entry| {
+                if let Some(p) = projects
+                    .iter()
+                    .find(|p| Self::matches_project_entry(p, entry))
+                {
+                    let label = if p.repo.is_empty() {
+                        p.name.clone()
+                    } else {
+                        p.repo.clone()
+                    };
+                    (label.clone(), label)
+                } else {
+                    (entry.clone(), entry.clone())
+                }
+            })
+            .collect()
+    }
+
+    /// Maps raw project IDs/selectors to portable `owner/repo` or project-name strings.
+    #[must_use]
+    pub fn portable_project_names(&self, ids: &[String]) -> Vec<String> {
+        self.resolve_project_entries(ids)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
     /// Whether `project_id` is in the focused set (or no focus is set).
-    pub fn matches_project_id(&self, project_id: &str) -> bool {
-        self.focused_projects.is_empty() || self.focused_projects.iter().any(|id| id == project_id)
+    pub fn matches_project_id(&self, view: ViewId, project_id: &str) -> bool {
+        self.matches_project_id_in(self.effective_projects(view), project_id)
+    }
+
+    pub(crate) fn matches_project_id_in(&self, active: &[String], project_id: &str) -> bool {
+        if active.is_empty() {
+            return true;
+        }
+        if active.iter().any(|id| id == project_id) {
+            return true;
+        }
+        self.projects_in(active).iter().any(|p| p.id == project_id)
     }
 
     /// Whether a project named `name` is in the focused set (or no focus is set).
-    pub fn matches_project_name(&self, name: Option<&str>) -> bool {
-        if self.focused_projects.is_empty() {
+    pub fn matches_project_name(&self, view: ViewId, name: Option<&str>) -> bool {
+        self.matches_project_name_in(self.effective_projects(view), name)
+    }
+
+    pub(crate) fn matches_project_name_in(&self, active: &[String], name: Option<&str>) -> bool {
+        if active.is_empty() {
             return true;
         }
-        name.is_some_and(|n| self.focused_project_list().iter().any(|p| p.name == n))
+        name.is_some_and(|n| {
+            active.iter().any(|f| f.eq_ignore_ascii_case(n))
+                || self.projects_in(active).iter().any(|p| p.name == n)
+        })
     }
 
     /// Whether GitHub repository `repo` belongs to a focused project (or no focus is set).
-    pub fn matches_repo(&self, repo: &str) -> bool {
-        if self.focused_projects.is_empty() {
+    pub fn matches_repo(&self, view: ViewId, repo: &str) -> bool {
+        self.matches_repo_in(self.effective_projects(view), repo)
+    }
+
+    pub(crate) fn matches_repo_in(&self, active: &[String], repo: &str) -> bool {
+        if active.is_empty() {
             return true;
         }
-        self.focused_project_list()
+        let short = repo.rsplit('/').next().unwrap_or(repo);
+        active
             .iter()
-            .any(|p| !p.repo.is_empty() && p.repo == repo)
+            .any(|f| f.eq_ignore_ascii_case(repo) || f.eq_ignore_ascii_case(short))
+            || self
+                .projects_in(active)
+                .iter()
+                .any(|p| !p.repo.is_empty() && p.repo == repo)
     }
 
     /// Matches by known project ID if `project_id` belongs to a registered project in
     /// [`Data::projects`], falling back to `repo` otherwise.
-    pub fn matches_project_or_repo(&self, project_id: &str, repo: &str) -> bool {
-        if self.focused_projects.is_empty() {
+    pub fn matches_project_or_repo(&self, view: ViewId, project_id: &str, repo: &str) -> bool {
+        if self.effective_projects(view).is_empty() {
             return true;
         }
         if !project_id.is_empty()
@@ -790,23 +971,65 @@ impl App {
                 .as_ref()
                 .is_some_and(|ps| ps.iter().any(|p| p.id == project_id))
         {
-            return self.matches_project_id(project_id);
+            return self.matches_project_id(view, project_id);
         }
-        self.matches_repo(repo)
+        self.matches_repo(view, repo)
     }
 
     /// Whether an event belongs to a focused project (or no focus is set).
-    pub fn matches_event(&self, e: &EventDto) -> bool {
-        if self.focused_projects.is_empty() {
+    pub fn matches_event(&self, view: ViewId, e: &EventDto) -> bool {
+        if self.effective_projects(view).is_empty() {
             return true;
         }
         if let Some(pid) = e.project.as_deref() {
-            return self.matches_project_id(pid);
+            return self.matches_project_id(view, pid);
         }
         e.payload
             .get("repo")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|r| self.matches_repo(r))
+            .is_some_and(|r| self.matches_repo(view, r))
+    }
+
+    /// Sets the current filter text (or custom tab query when on a transient tab).
+    pub fn apply_query_text(&mut self, q: &str) {
+        if let Some(filter) = views::filter_mut(self) {
+            filter.set_text(q);
+            views::refollow(self);
+        }
+    }
+
+    #[must_use]
+    pub fn current_query_text(&self) -> String {
+        if let Some(spec) = self.active_tab_spec()
+            && !spec.query.is_empty()
+        {
+            return spec.query.clone();
+        }
+        match self.view {
+            ViewId::Prs => self.prs.filter.text().to_string(),
+            ViewId::Builds => self.builds.filter.text().to_string(),
+            ViewId::Tasks => self.tasks.filter.text().to_string(),
+            ViewId::Worktrees => self.worktrees.filter.text().to_string(),
+            ViewId::Reviews => match self.reviews.focus {
+                reviews::Pane::Requests => self.reviews.requests_filter.text().to_string(),
+                reviews::Pane::Runs => self.reviews.runs_filter.text().to_string(),
+            },
+            ViewId::Milestones => self.milestones.filter.text().to_string(),
+            ViewId::Settings => self.settings.filter.text().to_string(),
+            ViewId::Graph => self.graph.filter.text().to_string(),
+            ViewId::Dashboard => String::new(),
+        }
+    }
+
+    pub fn open_capture_modal(&mut self) {
+        let dialog = crate::widgets::InputDialog::new(
+            "Capture bug bundle",
+            vec![
+                crate::widgets::TextField::new("Note (optional)")
+                    .with_hint("What went wrong? (Enter saves bundle + trace)"),
+            ],
+        );
+        self.modal = Some(Modal::CaptureInput(dialog));
     }
 
     /// The first fetches (and the global settings, which the whole TUI reads).
@@ -848,8 +1071,23 @@ impl App {
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
+        let msg = text.into();
+        if let Some(tap) = &self.trace {
+            tap.record(
+                TraceSource::Tui,
+                TraceKind::Error {
+                    area: self.active_tab_label(),
+                    message: msg.clone(),
+                },
+            );
+        }
+        self.script_error_count += 1;
+        self.script_errors.push_back(msg.clone());
+        while self.script_errors.len() > 50 {
+            self.script_errors.pop_front();
+        }
         self.status = Some(StatusMessage {
-            text: text.into(),
+            text: msg,
             error: true,
             at: self.now,
         });
@@ -929,6 +1167,10 @@ impl App {
 /// Applies `msg` to `app` and returns what the runtime should do next.
 pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
     let mut effects = handle(app, msg);
+    if app.modal.is_some() {
+        // A modal that opened mid-chord must not be followed by a stray tab jump.
+        app.tab_digit = None;
+    }
     views::remember(app);
     if !app.quit {
         effects.extend(poll(app));
@@ -946,7 +1188,14 @@ pub fn step(app: &mut App, msg: Msg) -> (Vec<Effect>, bool) {
             if matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
     );
     let before = app.hovered();
+    let before_tab = app.active_tab_label();
+    let tap = app.trace.clone();
+    let ctx = tap.as_ref().map(|_| crate::capture_input::before(app));
+    let traced_msg = tap.as_ref().map(|_| msg.clone());
     let effects = update(app, msg);
+    if let (Some(tap), Some(m), Some(ctx)) = (&tap, &traced_msg, &ctx) {
+        crate::capture::record_step(tap, app, ctx, &before_tab, m, &effects);
+    }
     let redraw = !moved || !effects.is_empty() || app.hovered() != before;
     (effects, redraw)
 }
@@ -964,19 +1213,33 @@ fn on_connection(app: &mut App, connection: Connection) {
     app.connection = connection;
 }
 
+fn on_tick(app: &mut App, now: Instant, wall: jiff::Timestamp) {
+    app.now = now;
+    app.wall = wall;
+    expire_status(app);
+    if app.modal.is_some() {
+        app.tab_digit = None;
+    } else {
+        flush_expired_tab_digit(app);
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one arm per message
 fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Key(key) => on_key(app, key),
         Msg::Mouse { event, at } => on_mouse(app, event, at),
+        Msg::Paste(text) => on_paste(app, &text),
         Msg::FocusLost => {
             app.pointer = None;
             Vec::new()
         }
         Msg::Tick { now, wall } => {
-            app.now = now;
-            app.wall = wall;
-            expire_status(app);
+            on_tick(app, now, wall);
             Vec::new()
+        }
+        msg @ (Msg::ClipboardCopied { .. } | Msg::ClipboardPasted(_)) => {
+            crate::workflows::on_clipboard(app, msg)
         }
         Msg::Event(event) => on_event(app, event),
         Msg::Connection(connection) => {
@@ -1564,13 +1827,42 @@ fn expire_status(app: &mut App) {
     }
 }
 
+/// Pasted text goes to the open text editor, else is typed key by key (as a terminal without
+/// bracketed paste would deliver it).
+fn on_paste(app: &mut App, text: &str) -> Vec<Effect> {
+    if app.modal.is_none() && crate::workflows::editor_paste(app, text) {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    for c in text.chars() {
+        let code = match c {
+            '\n' | '\r' => KeyCode::Enter,
+            c if c.is_control() => continue,
+            c => KeyCode::Char(c),
+        };
+        effects.extend(on_key(app, KeyEvent::new(code, KeyModifiers::NONE)));
+        if app.quit {
+            break;
+        }
+    }
+    effects
+}
+
 fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.quit = true;
         return Vec::new();
     }
     if app.modal.is_some() {
+        app.tab_digit = None;
         return modal_key(app, key);
+    }
+    // The workflow JSON editor takes every key (q, digits, tab, ! and ? type) but ctrl-c.
+    if let Some(handled) = crate::workflows::editor_key(app, key) {
+        return handled;
+    }
+    if let Some(handled) = handle_pending_tab_digit(app, key) {
+        return handled;
     }
     // An open filter input takes every key (q, j and digits type) but ctrl-c.
     if let Some(filter) = views::filter_mut(app).filter(|f| f.is_editing()) {
@@ -1605,13 +1897,38 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             app.info("refreshing…");
             return effects;
         }
-        KeyCode::Char(c @ '1'..='9') => {
-            if let Some(view) = ViewId::from_digit(c) {
-                app.view = view;
+        KeyCode::Char('!') => app.open_capture_modal(),
+        KeyCode::Char('Z') => return crate::captures::open_browser(app),
+        KeyCode::Char('T') => app.open_save_tab_modal(),
+        KeyCode::Char('E') => app.open_edit_tab_modal(),
+        KeyCode::Char('X') => app.confirm_delete_tab(),
+        KeyCode::Char('W') => crate::workflows::open_menu(app),
+        KeyCode::Char(c @ '1'..='9') if key.modifiers.contains(KeyModifiers::ALT) => {
+            if let Some(n) = c.to_digit(10).and_then(|d| usize::try_from(d - 1).ok()) {
+                let target_id = app
+                    .tabs()
+                    .into_iter()
+                    .filter(crate::tabs::ResolvedTab::is_custom)
+                    .nth(n)
+                    .map(|t| t.id);
+                if let Some(id) = target_id {
+                    app.select_tab_id(&id);
+                }
             }
         }
-        KeyCode::Tab => app.view = app.view.next(),
-        KeyCode::BackTab => app.view = app.view.prev(),
+        KeyCode::Char('0') => app.open_tab_switcher(),
+        KeyCode::Char(c @ '1'..='9') => press_tab_digit(app, c),
+        KeyCode::Tab => app.next_tab(),
+        KeyCode::BackTab => app.prev_tab(),
+        KeyCode::Char(c) if key.modifiers == KeyModifiers::NONE => {
+            let tabs = app.tabs();
+            if let Some(idx) = tabs
+                .iter()
+                .position(|t| t.is_custom() && t.shortcut == Some(c))
+            {
+                app.select_tab_index(idx);
+            }
+        }
         _ => {}
     }
     Vec::new()
@@ -1675,49 +1992,8 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             on_yes,
             on_no,
             on_alt,
-            mut extras,
-        } => match key.code {
-            KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
-            KeyCode::Char(c) if dialog.alt_confirms(c) && on_alt.is_some() => {
-                on_alt.map(|a| perform(app, *a)).unwrap_or_default()
-            }
-            KeyCode::Char(c) if let Some(pos) = extras.iter().position(|(k, _)| *k == c) => {
-                let (_, action) = extras.swap_remove(pos);
-                perform(app, action)
-            }
-            KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
-            KeyCode::Char('q') | KeyCode::Esc => {
-                // Cancelling a guide question cancels the review start it belongs to.
-                if on_no == Some(Action::ContinueStart) {
-                    app.reviews.plan = None;
-                }
-                Vec::new()
-            }
-            _ => {
-                let mut dialog = dialog;
-                match key.code {
-                    KeyCode::Char('h') | KeyCode::Left if dialog.nowrap => {
-                        dialog.scroll.pan(false);
-                    }
-                    KeyCode::Char('l') | KeyCode::Right if dialog.nowrap => {
-                        dialog.scroll.pan(true);
-                    }
-                    _ => {
-                        if let Some(nav) = nav_of(key) {
-                            dialog.scroll.nav(nav);
-                        }
-                    }
-                }
-                app.modal = Some(Modal::Confirm {
-                    dialog,
-                    on_yes,
-                    on_no,
-                    on_alt,
-                    extras,
-                });
-                Vec::new()
-            }
-        },
+            extras,
+        } => confirm_modal_key(app, dialog, on_yes, on_no, on_alt, extras, key),
         Modal::Picker {
             mut picker,
             mut actions,
@@ -1754,6 +2030,21 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Modal::LinkInput { dialog, item, link } => {
             item_edit::link_input_key(app, dialog, item, link, key)
         }
+        Modal::CaptureInput(dialog) => capture_input_key(app, dialog, key),
+        Modal::CaptureSaved(dialog) => crate::captures::saved_key(app, dialog, key),
+        Modal::TabQueryPicker {
+            base_view,
+            picker,
+            match_any,
+            return_to_form,
+        } => tab_query_picker_key(app, base_view, picker, match_any, return_to_form, key),
+        Modal::SaveTabForm(form) => crate::tabs::save_tab_form_key(app, *form, key),
+        Modal::TabRepoPicker { form, picker } => {
+            crate::tabs::tab_repo_picker_key(app, *form, picker, key)
+        }
+        Modal::WorkflowInput { kind, dialog } => {
+            crate::workflows::input_key(app, kind, dialog, key)
+        }
         Modal::Notice(mut notice) => {
             if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 if let Some(nav) = nav_of(key) {
@@ -1767,6 +2058,87 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 }
 
 /// Keys inside the session repository focus checklist modal.
+fn capture_input_key(
+    app: &mut App,
+    mut dialog: crate::widgets::InputDialog,
+    key: KeyEvent,
+) -> Vec<Effect> {
+    use crate::widgets::InputKey;
+    match dialog.key(key) {
+        InputKey::Cancel => Vec::new(),
+        InputKey::Handled => {
+            app.modal = Some(Modal::CaptureInput(dialog));
+            Vec::new()
+        }
+        InputKey::Submit => {
+            let note = (!dialog.value(0).is_empty()).then(|| dialog.value(0).to_string());
+            let dir = crate::capture::captures_dir_or_default(app);
+            match crate::capture::write_bundle(app, "tui", note, &dir, None, None, None) {
+                Ok(path) => crate::captures::on_saved(app, &path),
+                Err(e) => {
+                    app.error(format!("capture failed: {e}"));
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+fn confirm_modal_key(
+    app: &mut App,
+    mut dialog: ConfirmDialog,
+    on_yes: Action,
+    on_no: Option<Action>,
+    on_alt: Option<Box<Action>>,
+    mut extras: Vec<(char, Action)>,
+    key: KeyEvent,
+) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Char(c) if dialog.confirms(c) => perform(app, on_yes),
+        KeyCode::Char(c) if dialog.alt_confirms(c) && on_alt.is_some() => {
+            on_alt.map(|a| perform(app, *a)).unwrap_or_default()
+        }
+        KeyCode::Char(c) if let Some(pos) = extras.iter().position(|(k, _)| *k == c) => {
+            let (_, action) = extras.swap_remove(pos);
+            perform(app, action)
+        }
+        KeyCode::Char('n' | 'N') => on_no.map(|a| perform(app, a)).unwrap_or_default(),
+        KeyCode::Char('q') | KeyCode::Esc => {
+            if on_no == Some(Action::ContinueStart) {
+                app.reviews.plan = None;
+            }
+            Vec::new()
+        }
+        _ => {
+            match key.code {
+                KeyCode::Char('h') | KeyCode::Left if dialog.nowrap => dialog.scroll.pan(false),
+                KeyCode::Char('l') | KeyCode::Right if dialog.nowrap => dialog.scroll.pan(true),
+                _ => {
+                    if let Some(nav) = nav_of(key) {
+                        dialog.scroll.nav(nav);
+                    }
+                }
+            }
+            app.modal = Some(Modal::Confirm {
+                dialog,
+                on_yes,
+                on_no,
+                on_alt,
+                extras,
+            });
+            Vec::new()
+        }
+    }
+}
+
+pub fn tab_picker_title(view: ViewId, match_any: bool) -> String {
+    let mode = if match_any { "ANY (OR)" } else { "ALL (AND)" };
+    format!(
+        "{} tab filters · Match: {mode} (o: toggle OR/AND · enter: apply)",
+        view.title()
+    )
+}
+
 fn focus_projects_key(app: &mut App, mut picker: ChecklistPicker, key: KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
@@ -1838,16 +2210,28 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
         })
     };
     match hit {
-        Hit::Button(code) => press(app, code),
+        Hit::Button(code) => match app.modal.take() {
+            Some(Modal::SaveTabForm(form)) => crate::tabs::save_tab_button_click(app, *form, code),
+            other => {
+                app.modal = other;
+                press(app, code)
+            }
+        },
         Hit::Option(i) if matches!(app.modal, Some(Modal::NewTask(_))) => {
             new_task::click_option(app, i)
         }
         Hit::Option(i) => {
             match app.modal.as_mut() {
                 Some(Modal::Picker { picker, .. }) => picker.set_cursor(i),
-                Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
+                Some(
+                    Modal::LabelPicker { picker, .. }
+                    | Modal::FocusProjects(picker)
+                    | Modal::TabQueryPicker { picker, .. }
+                    | Modal::TabRepoPicker { picker, .. },
+                ) => {
                     picker.click(i);
                 }
+                Some(Modal::SaveTabForm(form)) => crate::tabs::click_save_tab_option(form, i),
                 Some(Modal::Launch(form)) => launch::click_option(form, i),
                 Some(Modal::ReviewStart(form)) => review_start::click_option(form, i),
                 _ => {}
@@ -1856,9 +2240,9 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
         }
         Hit::Modal | Hit::Log(_) => Vec::new(),
         Hit::Tab(i) => {
-            if let Some(view) = ViewId::ALL.get(i) {
-                app.view = *view;
-            }
+            app.tab_digit = None;
+            clear_tab_digit_hint(app);
+            app.select_tab_index(i);
             Vec::new()
         }
         Hit::Pane(pane) => {
@@ -1888,6 +2272,9 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
 /// The wheel scrolls what is under the pointer: a list's cursor, a log, or the open modal.
 fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
     let up = nav == Nav::Up;
+    if app.modal.is_none() && crate::workflows::editor_wheel(app, up) {
+        return;
+    }
     match hit {
         Some(Hit::Row { pane, .. } | Hit::Pane(pane)) => views::pane_nav(app, pane, nav),
         Some(Hit::Log(LogPane::Build)) => {
@@ -1904,8 +2291,14 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
             Some(Modal::Help(scroll)) => scroll.nav(nav),
             Some(Modal::Confirm { dialog, .. }) => dialog.scroll.nav(nav),
             Some(Modal::Notice(notice)) => notice.scroll.nav(nav),
+            Some(Modal::CaptureSaved(d)) => d.dialog.scroll.nav(nav),
             Some(Modal::Picker { picker, .. }) => picker.nav(nav),
-            Some(Modal::LabelPicker { picker, .. } | Modal::FocusProjects(picker)) => {
+            Some(
+                Modal::LabelPicker { picker, .. }
+                | Modal::FocusProjects(picker)
+                | Modal::TabQueryPicker { picker, .. }
+                | Modal::TabRepoPicker { picker, .. },
+            ) => {
                 picker.nav(nav);
             }
             Some(Modal::Launch(form)) => launch::wheel(form, !up),
@@ -1915,7 +2308,10 @@ fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
                 | Modal::Author(_)
                 | Modal::Input { .. }
                 | Modal::LinkInput { .. }
-                | Modal::GraphInput { .. },
+                | Modal::GraphInput { .. }
+                | Modal::CaptureInput(_)
+                | Modal::WorkflowInput { .. }
+                | Modal::SaveTabForm(_),
             )
             | None => {}
         },
@@ -2011,13 +2407,10 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
             key,
             value,
         }],
-        Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
-        Action::LaunchPlain { path, project } => {
-            app.info("opening session…");
-            vec![Effect::LaunchPlain { path, project }]
-        }
-        Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
-        Action::OpenVscode { path, project } => vec![Effect::OpenVscode { path, project }],
+        action @ (Action::OpenUrls(_)
+        | Action::LaunchPlain { .. }
+        | Action::OpenShell { .. }
+        | Action::OpenVscode { .. }) => perform_external(app, action),
         action @ (Action::ConfirmDeleteTask(_)
         | Action::DeleteTask { .. }
         | Action::AbandonTask { .. }
@@ -2035,7 +2428,25 @@ pub fn perform(app: &mut App, action: Action) -> Vec<Effect> {
         | Action::ToggleProjectFocus(_)
         | Action::LaunchIssue { .. }
         | Action::PickMilestone(_)
-        | Action::PickLabels(_)) => perform_inspect_action(app, action),
+        | Action::PickLabels(_)
+        | Action::EditCustomTab(_)
+        | Action::ConfirmDeleteCustomTab(_)
+        | Action::SwitchTab(_)
+        | Action::DeleteCustomTab(_)) => perform_inspect_action(app, action),
+        Action::Workflow(action) => crate::workflows::perform(app, action),
+    }
+}
+
+fn perform_external(app: &mut App, action: Action) -> Vec<Effect> {
+    match action {
+        Action::OpenUrls(urls) => urls.into_iter().map(Effect::OpenUrl).collect(),
+        Action::LaunchPlain { path, project } => {
+            app.info("opening session…");
+            vec![Effect::LaunchPlain { path, project }]
+        }
+        Action::OpenShell { path, project } => vec![Effect::OpenShell { path, project }],
+        Action::OpenVscode { path, project } => vec![Effect::OpenVscode { path, project }],
+        _ => Vec::new(),
     }
 }
 
@@ -2093,9 +2504,32 @@ fn perform_inspect_action(app: &mut App, action: Action) -> Vec<Effect> {
         Action::LaunchIssue { repo, issue } => return milestones::launch_issue(app, &repo, &issue),
         Action::PickMilestone(item) => return item_edit::pick_milestone(app, Some(item)),
         Action::PickLabels(item) => return item_edit::pick_labels(app, Some(item)),
+        Action::EditCustomTab(id) => app.open_edit_tab_by_id(&id),
+        Action::ConfirmDeleteCustomTab(id) => app.confirm_delete_tab_by_id(&id),
+        Action::SwitchTab(id) => {
+            app.select_tab_id(&id);
+        }
+        Action::DeleteCustomTab(id) => delete_custom_tab(app, &id),
         _ => {}
     }
     Vec::new()
+}
+
+/// Removes custom tab `id`, persisting through [`crate::tabs::persist_tab_config`]; a failed save
+/// restores the previous config and reports the error.
+fn delete_custom_tab(app: &mut App, id: &str) {
+    let snapshot = app.tab_config.clone();
+    if !app.tab_config.remove(id) {
+        app.info(format!("no custom tab '{id}'"));
+        return;
+    }
+    if let Err(e) = crate::tabs::persist_tab_config(app) {
+        app.tab_config = snapshot;
+        app.error(e);
+        return;
+    }
+    app.normalize_active_tab();
+    app.info(format!("removed custom tab '{id}'"));
 }
 
 fn discard_review_draft(app: &mut App, id: String, delete: bool) -> Vec<Effect> {
@@ -2145,7 +2579,13 @@ mod tests {
         update(&mut app, key('8'));
         assert_eq!(app.view, ViewId::Settings);
         update(&mut app, key('0'));
-        assert_eq!(app.view, ViewId::Settings, "no tab 0");
+        assert_eq!(
+            app.view,
+            ViewId::Settings,
+            "0 opens tab switcher without leaving tab"
+        );
+        assert!(matches!(app.modal, Some(Modal::Picker { .. })));
+        update(&mut app, code(KeyCode::Esc));
         update(&mut app, key('7'));
         assert_eq!(app.view, ViewId::Worktrees);
         update(&mut app, key('8'));

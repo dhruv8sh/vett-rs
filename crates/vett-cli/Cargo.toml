@@ -20,7 +20,7 @@ vett-api.workspace = true
 vett-client.workspace = true
 vett-daemon.workspace = true
 vett-paths.workspace = true
-vett-tui.workspace = true
+vett-tui = { workspace = true, features = ["fixtures"] }
 vett-launch.workspace = true
 clap.workspace = true
 comfy-table.workspace = true

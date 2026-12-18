@@ -28,11 +28,13 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
         &format!("{} open, yours", list.len()),
         |_| {},
     );
-    let shown = super::filter_bar(
+    let facets: Vec<PullRequestDto> =
+        super::unrefined(eng, "prs", |a| entries(a).into_iter().cloned().collect());
+    super::filter_bar(
         ui,
         eng,
         "prs",
-        &list,
+        &facets,
         &[
             super::menu("Repo", "repo"),
             super::menu("Status", "status"),
@@ -47,7 +49,6 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             ("Title", "title"),
         ],
     );
-    let tsel = super::position(&shown, sel);
     widgets::card(ui, |ui| {
         if list.is_empty() {
             if eng.app.data.my_prs.is_none() {
@@ -70,8 +71,8 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             col("REVIEWS", Width::Fixed(110.0)),
             col("UPDATED", Width::Fixed(96.0)),
         ];
-        let clicked = widgets::table(ui, "prs", &cols, shown.len(), tsel, |ui, i, c| {
-            let pr = &list[shown[i]];
+        let clicked = widgets::table(ui, "prs", &cols, list.len(), sel, |ui, i, c| {
+            let pr = &list[i];
             match c {
                 0 => widgets::mono(ui, &format!("{}#{}", short(&pr.repo), pr.number)),
                 1 => {
@@ -103,7 +104,7 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             }
         });
         if let Some((i, double)) = clicked {
-            eng.app.prs.sel.set_cursor(shown[i], list.len());
+            eng.app.prs.sel.set_cursor(i, list.len());
             if double {
                 eng.press('v');
             }
@@ -164,41 +165,5 @@ fn pr_inspector(ui: &mut Ui, eng: &mut Engine, pr: &PullRequestDto) {
         for f in &c.failed {
             ui.label(eframe::egui::RichText::new(format!("✗ {}", f.name)).color(theme::RED));
         }
-    }
-}
-
-impl crate::query::Row for PullRequestDto {
-    fn values(&self, key: &str) -> Vec<String> {
-        use super::{one, opt};
-        match key {
-            "repo" => one(short(&self.repo)),
-            "status" => opt(self.board_status.as_ref().map(|b| b.name.as_str())),
-            "ci" => opt(self.ci_status.as_ref().and_then(|c| c.state.as_deref())),
-            "review" => opt(self.review_status.as_ref().map(|r| r.status.as_str())),
-            "label" => self.labels.clone(),
-            "milestone" => opt(self.milestone.as_deref()),
-            "is" => super::is(&[
-                ("draft", self.draft),
-                ("ready", !self.draft),
-                ("open", true),
-                (
-                    "conflicting",
-                    self.mergeable.eq_ignore_ascii_case("conflicting"),
-                ),
-            ]),
-            "updated" => one(&self.updated_at),
-            "number" => one(&self.number.to_string()),
-            "title" => one(&self.title),
-            "head" | "branch" => one(&self.head_ref),
-            "base" => one(&self.base_ref),
-            _ => Vec::new(),
-        }
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{} {} #{} {}",
-            self.title, self.repo, self.number, self.head_ref
-        )
     }
 }

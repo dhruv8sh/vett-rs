@@ -11,7 +11,7 @@ use super::CmdResult;
 use super::update::detect::{self, Install};
 use super::update::{RELEASE_REPO, io_error, run_cmd};
 use crate::build_info::BuildInfo;
-use crate::cli::GuiArgs;
+use crate::cli::{GuiArgs, LaunchUiArgs};
 use crate::ctx::Ctx;
 
 /// How long to watch a freshly spawned `vett-gui` process for an immediate crash (e.g.
@@ -55,7 +55,37 @@ pub async fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
     crate::version::check(ctx).await;
     ctx.client.get::<StatusDto>(routes::STATUS).await?;
 
-    spawn_gui(&program, &ctx.paths.log_dir()).await
+    let launch = launch_args(&args.launch);
+    if args.launch.script.is_some() {
+        // A script run is a test: wait for it and report its exit status.
+        let status = StdCommand::new(&program)
+            .args(&launch)
+            .status()
+            .map_err(|e| ErrorBody::internal(format!("cannot run {}: {e}", program.display())))?;
+        if !status.success() {
+            return Err(ErrorBody::new(
+                ErrorCode::Invalid,
+                format!("GUI script exited with {status}"),
+            ));
+        }
+        return Ok(());
+    }
+    spawn_gui(&program, &launch, &ctx.paths.log_dir()).await
+}
+
+/// `--open`, `--script` and `--trace-out`, passed through to `vett-gui`.
+fn launch_args(args: &LaunchUiArgs) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    if let Some(open) = &args.open {
+        out.extend(["--open".into(), open.into()]);
+    }
+    if let Some(script) = &args.script {
+        out.extend(["--script".into(), script.clone().into_os_string()]);
+    }
+    if let Some(trace_out) = &args.trace_out {
+        out.extend(["--trace-out".into(), trace_out.clone().into_os_string()]);
+    }
+    out
 }
 
 /// `vett gui --install`: needs no daemon, and does nothing if `vett-gui` is already there.
@@ -645,7 +675,7 @@ pub(crate) fn git_short_head(repo: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-async fn spawn_gui(program: &Path, log_dir: &Path) -> CmdResult {
+async fn spawn_gui(program: &Path, args: &[std::ffi::OsString], log_dir: &Path) -> CmdResult {
     let log_path = log_dir.join("gui.log");
     let stderr = match fs::create_dir_all(log_dir).and_then(|()| {
         OpenOptions::new()
@@ -659,6 +689,7 @@ async fn spawn_gui(program: &Path, log_dir: &Path) -> CmdResult {
     };
 
     let mut child = StdCommand::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)

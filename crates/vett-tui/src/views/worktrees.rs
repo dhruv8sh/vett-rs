@@ -79,18 +79,23 @@ fn fields(r: &WorktreeRowDto) -> [&str; 5] {
     ]
 }
 
-/// The rows the filter and the idle toggle let through, in the daemon's order.
+/// The rows the filter and the idle toggle (and any active custom tab) let through.
 pub fn visible(app: &App) -> Vec<&WorktreeRowDto> {
     let rows = app
         .data
         .worktrees
         .as_ref()
         .map_or(&[][..], |m| m.items.as_slice());
-    rows.iter()
-        .filter(|r| app.matches_project_name(Some(&r.project)))
+    let base: Vec<&WorktreeRowDto> = rows
+        .iter()
+        .filter(|r| app.matches_project_name(crate::app::ViewId::Worktrees, Some(&r.project)))
         .filter(|r| !app.worktrees.idle_only || is_idle(r))
         .filter(|r| app.worktrees.filter.matches(fields(r)))
-        .collect()
+        .collect();
+    let tab = app
+        .active_tab_spec()
+        .filter(|t| t.base_view == vett_api::flow::TabBaseView::Worktrees);
+    crate::tabs::filter_for_list(app, "worktrees", tab, base)
 }
 
 fn selected(app: &App) -> Option<WorktreeRowDto> {
@@ -805,7 +810,11 @@ fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize
     } else {
         total.to_string()
     };
-    let mut title = format!(" Worktrees ({count}){}", filter.suffix());
+    let mut title = format!(
+        " {} ({count}){}",
+        crate::tabs::view_title(app, "Worktrees"),
+        filter.suffix()
+    );
     if app.worktrees.idle_only {
         title.push_str(" idle only");
     }
@@ -819,7 +828,9 @@ fn worktrees_title(app: &App, shown: usize, total: usize, removable_count: usize
         let missing = map
             .items
             .iter()
-            .filter(|r| app.matches_project_name(Some(r.project.as_str())))
+            .filter(|r| {
+                app.matches_project_name(crate::app::ViewId::Worktrees, Some(r.project.as_str()))
+            })
             .filter(|r| r.kind == "task" && r.missing)
             .count();
         if missing == 1 {
