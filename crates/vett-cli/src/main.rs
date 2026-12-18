@@ -4,6 +4,7 @@ macro_rules! out {
     };
 }
 
+mod build_info;
 mod cli;
 mod commands;
 mod ctx;

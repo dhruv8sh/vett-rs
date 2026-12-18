@@ -45,6 +45,11 @@ pub enum Command {
     },
     /// First-run setup: check tools, record your GitHub login, register this repo
     Setup(SetupArgs),
+    /// Diagnose vett installation, build channel, daemon, desktop UI, and tools
+    ///
+    /// Exits with status 1 when an error is found or a fix fails, so scripts can check
+    /// the result without parsing `--json` output.
+    Doctor(DoctorArgs),
     /// Create and manage tasks (one branch and worktree each)
     Task {
         #[command(subcommand)]
@@ -115,7 +120,7 @@ pub enum Command {
     /// Open the terminal UI (needs a terminal; starts the daemon if needed)
     Tui,
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
-    Gui,
+    Gui(GuiArgs),
     /// Print a shell completion script, e.g. `vett completions fish | source`
     #[command(after_help = COMPLETIONS_HELP)]
     Completions {
@@ -223,6 +228,26 @@ pub enum GhCommand {
 pub enum NotifyCommand {
     /// Send one test notification through the daemon (whatever the settings say)
     Test,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Attempt to fix detected issues (install `vett-gui`, restart mismatched daemon, install tools)
+    #[arg(long)]
+    pub fix: bool,
+    /// Answer yes to confirmation prompts when fixing issues (needed to fix without a terminal)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GuiArgs {
+    /// Install `vett-gui` if missing, without prompting or opening it
+    #[arg(long, conflicts_with = "uninstall")]
+    pub install: bool,
+    /// Uninstall `vett-gui`
+    #[arg(long, conflicts_with = "install")]
+    pub uninstall: bool,
 }
 
 #[derive(Debug, Args)]

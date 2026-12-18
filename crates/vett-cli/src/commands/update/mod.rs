@@ -4,7 +4,7 @@
 //! command to run. The replaced binary is kept for `--rollback`; the daemon restarts on the
 //! new one once idle.
 
-mod detect;
+pub(crate) mod detect;
 mod swap;
 
 use std::io::IsTerminal;
@@ -27,7 +27,7 @@ use crate::ctx::Ctx;
 use crate::output;
 
 /// The repository vett is released from (as `vett_core::update::RELEASE_REPO`).
-const RELEASE_REPO: &str = "dhruv8sh/vett-rs";
+pub(crate) const RELEASE_REPO: &str = "dhruv8sh/vett-rs";
 /// The release notes shown before an update, at most this many lines.
 const NOTES_LINES: usize = 40;
 /// Reading the release notes must not hold up the update for long.
@@ -324,7 +324,7 @@ fn lock(dir: &Path) -> Result<vett_daemon::lock::InstanceLock, ErrorBody> {
     })
 }
 
-fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ErrorBody {
+pub(crate) fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ErrorBody {
     ErrorBody::internal(format!("{what} {}: {e}", path.display()))
 }
 
@@ -363,7 +363,7 @@ async fn show_notes(tag: &str) {
 }
 
 /// Runs `cmd`, failing with what it printed.
-async fn run_cmd(mut cmd: Command, what: &str) -> Result<(), ErrorBody> {
+pub(crate) async fn run_cmd(mut cmd: Command, what: &str) -> Result<(), ErrorBody> {
     let out = cmd
         .stdin(Stdio::null())
         .output()

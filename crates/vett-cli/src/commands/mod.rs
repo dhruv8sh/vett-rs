@@ -5,6 +5,7 @@ mod build;
 mod config;
 mod cost;
 pub mod daemon;
+mod doctor;
 mod events;
 mod gh;
 mod gui;
@@ -39,10 +40,15 @@ pub type CmdResult = Result<(), ErrorBody>;
 /// Runs `command` (`main` turns a bare `vett` into `Tui` or a usage error first).
 pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     let ctx = Ctx::new(json)?;
-    // The TUI checks the daemon version itself, before it opens.
+    // The TUI and GUI check/sync the daemon version before opening.
     let check_version = !matches!(
         command,
-        Command::Daemon(_) | Command::Stop | Command::Tui | Command::Update(_)
+        Command::Daemon(_)
+            | Command::Stop
+            | Command::Tui
+            | Command::Gui(_)
+            | Command::Update(_)
+            | Command::Doctor(_)
     );
     let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
@@ -62,6 +68,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::List(args) => list::run(&ctx, args).await,
         Command::Launcher { command } => launcher::run(&ctx, command).await,
         Command::Setup(args) => setup::run(&ctx, args).await,
+        Command::Doctor(args) => doctor::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Worktree { command } => worktree::run(&ctx, command).await,
         Command::Branch { command } => branch::run(&ctx, command).await,
@@ -78,7 +85,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
         Command::Tui => tui::run(&ctx).await,
-        Command::Gui => gui::run(&ctx).await,
+        Command::Gui(args) => gui::run(&ctx, args).await,
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
     };
     if check_version {

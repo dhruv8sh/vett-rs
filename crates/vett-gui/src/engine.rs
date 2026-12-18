@@ -32,6 +32,8 @@ pub struct Engine {
     pub sessions: std::sync::mpsc::Receiver<Embedded>,
     /// The app's state changed in a way that shows: its frame must be drawn again.
     pub dirty: bool,
+    /// Whether cheap GitHub list counts were prefetched once status reported headroom.
+    prefetched_forge: bool,
     /// Each list's GitHub-style query text, by list id.
     pub queries: std::collections::HashMap<&'static str, String>,
 }
@@ -76,10 +78,21 @@ impl Engine {
             last_tick: Instant::now(),
             sessions,
             dirty: true,
+            prefetched_forge: false,
             queries: std::collections::HashMap::new(),
         };
         let effects = engine.app.init();
         engine.run(effects);
+        // Prefetch local worktree counts immediately; cheap GitHub lists wait until `status`
+        // reports API headroom, and heavy GitHub views (`Milestones`, `IssueGraph`) stay lazy.
+        let now = Instant::now();
+        if engine
+            .app
+            .refresh
+            .request(vett_tui::msg::Resource::Worktrees, now)
+        {
+            engine.run(vec![Effect::Fetch(vett_tui::msg::Resource::Worktrees)]);
+        }
         let _ = tx; // the forwarder holds its own sender
         Ok(engine)
     }
@@ -113,6 +126,7 @@ impl Engine {
         while let Ok(msg) = self.rx.try_recv() {
             self.send(msg);
         }
+        self.maybe_prefetch_forge();
         let since = self.last_tick.elapsed();
         if since >= TICK {
             self.last_tick = Instant::now();
@@ -124,6 +138,33 @@ impl Engine {
         } else {
             TICK.saturating_sub(since)
         }
+    }
+
+    fn maybe_prefetch_forge(&mut self) {
+        if self.prefetched_forge {
+            return;
+        }
+        let Some(status) = &self.app.data.status else {
+            return;
+        };
+        self.prefetched_forge = true;
+        let headroom = status
+            .github
+            .as_ref()
+            .is_none_or(|g| !g.rest.low && !g.graphql.low);
+        if !headroom {
+            return;
+        }
+        let now = Instant::now();
+        let prefetch: Vec<Effect> = [
+            vett_tui::msg::Resource::MyPrs,
+            vett_tui::msg::Resource::ReviewRequests,
+        ]
+        .into_iter()
+        .filter(|&r| self.app.refresh.request(r, now))
+        .map(Effect::Fetch)
+        .collect();
+        self.run(prefetch);
     }
 
     fn run(&mut self, effects: Vec<Effect>) {
