@@ -120,7 +120,8 @@ fn doctor_detects_invalid_config_and_remote_use_mise() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    // An error-level issue fails the command, and the report is still printed.
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["config"]["valid"], false, "{v}");
     assert_eq!(v["ok"], false, "{v}");
@@ -448,6 +449,8 @@ fn doctor_fix(home: &Path) -> (std::process::Output, serde_json::Value) {
     let vett_copy = bin.join("vett");
     std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
+    // `git` is required: without it the report has an error and doctor exits 1.
+    write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     let out = Command::new(&vett_copy)
         .args(["--json", "doctor", "--fix", "--yes"])
         .env("VETT_HOME", home)
@@ -749,6 +752,7 @@ fn build_rs_emits_provenance_for_real_git_states() {
     let run_probe = || {
         let out = Command::new(&probe)
             .current_dir(&repo)
+            .env("CARGO_MANIFEST_DIR", &repo)
             .env_remove("GITHUB_REF_NAME")
             .env_remove("GITHUB_REF_TYPE")
             .env_remove("GITHUB_SHA")
@@ -761,6 +765,7 @@ fn build_rs_emits_provenance_for_real_git_states() {
     };
 
     git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
     std::fs::write(repo.join("f.txt"), "one\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "init"]);
@@ -790,6 +795,84 @@ fn build_rs_emits_provenance_for_real_git_states() {
     assert!(dirty.contains("VETT_BUILD_DIRTY=1\n"), "{dirty}");
 
     assert_makepkg_and_worktree_provenance(&repo, dir.path(), &probe, &git, &run_probe);
+    assert_foreign_repo_is_ignored(&repo, &probe, &git);
+}
+
+/// A crate inside a repository that does not track it (`cargo install vett-rs` unpacked
+/// under a `$HOME` dotfiles repo), or a packaged crate, takes no provenance from that repo.
+fn assert_foreign_repo_is_ignored(repo: &Path, probe: &Path, git: &dyn Fn(&[&str])) {
+    let probe_in = |crate_dir: &Path| {
+        let out = Command::new(probe)
+            .current_dir(crate_dir)
+            .env("CARGO_MANIFEST_DIR", crate_dir)
+            .env_remove("GITHUB_REF_NAME")
+            .env_remove("GITHUB_REF_TYPE")
+            .env_remove("GITHUB_SHA")
+            .env_remove("VETT_BUILD_BRANCH")
+            .env_remove("VETT_BUILD_TAG")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let assert_no_provenance = |crate_dir: &Path, out: &str| {
+        for line in [
+            "VETT_BUILD_SHA=\n",
+            "VETT_BUILD_BRANCH=\n",
+            "VETT_BUILD_TAG=\n",
+            "VETT_BUILD_DIRTY=0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in {out}");
+        }
+        // Only the crate's own files are watched, never the enclosing repo's `.git`.
+        for watched in out
+            .lines()
+            .filter_map(|l| l.strip_prefix("cargo:rerun-if-changed="))
+        {
+            assert!(
+                Path::new(watched).starts_with(crate_dir),
+                "watches {watched} outside the crate: {out}"
+            );
+        }
+    };
+
+    // On a feature branch with a tracked file modified, so a leak shows as branch and dirty.
+    git(&["checkout", "-q", "-f", "-B", "dotfiles"]);
+    std::fs::write(repo.join("f.txt"), "dirty\n").unwrap();
+
+    // Untracked crate nested in the repo, without `.cargo_vcs_info.json`.
+    let nested = repo.join("registry/src/vett-rs-0.4.1");
+    std::fs::create_dir_all(nested.join("src")).unwrap();
+    std::fs::write(nested.join("Cargo.toml"), "[package]\n").unwrap();
+    assert_no_provenance(&nested, &probe_in(&nested));
+
+    // Packaged crate whose files the enclosing repo does track.
+    let packaged = repo.join("packaged");
+    std::fs::create_dir_all(&packaged).unwrap();
+    std::fs::write(packaged.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(packaged.join(".cargo_vcs_info.json"), "{}\n").unwrap();
+    git(&["add", "packaged"]);
+    git(&["commit", "-q", "-m", "packaged"]);
+    assert_no_provenance(&packaged, &probe_in(&packaged));
+
+    // ...nor from the CI job it is built in (`cargo install vett-rs` in someone's workflow).
+    let in_ci = Command::new(probe)
+        .current_dir(&packaged)
+        .env("CARGO_MANIFEST_DIR", &packaged)
+        .env("GITHUB_REF_NAME", "their-branch")
+        .env("GITHUB_REF_TYPE", "branch")
+        .env("GITHUB_SHA", "0123456789abcdef")
+        .env_remove("VETT_BUILD_BRANCH")
+        .env_remove("VETT_BUILD_TAG")
+        .output()
+        .unwrap();
+    assert!(in_ci.status.success(), "{in_ci:?}");
+    assert_no_provenance(&packaged, &String::from_utf8_lossy(&in_ci.stdout));
+
+    // The repo's own crate still reports it.
+    let own = probe_in(repo);
+    assert!(own.contains("VETT_BUILD_BRANCH=dotfiles\n"), "{own}");
+    assert!(own.contains("VETT_BUILD_DIRTY=1\n"), "{own}");
 }
 
 fn assert_makepkg_and_worktree_provenance(
@@ -832,6 +915,7 @@ fn assert_makepkg_and_worktree_provenance(
     ]);
     let out = Command::new(probe)
         .current_dir(&wt)
+        .env("CARGO_MANIFEST_DIR", &wt)
         .env_remove("GITHUB_REF_NAME")
         .env_remove("GITHUB_REF_TYPE")
         .env_remove("GITHUB_SHA")
@@ -859,7 +943,11 @@ fn doctor_fix_json_does_not_run_interactive_sudo_on_missing_tools() {
     std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
     // Stub `sudo` that fails immediately if invoked, plus `pacman` so `package_install_cmd` exists.
     write_executable(&bin.join("pacman"), "#!/bin/sh\nexit 0\n");
-    write_executable(&bin.join("sudo"), "#!/bin/sh\nexit 99\n");
+    let ran = home.path().join("sudo-ran");
+    write_executable(
+        &bin.join("sudo"),
+        &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", ran.display()),
+    );
 
     let out = Command::new(&vett_copy)
         .args(["--json", "doctor", "--fix", "--yes"])
@@ -870,7 +958,93 @@ fn doctor_fix_json_does_not_run_interactive_sudo_on_missing_tools() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    // Missing `git` is an error, so doctor fails, but it never tried `sudo`.
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!ran.exists(), "sudo ran without a terminal");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["fix_errors"].is_null(), "{v}");
+    let git = v["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "tool.git")
+        .unwrap_or_else(|| panic!("no tool.git: {v}"));
+    assert_eq!(git["fixable"], false, "{v}");
+}
+
+#[test]
+fn doctor_fix_without_a_terminal_needs_yes() {
+    let home = temp_home();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let vett_copy = bin.join("vett");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
+    write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    let daemon = FakeDaemon::start(home.path(), "0.3.9", 200);
+
+    let out = Command::new(&vett_copy)
+        .args(["--json", "doctor", "--fix"])
+        .env("VETT_HOME", home.path())
+        .env("VETT_NO_AUTOSTART", "1")
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(daemon.shutdown_requests(), 0);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["fix_errors"][0].as_str().unwrap().contains("--yes"),
+        "{v}"
+    );
+}
+
+/// A `gh auth status` that hangs (keyring or network prompt) is killed at the timeout.
+#[test]
+fn doctor_kills_a_hung_gh_auth_probe() {
+    let home = temp_home();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    let pid_file = home.path().join("gh.pid");
+    write_executable(
+        &bin.join("gh"),
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 60\n",
+            pid_file.display()
+        ),
+    );
+
+    let out = Command::new(assert_cmd::cargo::cargo_bin("vett"))
+        .args(["--json", "doctor"])
+        .env("VETT_HOME", home.path())
+        .env("PATH", &bin)
+        .env_remove("VETT_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["gh_authenticated"], false, "{v}");
+
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = || {
+        Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    // The orphan is reaped asynchronously once doctor has exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !alive(),
+        "gh auth status probe {} still running",
+        pid.trim()
+    );
 }

@@ -110,20 +110,29 @@ pub struct DoctorReport {
 }
 
 pub async fn run(ctx: &Ctx, args: DoctorArgs) -> CmdResult {
-    let mut report = gather(ctx).await;
-
     let interactive = is_interactive(ctx.json);
+    let mut report = gather(ctx, interactive).await;
+
     if args.fix {
-        apply_fixes(ctx, &mut report, args.yes, interactive).await;
+        if !interactive && !args.yes && report.issues.iter().any(|i| i.fixable) {
+            // Nothing can be confirmed here, so nothing would be fixed.
+            report.fix_errors.push(
+                "cannot ask for confirmation (no terminal, or `--json`): rerun with `--yes` to apply fixes"
+                    .into(),
+            );
+        } else {
+            apply_fixes(ctx, &mut report, args.yes, interactive).await;
+        }
         // Re-evaluate after fixes so the final report reflects current state.
         let fixes_applied = std::mem::take(&mut report.fixes_applied);
         let fix_errors = std::mem::take(&mut report.fix_errors);
-        report = gather(ctx).await;
+        report = gather(ctx, interactive).await;
         report.fixes_applied = fixes_applied;
         report.fix_errors = fix_errors;
-        if !report.fix_errors.is_empty() {
-            output::set_exit_code(1);
-        }
+    }
+    // Scripts and CI can tell a broken install apart without parsing the report.
+    if !report.ok || !report.fix_errors.is_empty() {
+        output::set_exit_code(1);
     }
 
     if ctx.json {
@@ -135,7 +144,9 @@ pub async fn run(ctx: &Ctx, args: DoctorArgs) -> CmdResult {
     Ok(())
 }
 
-async fn gather(ctx: &Ctx) -> DoctorReport {
+/// `interactive`: whether fixes that need a terminal (`gh auth login`, package installs
+/// through `sudo`) can run, which decides whether their issues are `fixable`.
+async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
     let build = BuildInfo::current();
     let install = gui::detect_install();
     let repo_head = match &install {
@@ -174,6 +185,7 @@ async fn gather(ctx: &Ctx) -> DoctorReport {
         &gui_health,
         &tools,
         gh_authenticated,
+        interactive,
     );
     let ok = !issues.iter().any(|i| i.severity == Severity::Error);
 
@@ -305,6 +317,8 @@ async fn check_gh_auth() -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // A probe that times out (keyring or network prompt) must not outlive doctor.
+            .kill_on_drop(true)
             .status(),
     )
     .await
@@ -325,6 +339,7 @@ fn collect_issues(
     gui_health: &GuiHealth,
     tools: &[ToolStatus],
     gh_authenticated: Option<bool>,
+    interactive: bool,
 ) -> Vec<DoctorIssue> {
     let mut issues = Vec::new();
     collect_build_issues(&mut issues, build, install, repo_head);
@@ -337,7 +352,7 @@ fn collect_issues(
         daemon,
         gui_health,
     );
-    collect_tool_issues(&mut issues, config, tools, gh_authenticated);
+    collect_tool_issues(&mut issues, config, tools, gh_authenticated, interactive);
     issues
 }
 
@@ -488,6 +503,7 @@ fn collect_tool_issues(
     config: &ConfigHealth,
     tools: &[ToolStatus],
     gh_authenticated: Option<bool>,
+    interactive: bool,
 ) {
     for tool in tools {
         if tool.path.is_some() {
@@ -516,7 +532,8 @@ fn collect_tool_issues(
             id: format!("tool.{}", tool.name),
             severity,
             message: msg,
-            fixable: package_install_cmd(tool.name).is_some(),
+            // `apply_fixes` installs only these, and only from a terminal (`sudo` may prompt).
+            fixable: interactive && installs_tool(tool) && package_install_cmd(tool.name).is_some(),
             hint: package_install_cmd(tool.name)
                 .map(|(prog, args)| {
                     format!(
@@ -534,8 +551,13 @@ fn collect_tool_issues(
             id: "gh.auth".to_string(),
             severity: Severity::Warning,
             message: "`gh` is not authenticated".to_string(),
-            fixable: true,
-            hint: Some("run `gh auth login` or `vett doctor --fix`".into()),
+            // `gh auth login` is interactive.
+            fixable: interactive,
+            hint: Some(if interactive {
+                "run `gh auth login` or `vett doctor --fix`".into()
+            } else {
+                "run `gh auth login` in a terminal".into()
+            }),
         });
     }
 }
@@ -590,10 +612,7 @@ async fn apply_fixes(ctx: &Ctx, report: &mut DoctorReport, yes: bool, interactiv
 
     if interactive {
         for tool in &report.tools {
-            if tool.path.is_some() {
-                continue;
-            }
-            if !(tool.required || tool.name == "gh") {
+            if tool.path.is_some() || !installs_tool(tool) {
                 continue;
             }
             let Some((prog, args)) = package_install_cmd(tool.name) else {
@@ -642,6 +661,11 @@ async fn apply_fixes(ctx: &Ctx, report: &mut DoctorReport, yes: bool, interactiv
             }
         }
     }
+}
+
+/// The missing tools `--fix` installs: required ones and `gh`.
+fn installs_tool(tool: &ToolStatus) -> bool {
+    tool.required || tool.name == "gh"
 }
 
 fn confirm_fix(prompt: &str, yes: bool, interactive: bool) -> bool {
@@ -956,6 +980,7 @@ mod tests {
             &gui,
             &tools,
             None,
+            true,
         );
         assert!(
             issues
@@ -1015,6 +1040,7 @@ mod tests {
             &gui,
             &tools,
             None,
+            true,
         );
         assert!(issues.iter().any(|i| i.id == "gui.missing" && i.fixable));
         assert!(
@@ -1032,6 +1058,44 @@ mod tests {
                 .iter()
                 .any(|i| i.id == "tool.mise" && i.severity == Severity::Info)
         );
+    }
+
+    #[test]
+    fn terminal_only_fixes_are_fixable_only_in_a_terminal() {
+        let config = ConfigHealth {
+            exists: true,
+            valid: true,
+            error: None,
+            remote_use_mise: true,
+        };
+        // Pretend every package manager command exists, so only the rule decides.
+        let tools = probe_tools(|_| None);
+        let fixable = |interactive: bool| {
+            let mut issues = Vec::new();
+            collect_tool_issues(&mut issues, &config, &tools, Some(false), interactive);
+            issues
+                .into_iter()
+                .map(|i| (i.id, i.fixable, i.hint))
+                .collect::<Vec<_>>()
+        };
+
+        for (id, fixable, hint) in fixable(false) {
+            assert!(!fixable, "{id} is fixable without a terminal");
+            if id == "gh.auth" {
+                assert_eq!(hint.as_deref(), Some("run `gh auth login` in a terminal"));
+            }
+        }
+        let interactive = fixable(true);
+        assert!(interactive.iter().any(|(id, f, _)| id == "gh.auth" && *f));
+        // `--fix` never installs `mise`, so it is never offered as fixable.
+        assert!(
+            interactive
+                .iter()
+                .any(|(id, f, _)| id == "tool.mise" && !*f)
+        );
+        if package_install_cmd("git").is_some() {
+            assert!(interactive.iter().any(|(id, f, _)| id == "tool.git" && *f));
+        }
     }
 
     #[test]

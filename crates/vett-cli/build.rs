@@ -15,39 +15,38 @@ fn main() {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
-    if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
-        let dir = PathBuf::from(manifest_dir);
-        emit_if_exists(&dir.join("Cargo.toml"));
-        emit_if_exists(&dir.join("src"));
-    }
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    emit_if_exists(&manifest_dir.join("Cargo.toml"));
+    emit_if_exists(&manifest_dir.join("src"));
 
-    emit_if_exists_opt(git_path("HEAD"));
-    emit_if_exists_opt(git_path("index"));
-    if let Some(common) = git(&["rev-parse", "--git-common-dir"]).map(PathBuf::from) {
-        emit_if_exists(&common.join("packed-refs"));
-        emit_if_exists(&common.join("refs/heads"));
-        emit_if_exists(&common.join("refs/tags"));
+    // `cargo package` writes this file: a crates.io (or `cargo package`) source has no
+    // checkout of its own, so neither a repository around it nor the CI job building it
+    // (`cargo install vett-rs` in someone's workflow) describes this crate.
+    let packaged = manifest_dir.join(".cargo_vcs_info.json").exists();
+    let repo = (!packaged)
+        .then(|| Repo::for_crate(&manifest_dir))
+        .flatten();
+    if let Some(repo) = &repo {
+        repo.emit_rerun_paths();
     }
-    if let Some(head_path) = git_path("HEAD")
-        && let Ok(contents) = std::fs::read_to_string(head_path)
-        && let Some(rel) = contents.trim().strip_prefix("ref: ")
-    {
-        emit_if_exists_opt(git_path(rel));
-    }
+    let git = |args: &[&str]| repo.as_ref().and_then(|r| r.git(args));
+    let ci_env = |name: &str| {
+        (!packaged)
+            .then(|| std::env::var(name).ok())
+            .flatten()
+            .unwrap_or_default()
+    };
 
     let sha = git(&["rev-parse", "--short=12", "HEAD"])
-        .or_else(|| {
-            std::env::var("GITHUB_SHA")
-                .ok()
-                .map(|s| s.chars().take(12).collect())
-        })
+        .or_else(|| non_empty(ci_env("GITHUB_SHA")).map(|s| s.chars().take(12).collect()))
         .unwrap_or_default();
 
-    let ref_type = std::env::var("GITHUB_REF_TYPE").unwrap_or_default();
-    let ref_name = std::env::var("GITHUB_REF_NAME").unwrap_or_default();
+    let ref_type = ci_env("GITHUB_REF_TYPE");
+    let ref_name = ci_env("GITHUB_REF_NAME");
 
     let branch = non_empty_env("VETT_BUILD_BRANCH")
-        .or_else(|| resolve_branch(&ref_type, &ref_name))
+        .or_else(|| resolve_branch(repo.as_ref(), &ref_type, &ref_name))
         .unwrap_or_default();
 
     let tag = non_empty_env("VETT_BUILD_TAG")
@@ -67,14 +66,74 @@ fn main() {
     );
 }
 
-fn resolve_branch(ref_type: &str, ref_name: &str) -> Option<String> {
-    if let Some(branch) = git(&["symbolic-ref", "--short", "HEAD"]) {
+/// The git checkout this crate was built from. Provenance is read only from a repository
+/// that tracks this crate: git otherwise walks up to whatever `.git` encloses the source
+/// (e.g. a dotfiles repo in `$HOME` around `~/.cargo/registry`) and reports its state.
+struct Repo {
+    dir: PathBuf,
+}
+
+impl Repo {
+    fn for_crate(manifest_dir: &Path) -> Option<Self> {
+        let repo = Self {
+            dir: manifest_dir.to_path_buf(),
+        };
+        // Fails when the enclosing repository does not track this crate's manifest.
+        repo.git(&["ls-files", "--error-unmatch", "--", "Cargo.toml"])?;
+        Some(repo)
+    }
+
+    fn emit_rerun_paths(&self) {
+        emit_if_exists_opt(self.git_path("HEAD"));
+        emit_if_exists_opt(self.git_path("index"));
+        if let Some(common) = self.path(&["rev-parse", "--git-common-dir"]) {
+            emit_if_exists(&common.join("packed-refs"));
+            emit_if_exists(&common.join("refs/heads"));
+            emit_if_exists(&common.join("refs/tags"));
+        }
+        if let Some(head_path) = self.git_path("HEAD")
+            && let Ok(contents) = std::fs::read_to_string(head_path)
+            && let Some(rel) = contents.trim().strip_prefix("ref: ")
+        {
+            emit_if_exists_opt(self.git_path(rel));
+        }
+    }
+
+    fn git_path(&self, rel: &str) -> Option<PathBuf> {
+        self.path(&["rev-parse", "--git-path", rel])
+    }
+
+    /// Runs `git` for a path, made absolute: git prints it relative to `self.dir`.
+    fn path(&self, args: &[&str]) -> Option<PathBuf> {
+        self.git(args).map(|p| self.dir.join(p))
+    }
+
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn resolve_branch(repo: Option<&Repo>, ref_type: &str, ref_name: &str) -> Option<String> {
+    if let Some(repo) = repo
+        && let Some(branch) = repo.git(&["symbolic-ref", "--short", "HEAD"])
+    {
         // `makepkg` checks git sources out onto a local `makepkg` branch. Treat it as `main`
         // only when `HEAD` matches `origin/main`, otherwise as detached (`None`) so PR/commit
         // builds stay `beta`.
         if branch == "makepkg" {
-            let head = git(&["rev-parse", "HEAD"]);
-            let origin_main = git(&["rev-parse", "--verify", "-q", "refs/remotes/origin/main"]);
+            let head = repo.git(&["rev-parse", "HEAD"]);
+            let origin_main =
+                repo.git(&["rev-parse", "--verify", "-q", "refs/remotes/origin/main"]);
             if head.is_some() && head == origin_main {
                 return Some("main".to_string());
             }
@@ -86,7 +145,11 @@ fn resolve_branch(ref_type: &str, ref_name: &str) -> Option<String> {
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
+    std::env::var(name).ok().and_then(non_empty)
+}
+
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }
 
 fn emit_if_exists(path: &Path) {
@@ -99,17 +162,4 @@ fn emit_if_exists_opt(path: Option<PathBuf>) {
     if let Some(p) = path {
         emit_if_exists(&p);
     }
-}
-
-fn git_path(rel: &str) -> Option<PathBuf> {
-    git(&["rev-parse", "--git-path", rel]).map(PathBuf::from)
-}
-
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
 }

@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn beta_release_hint_warns_about_missing_release_tag() {
         let beta = BuildInfo::from_parts(
-            "0.5.0",
+            "0.4.1",
             None,
             Some("feat/x".into()),
             Some("abc".into()),
@@ -720,14 +720,14 @@ mod tests {
     #[test]
     fn release_fixability_requires_cargo_and_release_channel() {
         let rel = BuildInfo::from_parts(
-            "0.5.0",
-            Some("v0.5.0".into()),
+            "0.4.1",
+            Some("v0.4.1".into()),
             None,
             Some("abc".into()),
             false,
         );
         let beta = BuildInfo::from_parts(
-            "0.5.0",
+            "0.4.1",
             None,
             Some("feat/x".into()),
             Some("abc".into()),
@@ -877,7 +877,7 @@ mod tests {
             "/usr/bin/vett-gui",
             "/opt/homebrew/bin/vett-gui",
             "/home/linuxbrew/.linuxbrew/bin/vett-gui",
-            "/usr/local/Cellar/vett/0.5.0/bin/vett-gui",
+            "/usr/local/Cellar/vett/0.4.1/bin/vett-gui",
         ] {
             assert!(is_system_managed_gui(Path::new(managed)), "{managed}");
         }
@@ -886,7 +886,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let cellar = dir.path().join("Cellar/vett/0.5.0/bin");
+        let cellar = dir.path().join("Cellar/vett/0.4.1/bin");
         fs::create_dir_all(&cellar).unwrap();
         fs::write(cellar.join("vett-gui"), "").unwrap();
         let link = dir.path().join("vett-gui");
@@ -925,7 +925,7 @@ case $cmd in
   install)
     mkdir -p "$root/bin"
     echo gui > "$root/bin/vett-gui"
-    echo '{{"installs":{{"vett-gui 0.5.0 (git+https://example.invalid)":{{}}}}}}' > "$root/.crates2.json"
+    echo '{{"installs":{{"vett-gui 0.4.1 (git+https://example.invalid)":{{}}}}}}' > "$root/.crates2.json"
     ;;
   uninstall)
     rm "$root/bin/vett-gui" && echo '{{"installs":{{}}}}' > "$root/.crates2.json"
@@ -948,7 +948,7 @@ esac
         let exe = root.join("bin/vett");
         fs::write(&exe, "").unwrap();
         let install = Install::Release { exe: exe.clone() };
-        let build = BuildInfo::from_parts("0.5.0", Some("v0.5.0".into()), None, None, false);
+        let build = BuildInfo::from_parts("0.4.1", Some("v0.4.1".into()), None, None, false);
 
         let bin = install_from_release(true, &cargo, &exe, &build)
             .await

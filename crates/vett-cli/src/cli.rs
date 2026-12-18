@@ -46,6 +46,9 @@ pub enum Command {
     /// First-run setup: check tools, record your GitHub login, register this repo
     Setup(SetupArgs),
     /// Diagnose vett installation, build channel, daemon, desktop UI, and tools
+    ///
+    /// Exits with status 1 when an error is found or a fix fails, so scripts can check
+    /// the result without parsing `--json` output.
     Doctor(DoctorArgs),
     /// Create and manage tasks (one branch and worktree each)
     Task {
@@ -232,7 +235,7 @@ pub struct DoctorArgs {
     /// Attempt to fix detected issues (install `vett-gui`, restart mismatched daemon, install tools)
     #[arg(long)]
     pub fix: bool,
-    /// Answer yes to confirmation prompts when fixing issues
+    /// Answer yes to confirmation prompts when fixing issues (needed to fix without a terminal)
     #[arg(long, short = 'y')]
     pub yes: bool,
 }

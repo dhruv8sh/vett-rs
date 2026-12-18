@@ -5506,7 +5506,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vett-agent-claude"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -5522,7 +5522,7 @@ dependencies = [
 
 [[package]]
 name = "vett-agent-codex"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -5535,7 +5535,7 @@ dependencies = [
 
 [[package]]
 name = "vett-api"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -5545,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "vett-build"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -5560,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "vett-client"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "bytes",
@@ -5580,7 +5580,7 @@ dependencies = [
 
 [[package]]
 name = "vett-core"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -5599,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "vett-daemon"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5638,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "vett-forge-gh"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "jiff",
@@ -5652,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "vett-gui"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -5678,7 +5678,7 @@ dependencies = [
 
 [[package]]
 name = "vett-launch"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -5690,7 +5690,7 @@ dependencies = [
 
 [[package]]
 name = "vett-paths"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "directories",
  "rustix 1.1.6",
@@ -5700,7 +5700,7 @@ dependencies = [
 
 [[package]]
 name = "vett-proc"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -5710,7 +5710,7 @@ dependencies = [
 
 [[package]]
 name = "vett-rs"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -5743,7 +5743,7 @@ dependencies = [
 
 [[package]]
 name = "vett-store-sqlite"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -5757,7 +5757,7 @@ dependencies = [
 
 [[package]]
 name = "vett-system"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "jiff",
@@ -5774,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "vett-testkit"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -5787,7 +5787,7 @@ dependencies = [
 
 [[package]]
 name = "vett-tui"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -5805,7 +5805,7 @@ dependencies = [
 
 [[package]]
 name = "vett-vcs-git"
-version = "0.5.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "tempfile",
