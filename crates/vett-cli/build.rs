@@ -29,6 +29,9 @@ fn main() {
         .flatten();
     if let Some(repo) = &repo {
         repo.emit_rerun_paths();
+        for input in repo.build_inputs() {
+            emit_if_exists(&input.watch);
+        }
     }
     let git = |args: &[&str]| repo.as_ref().and_then(|r| r.git(args));
     let ci_env = |name: &str| {
@@ -54,8 +57,15 @@ fn main() {
         .or_else(|| (ref_type == "tag" && !ref_name.is_empty()).then_some(ref_name))
         .unwrap_or_default();
 
-    let dirty =
-        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| !out.is_empty());
+    // Only changes to what goes into the build count, and exactly those paths are watched,
+    // so the flag follows edits and reverts alike. (Watching the whole checkout would
+    // include `target/` and rebuild forever.)
+    let dirty = repo.as_ref().is_some_and(|r| {
+        let inputs = r.build_inputs();
+        let mut args = vec!["status", "--porcelain", "--untracked-files=no", "--"];
+        args.extend(inputs.iter().map(|i| i.pathspec.as_str()));
+        r.git(&args).is_some()
+    });
 
     println!("cargo:rustc-env=VETT_BUILD_SHA={sha}");
     println!("cargo:rustc-env=VETT_BUILD_BRANCH={branch}");
@@ -81,6 +91,26 @@ impl Repo {
         // Fails when the enclosing repository does not track this crate's manifest.
         repo.git(&["ls-files", "--error-unmatch", "--", "Cargo.toml"])?;
         Some(repo)
+    }
+
+    /// The files the build reads: this crate, the workspace's crates, and its manifest,
+    /// lockfile and cargo config (vett's workspace keeps all of its members in `crates/`).
+    fn build_inputs(&self) -> Vec<BuildInput> {
+        // Empty (not printed by git) when this crate is the repository's root.
+        let up = self.git(&["rev-parse", "--show-cdup"]).unwrap_or_default();
+        let top = self.dir.join(up);
+        let crate_inputs = ["Cargo.toml", "src"].map(|rel| BuildInput {
+            watch: self.dir.join(rel),
+            pathspec: rel.to_string(),
+        });
+        let workspace_inputs = ["crates", "Cargo.toml", "Cargo.lock", ".cargo"].map(|rel| {
+            BuildInput {
+                watch: top.join(rel),
+                // `:/` makes the pathspec relative to the repository's root.
+                pathspec: format!(":/{rel}"),
+            }
+        });
+        crate_inputs.into_iter().chain(workspace_inputs).collect()
     }
 
     fn emit_rerun_paths(&self) {
@@ -110,6 +140,8 @@ impl Repo {
 
     fn git(&self, args: &[&str]) -> Option<String> {
         let out = Command::new("git")
+            // `git status` would otherwise refresh the index, which is watched.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(&self.dir)
             .args(args)
@@ -121,6 +153,13 @@ impl Repo {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
+}
+
+struct BuildInput {
+    /// Passed to `cargo:rerun-if-changed` (a directory is watched recursively).
+    watch: PathBuf,
+    /// The same path for `git status`, relative to the crate's directory.
+    pathspec: String,
 }
 
 fn resolve_branch(repo: Option<&Repo>, ref_type: &str, ref_name: &str) -> Option<String> {

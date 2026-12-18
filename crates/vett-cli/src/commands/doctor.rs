@@ -755,8 +755,9 @@ fn render_human(r: &DoctorReport, fixed: bool, color: bool) -> String {
     let _ = writeln!(s, "{}", bold("Build & Channel", color));
     let _ = writeln!(s, "  {ok} vett       {}", r.build.summary());
     let _ = writeln!(s, "  {ok} install    {}", r.install);
+    // Shown exactly when `collect_build_issues` reports drift (both SHAs known and different).
     if let Some(head) = &r.repo_head
-        && r.build.sha.as_deref() != Some(head.as_str())
+        && r.issues.iter().any(|i| i.id == "build.source_drift")
     {
         let _ = writeln!(
             s,
@@ -1095,6 +1096,71 @@ mod tests {
         );
         if package_install_cmd("git").is_some() {
             assert!(interactive.iter().any(|(id, f, _)| id == "tool.git" && *f));
+        }
+    }
+
+    #[test]
+    fn checkout_line_appears_only_with_a_source_drift_issue() {
+        let build = BuildInfo::from_parts("0.4.1", None, Some("main".into()), None, false);
+        let install = Install::Source {
+            repo: "/src/vett-rs".into(),
+            exe: "/src/vett-rs/target/debug/vett".into(),
+            cargo_root: None,
+        };
+        let mut report = report_with(build, Some("abc123".into()));
+        // Built without git: no SHA to compare, so no drift issue and no drift line.
+        let mut issues = Vec::new();
+        collect_build_issues(&mut issues, &report.build, &install, Some("abc123"));
+        assert!(!issues.iter().any(|i| i.id == "build.source_drift"));
+        report.issues = issues;
+        assert!(!render_human(&report, false, false).contains("differs from built binary"));
+
+        report.build = BuildInfo::from_parts(
+            "0.4.1",
+            None,
+            Some("main".into()),
+            Some("def456".into()),
+            false,
+        );
+        let mut issues = Vec::new();
+        collect_build_issues(&mut issues, &report.build, &install, Some("abc123"));
+        assert!(issues.iter().any(|i| i.id == "build.source_drift"));
+        report.issues = issues;
+        assert!(
+            render_human(&report, false, false)
+                .contains("repo HEAD is abc123 (differs from built binary)")
+        );
+    }
+
+    fn report_with(build: BuildInfo, repo_head: Option<String>) -> DoctorReport {
+        DoctorReport {
+            ok: true,
+            build,
+            install: "source checkout".into(),
+            repo_head,
+            paths: base_paths(),
+            config: ConfigHealth {
+                exists: false,
+                valid: true,
+                error: None,
+                remote_use_mise: false,
+            },
+            daemon: DaemonHealth {
+                running: false,
+                version: None,
+                matches_cli: true,
+                action: VersionAction::Nothing,
+                startup_error: None,
+            },
+            gui: GuiHealth {
+                path: None,
+                display_available: true,
+            },
+            tools: Vec::new(),
+            gh_authenticated: None,
+            issues: Vec::new(),
+            fixes_applied: Vec::new(),
+            fix_errors: Vec::new(),
         }
     }
 

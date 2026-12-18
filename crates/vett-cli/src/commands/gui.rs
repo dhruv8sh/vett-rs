@@ -238,12 +238,12 @@ pub(crate) async fn install_gui(
             exe,
             cargo_root,
         } => install_from_source(json, repo, exe, cargo_root.as_deref(), build).await,
-        Install::Release { exe } => install_from_release(json, Path::new("cargo"), exe, build).await,
+        Install::Release { exe } => {
+            install_from_release(json, Path::new("cargo"), exe, build).await
+        }
         Install::Package { manager, .. } => Err(ErrorBody::new(
             ErrorCode::Refused,
-            format!(
-                "this vett is managed by {manager}; refusing to write vett-gui into system directories"
-            ),
+            format!("this vett is managed by {manager}; install vett-gui the same way"),
         )
         .with_hint(install_hint(install, build))),
     }
@@ -456,68 +456,85 @@ fn resolve_uninstall(
             }
         }
         Install::Source {
-            cargo_root: Some(root),
-            ..
-        } => {
-            let owned = root.join("bin").join("vett-gui");
-            if exists(&owned) {
-                if system_managed(&owned) {
-                    return UninstallTarget::Refuse {
-                        path: owned,
-                        hint: "remove system-managed `vett-gui` with your package manager".into(),
-                    };
-                }
-                return UninstallTarget::Cargo {
-                    root: root.clone(),
-                    bin: owned,
-                };
-            }
-            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
-        }
-        Install::Source {
             repo,
             exe,
-            cargo_root: None,
+            cargo_root,
         } => {
-            let profile_bin = repo
-                .join("target")
-                .join(source_profiles(exe)[0])
-                .join("vett-gui");
-            let beside = exe.with_file_name("vett-gui");
-            let owned = [profile_bin, beside].into_iter().find(|p| exists(p));
-            if let Some(path) = owned {
-                if system_managed(&path) {
-                    return UninstallTarget::Refuse {
-                        path,
-                        hint: "remove system-managed `vett-gui` with your package manager".into(),
-                    };
-                }
-                return UninstallTarget::File(path);
-            }
-            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
+            let owned = match cargo_root {
+                Some(root) => vec![root.join("bin").join("vett-gui")],
+                None => vec![
+                    repo.join("target")
+                        .join(source_profiles(exe)[0])
+                        .join("vett-gui"),
+                    exe.with_file_name("vett-gui"),
+                ],
+            };
+            owned_or_refuse(
+                current_exe,
+                owned,
+                on_path,
+                &exists,
+                &system_managed,
+                &cargo_owned,
+            )
         }
-        Install::Release { exe } => {
-            let beside = exe.with_file_name("vett-gui");
-            if exists(&beside) {
-                if system_managed(&beside) {
-                    return UninstallTarget::Refuse {
-                        path: beside,
-                        hint: "remove system-managed `vett-gui` with your package manager".into(),
-                    };
-                }
-                if cargo_owned(&beside)
-                    && let Some(root) = detect::cargo_root(&beside)
-                {
-                    return UninstallTarget::Cargo {
-                        root: root.to_path_buf(),
-                        bin: beside,
-                    };
-                }
-                return UninstallTarget::File(beside);
-            }
-            unowned_or_missing(on_path, &exists, &system_managed, &cargo_owned)
-        }
+        // `exe` has symlinks resolved: a release install puts vett-gui beside the real binary.
+        Install::Release { exe } => owned_or_refuse(
+            current_exe,
+            vec![exe.with_file_name("vett-gui")],
+            on_path,
+            &exists,
+            &system_managed,
+            &cargo_owned,
+        ),
     }
+}
+
+/// The first `vett-gui` this vett owns, looked up the way `find_with` does: beside the
+/// `vett` that ran (unresolved on macOS, where `current_exe` keeps symlinks) first, then
+/// where this install kind puts it. Anything else on PATH is refused.
+fn owned_or_refuse(
+    current_exe: Option<&Path>,
+    owned: Vec<PathBuf>,
+    on_path: Option<&Path>,
+    exists: &impl Fn(&Path) -> bool,
+    system_managed: &impl Fn(&Path) -> bool,
+    cargo_owned: &impl Fn(&Path) -> bool,
+) -> UninstallTarget {
+    let found = current_exe
+        .map(|e| e.with_file_name("vett-gui"))
+        .into_iter()
+        .chain(owned)
+        .find(|p| exists(p));
+    match found {
+        Some(path) => owned_target(path, system_managed, cargo_owned),
+        None => unowned_or_missing(on_path, exists, system_managed, cargo_owned),
+    }
+}
+
+/// How to remove a `vett-gui` this vett owns: never one a package manager put there, through
+/// `cargo uninstall` when cargo recorded it, otherwise as a plain file (copied there by hand,
+/// or a `cargo build` output).
+fn owned_target(
+    path: PathBuf,
+    system_managed: &impl Fn(&Path) -> bool,
+    cargo_owned: &impl Fn(&Path) -> bool,
+) -> UninstallTarget {
+    if system_managed(&path) {
+        return UninstallTarget::Refuse {
+            path,
+            hint: "remove system-managed `vett-gui` with your package manager".into(),
+        };
+    }
+    if cargo_owned(&path)
+        && let Some(root) = detect::cargo_root(&path)
+    {
+        return UninstallTarget::Cargo {
+            root: root.to_path_buf(),
+            bin: path,
+        };
+    }
+    UninstallTarget::File(path)
 }
 
 fn unowned_or_missing(
@@ -869,6 +886,53 @@ mod tests {
                 bin: PathBuf::from("/home/me/.cargo/bin/vett-gui"),
             }
         );
+    }
+
+    #[test]
+    fn uninstall_finds_what_vett_gui_launches_and_asks_cargo_only_for_its_own() {
+        // macOS keeps the symlink in `current_exe`: `~/bin/vett -> ~/Downloads/vett/vett`
+        // launches `~/bin/vett-gui`, so uninstall removes that one too.
+        let rel = Install::Release {
+            exe: "/home/me/Downloads/vett/vett".into(),
+        };
+        let gui = Path::new("/home/me/bin/vett-gui");
+        let t = resolve_uninstall(
+            &rel,
+            Some(Path::new("/home/me/bin/vett")),
+            Some(gui),
+            |p| p == gui,
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert_eq!(t, UninstallTarget::File(gui.to_path_buf()));
+
+        // ...but never a system-managed one beside it.
+        let t = resolve_uninstall(
+            &rel,
+            Some(Path::new("/usr/bin/vett")),
+            None,
+            |p| p == Path::new("/usr/bin/vett-gui"),
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert!(matches!(t, UninstallTarget::Refuse { .. }), "{t:?}");
+
+        // A vett-gui copied into the cargo root by hand is not cargo's to uninstall.
+        let cargo_inst = Install::Source {
+            repo: "/src/vett-rs".into(),
+            exe: "/home/me/.cargo/bin/vett".into(),
+            cargo_root: Some("/home/me/.cargo".into()),
+        };
+        let copied = Path::new("/home/me/.cargo/bin/vett-gui");
+        let t = resolve_uninstall(
+            &cargo_inst,
+            Some(Path::new("/home/me/.cargo/bin/vett")),
+            Some(copied),
+            |p| p == copied,
+            is_system_managed_gui,
+            |_| false,
+        );
+        assert_eq!(t, UninstallTarget::File(copied.to_path_buf()));
     }
 
     #[test]

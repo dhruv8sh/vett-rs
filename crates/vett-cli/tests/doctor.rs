@@ -766,7 +766,8 @@ fn build_rs_emits_provenance_for_real_git_states() {
 
     git(&["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
-    std::fs::write(repo.join("f.txt"), "one\n").unwrap();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/f.txt"), "one\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "init"]);
 
@@ -790,12 +791,105 @@ fn build_rs_emits_provenance_for_real_git_states() {
     assert!(on_tag.contains("VETT_BUILD_BRANCH=\n"), "{on_tag}");
     assert!(on_tag.contains("VETT_BUILD_DIRTY=0\n"), "{on_tag}");
 
-    std::fs::write(repo.join("f.txt"), "two\n").unwrap();
+    std::fs::write(repo.join("src/f.txt"), "two\n").unwrap();
     let dirty = run_probe();
     assert!(dirty.contains("VETT_BUILD_DIRTY=1\n"), "{dirty}");
 
     assert_makepkg_and_worktree_provenance(&repo, dir.path(), &probe, &git, &run_probe);
     assert_foreign_repo_is_ignored(&repo, &probe, &git);
+    assert_workspace_dirty_state(dir.path(), &probe);
+}
+
+/// In a workspace (`crates/vett-cli` like vett's), `dirty` covers the whole workspace's
+/// sources, every one of them is watched, and changes elsewhere (docs) do not count.
+fn assert_workspace_dirty_state(base: &Path, probe: &Path) {
+    let ws = base.join("ws");
+    let cli = ws.join("crates/vett-cli");
+    for dir in [
+        cli.join("src"),
+        ws.join("crates/vett-daemon/src"),
+        ws.join("docs"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (file, body) in [
+        ("Cargo.toml", "[workspace]\n"),
+        ("Cargo.lock", "version = 4\n"),
+        ("crates/vett-cli/Cargo.toml", "[package]\n"),
+        ("crates/vett-cli/src/main.rs", "fn main() {}\n"),
+        ("crates/vett-daemon/src/lib.rs", "\n"),
+        ("docs/guide.md", "one\n"),
+    ] {
+        std::fs::write(ws.join(file), body).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .arg("-C")
+            .arg(&ws)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let probe_cli = || {
+        let out = Command::new(probe)
+            .current_dir(&cli)
+            .env("CARGO_MANIFEST_DIR", &cli)
+            .env_remove("GITHUB_REF_NAME")
+            .env_remove("GITHUB_REF_TYPE")
+            .env_remove("GITHUB_SHA")
+            .env_remove("VETT_BUILD_BRANCH")
+            .env_remove("VETT_BUILD_TAG")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let clean = probe_cli();
+    assert!(clean.contains("VETT_BUILD_DIRTY=0\n"), "{clean}");
+    let watched: Vec<std::path::PathBuf> = clean
+        .lines()
+        .filter_map(|l| l.strip_prefix("cargo:rerun-if-changed="))
+        .map(|p| std::fs::canonicalize(p).unwrap())
+        .collect();
+    for input in ["crates", "Cargo.toml", "Cargo.lock"] {
+        let input = std::fs::canonicalize(ws.join(input)).unwrap();
+        assert!(
+            watched.contains(&input),
+            "{} not watched: {clean}",
+            input.display()
+        );
+    }
+    assert!(
+        !watched.iter().any(|p| p.ends_with("docs")),
+        "watches docs: {clean}"
+    );
+
+    // Another crate's source is a build input...
+    std::fs::write(ws.join("crates/vett-daemon/src/lib.rs"), "// edit\n").unwrap();
+    let edited = probe_cli();
+    assert!(edited.contains("VETT_BUILD_DIRTY=1\n"), "{edited}");
+    // ...and reverting it makes the build clean again.
+    std::fs::write(ws.join("crates/vett-daemon/src/lib.rs"), "\n").unwrap();
+    let reverted = probe_cli();
+    assert!(reverted.contains("VETT_BUILD_DIRTY=0\n"), "{reverted}");
+
+    // So is the lockfile, but not the docs.
+    std::fs::write(ws.join("Cargo.lock"), "version = 3\n").unwrap();
+    assert!(probe_cli().contains("VETT_BUILD_DIRTY=1\n"));
+    git(&["checkout", "-q", "--", "Cargo.lock"]);
+    std::fs::write(ws.join("docs/guide.md"), "two\n").unwrap();
+    let docs = probe_cli();
+    assert!(docs.contains("VETT_BUILD_DIRTY=0\n"), "{docs}");
 }
 
 /// A crate inside a repository that does not track it (`cargo install vett-rs` unpacked
@@ -838,7 +932,7 @@ fn assert_foreign_repo_is_ignored(repo: &Path, probe: &Path, git: &dyn Fn(&[&str
 
     // On a feature branch with a tracked file modified, so a leak shows as branch and dirty.
     git(&["checkout", "-q", "-f", "-B", "dotfiles"]);
-    std::fs::write(repo.join("f.txt"), "dirty\n").unwrap();
+    std::fs::write(repo.join("src/f.txt"), "dirty\n").unwrap();
 
     // Untracked crate nested in the repo, without `.cargo_vcs_info.json`.
     let nested = repo.join("registry/src/vett-rs-0.4.1");
@@ -896,7 +990,7 @@ fn assert_makepkg_and_worktree_provenance(
     let aur_main = run_probe();
     assert!(aur_main.contains("VETT_BUILD_BRANCH=main\n"), "{aur_main}");
 
-    std::fs::write(repo.join("f.txt"), "three\n").unwrap();
+    std::fs::write(repo.join("src/f.txt"), "three\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "pr-commit"]);
     let aur_pr = run_probe();
