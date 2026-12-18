@@ -58,8 +58,6 @@ pub struct App {
     focus: Focus,
     canvas: Canvas,
     sidebar: bool,
-    /// The pointer is over the (unpinned) navigation bar.
-    nav_hover: bool,
     /// The scripted tour (`VETT_GUI_DEMO=1`), and the rail held open by it.
     demo: Option<crate::demo::Demo>,
     demo_nav: bool,
@@ -84,7 +82,6 @@ impl App {
             focus: Focus::App,
             canvas: Canvas::new(),
             sidebar: false,
-            nav_hover: false,
             demo: crate::demo::Demo::from_env(),
             demo_nav: false,
             classic: false,
@@ -580,9 +577,84 @@ impl App {
         }
     }
 
-    /// The navigation bar: icons, and at `t` > 0 (hovered or pinned) their labels, counts
-    /// and the daemon's numbers. Each row is one hit target, icon and label on one line.
+    /// The navigation bar: icons, and at `t` > 0 (expanded) their labels, counts and the
+    /// daemon's version. Each row is one hit target, icon and label on one line.
     fn nav(&mut self, ui: &mut egui::Ui, t: f32) {
+        self.nav_logo(ui, t);
+        ui.add_space(4.0);
+        let mut pick: Option<NavPick> = None;
+        let mut term = false;
+        let room = (ui.available_height() - 2.0 * NAV_ROW - 12.0).max(NAV_ROW);
+        egui::ScrollArea::vertical()
+            .id_salt("nav-rows")
+            .max_height(room)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                pick = self.nav_tab_rows(ui, t);
+                ui.add_space(6.0);
+                let n = self.dock.sessions.len();
+                let term_tip = if n > 0 {
+                    format!("Terminal ({n})")
+                } else {
+                    "Terminal".to_string()
+                };
+                term = nav_row(
+                    ui,
+                    "\u{EAE8}",
+                    "Terminal",
+                    (n > 0).then_some(n),
+                    self.terminal_page,
+                    t,
+                    &term_tip,
+                );
+            });
+        let below = ui.available_height() - 2.0 * NAV_ROW - 6.0;
+        ui.add_space(below.max(0.0));
+        let palette = nav_row(
+            ui,
+            "\u{E1C4}",
+            "Commands",
+            None,
+            false,
+            t,
+            "Command palette  ·  Ctrl+Shift+P",
+        );
+        let pin_icon = if self.sidebar { "\u{E3E4}" } else { "\u{E3E2}" };
+        let pin = nav_row(
+            ui,
+            pin_icon,
+            if self.sidebar {
+                "Collapse"
+            } else {
+                "Keep open"
+            },
+            None,
+            false,
+            t,
+            "Toggle sidebar  ·  Ctrl+B",
+        );
+        match pick {
+            Some(NavPick::Go(i)) => self.run(Action::Tab(i)),
+            Some(NavPick::Edit(i)) => self.tab_key(i, 'E'),
+            Some(NavPick::Delete(i)) => self.tab_key(i, 'X'),
+            Some(NavPick::CopyLink(i)) => self.copy_tab_link(ui.ctx(), i),
+            None => {}
+        }
+        if term {
+            self.open_terminal_page();
+        }
+        if palette {
+            self.palette = Palette {
+                open: true,
+                ..Palette::default()
+            };
+        }
+        if pin {
+            self.sidebar = !self.sidebar;
+        }
+    }
+
+    fn nav_logo(&self, ui: &mut egui::Ui, t: f32) {
         let label_color = |c: Color32| c.gamma_multiply(t);
         ui.add_space(6.0);
         let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -611,68 +683,6 @@ impl App {
                     label_color(theme::RAIL_TEXT2),
                 );
             }
-        }
-        ui.add_space(4.0);
-        let mut pick: Option<NavPick> = None;
-        let mut term = false;
-        let room = (ui.available_height() - 2.0 * NAV_ROW - 12.0).max(NAV_ROW);
-        egui::ScrollArea::vertical()
-            .id_salt("nav-rows")
-            .max_height(room)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                pick = self.nav_tab_rows(ui, t);
-                ui.add_space(6.0);
-                let n = self.dock.sessions.len();
-                term = nav_row(
-                    ui,
-                    "\u{EAE8}",
-                    "Terminal",
-                    (n > 0).then_some(n),
-                    self.terminal_page,
-                    t,
-                    "Terminal",
-                );
-            });
-        let below = ui.available_height() - 2.0 * NAV_ROW - 6.0;
-        ui.add_space(below.max(0.0));
-        let palette = nav_row(
-            ui,
-            "\u{E1C4}",
-            "Commands",
-            None,
-            false,
-            t,
-            "Command palette  ·  Ctrl+Shift+P",
-        );
-        let pin_icon = if self.sidebar { "\u{E3E4}" } else { "\u{E3E2}" };
-        let pin = nav_row(
-            ui,
-            pin_icon,
-            if self.sidebar { "Unpin" } else { "Keep open" },
-            None,
-            false,
-            t,
-            "Keep the bar open  ·  Ctrl+B",
-        );
-        match pick {
-            Some(NavPick::Go(i)) => self.run(Action::Tab(i)),
-            Some(NavPick::Edit(i)) => self.tab_key(i, 'E'),
-            Some(NavPick::Delete(i)) => self.tab_key(i, 'X'),
-            Some(NavPick::CopyLink(i)) => self.copy_tab_link(ui.ctx(), i),
-            None => {}
-        }
-        if term {
-            self.open_terminal_page();
-        }
-        if palette {
-            self.palette = Palette {
-                open: true,
-                ..Palette::default()
-            };
-        }
-        if pin {
-            self.sidebar = !self.sidebar;
         }
     }
 
@@ -707,22 +717,23 @@ impl App {
         for (i, tab) in tabs.iter().enumerate() {
             let on = i == active_idx && !self.terminal_page;
             let custom = tab.is_custom();
-            let tip = if custom {
-                format!(
-                    "{} \u{b7} custom {} \u{b7} E edit \u{b7} right-click for more",
-                    tab.title,
-                    tab.base_view.title()
-                )
-            } else {
-                format!("{}  \u{b7}  {}", tab.title, i + 1)
-            };
-            // Counts only show when the labels do (`t` > 0), so only then are they computed.
-            let cnt = if t <= 0.0 {
-                None
-            } else if let Some(spec) = &tab.custom {
+            // Shown as labels when open and as badges when collapsed.
+            let cnt = if let Some(spec) = &tab.custom {
                 vett_tui::tabs::tab_match_count(&self.engine.app, spec)
             } else {
                 self.count(tab.base_view)
+            };
+            let title = match cnt {
+                Some(n) => format!("{} ({n})", tab.title),
+                None => tab.title.clone(),
+            };
+            let tip = if custom {
+                format!(
+                    "{title} \u{b7} custom {} \u{b7} E edit \u{b7} right-click for more",
+                    tab.base_view.title()
+                )
+            } else {
+                format!("{title}  \u{b7}  {}", i + 1)
             };
             let resp = nav_row_ex(
                 ui,
@@ -757,47 +768,26 @@ impl App {
         pick
     }
 
-    /// The navigation bar, pinned (a panel) or an overlay that opens on hover.
+    /// The navigation bar: collapsed by default with icon badges + hover tooltips, and toggled
+    /// open/closed via the button or Ctrl+B (no hover-expand).
     fn nav_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pinned = self.sidebar;
+        let open = self.sidebar || self.demo_nav;
+        let t = ctx.animate_bool_with_time(egui::Id::unique("nav-open"), open, 0.12);
+        let w = NAV_SHUT + (NAV_OPEN - NAV_SHUT) * t;
         egui::Panel::left("nav")
-            .exact_size(NAV_GAP * 2.0 + if pinned { NAV_OPEN } else { NAV_SHUT })
+            .exact_size(NAV_GAP * 2.0 + w)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG0)
                     .inner_margin(Margin::same(NAV_GAP_I8)),
             )
             .show(ui, |ui| {
-                if pinned {
-                    rail_frame(0.0).show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        self.nav(ui, 1.0);
-                    });
-                }
-            });
-        if !pinned {
-            let t = ctx.animate_bool_with_time(egui::Id::unique("nav-open"), self.nav_hover, 0.12);
-            let w = NAV_SHUT + (NAV_OPEN - NAV_SHUT) * t;
-            let screen = ctx.content_rect();
-            let area = egui::Area::new(egui::Id::unique("nav-overlay"))
-                .fixed_pos(screen.min + vec2(NAV_GAP, NAV_GAP))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    rail_frame(t).show(ui, |ui| {
-                        let h = screen.height() - 2.0 * NAV_GAP;
-                        ui.set_min_size(vec2(w, h));
-                        ui.set_max_size(vec2(w, h));
-                        ui.shrink_clip_rect(egui::Rect::from_min_size(
-                            screen.min,
-                            vec2(w, screen.height()),
-                        ));
-                        self.nav(ui, t);
-                    });
+                rail_frame(t).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.shrink_clip_rect(ui.max_rect());
+                    self.nav(ui, t);
                 });
-            let rect = area.response.rect;
-            self.nav_hover = self.demo_nav
-                || ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) && !self.palette.open;
-        }
+            });
     }
 
     // ---- the scripted tour's moves (see `demo.rs`) ----
@@ -1389,9 +1379,16 @@ fn nav_row_ex(
         fg,
     );
     if custom {
-        let at = mid + vec2(NAV_ICON_X + 10.0, -9.0);
+        // Bottom-right: the count badge owns the top-right corner when the bar is collapsed.
+        let at = mid + vec2(NAV_ICON_X + 10.0, 9.0);
         painter.circle_filled(at, 4.0, theme::RAIL);
         painter.circle_filled(at, 2.5, theme::VIOLET);
+    }
+    if t < 0.9
+        && let Some(n) = count
+        && n > 0
+    {
+        draw_nav_badge(painter, mid, n, on, 1.0 - t);
     }
     if t > 0.0 {
         let text = if on {
@@ -1433,6 +1430,44 @@ fn nav_row_ex(
     }
 }
 
+/// Draws a corner count pill on a collapsed navigation icon.
+fn draw_nav_badge(painter: &egui::Painter, mid: egui::Pos2, n: usize, on: bool, alpha: f32) {
+    let text = badge_label(n);
+    let font = egui::FontId::new(9.5, theme::bold());
+    let text_color = if on {
+        theme::ON_ACCENT
+    } else {
+        theme::RAIL_TEXT
+    }
+    .gamma_multiply(alpha);
+    let galley = painter.layout_no_wrap(text, font, text_color);
+    let badge_w = (galley.size().x + 7.0).max(15.0);
+    let badge_h = 14.0;
+    let center = mid + vec2(NAV_ICON_X + 10.0, -7.0);
+    let badge_rect = egui::Rect::from_center_size(center, vec2(badge_w, badge_h));
+    let fill = if on { theme::ACCENT } else { theme::BG3 }.gamma_multiply(alpha);
+    painter.rect_filled(badge_rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(
+        badge_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.5, theme::RAIL.gamma_multiply(alpha)),
+        egui::StrokeKind::Outside,
+    );
+    painter.galley(
+        badge_rect.center() - galley.size() * 0.5,
+        galley,
+        text_color,
+    );
+}
+
+fn badge_label(n: usize) -> String {
+    if n > 99 {
+        "99+".to_string()
+    } else {
+        n.to_string()
+    }
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to 0..=255
 fn f32_alpha(a: f32) -> u8 {
     a.clamp(0.0, 255.0) as u8
@@ -1465,4 +1500,17 @@ fn bug_reports_button(ui: &mut egui::Ui, count: usize) -> bool {
     )
     .on_hover_text("Browse saved bug reports (Z) · ! captures a new one")
     .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::badge_label;
+
+    #[test]
+    fn badge_label_caps_at_99_plus() {
+        assert_eq!(badge_label(1), "1");
+        assert_eq!(badge_label(23), "23");
+        assert_eq!(badge_label(99), "99");
+        assert_eq!(badge_label(100), "99+");
+    }
 }

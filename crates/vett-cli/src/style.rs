@@ -39,7 +39,16 @@ pub fn paint(symbol: &str, fg: comfy_table::Color, color: bool) -> String {
         comfy_table::Color::Green => 32,
         comfy_table::Color::Red => 31,
         comfy_table::Color::Yellow => 33,
+        comfy_table::Color::DarkGrey => 90,
         _ => return symbol.to_string(),
     };
     format!("\u{1b}[{code}m{symbol}\u{1b}[0m")
+}
+
+/// `text`, bold when `color`.
+pub fn bold(text: &str, color: bool) -> String {
+    if !color {
+        return text.to_string();
+    }
+    format!("\u{1b}[1m{text}\u{1b}[0m")
 }

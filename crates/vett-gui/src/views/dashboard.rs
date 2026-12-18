@@ -27,14 +27,31 @@ pub fn show(ui: &mut Ui, eng: &mut Engine) {
             stats(ui, eng);
             ui.add_space(10.0);
             cards(ui, eng);
-            ui.columns(2, |cols| {
-                reviews(&mut cols[0], eng);
-                cols[0].add_space(10.0);
-                events(&mut cols[0], eng);
-                costs(&mut cols[1], eng);
-                cols[1].add_space(10.0);
-                projects(&mut cols[1], eng);
-            });
+            // Custom tab and bug report cards, then the Classic TUI layout: top row = Builds |
+            // Reviews, bottom row = Projects | Agent cost | Recent events (stacking cleanly on
+            // narrow windows).
+            if ui.available_width() >= 760.0 {
+                ui.columns(2, |cols| {
+                    builds(&mut cols[0], eng);
+                    reviews(&mut cols[1], eng);
+                });
+                ui.add_space(10.0);
+                ui.columns(3, |cols| {
+                    projects(&mut cols[0], eng);
+                    costs(&mut cols[1], eng);
+                    events(&mut cols[2], eng);
+                });
+            } else {
+                builds(ui, eng);
+                ui.add_space(10.0);
+                reviews(ui, eng);
+                ui.add_space(10.0);
+                projects(ui, eng);
+                ui.add_space(10.0);
+                costs(ui, eng);
+                ui.add_space(10.0);
+                events(ui, eng);
+            }
         });
 }
 
@@ -93,6 +110,53 @@ fn stats(ui: &mut Ui, eng: &Engine) {
             theme::TEXT,
         );
     });
+}
+
+fn builds(ui: &mut Ui, eng: &mut Engine) {
+    let mut go = false;
+    widgets::titled_card(
+        ui,
+        "Builds",
+        |ui| {
+            go = widgets::button(ui, Kind::Ghost, "Open →").clicked();
+        },
+        |ui| {
+            let Some(list) = &eng.app.data.builds else {
+                widgets::loading(ui, "builds");
+                return;
+            };
+            if list.is_empty() {
+                widgets::dim(ui, "No builds queued or running.");
+                return;
+            }
+            let mut by: Vec<(String, usize)> = Vec::new();
+            for b in list {
+                match by.iter_mut().find(|(s, _)| *s == b.state) {
+                    Some((_, n)) => *n += 1,
+                    None => by.push((b.state.clone(), 1)),
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (s, n) in &by {
+                    theme::pill(ui, &format!("{s} {n}"), widgets::status_color(s));
+                }
+            });
+            ui.add_space(6.0);
+            for b in vett_tui::views::builds::ordered(&eng.app)
+                .into_iter()
+                .take(6)
+            {
+                ui.horizontal(|ui| {
+                    widgets::status(ui, &b.state);
+                    widgets::mono(ui, b.project.as_deref().unwrap_or("local"));
+                    widgets::clipped(ui, &b.command);
+                });
+            }
+        },
+    );
+    if go {
+        eng.app.view = vett_tui::app::ViewId::Builds;
+    }
 }
 
 fn reviews(ui: &mut Ui, eng: &mut Engine) {

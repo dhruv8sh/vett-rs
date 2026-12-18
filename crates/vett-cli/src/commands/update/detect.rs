@@ -117,7 +117,7 @@ fn checkout_of(start: &Path, checkouts: &[PathBuf]) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn is_homebrew(exe: &Path) -> bool {
+pub fn is_homebrew(exe: &Path) -> bool {
     let s = exe.to_string_lossy();
     s.contains("/Cellar/") || s.starts_with("/opt/homebrew/") || s.starts_with("/home/linuxbrew/")
 }
