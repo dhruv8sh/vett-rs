@@ -73,6 +73,8 @@ pub struct WorkflowsState {
     pub pending_edit: Option<(Entry, String)>,
     /// The inline JSON editor of the GUI (`None`: the JSON is read-only).
     pub edit: Option<JsonEdit>,
+    /// The in-app JSON editor of the TUI (`o`); `None` when not editing.
+    pub editor: Option<super::editor::WorkflowEditor>,
 }
 
 /// An inline JSON editing session (GUI): the buffer, and what it was started from.

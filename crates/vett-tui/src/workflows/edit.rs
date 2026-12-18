@@ -77,14 +77,14 @@ fn replace_current(app: &mut App, config: TabConfigFile) -> Result<String, Strin
     ))
 }
 
-fn target_of(entry: &Entry) -> EditTarget {
+pub(super) fn target_of(entry: &Entry) -> EditTarget {
     EditTarget::Workflow(match entry {
         Entry::Current => None,
         Entry::Saved(name) => Some(name.clone()),
     })
 }
 
-fn json_of(app: &App, entry: &Entry) -> Result<String, String> {
+pub(super) fn json_of(app: &App, entry: &Entry) -> Result<String, String> {
     match entry {
         Entry::Current => Ok(workflow_json(&app.tab_config)),
         Entry::Saved(name) => load_workflow_json(&workflows_dir_of(app)?, name),

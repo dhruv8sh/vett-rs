@@ -17,7 +17,8 @@ pub fn on_settings_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     let fx = match key.code {
         KeyCode::Enter => activate(app),
         KeyCode::Char('n') => open_input(app, WorkflowInputKind::SaveAs),
-        KeyCode::Char('o') => super::edit_effect(app),
+        KeyCode::Char('o') => super::editor::open(app),
+        KeyCode::Char('O') => super::edit_effect(app),
         KeyCode::Char('c') => copy_json(app),
         KeyCode::Char('l') => copy_link(app),
         KeyCode::Char('p') => open_input(app, WorkflowInputKind::Paste),

@@ -11,7 +11,7 @@ use crate::msg::Msg;
 use crate::views::settings::{Pane, SECTIONS};
 use crate::widgets::{ConfirmDialog, InputDialog, TextField};
 
-fn key(c: char) -> Msg {
+pub(super) fn key(c: char) -> Msg {
     Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
 }
 
@@ -120,7 +120,7 @@ fn workflow_export_delete_import_paste_and_switch_work_in_tui() {
     assert_eq!(app.tab_config.tabs[0].id, "pr-prep");
 }
 
-fn spec(id: &str, base: TabBaseView, query: &str) -> TabSpec {
+pub(super) fn spec(id: &str, base: TabBaseView, query: &str) -> TabSpec {
     TabSpec {
         id: id.into(),
         title: id.into(),
@@ -141,7 +141,7 @@ fn cfg(id: &str, base: TabBaseView, query: &str) -> TabConfigFile {
 }
 
 /// Settings › Workflows with profiles `cleanup` and `triage` (active), list focused.
-fn manager() -> (tempfile::TempDir, App) {
+pub(super) fn manager() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = crate::testutil::app();
     app.tabs_path = Some(dir.path().join("tabs.json"));
@@ -644,9 +644,9 @@ fn editor_return_with_error_keeps_text_for_reedit() {
 }
 
 #[test]
-fn o_opens_the_selected_workflow_in_the_editor() {
+fn capital_o_opens_the_selected_workflow_in_the_external_editor() {
     let (_dir, mut app) = manager();
-    let fx = step(&mut app, key('o')).0;
+    let fx = step(&mut app, key('O')).0;
     assert!(matches!(
         fx.first(),
         Some(Effect::Edit {
@@ -655,7 +655,7 @@ fn o_opens_the_selected_workflow_in_the_editor() {
         })
     ));
     step(&mut app, key('j'));
-    let fx = step(&mut app, key('o')).0;
+    let fx = step(&mut app, key('O')).0;
     assert!(matches!(
         fx.first(),
         Some(Effect::Edit { initial, target: crate::effect::EditTarget::Workflow(Some(n)), .. })

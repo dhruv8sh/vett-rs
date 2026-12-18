@@ -72,6 +72,9 @@ fn text_field(app: &mut App) -> Option<Field> {
     if let Some(m) = &app.modal {
         return modal_field(m);
     }
+    if crate::workflows::editor_active(app) {
+        return Some(plain("workflow-json"));
+    }
     if app.reviews.editor.is_some() {
         return Some(plain("editor:review-draft"));
     }

@@ -1224,10 +1224,12 @@ fn on_tick(app: &mut App, now: Instant, wall: jiff::Timestamp) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per message
 fn handle(app: &mut App, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Key(key) => on_key(app, key),
         Msg::Mouse { event, at } => on_mouse(app, event, at),
+        Msg::Paste(text) => on_paste(app, &text),
         Msg::FocusLost => {
             app.pointer = None;
             Vec::new()
@@ -1825,6 +1827,27 @@ fn expire_status(app: &mut App) {
     }
 }
 
+/// Pasted text goes to the open text editor, else is typed key by key (as a terminal without
+/// bracketed paste would deliver it).
+fn on_paste(app: &mut App, text: &str) -> Vec<Effect> {
+    if app.modal.is_none() && crate::workflows::editor_paste(app, text) {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    for c in text.chars() {
+        let code = match c {
+            '\n' | '\r' => KeyCode::Enter,
+            c if c.is_control() => continue,
+            c => KeyCode::Char(c),
+        };
+        effects.extend(on_key(app, KeyEvent::new(code, KeyModifiers::NONE)));
+        if app.quit {
+            break;
+        }
+    }
+    effects
+}
+
 fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.quit = true;
@@ -1833,6 +1856,10 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if app.modal.is_some() {
         app.tab_digit = None;
         return modal_key(app, key);
+    }
+    // The workflow JSON editor takes every key (q, digits, tab, ! and ? type) but ctrl-c.
+    if let Some(handled) = crate::workflows::editor_key(app, key) {
+        return handled;
     }
     if let Some(handled) = handle_pending_tab_digit(app, key) {
         return handled;
@@ -2245,6 +2272,9 @@ fn click(app: &mut App, hit: Option<Hit>, at: Instant) -> Vec<Effect> {
 /// The wheel scrolls what is under the pointer: a list's cursor, a log, or the open modal.
 fn wheel(app: &mut App, hit: Option<Hit>, nav: Nav) {
     let up = nav == Nav::Up;
+    if app.modal.is_none() && crate::workflows::editor_wheel(app, up) {
+        return;
+    }
     match hit {
         Some(Hit::Row { pane, .. } | Hit::Pane(pane)) => views::pane_nav(app, pane, nav),
         Some(Hit::Log(LogPane::Build)) => {

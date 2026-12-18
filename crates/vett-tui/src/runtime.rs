@@ -272,6 +272,7 @@ async fn event_loop(
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Msg::Key(key),
                 Some(Ok(Event::Mouse(event))) => Msg::Mouse { event, at: Instant::now() },
                 Some(Ok(Event::FocusLost)) => Msg::FocusLost,
+                Some(Ok(Event::Paste(text))) => Msg::Paste(text),
                 Some(Ok(_)) => {
                     // Resize and the like: just redraw.
                     redraw = true;

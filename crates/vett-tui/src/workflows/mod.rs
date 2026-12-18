@@ -9,6 +9,9 @@ mod clipboard;
 mod dialogs;
 mod draw;
 mod edit;
+mod editor;
+#[cfg(test)]
+mod editor_tests;
 mod keys;
 mod profiles;
 mod state;
@@ -20,6 +23,7 @@ pub use dialogs::{input_key, open_input};
 pub use draw::draw;
 pub(crate) use draw::tint;
 pub use edit::{apply_edited_json, edit_effect, on_edited, parse_edited};
+pub use editor::{editor_active, editor_key, editor_paste, editor_wheel};
 pub use keys::{activate, on_settings_key, open_menu};
 pub use profiles::{delete, open_delete_picker, switch};
 pub use state::{
@@ -69,6 +73,8 @@ pub enum WorkflowAction {
     DeleteConfirmed(String),
     /// Open the selected workflow's JSON in `$EDITOR`.
     EditSelected,
+    /// Close the in-app JSON editor, discarding its changes.
+    CloseEditor,
     /// Re-open the editor with the text of the last edit that failed validation.
     ReopenEditor,
     /// Jump to Settings › Workflows.
@@ -112,6 +118,10 @@ pub fn perform(app: &mut App, action: WorkflowAction) -> Vec<Effect> {
             Vec::new()
         }
         WorkflowAction::EditSelected => edit_effect(app),
+        WorkflowAction::CloseEditor => {
+            app.workflows.editor = None;
+            Vec::new()
+        }
         WorkflowAction::ReopenEditor => edit::reopen(app),
         WorkflowAction::OpenManager => open_manager(app),
         WorkflowAction::SaveAsOverwrite(name) => {

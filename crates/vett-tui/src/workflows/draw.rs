@@ -11,8 +11,9 @@ use crate::widgets::{PaneId, SelectableTable, TableRow};
 use super::state::{PreviewMode, list_len, selected};
 
 // Most-used keys first: on narrow terminals the tail is what gets clipped (`?` lists all keys).
-const HINT: &str = "Enter switch · o edit · n save · v full · c copy · l link · p paste · i/e import/export · x del";
+const HINT: &str = "Enter switch · o edit · O $EDITOR · n save · v full · c copy · l link · p paste · i/e import/export · x del";
 const HINT_UNFOCUSED: &str = "→ / l focus the list to manage workflows";
+const HINT_EDIT: &str = "Ctrl+S save · Esc cancel · Ctrl+E $EDITOR · Ctrl+U clear line";
 const HINT_FULL: &str = "j/k J/K PgUp/PgDn scroll · c copy · l link · e export · v/Esc back";
 
 /// Draws Settings › Workflows into `area`.
@@ -33,7 +34,9 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
             draw_json(app, frame, json);
         }
     }
-    let hint = if app.workflows.preview == PreviewMode::Full {
+    let hint = if app.workflows.editor.is_some() {
+        HINT_EDIT
+    } else if app.workflows.preview == PreviewMode::Full {
         HINT_FULL
     } else if app.settings.focus != Pane::Rows {
         HINT_UNFOCUSED
@@ -81,7 +84,7 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
         Some(name) => format!(" Workflows (active: {name}) "),
         None => " Workflows (no active profile) ".to_string(),
     };
-    SelectableTable::new(
+    let table = SelectableTable::new(
         Line::from(title),
         &["Workflow", "Tabs", "State"],
         vec![
@@ -92,12 +95,21 @@ fn draw_list(app: &App, frame: &mut Frame, area: Rect) {
         rows,
     )
     .cursor(app.settings.sel.selected(list_len(app)))
-    .focused(app.settings.focus == Pane::Rows)
-    .record(&app.hits, PaneId::SettingsRows, 0)
-    .render(frame, area);
+    .focused(app.settings.focus == Pane::Rows);
+    // While editing, the editor owns the pane's hits (wheel); list rows are not clickable.
+    let table = if app.workflows.editor.is_some() {
+        table
+    } else {
+        table.record(&app.hits, PaneId::SettingsRows, 0)
+    };
+    table.render(frame, area);
 }
 
 fn draw_json(app: &App, frame: &mut Frame, area: Rect) {
+    if let Some(ed) = &app.workflows.editor {
+        super::editor::draw(ed, app, frame, area);
+        return;
+    }
     let st = &app.workflows;
     let total = st.preview_json.lines().count();
     let title = format!(
