@@ -124,3 +124,37 @@ them as argument and result types where they already exist.
   integration tests that load packages in a real Luau host against fakes.
 - Luau: `vett lua test` runs `*_test.luau` with a `vett.test` harness and fake primitives.
 - End to end: daemon + TUI script runs over first-party packages.
+
+## Widget vocabulary (views)
+
+Each surface defines its widget set as a serde enum tagged by `type` (with `LuauType`), and
+renders it. TUI and GUI share this core vocabulary, so a tab's `tui.luau` and `gui.luau`
+read alike; a surface may add widgets (the GUI adds `button` and `link`), never drop core
+ones.
+
+| `type` | fields | notes |
+|---|---|---|
+| `col`, `row` | `children`, `sizes?` (`{fill=n}`, `{len=n}`, `{pct=n}` each), `gap?` | layout |
+| `block` | `child`, `title?`, `border?` (default true), `tone?` | panel |
+| `split` | `dir` (`"h"`/`"v"`), `ratio` (0..1), `a`, `b` | two panes |
+| `table` | `columns?` (keys; default the model's), `show_tags?`, `empty?` | the model's rows, cursor and selection |
+| `list` | `items` (`{text, tone?, badge?, id?}`), `cursor?` | |
+| `text` | `text`, `tone?`, `bold?`, `dim?`, `wrap?` | |
+| `spans` | `spans` (`{text, tone?, bold?, dim?}`) | one rich line |
+| `markdown` | `text` | |
+| `badge` | `text`, `tone?` | |
+| `kv` | `pairs` (`{key, value, tone?}`) | details |
+| `progress` | `value` (0..1), `label?` | |
+| `tree` | `nodes` (`{text, tone?, children?, id?}`), `cursor?` | dependency graphs |
+| `form` | `id`, `fields` (`{key, label, kind: text/secret/select/check/multi, options?, value?, required?}`), `submit` (`{label, action, args?}`) | input; on submit the field values merge into the action's `args` |
+| `hints` | none | the key help of the view's `keys` and built-ins |
+| `empty` | `text` | |
+| `button` (GUI) | `label`, `effect` (an effect table) | |
+| `link` (GUI) | `text`, `url` | |
+
+Tones are `info`, `success`, `warning`, `danger`, `muted`. A form's typing state lives in
+Rust, per tab instance and form `id`; the view sees `state.forms[id]` (the current values).
+
+The shells (TUI, GUI) own only: the tab bar from the catalogue, the query bar, focus
+(projects), the confirmation dialog for `NeedsConfirmation`, notifications, and the effects
+`copy`, `open_url`, `open_tab`. Everything inside a tab is its view.
