@@ -593,6 +593,13 @@ impl Shell {
             }
             return;
         }
+        // Tab chords (ctrl+2, ctrl+p; Cmd on macOS) come before the view's keys.
+        let bar = self.bar();
+        let chord = vett_view::tab_chord(key, &bar.iter().collect::<Vec<_>>());
+        if let Some(id) = chord {
+            self.select(id).await;
+            return;
+        }
         let result = match self.active_view_mut() {
             Some(v) => v.key(key).await,
             None => Ok(None),
@@ -604,8 +611,8 @@ impl Shell {
         }
     }
 
-    /// Keys no view or built-in took: `]`/`[` (or `tab`/`shift+tab`) switch tabs, `1`..`9`
-    /// pick one.
+    /// Keys no view or built-in took: `]`/`[` (or `tab`/`shift+tab`) switch tabs. (Picking
+    /// a tab is a chord: [`vett_view::tab_chord`].)
     async fn shell_key(&mut self, key: &str) {
         let tabs = self.bar();
         if tabs.is_empty() {
@@ -619,11 +626,7 @@ impl Shell {
         let to = match key {
             "]" | "tab" => Some((at + 1) % tabs.len()),
             "[" | "shift+tab" => Some((at + tabs.len() - 1) % tabs.len()),
-            k => k
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=tabs.len()).contains(n))
-                .map(|n| n - 1),
+            _ => None,
         };
         if let Some(i) = to {
             self.select(tabs[i].id.clone()).await;

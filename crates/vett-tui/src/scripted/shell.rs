@@ -50,7 +50,11 @@ pub enum Out {
 /// The shell's own keys, for the help screen.
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("tab/shift+tab", "next / previous tab"),
-    ("1-9", "go to tab"),
+    ("ctrl+1-9 (or alt+)", "go to tab"),
+    (
+        "ctrl+<letter> (or alt+)",
+        "go to the tab with that shortcut",
+    ),
     ("/", "edit the query (enter keeps, esc restores)"),
     ("P", "focus projects"),
     ("D", "package diagnostics"),
@@ -645,6 +649,12 @@ impl ScriptedApp {
                 return Vec::new();
             }
         }
+        // Tab chords (ctrl+2, ctrl+p, or alt+…) come before forms and views.
+        let chord = vett_view::tab_chord(&name, &self.bar());
+        if let Some(id) = chord {
+            self.prefix = None;
+            return self.switch(&id).await;
+        }
         if let Some(out) = self.form_key(ev, &name).await {
             return out;
         }
@@ -747,24 +757,7 @@ impl ScriptedApp {
                 self.show_diagnostics = !self.show_diagnostics;
                 Vec::new()
             }
-            _ => {
-                if let Some(d) = name.chars().next().and_then(|c| c.to_digit(10))
-                    && name.len() == 1
-                    && d >= 1
-                    && let Some(id) = bar.get(d as usize - 1)
-                {
-                    return self.switch(&id.clone()).await;
-                }
-                if let Some(id) = self
-                    .bar()
-                    .into_iter()
-                    .find(|t| t.shortcut.as_deref() == Some(name))
-                    .map(|t| t.id.clone())
-                {
-                    return self.switch(&id).await;
-                }
-                Vec::new()
-            }
+            _ => Vec::new(),
         }
     }
 
@@ -1234,6 +1227,7 @@ impl ScriptedApp {
         let mut spans = Vec::new();
         for (i, t) in self.bar().iter().enumerate() {
             let label = match &t.shortcut {
+                Some(s) if !s.contains(' ') => format!(" {} {} (^{s}) ", i + 1, t.title),
                 Some(s) => format!(" {} {} ({s}) ", i + 1, t.title),
                 None => format!(" {} {} ", i + 1, t.title),
             };
@@ -1329,7 +1323,7 @@ impl ScriptedApp {
         let mut spans = vec![];
         for (k, h) in [
             ("tab", "next tab"),
-            ("1-9", "tab"),
+            ("ctrl+1-9", "tab"),
             ("P", "focus"),
             ("D", "diagnostics"),
             ("?", "help"),

@@ -185,6 +185,13 @@ async fn switching_tabs_moves_the_subscription() {
     s.command(Command::Key("[".into())).await;
     assert_eq!(s.active(), Some(&TabId::from("items")));
     s.command(Command::Key("2".into())).await;
+    assert_eq!(
+        s.active(),
+        Some(&TabId::from("items")),
+        "a bare digit is the view's"
+    );
+    // ctrl+2 (Cmd+2 on macOS) picks the second tab.
+    s.command(Command::Key("ctrl+2".into())).await;
     assert_eq!(s.active(), Some(&TabId::from("other")));
 }
 

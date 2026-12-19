@@ -65,6 +65,11 @@ fn key(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
 }
 
+/// A tab chord's key: `ctrl+<c>`.
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
 fn code(c: KeyCode) -> KeyEvent {
     KeyEvent::new(c, KeyModifiers::NONE)
 }
@@ -1236,7 +1241,7 @@ async fn connecting_subscribes_the_first_tab_and_draws_it() {
 #[tokio::test]
 async fn switching_tabs_moves_the_subscription() {
     let mut h = connected().await;
-    let out = h.app.key(key('2')).await;
+    let out = h.app.key(ctrl('2')).await;
     assert_eq!(
         sent(&out),
         [
@@ -1264,13 +1269,13 @@ async fn switching_tabs_moves_the_subscription() {
     // The tab instance (and its cursor) survived.
     assert!(h.app.tab("other").is_some());
     // Switching to the active tab sends nothing.
-    nothing(&h.app.key(key('1')).await);
+    nothing(&h.app.key(ctrl('1')).await);
 }
 
 #[tokio::test]
 async fn tab_without_a_view_uses_the_default_table() {
     let mut h = connected().await;
-    h.app.key(key('2')).await;
+    h.app.key(ctrl('2')).await;
     h.app
         .server(ServerMsg::Snapshot(snap("other", 1, vec![row("z", "p")])))
         .await;
@@ -1298,13 +1303,13 @@ async fn shortcuts_switch_tabs_including_sequences() {
     assert_eq!(h.app.active(), Some(&TabId::from("items")), "waits");
     h.app.key(key('o')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("other")));
-    h.app.key(key('1')).await;
+    h.app.key(ctrl('1')).await;
     // An abandoned sequence replays: `g` (top) then `j` (down).
     h.app.key(key('j')).await;
     h.app.key(key('g')).await;
     h.app.key(key('j')).await;
     assert_eq!(h.app.active_tab().unwrap().view.cursor(), Some(1));
-    h.app.key(key('N')).await;
+    h.app.key(ctrl('N')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("new")));
 }
 
@@ -1500,7 +1505,7 @@ async fn view_errors_replace_the_tab_and_never_panic() {
     h.app.key(key('j')).await;
     assert!(h.app.active_tab().unwrap().shown().is_ok());
     // A broken render shows the tree error.
-    h.app.key(key('4')).await;
+    h.app.key(ctrl('4')).await;
     let (buf, _) = app_screen(&h.app, 70, 12);
     let s = screen(&buf);
     assert!(s.contains("invalid widget tree"), "{s}");
@@ -1538,8 +1543,8 @@ async fn query_bar_filters_and_shows_problems() {
 #[tokio::test]
 async fn focus_applies_to_every_view() {
     let mut h = connected().await;
-    h.app.key(key('2')).await;
-    h.app.key(key('1')).await;
+    h.app.key(ctrl('2')).await;
+    h.app.key(ctrl('1')).await;
     h.app.set_projects(vec!["alpha".into(), "beta".into()]);
     h.app.key(key('P')).await;
     let (buf, _) = app_screen(&h.app, 60, 14);
@@ -1560,7 +1565,7 @@ async fn focus_applies_to_every_view() {
         .collect();
     assert_eq!(ids, ["a", "c"]);
     // Tabs opened later get it too.
-    h.app.key(key('3')).await;
+    h.app.key(ctrl('3')).await;
     assert_eq!(h.app.tab("new").unwrap().view.focus(), ["alpha"]);
     let (buf, _) = app_screen(&h.app, 80, 10);
     assert!(line_text(&buf, 0).contains("focus: alpha"));
@@ -1658,7 +1663,7 @@ async fn disconnect_and_reconnect_resubscribe() {
     let (buf, _) = app_screen(&h.app, 60, 8);
     assert!(line_text(&buf, 0).contains("offline"));
     // Keys still work offline but send nothing.
-    nothing(&sent(&h.app.key(key('2')).await));
+    nothing(&sent(&h.app.key(ctrl('2')).await));
     let out = h.app.connect(catalogue(1, tabs()), Vec::new()).await;
     assert_eq!(
         sent(&out),
@@ -1693,7 +1698,7 @@ async fn window_height_follows_the_table() {
 #[tokio::test]
 async fn forms_take_typing_focus_and_submit() {
     let mut h = connected().await;
-    h.app.key(key('3')).await;
+    h.app.key(ctrl('3')).await;
     let tab = h.app.active_tab().unwrap();
     assert_eq!(tab.ui.focus, Some(0), "a new form takes focus");
     // `q` types instead of quitting.
@@ -1785,7 +1790,7 @@ async fn forms_take_typing_focus_and_submit() {
 #[tokio::test]
 async fn required_fields_block_submit_inline() {
     let mut h = connected().await;
-    h.app.key(key('3')).await;
+    h.app.key(ctrl('3')).await;
     for _ in 0..5 {
         h.app.key(code(KeyCode::Tab)).await;
     }
@@ -1801,7 +1806,7 @@ async fn required_fields_block_submit_inline() {
 #[tokio::test]
 async fn esc_leaves_the_form_and_tab_returns() {
     let mut h = connected().await;
-    h.app.key(key('3')).await;
+    h.app.key(ctrl('3')).await;
     h.app.key(code(KeyCode::Esc)).await;
     assert_eq!(h.app.active_tab().unwrap().ui.focus, None);
     // Now `tab` steps into the form again rather than switching tabs.
@@ -2302,7 +2307,7 @@ async fn built_in_keys_have_short_names() {
 #[tokio::test]
 async fn the_bar_shows_short_names_and_the_overlay_the_full_help() {
     let mut h = fx().await;
-    h.app.key(key('2')).await;
+    h.app.key(ctrl('2')).await;
     let (buf, _) = app_screen(&h.app, 300, 40);
     let s = screen(&buf);
     assert!(s.contains("L longest"), "{s}");
@@ -2483,4 +2488,19 @@ async fn a_sub_tab_opens_in_its_parents_slot() {
         buf[(x, y)].modifier.contains(Modifier::REVERSED),
         "the parent stays highlighted"
     );
+}
+
+#[tokio::test]
+async fn bare_digits_are_the_views_and_alt_switches_tabs_too() {
+    let mut h = connected().await;
+    h.app.key(key('2')).await;
+    assert_eq!(
+        h.app.active(),
+        Some(&TabId::from("items")),
+        "a bare digit does not switch"
+    );
+    h.app
+        .key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))
+        .await;
+    assert_eq!(h.app.active(), Some(&TabId::from("other")));
 }

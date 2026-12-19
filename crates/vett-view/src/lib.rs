@@ -51,6 +51,7 @@ mod host;
 mod keymap;
 mod model;
 pub mod prims;
+mod tabkeys;
 mod view;
 
 pub use effect::{EFFECT_KEYS, Effect, Launch};
@@ -60,4 +61,5 @@ pub use host::{ViewHost, ViewHostBuilder};
 pub use keymap::{Builtin, KeyMap};
 pub use model::{ViewModel, Window, row_json};
 pub use prims::format_age;
+pub use tabkeys::tab_chord;
 pub use view::{DEFAULT_PAGE, DefaultView, KeyHelp, Move, PROJECT_FIELD, TabView};
