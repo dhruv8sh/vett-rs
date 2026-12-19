@@ -135,6 +135,8 @@ pub struct Frame {
     pub status: Status,
     pub tabs: Vec<(TabId, String)>,
     pub active: Option<TabId>,
+    /// The bar tab to highlight: the active tab, or its parent for a sub-tab.
+    pub slot: Option<TabId>,
     pub body: Body,
     pub table: TableData,
     pub keys: Vec<KeyHelp>,
@@ -158,6 +160,7 @@ impl Default for Frame {
             },
             tabs: Vec::new(),
             active: None,
+            slot: None,
             body: Body::Loading,
             table: TableData::default(),
             keys: Vec::new(),
@@ -290,6 +293,21 @@ impl Shell {
         id
     }
 
+    /// The tab bar (no sub-tabs).
+    fn bar(&self) -> Vec<TabInfo> {
+        self.catalogue
+            .as_ref()
+            .map(|c| c.bar(&Surface::Gui).into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The bar tab the active tab shows in: its parent for a sub-tab.
+    fn active_slot(&self) -> Option<TabId> {
+        let a = self.active.as_ref()?;
+        Some(self.catalogue.as_ref().map_or(a, |c| c.slot(a)).clone())
+    }
+
+    /// Every tab this surface can open, sub-tabs included.
     fn tabs(&self) -> Vec<TabInfo> {
         self.catalogue
             .as_ref()
@@ -337,7 +355,7 @@ impl Shell {
             .active
             .take()
             .filter(|a| tabs.iter().any(|t| &t.id == a));
-        let active = keep.or_else(|| tabs.first().map(|t| t.id.clone()));
+        let active = keep.or_else(|| self.bar().first().map(|t| t.id.clone()));
         if let Some(a) = &active {
             self.open_view(a).await;
             if let (Some(q), Some(v)) = (queries.get(a), self.views.get_mut(a)) {
@@ -589,12 +607,12 @@ impl Shell {
     /// Keys no view or built-in took: `]`/`[` (or `tab`/`shift+tab`) switch tabs, `1`..`9`
     /// pick one.
     async fn shell_key(&mut self, key: &str) {
-        let tabs = self.tabs();
+        let tabs = self.bar();
         if tabs.is_empty() {
             return;
         }
-        let at = self
-            .active
+        let slot = self.active_slot();
+        let at = slot
             .as_ref()
             .and_then(|a| tabs.iter().position(|t| &t.id == a))
             .unwrap_or(0);
@@ -735,7 +753,7 @@ impl Shell {
     /// form's fields, seeding their initial values.
     pub async fn frame(&mut self) -> Frame {
         self.settle().await;
-        let tabs = self.tabs();
+        let tabs = self.bar();
         let mut f = Frame {
             status: self.status.clone(),
             tabs: tabs
@@ -743,6 +761,7 @@ impl Shell {
                 .map(|t| (t.id.clone(), t.title.clone()))
                 .collect(),
             active: self.active.clone(),
+            slot: self.active_slot(),
             projects: self.projects.clone(),
             focus: self.focus.clone(),
             toasts: self.toasts.clone(),

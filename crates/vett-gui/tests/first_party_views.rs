@@ -105,6 +105,7 @@ fn info(tab: &str, package: &str) -> TabInfo {
         icon: None,
         shortcut: None,
         position: 0,
+        parent: None,
         schema: Schema::new(vec![]),
     }
 }
@@ -245,6 +246,7 @@ async fn shell_on(factory: &HostFactory, tab: &str, launcher: Arc<NoLaunch>) -> 
         .enumerate()
         .map(|(i, (t, p))| TabInfo {
             position: i32::try_from(i).unwrap(),
+            parent: None,
             ..info(t, p)
         })
         .collect();

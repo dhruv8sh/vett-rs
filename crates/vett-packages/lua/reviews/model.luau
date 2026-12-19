@@ -277,6 +277,7 @@ M.tabs = {
         title = "Review runs",
         icon = "agent",
         position = 31,
+        parent = "reviews",
         key = "id",
         fields = {
             { key = "short_id", kind = "text" },

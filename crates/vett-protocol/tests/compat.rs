@@ -134,6 +134,7 @@ fn surfaces_parse_and_filter() {
         icon: None,
         shortcut: None,
         position: pos,
+        parent: None,
         schema: vett_protocol::Schema::default(),
     };
     let c = Catalogue {

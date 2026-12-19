@@ -119,13 +119,25 @@ impl Models {
                 }
             }
         }
+        // Each tab's parent, for sub-tabs, which show when their parent does.
+        let parents: BTreeMap<String, String> = host
+            .exports(ExportKind::Tab)
+            .iter()
+            .filter_map(|e| {
+                let v = host.export_json(ExportKind::Tab, &e.name).ok()?;
+                Some((e.name.clone(), v.get("parent")?.as_str()?.to_owned()))
+            })
+            .collect();
         for export in host.exports(ExportKind::Tab) {
             let position = match &shown {
                 None => None,
-                Some(list) => match list.iter().position(|t| t == &export.name) {
-                    Some(i) => Some(i32::try_from(i).unwrap_or(i32::MAX)),
-                    None => continue,
-                },
+                Some(list) => {
+                    let slot = parents.get(&export.name).unwrap_or(&export.name);
+                    match list.iter().position(|t| t == slot) {
+                        Some(i) => Some(i32::try_from(i).unwrap_or(i32::MAX)),
+                        None => continue,
+                    }
+                }
             };
             let compiled = host
                 .export_json(ExportKind::Tab, &export.name)
@@ -161,6 +173,26 @@ impl Models {
                         Severity::Error,
                     )
                 })),
+            }
+        }
+        // A sub-tab of a tab that did not load (or of a sub-tab) shows on its own.
+        let ids: Vec<TabId> = slots.keys().cloned().collect();
+        for id in ids {
+            let parent = slots[&id].tab.spec.parent.clone();
+            if let Some(p) = parent {
+                let ok = slots
+                    .get(&TabId::from(p.as_str()))
+                    .is_some_and(|s| s.tab.spec.parent.is_none());
+                if !ok {
+                    diagnostics.push(diag(
+                        &slots[&id].tab.package,
+                        format!("tab `{id}`: parent `{p}` is not a loaded top-level tab; showing it on its own"),
+                        Severity::Warning,
+                    ));
+                    if let Some(slot) = slots.get_mut(&id).and_then(Arc::get_mut) {
+                        slot.tab.spec.parent = None;
+                    }
+                }
             }
         }
         Models {

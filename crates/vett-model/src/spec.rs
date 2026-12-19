@@ -41,6 +41,9 @@ pub struct TabSpec {
     pub shortcut: Option<String>,
     #[serde(default)]
     pub position: i32,
+    /// The tab this is a sub-tab of (see `TabInfo::parent`).
+    #[serde(default)]
+    pub parent: Option<String>,
     #[serde(default = "default_surfaces")]
     pub surfaces: Vec<String>,
     #[serde(default = "default_key")]
@@ -348,6 +351,7 @@ impl Tab {
             icon: self.spec.icon.clone(),
             shortcut: self.spec.shortcut.clone(),
             position: self.spec.position,
+            parent: self.spec.parent.as_deref().map(TabId::from),
             schema: self.schema.clone(),
         }
     }

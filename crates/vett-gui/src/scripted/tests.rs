@@ -79,6 +79,7 @@ fn tab(id: &str, position: i32) -> TabInfo {
         icon: None,
         shortcut: None,
         position,
+        parent: None,
         schema: Schema::new(vec![
             Field::new("name", FieldKind::Text).text(),
             Field::new("project", FieldKind::Text),

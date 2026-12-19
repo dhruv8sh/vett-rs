@@ -220,12 +220,26 @@ impl ScriptedApp {
         &self.host
     }
 
-    /// The tabs of the bar, in order.
+    /// The tabs of the bar, in order (no sub-tabs).
     pub fn bar(&self) -> Vec<&TabInfo> {
+        self.catalogue
+            .as_ref()
+            .map(|c| c.bar(&Surface::Tui))
+            .unwrap_or_default()
+    }
+
+    /// Every tab this surface can open, sub-tabs included.
+    fn all_tabs(&self) -> Vec<&TabInfo> {
         self.catalogue
             .as_ref()
             .map(|c| c.for_surface(&Surface::Tui))
             .unwrap_or_default()
+    }
+
+    /// The bar tab the active tab shows in: its parent for a sub-tab.
+    fn active_slot(&self) -> Option<TabId> {
+        let a = self.active.as_ref()?;
+        Some(self.catalogue.as_ref().map_or(a, |c| c.slot(a)).clone())
     }
 
     /// The registered projects for the focus picker.
@@ -301,7 +315,7 @@ impl ScriptedApp {
     async fn apply_catalogue(&mut self, catalogue: Catalogue, reload: bool) -> Vec<Out> {
         self.catalogue = Some(catalogue);
         let infos: BTreeMap<TabId, TabInfo> = self
-            .bar()
+            .all_tabs()
             .into_iter()
             .map(|t| (t.id.clone(), t.clone()))
             .collect();
@@ -366,7 +380,7 @@ impl ScriptedApp {
 
     /// Makes `id` the active tab: opens it if needed, moves the subscription.
     pub async fn switch(&mut self, id: &TabId) -> Vec<Out> {
-        let Some(info) = self.bar().into_iter().find(|t| &t.id == id).cloned() else {
+        let Some(info) = self.all_tabs().into_iter().find(|t| &t.id == id).cloned() else {
             self.say(NoticeKind::Error, format!("no tab `{id}`"));
             return Vec::new();
         };
@@ -695,10 +709,8 @@ impl ScriptedApp {
     /// Keys no view and no built-in took.
     async fn shell_key(&mut self, name: &str) -> Vec<Out> {
         let bar: Vec<TabId> = self.bar().iter().map(|t| t.id.clone()).collect();
-        let at = self
-            .active
-            .as_ref()
-            .and_then(|a| bar.iter().position(|b| b == a));
+        let slot = self.active_slot();
+        let at = slot.as_ref().and_then(|a| bar.iter().position(|b| b == a));
         match name {
             "q" => {
                 self.quit = true;
@@ -1226,7 +1238,7 @@ impl ScriptedApp {
                 None => format!(" {} {} ", i + 1, t.title),
             };
             let s = Span::from(label);
-            spans.push(if Some(&t.id) == self.active.as_ref() {
+            spans.push(if Some(&t.id) == self.active_slot().as_ref() {
                 s.bold().reversed()
             } else {
                 s

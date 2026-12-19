@@ -88,6 +88,7 @@ fn info(id: &str, position: i32) -> TabInfo {
         icon: None,
         shortcut: None,
         position,
+        parent: None,
         schema: Schema::new(vec![
             Field::new("name", SchemaKind::Text).text(),
             Field::new("project", SchemaKind::Text),
@@ -2458,4 +2459,28 @@ async fn table_shows_no_boxes_until_something_is_selected() {
     let v = instance(snap("t", 1, vec![row("a", "alpha")])).await;
     let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 30, 3);
     assert!(!screen(&buf).contains('☐'), "{}", screen(&buf));
+}
+
+#[tokio::test]
+async fn a_sub_tab_opens_in_its_parents_slot() {
+    let mut h = harness().await;
+    let child = TabInfo {
+        parent: Some("items".into()),
+        ..info("other", 1)
+    };
+    h.app
+        .connect(catalogue(1, vec![info("items", 0), child]), Vec::new())
+        .await;
+    let ids: Vec<&str> = h.app.bar().iter().map(|t| t.id.0.as_str()).collect();
+    assert_eq!(ids, ["items"], "sub-tabs have no bar entry");
+    h.app.switch(&TabId::from("other")).await;
+    let (buf, _) = app_screen(&h.app, 120, 10);
+    let top = line_text(&buf, 0);
+    assert!(top.contains("1 Items"), "{top}");
+    assert!(!top.contains("Other"), "{top}");
+    let (x, y) = find_text(&buf, "1 Items").unwrap();
+    assert!(
+        buf[(x, y)].modifier.contains(Modifier::REVERSED),
+        "the parent stays highlighted"
+    );
 }

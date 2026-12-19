@@ -80,7 +80,7 @@ impl ScriptedApp {
         ui.horizontal(|ui| {
             let tabs = self.frame.tabs.clone();
             for (id, title) in tabs {
-                let on = self.frame.active.as_ref() == Some(&id);
+                let on = self.frame.slot.as_ref() == Some(&id);
                 if ui
                     .selectable_label(on, RichText::new(&title).strong())
                     .clicked()

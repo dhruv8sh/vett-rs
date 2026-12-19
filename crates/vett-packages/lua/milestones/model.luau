@@ -299,6 +299,7 @@ M.tabs = {
         title = "Milestone items",
         icon = "issue",
         position = 61,
+        parent = "milestones",
         key = "id",
         fields = {
             { key = "project", kind = "text", text = true },

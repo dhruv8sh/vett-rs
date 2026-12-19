@@ -299,6 +299,7 @@ pub fn tab_info() -> impl Strategy<Value = TabInfo> {
                 icon,
                 shortcut,
                 position,
+                parent: None,
                 schema: vett_protocol::Schema::default(),
             },
         )

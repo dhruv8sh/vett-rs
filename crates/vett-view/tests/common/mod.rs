@@ -90,6 +90,7 @@ pub fn info(with_project: bool) -> TabInfo {
         icon: None,
         shortcut: None,
         position: 0,
+        parent: None,
         schema: schema(with_project),
     }
 }

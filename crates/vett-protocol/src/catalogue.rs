@@ -28,6 +28,10 @@ pub struct TabInfo {
     /// Sort key for tab order; ties break by id.
     #[serde(default)]
     pub position: i32,
+    /// A sub-tab of this tab: it has no place of its own in the tab bar, and opens in its
+    /// parent's (which stays highlighted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<TabId>,
     /// The fields of the tab's rows, for filtering with `vett-query` on the client.
     #[serde(default, skip_serializing_if = "Schema::is_empty")]
     pub schema: Schema,
@@ -50,10 +54,63 @@ pub struct Catalogue {
 }
 
 impl Catalogue {
-    /// Tabs `surface` can show, sorted by `position` then `id`.
+    /// The tab bar for `surface`: [`Catalogue::for_surface`] without sub-tabs.
+    pub fn bar(&self, surface: &Surface) -> Vec<&TabInfo> {
+        self.for_surface(surface)
+            .into_iter()
+            .filter(|t| t.parent.is_none())
+            .collect()
+    }
+
+    /// The bar tab `id` shows in: its parent for a sub-tab, else itself.
+    pub fn slot<'a>(&'a self, id: &'a TabId) -> &'a TabId {
+        self.tabs
+            .iter()
+            .find(|t| &t.id == id)
+            .and_then(|t| t.parent.as_ref())
+            .unwrap_or(id)
+    }
+
+    /// Tabs `surface` can show (sub-tabs included), sorted by `position` then `id`.
     pub fn for_surface(&self, surface: &Surface) -> Vec<&TabInfo> {
         let mut v: Vec<&TabInfo> = self.tabs.iter().filter(|t| t.supports(surface)).collect();
         v.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
         v
+    }
+}
+
+#[cfg(test)]
+mod sub_tab_tests {
+    use super::*;
+
+    fn tab(id: &str, parent: Option<&str>) -> TabInfo {
+        TabInfo {
+            id: id.into(),
+            title: id.into(),
+            package: "p".into(),
+            surfaces: vec![Surface::Tui],
+            icon: None,
+            shortcut: None,
+            position: 0,
+            parent: parent.map(TabId::from),
+            schema: Schema::default(),
+        }
+    }
+
+    #[test]
+    fn sub_tabs_leave_the_bar_and_show_in_their_parents_slot() {
+        let c = Catalogue {
+            tabs: vec![tab("reviews", None), tab("review_runs", Some("reviews"))],
+            rev: 1,
+        };
+        let bar: Vec<&str> = c
+            .bar(&Surface::Tui)
+            .iter()
+            .map(|t| t.id.0.as_str())
+            .collect();
+        assert_eq!(bar, ["reviews"]);
+        assert_eq!(c.for_surface(&Surface::Tui).len(), 2);
+        assert_eq!(c.slot(&TabId::from("review_runs")).0, "reviews");
+        assert_eq!(c.slot(&TabId::from("reviews")).0, "reviews");
     }
 }

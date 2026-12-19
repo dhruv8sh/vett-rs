@@ -91,6 +91,7 @@ fn info(tab: &str, package: &str, surface: Surface) -> TabInfo {
         icon: None,
         shortcut: None,
         position: 0,
+        parent: None,
         schema: Schema::new(vec![]),
     }
 }
