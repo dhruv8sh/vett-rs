@@ -1,6 +1,7 @@
 --!strict
--- Widget, cell and view-state helpers for this package's views. Packages cannot require
--- each other, so every first-party package carries an identical copy of this file.
+-- Widgets, cells, view-state helpers and view constructors shared by vett's packages:
+-- `local ui = require("@ui")`. Edit it here (`<config>/lua/ui/lib.luau`) to change every
+-- package that uses it.
 --
 -- Conventions (all first-party views):
 -- - A wizard is a view state: `state.mode = "<form id>"` while its form shows; the open key
@@ -484,6 +485,52 @@ function M.label_edit(s: string?): (any, any)
         end
     end
     return add, remove
+end
+
+-- ---------------------------------------------------------------- views
+
+-- The terminal and desktop views of tab `o.tab`, for a package's `views`:
+--   tab       the tab id; the views are `<tab>.tui` and `<tab>.gui`
+--   render    function(model, state, surface, toolbar?) returning the body
+--   keys      the keys table, or function(surface) returning it
+--   tui, gui  each surface's initial view state
+--   toolbar   optional function(model, state) for the desktop toolbar; it goes above the
+--             body unless `toolbar_in_body`, where it is passed to `render` instead
+--   on_result optional, as in a view
+function M.views(o: any): any
+    local out = {}
+    for _, surface in { "tui", "gui" } do
+        local initial = o[surface] or {}
+        local keys = if type(o.keys) == "function" then o.keys(surface) else o.keys
+        local bar = if surface == "gui" then o.toolbar else nil
+        out[o.tab .. "." .. surface] = {
+            init = function(_tab)
+                return M.set(initial)
+            end,
+            render = function(model, state)
+                if bar == nil then
+                    return o.render(model, state, surface)
+                elseif o.toolbar_in_body then
+                    return o.render(model, state, surface, bar(model, state))
+                end
+                return M.col({ bar(model, state), o.render(model, state, surface) }, { M.len(36), M.fill() })
+            end,
+            keys = keys,
+            on_result = o.on_result,
+        }
+    end
+    return out
+end
+
+-- Several `M.views` results as one `views` table.
+function M.all_views(...: any): any
+    local out = {}
+    for _, v in { ... } do
+        for k, x in v do
+            out[k] = x
+        end
+    end
+    return out
 end
 
 return M

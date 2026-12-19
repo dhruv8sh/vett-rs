@@ -1,9 +1,9 @@
 --!strict
--- Milestones: the models are in `model.luau`, the views in `tui.luau` and `gui.luau`.
+-- Milestones: the models are in `model.luau`, the views from `@ui` over `common.luau`.
 
 local model = require("./model")
-local tui = require("./tui")
-local gui = require("./gui")
+local common = require("./common")
+local ui = require("@ui")
 
 return vett.package({
     name = "milestones",
@@ -12,10 +12,22 @@ return vett.package({
     caps = { "forge_read", "forge_write", "store_read", "store_write", "agent" },
     tabs = model.tabs,
     commands = model.commands,
-    views = {
-        ["milestones.tui"] = tui.milestones,
-        ["milestones.gui"] = gui.milestones,
-        ["milestone_items.tui"] = tui.items,
-        ["milestone_items.gui"] = gui.items,
-    },
+    views = ui.all_views(
+        ui.views({
+            tab = "milestones",
+            render = common.milestones,
+            keys = common.milestone_keys,
+            toolbar = common.milestone_toolbar,
+            tui = { detail = true },
+            gui = { detail = true },
+        }),
+        ui.views({
+            tab = "milestone_items",
+            render = common.items,
+            keys = common.item_keys,
+            toolbar = common.item_toolbar,
+            tui = { detail = false },
+            gui = { detail = true },
+        })
+    ),
 })

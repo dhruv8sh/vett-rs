@@ -1,8 +1,8 @@
 --!strict
--- The settings tab in the desktop app: the terminal layout plus a toolbar of buttons.
+-- The desktop toolbar of the settings tab; the views are `ui.views` in `init.luau`.
 
 local common = require("./common")
-local ui = require("./ui")
+local ui = require("@ui")
 
 local function toolbar(model, state): any
     local scope = state.scope or "global"
@@ -23,11 +23,5 @@ local function toolbar(model, state): any
 end
 
 return {
-    init = function(_tab)
-        return { section = 0, scope = "global", detail = true }
-    end,
-    render = function(model, state)
-        return ui.col({ toolbar(model, state), common.render(model, state, "gui") }, { ui.len(36), ui.fill() })
-    end,
-    keys = common.keys("gui"),
+    toolbar = toolbar,
 }

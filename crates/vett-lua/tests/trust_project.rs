@@ -177,3 +177,44 @@ async fn project_packages_may_override_user_packages_when_declared() {
         "project"
     );
 }
+
+#[tokio::test]
+async fn projects_may_require_user_libraries_but_not_the_reverse() {
+    let root = tempfile::tempdir().unwrap();
+    let lua = root.path().join(".vett/lua");
+    write_pkg(
+        &lua,
+        "plib",
+        &[("init.luau", &man("plib", "")), ("lib.luau", "return 'p'")],
+    );
+    simple_pkg(
+        &lua,
+        "proj",
+        r#"local u = require("@ulib"); vett.fn.register("u", function() return u end)"#,
+        "",
+    );
+    let user = tempfile::tempdir().unwrap();
+    write_pkg(
+        user.path(),
+        "ulib",
+        &[("init.luau", &man("ulib", "")), ("lib.luau", "return 'u'")],
+    );
+    simple_pkg(user.path(), "mine", r#"require("@plib")"#, "");
+    let (_cfg, mut trust) = store();
+    trust.trust(root.path(), Caps::empty(), vec![]).unwrap();
+    let h = builder()
+        .0
+        .user_dir(&rooted(user.path()))
+        .project(root.path(), &trust)
+        .build()
+        .await;
+    assert_eq!(
+        h.call_fn("proj.u", json!(null), CallOpts::default())
+            .await
+            .unwrap(),
+        "u"
+    );
+    assert!(h.package("mine").is_none());
+    let msgs: Vec<String> = h.diagnostics().into_iter().map(|d| d.message).collect();
+    assert!(msgs.iter().any(|m| m.contains("less trusted")), "{msgs:?}");
+}

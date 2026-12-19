@@ -2,7 +2,7 @@
 -- The settings views' shared logic: sections beside the settings of one scope, an editor
 -- per value kind, and keys.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

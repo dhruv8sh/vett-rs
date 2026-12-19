@@ -1,8 +1,9 @@
 --!strict
--- Reviews: the models are in `model.luau`, the views in `tui.luau` and `gui.luau`.
+-- Reviews: the models are in `model.luau`, the views from `@ui` over `common.luau`.
 
 local model = require("./model")
-local tui = require("./tui")
+local common = require("./common")
+local ui = require("@ui")
 local gui = require("./gui")
 
 return vett.package({
@@ -12,10 +13,22 @@ return vett.package({
     caps = { "forge_read", "forge_write", "store_read", "store_write", "agent" },
     tabs = model.tabs,
     commands = model.commands,
-    views = {
-        ["reviews.tui"] = tui.reviews,
-        ["reviews.gui"] = gui.reviews,
-        ["review_runs.tui"] = tui.review_runs,
-        ["review_runs.gui"] = gui.review_runs,
-    },
+    views = ui.all_views(
+        ui.views({
+            tab = "reviews",
+            render = common.requests_render,
+            keys = common.requests_keys,
+            toolbar = gui.requests_toolbar,
+            tui = { detail = false },
+            gui = { detail = true },
+        }),
+        ui.views({
+            tab = "review_runs",
+            render = common.runs_render,
+            keys = common.runs_keys,
+            toolbar = gui.runs_toolbar,
+            tui = { detail = false },
+            gui = { detail = true },
+        })
+    ),
 })

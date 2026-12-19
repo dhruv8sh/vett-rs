@@ -64,26 +64,16 @@ mod tests {
         assert_eq!(pkgs.len(), super::names().len());
     }
 
-    /// Packages cannot require each other, so each carries `ui.luau`; the copies must not
-    /// drift.
+    /// The widgets live once, in the `ui` package (`require("@ui")`); no package carries
+    /// its own copy.
     #[test]
-    fn every_ui_luau_is_identical() {
-        let copies: Vec<(String, &str)> = super::LUA
-            .dirs()
-            .filter_map(|d| {
-                let f = d.get_file(d.path().join("ui.luau"))?;
-                Some((
-                    d.path().to_string_lossy().into_owned(),
-                    f.contents_utf8().expect("UTF-8"),
-                ))
-            })
-            .collect();
-        assert!(copies.len() > 1, "packages carry ui.luau");
-        let (first, src) = &copies[0];
-        for (name, other) in &copies[1..] {
+    fn widgets_are_shared_not_copied() {
+        assert!(super::LUA.get_file("ui/lib.luau").is_some());
+        for d in super::LUA.dirs() {
+            let name = d.path().to_string_lossy();
             assert!(
-                other == src,
-                "lua/{name}/ui.luau differs from lua/{first}/ui.luau: copy one over the others"
+                d.get_file(d.path().join("ui.luau")).is_none(),
+                "lua/{name}/ui.luau: use require(\"@ui\") instead of a copy"
             );
         }
     }

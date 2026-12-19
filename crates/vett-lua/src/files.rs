@@ -22,7 +22,7 @@ fn is_luau(name: &str) -> bool {
 
 /// A normalized, package-relative path to a `.luau` file: `model.luau`, `ui/list.luau`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ModulePath(String);
+pub struct ModulePath(pub(crate) String);
 
 impl ModulePath {
     /// `init.luau`, every package's entry point.
@@ -54,7 +54,7 @@ impl fmt::Display for ModulePath {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequireError {
     #[error(
-        "require(\"{0}\"): only package-relative modules can be required; write \"./{name}\"",
+        "require(\"{0}\"): write \"./{name}\" for this package's module, or \"@package\" for another package's library",
         name = .0.trim_start_matches('/')
     )]
     NotRelative(String),
@@ -78,6 +78,50 @@ pub enum RequireError {
     Cycle(String),
     #[error("module `{path}` could not be read: {message}")]
     Io { path: String, message: String },
+    #[error("require(\"{spec}\"): no package `{package}` is loaded to require from")]
+    NoLibrary { spec: String, package: String },
+    #[error(
+        "require(\"{spec}\"): `{package}` is a less trusted package; only packages of the same or a more trusted layer can be required"
+    )]
+    LibraryNotAllowed { spec: String, package: String },
+}
+
+/// What a `require` argument names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequireTarget {
+    /// The requiring package's own module (`./x`): the files to try, in order.
+    Own(Vec<ModulePath>),
+    /// Another package's module (`@pkg` is its `lib.luau`, `@pkg/x` its `x.luau`).
+    Lib {
+        package: String,
+        paths: Vec<ModulePath>,
+    },
+}
+
+/// [`resolve_require`], also accepting `@package` and `@package/module`.
+pub fn resolve_target(spec: &str) -> Result<RequireTarget, RequireError> {
+    let Some(rest) = spec.strip_prefix('@') else {
+        return resolve_require(spec).map(RequireTarget::Own);
+    };
+    let (package, module) = rest.split_once('/').unwrap_or((rest, "lib"));
+    if package.is_empty()
+        || !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(RequireError::BadChar(spec.to_owned()));
+    }
+    let paths = resolve_require(&format!("./{module}")).map_err(|e| match e {
+        RequireError::TooLong(_) => RequireError::TooLong(spec.to_owned()),
+        RequireError::Escape(_) => RequireError::Escape(spec.to_owned()),
+        RequireError::EmptySegment(_) => RequireError::EmptySegment(spec.to_owned()),
+        RequireError::BadChar(_) => RequireError::BadChar(spec.to_owned()),
+        other => other,
+    })?;
+    Ok(RequireTarget::Lib {
+        package: package.to_owned(),
+        paths,
+    })
 }
 
 fn check_segments(spec: &str, rest: &str) -> Result<usize, RequireError> {
@@ -279,6 +323,41 @@ impl PackageFiles for EmbeddedFiles {
 }
 
 #[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn library_specs() {
+        let lib = |p: &str, paths: &[&str]| RequireTarget::Lib {
+            package: p.into(),
+            paths: paths.iter().map(|s| ModulePath((*s).into())).collect(),
+        };
+        assert_eq!(
+            resolve_target("@ui").unwrap(),
+            lib("ui", &["lib.luau", "lib/init.luau"])
+        );
+        assert_eq!(
+            resolve_target("@ui/list").unwrap(),
+            lib("ui", &["list.luau", "list/init.luau"])
+        );
+        assert_eq!(
+            resolve_target("@ui/x.luau").unwrap(),
+            lib("ui", &["x.luau"])
+        );
+        assert!(matches!(
+            resolve_target("./a").unwrap(),
+            RequireTarget::Own(_)
+        ));
+        assert!(resolve_target("@").is_err());
+        assert!(resolve_target("@a.b").is_err());
+        assert!(matches!(
+            resolve_target("@ui/../x"),
+            Err(RequireError::Escape(_))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -320,7 +399,7 @@ mod tests {
         assert!(matches!(err(&long), E::TooLong(_)));
         assert_eq!(
             err("model").to_string(),
-            "require(\"model\"): only package-relative modules can be required; write \"./model\""
+            "require(\"model\"): write \"./model\" for this package's module, or \"@package\" for another package's library"
         );
     }
 

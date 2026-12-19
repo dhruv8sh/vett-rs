@@ -1,8 +1,8 @@
 --!strict
--- The cargo tab in the desktop app: the terminal layout plus a toolbar of buttons.
+-- The desktop toolbar of the cargo tab; the views are `ui.views` in `init.luau`.
 
 local common = require("./common")
-local ui = require("./ui")
+local ui = require("@ui")
 
 local function toolbar(model): any
     local r = model.focused
@@ -15,11 +15,5 @@ local function toolbar(model): any
 end
 
 return {
-    init = function(_tab)
-        return { detail = true }
-    end,
-    render = function(model, state)
-        return ui.col({ toolbar(model), common.render(model, state, "gui") }, { ui.len(36), ui.fill() })
-    end,
-    keys = common.keys("gui"),
+    toolbar = toolbar,
 }

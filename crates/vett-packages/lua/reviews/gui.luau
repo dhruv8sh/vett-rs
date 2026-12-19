@@ -1,9 +1,8 @@
 --!strict
--- The reviews tabs in the desktop app: the terminal layout, the detail pane open, and a
+-- The desktop toolbars of the reviews tabs; the views are `ui.views` in `init.luau`.
 -- toolbar of buttons.
 
-local common = require("./common")
-local ui = require("./ui")
+local ui = require("@ui")
 
 local function button(label: string, effect: any): any
     return { type = "button", label = label, effect = effect }
@@ -63,27 +62,7 @@ local function runs_toolbar(model, state): any
     return ui.toolbar(items)
 end
 
-local function with_toolbar(bar, body): any
-    return ui.col({ bar, body }, { ui.len(36), ui.fill() })
-end
-
 return {
-    reviews = {
-        init = function(_tab)
-            return { detail = true }
-        end,
-        render = function(model, state)
-            return with_toolbar(requests_toolbar(model, state), common.requests_render(model, state, "gui"))
-        end,
-        keys = common.requests_keys("gui"),
-    },
-    review_runs = {
-        init = function(_tab)
-            return { detail = true }
-        end,
-        render = function(model, state)
-            return with_toolbar(runs_toolbar(model, state), common.runs_render(model, state, "gui"))
-        end,
-        keys = common.runs_keys("gui"),
-    },
+    requests_toolbar = requests_toolbar,
+    runs_toolbar = runs_toolbar,
 }

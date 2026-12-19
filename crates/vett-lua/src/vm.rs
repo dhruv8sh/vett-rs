@@ -24,8 +24,9 @@ use vett_engine::{
 };
 
 use crate::diag::{root_cause, split_error};
-use crate::files::{ModulePath, PackageFiles, RequireError, resolve_require};
+use crate::files::{ModulePath, PackageFiles, RequireError, RequireTarget, resolve_target};
 use crate::host::Inner;
+use crate::host::Layer;
 use crate::limits::Limits;
 use crate::manifest::{self, Manifest, ManifestErrors};
 use crate::util::{is_ident, is_ident_dash};
@@ -254,6 +255,62 @@ struct ModuleCtx {
     files: Arc<dyn PackageFiles>,
     env: RegistryKey,
     pkg: Arc<str>,
+    layer: Layer,
+    libs: Arc<Libraries>,
+}
+
+/// Every package's files by name and layer, for `require("@package")`.
+#[derive(Default)]
+pub(crate) struct Libraries(pub HashMap<String, Vec<LibEntry>>);
+
+pub(crate) type LibEntry = (Layer, Arc<dyn PackageFiles>);
+
+type LibLookup = Option<Result<Arc<dyn PackageFiles>, ()>>;
+
+impl Libraries {
+    /// The files of `name` a package of `layer` may require: the most trusted-to-least
+    /// order is first-party, user, project, so `layer` sees its own layer and those
+    /// before it; the latest such layer wins.
+    fn get(&self, name: &str, layer: Layer) -> LibLookup {
+        let all = self.0.get(name)?;
+        Some(
+            all.iter()
+                .filter(|(l, _)| *l <= layer)
+                .max_by_key(|(l, _)| *l)
+                .map(|(_, f)| f.clone())
+                .ok_or(()),
+        )
+    }
+}
+
+/// Resolves `spec` and loads it: a module of this package, or of a library package.
+async fn require(lua: &Lua, spec: &str) -> mlua::Result<Value> {
+    match resolve_target(spec).map_err(ext)? {
+        RequireTarget::Own(paths) => load_module(lua, spec, &paths).await,
+        RequireTarget::Lib { package, paths } => {
+            let files = {
+                let m = lua
+                    .app_data_ref::<ModuleCtx>()
+                    .expect("module context installed");
+                match m.libs.get(&package, m.layer) {
+                    None => {
+                        return Err(ext(RequireError::NoLibrary {
+                            spec: spec.to_owned(),
+                            package,
+                        }));
+                    }
+                    Some(Err(())) => {
+                        return Err(ext(RequireError::LibraryNotAllowed {
+                            spec: spec.to_owned(),
+                            package,
+                        }));
+                    }
+                    Some(Ok(f)) => f,
+                }
+            };
+            load_from(lua, spec, &paths, files, Some(&package)).await
+        }
+    }
 }
 
 enum Slot {
@@ -274,32 +331,50 @@ pub(crate) async fn load_module(
     spec: &str,
     candidates: &[ModulePath],
 ) -> mlua::Result<Value> {
+    let files = lua
+        .app_data_ref::<ModuleCtx>()
+        .expect("module context installed")
+        .files
+        .clone();
+    load_from(lua, spec, candidates, files, None).await
+}
+
+/// Loads (once) a module of `files`: this package's (`lib` is `None`) or library `lib`'s.
+/// Either way it runs in this package's environment, with its capabilities.
+async fn load_from(
+    lua: &Lua,
+    spec: &str,
+    candidates: &[ModulePath],
+    files: Arc<dyn PackageFiles>,
+    lib: Option<&str>,
+) -> mlua::Result<Value> {
+    // Cache keys: library modules are `@lib/path`, never a package path.
+    let key = |c: &ModulePath| match lib {
+        None => c.clone(),
+        Some(l) => ModulePath(format!("@{l}/{c}")),
+    };
     {
         let cache = lua
             .app_data_ref::<ModuleCache>()
             .expect("module cache installed");
         for c in candidates {
-            match cache.0.get(c) {
+            match cache.0.get(&key(c)) {
                 Some(Slot::Loaded(k)) => return lua.registry_value(k),
                 Some(Slot::Loading) => return Err(ext(RequireError::Cycle(c.to_string()))),
                 None => {}
             }
         }
     }
-    let (files, pkg, env) = {
+    let (pkg, env) = {
         let m = lua
             .app_data_ref::<ModuleCtx>()
             .expect("module context installed");
-        (
-            m.files.clone(),
-            m.pkg.clone(),
-            lua.registry_value::<Table>(&m.env)?,
-        )
+        (m.pkg.clone(), lua.registry_value::<Table>(&m.env)?)
     };
     let mut found = None;
     for c in candidates {
         if let Some(src) = files.read(c).map_err(ext)? {
-            found = Some((c.clone(), src));
+            found = Some((key(c), src));
             break;
         }
     }
@@ -320,7 +395,11 @@ pub(crate) async fn load_module(
     let run = async {
         let f = lua
             .load(src)
-            .set_name(format!("@{pkg}/{path}"))
+            .set_name(match lib {
+                None => format!("@{pkg}/{path}"),
+                // `path` is already `@lib/...`.
+                Some(_) => path.to_string(),
+            })
             .set_environment(env)
             .into_function()?;
         let v: Value = f.call_async(()).await?;
@@ -402,6 +481,8 @@ pub(crate) struct VmConfig<'a> {
     pub trusted: Caps,
     pub exec_allow: Arc<[Arc<str>]>,
     pub files: Arc<dyn PackageFiles>,
+    pub layer: Layer,
+    pub libs: Arc<Libraries>,
     pub registry: &'a Registry,
     pub services: Arc<Services>,
     pub journal: Arc<Journal>,
@@ -462,10 +543,9 @@ impl Vm {
         globals.raw_set("vett", vett)?;
         globals.raw_set(
             "require",
-            lua.create_async_function(|lua, spec: String| async move {
-                let candidates = resolve_require(&spec).map_err(ext)?;
-                load_module(&lua, &spec, &candidates).await
-            })?,
+            lua.create_async_function(
+                |lua, spec: String| async move { require(&lua, &spec).await },
+            )?,
         )?;
         lua.sandbox(true)?;
 
@@ -481,6 +561,8 @@ impl Vm {
             files: cfg.files,
             env: lua.create_registry_value(env)?,
             pkg,
+            layer: cfg.layer,
+            libs: cfg.libs,
         });
         lua.set_app_data(ModuleCache::default());
 

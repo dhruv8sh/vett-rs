@@ -19,7 +19,7 @@ use crate::limits::Limits;
 use crate::manifest::{Manifest, OverrideKind, PluginSpec, Symbol};
 use crate::root::{ROOT_DIAG, ROOT_FILE, RootConfig};
 use crate::trust::{PROJECT_DIR, TrustStatus, TrustStore};
-use crate::vm::{Frame, Staged, Vm, VmConfig};
+use crate::vm::{Frame, Libraries, Staged, Vm, VmConfig};
 use vett_engine::suggest::{hint, suggest};
 
 /// Most diagnostics and log lines kept; older runtime entries are dropped first.
@@ -233,6 +233,8 @@ pub struct HostBuilder {
     root: Option<RootConfig>,
     /// [`HostBuilder::user_dir`] found no root file.
     no_root: bool,
+    /// Packages that do not load but may be required as libraries (`@name`).
+    libs_only: Vec<Candidate>,
 }
 
 impl HostBuilder {
@@ -324,7 +326,9 @@ impl HostBuilder {
         );
         let mut found: Vec<Candidate> = self.candidates.drain(before..).collect();
         for c in &found {
-            if !root.packages.contains(&c.id) && !root.exclude.contains(&c.id) {
+            // A library (`lib.luau`) need not load to be required.
+            let is_lib = matches!(c.files.read(&ModulePath("lib.luau".into())), Ok(Some(_)));
+            if !root.packages.contains(&c.id) && !root.exclude.contains(&c.id) && !is_lib {
                 self.diags.push(
                     Diagnostic::warning(
                         DiagKind::Io,
@@ -351,6 +355,11 @@ impl HostBuilder {
                 ),
             }
         }
+        // The rest do not load; libraries among them can still be required.
+        self.libs_only.extend(found.into_iter().filter(|c| {
+            !root.exclude.contains(&c.id)
+                && matches!(c.files.read(&ModulePath("lib.luau".into())), Ok(Some(_)))
+        }));
         self.root = Some(root);
         self
     }
@@ -502,9 +511,17 @@ impl HostBuilder {
         }
         // Stable: the user layer keeps the root file's order.
         candidates.sort_by_key(|c| c.layer);
+        let mut libs = Libraries::default();
+        for c in candidates.iter().chain(&self.libs_only) {
+            libs.0
+                .entry(c.id.clone())
+                .or_default()
+                .push((c.layer, c.files.clone()));
+        }
+        let libs = Arc::new(libs);
         for c in candidates {
             let id = c.id.clone();
-            match inner.load(c).await {
+            match inner.load(c, &libs).await {
                 Ok(warnings) => warnings.into_iter().for_each(|d| inner.push_diag(d)),
                 Err(errs) => {
                     for d in errs {
@@ -572,7 +589,11 @@ impl Inner {
     }
 
     /// Loads one package. `Ok` carries warnings; `Err` the reasons it did not load.
-    async fn load(self: &Arc<Self>, c: Candidate) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+    async fn load(
+        self: &Arc<Self>,
+        c: Candidate,
+        libs: &Arc<Libraries>,
+    ) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
         let id = c.id.clone();
         let one = |d: Diagnostic| vec![d];
         match c.files.read(&ModulePath::init()) {
@@ -605,6 +626,8 @@ impl Inner {
                 .map(|p| Arc::<str>::from(p.as_str()))
                 .collect(),
             files: c.files.clone(),
+            layer: c.layer,
+            libs: libs.clone(),
             registry: &self.registry,
             services: self.services.clone(),
             journal: self.journal.clone(),
@@ -942,6 +965,7 @@ impl Host {
             diags: Vec::new(),
             root: None,
             no_root: false,
+            libs_only: Vec::new(),
         }
     }
 

@@ -279,7 +279,7 @@ async fn require_refuses_to_leave_the_package() {
             .contains("would leave the package")
     );
     assert!(probe("/etc/passwd").await.contains("absolute paths"));
-    assert!(probe("ok").await.contains("only package-relative"));
+    assert!(probe("ok").await.contains("for this package's module"));
     assert!(
         probe("./missing")
             .await
@@ -661,4 +661,102 @@ async fn invalid_root_file_loads_nothing() {
     assert_eq!(h.packages().len(), 0);
     assert!(!h.no_root());
     assert!(h.diagnostics()[0].message.contains("unknown key `pkgs`"));
+}
+
+#[tokio::test]
+async fn packages_require_other_packages_libraries() {
+    let d = tempfile::tempdir().unwrap();
+    write_pkg(
+        d.path(),
+        "lib",
+        &[
+            ("init.luau", &man("lib", "")),
+            (
+                "lib.luau",
+                "return { hi = function(n) return 'hi ' .. n end }",
+            ),
+            ("extra.luau", "return 7"),
+        ],
+    );
+    simple_pkg(
+        d.path(),
+        "app",
+        r#"
+        local lib = require("@lib")
+        local again = require("@lib")
+        assert(lib == again, "cached")
+        local n = require("@lib/extra")
+        vett.fn.register("go", function() return lib.hi("x") .. n end)
+        "#,
+        "",
+    );
+    let h = user_host(d.path()).await;
+    assert_clean(&h);
+    assert_eq!(
+        h.call_fn("app.go", json!(null), CallOpts::default())
+            .await
+            .unwrap(),
+        "hi x7"
+    );
+}
+
+#[tokio::test]
+async fn requiring_a_missing_library_fails_the_package() {
+    let d = tempfile::tempdir().unwrap();
+    simple_pkg(d.path(), "app", r#"require("@nope")"#, "");
+    let h = user_host(d.path()).await;
+    assert!(h.package("app").is_none());
+    let msgs: Vec<String> = h.diagnostics().into_iter().map(|d| d.message).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("no package `nope`")),
+        "{msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn excluded_packages_cannot_be_required() {
+    let d = tempfile::tempdir().unwrap();
+    write_pkg(
+        d.path(),
+        "lib",
+        &[("init.luau", &man("lib", "")), ("lib.luau", "return 1")],
+    );
+    simple_pkg(d.path(), "app", r#"require("@lib")"#, "");
+    std::fs::write(
+        d.path().join("init.luau"),
+        r#"return { packages = { "app" }, exclude = { "lib" } }"#,
+    )
+    .unwrap();
+    let h = builder().0.user_dir(d.path()).build().await;
+    assert!(h.package("app").is_none());
+}
+
+#[tokio::test]
+async fn unlisted_libraries_can_be_required_without_loading() {
+    let d = tempfile::tempdir().unwrap();
+    write_pkg(
+        d.path(),
+        "lib",
+        &[("init.luau", &man("lib", "")), ("lib.luau", "return 5")],
+    );
+    simple_pkg(
+        d.path(),
+        "app",
+        r#"local n = require("@lib"); vett.fn.register("n", function() return n end)"#,
+        "",
+    );
+    std::fs::write(
+        d.path().join("init.luau"),
+        r#"return { packages = { "app" } }"#,
+    )
+    .unwrap();
+    let h = builder().0.user_dir(d.path()).build().await;
+    assert_clean(&h);
+    assert!(h.package("lib").is_none());
+    assert_eq!(
+        h.call_fn("app.n", json!(null), CallOpts::default())
+            .await
+            .unwrap(),
+        5
+    );
 }

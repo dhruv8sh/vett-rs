@@ -1,7 +1,7 @@
 --!strict
 -- The cargo views' shared logic: the manifests, a detail pane, and keys to open them.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

@@ -2,7 +2,7 @@
 -- The issue graph views' shared logic: the table, the dependency tree (epics and their
 -- sub-issues, each with its open blockers), the detail pane, wizards and keys.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

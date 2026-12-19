@@ -1,7 +1,7 @@
 --!strict
 -- The pull-requests views' shared logic: layout, detail pane, wizards and keys.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

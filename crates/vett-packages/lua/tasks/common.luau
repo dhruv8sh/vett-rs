@@ -2,7 +2,7 @@
 -- The tasks views' shared logic: layout, detail pane, wizards and keys. `tui.luau` and
 -- `gui.luau` call `render(model, state, surface)` and `keys(surface)`.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

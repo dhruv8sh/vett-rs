@@ -2,7 +2,7 @@
 -- The boards views' shared logic (GitHub Projects views: the old milestones "project
 -- views"): table, item detail, item edits and keys.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

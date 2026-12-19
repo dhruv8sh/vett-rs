@@ -1,8 +1,7 @@
 --!strict
--- The dashboard in the desktop app: the terminal view plus a toolbar.
+-- The desktop toolbar of the dashboard tab; the views are `ui.views` in `init.luau`.
 
-local common = require("./common")
-local ui = require("./ui")
+local ui = require("@ui")
 
 local function toolbar(model): any
     local r = model.focused
@@ -19,12 +18,5 @@ local function toolbar(model): any
 end
 
 return {
-    init = function(_tab)
-        return { page = 1 }
-    end,
-    render = function(model, state)
-        return common.render(model, state, "gui", toolbar(model))
-    end,
-    keys = common.keys("gui"),
-    on_result = common.on_result,
+    toolbar = toolbar,
 }

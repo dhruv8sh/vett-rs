@@ -2,7 +2,7 @@
 -- The dashboard views' shared logic: stat cards over everything, the projects table, a
 -- side panel (activity, queue, cost), the project detail and forms as modals, and keys.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

@@ -1,7 +1,10 @@
 --!strict
--- Tasks: the model is in `model.luau`, the views in `tui.luau` and `gui.luau`.
+-- Tasks: the model is in `model.luau`, the views from `@ui` over `common.luau`.
 
 local model = require("./model")
+local common = require("./common")
+local ui = require("@ui")
+local gui = require("./gui")
 
 return vett.package({
     name = "tasks",
@@ -10,8 +13,12 @@ return vett.package({
     caps = { "store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent" },
     tabs = model.tabs,
     commands = model.commands,
-    views = {
-        ["tasks.tui"] = require("./tui"),
-        ["tasks.gui"] = require("./gui"),
-    },
+    views = ui.views({
+        tab = "tasks",
+        render = common.render,
+        keys = common.keys,
+        toolbar = gui.toolbar,
+        tui = { detail = false },
+        gui = { detail = true },
+    }),
 })

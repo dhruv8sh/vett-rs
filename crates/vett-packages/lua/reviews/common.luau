@@ -3,7 +3,7 @@
 -- their drafts). `tui.luau` and `gui.luau` call `requests_render/keys` and
 -- `runs_render/keys`.
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 

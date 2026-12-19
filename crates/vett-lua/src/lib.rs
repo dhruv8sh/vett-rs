@@ -70,8 +70,8 @@ mod vm;
 pub use check::{check_files, check_package};
 pub use diag::{DiagKind, Diagnostic, Severity};
 pub use files::{
-    DirFiles, EmbeddedFiles, MAX_FILE_BYTES, ModulePath, PackageFiles, RequireError,
-    resolve_require,
+    DirFiles, EmbeddedFiles, MAX_FILE_BYTES, ModulePath, PackageFiles, RequireError, RequireTarget,
+    resolve_require, resolve_target,
 };
 pub use host::{
     CallOpts, ExportKind, ExportRef, HookOutcome, Host, HostBuilder, Layer, LogLine, PackageInfo,

@@ -2,7 +2,7 @@
 -- The milestones views' shared logic: the `milestones` tab (milestones, their wizards) and
 -- the `milestone_items` tab (issues and pull requests of the open milestones, item edits).
 
-local ui = require("./ui")
+local ui = require("@ui")
 
 local M = {}
 
