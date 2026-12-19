@@ -1520,3 +1520,19 @@ async fn selecting_a_page_sets_the_state_key() {
         "the shown page's form is declared"
     );
 }
+
+#[tokio::test]
+async fn the_body_is_loading_until_the_catalogue_says_there_are_no_tabs() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+    assert_eq!(s.frame().await.body, Body::Loading);
+    s.connected(
+        Catalogue {
+            tabs: vec![],
+            rev: 1,
+        },
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s.frame().await.body, Body::None);
+}

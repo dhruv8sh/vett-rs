@@ -2396,3 +2396,25 @@ async fn table_draws_column_lines_and_aligns_text() {
     let e = err(r#"{ type = "table", align = "middle" }"#);
     assert!(e.contains("middle"), "{e}");
 }
+
+#[tokio::test]
+async fn the_empty_body_says_loading_until_packages_are_known() {
+    let mut h = harness().await;
+    let (buf, _) = app_screen(&h.app, 120, 10);
+    assert!(
+        screen(&buf).contains("connecting to the daemon"),
+        "{}",
+        screen(&buf)
+    );
+    // Connected with tabs whose view has not opened yet: loading, not the sync hint.
+    h.app
+        .connect(catalogue(1, vec![info("ghost", 0)]), Vec::new())
+        .await;
+    let (buf, _) = app_screen(&h.app, 120, 10);
+    let text = screen(&buf);
+    assert!(!text.contains("vett lua sync"), "{text}");
+    // No tabs at all: the sync hint.
+    h.app.connect(catalogue(2, vec![]), Vec::new()).await;
+    let (buf, _) = app_screen(&h.app, 120, 10);
+    assert!(screen(&buf).contains("vett lua sync"), "{}", screen(&buf));
+}

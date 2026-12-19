@@ -108,7 +108,9 @@ pub enum Status {
 /// What the tab body shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
-    /// No tab (yet).
+    /// Packages or the active tab are still loading.
+    Loading,
+    /// Loaded, and no package offers a tab.
     None,
     Tree(GuiWidget),
     /// A view failed: `ViewError::to_text()`.
@@ -154,7 +156,7 @@ impl Default for Frame {
             },
             tabs: Vec::new(),
             active: None,
-            body: Body::None,
+            body: Body::Loading,
             table: TableData::default(),
             keys: Vec::new(),
             forms: BTreeMap::new(),
@@ -748,6 +750,9 @@ impl Shell {
             ..Frame::default()
         };
         let Some(v) = self.active.as_ref().and_then(|a| self.views.get_mut(a)) else {
+            if self.catalogue.is_some() && tabs.is_empty() {
+                f.body = Body::None;
+            }
             return f;
         };
         f.body = match v.render().await {

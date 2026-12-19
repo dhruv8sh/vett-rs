@@ -1244,10 +1244,12 @@ impl ScriptedApp {
 
     fn draw_body(&self, frame: &mut Frame<'_>, area: Rect, drawn: &mut Drawn) {
         let Some(tab) = self.active_tab() else {
-            let text = if self.connected {
-                "no tabs: run `vett lua sync` to install vett's packages, or check init.luau (D shows problems)"
-            } else {
+            let text = if !self.connected {
                 "connecting to the daemon…"
+            } else if self.catalogue.is_none() || !self.bar().is_empty() {
+                "loading…"
+            } else {
+                "no tabs: run `vett lua sync` to install vett's packages, or check init.luau (D shows problems)"
             };
             frame.render_widget(Paragraph::new(text.dim()).centered(), area);
             return;

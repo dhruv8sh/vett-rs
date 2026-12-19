@@ -277,6 +277,11 @@ impl eframe::App for ScriptedApp {
                 });
         }
         egui::CentralPanel::default().show(ui, |ui| match &self.frame.body {
+            Body::Loading => {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("loading…").color(theme::TEXT3));
+                });
+            }
             Body::None => {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("no tabs: run `vett lua sync` to install vett's packages, or check init.luau").color(theme::TEXT3));
