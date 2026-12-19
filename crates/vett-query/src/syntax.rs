@@ -148,12 +148,7 @@ pub struct Query {
     pub stray: Vec<(String, Range<usize>)>,
 }
 
-/// A query key: a letter or digit, then letters, digits, `_`, `-` or `.`.
-pub fn is_key(k: &str) -> bool {
-    k.starts_with(char::is_alphanumeric)
-        && k.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
+pub use vett_protocol::is_key;
 
 fn test_of(v: &str) -> Option<Test> {
     for (p, op) in [

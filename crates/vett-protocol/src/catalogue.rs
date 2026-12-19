@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::TabId;
+use crate::schema::Schema;
 use crate::version::Surface;
 
 /// One tab the daemon offers.
@@ -27,6 +28,9 @@ pub struct TabInfo {
     /// Sort key for tab order; ties break by id.
     #[serde(default)]
     pub position: i32,
+    /// The fields of the tab's rows, for filtering with `vett-query` on the client.
+    #[serde(default, skip_serializing_if = "Schema::is_empty")]
+    pub schema: Schema,
 }
 
 impl TabInfo {

@@ -147,6 +147,7 @@ fn welcome_and_catalogue() {
                 icon: Some("pr".into()),
                 shortcut: None,
                 position: 10,
+                schema: vett_protocol::Schema::default(),
             }],
         }),
         &json!({"type": "catalogue", "rev": 2, "tabs": [{

@@ -1,5 +1,5 @@
-//! What a model's rows offer to queries. A tab model declares its fields; queries are checked
-//! against them (unknown keys and values get suggestions) and evaluated with their types.
+//! What a tab's rows offer to queries: typed fields. A tab model declares them; `vett-query`
+//! checks and runs queries against them, on every surface alike.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,7 @@ pub enum FieldKind {
     Duration,
     /// One of a closed set of values; anything else is a validation error.
     Enum {
+        /// The allowed values.
         values: Vec<String>,
         /// Whether `is:<value>` also matches (like `is:open` for a `state` field).
         #[serde(default)]
@@ -28,15 +29,18 @@ pub enum FieldKind {
     /// A list of labels: `key:value` matches when any element equals it. `values`, when
     /// given, closes the set.
     Tags {
+        /// The allowed labels; `None` allows any.
         #[serde(default)]
         values: Option<Vec<String>>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+/// One queryable field of a tab's rows.
 pub struct Field {
     /// The row cell this field reads, and its query key.
     pub key: String,
+    /// Its type.
     #[serde(flatten)]
     pub kind: FieldKind,
     /// Other keys that mean the same field (`author` and `by`).
@@ -54,7 +58,15 @@ fn yes() -> bool {
     true
 }
 
+/// A query key: a letter or digit, then letters, digits, `_`, `-` or `.`.
+pub fn is_key(k: &str) -> bool {
+    k.starts_with(char::is_alphanumeric)
+        && k.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 impl Field {
+    /// A sortable field that free text does not search.
     pub fn new(key: impl Into<String>, kind: FieldKind) -> Field {
         Field {
             key: key.into(),
@@ -65,18 +77,21 @@ impl Field {
         }
     }
 
+    /// Makes free text search this field.
     #[must_use]
     pub fn text(mut self) -> Field {
         self.text = true;
         self
     }
 
+    /// Adds another key for this field.
     #[must_use]
     pub fn alias(mut self, a: impl Into<String>) -> Field {
         self.aliases.push(a.into());
         self
     }
 
+    /// Forbids `sort:` on this field.
     #[must_use]
     pub fn unsortable(mut self) -> Field {
         self.sortable = false;
@@ -96,12 +111,19 @@ impl Field {
 /// The fields of a model's rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct Schema {
+    /// The fields, in display order.
     pub fields: Vec<Field>,
 }
 
 impl Schema {
+    /// A schema of these fields.
     pub fn new(fields: Vec<Field>) -> Schema {
         Schema { fields }
+    }
+
+    /// Whether it has no fields.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
     }
 
     /// The field a query key names (its key or an alias, case-insensitive).
@@ -141,7 +163,7 @@ impl Schema {
                 if ["sort", "is", "no"].contains(&low.as_str()) {
                     return Err(format!("field key `{k}` is reserved"));
                 }
-                if !crate::syntax::is_key(k) {
+                if !is_key(k) {
                     return Err(format!(
                         "field key `{k}` must start with a letter or digit and hold only letters, digits, `_`, `-` and `.`"
                     ));

@@ -33,6 +33,7 @@ mod diagnostic;
 pub mod framing;
 mod message;
 mod model;
+mod schema;
 mod value;
 mod version;
 
@@ -42,6 +43,7 @@ pub use delta::{DeltaError, ModelDelta, RowOp, diff};
 pub use diagnostic::{Diagnostic, Severity};
 pub use message::{ClientMsg, ErrorCode, ProtocolError, ServerMsg};
 pub use model::{ModelError, ModelSnapshot, Row, RowId, RuleTag, TabId};
+pub use schema::{Field, FieldKind, Schema, is_key};
 pub use value::{Column, Tone, Value, ValueKind};
 pub use version::{
     ClientInfo, Hello, Incompatible, MIN_SUPPORTED_VERSION, PROTOCOL_VERSION, SessionId, Surface,

@@ -12,12 +12,11 @@
 
 pub mod edit;
 mod eval;
-mod schema;
 mod syntax;
 
 pub use eval::{Plan, Problem};
-pub use schema::{Field, FieldKind, Schema};
 pub use syntax::{CmpOp, Query, Sort, Term, TermKind, Test, Token, tokens};
+pub use vett_protocol::{Field, FieldKind, Schema};
 
 /// Parses and compiles `text` in one step.
 pub fn compile(schema: &Schema, text: &str, now: jiff::Timestamp) -> Plan {

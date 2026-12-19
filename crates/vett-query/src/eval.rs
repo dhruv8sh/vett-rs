@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use vett_engine::suggest::{hint, suggest};
 use vett_protocol::{Row, Value};
 
-use crate::schema::{Field, FieldKind, Schema};
 use crate::syntax::{CmpOp, Query, TermKind, Test};
+use vett_protocol::{Field, FieldKind, Schema};
 
 const DAY_MS: i64 = 86_400_000;
 
