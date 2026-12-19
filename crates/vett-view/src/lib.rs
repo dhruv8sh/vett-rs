@@ -53,7 +53,7 @@ mod model;
 pub mod prims;
 mod view;
 
-pub use effect::{EFFECT_KEYS, Effect};
+pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
 pub use form::{FieldKind as FormFieldKind, FormError, FormField};
 pub use host::{ViewHost, ViewHostBuilder};

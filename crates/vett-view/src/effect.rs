@@ -8,7 +8,7 @@ use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
 /// The effect keys a handler may return.
 pub const EFFECT_KEYS: &[&str] = &[
     "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy",
-    "open_url", "form",
+    "open_url", "form", "launch",
 ];
 
 /// One thing for the frontend to do. `state` is applied by the [`TabView`](crate::TabView)
@@ -38,6 +38,34 @@ pub enum Effect {
     OpenUrl(String),
     /// Focus the query input (the built-in `/`; handlers cannot return it).
     FocusQuery,
+    /// Open something on this machine: a terminal, the editor, or an agent session.
+    Launch(Launch),
+}
+
+/// What [`Effect::Launch`] opens. The shell runs it with `vett-launch`, never a shell.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Launch {
+    /// A terminal window in `path`.
+    Terminal { path: String },
+    /// The editor (`apps.editor`) on `path` (a file or directory).
+    Editor { path: String },
+    /// An interactive agent session in the worktree `path`.
+    Agent {
+        path: String,
+        /// The task's slug (window title).
+        #[serde(default)]
+        task: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        /// `plan`, `edit` or `auto` (the launcher's modes).
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
 }
 
 impl Effect {
@@ -216,6 +244,20 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
     if let Some(t) = text(m, "open_url")? {
         out.effects.push(Effect::OpenUrl(t));
     }
+    match m.get("launch") {
+        None | Some(Json::Null) => {}
+        Some(v) => {
+            let l: Launch = serde_json::from_value(v.clone()).map_err(|e| {
+                format!("`launch` must be {{ kind = \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}")
+            })?;
+            let (Launch::Terminal { path } | Launch::Editor { path } | Launch::Agent { path, .. }) =
+                &l;
+            if path.is_empty() {
+                return Err("`launch.path` is empty".into());
+            }
+            out.effects.push(Effect::Launch(l));
+        }
+    }
     Ok(out)
 }
 
@@ -230,6 +272,46 @@ mod tests {
     )]
     fn p(v: Json) -> Result<Parsed, String> {
         parse(&v, || vec![RowId::from("focused")])
+    }
+
+    #[test]
+    fn launch_parses_and_checks() {
+        let out =
+            p(json!({"launch": {"kind": "agent", "path": "/w", "task": "t", "mode": "plan"}}))
+                .unwrap();
+        assert_eq!(
+            out.effects,
+            vec![Effect::Launch(Launch::Agent {
+                path: "/w".into(),
+                task: Some("t".into()),
+                prompt: None,
+                mode: Some("plan".into()),
+                effort: None,
+                model: None
+            })]
+        );
+        assert_eq!(
+            p(json!({"launch": {"kind": "editor", "path": "/f"}}))
+                .unwrap()
+                .effects,
+            vec![Effect::Launch(Launch::Editor { path: "/f".into() })]
+        );
+        assert!(
+            p(json!({"launch": {"kind": "shell", "path": "/"}}))
+                .unwrap_err()
+                .contains("launch")
+        );
+        assert!(
+            p(json!({"launch": {"kind": "terminal", "path": ""}}))
+                .unwrap_err()
+                .contains("empty")
+        );
+        assert!(p(json!({"launch": {"kind": "terminal", "path": "/", "cmd": "rm"}})).is_err());
+        assert!(
+            p(json!({"lanch": {}}))
+                .unwrap_err()
+                .contains("did you mean `launch`")
+        );
     }
 
     #[test]
