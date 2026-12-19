@@ -997,7 +997,7 @@ fn form(
         let label = format!("{}{}", f.label, if f.required { "*" } else { "" });
         let mut label = RSpan::from(format!("{label:<w$}  "));
         if focused {
-            label = label.bold().fg(ratatui::style::Color::Cyan);
+            label = label.bold().patch_style(crate::theme::KEY);
         }
         let v = field_value(values, f);
         let mut line = vec![label];

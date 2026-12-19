@@ -151,6 +151,7 @@ async fn screen(v: &TabView<TuiWidget>) -> (TuiWidget, String) {
     let mut buf = Buffer::empty(Rect::new(0, 0, W, H));
     let mut drawn = Drawn::default();
     render::render(&tree, buf.area, &mut buf, &cx, &mut drawn);
+    terminal_colors_only(&buf);
     let text = (0..buf.area.height)
         .map(|y| {
             (0..buf.area.width)
@@ -160,6 +161,23 @@ async fn screen(v: &TabView<TuiWidget>) -> (TuiWidget, String) {
         .collect::<Vec<_>>()
         .join("\n");
     (tree, text)
+}
+
+/// Every cell uses the terminal's own palette: named colours or the default, never a fixed
+/// RGB or indexed colour, and never a painted background (badges and the cursor reverse).
+fn terminal_colors_only(buf: &Buffer) {
+    use ratatui::style::Color;
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let c = &buf[(x, y)];
+            assert_eq!(c.bg, Color::Reset, "painted background at ({x}, {y})");
+            assert!(
+                !matches!(c.fg, Color::Rgb(..) | Color::Indexed(_)),
+                "fixed colour {:?} at ({x}, {y})",
+                c.fg
+            );
+        }
+    }
 }
 
 fn has(screen: &str, wanted: &[&str]) {

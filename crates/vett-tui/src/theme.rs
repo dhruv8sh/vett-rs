@@ -1,4 +1,7 @@
-//! Styles shared across views.
+//! Styles shared across views. Only the terminal's own palette: the 16 named colours,
+//! the default foreground and background, and attributes (bold, dim, reverse). Nothing
+//! paints its own background or picks a fixed colour, so the TUI follows the terminal's
+//! theme, light or dark.
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -11,24 +14,24 @@ pub fn tone_color(tone: crate::scripted::Tone) -> Color {
         Tone::Success => Color::Green,
         Tone::Warning => Color::Yellow,
         Tone::Danger => Color::Red,
-        Tone::Muted => Color::DarkGray,
+        // Dimmed default text (see `tone_style`); never a fixed grey.
+        Tone::Muted => Color::Reset,
     }
 }
 
 /// Text in `tone`, or unstyled without one.
 pub fn tone_style(tone: Option<crate::scripted::Tone>) -> Style {
-    tone.map_or_else(Style::new, |t| Style::new().fg(tone_color(t)))
+    match tone {
+        None => Style::new(),
+        Some(crate::scripted::Tone::Muted) => Style::new().add_modifier(Modifier::DIM),
+        Some(t) => Style::new().fg(tone_color(t)),
+    }
 }
 
-/// A badge: the text on the tone's colour (reversed when there is no tone).
+/// A badge: the tone's text reversed, so the terminal swaps its own colours (the
+/// background becomes the tone, the text the terminal's background).
 pub fn badge_style(tone: Option<crate::scripted::Tone>) -> Style {
-    match tone {
-        Some(t) => Style::new()
-            .bg(tone_color(t))
-            .fg(Color::Black)
-            .add_modifier(Modifier::BOLD),
-        None => Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-    }
+    tone_style(tone).add_modifier(Modifier::REVERSED | Modifier::BOLD)
 }
 
 /// A key in help text.

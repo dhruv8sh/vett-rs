@@ -1003,7 +1003,10 @@ async fn value_cells_render_in_the_table() {
     let (x, y) = find_text(&buf, "home").unwrap();
     assert!(buf[(x, y)].modifier.contains(Modifier::UNDERLINED));
     let (x, y) = find_text(&buf, "open").unwrap();
-    assert_eq!(buf[(x, y)].bg, Color::Green);
+    // A badge: the tone's colour, reversed by the terminal; no painted background.
+    assert_eq!(buf[(x, y)].fg, Color::Green);
+    assert_eq!(buf[(x, y)].bg, Color::Reset);
+    assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
 }
 
 #[tokio::test]
@@ -1033,7 +1036,10 @@ async fn table_draws_cursor_selection_and_tags() {
     // The tag, in its tone.
     let (x, y) = find_text(&buf, "hot").unwrap();
     assert_eq!(y, 2);
-    assert_eq!(buf[(x, y)].bg, Color::Red);
+    // A badge: the tone's colour, reversed by the terminal; no painted background.
+    assert_eq!(buf[(x, y)].fg, Color::Red);
+    assert_eq!(buf[(x, y)].bg, Color::Reset);
+    assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
     // Without tags.
     let (buf, _) = draw_tree(
         &ok(r#"{ type = "table", show_tags = false }"#),
