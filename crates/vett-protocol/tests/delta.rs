@@ -42,6 +42,11 @@ fn pooled(rev: u64) -> impl Strategy<Value = ModelSnapshot> {
                 columns,
                 rows,
                 rule_counts,
+                extras: if total % 2 == 0 {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "t": total % 5 })
+                },
                 total,
                 error,
             },

@@ -7,15 +7,18 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span as RSpan, Text};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, LineGauge, List, ListItem as RItem, Paragraph, Row as RRow, Table,
-    Widget, Wrap,
+    Block, Borders, Cell, Clear, LineGauge, List, ListItem as RItem, Paragraph, Row as RRow,
+    Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Widget, Wrap,
 };
 use serde_json::{Map, Value as Json};
 use vett_protocol::{Column, Value, ValueKind};
 use vett_view::{KeyHelp, ViewModel};
 
 use super::form::{FormUi, Target, field_value};
-use super::widget::{Dir, FieldKind, FormFieldSpec, ListItem, Size, Tone, TreeNode, TuiWidget};
+use super::widget::{
+    Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode, TuiWidget,
+    selected_page,
+};
 use crate::theme::{KEY, badge_style, tone_style};
 
 /// What a tree is drawn from besides itself.
@@ -209,17 +212,225 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             scrolled_list(items, cursor.and_then(|c| c.checked_sub(1)), area, buf);
         }
         TuiWidget::Form { id, fields, submit } => form(id, fields, &submit.label, area, buf, cx),
-        TuiWidget::Hints {} => hints(cx.keys).render(area, buf),
+        TuiWidget::Hints {} => hints_fit(cx.keys, area.width).render(area, buf),
         TuiWidget::Empty { text } => Paragraph::new(text.clone().dim())
             .centered()
             .render(area, buf),
+        TuiWidget::Grid {
+            children,
+            columns,
+            gap,
+            row_height,
+        } => grid(children, *columns, *gap, *row_height, area, buf, cx, out),
+        TuiWidget::Tabs {
+            pages, selected, ..
+        } => tabs(pages, *selected, area, buf, cx, out),
+        TuiWidget::Scroll {
+            child,
+            offset,
+            max_height,
+        } => {
+            let area = Rect {
+                height: max_height.map_or(area.height, |m| m.min(area.height)),
+                ..area
+            };
+            scroll(&child.0, offset.unwrap_or(0), area, buf, cx, out);
+        }
+        TuiWidget::Card {
+            title,
+            value,
+            subtitle,
+            tone,
+            child,
+        } => {
+            let b = Block::bordered()
+                .border_style(tone_style(*tone))
+                .title(RSpan::styled(
+                    format!(" {title} "),
+                    tone_style(*tone).bold(),
+                ));
+            let inner = b.inner(area);
+            b.render(area, buf);
+            let [v, sub, rest] = Layout::vertical([
+                Constraint::Length(u16::from(value.is_some())),
+                Constraint::Length(u16::from(subtitle.is_some())),
+                Constraint::Fill(1),
+            ])
+            .areas(inner);
+            if let Some(t) = value {
+                Line::from(RSpan::styled(t.clone(), tone_style(*tone).bold())).render(v, buf);
+            }
+            if let Some(t) = subtitle {
+                Line::from(RSpan::from(t.clone()).dim()).render(sub, buf);
+            }
+            if let Some(c) = child {
+                render(&c.0, rest, buf, cx, out);
+            }
+        }
+        TuiWidget::Sidebar {
+            side,
+            main,
+            width,
+            position,
+        } => {
+            let w = Constraint::Length(width.unwrap_or(SIDEBAR_WIDTH));
+            if position.unwrap_or_default() == Side::Left {
+                let [s, m] = Layout::horizontal([w, Constraint::Fill(1)]).areas(area);
+                render(&side.0, s, buf, cx, out);
+                render(&main.0, m, buf, cx, out);
+            } else {
+                let [m, s] = Layout::horizontal([Constraint::Fill(1), w]).areas(area);
+                render(&main.0, m, buf, cx, out);
+                render(&side.0, s, buf, cx, out);
+            }
+        }
+        TuiWidget::Overlay {
+            child,
+            top,
+            width,
+            height,
+            title,
+        } => {
+            render(&child.0, area, buf, cx, out);
+            let r = centred(area, width.unwrap_or(60), height.unwrap_or(50));
+            Clear.render(r, buf);
+            let mut b = Block::bordered().border_style(Style::new().bold());
+            if let Some(t) = title {
+                b = b.title(RSpan::from(format!(" {t} ")).bold());
+            }
+            let inner = b.inner(r);
+            b.render(r, buf);
+            render(&top.0, inner, buf, cx, out);
+        }
+        // Space is all it is; `col`/`row` read its `size`.
+        TuiWidget::Spacer { .. } => {}
+    }
+}
+
+/// A sidebar's width when the view gives none.
+pub const SIDEBAR_WIDTH: u16 = 24;
+
+/// The most rows a `scroll` lays its child out in.
+const SCROLL_ROWS: u16 = 1024;
+
+/// `pct_w`% by `pct_h`% of `area`, centred.
+pub fn centred(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
+    let w = area.width * pct_w.clamp(1, 100) / 100;
+    let h = area.height * pct_h.clamp(1, 100) / 100;
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w.max(1),
+        h.max(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "one layout call")]
+fn grid(
+    children: &[Node],
+    columns: u16,
+    gap: Option<u16>,
+    row_height: Option<u16>,
+    area: Rect,
+    buf: &mut Buffer,
+    cx: &Ctx<'_>,
+    out: &mut Drawn,
+) {
+    let cols = usize::from(columns.max(1));
+    let rows = children.len().div_ceil(cols);
+    if rows == 0 {
+        return;
+    }
+    let gap = gap.unwrap_or(1);
+    let heights = (0..rows).map(|_| row_height.map_or(Constraint::Fill(1), Constraint::Length));
+    let lines = Layout::vertical(heights).spacing(gap).split(area);
+    for (r, line) in children.chunks(cols).zip(lines.iter()) {
+        let cells = Layout::horizontal((0..cols).map(|_| Constraint::Fill(1)))
+            .spacing(gap)
+            .split(*line);
+        for (c, a) in r.iter().zip(cells.iter()) {
+            render(&c.0, *a, buf, cx, out);
+        }
+    }
+}
+
+fn tabs(
+    pages: &[Page],
+    selected: u16,
+    area: Rect,
+    buf: &mut Buffer,
+    cx: &Ctx<'_>,
+    out: &mut Drawn,
+) {
+    let shown = selected_page(pages, selected);
+    let mut spans = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        if i > 0 {
+            spans.push(RSpan::from(" │ ").dim());
+        }
+        let on = shown.is_some_and(|s| std::ptr::eq(s, p));
+        let st = if on {
+            tone_style(p.tone).bold().add_modifier(Modifier::REVERSED)
+        } else {
+            tone_style(p.tone).dim()
+        };
+        spans.push(RSpan::styled(format!(" {} ", p.title), st));
+        if let Some(b) = &p.badge {
+            spans.push(RSpan::styled(format!(" {b} "), badge_style(p.tone)));
+        }
+    }
+    let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    Line::from(spans).render(bar, buf);
+    if let Some(p) = shown {
+        render(&p.child.0, body, buf, cx, out);
+    }
+}
+
+fn scroll(
+    child: &TuiWidget,
+    offset: u16,
+    area: Rect,
+    buf: &mut Buffer,
+    cx: &Ctx<'_>,
+    out: &mut Drawn,
+) {
+    let width = area.width.saturating_sub(1).max(1);
+    let mut tmp = Buffer::empty(Rect::new(0, 0, width, SCROLL_ROWS));
+    let table = out.table_height;
+    render(child, tmp.area, &mut tmp, cx, out);
+    if table.is_none() && out.table_height.is_some() {
+        out.table_height = Some(area.height.saturating_sub(1).max(1));
+    }
+    let blank = |y: u16| (0..width).all(|x| tmp[(x, y)] == ratatui::buffer::Cell::default());
+    let content = (0..SCROLL_ROWS)
+        .rev()
+        .find(|y| !blank(*y))
+        .map_or(0, |y| y + 1);
+    let offset = offset.min(content.saturating_sub(area.height));
+    for y in 0..area.height.min(content.saturating_sub(offset)) {
+        for x in 0..width.min(area.width) {
+            buf[(area.x + x, area.y + y)] = tmp[(x, y + offset)].clone();
+        }
+    }
+    if content > area.height {
+        let mut state = ScrollbarState::new(usize::from(content - area.height))
+            .position(usize::from(offset))
+            .viewport_content_length(usize::from(area.height));
+        ratatui::widgets::StatefulWidget::render(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None),
+            area,
+            buf,
+            &mut state,
+        );
     }
 }
 
 #[allow(clippy::too_many_arguments, reason = "one layout call")]
 fn layout(
     dir: Direction,
-    children: &[super::widget::Node],
+    children: &[Node],
     sizes: Option<&[Size]>,
     gap: Option<u16>,
     area: Rect,
@@ -227,12 +438,23 @@ fn layout(
     cx: &Ctx<'_>,
     out: &mut Drawn,
 ) {
+    if dir == Direction::Horizontal
+        && sizes.is_none()
+        && !children.is_empty()
+        && children.iter().all(|c| short(&c.0))
+    {
+        short_row(children, gap.unwrap_or(1), area, buf);
+        return;
+    }
     let constraints: Vec<Constraint> = (0..children.len())
         .map(|i| match sizes.and_then(|s| s.get(i)) {
             Some(Size::Fill(n)) => Constraint::Fill(*n),
             Some(Size::Len(n)) => Constraint::Length(*n),
             Some(Size::Pct(n)) => Constraint::Percentage(*n),
-            None => Constraint::Fill(1),
+            None => match &*children[i].0 {
+                TuiWidget::Spacer { size: Some(n) } => Constraint::Length(*n),
+                _ => Constraint::Fill(1),
+            },
         })
         .collect();
     let areas = Layout::new(dir, constraints)
@@ -516,26 +738,240 @@ fn inline(s: &str) -> Vec<RSpan<'static>> {
     out
 }
 
-/// One line of `key help` pairs; keys with the same help share it (`k/up up`).
-pub fn hints(keys: &[KeyHelp]) -> Line<'static> {
+/// `key short` groups for a hint bar; neighbours with the same short name share it
+/// (`k/up up`).
+fn hint_groups(keys: &[KeyHelp]) -> Vec<(String, &str)> {
     let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
     for k in keys {
+        let short = k.short_name();
         match groups.last_mut() {
-            Some((ks, help)) if *help == k.help && !k.help.is_empty() => ks.push(&k.key),
-            _ => groups.push((vec![&k.key], &k.help)),
+            Some((ks, s)) if *s == short && !short.is_empty() => ks.push(&k.key),
+            _ => groups.push((vec![&k.key], short)),
         }
     }
+    groups
+        .into_iter()
+        .map(|(ks, s)| (ks.join("/"), s))
+        .collect()
+}
+
+fn hint_spans(groups: &[(String, String)]) -> Vec<RSpan<'static>> {
     let mut spans = Vec::new();
     for (ks, help) in groups {
         if !spans.is_empty() {
             spans.push(RSpan::from("  "));
         }
-        spans.push(RSpan::styled(ks.join("/"), KEY));
+        spans.push(RSpan::styled(ks.clone(), KEY));
         if !help.is_empty() {
             spans.push(RSpan::from(format!(" {help}")).dim());
         }
     }
+    spans
+}
+
+/// One line of `key short` pairs: each key's short name ([`KeyHelp::short_name`]).
+pub fn hints(keys: &[KeyHelp]) -> Line<'static> {
+    let groups: Vec<(String, String)> = hint_groups(keys)
+        .into_iter()
+        .map(|(k, h)| (k, h.to_owned()))
+        .collect();
+    Line::from(hint_spans(&groups))
+}
+
+fn text_width(s: &str) -> usize {
+    RSpan::from(s.to_owned()).width()
+}
+
+/// `text` word-wrapped to `width` cells in at most two lines; whatever is left is cut with
+/// `…` at the end of the second. A word longer than a line breaks at a character.
+pub fn wrap2(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(2);
+    // Every piece that goes on a line: words, and words wider than a line in chunks.
+    let mut pieces: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut chunk = String::new();
+        for c in word.chars() {
+            if text_width(&chunk) + text_width(&c.to_string()) > width {
+                pieces.push(std::mem::take(&mut chunk));
+            }
+            chunk.push(c);
+        }
+        pieces.push(chunk);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cut = false;
+    for p in pieces {
+        let sep = usize::from(!cur.is_empty());
+        if text_width(&cur) + sep + text_width(&p) <= width {
+            if sep == 1 {
+                cur.push(' ');
+            }
+            cur.push_str(&p);
+            continue;
+        }
+        lines.push(std::mem::take(&mut cur));
+        if lines.len() == 2 {
+            cut = true;
+            break;
+        }
+        cur = p;
+    }
+    if !cut && !cur.is_empty() {
+        lines.push(cur);
+    }
+    if cut {
+        let last = lines.last_mut().expect("two lines");
+        while text_width(last) + 1 > width {
+            last.pop();
+        }
+        let kept = last.trim_end().to_owned();
+        *last = format!("{kept}…");
+    }
+    lines
+}
+
+/// What ends hints that do not all fit: `?` opens the help overlay listing every key.
+pub const MORE: &str = "… ? more";
+
+/// [`hints`] fitted to `width` cells: every short name if they fit, else as many hints as
+/// fit (in order) and [`MORE`]. Never wider than `width`, never cut inside a hint.
+pub fn hints_fit(keys: &[KeyHelp], width: u16) -> Line<'static> {
+    let width = usize::from(width);
+    let short: Vec<(String, String)> = hint_groups(keys)
+        .into_iter()
+        .map(|(k, h)| (k, h.to_owned()))
+        .collect();
+    let line = Line::from(hint_spans(&short));
+    if line.width() <= width {
+        return line;
+    }
+    let more = RSpan::width(&RSpan::from(MORE));
+    let mut n = 0;
+    while n < short.len() && Line::from(hint_spans(&short[..=n])).width() + 2 + more <= width {
+        n += 1;
+    }
+    let mut spans = hint_spans(&short[..n]);
+    if !spans.is_empty() {
+        spans.push(RSpan::from("  "));
+    }
+    if more <= width {
+        spans.push(RSpan::styled("… ", Style::new().dim()));
+        spans.push(RSpan::styled("?", KEY));
+        spans.push(RSpan::from(" more").dim());
+    } else if width > 0 {
+        spans = vec![RSpan::from("…").dim()];
+    }
     Line::from(spans)
+}
+
+/// Whether `w` is one short line that a `row` lays out at its own width.
+fn short(w: &TuiWidget) -> bool {
+    match w {
+        TuiWidget::Badge { .. } | TuiWidget::Spans { .. } => true,
+        TuiWidget::Text { text, .. } => !text.contains('\n'),
+        _ => false,
+    }
+}
+
+/// A short widget's line.
+fn short_line(w: &TuiWidget) -> Line<'static> {
+    match w {
+        TuiWidget::Badge { text, tone } => {
+            Line::from(RSpan::styled(format!(" {text} "), badge_style(*tone)))
+        }
+        TuiWidget::Spans { spans } => spans
+            .iter()
+            .map(|s| {
+                let mut st = tone_style(s.tone);
+                if s.bold {
+                    st = st.bold();
+                }
+                if s.dim {
+                    st = st.dim();
+                }
+                RSpan::styled(s.text.clone(), st)
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        TuiWidget::Text {
+            text,
+            tone,
+            bold,
+            dim,
+            ..
+        } => {
+            let mut st = tone_style(*tone);
+            if *bold {
+                st = st.bold();
+            }
+            if *dim {
+                st = st.dim();
+            }
+            Line::from(RSpan::styled(text.clone(), st))
+        }
+        _ => Line::default(),
+    }
+}
+
+/// `line` cut to at most `width` cells at a character boundary, ending in `…` when cut.
+pub fn ellipsize(line: &Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line.clone();
+    }
+    cut(line, width)
+}
+
+/// `line` cut to `width - 1` cells at a character boundary, then `…`.
+fn cut(line: &Line<'static>, width: usize) -> Line<'static> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    let room = width.saturating_sub(1);
+    'spans: for sp in &line.spans {
+        let mut taken = String::new();
+        for c in sp.content.chars() {
+            let cw = RSpan::from(c.to_string()).width();
+            if used + cw > room {
+                if !taken.is_empty() {
+                    out.push(RSpan::styled(taken, sp.style));
+                }
+                break 'spans;
+            }
+            used += cw;
+            taken.push(c);
+        }
+        out.push(RSpan::styled(taken, sp.style));
+    }
+    if width > 0 {
+        out.push(RSpan::from("…").dim());
+    }
+    Line::from(out)
+}
+
+/// A row of short widgets: each at its width, `gap` apart; what does not fit becomes `…`.
+fn short_row(children: &[Node], gap: u16, area: Rect, buf: &mut Buffer) {
+    let lines: Vec<Line<'static>> = children.iter().map(|c| short_line(&c.0)).collect();
+    let width = usize::from(area.width);
+    let mut x = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let rest_fits = i + 1 == lines.len();
+        let w = l.width();
+        let at = Rect {
+            x: area.x + u16::try_from(x).unwrap_or(u16::MAX),
+            width: u16::try_from(width - x).unwrap_or(0),
+            height: 1,
+            ..area
+        };
+        // This one fits and leaves room for `…` (or is the last).
+        if x + w <= width && (rest_fits || x + w + usize::from(gap) < width) {
+            l.clone().render(at, buf);
+            x += w + usize::from(gap);
+            continue;
+        }
+        // More follow: this one ends in `…` even if it would fit alone.
+        cut(l, width - x).render(at, buf);
+        return;
+    }
 }
 
 #[allow(clippy::too_many_lines, reason = "one arm per field kind")]

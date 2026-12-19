@@ -148,10 +148,11 @@ function M.render(model, state, surface: string): any
     if model.query ~= "" and model.query ~= M.query(section, scope) then
         title = "Settings · " .. model.query
     end
-    local main = ui.row({
+    local main = ui.with_sidebar(
         sections,
         ui.block(string.format("%s (%d)", title, model.shown or 0), ui.tbl({ "key", "value", "source", "scope" }, "no setting matches")),
-    }, { ui.len(if surface == "gui" then 180 else 20), ui.fill() })
+        { width = if surface == "gui" then 180 else 20 }
+    )
     return ui.page({
         header = ui.counts(model, { { "changed", "Changed", "info" } }),
         main = main,
@@ -174,12 +175,13 @@ end
 
 function M.keys(_surface: string): any
     return {
-        h = { help = "previous section", run = goto_section(-1) },
-        left = { help = "previous section", run = goto_section(-1) },
-        l = { help = "next section", run = goto_section(1) },
-        right = { help = "next section", run = goto_section(1) },
+        h = { short = "prev", help = "show the previous section", run = goto_section(-1) },
+        left = { short = "prev", help = "show the previous section", run = goto_section(-1) },
+        l = { short = "next", help = "show the next section", run = goto_section(1) },
+        right = { short = "next", help = "show the next section", run = goto_section(1) },
         enter = {
-            help = "edit: a toggle flips, a choice opens a picker, text and files an input",
+            short = "edit",
+            help = "edit the setting: a toggle flips, a choice opens a picker, text and files an input",
             run = ui.on_row("setting", function(_model, state, r)
                 if ui.s(r.kind) == "bool" then
                     local on = ui.s(r.value) == "true"
@@ -189,19 +191,22 @@ function M.keys(_surface: string): any
             end),
         },
         i = {
-            help = "about the setting",
+            short = "about",
+            help = "show what the setting does",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         x = {
-            help = "reset to the inherited value (project → global → system)",
+            short = "reset",
+            help = "reset the setting to its inherited value (project → global → system)",
             run = ui.on_row("setting", function(_model, _state, r)
                 return { action = "reset", rows = { r.id } }
             end),
         },
         s = {
-            help = "scope: global, or a project's own settings",
+            short = "scope",
+            help = "switch the scope: global, or a project's own settings",
             run = function(model, state)
                 local all = scopes(model, state)
                 local cur = state.scope or "global"

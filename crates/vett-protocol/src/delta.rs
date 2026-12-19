@@ -44,6 +44,12 @@ pub enum RowOp {
         /// New [`ModelSnapshot::total`].
         total: u64,
     },
+    /// Replace the extras.
+    Extras {
+        /// New [`ModelSnapshot::extras`].
+        #[serde(default)]
+        extras: serde_json::Value,
+    },
     /// Set or clear the model error.
     Error {
         /// New [`ModelSnapshot::error`].
@@ -180,6 +186,7 @@ impl ModelSnapshot {
                 self.total = *total;
             }
             RowOp::Error { error } => self.error.clone_from(error),
+            RowOp::Extras { extras } => self.extras.clone_from(extras),
         }
         Ok(())
     }
@@ -237,6 +244,11 @@ pub fn diff(old: &ModelSnapshot, new: &ModelSnapshot) -> Result<ModelDelta, Delt
         ops.push(RowOp::Counts {
             rule_counts: new.rule_counts.clone(),
             total: new.total,
+        });
+    }
+    if old.extras != new.extras {
+        ops.push(RowOp::Extras {
+            extras: new.extras.clone(),
         });
     }
     if old.error != new.error {

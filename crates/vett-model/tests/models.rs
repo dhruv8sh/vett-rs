@@ -104,6 +104,11 @@ return vett.package{
             refresh_on = { "item.*" },
             refresh_every = "1m",
             source = function(ctx) return vett.t.items({}) end,
+            summary = function(rows)
+                local cost = 0
+                for _, r in rows do cost += r.cost end
+                return { shown = #rows, cost = cost }
+            end,
             map = function(rows)
                 for _, r in rows do r.loud = string.upper(r.title) == r.title end
                 return rows
@@ -233,6 +238,8 @@ async fn refresh_builds_typed_filtered_tagged_rows() {
     assert!(snap.rows[0].tag.is_none());
     assert_eq!(snap.rule_counts["pricey"], 1);
     assert_eq!(snap.error, None);
+    // `summary` saw the shown rows (done items are filtered out).
+    assert_eq!(snap.extras, json!({"shown": 2, "cost": 33}));
     // Applying the delta to the old snapshot gives the new one.
     let mut replay = snap0;
     replay.apply(&delta).unwrap();

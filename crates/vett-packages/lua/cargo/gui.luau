@@ -11,7 +11,7 @@ local function toolbar(model): any
         table.insert(buttons, { type = "button", label = "Edit manifest", effect = { launch = { kind = "editor", path = ui.s(r.path) } } })
         table.insert(buttons, { type = "button", label = "Terminal", effect = { launch = { kind = "terminal", path = common.dir(r) } } })
     end
-    return ui.row(buttons)
+    return ui.toolbar(buttons)
 end
 
 return {

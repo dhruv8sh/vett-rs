@@ -148,26 +148,30 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
-            help = "inspect the worktree",
+            short = "inspect",
+            help = "show or hide the worktree's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         t = {
+            short = "terminal",
             help = "open a terminal in the worktree",
             run = present(function(_m, _s, r)
                 return { launch = { kind = "terminal", path = ui.s(r.path) } }
             end),
         },
         c = {
+            short = "edit",
             help = "open the worktree in the editor",
             run = present(function(_m, _s, r)
                 return { launch = { kind = "editor", path = ui.s(r.path) } }
             end),
         },
         l = {
-            help = "launch an agent there (asks if one already runs)",
+            short = "agent",
+            help = "launch an agent in the worktree (asks if one already runs)",
             run = present(function(_m, state, r)
                 local path = ui.s(r.path)
                 if (ui.v(r.agents) or 0) > 0 and state.confirm_launch ~= path then
@@ -184,31 +188,36 @@ function M.keys(_surface: string): any
             end),
         },
         x = {
+            short = "remove",
             help = "remove the worktree (asks first; branches kept)",
             run = ui.on_row("worktree", function(_m, state, _r)
                 return ui.open(state, "remove", { delete_branch = false, force = false })
             end),
         },
         P = {
+            short = "prune",
             help = "remove idle non-task and finished-task worktrees (asks first)",
             run = function(_m, state)
                 return ui.open(state, "prune", { delete_branch = false })
             end,
         },
         S = {
+            short = "clean up",
             help = "remove the suggested worktrees (asks first)",
             run = function(_m, state)
                 return ui.open(state, "prune_suggested", { delete_branch = false })
             end,
         },
         i = {
+            short = "idle",
             help = "show only the worktrees without an agent",
             run = function(model, _state)
                 return { query = if model.query == IDLE then "" else IDLE }
             end,
         },
         y = {
-            help = "copy the path",
+            short = "copy path",
+            help = "copy the worktree's path",
             run = ui.on_row("worktree", function(_m, _s, r)
                 return { copy = ui.s(r.path) }
             end),

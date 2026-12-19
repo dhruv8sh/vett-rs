@@ -49,19 +49,39 @@ pub(crate) enum Binding {
     /// A Luau view: its export name and its keys (with help).
     Lua {
         name: String,
-        keys: BTreeMap<String, Option<String>>,
+        keys: BTreeMap<String, KeyText>,
     },
     /// The surface's [`DefaultView`].
     Default,
 }
 
+/// A view key's texts: `help` (the full description) and `short` (its name in a hint bar).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyText {
+    pub help: Option<String>,
+    pub short: Option<String>,
+}
+
 /// A key a view or the built-ins bind, for help screens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyHelp {
     pub key: String,
+    /// The full description, for help screens.
     pub help: String,
+    /// One or two words for hint bars; `None`: see [`KeyHelp::short_name`].
+    pub short: Option<String>,
     /// Bound by the view (overriding any built-in on the same key).
     pub from_view: bool,
+}
+
+impl KeyHelp {
+    /// The name a hint bar shows: `short`, else the first word of `help`.
+    pub fn short_name(&self) -> &str {
+        match &self.short {
+            Some(s) if !s.is_empty() => s,
+            _ => self.help.split_whitespace().next().unwrap_or(""),
+        }
+    }
 }
 
 /// A tab instance. Each owns its state; two instances of a tab share nothing.
@@ -419,6 +439,7 @@ where
             total: self.snapshot.total,
             shown: self.order.len(),
             rule_counts: &self.snapshot.rule_counts,
+            extras: &self.snapshot.extras,
             error: self.snapshot.error.as_ref(),
             query: &self.query,
             query_problems: &self.problems,
@@ -506,7 +527,8 @@ where
     }
 
     /// Handles a key: the view's own binding first, then the built-ins. `Ok(None)` means
-    /// nothing is bound to it (the frontend may use it). `state` and `query` effects are
+    /// nothing is bound to it (the frontend may use it); so does a binding that returns
+    /// only `pass = true` for a key with no built-in. `state` and `query` effects are
     /// applied here; the returned effects are for the frontend (including `Query`, so it
     /// can update its input).
     pub async fn key(&mut self, key: &str) -> Result<Option<Vec<Effect>>, ViewError> {
@@ -523,8 +545,14 @@ where
                     error,
                 })?;
             let (mut effects, pass) = self.apply_effects(&name, key, &out)?;
-            if pass && let Some(b) = self.keymap.lookup(key) {
-                effects.extend(self.builtin(b));
+            if pass {
+                match self.keymap.lookup(key) {
+                    Some(b) => effects.extend(self.builtin(b)),
+                    // Nothing else here takes it: the frontend may (a digit switching tabs
+                    // while a view binds digits only in one mode).
+                    None if effects.is_empty() => return Ok(None),
+                    None => {}
+                }
             }
             return Ok(Some(effects));
         }
@@ -620,10 +648,11 @@ where
     pub fn key_help(&self) -> Vec<KeyHelp> {
         let mut out = Vec::new();
         if let Binding::Lua { keys, .. } = &self.binding {
-            for (k, h) in keys {
+            for (k, t) in keys {
                 out.push(KeyHelp {
                     key: k.clone(),
-                    help: h.clone().unwrap_or_default(),
+                    help: t.help.clone().unwrap_or_default(),
+                    short: t.short.clone(),
                     from_view: true,
                 });
             }
@@ -634,6 +663,7 @@ where
                     out.push(KeyHelp {
                         key: k.clone(),
                         help: b.help().to_owned(),
+                        short: Some(b.short().to_owned()),
                         from_view: false,
                     });
                 }

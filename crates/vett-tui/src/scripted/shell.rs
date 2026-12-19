@@ -1177,7 +1177,7 @@ impl ScriptedApp {
             Mode::Help => dialog(
                 frame,
                 " Keys ",
-                self.help_lines(),
+                self.help_lines(dialog_width(frame.area()).saturating_sub(2)),
                 Line::from("any key closes".dim()),
                 Style::new().cyan(),
             ),
@@ -1186,24 +1186,33 @@ impl ScriptedApp {
         drawn
     }
 
-    /// The help screen: the active view's keys, then the shell's.
-    pub fn help_lines(&self) -> Vec<Line<'static>> {
+    /// The help screen, `width` cells wide: the shell's keys, then the active view's, each
+    /// with its full `help` in at most two lines (cut with `…`).
+    pub fn help_lines(&self, width: u16) -> Vec<Line<'static>> {
+        const KEY_W: usize = 13;
+        let room = usize::from(width).saturating_sub(KEY_W + 2).max(8);
         let mut lines = Vec::new();
-        let row = |k: &str, h: &str| {
-            Line::from(vec![
-                Span::styled(format!("{k:>13}"), KEY),
-                Span::from(format!("  {h}")),
-            ])
+        let row = |lines: &mut Vec<Line<'static>>, k: &str, h: &str| {
+            for (i, part) in super::render::wrap2(h, room).into_iter().enumerate() {
+                let key = if i == 0 { k } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{key:>KEY_W$}"), KEY),
+                    Span::from(format!("  {part}")),
+                ]));
+            }
+            if h.is_empty() {
+                lines.push(Line::from(Span::styled(format!("{k:>KEY_W$}"), KEY)));
+            }
         };
         lines.push(Line::from("Everywhere".bold()));
         for (k, h) in GLOBAL_KEYS {
-            lines.push(row(k, h));
+            row(&mut lines, k, h);
         }
         if let Some(t) = self.active_tab() {
             lines.push(Line::default());
             lines.push(Line::from(t.view.info().title.clone().bold()));
             for k in t.view.key_help() {
-                lines.push(row(&k.key, &k.help));
+                row(&mut lines, &k.key, &k.help);
             }
         }
         lines
@@ -1441,6 +1450,11 @@ fn describe(v: &Json) -> Vec<String> {
     }
 }
 
+/// How wide a dialog over `a` is.
+fn dialog_width(a: Rect) -> u16 {
+    a.width.saturating_sub(4).clamp(20, 72).min(a.width)
+}
+
 fn dialog(
     frame: &mut Frame<'_>,
     title: &str,
@@ -1449,7 +1463,7 @@ fn dialog(
     style: Style,
 ) {
     let a = frame.area();
-    let w = a.width.saturating_sub(4).clamp(20, 72).min(a.width);
+    let w = dialog_width(a);
     lines.push(Line::default());
     lines.push(footer);
     let h = u16::try_from(lines.len() + 2)

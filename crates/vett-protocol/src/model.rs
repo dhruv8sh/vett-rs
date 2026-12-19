@@ -125,6 +125,10 @@ pub struct ModelSnapshot {
     /// Set when the last refresh failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ModelError>,
+    /// Data beside the rows the model's `summary` computed (totals, queues, series), for
+    /// views; `null` when the model has none.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub extras: serde_json::Value,
 }
 
 impl ModelSnapshot {
@@ -138,6 +142,7 @@ impl ModelSnapshot {
             rule_counts: BTreeMap::new(),
             total: 0,
             error: None,
+            extras: serde_json::Value::Null,
         }
     }
 

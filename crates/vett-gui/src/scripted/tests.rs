@@ -1026,3 +1026,492 @@ fn spawn_failures_are_errors() {
         .unwrap_err();
     assert_eq!(e, "cannot start kitty: no such program");
 }
+
+// ------------------------------------------------------------------ layout widgets, drawn
+
+mod layouts {
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+    use serde_json::{Value as Json, json};
+
+    use super::super::render::{Cx, FormBuffers, SIDEBAR_WIDTH, centred, widget};
+    use super::super::shell::{Command, Frame};
+    use super::super::widget::GuiWidget;
+
+    const SCREEN: Vec2 = Vec2::new(800.0, 600.0);
+
+    fn decode(v: &Json) -> GuiWidget {
+        serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"))
+    }
+
+    /// Every text drawn, with where.
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+        fn walk(s: &Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in shapes {
+            walk(&c.shape, &mut out);
+        }
+        out
+    }
+
+    /// Draws `w` headless for each of `events` (one frame each); returns the last frame's
+    /// texts and every command.
+    fn draw(w: &GuiWidget, events: &[Vec<Event>]) -> (Vec<(String, Rect)>, Vec<Command>) {
+        let ctx = egui::Context::default();
+        let frame = Frame::default();
+        let mut forms = FormBuffers::default();
+        let mut out = Vec::new();
+        let mut shown = Vec::new();
+        let mut run = |ev: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                events: ev,
+                ..RawInput::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut cx = Cx {
+                        frame: &frame,
+                        forms: &mut forms,
+                        out: &mut out,
+                        now: jiff::Timestamp::UNIX_EPOCH,
+                    };
+                    widget(ui, w, &mut cx);
+                });
+            });
+            o.textures_delta.clear();
+            shown = texts(&o.shapes);
+        };
+        run(Vec::new());
+        for ev in events {
+            run(ev.clone());
+        }
+        (shown, out)
+    }
+
+    fn at<'a>(texts: &'a [(String, Rect)], t: &str) -> &'a Rect {
+        &texts
+            .iter()
+            .find(|(s, _)| s == t)
+            .unwrap_or_else(|| panic!("`{t}` not drawn: {texts:?}"))
+            .1
+    }
+
+    fn text(t: &str) -> Json {
+        json!({ "type": "text", "text": t })
+    }
+
+    #[test]
+    fn grid_places_equal_cells_left_to_right_then_down() {
+        let w = decode(&json!({ "type": "grid", "columns": 2, "gap": 0,
+            "children": [text("A"), text("B"), text("C")] }));
+        let (t, _) = draw(&w, &[]);
+        let (first, second, third) = (at(&t, "A"), at(&t, "B"), at(&t, "C"));
+        assert!((first.top() - second.top()).abs() < 1.0, "{t:?}");
+        assert!(
+            second.left() > first.left() + 300.0,
+            "half the width apart: {t:?}"
+        );
+        assert!(
+            (third.left() - first.left()).abs() < 1.0 && third.top() > first.bottom() - 1.0,
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn tabs_draw_titles_and_the_selected_page_and_clicks_select() {
+        let w = decode(
+            &json!({ "type": "tabs", "selected": 1, "select": { "state_key": "page" },
+            "pages": [
+                { "title": "Overview", "child": text("first page") },
+                { "title": "Checks", "badge": "2", "tone": "danger", "child": text("second page") },
+            ] }),
+        );
+        let (t, out) = draw(&w, &[]);
+        at(&t, "Overview");
+        at(&t, "2");
+        at(&t, "first page");
+        assert!(!t.iter().any(|(s, _)| s == "second page"), "{t:?}");
+        assert_eq!(out, []);
+        let p = at(&t, "Checks").center();
+        let press = |pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, out) = draw(
+            &w,
+            &[
+                vec![Event::PointerMoved(p), press(true)],
+                vec![press(false)],
+            ],
+        );
+        assert_eq!(
+            out,
+            [Command::SelectPage {
+                state_key: "page".into(),
+                index: 2
+            }]
+        );
+        // Without `select`, titles are not clickable.
+        let mut v = w.clone();
+        if let GuiWidget::Tabs { select, .. } = &mut v {
+            *select = None;
+        }
+        let (_, out) = draw(
+            &v,
+            &[
+                vec![Event::PointerMoved(p), press(true)],
+                vec![press(false)],
+            ],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn scroll_clips_to_its_max_height() {
+        let lines: Vec<String> = (1..=80).map(|i| format!("line{i:02}")).collect();
+        let w = decode(&json!({ "type": "col", "children": [
+            { "type": "scroll", "max_height": 100, "child": text(&lines.join("\n")) },
+            text("after"),
+        ] }));
+        let (t, _) = draw(&w, &[]);
+        let after = at(&t, "after");
+        assert!(after.top() < 200.0, "the region is capped: {t:?}");
+    }
+
+    #[test]
+    fn card_draws_title_value_and_subtitle() {
+        let w = decode(
+            &json!({ "type": "card", "title": "Open", "value": "12", "subtitle": "of 20",
+            "tone": "danger", "child": text("inside") }),
+        );
+        let (t, _) = draw(&w, &[]);
+        let (title, value, sub, inside) = (
+            at(&t, "Open"),
+            at(&t, "12"),
+            at(&t, "of 20"),
+            at(&t, "inside"),
+        );
+        assert!(title.top() < value.top() && value.top() < sub.top() && sub.top() < inside.top());
+        assert!(value.height() > title.height(), "the value is big");
+    }
+
+    #[test]
+    fn sidebar_is_fixed_width_on_either_side() {
+        let w = decode(
+            &json!({ "type": "sidebar", "width": 150, "side": text("SIDE"), "main": text("MAIN") }),
+        );
+        let (t, _) = draw(&w, &[]);
+        let (s, m) = (at(&t, "SIDE").left(), at(&t, "MAIN").left());
+        assert!((m - s - 156.0).abs() < 2.0, "{s} {m}");
+        let w = decode(
+            &json!({ "type": "sidebar", "position": "right", "side": text("SIDE"), "main": text("MAIN") }),
+        );
+        let (t, _) = draw(&w, &[]);
+        let (s, m) = (at(&t, "SIDE").left(), at(&t, "MAIN").left());
+        assert!(
+            s > m + 400.0 && s > SCREEN.x - SIDEBAR_WIDTH - 20.0,
+            "{s} {m}"
+        );
+    }
+
+    #[test]
+    fn overlay_centres_its_panel_over_the_base() {
+        let w = decode(
+            &json!({ "type": "overlay", "width": 50, "height": 50, "title": "Sure?",
+            "child": text("BASE"), "top": text("TOP") }),
+        );
+        // An area shows from its second frame.
+        let (t, _) = draw(&w, &[vec![]]);
+        at(&t, "BASE");
+        let title = at(&t, "Sure?");
+        let top = at(&t, "TOP");
+        assert!(title.left() > 150.0 && title.top() > 100.0, "{t:?}");
+        assert!(top.top() > title.top());
+        let r = centred(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0)),
+            50.0,
+            50.0,
+        );
+        assert_eq!(
+            r,
+            Rect::from_min_max(Pos2::new(100.0, 50.0), Pos2::new(300.0, 150.0))
+        );
+    }
+
+    #[test]
+    fn spacer_adds_its_size() {
+        let without =
+            decode(&json!({ "type": "col", "gap": 0, "children": [text("a"), text("b")] }));
+        let with = decode(
+            &json!({ "type": "col", "gap": 0, "children": [text("a"), { "type": "spacer", "size": 40 }, text("b")] }),
+        );
+        let (t0, _) = draw(&without, &[]);
+        let (t1, _) = draw(&with, &[]);
+        let d = at(&t1, "b").top() - at(&t0, "b").top();
+        assert!((d - 40.0).abs() < 1.0, "{d}");
+        // In a sized col, a spacer without a size of its own takes `size` points.
+        let sized = decode(&json!({ "type": "col", "gap": 0, "sizes": [{ "len": 20 }],
+            "children": [text("a"), { "type": "spacer", "size": 50 }, text("b")] }));
+        let (t2, _) = draw(&sized, &[]);
+        let explicit = decode(
+            &json!({ "type": "col", "gap": 0, "sizes": [{ "len": 20 }, { "len": 50 }, { "fill": 1 }],
+            "children": [text("a"), { "type": "spacer" }, text("b")] }),
+        );
+        let (t3, _) = draw(&explicit, &[]);
+        assert!(
+            (at(&t2, "b").top() - at(&t3, "b").top()).abs() < 0.5,
+            "{t2:?} {t3:?}"
+        );
+    }
+}
+
+mod overflow {
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+    use serde_json::{Value as Json, json};
+    use vett_view::KeyHelp;
+
+    use super::super::render::{Cx, FormBuffers, MORE, widget};
+    use super::super::shell::{Body, Command, Frame};
+    use super::super::widget::GuiWidget;
+
+    /// A headless window `width` points wide drawing one tree, frame by frame.
+    struct Headless {
+        ctx: egui::Context,
+        frame: Frame,
+        forms: FormBuffers,
+        out: Vec<Command>,
+        size: Vec2,
+    }
+
+    /// `(text, where, rows, cut with an ellipsis)` of every text drawn.
+    type Drawn = Vec<(String, Rect, usize, bool)>;
+
+    impl Headless {
+        fn new(tree: &Json, keys: Vec<KeyHelp>, width: f32) -> Self {
+            let w: GuiWidget = serde_json::from_value(tree.clone()).unwrap();
+            Headless {
+                ctx: egui::Context::default(),
+                frame: Frame {
+                    body: Body::Tree(w),
+                    keys,
+                    ..Frame::default()
+                },
+                forms: FormBuffers::default(),
+                out: Vec::new(),
+                size: Vec2::new(width, 400.0),
+            }
+        }
+
+        fn step(&mut self, events: Vec<Event>) -> Drawn {
+            fn walk(s: &Shape, out: &mut Drawn) {
+                match s {
+                    Shape::Text(t) => out.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect(),
+                        t.galley.rows.len(),
+                        t.galley.elided,
+                    )),
+                    Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..RawInput::default()
+            };
+            let (frame, forms, out) = (&self.frame, &mut self.forms, &mut self.out);
+            let mut o = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Body::Tree(t) = &frame.body {
+                        let mut cx = Cx {
+                            frame,
+                            forms,
+                            out,
+                            now: jiff::Timestamp::UNIX_EPOCH,
+                        };
+                        widget(ui, t, &mut cx);
+                    }
+                });
+            });
+            o.textures_delta.clear();
+            let mut d = Vec::new();
+            for c in &o.shapes {
+                walk(&c.shape, &mut d);
+            }
+            d
+        }
+
+        /// Clicks the text `t` (drawn in `d`), then draws two settling frames.
+        fn click(&mut self, d: &Drawn, t: &str) -> Drawn {
+            let p = find(d, t).1.center();
+            let press = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.step(vec![Event::PointerMoved(p), press(true)]);
+            self.step(vec![press(false)]);
+            self.step(Vec::new())
+        }
+    }
+
+    fn find<'a>(d: &'a Drawn, t: &str) -> &'a (String, Rect, usize, bool) {
+        d.iter().find(|(s, ..)| s == t).unwrap_or_else(|| {
+            panic!(
+                "`{t}` not drawn: {:?}",
+                d.iter().map(|x| &x.0).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn drawn(d: &Drawn, t: &str) -> bool {
+        d.iter().any(|(s, ..)| s == t)
+    }
+
+    fn toolbar() -> Json {
+        let b = |l: &str| json!({ "type": "button", "label": l, "effect": { "notify": l } });
+        json!({ "type": "row", "children": [
+            { "type": "link", "text": "o/demo#1", "url": "https://x" },
+            b("Review"), b("Task"), b("Merge"), b("Draft"), b("Milestone"), b("Labels"), b("New issue"),
+        ] })
+    }
+
+    #[test]
+    fn a_wide_toolbar_shows_every_button_and_no_menu() {
+        let mut h = Headless::new(&toolbar(), Vec::new(), 1200.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        for l in ["o/demo#1", "Review", "New issue"] {
+            assert!(drawn(&d, l), "{l}");
+        }
+        assert!(!drawn(&d, MORE));
+    }
+
+    #[test]
+    fn a_narrow_toolbar_collapses_into_a_menu_whose_items_run_their_effects() {
+        let mut h = Headless::new(&toolbar(), Vec::new(), 260.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        assert!(drawn(&d, "Review"), "the first buttons stay");
+        assert!(!drawn(&d, "New issue"), "the last ones move");
+        let more = find(&d, MORE).1;
+        assert!(more.right() <= 260.0, "nothing overflows: {more:?}");
+        for (t, r, ..) in &d {
+            assert!(r.right() <= 260.0 + 0.5, "`{t}` overflows at {r:?}");
+        }
+        // The menu lists the rest; clicking one runs its effect.
+        let d = h.click(&d, MORE);
+        assert!(drawn(&d, "New issue"), "in the menu");
+        assert_eq!(h.out, []);
+        h.click(&d, "New issue");
+        assert_eq!(h.out, [Command::Button(json!({ "notify": "New issue" }))]);
+    }
+
+    fn key(k: &str, short: Option<&str>, help: &str) -> KeyHelp {
+        KeyHelp {
+            key: k.into(),
+            help: help.into(),
+            short: short.map(str::to_owned),
+            from_view: true,
+        }
+    }
+
+    fn keys() -> Vec<KeyHelp> {
+        let mut v = vec![
+            key("n", Some("new"), "new task in the selected project"),
+            key("t", None, "terminal in the project"),
+            key(
+                "L",
+                Some("labels"),
+                "add or remove labels on every selected pull request, then refresh the list so that the change shows; this help is far too long for two rows of the key list",
+            ),
+        ];
+        for c in 'a'..='m' {
+            v.push(key(&c.to_string(), Some("act"), "some action"));
+        }
+        v
+    }
+
+    #[test]
+    fn hints_show_short_names_and_collapse_into_the_full_key_list() {
+        let mut h = Headless::new(&json!({ "type": "hints" }), keys(), 1600.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        assert!(
+            drawn(&d, "new") && drawn(&d, "terminal"),
+            "short, else the first word"
+        );
+        assert!(!drawn(&d, "new task in the selected project"));
+        assert!(!drawn(&d, MORE));
+
+        let mut h = Headless::new(&json!({ "type": "hints" }), keys(), 220.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        assert!(drawn(&d, MORE));
+        for (t, r, ..) in &d {
+            assert!(r.right() <= 220.5, "`{t}` overflows at {r:?}");
+        }
+        let d = h.click(&d, MORE);
+        // The menu lists every key with its full help, in at most two rows.
+        assert!(drawn(&d, "new task in the selected project"));
+        let long = d
+            .iter()
+            .find(|(s, ..)| s.starts_with("add or remove labels"))
+            .expect("the long help");
+        assert_eq!(long.2, 2, "two rows");
+        assert!(long.3, "cut with `…`: {}", long.0);
+        // A short help is neither wrapped nor cut.
+        let short = find(&d, "some action");
+        assert_eq!((short.2, short.3), (1, false));
+    }
+}
+
+const PAGED_VIEW: &str = r#"{
+  init = function() return { page = 1, keep = "yes" } end,
+  render = function(model, state)
+    return { type = "tabs", selected = state.page, select = { state_key = "page" }, pages = {
+      { title = "One", child = { type = "text", text = "page one " .. state.keep } },
+      { title = "Two", child = { type = "form", id = "two", fields = { { key = "x", label = "X", kind = "text", value = "seed" } }, submit = { label = "s", action = "a" } } },
+    } }
+  end,
+}"#;
+
+#[tokio::test]
+async fn selecting_a_page_sets_the_state_key() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "items", "items", PAGED_VIEW);
+    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+    s.connected(catalogue(1, &[("items", 0)]), Vec::new()).await;
+    s.server(ServerMsg::Snapshot(snap("items", 1, &[("a", "p")])))
+        .await;
+    let f = s.frame().await;
+    assert!(f.forms.is_empty(), "the hidden page's form is not declared");
+    s.command(Command::SelectPage {
+        state_key: "page".into(),
+        index: 2,
+    })
+    .await;
+    let v = s.view("items").unwrap();
+    assert_eq!(v.state()["page"], json!(2));
+    assert_eq!(
+        v.state()["keep"],
+        json!("yes"),
+        "the rest of the state stays"
+    );
+    let f = s.frame().await;
+    assert_eq!(
+        f.forms["two"]["x"],
+        json!("seed"),
+        "the shown page's form is declared"
+    );
+}

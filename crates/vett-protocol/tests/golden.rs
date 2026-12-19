@@ -213,6 +213,7 @@ fn snapshot_with_every_value_kind() {
             message: "gh down".into(),
             kind: Some(ErrKind::External),
         }),
+        extras: serde_json::Value::Null,
     };
     golden(
         &ServerMsg::Snapshot(snap),

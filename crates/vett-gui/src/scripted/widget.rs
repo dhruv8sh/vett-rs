@@ -172,6 +172,33 @@ pub struct Submit {
     pub args: Option<Json>,
 }
 
+/// One page of a `tabs` widget.
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub title: String,
+    pub child: Node,
+    pub badge: Option<String>,
+    pub tone: Option<Tone>,
+}
+
+/// What clicking a `tabs` title does: sets `state[state_key]` to the page's 1-based index,
+/// through the view's `run_effects` (as a button's `{ state = ... }` would).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct TabSelect {
+    pub state_key: String,
+}
+
+/// Which side a `sidebar`'s panel is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
 /// Every widget a `gui.luau` view can return.
 #[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -275,6 +302,64 @@ pub enum GuiWidget {
         text: String,
         url: String,
     },
+    /// Children left to right, top to bottom, in `columns` equal-width cells.
+    Grid {
+        #[serde(deserialize_with = "list")]
+        children: Vec<Node>,
+        #[serde(deserialize_with = "de_count")]
+        columns: usize,
+        /// Points.
+        gap: Option<f32>,
+        /// Points; default each row's natural height.
+        row_height: Option<f32>,
+    },
+    /// Page titles and the selected page; the view's state says which page shows.
+    Tabs {
+        #[serde(deserialize_with = "list")]
+        pages: Vec<Page>,
+        /// 1-based.
+        #[serde(deserialize_with = "de_count")]
+        selected: usize,
+        /// Makes the titles clickable.
+        select: Option<TabSelect>,
+    },
+    /// A scrollable region. `offset` (rows) is the TUI's; the GUI scrolls by itself.
+    Scroll {
+        child: Node,
+        offset: Option<f32>,
+        /// Points.
+        max_height: Option<f32>,
+    },
+    /// A stat or summary tile.
+    Card {
+        title: String,
+        /// The big text.
+        value: Option<String>,
+        subtitle: Option<String>,
+        tone: Option<Tone>,
+        child: Option<Node>,
+    },
+    /// A fixed-width side panel beside a flexible main area.
+    Sidebar {
+        side: Node,
+        main: Node,
+        /// Points; default 200.
+        width: Option<f32>,
+        position: Option<Side>,
+    },
+    /// `top` in a panel centred over `child`.
+    Overlay {
+        child: Node,
+        top: Node,
+        /// Percent of the area; default 60 wide, 50 high.
+        width: Option<f32>,
+        height: Option<f32>,
+        title: Option<String>,
+    },
+    /// Empty space; in a sized `col` or `row` without a size for it, `size` points.
+    Spacer {
+        size: Option<f32>,
+    },
 }
 
 /// A list that also accepts an empty table, which may cross from Luau as `{}`.
@@ -316,6 +401,16 @@ where
     #[serde(bound = "T: Deserialize<'de>")]
     struct W<T>(#[serde(deserialize_with = "list")] Vec<T>);
     Ok(Option::<W<T>>::deserialize(d)?.map(|w| w.0))
+}
+
+/// A required [`de_index`]: a whole number from 1.
+fn de_count<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    de_index(d)?.ok_or_else(|| serde::de::Error::custom("expected a whole number from 1"))
+}
+
+/// The page a 1-based `selected` shows (the last when past the end).
+pub fn selected_page(pages: &[Page], selected: usize) -> Option<&Page> {
+    pages.get(selected.max(1) - 1).or_else(|| pages.last())
 }
 
 /// Luau numbers cross as floats; an index accepts any whole number `>= 1`.
@@ -376,18 +471,51 @@ impl GuiWidget {
         out
     }
 
-    fn walk<'a>(&'a self, f: &mut impl FnMut(&'a GuiWidget)) {
+    /// Calls `f` on every widget drawn, depth first.
+    pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a GuiWidget)) {
         f(self);
         match self {
-            GuiWidget::Col { children, .. } | GuiWidget::Row { children, .. } => {
+            GuiWidget::Col { children, .. }
+            | GuiWidget::Row { children, .. }
+            | GuiWidget::Grid { children, .. } => {
                 for c in children {
                     c.0.walk(f);
                 }
             }
-            GuiWidget::Block { child, .. } => child.0.walk(f),
+            GuiWidget::Block { child, .. }
+            | GuiWidget::Scroll { child, .. }
+            | GuiWidget::Card {
+                child: Some(child), ..
+            } => child.0.walk(f),
             GuiWidget::Split { a, b, .. } => {
                 a.0.walk(f);
                 b.0.walk(f);
+            }
+            // Only the shown page: a hidden page's forms are not on screen.
+            GuiWidget::Tabs {
+                pages, selected, ..
+            } => {
+                if let Some(p) = selected_page(pages, *selected) {
+                    p.child.0.walk(f);
+                }
+            }
+            GuiWidget::Sidebar {
+                side,
+                main,
+                position,
+                ..
+            } => {
+                if position.unwrap_or_default() == Side::Left {
+                    side.0.walk(f);
+                    main.0.walk(f);
+                } else {
+                    main.0.walk(f);
+                    side.0.walk(f);
+                }
+            }
+            GuiWidget::Overlay { child, top, .. } => {
+                child.0.walk(f);
+                top.0.walk(f);
             }
             _ => {}
         }
@@ -452,6 +580,20 @@ mod tests {
             json!({ "type": "empty", "text": "nothing" }),
             json!({ "type": "button", "label": "Open", "effect": { "open_tab": "prs" } }),
             json!({ "type": "link", "text": "docs", "url": "https://x" }),
+            json!({ "type": "grid", "columns": 3.0, "gap": 8, "row_height": 90, "children": [{ "type": "spacer" }] }),
+            json!({ "type": "grid", "columns": 2, "children": {} }),
+            json!({ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [
+                { "title": "A", "child": { "type": "hints" } },
+                { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "hints" } },
+            ] }),
+            json!({ "type": "tabs", "selected": 1, "pages": {} }),
+            json!({ "type": "scroll", "offset": 2, "max_height": 200, "child": { "type": "markdown", "text": "x" } }),
+            json!({ "type": "card", "title": "Open", "value": "3", "subtitle": "of 4", "tone": "info", "child": { "type": "progress", "value": 0.5 } }),
+            json!({ "type": "card", "title": "x" }),
+            json!({ "type": "sidebar", "width": 120, "position": "right", "side": { "type": "hints" }, "main": { "type": "table" } }),
+            json!({ "type": "overlay", "width": 50, "height": 40, "title": "Sure?", "child": { "type": "table" }, "top": { "type": "hints" } }),
+            json!({ "type": "spacer", "size": 12 }),
+            json!({ "type": "spacer" }),
         ];
         for c in &cases {
             de(c).unwrap_or_else(|e| panic!("{c}: {e}"));
@@ -496,6 +638,75 @@ mod tests {
     }
 
     #[test]
+    fn layout_errors_say_which() {
+        let cases = [
+            (
+                json!({ "type": "grid", "columns": 0, "children": [] }),
+                "whole number",
+            ),
+            (
+                json!({ "type": "grid", "columns": 1.5, "children": [] }),
+                "whole number",
+            ),
+            (
+                json!({ "type": "grid", "children": [] }),
+                "missing field `columns`",
+            ),
+            (
+                json!({ "type": "grid", "columns": 2, "children": { "a": 1 } }),
+                "table with keys",
+            ),
+            (
+                json!({ "type": "tabs", "selected": 0, "pages": [] }),
+                "whole number",
+            ),
+            (
+                json!({ "type": "tabs", "selected": 1, "pages": [{ "title": "a", "child": { "type": "hints" }, "icon": "x" }] }),
+                "unknown field `icon`",
+            ),
+            (
+                json!({ "type": "tabs", "selected": 1, "pages": [], "select": { "key": "p" } }),
+                "unknown field `key`",
+            ),
+            (
+                json!({ "type": "sidebar", "position": "top", "side": { "type": "hints" }, "main": { "type": "hints" } }),
+                "unknown variant `top`",
+            ),
+            (
+                json!({ "type": "overlay", "child": { "type": "hints" } }),
+                "missing field `top`",
+            ),
+            (
+                json!({ "type": "card", "title": "t", "colour": "red" }),
+                "unknown field `colour`",
+            ),
+            (
+                json!({ "type": "spacer", "width": 1 }),
+                "unknown field `width`",
+            ),
+            (json!({ "type": "scroll" }), "missing field `child`"),
+        ];
+        for (c, want) in &cases {
+            let e = de(c).unwrap_err();
+            assert!(e.contains(want), "{c}: {e}");
+        }
+    }
+
+    #[test]
+    fn forms_inside_layout_containers_are_found() {
+        let form = |id: &str| json!({ "type": "form", "id": id, "fields": [], "submit": { "label": "s", "action": "a" } });
+        let w = de(&json!({ "type": "overlay",
+            "child": { "type": "grid", "columns": 2, "children": [form("grid"), { "type": "card", "title": "c", "child": form("card") }] },
+            "top": { "type": "tabs", "selected": 2, "pages": [
+                { "title": "hidden", "child": form("hidden") },
+                { "title": "shown", "child": { "type": "sidebar", "side": form("side"), "main": { "type": "scroll", "child": form("main") } } },
+            ] } }))
+        .unwrap();
+        let ids: Vec<&str> = w.forms().iter().map(|f| f.0).collect();
+        assert_eq!(ids, ["grid", "card", "side", "main"]);
+    }
+
+    #[test]
     fn the_path_of_a_nested_error_is_reported_by_vett_view() {
         // vett-view locates the deepest failing widget; our enum keeps that working.
         let tree = json!({ "type": "col", "children": [{ "type": "text", "txt": "x" }] });
@@ -517,13 +728,27 @@ mod tests {
     fn luau_types_compile() {
         let decl = luau_decl();
         let src = format!(
-            "{decl}\nlocal w: GuiWidget = {{ type = \"text\", text = \"x\" }}\nlocal t: GuiTreeNode = {{ text = \"a\" }}\nreturn w, t"
+            "{decl}\nlocal w: GuiWidget = {{ type = \"text\", text = \"x\" }}\nlocal t: GuiTreeNode = {{ text = \"a\" }}\nlocal p: GuiWidget = {{ type = \"tabs\", selected = 1, select = {{ state_key = \"page\" }}, pages = {{ {{ title = \"a\", child = {{ type = \"spacer\" }} }} }} }}\nreturn w, t, p"
         );
         let lua = mlua::Lua::new();
         lua.load(&src)
             .into_function()
             .unwrap_or_else(|e| panic!("{e}\n{src}"));
-        for name in ["\"button\"", "\"link\"", "\"hints\"", "\"form\"", "muted"] {
+        for name in [
+            "\"button\"",
+            "\"link\"",
+            "\"hints\"",
+            "\"form\"",
+            "muted",
+            "\"grid\"",
+            "\"tabs\"",
+            "\"scroll\"",
+            "\"card\"",
+            "\"sidebar\"",
+            "\"overlay\"",
+            "\"spacer\"",
+            "state_key",
+        ] {
             assert!(decl.contains(name), "{name} missing from {decl}");
         }
     }

@@ -66,8 +66,8 @@ function M.detail(r): any
     return ui.block(
         string.format("Build %s (%s)", ui.s(r.short_id), state),
         ui.col({
+            ui.block("command", ui.scroll(ui.text(ui.s(r.command), nil, { wrap = true })), nil),
             ui.kv({
-                { "command", ui.s(r.command) },
                 { "project", ui.s(r.project) },
                 { "task", ui.s(r.task) },
                 { "state", st, M.state_tone(state) },
@@ -82,7 +82,7 @@ function M.detail(r): any
                 { "note", ui.s(r.note), if state == "failed" then "danger" else "muted" },
             }),
             ui.text(hint, "muted"),
-        }, { ui.fill(), ui.len(1) })
+        }, { ui.len(5), ui.fill(), ui.len(1) })
     )
 end
 
@@ -117,13 +117,15 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
-            help = "inspect the build and its actions",
+            short = "inspect",
+            help = "show or hide the build's details and actions",
             run = function(_m, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         c = {
+            short = "cancel",
             help = "cancel the build (asks first)",
             run = ui.on_row("build", function(_m, state, r)
                 if not M.active(r) then
@@ -132,8 +134,9 @@ function M.keys(_surface: string): any
                 return ui.open(state, "cancel", {})
             end),
         },
-        R = ui.action_key("run the build again (asks first)", "rerun"),
+        R = ui.action_key("run the build again (asks first)", "rerun", nil, "rerun"),
         f = {
+            short = "fetch",
             help = "fetch files from a remote build",
             run = ui.on_row("build", function(_m, state, r)
                 if M.is_local(r) then
@@ -145,7 +148,8 @@ function M.keys(_surface: string): any
             end),
         },
         t = {
-            help = "terminal in the build's directory (local builds)",
+            short = "terminal",
+            help = "open a terminal in the build's directory (local builds)",
             run = ui.on_row("build", function(_m, _s, r)
                 if not M.is_local(r) or ui.empty(r.cwd) then
                     return { notify = "build " .. ui.s(r.short_id) .. " did not run here" }
@@ -154,7 +158,8 @@ function M.keys(_surface: string): any
             end),
         },
         y = {
-            help = "copy the command",
+            short = "copy",
+            help = "copy the build's command",
             run = ui.on_row("build", function(_m, _s, r)
                 return { copy = ui.s(r.command) }
             end),

@@ -32,6 +32,8 @@ pub struct ViewModel<'a> {
     pub shown: usize,
     pub rule_counts: &'a BTreeMap<String, u64>,
     pub error: Option<&'a ModelError>,
+    /// The model's `summary` data (`null` without one).
+    pub extras: &'a serde_json::Value,
     pub query: &'a str,
     pub query_problems: &'a [Problem],
     /// The focused projects (empty: all).
@@ -66,6 +68,7 @@ impl ViewModel<'_> {
             "shown": self.shown,
             "rule_counts": self.rule_counts,
             "error": self.error,
+            "extras": self.extras,
             "query": self.query,
             "query_problems": self.query_problems.iter().map(|p| json!({
                 "message": p.message, "start": p.span.start + 1, "end": p.span.end,

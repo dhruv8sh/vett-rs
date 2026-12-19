@@ -146,36 +146,41 @@ end
 
 function M.requests_keys(_surface: string): any
     return {
-        enter = { help = "inspect PR status", run = inspect },
-        v = { help = "inspect PR status (conflicts, CI checks, reviews)", run = inspect },
+        enter = { short = "inspect", help = "show or hide the PR's status", run = inspect },
+        v = { short = "inspect", help = "show or hide the PR's status: conflicts, CI checks and reviews", run = inspect },
         esc = ui.esc_key(),
         s = {
+            short = "review",
             help = "start reviews of the selected (or highlighted) requests",
             run = ui.on_row("request", function(_model, state, _r)
                 return ui.open(state, "start", { force_over_cap = false })
             end),
         },
-        o = { help = "open the PR in the browser", run = open_url("request") },
+        o = { short = "open", help = "open the PR in the browser", run = open_url("request") },
         m = {
+            short = "milestone",
             help = "set the PR's milestone",
             run = ui.on_row("request", function(_model, state, r)
                 return ui.open(state, "milestone", { milestone = ui.s(r.milestone) })
             end),
         },
         L = {
-            help = "add / remove the PR's labels",
+            short = "labels",
+            help = "add or remove the PR's labels",
             run = ui.on_row("request", function(_model, state, _r)
                 return ui.open(state, "labels", {})
             end),
         },
         J = {
-            help = "the review runs",
+            short = "runs",
+            help = "go to the review runs",
             run = function()
                 return { open_tab = "review_runs" }
             end,
         },
         y = {
-            help = "copy the PR's branch",
+            short = "copy branch",
+            help = "copy the PR's branch name",
             run = ui.on_row("request", function(_model, _state, r)
                 return { copy = ui.s(r.branch) }
             end),
@@ -258,8 +263,9 @@ function M.runs_render(model, state, _surface: string): any
     })
 end
 
-local function run_action(help: string, action: string, states: { string }?): any
+local function run_action(help: string, action: string, states: { string }?, short: string?): any
     return {
+        short = short,
         help = help,
         run = ui.on_row("run", function(model, _state, r)
             if states and #model.selected == 0 then
@@ -279,6 +285,7 @@ end
 function M.runs_keys(_surface: string): any
     return {
         enter = {
+            short = "edit",
             help = "edit the draft of a drafted run, or inspect a run",
             run = ui.on_row("run", function(_model, state, r)
                 if ui.s(r.state) == "drafted" and state.mode ~= "draft" then
@@ -292,13 +299,14 @@ function M.runs_keys(_surface: string): any
             end),
         },
         esc = ui.esc_key(),
-        P = run_action("post the selected (or highlighted) drafted runs (asks first)", "post", { "drafted" }),
-        c = run_action("cancel the highlighted run", "cancel", { "queued", "running" }),
-        D = run_action("delete the run from the list", "delete", { "drafted", "posted", "failed", "cancelled" }),
-        x = run_action("delete the run from the list", "delete", { "drafted", "posted", "failed", "cancelled" }),
-        R = run_action("retry the failed or cancelled run (asks first)", "retry", { "failed", "cancelled" }),
+        P = run_action("post the selected (or highlighted) drafted runs (asks first)", "post", { "drafted" }, "post"),
+        c = run_action("cancel the highlighted run", "cancel", { "queued", "running" }, "cancel"),
+        D = run_action("delete the run from the list", "delete", { "drafted", "posted", "failed", "cancelled" }, "delete"),
+        x = run_action("delete the run from the list", "delete", { "drafted", "posted", "failed", "cancelled" }, "delete"),
+        R = run_action("retry the failed or cancelled run (asks first)", "retry", { "failed", "cancelled" }, "retry"),
         d = {
-            help = "draft editor: discard the draft and delete the run",
+            short = "discard",
+            help = "in the draft editor: discard the draft and delete the run",
             run = ui.on_row("run", function(_model, state, r)
                 local out: any = { action = "delete", rows = { r.id } }
                 out.state = ui.close(state).state
@@ -306,7 +314,8 @@ function M.runs_keys(_surface: string): any
             end),
         },
         v = {
-            help = "draft editor: next verdict",
+            short = "verdict",
+            help = "in the draft editor: switch to the next verdict",
             run = ui.on_row("run", function(_model, state, r)
                 if state.mode ~= "draft" then
                     return { notify = "enter opens the draft first" }
@@ -316,9 +325,10 @@ function M.runs_keys(_surface: string): any
                 return { form = { id = "draft", values = { verdict = next } } }
             end),
         },
-        o = { help = "open the PR in the browser", run = open_url("run") },
+        o = { short = "open", help = "open the PR in the browser", run = open_url("run") },
         K = {
-            help = "the review requests",
+            short = "requests",
+            help = "go to the review requests",
             run = function()
                 return { open_tab = "reviews" }
             end,

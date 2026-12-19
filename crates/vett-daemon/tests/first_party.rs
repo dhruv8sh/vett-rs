@@ -536,6 +536,15 @@ async fn worktrees_graph_boards_dashboard_and_settings() {
         "active tasks, active builds, drafted reviews"
     );
     assert_eq!(tag(p), Some("Drafts to post"));
+    assert_eq!(text(p, "health"), "busy");
+    // The summary: totals over the projects, the queue, recent events.
+    let x = &s.extras;
+    assert_eq!(x["totals"]["projects"], 1, "{x:#}");
+    assert_eq!(x["totals"]["builds"], 1, "{x:#}");
+    assert_eq!(x["builds"].as_array().map(Vec::len), Some(1), "{x:#}");
+    assert_eq!(x["reviews"].as_array().map(Vec::len), Some(1), "{x:#}");
+    assert!(x["events"].as_array().is_some_and(|e| !e.is_empty()), "{x:#}");
+    assert_eq!(s.error, None);
 
     let s = w.snap("settings").await;
     let editor = row(&s, "global:apps.editor");
@@ -956,6 +965,20 @@ fn cases(w: &World) -> Vec<Case> {
             &[&project],
             json!({}),
             &["project.remove"],
+        ),
+        case(
+            "dashboard",
+            "add",
+            &[],
+            json!({"path": "/somewhere/else"}),
+            &["project.register"],
+        ),
+        case(
+            "dashboard",
+            "sync",
+            &[&project],
+            json!({}),
+            &["task.sync_prs"],
         ),
     ];
     v.sort_by_key(|c| (c.tab, c.action));

@@ -29,7 +29,7 @@ local function toolbar(model): any
             table.insert(buttons, { type = "button", label = "Editor", effect = { launch = { kind = "editor", path = wt } } })
         end
     end
-    return ui.row(buttons)
+    return ui.toolbar(buttons)
 end
 
 return {

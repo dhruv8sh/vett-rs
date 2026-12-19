@@ -75,20 +75,29 @@ function M.milestone_detail(r): any
     local progress = (ui.v(r.progress) or 0) / 100
     local due = day(r.due)
     local tag = r.tag
+    local overdue = tag ~= nil and tag.rule == "overdue"
+    local cards = ui.grid({
+        ui.card("open", { value = tostring(open), tone = if open > 0 then "info" else nil }),
+        ui.card("closed", { value = tostring(closed), tone = "success" }),
+        ui.card("overdue", { value = if overdue then "yes" else "no", subtitle = if due == "" then "no due date" else due, tone = if overdue then "danger" else nil }),
+        ui.card("progress", {
+            value = string.format("%d%%", ui.v(r.progress) or 0),
+            child = { type = "progress", value = math.clamp(progress, 0, 1), label = "" },
+        }),
+    }, 4, { gap = 1 })
     local children: { any } = {
+        cards,
         ui.kv({
             { "repo", ui.s(r.repo) },
             { "project", ui.s(r.project) },
             { "title", ui.s(r.title) },
             { "state", ui.s(r.state), state_tone(ui.s(r.state)) },
-            { "due", if due == "" then "no due date" else due, if tag and tag.rule == "overdue" then "danger" else nil },
-            { "items", string.format("%d open · %d closed", open, closed) },
+            { "due", if due == "" then "no due date" else due, if overdue then "danger" else nil },
             { "p0/p1", ui.s(r.high), if (ui.v(r.high) or 0) > 0 then "warning" else nil },
             { "url", ui.s(r.url) },
         }),
-        { type = "progress", value = math.clamp(progress, 0, 1), label = string.format("%d%%", ui.v(r.progress) or 0) },
     }
-    local sizes = { ui.fill(), ui.len(1) }
+    local sizes = { ui.len(5), ui.fill() }
     if not ui.empty(r.description) then
         table.insert(children, ui.block("description", ui.md(ui.s(r.description))))
         table.insert(sizes, ui.len(6))
@@ -167,6 +176,7 @@ end
 function M.milestone_keys(): any
     return {
         enter = {
+            short = "items",
             help = "list the milestone's items",
             run = ui.on_row("milestone", function(_model, _state, r)
                 return {
@@ -176,25 +186,29 @@ function M.milestone_keys(): any
             end),
         },
         i = {
-            help = "show / hide the milestone's details",
+            short = "details",
+            help = "show or hide the milestone's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         o = {
+            short = "open",
             help = "open the milestone in the browser",
             run = ui.on_row("milestone", function(_model, _state, r)
                 return { open_url = ui.s(r.url) }
             end),
         },
         V = {
-            help = "project views (boards)",
+            short = "boards",
+            help = "open the project views (boards)",
             run = function()
                 return { open_tab = "boards" }
             end,
         },
         n = {
+            short = "new",
             help = "new milestone: the next version, or a typed title",
             run = function(model, state)
                 local r = model.focused
@@ -202,7 +216,8 @@ function M.milestone_keys(): any
             end,
         },
         e = {
-            help = "edit the title, due date and description",
+            short = "edit",
+            help = "edit the milestone's title, due date and description",
             run = ui.on_row("milestone", function(_model, state, r)
                 return ui.open(state, "edit", {
                     title = ui.s(r.title),
@@ -213,6 +228,7 @@ function M.milestone_keys(): any
             end),
         },
         R = {
+            short = "roll",
             help = "roll the open items into another milestone",
             run = ui.on_row("milestone", function(model, state, r)
                 if (ui.v(r.open) or 0) == 0 then
@@ -225,6 +241,7 @@ function M.milestone_keys(): any
             end),
         },
         x = {
+            short = "close",
             help = "close the milestone (rolling or leaving its open items)",
             run = ui.on_row("milestone", function(_model, state, r)
                 if ui.s(r.state) == "closed" then
@@ -234,6 +251,7 @@ function M.milestone_keys(): any
             end),
         },
         O = {
+            short = "reopen",
             help = "reopen the milestone",
             run = ui.on_row("milestone", function(_model, _state, r)
                 if ui.s(r.state) == "open" then
@@ -243,7 +261,8 @@ function M.milestone_keys(): any
             end),
         },
         I = {
-            help = "new issue in the milestone (the agent drafts it)",
+            short = "issue",
+            help = "create a new issue in the milestone (the agent drafts it)",
             run = ui.on_row("milestone", function(_model, state, _r)
                 return ui.open(state, "issue", {})
             end),
@@ -343,50 +362,58 @@ end
 function M.item_keys(): any
     return {
         enter = {
-            help = "inspect the item",
+            short = "inspect",
+            help = "show or hide the item's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         o = {
+            short = "open",
             help = "open the item in the browser",
             run = ui.on_row("item", function(_model, _state, r)
                 return { open_url = ui.s(r.url) }
             end),
         },
         l = {
+            short = "task",
             help = "start a task for the issue",
             run = item_form("task", function(r)
                 return { name = string.format("issue %s %s", ui.s(r.number), ui.s(r.title)), base = "auto", priority = "normal" }
             end, true),
         },
         m = {
-            help = "set the milestone (asks first)",
+            short = "milestone",
+            help = "set the item's milestone (asks first)",
             run = item_form("milestone", function(r)
                 return { milestone = ui.s(r.milestone) }
             end),
         },
         L = {
-            help = "add / remove labels",
+            short = "labels",
+            help = "add or remove the item's labels",
             run = item_form("labels", function(_r)
                 return {}
             end),
         },
         P = {
-            help = "set the sub-issue parent",
+            short = "parent",
+            help = "set the item's sub-issue parent",
             run = item_form("parent", function(r)
                 return { parent = ui.s(r.parent) }
             end, true),
         },
         B = {
-            help = "add / remove blockers",
+            short = "blockers",
+            help = "add or remove the item's blockers",
             run = item_form("blocker", function(_r)
                 return { blocked = true }
             end, true),
         },
         M = {
-            help = "back to the milestones",
+            short = "back",
+            help = "go back to the milestones",
             run = function()
                 return { open_tab = "milestones" }
             end,
@@ -407,7 +434,7 @@ function M.milestone_toolbar(model): any
             table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
         end
     end
-    return ui.row(b)
+    return ui.toolbar(b)
 end
 
 function M.item_toolbar(model): any
@@ -421,7 +448,7 @@ function M.item_toolbar(model): any
             table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
         end
     end
-    return ui.row(b)
+    return ui.toolbar(b)
 end
 
 return M

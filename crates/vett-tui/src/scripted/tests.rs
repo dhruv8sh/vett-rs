@@ -204,6 +204,7 @@ const ITEMS_VIEW: &str = r#"{
     u = { help = "open", run = function() return { open_url = "https://example.com" } end },
     n = { help = "notify", run = function() return { notify = "hello" } end },
     x = { help = "explode", run = function() error("boom") end },
+    L = { short = "longest", help = "a help text long enough that the help overlay must wrap it onto a second line and then still cut the rest of it with an ellipsis at the end", run = function() return {} end },
   },
 }"#;
 
@@ -517,6 +518,8 @@ fn every_luau_type_compiles() {
         format!("type T = {}", widget::FormFieldSpec::luau_type()),
         format!("type T = {}", widget::Submit::luau_type()),
         format!("type T = {}", widget::FieldKind::luau_type()),
+        format!("type T = {}", widget::Side::luau_type()),
+        format!("type T = {}", widget::TabSelect::luau_type()),
     ];
     for d in &decls {
         lua.load(d.as_str())
@@ -526,11 +529,19 @@ fn every_luau_type_compiles() {
     let decl = TuiWidget::luau_decl();
     for t in [
         "col", "row", "block", "split", "table", "list", "text", "spans", "markdown", "badge",
-        "kv", "progress", "tree", "form", "hints", "empty",
+        "kv", "progress", "tree", "form", "hints", "empty", "grid", "tabs", "scroll", "card",
+        "sidebar", "overlay", "spacer",
     ] {
         assert!(decl.contains(&format!("type: \"{t}\"")), "{t} in {decl}");
     }
     assert!(decl.contains("children: { TuiWidget }"), "{decl}");
+    // A layout tree type-checks against the declaration.
+    let src = format!(
+        "{decl}\nlocal w: TuiWidget = {{ type = \"tabs\", selected = 1, pages = {{ {{ title = \"a\", child = {{ type = \"spacer\" }} }} }} }}\nreturn w"
+    );
+    lua.load(&src)
+        .into_function()
+        .unwrap_or_else(|e| panic!("{src}\n{e}"));
     assert_eq!(Node::luau_type(), "TuiWidget");
 }
 
@@ -541,6 +552,354 @@ fn trees_find_their_forms_and_tables() {
     );
     assert!(w.has_table());
     assert_eq!(w.forms().len(), 1);
+}
+
+#[test]
+fn layout_widgets_decode() {
+    assert!(matches!(
+        ok(r#"{ type = "grid", columns = 3, gap = 1, row_height = 4, children = { { type = "spacer" } } }"#),
+        TuiWidget::Grid { columns: 3, gap: Some(1), row_height: Some(4), children } if children.len() == 1
+    ));
+    assert!(matches!(
+        ok(r#"{ type = "grid", columns = 2, children = {} }"#),
+        TuiWidget::Grid { children, .. } if children.is_empty()
+    ));
+    let w = ok(
+        r#"{ type = "tabs", selected = 2, select = { state_key = "page" }, pages = {
+            { title = "A", child = { type = "text", text = "a" } },
+            { title = "B", badge = "3", tone = "danger", child = { type = "text", text = "b" } } } }"#,
+    );
+    let TuiWidget::Tabs {
+        pages,
+        selected: 2,
+        select: Some(sel),
+    } = w
+    else {
+        panic!()
+    };
+    assert_eq!(sel.state_key, "page");
+    assert_eq!(pages[1].tone, Some(Tone::Danger));
+    assert!(matches!(
+        ok(r#"{ type = "tabs", selected = 1, pages = {} }"#),
+        TuiWidget::Tabs { pages, .. } if pages.is_empty()
+    ));
+    assert!(matches!(
+        ok(
+            r#"{ type = "scroll", offset = 3, max_height = 10, child = { type = "markdown", text = "x" } }"#
+        ),
+        TuiWidget::Scroll {
+            offset: Some(3),
+            max_height: Some(10),
+            ..
+        }
+    ));
+    assert!(matches!(
+        ok(
+            r#"{ type = "card", title = "Open", value = "3", subtitle = "of 4", tone = "info", child = { type = "progress", value = 0.5 } }"#
+        ),
+        TuiWidget::Card {
+            value: Some(_),
+            subtitle: Some(_),
+            tone: Some(Tone::Info),
+            child: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        ok(r#"{ type = "card", title = "x" }"#),
+        TuiWidget::Card {
+            value: None,
+            child: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        ok(
+            r#"{ type = "sidebar", width = 10, position = "right", side = { type = "hints" }, main = { type = "table" } }"#
+        ),
+        TuiWidget::Sidebar {
+            width: Some(10),
+            position: Some(widget::Side::Right),
+            ..
+        }
+    ));
+    assert!(matches!(
+        ok(
+            r#"{ type = "overlay", width = 50, height = 40, title = "Sure?", child = { type = "table" }, top = { type = "text", text = "y/n" } }"#
+        ),
+        TuiWidget::Overlay {
+            width: Some(50),
+            title: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        ok(r#"{ type = "spacer" }"#),
+        TuiWidget::Spacer { size: None }
+    );
+    assert_eq!(
+        ok(r#"{ type = "spacer", size = 2 }"#),
+        TuiWidget::Spacer { size: Some(2) }
+    );
+}
+
+#[test]
+fn layout_widget_errors_name_what_is_wrong() {
+    let e = err(r#"{ type = "grid", columns = 0, children = {} }"#);
+    assert!(e.contains("whole number from 1"), "{e}");
+    let e = err(r#"{ type = "grid", columns = 1.5, children = {} }"#);
+    assert!(e.contains("whole number from 1"), "{e}");
+    let e = err(r#"{ type = "grid", children = {} }"#);
+    assert!(e.contains("missing field `columns`"), "{e}");
+    let e = err(r#"{ type = "tabs", selected = 0, pages = {} }"#);
+    assert!(e.contains("whole number from 1"), "{e}");
+    let e = err(
+        r#"{ type = "tabs", selected = 1, pages = { { title = "a", child = { type = "hints" }, icon = "x" } } }"#,
+    );
+    assert!(e.contains("unknown field `icon`"), "{e}");
+    let e = err(r#"{ type = "tabs", selected = 1, pages = {}, select = { key = "p" } }"#);
+    assert!(e.contains("unknown field `key`"), "{e}");
+    let e = err(r#"{ type = "tabs", selected = 1, pages = { x = 1 } }"#);
+    assert!(e.contains("expected a list"), "{e}");
+    let e = err(
+        r#"{ type = "sidebar", position = "top", side = { type = "hints" }, main = { type = "hints" } }"#,
+    );
+    assert!(e.contains("unknown variant `top`"), "{e}");
+    let e = err(r#"{ type = "overlay", child = { type = "hints" } }"#);
+    assert!(e.contains("missing field `top`"), "{e}");
+    let e = err(r#"{ type = "card", title = "t", colour = "red" }"#);
+    assert!(e.contains("unknown field `colour`"), "{e}");
+    let e = err(r#"{ type = "spacer", width = 1 }"#);
+    assert!(e.contains("unknown field `width`"), "{e}");
+    let e = err(r#"{ type = "scroll" }"#);
+    assert!(e.contains("missing field `child`"), "{e}");
+}
+
+const FORM: &str =
+    r#"{ type = "form", id = "%s", fields = {}, submit = { label = "s", action = "a" } }"#;
+
+fn form_src(id: &str) -> String {
+    FORM.replace("%s", id)
+}
+
+#[test]
+fn forms_inside_layout_containers_are_found() {
+    let src = format!(
+        r#"{{ type = "overlay", title = "t",
+            child = {{ type = "grid", columns = 2, children = {{ {g}, {{ type = "card", title = "c", child = {c} }} }} }},
+            top = {{ type = "tabs", selected = 2, pages = {{
+                {{ title = "hidden", child = {hidden} }},
+                {{ title = "shown", child = {{ type = "sidebar", side = {side}, main = {{ type = "scroll", child = {main} }} }} }} }} }} }}"#,
+        g = form_src("grid"),
+        c = form_src("card"),
+        hidden = form_src("hidden"),
+        side = form_src("side"),
+        main = form_src("main"),
+    );
+    let w = ok(&src);
+    let ids: Vec<&str> = w
+        .forms()
+        .iter()
+        .map(|f| match f {
+            TuiWidget::Form { id, .. } => id.as_str(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(ids, ["grid", "card", "side", "main"]);
+    let right = ok(&format!(
+        r#"{{ type = "sidebar", position = "right", side = {}, main = {} }}"#,
+        form_src("side"),
+        form_src("main")
+    ));
+    assert_eq!(right.forms().len(), 2);
+    assert!(matches!(right.forms()[0], TuiWidget::Form { id, .. } if id == "main"));
+}
+
+async fn draw_src(src: &str, w: u16, h: u16) -> Buffer {
+    let v = instance(snap("t", 1, vec![])).await;
+    draw_tree(&ok(src), &v, &FormUi::default(), w, h).0
+}
+
+#[tokio::test]
+async fn grid_places_cells_left_to_right_then_down() {
+    let buf = draw_src(
+        r#"{ type = "grid", columns = 2, gap = 0, children = {
+            { type = "text", text = "A" }, { type = "text", text = "B" }, { type = "text", text = "C" } } }"#,
+        20,
+        4,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "A"), Some((0, 0)));
+    assert_eq!(find_text(&buf, "B"), Some((10, 0)));
+    assert_eq!(find_text(&buf, "C"), Some((0, 2)));
+    let buf = draw_src(
+        r#"{ type = "grid", columns = 2, gap = 0, row_height = 1, children = {
+            { type = "text", text = "A" }, { type = "text", text = "B" }, { type = "text", text = "C" } } }"#,
+        20,
+        4,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "C"), Some((0, 1)));
+}
+
+#[tokio::test]
+async fn tabs_show_titles_and_only_the_selected_page() {
+    let buf = draw_src(
+        r#"{ type = "tabs", selected = 2, pages = {
+            { title = "Overview", child = { type = "text", text = "first page" } },
+            { title = "Checks", badge = "2", tone = "danger", child = { type = "text", text = "second page" } } } }"#,
+        40,
+        4,
+    )
+    .await;
+    let s = screen(&buf);
+    assert!(s.contains(" Overview ") && s.contains(" Checks "), "{s}");
+    assert!(s.contains(" 2 "), "{s}");
+    assert!(
+        s.contains("second page") && !s.contains("first page"),
+        "{s}"
+    );
+    let (x, y) = find_text(&buf, "Checks").unwrap();
+    assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
+    let (x, y) = find_text(&buf, "Overview").unwrap();
+    assert!(!buf[(x, y)].modifier.contains(Modifier::REVERSED));
+    // Past the end shows the last page.
+    let buf = draw_src(
+        r#"{ type = "tabs", selected = 9, pages = { { title = "A", child = { type = "text", text = "a!" } }, { title = "B", child = { type = "text", text = "b!" } } } }"#,
+        20,
+        3,
+    )
+    .await;
+    assert!(screen(&buf).contains("b!"));
+}
+
+#[tokio::test]
+async fn scroll_clips_at_the_offset_with_a_scrollbar() {
+    let text: Vec<String> = (1..=20).map(|i| format!("line{i:02}")).collect();
+    let src = format!(
+        r#"{{ type = "scroll", offset = 5, child = {{ type = "text", text = "{}" }} }}"#,
+        text.join("\\n")
+    );
+    let buf = draw_src(&src, 12, 4).await;
+    let s = screen(&buf);
+    assert!(line_text(&buf, 0).starts_with("line06"), "{s}");
+    assert!(line_text(&buf, 3).starts_with("line09"), "{s}");
+    assert!(!s.contains("line05") && !s.contains("line10"), "{s}");
+    // The scrollbar is the last column.
+    let bar: String = (0..4).map(|y| buf[(11, y)].symbol().to_owned()).collect();
+    assert!(bar.trim() != "", "scrollbar in {s:?}");
+    // An offset past the end stops at the last screenful; short content has no bar.
+    let src = src.replace("offset = 5", "offset = 99");
+    let buf = draw_src(&src, 12, 4).await;
+    assert!(line_text(&buf, 3).starts_with("line20"), "{}", screen(&buf));
+    let buf = draw_src(
+        r#"{ type = "scroll", child = { type = "text", text = "short" } }"#,
+        12,
+        4,
+    )
+    .await;
+    assert_eq!(buf[(11, 0)].symbol(), " ");
+    // max_height caps the area.
+    let src = src.replace("offset = 99", "max_height = 2");
+    let buf = draw_src(&src, 12, 4).await;
+    assert!(screen(&buf).contains("line02") && !screen(&buf).contains("line03"));
+}
+
+#[tokio::test]
+async fn card_shows_title_value_and_subtitle_in_its_tone() {
+    let buf = draw_src(
+        r#"{ type = "card", title = "Open", value = "12", subtitle = "of 20", tone = "danger" }"#,
+        16,
+        5,
+    )
+    .await;
+    let s = screen(&buf);
+    assert!(
+        s.contains(" Open ") && s.contains("12") && s.contains("of 20"),
+        "{s}"
+    );
+    assert!(line_text(&buf, 0).starts_with('┌'), "{s}");
+    let (x, y) = find_text(&buf, "12").unwrap();
+    assert_eq!((x, y), (1, 1));
+    assert_eq!(buf[(x, y)].fg, Color::Red);
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+    let buf = draw_src(
+        r#"{ type = "card", title = "P", child = { type = "text", text = "inside" } }"#,
+        16,
+        4,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "inside"), Some((1, 1)));
+}
+
+#[tokio::test]
+async fn sidebar_has_a_fixed_width_on_either_side() {
+    let buf = draw_src(
+        r#"{ type = "sidebar", width = 6, side = { type = "text", text = "SIDE" }, main = { type = "text", text = "MAIN" } }"#,
+        30,
+        2,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "SIDE"), Some((0, 0)));
+    assert_eq!(find_text(&buf, "MAIN"), Some((6, 0)));
+    let buf = draw_src(
+        r#"{ type = "sidebar", width = 6, position = "right", side = { type = "text", text = "SIDE" }, main = { type = "text", text = "MAIN" } }"#,
+        30,
+        2,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "MAIN"), Some((0, 0)));
+    assert_eq!(find_text(&buf, "SIDE"), Some((24, 0)));
+    let buf = draw_src(
+        r#"{ type = "sidebar", side = { type = "text", text = "S" }, main = { type = "text", text = "M" } }"#,
+        40,
+        1,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "M"), Some((render::SIDEBAR_WIDTH, 0)));
+}
+
+#[tokio::test]
+async fn overlay_is_centred_over_its_base() {
+    let base: Vec<String> = (0..10).map(|_| "x".repeat(40)).collect();
+    let src = format!(
+        r#"{{ type = "overlay", width = 50, height = 50, title = "Sure?", child = {{ type = "text", text = "{}" }}, top = {{ type = "text", text = "TOP" }} }}"#,
+        base.join("\\n")
+    );
+    let buf = draw_src(&src, 40, 10).await;
+    let s = screen(&buf);
+    // 20x5 at (10, 2): the border's corner, the title, the child inside.
+    assert_eq!(buf[(10, 2)].symbol(), "┌", "{s}");
+    assert_eq!(buf[(29, 6)].symbol(), "┘", "{s}");
+    assert!(line_text(&buf, 2).contains("Sure?"), "{s}");
+    assert_eq!(find_text(&buf, "TOP"), Some((11, 3)));
+    // The base shows around it and is cleared under it.
+    assert_eq!(buf[(0, 0)].symbol(), "x");
+    assert_eq!(buf[(15, 4)].symbol(), " ");
+    assert_eq!(
+        render::centred(Rect::new(0, 0, 40, 10), 50, 50),
+        Rect::new(10, 2, 20, 5)
+    );
+}
+
+#[tokio::test]
+async fn spacer_takes_its_size_in_a_col() {
+    let buf = draw_src(
+        r#"{ type = "col", children = { { type = "text", text = "top" }, { type = "spacer", size = 2 }, { type = "text", text = "bottom" } }, sizes = { { len = 1 } } }"#,
+        20,
+        6,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "top"), Some((0, 0)));
+    // The spacer is 2 rows; the rest fills.
+    assert_eq!(find_text(&buf, "bottom"), Some((0, 3)));
+    let buf = draw_src(
+        r#"{ type = "row", children = { { type = "spacer", size = 4 }, { type = "text", text = "R" } } }"#,
+        20,
+        1,
+    )
+    .await;
+    assert_eq!(find_text(&buf, "R"), Some((4, 0)));
 }
 
 // ------------------------------------------------------------------ rendering
@@ -807,6 +1166,7 @@ async fn hints_show_view_and_builtin_keys() {
     assert!(line.contains("/ filter"), "{line}");
     assert_eq!(buf[(0, 0)].fg, Color::Cyan);
     let l = render::hints(&[KeyHelp {
+        short: None,
         key: "d".into(),
         help: "delete".into(),
         from_view: true,
@@ -1722,4 +2082,230 @@ async fn help_lists_view_and_shell_keys() {
     assert!(s.contains("this help"), "{s}");
     h.app.key(key('x')).await;
     assert_eq!(h.app.mode(), &Mode::Normal);
+}
+
+// ------------------------------------------------------------------ actions never overflow
+
+fn kh(key: &str, help: &str) -> KeyHelp {
+    KeyHelp {
+        key: key.into(),
+        help: help.into(),
+        short: None,
+        from_view: true,
+    }
+}
+
+fn many_keys() -> Vec<KeyHelp> {
+    vec![
+        kh("n", "new task in the project"),
+        kh("t", "terminal in the project"),
+        kh("c", "open the project in the editor"),
+        kh("D", "remove the project from vett"),
+        kh("ü", "über wide help"),
+        kh("x", "close"),
+        kh("y", "copy the url"),
+        kh("o", "open in the browser"),
+    ]
+}
+
+#[test]
+fn hints_shorten_then_collapse_into_a_more_marker() {
+    let keys = many_keys();
+    // Wide enough: unchanged.
+    assert_eq!(render::hints_fit(&keys, 500), render::hints(&keys));
+    // Shortened to the first word of each help.
+    let l = render::hints_fit(&keys, 70).to_string();
+    assert!(l.starts_with("n new  t terminal  c open  D remove"), "{l}");
+    assert!(!l.contains('…') && l.chars().count() <= 70, "{l}");
+    for w in [1_u16, 5, 8, 9, 12, 20, 33, 40] {
+        let line = render::hints_fit(&keys, w);
+        let text = line.to_string();
+        assert!(line.width() <= usize::from(w), "{w}: `{text}`");
+        if w >= 8 {
+            assert!(text.ends_with(render::MORE), "{w}: `{text}`");
+        }
+        // Whole hints only: every shown help is a first word, never a cut one.
+        let body = text.trim_end_matches(render::MORE).trim_end();
+        for part in body.split("  ").filter(|p| !p.is_empty() && *p != "…") {
+            assert!(
+                [
+                    "n new",
+                    "t terminal",
+                    "c open",
+                    "D remove",
+                    "ü über",
+                    "x close",
+                    "y copy",
+                    "o open"
+                ]
+                .contains(&part),
+                "{w}: cut hint `{part}` in `{text}`"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_hints_line_never_overflows_a_narrow_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut keys = String::new();
+    for k in many_keys() {
+        let _ = write!(
+            keys,
+            r#"["{}"] = {{ help = "{}", run = function() return {{}} end }}, "#,
+            k.key, k.help
+        );
+    }
+    package(
+        dir.path(),
+        "items",
+        &[(
+            "items.tui",
+            &format!(
+                r#"{{ render = function() return {{ type = "col", sizes = {{ {{ fill = 1 }}, {{ len = 1 }} }}, children = {{ {{ type = "table" }}, {{ type = "hints" }} }} }} end, keys = {{ {keys} }} }}"#
+            ),
+        )],
+    );
+    let host = ViewHost::builder(Surface::Tui)
+        .user_dir(dir.path())
+        .build()
+        .await;
+    let mut v: TabView<TuiWidget> = host.open(info("items", 0)).await;
+    v.apply_snapshot(snap("items", 1, vec![]));
+    let tree = v.render().await.unwrap();
+    let mut t = Terminal::new(TestBackend::new(30, 4)).unwrap();
+    let model = v.model();
+    let keys = v.key_help();
+    let values = BTreeMap::new();
+    let ui = FormUi::default();
+    t.draw(|f| {
+        let cx = Ctx {
+            model: &model,
+            keys: &keys,
+            values: &values,
+            ui: &ui,
+            root: &tree,
+            now: now(),
+        };
+        // Drawn into a 20-wide area of the 30-wide screen: nothing may land past it.
+        let area = Rect::new(0, 0, 20, 4);
+        render::render(&tree, area, f.buffer_mut(), &cx, &mut Drawn::default());
+    })
+    .unwrap();
+    let buf = t.backend().buffer().clone();
+    let last = line_text(&buf, 3);
+    assert!(last.trim_end().ends_with("… ? more"), "`{last}`");
+    for x in 20..30 {
+        assert_eq!(buf[(x, 3)].symbol(), " ", "drawn past the area: `{last}`");
+    }
+    let (x, y) = find_text(&buf, "?").unwrap();
+    assert_eq!(buf[(x, y)].fg, Color::Cyan, "the `?` is a key");
+}
+
+#[tokio::test]
+async fn rows_of_badges_clip_with_an_ellipsis() {
+    let src = r#"{ type = "row", children = {
+        { type = "badge", text = "alpha" }, { type = "badge", text = "beta" },
+        { type = "text", text = "日本語テキスト" }, { type = "badge", text = "gamma" } } }"#;
+    for w in [4_u16, 9, 14, 17, 22, 30] {
+        let buf = draw_src(src, w, 1).await;
+        let line = line_text(&buf, 0);
+        let s: String = (0..w).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
+        assert!(line.contains('…'), "{w}: `{line}`");
+        // Whole badges, or a cut ending in `…`; never half a wide character.
+        assert!(!s.contains('\u{FFFD}'), "{w}: `{s}`");
+        for part in ["alpha", "beta"] {
+            let p = &part[..2];
+            if line.contains(p) {
+                assert!(line.contains(part) || line.contains('…'), "{w}: `{line}`");
+            }
+        }
+    }
+    let buf = draw_src(src, 60, 1).await;
+    let line = line_text(&buf, 0);
+    assert!(line.starts_with(" alpha   beta "), "`{line}`");
+    assert!(line.contains(" gamma "), "`{line}`");
+    assert!(!line.contains('…'), "`{line}`");
+    let cut = render::ellipsize(&ratatui::text::Line::from("日本語"), 4);
+    assert_eq!(cut.to_string(), "日…");
+}
+
+#[test]
+fn wrap2_keeps_two_lines_and_ends_a_cut_with_an_ellipsis() {
+    assert_eq!(render::wrap2("short help", 20), ["short help"]);
+    assert_eq!(
+        render::wrap2("one two three four", 9),
+        ["one two", "three…"]
+    );
+    assert_eq!(render::wrap2("one two three", 9), ["one two", "three"]);
+    let long = "word ".repeat(40);
+    let l = render::wrap2(&long, 20);
+    assert_eq!(l.len(), 2);
+    assert!(l[1].ends_with('…'), "{l:?}");
+    assert!(
+        l.iter()
+            .all(|x| ratatui::text::Line::from(x.as_str()).width() <= 20),
+        "{l:?}"
+    );
+    // A word wider than a line breaks inside it.
+    let l = render::wrap2("abcdefghijklmnopqrstuvwxyz", 10);
+    assert_eq!(l, ["abcdefghij", "klmnopqrs…"]);
+    assert_eq!(render::wrap2("", 10), Vec::<String>::new());
+}
+
+#[test]
+fn the_bar_shows_short_names_falling_back_to_the_first_word() {
+    let keys = [
+        KeyHelp {
+            key: "n".into(),
+            help: "new task in the selected project".into(),
+            short: Some("new".into()),
+            from_view: true,
+        },
+        kh("t", "terminal in the project"),
+        KeyHelp {
+            key: "j".into(),
+            help: "down".into(),
+            short: Some(vett_view::Builtin::Down.short().into()),
+            from_view: false,
+        },
+    ];
+    assert_eq!(
+        render::hints(&keys).to_string(),
+        "n new  t terminal  j down"
+    );
+}
+
+#[tokio::test]
+async fn built_in_keys_have_short_names() {
+    let v = instance(snap("items", 1, vec![])).await;
+    let help = v.key_help();
+    let space = help.iter().find(|k| k.key == "space").unwrap();
+    assert_eq!(space.short.as_deref(), Some("select"));
+    assert_eq!(space.help, "toggle selection");
+    let (buf, _) = draw_tree(&TuiWidget::Hints {}, &v, &FormUi::default(), 300, 1);
+    let line = line_text(&buf, 0);
+    assert!(
+        line.contains("space select") && line.contains("ctrl+a all"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn the_bar_shows_short_names_and_the_overlay_the_full_help() {
+    let mut h = fx().await;
+    h.app.key(key('2')).await;
+    let (buf, _) = app_screen(&h.app, 300, 40);
+    let s = screen(&buf);
+    assert!(s.contains("L longest"), "{s}");
+    assert!(!s.contains("a help text long enough"), "{s}");
+    h.app.key(key('?')).await;
+    let (buf, _) = app_screen(&h.app, 60, 60);
+    let s = screen(&buf);
+    let at = s.find("a help text long").unwrap_or_else(|| panic!("{s}"));
+    let lines: Vec<&str> = s[at..].lines().take(3).collect();
+    // Two lines for the key, the second cut with `…`; the next line is another key.
+    assert!(lines[1].contains("second lin…│"), "{lines:?}");
+    assert!(!lines[2].contains("ellipsis at the end"), "{lines:?}");
+    assert!(!s.contains("at the end"), "{s}");
 }

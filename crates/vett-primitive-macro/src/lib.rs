@@ -537,7 +537,10 @@ fn apply_case(ident: &str, case: Case) -> String {
 }
 
 /// The serde attributes that change the shape of the data.
-#[allow(clippy::struct_excessive_bools, reason = "mirrors serde's independent flags")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "mirrors serde's independent flags"
+)]
 #[derive(Default)]
 struct SerdeAttrs {
     rename: Option<String>,

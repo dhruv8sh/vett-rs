@@ -285,7 +285,12 @@ async fn every_key(
     let mut out = BTreeMap::new();
     for k in keys {
         let mut v = open(tab, package, snap).await;
-        let e = press(&mut v, &k).await;
+        // A key may pass to the shell (`Ok(None)`) in the view's current mode.
+        let e = v
+            .key(&k)
+            .await
+            .unwrap_or_else(|e| panic!("{tab} `{k}`: {e}"))
+            .unwrap_or_default();
         // Whatever the key opened still renders.
         screen(&v).await;
         out.insert(k, e);
@@ -331,6 +336,13 @@ fn gui_fields(t: &str) -> Option<&'static [&'static str]> {
         "markdown" | "empty" => &["text"],
         "button" => &["label", "effect"],
         "link" => &["text", "url"],
+        "grid" => &["children", "columns", "gap", "row_height"],
+        "tabs" => &["pages", "selected", "select"],
+        "scroll" => &["child", "offset", "max_height"],
+        "card" => &["title", "value", "subtitle", "tone", "child"],
+        "sidebar" => &["side", "main", "width", "position"],
+        "overlay" => &["child", "top", "width", "height", "title"],
+        "spacer" => &["size"],
         _ => return None,
     })
 }
@@ -365,7 +377,30 @@ fn check_gui(w: &Json, path: &str) {
                 check_gui(c, &format!("{path}.{t}[{i}]"));
             }
         }
-        "block" => check_gui(&o["child"], &format!("{path}.block")),
+        "block" | "scroll" => check_gui(&o["child"], &format!("{path}.{t}")),
+        "grid" => {
+            for (i, c) in o["children"].as_array().into_iter().flatten().enumerate() {
+                check_gui(c, &format!("{path}.grid[{i}]"));
+            }
+        }
+        "tabs" => {
+            for (i, p) in o["pages"].as_array().into_iter().flatten().enumerate() {
+                check_gui(&p["child"], &format!("{path}.tabs[{i}]"));
+            }
+        }
+        "card" => {
+            if let Some(c) = o.get("child") {
+                check_gui(c, &format!("{path}.card"));
+            }
+        }
+        "sidebar" => {
+            check_gui(&o["side"], &format!("{path}.side"));
+            check_gui(&o["main"], &format!("{path}.main"));
+        }
+        "overlay" => {
+            check_gui(&o["child"], &format!("{path}.child"));
+            check_gui(&o["top"], &format!("{path}.top"));
+        }
         "split" => {
             check_gui(&o["a"], &format!("{path}.a"));
             check_gui(&o["b"], &format!("{path}.b"));
@@ -947,22 +982,39 @@ async fn prs_view() {
             "Conflict 1",
         ],
     );
+    // Pages switch only while the detail is open; otherwise digits pass to the shell.
+    assert_eq!(v.key("2").await.unwrap(), None);
     press(&mut v, "v").await;
     let (_, s) = screen(&v).await;
     has(
         &s,
         &[
             "PR o/vett#1",
+            "Overview",
+            "Checks",
+            "Labels",
             "vett/b1 → main",
-            "changes_requested",
-            "2 unresolved",
-            "conflicting",
         ],
     );
+    assert!(!s.contains("conflicting"), "checks are on page 2:\n{s}");
+    press(&mut v, "2").await;
+    assert_eq!(state(&v, "page"), 2);
+    let (_, s) = screen(&v).await;
+    has(&s, &["changes_requested", "2 unresolved", "conflicting"]);
+    assert!(!s.contains("vett/b1 → main"), "{s}");
+    press(&mut v, "]").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["labels", "bug", "v1.0"]);
+    press(&mut v, "]").await;
+    assert_eq!(state(&v, "page"), 1, "wraps around");
+    press(&mut v, "[").await;
+    assert_eq!(state(&v, "page"), 3);
+    press(&mut v, "1").await;
+    assert_eq!(state(&v, "page"), 1);
 
     let keys = every_key("prs", "prs", &snap).await;
     for k in [
-        "enter", "v", "esc", "o", "y", "s", "l", "M", "d", "m", "L", "I",
+        "enter", "v", "esc", "o", "y", "s", "l", "M", "d", "m", "L", "I", "[", "]", "1", "2", "3",
     ] {
         assert!(keys.contains_key(k), "prs binds `{k}`");
     }
@@ -1099,8 +1151,16 @@ async fn builds_view() {
     let (_, s) = screen(&v).await;
     has(
         &s,
-        &["Build b01 (failed)", "failed (exit 101)", "/src/vett"],
+        &[
+            "Build b01 (failed)",
+            "failed (exit 101)",
+            "/src/vett",
+            " command ",
+        ],
     );
+    // The command is in a scroll region of its own.
+    let (tree, _) = screen(&v).await;
+    assert!(format!("{tree:?}").contains("Scroll"), "{tree:#?}");
 
     let keys = every_key("builds", "builds", &snap).await;
     for k in ["enter", "esc", "c", "R", "f", "t", "y"] {
@@ -1172,34 +1232,70 @@ async fn builds_gui() {
 // ---- dashboard
 
 fn dashboard_snapshot() -> ModelSnapshot {
-    let p = |id: &str, name: &str, tasks: i64, builds: i64, drafts: i64| {
+    let p = |id: &str, name: &str, tasks: i64, builds: i64, drafts: i64, health: &str| {
         Row::new(id)
             .cell("project", name)
             .cell("repo", format!("o/{name}"))
+            .cell(
+                "url",
+                Value::Link {
+                    label: format!("o/{name}"),
+                    uri: format!("https://github.com/o/{name}"),
+                },
+            )
             .cell("root", format!("/src/{name}"))
             .cell("branch", "main")
+            .cell("health", health)
             .cell("tasks", tasks)
+            .cell("planned", 1_i64)
+            .cell("in_progress", 1_i64)
+            .cell("in_review", 0_i64)
+            .cell("blocked", 1_i64)
             .cell("builds", builds)
             .cell("reviews_running", 1_i64)
             .cell("reviews_queued", 0_i64)
             .cell("drafts", drafts)
             .cell("cost_today", Value::Float(1.25))
             .cell("cost_week", Value::Float(9.5))
+            .cell("last_activity", ts("2026-12-19T11:00:00Z"))
     };
-    let mut busy = p("p1", "vett", 3, 1, 2);
-    busy.tag = Some(tag("drafts", "Drafts to post", WireTone::Info));
-    snapshot(
+    let mut busy = p("p1", "vett", 3, 1, 2, "attention");
+    busy.tag = Some(tag("attention", "Needs attention", WireTone::Danger));
+    let mut s = snapshot(
         "dashboard",
         cols(&[
-            ("project", "repo / project"),
-            ("repo", "repo"),
+            ("project", "project"),
+            ("health", "state"),
             ("tasks", "tasks"),
             ("builds", "builds"),
             ("drafts", "drafts"),
         ]),
-        vec![busy, p("p2", "site", 0, 0, 0)],
-        &[("drafts", 1), ("busy", 2)],
-    )
+        vec![busy, p("p2", "site", 0, 0, 0, "idle")],
+        &[("attention", 1), ("drafts", 1), ("busy", 0)],
+    );
+    s.extras = json!({
+        "totals": {
+            "projects": 2, "tasks": 3, "planned": 2, "in_progress": 2, "in_review": 0,
+            "blocked": 2, "builds": 1, "reviews_running": 2, "reviews_queued": 0,
+            "drafts": 2, "cost_today": 2.5, "cost_week": 19.0
+        },
+        "cost": {
+            "today": 2.5, "week": 19.0, "cap": 50.0, "spent": 19.0, "level": "ok",
+            "daily": [
+                {"day": "2026-12-18", "cost": 4.0},
+                {"day": "2026-12-19", "cost": 2.5}
+            ]
+        },
+        "builds": [{"id": "b1", "project": "vett", "state": "running", "command": "cargo test", "since": "2026-12-19T11:50:00Z"}],
+        "reviews": [{"id": "r1", "project": "vett", "number": 12, "title": "Fix login", "state": "drafted"}],
+        "events": [
+            {"at": "2026-12-19T11:58:00Z", "kind": "build.started", "project": "vett"},
+            {"at": "2026-12-19T11:00:00Z", "kind": "review.drafted", "project": "vett"}
+        ],
+        "github": {"remaining": 4200, "limit": 5000, "low": false, "graphql_remaining": 4900, "reset": "2026-12-19T13:00:00Z"},
+        "daemon": {"version": "0.4.1", "uptime_secs": 60}
+    });
+    s
 }
 
 #[tokio::test]
@@ -1207,17 +1303,38 @@ async fn dashboard_view() {
     let snap = dashboard_snapshot();
     let mut v = open("dashboard", "dashboard", &snap).await;
     let (_, s) = screen(&v).await;
+    // Cards over everything, the table, and the activity panel.
     has(
         &s,
         &[
-            "2 projects",
-            "tasks 3",
-            "drafts to post 2",
-            "today $2.50",
-            "o/vett",
+            "Projects",
+            "Tasks",
+            "2 doing · 0 review · 2 blocked",
+            "Cost today",
+            "$2.50",
+            "week $19.00 · cap $50.00",
+            "GitHub",
+            "4200",
+            "of 5000 requests left",
+            "vett",
             "site",
+            "attention",
+            "Activity",
+            "build.started",
         ],
     );
+    // `]` pages the side panel: queue, then cost.
+    press(&mut v, "]").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["build b1", "cargo test", "review #12", "Fix login"]);
+    press(&mut v, "]").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["12-18  $4.00", "12-19  $2.50"]);
+    press(&mut v, "[").await;
+    press(&mut v, "[").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["build.started"]);
+    // `enter` opens the project in a modal.
     press(&mut v, "enter").await;
     let (_, s) = screen(&v).await;
     has(
@@ -1225,13 +1342,21 @@ async fn dashboard_view() {
         &[
             "Project: vett",
             "/src/vett",
-            "all shown",
+            "3 active: 1 planned · 1 doing · 0 in review · 1 blocked",
             "$1.25 today · $9.50 this week",
+            "Recent",
+            "review.drafted",
         ],
     );
+    // While a modal is open the panel keys stay out of the way.
+    assert_eq!(press(&mut v, "esc").await, vec![]);
+    let (_, s) = screen(&v).await;
+    assert!(!s.contains("Project: vett"), "esc closed the detail:\n{s}");
 
     let keys = every_key("dashboard", "dashboard", &snap).await;
-    for k in ["enter", "esc", "n", "t", "c", "D"] {
+    for k in [
+        "enter", "esc", "n", "A", "D", "S", "t", "c", "o", "r", "[", "]",
+    ] {
         assert!(keys.contains_key(k), "dashboard binds `{k}`");
     }
     assert_eq!(
@@ -1250,6 +1375,15 @@ async fn dashboard_view() {
         action(&keys["D"]),
         ("remove".into(), vec!["p1".into()], Json::Null)
     );
+    assert_eq!(
+        action(&keys["S"]),
+        ("sync".into(), vec!["p1".into()], Json::Null)
+    );
+    assert_eq!(
+        keys["o"],
+        vec![Effect::OpenUrl("https://github.com/o/vett".into())]
+    );
+    assert_eq!(keys["r"], vec![Effect::Refresh]);
 }
 
 #[tokio::test]
@@ -1273,6 +1407,52 @@ async fn dashboard_wizards() {
             json!({ "name": "landing page", "issue": "4", "priority": "normal" })
         )
     );
+    // The result closes the form and refreshes.
+    let fx = v
+        .on_result(json!({"action": "task", "ok": true, "value": {}}))
+        .await
+        .unwrap();
+    assert!(fx.contains(&Effect::Refresh), "{fx:?}");
+    let (_, s) = screen(&v).await;
+    assert!(!s.contains("New task in site"), "{s}");
+
+    press(&mut v, "A").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["Add a project", "path to a git repository"]);
+    let e = submit(&mut v, "add_project", &json!({ "path": "/src/new" })).await;
+    let (name, _, args) = action(&[e]);
+    assert_eq!(
+        (name.as_str(), args),
+        ("add", json!({ "path": "/src/new" }))
+    );
+    let fx = v
+        .on_result(json!({"action": "add", "ok": false, "error": "not a git repository"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx,
+        vec![Effect::Notify("add failed: not a git repository".into())]
+    );
+}
+
+#[tokio::test]
+async fn dashboard_welcomes_without_projects() {
+    let mut empty = dashboard_snapshot();
+    empty.rows.clear();
+    empty.total = 0;
+    empty.extras = Json::Null;
+    let mut v = open("dashboard", "dashboard", &empty).await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["Welcome to vett", "No projects are registered yet"]);
+    press(&mut v, "A").await;
+    let (_, s) = screen(&v).await;
+    has(&s, &["Add a project", "path to a git repository"]);
+    // Keys that need a project say so instead of failing.
+    press(&mut v, "esc").await;
+    assert_eq!(
+        press(&mut v, "n").await,
+        vec![Effect::Notify("no project selected".into())]
+    );
 }
 
 #[tokio::test]
@@ -1281,7 +1461,7 @@ async fn dashboard_gui() {
         "dashboard",
         "dashboard",
         &dashboard_snapshot(),
-        &["enter", "n", "esc"],
+        &["enter", "n", "esc", "A", "]"],
     )
     .await;
 }
@@ -1690,6 +1870,11 @@ async fn milestones_view() {
             "2026-12-01",
             "The first release",
             "25%",
+            // The card grid: open, closed, overdue, progress.
+            " open ",
+            " closed ",
+            " overdue ",
+            " progress ",
         ],
     );
 
@@ -2170,4 +2355,47 @@ async fn boards_gui() {
         &["enter", "S", "m", "L", "l", "esc"],
     )
     .await;
+}
+
+// ---- key names
+
+/// Every first-party key (the dashboard's aside) has a one- or two-word `short` for the
+/// hint bar and a fuller `help` for the help screen.
+#[tokio::test]
+async fn every_key_has_a_short_name_and_a_help() {
+    let tabs = [
+        ("boards", "boards"),
+        ("builds", "builds"),
+        ("cargo", "cargo"),
+        ("graph", "graph"),
+        ("milestone_items", "milestones"),
+        ("milestones", "milestones"),
+        ("prs", "prs"),
+        ("review_runs", "reviews"),
+        ("reviews", "reviews"),
+        ("settings", "settings"),
+        ("tasks", "tasks"),
+        ("worktrees", "worktrees"),
+    ];
+    for (tab, package) in tabs {
+        let v = open(tab, package, &ModelSnapshot::empty(tab)).await;
+        for k in v.key_help() {
+            let short = k
+                .short
+                .as_deref()
+                .unwrap_or_else(|| panic!("{tab} `{}` has no short name", k.key));
+            let words = short.split_whitespace().count();
+            assert!(
+                (1..=2).contains(&words),
+                "{tab} `{}`: short `{short}`",
+                k.key
+            );
+            assert!(
+                k.help.split_whitespace().count() >= 2 || !k.from_view,
+                "{tab} `{}`: help `{}` is not a full description",
+                k.key,
+                k.help
+            );
+        }
+    }
 }

@@ -58,4 +58,28 @@ mod tests {
         let pkgs = super::first_party();
         assert_eq!(pkgs.len(), super::names().len());
     }
+
+    /// Packages cannot require each other, so each carries `ui.luau`; the copies must not
+    /// drift.
+    #[test]
+    fn every_ui_luau_is_identical() {
+        let copies: Vec<(String, &str)> = super::LUA
+            .dirs()
+            .filter_map(|d| {
+                let f = d.get_file(d.path().join("ui.luau"))?;
+                Some((
+                    d.path().to_string_lossy().into_owned(),
+                    f.contents_utf8().expect("UTF-8"),
+                ))
+            })
+            .collect();
+        assert!(copies.len() > 1, "packages carry ui.luau");
+        let (first, src) = &copies[0];
+        for (name, other) in &copies[1..] {
+            assert!(
+                other == src,
+                "lua/{name}/ui.luau differs from lua/{first}/ui.luau: copy one over the others"
+            );
+        }
+    }
 }

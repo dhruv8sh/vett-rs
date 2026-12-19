@@ -20,7 +20,7 @@ local function toolbar(model, state): any
         end
         table.insert(items, { type = "button", label = "Copy command", effect = { copy = ui.s(r.command) } })
     end
-    return ui.row(items)
+    return ui.toolbar(items)
 end
 
 return {

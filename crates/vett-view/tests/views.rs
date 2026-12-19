@@ -620,6 +620,10 @@ const FLOW: &str = r#"{
   keys = {
     n = { run = function() return { state = { mode = "new" } } end },
     j = { help = "down and note", run = function() return { notify = "j", pass = true } end },
+    ["1"] = { help = "page 1 (detail only)", run = function(model, state)
+      if state.mode == "new" then return { state = { mode = "page1" } } end
+      return { pass = true }
+    end },
   },
   on_result = function(model, state, result)
     if result.ok and result.action == "create" then return { state = { mode = "closed" }, refresh = true } end
@@ -635,8 +639,13 @@ async fn pass_runs_the_builtin_too_and_on_result_reacts() {
     let fx = v.key("j").await.unwrap().unwrap();
     assert_eq!(fx, vec![Effect::Notify("j".into())]);
     assert_ne!(v.cursor(), before, "pass = true also moved the cursor");
+    // Passing a key with no built-in and no effects leaves it to the frontend.
+    assert_eq!(v.key("1").await.unwrap(), None);
     v.key("n").await.unwrap();
     assert_eq!(text(&v.render().await.unwrap()), "new");
+    assert_eq!(v.key("1").await.unwrap(), Some(Vec::new()));
+    assert_eq!(text(&v.render().await.unwrap()), "page1");
+    v.key("n").await.unwrap();
     let fx = v
         .on_result(json!({"action": "create", "ok": true, "value": 1}))
         .await

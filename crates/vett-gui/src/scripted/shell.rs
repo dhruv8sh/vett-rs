@@ -51,6 +51,12 @@ pub enum Command {
     },
     /// A `button` was clicked: its effect table.
     Button(Json),
+    /// A `tabs` title with `select = { state_key }` was clicked: sets
+    /// `state[state_key] = index` (1-based) through the view's effects.
+    SelectPage {
+        state_key: String,
+        index: usize,
+    },
     /// Answer the open confirmation.
     Confirm(bool),
     DismissToast(u64),
@@ -517,6 +523,20 @@ impl Shell {
                     return;
                 };
                 match v.run_effects("button", &effect) {
+                    Ok(list) => self.run(list, None),
+                    Err(e) => self.toast(Level::Error, e.to_text()),
+                }
+            }
+            Command::SelectPage { state_key, index } => {
+                let Some(v) = self.active_view_mut() else {
+                    return;
+                };
+                let mut state = match v.state() {
+                    Json::Object(m) => m.clone(),
+                    _ => Map::new(),
+                };
+                state.insert(state_key, Json::from(index));
+                match v.run_effects("tabs", &serde_json::json!({ "state": state })) {
                     Ok(list) => self.run(list, None),
                     Err(e) => self.toast(Level::Error, e.to_text()),
                 }

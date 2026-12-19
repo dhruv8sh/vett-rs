@@ -216,14 +216,16 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
-            help = "inspect the task",
+            short = "inspect",
+            help = "show or hide the task's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         n = {
-            help = "new task",
+            short = "new",
+            help = "create a new task",
             run = function(model, state)
                 local r = model.focused
                 local project = (model.focus or {})[1] or (r and ui.s(r.project)) or ""
@@ -231,6 +233,7 @@ function M.keys(_surface: string): any
             end,
         },
         l = {
+            short = "launch",
             help = "launch claude for the task",
             run = ui.on_row("task", function(_model, state, r)
                 local values = if state.mode == "launch" then ui.values(state, "launch") else nil
@@ -242,13 +245,15 @@ function M.keys(_surface: string): any
             end),
         },
         L = {
-            help = "launch with options (prompt, mode, effort, files)",
+            short = "launch with",
+            help = "launch with options: prompt, mode, effort and files",
             run = ui.on_row("task", function(_model, state, r)
                 return ui.open(state, "launch", { prompt = r.prompt or "", mode = "plan", terminal = "default" })
             end),
         },
         t = {
-            help = "terminal in the worktree",
+            short = "terminal",
+            help = "open a terminal in the task's worktree",
             run = ui.on_row("task", function(_model, _state, r)
                 return needs_worktree(r, function(wt)
                     return { launch = { kind = "terminal", path = wt } }
@@ -256,7 +261,8 @@ function M.keys(_surface: string): any
             end),
         },
         c = {
-            help = "open the worktree in the editor",
+            short = "edit",
+            help = "open the task's worktree in the editor",
             run = ui.on_row("task", function(_model, _state, r)
                 return needs_worktree(r, function(wt)
                     return { launch = { kind = "editor", path = wt } }
@@ -264,26 +270,30 @@ function M.keys(_surface: string): any
             end),
         },
         x = {
+            short = "delete",
             help = "delete the task (asks first)",
             run = ui.on_row("task", function(_model, state, _r)
                 return ui.open(state, "delete", { remove_worktree = true, delete_branch = false, force = false })
             end),
         },
         A = {
+            short = "abandon",
             help = "abandon the task",
             run = ui.on_row("task", function(_model, _state, r)
                 return { action = "abandon", rows = { r.id } }
             end),
         },
-        ["+"] = ui.action_key("raise priority", "raise"),
-        ["-"] = ui.action_key("lower priority", "lower"),
+        ["+"] = ui.action_key("raise the task's priority", "raise", nil, "raise"),
+        ["-"] = ui.action_key("lower the task's priority", "lower", nil, "lower"),
         S = {
-            help = "set the status",
+            short = "status",
+            help = "set the task's status",
             run = ui.on_row("task", function(_model, state, r)
                 return ui.open(state, "status", { status = ui.s(r.status) })
             end),
         },
         p = {
+            short = "open PR",
             help = "open the task's pull request (the agent drafts it; asks first)",
             run = ui.on_row("task", function(_model, state, r)
                 if not ui.empty(r.pr) then
@@ -293,7 +303,8 @@ function M.keys(_surface: string): any
             end),
         },
         y = {
-            help = "copy the branch name",
+            short = "copy branch",
+            help = "copy the task's branch name",
             run = ui.on_row("task", function(_model, _state, r)
                 return { copy = ui.s(r.branch) }
             end),

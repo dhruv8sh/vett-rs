@@ -184,23 +184,26 @@ end
 
 function M.keys(): any
     return {
-        enter = { help = "open the issue in the browser", run = ui.on_row("issue", open) },
-        o = { help = "open the issue in the browser", run = ui.on_row("issue", open) },
+        enter = { short = "open", help = "open the issue in the browser", run = ui.on_row("issue", open) },
+        o = { short = "open", help = "open the issue in the browser", run = ui.on_row("issue", open) },
         i = {
-            help = "show / hide the issue's details",
+            short = "details",
+            help = "show or hide the issue's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         l = {
+            short = "task",
             help = "start a task for the issue",
             run = on_issue("task", function(r)
                 return { name = string.format("issue %s %s", ui.s(r.number), ui.s(r.title)), base = "auto", priority = "normal" }
             end),
         },
-        b = { help = "mark the issue as blocked by another (asks first)", run = on_issue("block", function() return {} end) },
+        b = { short = "block", help = "mark the issue as blocked by another (asks first)", run = on_issue("block", function() return {} end) },
         u = {
+            short = "unblock",
             help = "remove one of the issue's blockers (asks first)",
             run = ui.on_row("issue", function(_model, state, r)
                 if ui.empty(r.blocked_by) then
@@ -210,19 +213,22 @@ function M.keys(): any
             end),
         },
         m = {
-            help = "set the milestone (asks first)",
+            short = "milestone",
+            help = "set the issue's milestone (asks first)",
             run = on_issue("milestone", function(r)
                 return { milestone = ui.s(r.milestone) }
             end),
         },
-        L = { help = "add / remove labels (asks first)", run = on_issue("labels", function() return {} end) },
+        L = { short = "labels", help = "add or remove the issue's labels (asks first)", run = on_issue("labels", function() return {} end) },
         x = {
+            short = "export",
             help = "export the shown graph: .md, .mmd or .dot",
             run = function(_model, state)
                 return ui.open(state, "export", { format = "md" })
             end,
         },
         F = {
+            short = "clear",
             help = "clear the filter",
             run = function()
                 return { query = "" }
@@ -242,7 +248,7 @@ function M.toolbar(model): any
             table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
         end
     end
-    return ui.row(b)
+    return ui.toolbar(b)
 end
 
 return M

@@ -149,8 +149,28 @@ ones.
 | `form` | `id`, `fields` (`{key, label, kind: text/secret/select/check/multi, options?, value?, required?}`), `submit` (`{label, action, args?}`) | input; on submit the field values merge into the action's `args` |
 | `hints` | none | the key help of the view's `keys` and built-ins |
 | `empty` | `text` | |
+| `grid` | `children`, `columns` (whole number from 1), `gap?`, `row_height?` | children left to right, top to bottom, in equal-width cells (card dashboards) |
+| `tabs` | `pages` (`{title, child, badge?, tone?}`), `selected` (1-based), `select?` (`{state_key}`) | sub-pages; the view's state picks the page, the widget draws the titles and that page only (`walk`/`forms` see only it). GUI: with `select`, clicking a title sets `state[state_key] = index` through `run_effects`. TUI: the view binds keys (`ui.page_keys`); `select` is accepted and ignored |
+| `scroll` | `child`, `offset?` (TUI rows), `max_height?` | a scrollable region. TUI: the child clipped from `offset`, with a scrollbar. GUI: `egui::ScrollArea` (ignores `offset`) |
+| `card` | `title`, `value?` (big text), `subtitle?`, `tone?`, `child?` | a stat or summary tile, usually in a `grid` |
+| `sidebar` | `side`, `main`, `width?` (TUI cells, default 24; GUI points, default 200), `position?` (`"left"` default / `"right"`) | a fixed-width side panel beside a flexible main area |
+| `overlay` | `child` (the base), `top` (drawn centred over it), `width?`/`height?` (percent; default 60/50), `title?` | modal-style panels inside a tab (the shell's confirmation dialog is separate) |
+| `spacer` | `size?` | empty space; in a `col`/`row` with no size for it, `size` cells (TUI) or points (GUI) |
 | `button` (GUI) | `label`, `effect` (an effect table) | |
 | `link` (GUI) | `text`, `url` | |
+
+Rows never overflow. TUI: a `row` of short widgets (`badge`, one-line `text`, `spans`)
+with no `sizes` lays each out at its own width and ends in `…` where the rest does not
+fit, never cutting inside a character. GUI: a `row` whose children are all `button`s and
+`link`s is a toolbar: items are measured, and those that do not fit move into a trailing
+`⋯` menu whose items run the same effects (`ui.toolbar(buttons)` builds one).
+
+Keys have a `short` name (one or two words) and a full `help`. `hints` shows the short
+names (falling back to the first word of `help`; built-ins have short names too). When
+they do not fit, the TUI shows as many as fit, in order, then `… ? more` (`?` opens the
+help overlay); the GUI moves the rest into a `⋯` popup listing every key with its full
+help. The help overlay (TUI) and that list (GUI) wrap each help to at most two lines and
+cut the rest with `…`.
 
 Tones are `info`, `success`, `warning`, `danger`, `muted`. A form's typing state lives in
 Rust, per tab instance and form `id`; the view sees `state.forms[id]` (the current values).

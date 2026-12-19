@@ -36,17 +36,25 @@
 //! return {
 //!   init = function(tab_info) return { --[[ state ]] } end,         -- optional
 //!   render = function(model, state) return --[[ widget tree ]] end, -- required
-//!   keys = { ["d"] = { help = "delete",                             -- optional; any key name
+//!   keys = { ["d"] = { short = "delete", help = "delete the selected rows", -- optional
 //!     run = function(model, state) return { action = "delete" } end } },
 //! }
 //! ```
+//!
+//! Each key has two names: `short` (one or two words) for the hint bar, and `help` (a full
+//! description) for the help screen and the GUI's key list. Without `short`, the hint bar
+//! shows the first word of `help`. Built-in keys have short names too (`down`, `select`).
+//! Hint bars never overflow: what does not fit ends in `… ? more` (TUI; `?` lists every
+//! key) or moves into a `⋯` menu (GUI); a help longer than two lines there is cut with `…`.
 //!
 //! `model` holds the tab's filtered rows and list state (`rows`, `cursor`, `selected`,
 //! `focused`, `query`, `focus`, ...); the state is also at `model.state`. `render` returns a
 //! tree of the surface's widgets. A key handler returns a table of effects, any of:
 //! `state` (the new state), `action` (with optional `args`, `rows`, `dry_run`; rows default
 //! to the selection, else the focused row), `query`, `open_tab`, `notify`, `copy`,
-//! `open_url`. Unknown effect keys are errors.
+//! `open_url`, `pass` (also run the built-in on the key; with no built-in and no other
+//! effect, the frontend gets the key, e.g. a digit switching tabs). Unknown effect keys are
+//! errors.
 
 mod check;
 mod diag;

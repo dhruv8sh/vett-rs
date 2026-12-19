@@ -139,22 +139,24 @@ async fn render(v: &TabView<GuiWidget>, what: &str) -> GuiWidget {
     v.render().await.unwrap_or_else(|e| panic!("{what}: {e}"))
 }
 
-/// Every button in the tree: `(label, effect)`.
+/// Every button in the tree, inside any container: `(label, effect)`.
 fn buttons(w: &GuiWidget, out: &mut Vec<(String, Json)>) {
-    match w {
-        GuiWidget::Button { label, effect } => out.push((label.clone(), effect.clone())),
-        GuiWidget::Col { children, .. } | GuiWidget::Row { children, .. } => {
-            for c in children {
-                buttons(&c.0, out);
-            }
+    w.walk(&mut |w| {
+        if let GuiWidget::Button { label, effect } = w {
+            out.push((label.clone(), effect.clone()));
         }
-        GuiWidget::Block { child, .. } => buttons(&child.0, out),
-        GuiWidget::Split { a, b, .. } => {
-            buttons(&a.0, out);
-            buttons(&b.0, out);
+    });
+}
+
+/// The first widget `f` picks.
+fn find<'a, T>(w: &'a GuiWidget, f: impl Fn(&'a GuiWidget) -> Option<T>) -> Option<T> {
+    let mut found = None;
+    w.walk(&mut |x| {
+        if found.is_none() {
+            found = f(x);
         }
-        _ => {}
-    }
+    });
+    found
 }
 
 #[tokio::test]
@@ -313,5 +315,84 @@ async fn every_gui_view_runs_in_the_shell() {
     assert!(
         !launcher.0.lock().unwrap().is_empty(),
         "some first-party button launches something"
+    );
+}
+
+#[tokio::test]
+async fn prs_detail_pages_switch_by_clicking_their_titles() {
+    let launcher = Arc::new(NoLaunch::default());
+    let f = first_party().await;
+    let mut s = shell_on(&f, "prs", launcher).await;
+    let tree = frame_ok(&mut s, "prs").await;
+    let (titles, selected, key) = find(&tree, |w| match w {
+        GuiWidget::Tabs {
+            pages,
+            selected,
+            select,
+        } => Some((
+            pages.iter().map(|p| p.title.clone()).collect::<Vec<_>>(),
+            *selected,
+            select.as_ref().map(|s| s.state_key.clone()),
+        )),
+        _ => None,
+    })
+    .expect("the detail has pages");
+    assert_eq!(titles, ["Overview", "Checks", "Labels"]);
+    assert_eq!((selected, key.as_deref()), (1, Some("page")));
+    // The GUI binds no page keys: its titles are clickable.
+    let keys = s.view("prs").unwrap().key_help();
+    assert!(!keys.iter().any(|k| k.from_view && k.key == "2"));
+    s.command(Command::SelectPage {
+        state_key: "page".into(),
+        index: 3,
+    })
+    .await;
+    let tree = frame_ok(&mut s, "prs after a click").await;
+    let shown = find(&tree, |w| match w {
+        GuiWidget::Tabs { selected, .. } => Some(*selected),
+        _ => None,
+    });
+    assert_eq!(shown, Some(3));
+    let labels = find(&tree, |w| match w {
+        GuiWidget::Kv { pairs } => Some(pairs.iter().map(|p| p.key.clone()).collect::<Vec<_>>()),
+        _ => None,
+    });
+    assert_eq!(labels.unwrap(), ["labels", "milestone"]);
+}
+
+#[tokio::test]
+async fn milestone_detail_has_a_card_grid() {
+    let h = host().await;
+    let mut v = open(&h, "milestones", "milestones").await;
+    if v.state().get("detail") != Some(&json!(true)) {
+        v.key("enter").await.unwrap();
+    }
+    let tree = render(&v, "milestones").await;
+    let cards = find(&tree, |w| match w {
+        GuiWidget::Grid {
+            children, columns, ..
+        } => Some((
+            *columns,
+            children
+                .iter()
+                .filter_map(|c| match &*c.0 {
+                    GuiWidget::Card { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        cards,
+        Some((
+            4,
+            vec![
+                "open".into(),
+                "closed".into(),
+                "overdue".into(),
+                "progress".into()
+            ]
+        ))
     );
 }

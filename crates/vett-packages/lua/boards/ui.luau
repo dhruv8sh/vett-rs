@@ -6,6 +6,7 @@
 -- - A wizard is a view state: `state.mode = "<form id>"` while its form shows; the open key
 --   returns `M.open(state, id, prefill)`, `esc` returns `M.close(state)`.
 -- - A detail pane is `state.detail = true`, toggled by `enter`.
+-- - Every key has a `short` name (one or two words, for the hint bar) and a full `help`.
 
 local M = {}
 
@@ -254,6 +255,133 @@ function M.counts(model: any, rules: { any }): any
     return M.spans(spans)
 end
 
+-- ---------------------------------------------------------------- layouts
+
+-- `children` left to right, top to bottom, in `columns` equal cells.
+function M.grid(children: { any }, columns: number, opts: any?): any
+    local o = opts or {}
+    return { type = "grid", children = children, columns = columns, gap = o.gap, row_height = o.row_height }
+end
+
+-- Sub-pages: `pages` is a list of `{ title, child, badge?, tone? }`, `selected` 1-based.
+-- With `state_key`, the GUI's titles set `state[state_key]` when clicked; the TUI switches
+-- pages through keys the view binds (see `M.page_keys`).
+function M.tabs(pages: { any }, selected: number, state_key: string?): any
+    return {
+        type = "tabs",
+        pages = pages,
+        selected = selected,
+        select = if state_key then { state_key = state_key } else nil,
+    }
+end
+
+-- A scrollable region; `offset` is the TUI's first row.
+function M.scroll(child: any, offset: number?, max_height: number?): any
+    return { type = "scroll", child = child, offset = offset, max_height = max_height }
+end
+
+-- A stat tile: `opts` has `value?`, `subtitle?`, `tone?`, `child?`.
+function M.card(title: string, opts: any?): any
+    local o = opts or {}
+    return { type = "card", title = title, value = o.value, subtitle = o.subtitle, tone = o.tone, child = o.child }
+end
+
+-- A fixed-width `side` panel beside `main`; `position` is "left" (default) or "right".
+function M.sidebar(side: any, main: any, width: number?, position: string?): any
+    return { type = "sidebar", side = side, main = main, width = width, position = position }
+end
+
+-- `top` in a panel centred over `child`; `width`/`height` are percent.
+function M.overlay(child: any, top: any, opts: any?): any
+    local o = opts or {}
+    return { type = "overlay", child = child, top = top, width = o.width, height = o.height, title = o.title }
+end
+
+-- Empty space inside a `col` or `row`.
+function M.spacer(size: number?): any
+    return { type = "spacer", size = size }
+end
+
+-- A row of buttons and links: what does not fit collapses into a "⋯" menu. Nil entries
+-- are skipped.
+function M.toolbar(buttons: { any }): any
+    local out = {}
+    for _, b in buttons do
+        if b ~= nil then
+            table.insert(out, b)
+        end
+    end
+    return M.row(out)
+end
+
+-- A table beside (`opts.dir = "h"`, default) or above (`"v"`) a detail pane; no pane
+-- when `detail` is nil. `opts.ratio` is the table's share.
+function M.master_detail(main: any, detail: any?, opts: any?): any
+    if detail == nil then
+        return main
+    end
+    local o = opts or {}
+    return M.split(o.dir or "h", o.ratio or 0.6, main, detail)
+end
+
+-- A grid of `cards` (`opts.columns`, default 4; `opts.height`, the grid's length) above
+-- `body`.
+function M.dashboard(cards: { any }, body: any, opts: any?): any
+    local o = opts or {}
+    if #cards == 0 then
+        return body
+    end
+    local columns = o.columns or 4
+    local rows = math.ceil(#cards / columns)
+    return M.col({ M.grid(cards, columns, { gap = o.gap }), body }, { M.len(o.height or rows * 4), M.fill() })
+end
+
+-- Sub-pages from builders: `pages` is a list of `{ title, build, badge?, tone? }` where
+-- `build()` returns the page's widget; only the selected page is built. The selected
+-- page is `state[state_key]` (default 1).
+function M.paged(pages: { any }, state_key: string, state: any): any
+    local selected = math.clamp((state and state[state_key]) or 1, 1, math.max(#pages, 1))
+    local out = {}
+    for i, p in pages do
+        local child = if i == selected then p.build() else M.nothing("")
+        table.insert(out, { title = p.title, child = child, badge = p.badge, tone = p.tone })
+    end
+    return M.tabs(out, selected, state_key)
+end
+
+-- Keys switching `n` pages of `state[state_key]`: `[`/`]` and `1`..`n`, active only while
+-- `when(state)` holds (otherwise the key passes on, e.g. to the shell's tab switching).
+function M.page_keys(n: number, state_key: string, when: ((any) -> boolean)?): any
+    local function go(f: (number) -> number)
+        return function(_model, state)
+            if when and not when(state) then
+                return { pass = true }
+            end
+            local now = state[state_key] or 1
+            return { state = M.set(state, { [state_key] = math.clamp(f(now), 1, n) }) }
+        end
+    end
+    local keys = {
+        ["["] = { short = "prev page", help = "show the previous page", run = go(function(i) return if i <= 1 then n else i - 1 end) },
+        ["]"] = { short = "next page", help = "show the next page", run = go(function(i) return if i >= n then 1 else i + 1 end) },
+    }
+    for i = 1, n do
+        keys[tostring(i)] = { short = "page " .. i, help = "show page " .. i, run = go(function(_) return i end) }
+    end
+    return keys
+end
+
+-- A side panel and the main area: `opts.width`, `opts.position`.
+function M.with_sidebar(side: any, main: any, opts: any?): any
+    local o = opts or {}
+    return M.sidebar(side, main, o.width, o.position)
+end
+
+-- `top` as a modal panel titled `title` over `base`.
+function M.modal(base: any, top: any, title: string?): any
+    return M.overlay(base, top, { title = title })
+end
+
 -- The standard tab layout: an optional header line, the main pane (with an optional detail
 -- pane beside it, ratio `ratio`), an optional wizard pane below, and the key hints.
 function M.page(opts: any): any
@@ -308,10 +436,12 @@ function M.on_row(what: string, f: (any, any, any) -> any): (any, any) -> any
     end
 end
 
--- A key that runs model action `action` on the action rows.
-function M.action_key(help: string, action: string, args: any?): any
+-- A key that runs model action `action` on the action rows; `short` names it in the hint
+-- bar.
+function M.action_key(help: string, action: string, args: any?, short: string?): any
     return {
         help = help,
+        short = short,
         run = function(model, _state)
             if model.focused == nil and #(model.selected or {}) == 0 then
                 return { notify = "nothing selected" }
@@ -324,7 +454,8 @@ end
 -- `esc`: closes a wizard or the detail pane.
 function M.esc_key(): any
     return {
-        help = "close the form / detail",
+        short = "close",
+        help = "close the open form or detail pane",
         run = function(_model, state)
             return M.close(state)
         end,

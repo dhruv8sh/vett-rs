@@ -30,7 +30,7 @@ local function requests_toolbar(model, state): any
         end
     end
     table.insert(items, button("Runs", { open_tab = "review_runs" }))
-    return ui.row(items)
+    return ui.toolbar(items)
 end
 
 local function runs_toolbar(model, state): any
@@ -60,7 +60,7 @@ local function runs_toolbar(model, state): any
         end
     end
     table.insert(items, button("Requests", { open_tab = "reviews" }))
-    return ui.row(items)
+    return ui.toolbar(items)
 end
 
 local function with_toolbar(bar, body): any

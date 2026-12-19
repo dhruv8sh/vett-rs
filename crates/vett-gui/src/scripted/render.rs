@@ -9,7 +9,10 @@ use serde_json::Value as Json;
 
 use super::format;
 use super::shell::{Command, Frame};
-use super::widget::{Dir, Field, FieldKind, GuiWidget, Size, Submit, Tone, TreeNode};
+use super::widget::{
+    Dir, Field, FieldKind, GuiWidget, Node, Page, Side, Size, Submit, TabSelect, Tone, TreeNode,
+    selected_page,
+};
 use crate::theme;
 
 /// The colour of a tone.
@@ -82,6 +85,7 @@ pub struct Cx<'a> {
 }
 
 /// Draws `w`.
+#[allow(clippy::too_many_lines, reason = "one arm per widget")]
 pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
     match w {
         GuiWidget::Col {
@@ -180,7 +184,222 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Link { text, url } => {
             ui.hyperlink_to(RichText::new(text).color(theme::LINK), url);
         }
+        GuiWidget::Grid {
+            children,
+            columns,
+            gap,
+            row_height,
+        } => grid(ui, children, *columns, *gap, *row_height, cx),
+        GuiWidget::Tabs {
+            pages,
+            selected,
+            select,
+        } => tabs(ui, pages, *selected, select.as_ref(), cx),
+        GuiWidget::Scroll {
+            child, max_height, ..
+        } => {
+            egui::ScrollArea::vertical()
+                .id_salt(ui.next_auto_id())
+                .max_height(max_height.unwrap_or(f32::INFINITY))
+                .auto_shrink([false, true])
+                .show(ui, |ui| widget(ui, &child.0, cx));
+        }
+        GuiWidget::Card {
+            title,
+            value,
+            subtitle,
+            tone,
+            child,
+        } => card(
+            ui,
+            title,
+            value.as_deref(),
+            subtitle.as_deref(),
+            *tone,
+            child.as_ref(),
+            cx,
+        ),
+        GuiWidget::Sidebar {
+            side,
+            main,
+            width,
+            position,
+        } => {
+            let w = Size::Len(width.unwrap_or(SIDEBAR_WIDTH));
+            let (children, sizes) = if position.unwrap_or_default() == Side::Left {
+                ([side.clone(), main.clone()], [w, Size::Fill(1.0)])
+            } else {
+                ([main.clone(), side.clone()], [Size::Fill(1.0), w])
+            };
+            stack(ui, true, &children, Some(&sizes), Some(6.0), true, cx);
+        }
+        GuiWidget::Overlay {
+            child,
+            top,
+            width,
+            height,
+            title,
+        } => overlay(
+            ui,
+            &child.0,
+            &top.0,
+            width.unwrap_or(60.0),
+            height.unwrap_or(50.0),
+            title.as_deref(),
+            cx,
+        ),
+        GuiWidget::Spacer { size } => ui.add_space(size.unwrap_or(SPACER)),
     }
+}
+
+/// A sidebar's width when the view gives none, in points.
+pub const SIDEBAR_WIDTH: f32 = 200.0;
+
+/// A spacer's size when the view gives none, in points.
+const SPACER: f32 = 8.0;
+
+fn grid(
+    ui: &mut Ui,
+    children: &[Node],
+    columns: usize,
+    gap: Option<f32>,
+    row_height: Option<f32>,
+    cx: &mut Cx<'_>,
+) {
+    let cols = columns.max(1);
+    let gap = gap.unwrap_or(8.0);
+    #[allow(clippy::cast_precision_loss, reason = "column counts are small")]
+    let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(0.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        for line in children.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for c in line {
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        if let Some(h) = row_height {
+                            ui.set_min_height(h);
+                        }
+                        widget(ui, &c.0, cx);
+                    });
+                }
+            });
+        }
+    });
+}
+
+fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>, cx: &mut Cx<'_>) {
+    let shown = selected_page(pages, selected);
+    ui.horizontal(|ui| {
+        for (i, p) in pages.iter().enumerate() {
+            let on = shown.is_some_and(|s| std::ptr::eq(s, p));
+            let mut t = RichText::new(&p.title).color(if on {
+                p.tone.map_or(theme::TEXT, tone_color)
+            } else {
+                theme::TEXT2
+            });
+            if on {
+                t = t.strong();
+            }
+            let r = ui.add(egui::Button::selectable(on, t));
+            if let Some(b) = &p.badge {
+                badge(ui, b, p.tone);
+            }
+            if let Some(sel) = select
+                && r.clicked()
+            {
+                cx.out.push(Command::SelectPage {
+                    state_key: sel.state_key.clone(),
+                    index: i + 1,
+                });
+            }
+        }
+    });
+    ui.separator();
+    if let Some(p) = shown {
+        widget(ui, &p.child.0, cx);
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "one per card field")]
+fn card(
+    ui: &mut Ui,
+    title: &str,
+    value: Option<&str>,
+    subtitle: Option<&str>,
+    tone: Option<Tone>,
+    child: Option<&Node>,
+    cx: &mut Cx<'_>,
+) {
+    let c = tone.map_or(theme::LINE_HI, tone_color);
+    egui::Frame::new()
+        .fill(theme::BG2)
+        .stroke(Stroke::new(1.0, c))
+        .corner_radius(CornerRadius::same(theme::R_WIDGET))
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).small().color(theme::TEXT3));
+            if let Some(v) = value {
+                ui.label(RichText::new(v).size(22.0).strong().color(opt_color(tone)));
+            }
+            if let Some(s) = subtitle {
+                ui.label(RichText::new(s).small().color(theme::TEXT2));
+            }
+            if let Some(ch) = child {
+                widget(ui, &ch.0, cx);
+            }
+        });
+}
+
+/// `pct_w`% by `pct_h`% of `area`, centred.
+pub fn centred(area: egui::Rect, pct_w: f32, pct_h: f32) -> egui::Rect {
+    let size = Vec2::new(
+        area.width() * pct_w.clamp(1.0, 100.0) / 100.0,
+        area.height() * pct_h.clamp(1.0, 100.0) / 100.0,
+    );
+    egui::Rect::from_center_size(area.center(), size)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one per overlay field")]
+fn overlay(
+    ui: &mut Ui,
+    child: &GuiWidget,
+    top: &GuiWidget,
+    pct_w: f32,
+    pct_h: f32,
+    title: Option<&str>,
+    cx: &mut Cx<'_>,
+) {
+    let area = ui.available_rect_before_wrap();
+    widget(ui, child, cx);
+    ui.painter()
+        .rect_filled(area, 0.0, Color32::from_black_alpha(110));
+    let r = centred(area, pct_w, pct_h);
+    egui::Area::new(ui.next_auto_id().with("overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(r.min)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(theme::BG2)
+                .stroke(Stroke::new(1.0, theme::LINE_HI))
+                .corner_radius(CornerRadius::same(theme::R_WIDGET))
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    let inner = r.size() - Vec2::splat(24.0);
+                    ui.set_min_size(inner);
+                    ui.set_max_size(inner);
+                    if let Some(t) = title {
+                        ui.label(RichText::new(t).strong().color(theme::TEXT));
+                        ui.add_space(4.0);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("overlay-body")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| widget(ui, top, cx));
+                });
+        });
 }
 
 fn block(
@@ -300,7 +519,7 @@ pub fn lengths(sizes: Option<&[Size]>, n: usize, total: f32, gap: f32) -> Vec<f3
 fn stack(
     ui: &mut Ui,
     horizontal: bool,
-    children: &[super::widget::Node],
+    children: &[Node],
     sizes: Option<&[Size]>,
     gap: Option<f32>,
     fill: bool,
@@ -308,6 +527,10 @@ fn stack(
 ) {
     let gap = gap.unwrap_or(6.0);
     let avail = ui.available_size();
+    if horizontal && sizes.is_none() && is_toolbar(children) {
+        toolbar(ui, children, gap, cx);
+        return;
+    }
     if sizes.is_none() {
         // Natural sizes: children take what they need.
         let layout = if horizontal {
@@ -328,7 +551,19 @@ fn stack(
         return;
     }
     let total = if horizontal { avail.x } else { avail.y };
-    let lens = lengths(sizes, children.len(), total, gap);
+    // A spacer without a size of its own in `sizes` takes its `size`.
+    let sizes: Option<Vec<Size>> = sizes.map(|s| {
+        children
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match (s.get(i), &*c.0) {
+                (Some(z), _) => *z,
+                (None, GuiWidget::Spacer { size }) => Size::Len(size.unwrap_or(SPACER)),
+                (None, _) => Size::Fill(1.0),
+            })
+            .collect()
+    });
+    let lens = lengths(sizes.as_deref(), children.len(), total, gap);
     if horizontal && !fill {
         // A sized row: fixed widths, as tall as its tallest child.
         ui.horizontal_top(|ui| {
@@ -370,10 +605,7 @@ fn stack(
 fn split(ui: &mut Ui, dir: Dir, ratio: f32, a: &GuiWidget, b: &GuiWidget, cx: &mut Cx<'_>) {
     let r = ratio.clamp(0.0, 1.0);
     let sizes = [Size::Fill(r), Size::Fill(1.0 - r)];
-    let children = [
-        super::widget::Node(Box::new(a.clone())),
-        super::widget::Node(Box::new(b.clone())),
-    ];
+    let children = [Node(Box::new(a.clone())), Node(Box::new(b.clone()))];
     stack(
         ui,
         dir == Dir::H,
@@ -419,17 +651,181 @@ fn markdown(ui: &mut Ui, text: &str) {
 
 /// The key bar: the view's keys first, then the built-ins.
 pub fn hints(ui: &mut Ui, frame: &Frame) {
-    ui.horizontal_wrapped(|ui| {
-        for k in &frame.keys {
-            ui.label(RichText::new(&k.key).monospace().color(if k.from_view {
-                theme::ACCENT
-            } else {
-                theme::TEXT2
-            }));
-            ui.label(RichText::new(&k.help).color(theme::TEXT3));
-            ui.add_space(8.0);
+    let items: Vec<Action<'_>> = frame.keys.iter().map(Action::Hint).collect();
+    collapsing(ui, &items, 8.0, &mut Vec::new(), &frame.keys);
+}
+
+/// One item of a row that collapses: a toolbar's button or link, or a key hint.
+#[derive(Debug, Clone, Copy)]
+enum Action<'a> {
+    Button(&'a str, &'a Json),
+    Link(&'a str, &'a str),
+    Hint(&'a vett_view::KeyHelp),
+}
+
+/// The label of the menu that holds what does not fit.
+pub const MORE: &str = "⋯";
+
+/// The widest a key's help shows in the full key list, in points; it wraps to at most
+/// [`HELP_ROWS`] rows and ends in `…` when cut.
+const HELP_WIDTH: f32 = 280.0;
+const HELP_ROWS: usize = 2;
+
+/// Whether every child of a `row` is a button or a link (a toolbar).
+fn is_toolbar(children: &[Node]) -> bool {
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|c| matches!(&*c.0, GuiWidget::Button { .. } | GuiWidget::Link { .. }))
+}
+
+fn toolbar(ui: &mut Ui, children: &[Node], gap: f32, cx: &mut Cx<'_>) {
+    let items: Vec<Action<'_>> = children
+        .iter()
+        .filter_map(|c| match &*c.0 {
+            GuiWidget::Button { label, effect } => Some(Action::Button(label, effect)),
+            GuiWidget::Link { text, url } => Some(Action::Link(text, url)),
+            _ => None,
+        })
+        .collect();
+    collapsing(ui, &items, gap, cx.out, &[]);
+}
+
+fn galley_width(ui: &Ui, t: RichText, style: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(t)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
+
+fn hint_key(k: &vett_view::KeyHelp) -> RichText {
+    RichText::new(&k.key).monospace().color(if k.from_view {
+        theme::ACCENT
+    } else {
+        theme::TEXT2
+    })
+}
+
+/// The width `a` takes in a row.
+fn measure(ui: &Ui, a: Action<'_>) -> f32 {
+    let sp = ui.spacing();
+    match a {
+        Action::Button(l, _) => {
+            galley_width(ui, RichText::new(l), egui::TextStyle::Button) + 2.0 * sp.button_padding.x
+        }
+        Action::Link(t, _) => galley_width(ui, RichText::new(t), egui::TextStyle::Body),
+        Action::Hint(k) => {
+            galley_width(ui, hint_key(k), egui::TextStyle::Monospace)
+                + sp.item_spacing.x
+                + galley_width(ui, RichText::new(k.short_name()), egui::TextStyle::Body)
+                + 8.0
+        }
+    }
+}
+
+/// `items` left to right, measured: those that do not fit move into a trailing [`MORE`]
+/// menu, where buttons run the same effects. For hints the menu lists every key of
+/// `all_keys` with its full help.
+fn collapsing(
+    ui: &mut Ui,
+    items: &[Action<'_>],
+    gap: f32,
+    out: &mut Vec<Command>,
+    all_keys: &[vett_view::KeyHelp],
+) {
+    let avail = ui.available_width();
+    let widths: Vec<f32> = items.iter().map(|a| measure(ui, *a) + gap).collect();
+    let more_w = galley_width(ui, RichText::new(MORE), egui::TextStyle::Button)
+        + 2.0 * ui.spacing().button_padding.x;
+    let total: f32 = widths.iter().sum();
+    let shown = if total <= avail {
+        items.len()
+    } else {
+        let mut used = 0.0;
+        widths
+            .iter()
+            .take_while(|w| {
+                used += *w;
+                used + more_w <= avail
+            })
+            .count()
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for a in &items[..shown] {
+            draw_action(ui, *a, out, false);
+        }
+        if shown < items.len() {
+            ui.menu_button(MORE, |ui| {
+                if all_keys.is_empty() {
+                    for a in &items[shown..] {
+                        draw_action(ui, *a, out, true);
+                    }
+                } else {
+                    key_list(ui, all_keys);
+                }
+            });
         }
     });
+}
+
+fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool) {
+    match a {
+        Action::Button(label, effect) => {
+            if ui.button(label).clicked() {
+                out.push(Command::Button(effect.clone()));
+                if in_menu {
+                    ui.close();
+                }
+            }
+        }
+        Action::Link(text, url) => {
+            ui.hyperlink_to(RichText::new(text).color(theme::LINK), url);
+        }
+        Action::Hint(k) => {
+            ui.horizontal(|ui| {
+                ui.label(hint_key(k));
+                ui.label(RichText::new(k.short_name()).color(theme::TEXT3))
+                    .on_hover_text(&k.help);
+            });
+        }
+    }
+}
+
+/// Every key with its full help, each in at most [`HELP_ROWS`] rows.
+pub fn key_list(ui: &mut Ui, keys: &[vett_view::KeyHelp]) {
+    egui::Grid::new("key-list")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for k in keys {
+                ui.label(hint_key(k));
+                ui.scope(|ui| {
+                    ui.set_max_width(HELP_WIDTH);
+                    ui.add(egui::Label::new(help_job(&k.help)).wrap());
+                });
+                ui.end_row();
+            }
+        });
+}
+
+/// `help` wrapped to [`HELP_WIDTH`] in at most [`HELP_ROWS`] rows, cut with `…`.
+pub fn help_job(help: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        help.to_owned(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.0),
+            color: theme::TEXT2,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: HELP_WIDTH,
+        max_rows: HELP_ROWS,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    job
 }
 
 fn table(
@@ -797,6 +1193,7 @@ mod tests {
             keys: vec![vett_view::KeyHelp {
                 key: "j".into(),
                 help: "down".into(),
+                short: None,
                 from_view: false,
             }],
             ..f

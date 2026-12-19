@@ -127,16 +127,23 @@ impl ViewHost {
     }
 }
 
-/// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help`).
-fn view_keys(v: &Json) -> BTreeMap<String, Option<String>> {
+/// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help` and
+/// `short`).
+fn view_keys(v: &Json) -> BTreeMap<String, crate::view::KeyText> {
     let Some(Json::Object(keys)) = v.get("keys") else {
         return BTreeMap::new();
     };
     keys.iter()
         .filter(|(k, _)| !k.is_empty())
         .map(|(k, e)| {
-            let help = e.get("help").and_then(Json::as_str).map(str::to_owned);
-            (k.clone(), help)
+            let text = |f: &str| e.get(f).and_then(Json::as_str).map(str::to_owned);
+            (
+                k.clone(),
+                crate::view::KeyText {
+                    help: text("help"),
+                    short: text("short"),
+                },
+            )
         })
         .collect()
 }
@@ -148,10 +155,14 @@ mod tests {
 
     #[test]
     fn keys_keep_help() {
-        let k = view_keys(&json!({ "keys": { "d": { "help": "delete" }, "x": [], ".": {} } }));
+        let k = view_keys(
+            &json!({ "keys": { "d": { "help": "delete the row", "short": "delete" }, "x": [], ".": {} } }),
+        );
         assert_eq!(k.len(), 3);
-        assert_eq!(k["d"].as_deref(), Some("delete"));
-        assert_eq!(k["x"], None);
+        assert_eq!(k["d"].help.as_deref(), Some("delete the row"));
+        assert_eq!(k["d"].short.as_deref(), Some("delete"));
+        assert_eq!(k["x"].help, None);
+        assert_eq!(k["x"].short, None);
         assert!(view_keys(&json!({})).is_empty());
     }
 }

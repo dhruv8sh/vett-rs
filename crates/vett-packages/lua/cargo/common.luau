@@ -38,24 +38,28 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
-            help = "inspect the manifest",
+            short = "inspect",
+            help = "show or hide the manifest's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         e = {
+            short = "edit",
             help = "open the manifest in the editor",
             run = ui.on_row("manifest", function(_m, _s, r)
                 return { launch = { kind = "editor", path = ui.s(r.path) } }
             end),
         },
         t = {
+            short = "terminal",
             help = "open a terminal in the manifest's directory",
             run = ui.on_row("manifest", function(_m, _s, r)
                 return { launch = { kind = "terminal", path = M.dir(r) } }
             end),
         },
         y = {
+            short = "copy path",
             help = "copy the manifest's path",
             run = ui.on_row("manifest", function(_m, _s, r)
                 return { copy = ui.s(r.path) }

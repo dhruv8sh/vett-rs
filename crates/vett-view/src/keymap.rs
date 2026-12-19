@@ -51,6 +51,24 @@ impl Builtin {
     }
 }
 
+impl Builtin {
+    /// Its name in a hint bar.
+    pub const fn short(self) -> &'static str {
+        match self {
+            Builtin::Up => "up",
+            Builtin::Down => "down",
+            Builtin::Top => "top",
+            Builtin::Bottom => "bottom",
+            Builtin::PageUp => "pg up",
+            Builtin::PageDown => "pg down",
+            Builtin::ToggleSelect => "select",
+            Builtin::SelectAll => "all",
+            Builtin::SelectNone => "clear",
+            Builtin::FocusQuery => "filter",
+        }
+    }
+}
+
 /// Which keys trigger each built-in. Empty lists disable one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMap {
@@ -117,6 +135,19 @@ impl KeyMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_builtin_has_a_short_name() {
+        for b in Builtin::ALL {
+            let s = b.short();
+            assert!(
+                !s.is_empty() && s.split_whitespace().count() <= 2,
+                "{b:?}: {s}"
+            );
+        }
+        assert_eq!(Builtin::Down.short(), "down");
+        assert_eq!(Builtin::ToggleSelect.short(), "select");
+    }
 
     #[test]
     fn defaults_cover_vim_and_arrows() {

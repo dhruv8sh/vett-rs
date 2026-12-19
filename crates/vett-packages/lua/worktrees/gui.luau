@@ -20,7 +20,7 @@ local function toolbar(model, state): any
     if r then
         table.insert(buttons, { type = "button", label = "Remove…", effect = ui.open(state, "remove", { delete_branch = false, force = false }) })
     end
-    return ui.row(buttons)
+    return ui.toolbar(buttons)
 end
 
 return {

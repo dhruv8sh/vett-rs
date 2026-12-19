@@ -53,6 +53,8 @@ struct Slot {
     tx: broadcast::Sender<ModelDelta>,
     /// Cleared when the tab turns out to have no `map` function.
     has_map: AtomicBool,
+    /// Cleared when the tab turns out to have no `summary` function.
+    has_summary: AtomicBool,
 }
 
 struct Pending {
@@ -124,6 +126,7 @@ impl Models {
                             snap: RwLock::new(snap),
                             tx,
                             has_map: AtomicBool::new(true),
+                            has_summary: AtomicBool::new(true),
                         }),
                     );
                 }
@@ -223,6 +226,27 @@ impl Models {
             .collect()
     }
 
+    /// The tab's optional `summary(rows)`: data beside the rows (totals, queues), run like
+    /// `source` (dry run). `null` without one.
+    async fn summarize(&self, slot: &Slot, rows: &[Row]) -> Result<Json, PrimError> {
+        if !slot.has_summary.load(Ordering::Relaxed) {
+            return Ok(Json::Null);
+        }
+        let input = Json::Array(rows.iter().map(rows::row_json).collect());
+        match self
+            .host
+            .call_export(ExportKind::Tab, &slot.tab.id.0, "summary", input, dry(None))
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind == ErrKind::NotFound && e.message.contains("is nil") => {
+                slot.has_summary.store(false, Ordering::Relaxed);
+                Ok(Json::Null)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn fetch(&self, slot: &Slot) -> Result<rows::Built, PrimError> {
         let tab = &slot.tab;
         let data = self
@@ -303,6 +327,16 @@ impl Models {
                     message: built.warnings.join("; "),
                     kind: Some(ErrKind::InvalidArgs),
                 });
+                match self.summarize(&slot, &next.rows).await {
+                    Ok(extras) => next.extras = extras,
+                    // The rows stand; the summary's failure is the tab's error.
+                    Err(e) => {
+                        next.error = Some(ModelError {
+                            message: format!("`summary`: {}", e.message),
+                            kind: Some(e.kind),
+                        });
+                    }
+                }
             }
             Err(e) => {
                 next.error = Some(ModelError {

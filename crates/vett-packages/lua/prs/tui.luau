@@ -5,7 +5,7 @@ local common = require("./common")
 
 return {
     init = function(_tab)
-        return { detail = false }
+        return { detail = false, page = 1 }
     end,
     render = function(model, state)
         return common.render(model, state, "tui")

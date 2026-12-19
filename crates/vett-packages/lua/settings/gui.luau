@@ -19,7 +19,7 @@ local function toolbar(model, state): any
         table.insert(buttons, { type = "button", label = "Edit…", effect = ui.open(state, "edit", { value = ui.s(r.value) }) })
         table.insert(buttons, { type = "button", label = "Reset", effect = { action = "reset", rows = { r.id } } })
     end
-    return ui.row(buttons)
+    return ui.toolbar(buttons)
 end
 
 return {

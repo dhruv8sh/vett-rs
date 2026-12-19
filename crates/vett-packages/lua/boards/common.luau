@@ -95,39 +95,45 @@ end
 function M.keys(): any
     return {
         enter = {
-            help = "inspect the item",
+            short = "inspect",
+            help = "show or hide the item's details",
             run = function(_model, state)
                 return { state = ui.set(state, { detail = not state.detail }) }
             end,
         },
         esc = ui.esc_key(),
         o = {
+            short = "open",
             help = "open the item in the browser",
             run = ui.on_row("item", function(_model, _state, r)
                 return { open_url = ui.s(r.url) }
             end),
         },
         l = {
+            short = "task",
             help = "start a task for the issue",
             run = on_item("task", function(r)
                 return { name = string.format("issue %s %s", ui.s(r.number), ui.s(r.title)), base = "auto", priority = "normal" }
             end),
         },
         S = {
-            help = "set the board status (asks first)",
+            short = "status",
+            help = "set the item's board status (asks first)",
             run = on_item("status", function(r)
                 return { status = ui.s(r.status) }
             end),
         },
         m = {
-            help = "set the milestone (asks first)",
+            short = "milestone",
+            help = "set the item's milestone (asks first)",
             run = on_item("milestone", function(r)
                 return { milestone = ui.s(r.milestone) }
             end),
         },
-        L = { help = "add / remove labels (asks first)", run = on_item("labels", function() return {} end) },
+        L = { short = "labels", help = "add or remove the item's labels (asks first)", run = on_item("labels", function() return {} end) },
         M = {
-            help = "back to the milestones",
+            short = "back",
+            help = "go back to the milestones",
             run = function()
                 return { open_tab = "milestones" }
             end,
@@ -146,7 +152,7 @@ function M.toolbar(model): any
             table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
         end
     end
-    return ui.row(b)
+    return ui.toolbar(b)
 end
 
 return M

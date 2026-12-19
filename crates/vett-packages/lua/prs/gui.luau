@@ -20,12 +20,12 @@ local function toolbar(model, state): any
         table.insert(items, { type = "button", label = "Labels", effect = open("labels") })
         table.insert(items, { type = "button", label = "New issue", effect = open("issue") })
     end
-    return ui.row(items)
+    return ui.toolbar(items)
 end
 
 return {
     init = function(_tab)
-        return { detail = true }
+        return { detail = true, page = 1 }
     end,
     render = function(model, state)
         return ui.col({ toolbar(model, state), common.render(model, state, "gui") }, { ui.len(36), ui.fill() })
