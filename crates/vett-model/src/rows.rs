@@ -90,11 +90,17 @@ fn id_of(v: &Json) -> Option<String> {
 
 /// Builds rows from the source's result: a list of tables.
 pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
-    let Json::Array(items) = data else {
-        return Err(format!(
-            "`source` must return a list of rows, not {}",
-            type_name(data)
-        ));
+    // Luau has one table type: an empty list arrives as an empty object.
+    let empty = Vec::new();
+    let items = match data {
+        Json::Array(items) => items,
+        Json::Object(m) if m.is_empty() => &empty,
+        _ => {
+            return Err(format!(
+                "`source` must return a list of rows, not {}",
+                type_name(data)
+            ));
+        }
     };
     let mut out = Built::default();
     let mut seen = HashSet::with_capacity(items.len());
@@ -266,6 +272,12 @@ mod tests {
             build(&json!({"id": 1}), "id", &schema()).unwrap_err(),
             "`source` must return a list of rows, not a table"
         );
+    }
+
+    #[test]
+    fn an_empty_table_is_an_empty_list() {
+        let b = build(&json!({}), "id", &schema()).unwrap();
+        assert_eq!((b.rows.len(), b.warnings.len()), (0, 0));
     }
 
     #[test]
