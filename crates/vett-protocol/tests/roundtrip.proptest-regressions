@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 922a802516709acbb1655c9999fd8ab89dd1e4ee2b1c74f85b3fd0f075f969f2 # shrinks to v = Failed { error: PrimError { kind: InvalidArgs, message: "", retryable: false, missing: Caps(0x0), preview: Some(Null) } }

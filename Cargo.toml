@@ -18,6 +18,7 @@ members = [
   "crates/vett-paths",
   "crates/vett-primitive-macro",
   "crates/vett-proc",
+  "crates/vett-protocol",
   "crates/vett-testkit",
   "crates/vett-tui",
   "crates/vett-gui",
@@ -40,6 +41,7 @@ default-members = [
   "crates/vett-paths",
   "crates/vett-primitive-macro",
   "crates/vett-proc",
+  "crates/vett-protocol",
   "crates/vett-testkit",
   "crates/vett-tui",
 ]
@@ -67,6 +69,7 @@ vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
+vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
 vett-system = { version = "0.4.1", path = "crates/adapters/vett-system" }
 vett-testkit = { path = "crates/vett-testkit" }
@@ -74,6 +77,7 @@ vett-tui = { version = "0.4.1", path = "crates/vett-tui" }
 vett-vcs-git = { version = "0.4.1", path = "crates/adapters/vett-vcs-git" }
 
 anyhow = "1"
+include_dir = "0.7"
 bitflags = { version = "2.13", features = ["serde"] }
 mlua = { version = "0.12", features = ["luau", "vendored", "async", "send", "serialize"] }
 proc-macro2 = "1"

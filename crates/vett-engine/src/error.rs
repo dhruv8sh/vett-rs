@@ -67,8 +67,28 @@ pub struct PrimError {
     #[serde(default, skip_serializing_if = "Caps::is_empty")]
     pub missing: Caps,
     /// For `NeedsConfirmation`: what the call would do. Boxed: rare and large.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A `null` preview is no preview: it is never serialized, and decodes as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "no_preview",
+        deserialize_with = "de_preview"
+    )]
     pub preview: Option<Box<serde_json::Value>>,
+}
+
+#[allow(
+    clippy::ref_option,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn no_preview(p: &Option<Box<serde_json::Value>>) -> bool {
+    p.as_deref().is_none_or(serde_json::Value::is_null)
+}
+
+fn de_preview<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Box<serde_json::Value>>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok((!v.is_null()).then(|| Box::new(v)))
 }
 
 impl PrimError {
@@ -115,7 +135,7 @@ impl PrimError {
 
     pub fn needs_confirmation(primitive: &str, preview: serde_json::Value) -> Self {
         PrimError {
-            preview: Some(Box::new(preview)),
+            preview: (!preview.is_null()).then(|| Box::new(preview)),
             ..Self::new(
                 ErrKind::NeedsConfirmation,
                 format!("`{primitive}` is destructive and needs confirmation here"),
@@ -197,6 +217,21 @@ mod tests {
         let e = PrimError::needs_confirmation("wt.remove", serde_json::json!({"path":"/x"}));
         let back: PrimError = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
         assert_eq!(back, e);
+    }
+
+    #[test]
+    fn null_preview_is_no_preview() {
+        let e = PrimError::needs_confirmation("x.y", serde_json::Value::Null);
+        assert_eq!(e.preview, None);
+        let mut e = PrimError::not_found("x");
+        e.preview = Some(Box::new(serde_json::Value::Null));
+        let v = serde_json::to_value(&e).unwrap();
+        assert!(v.get("preview").is_none(), "{v}");
+        let back: PrimError = serde_json::from_value(
+            serde_json::json!({"kind":"not_found","message":"x","retryable":false,"preview":null}),
+        )
+        .unwrap();
+        assert_eq!(back.preview, None);
     }
 
     #[test]

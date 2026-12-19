@@ -1,0 +1,25 @@
+[package]
+name = "vett-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire types between the vett daemon and its frontends: model snapshots, actions, events"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+# float_roundtrip: exact f64 decoding, so float cells survive the wire bit for bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+vett-engine = { workspace = true, default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

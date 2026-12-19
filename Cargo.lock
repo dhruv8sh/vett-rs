@@ -6009,6 +6009,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vett-lua"
+version = "0.4.1"
+dependencies = [
+ "mlua",
+ "proptest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "vett-engine",
+]
+
+[[package]]
 name = "vett-paths"
 version = "0.4.1"
 dependencies = [
@@ -6016,6 +6033,20 @@ dependencies = [
  "rustix 1.1.6",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vett-plugin"
+version = "0.4.1"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "vett-engine",
 ]
 
 [[package]]
@@ -6035,6 +6066,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "vett-core",
+]
+
+[[package]]
+name = "vett-protocol"
+version = "0.4.1"
+dependencies = [
+ "jiff",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vett-engine",
 ]
 
 [[package]]
