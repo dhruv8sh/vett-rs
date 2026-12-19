@@ -4,10 +4,12 @@
 //! - [`render`]: draws a widget tree.
 //! - [`shell::ScriptedApp`]: the shell as a state machine (tab bar, query bar, focus,
 //!   confirmations, notices, diagnostics).
-//! - [`run_scripted`]: the terminal and socket loop around it, with reconnects.
+//! - [`launch`]: runs `launch` effects (terminal windows, the editor, agent sessions).
+//! - [`run`]: the terminal and socket loop around it, with reconnects.
 
 pub mod form;
 pub mod keys;
+pub mod launch;
 pub mod render;
 pub mod shell;
 pub mod widget;
@@ -19,8 +21,11 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyEventKind};
-use futures::StreamExt;
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use futures::{FutureExt, StreamExt};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use vett_api::{ProjectDto, routes};
 use vett_client::Client;
@@ -29,6 +34,7 @@ use vett_paths::Paths;
 use vett_protocol::{ClientInfo, ClientMsg, ServerMsg, Surface};
 use vett_view::ViewHost;
 
+pub use launch::Options;
 pub use shell::{HostFactory, Out, ScriptedApp};
 pub use widget::{Tone, TuiWidget};
 
@@ -64,15 +70,104 @@ enum Input {
     Closed,
 }
 
-/// Runs the scripted shell until the user quits. Takes over the terminal and always gives
-/// it back. Reconnects with backoff when the daemon goes away.
-pub async fn run_scripted(client: Client, paths: Paths) -> anyhow::Result<()> {
+/// Runs the terminal UI until the user quits. Takes over the terminal (raw mode, alternate
+/// screen, mouse) and always gives it back, on errors, signals and panics too. Reconnects
+/// with backoff when the daemon goes away.
+pub async fn run(client: Client, paths: Paths, options: Options) -> anyhow::Result<()> {
     let factory = host_factory(client.clone(), paths.clone());
     let mut app = ScriptedApp::new(factory).await;
+    let mut signals = Signals::new()?;
     let mut guard = TerminalGuard::new()?;
-    let result = event_loop(&mut guard, &mut app, &client, &paths).await;
+    let result = event_loop(
+        &mut guard,
+        &mut signals,
+        &mut app,
+        &client,
+        &paths,
+        &options,
+    )
+    .await;
     drop(guard);
     result
+}
+
+/// Signals that would otherwise kill vett without restoring the terminal. SIGTERM, SIGHUP and
+/// SIGQUIT (and a SIGINT sent from outside; Ctrl-C itself is a key in raw mode) end the loop
+/// normally, so the terminal guard restores the terminal. While the editor runs on the real
+/// terminal, a Ctrl-C there sends SIGINT to vett too: it is swallowed.
+struct Signals {
+    term: Signal,
+    hup: Signal,
+    quit: Signal,
+    int: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+            quit: signal(SignalKind::quit())?,
+            int: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn any(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.hup.recv() => {}
+            _ = self.quit.recv() => {}
+            _ = self.int.recv() => {}
+        }
+    }
+
+    /// Forgets SIGINTs received while a command ran on the terminal (they were meant for it).
+    fn drop_interrupts(&mut self) {
+        while let Some(Some(())) = self.int.recv().now_or_never() {}
+    }
+}
+
+/// The mouse wheel scrolls like the arrow keys; other mouse events do nothing.
+fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
+    let code = match kind {
+        MouseEventKind::ScrollUp => KeyCode::Up,
+        MouseEventKind::ScrollDown => KeyCode::Down,
+        _ => return None,
+    };
+    Some(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// A text setting from the daemon; `None` when unset or the daemon cannot say.
+async fn setting(client: &Client, key: &str) -> Option<String> {
+    let settings = client.settings(None).await.ok()?;
+    settings.get(key)?.as_text().map(str::to_owned)
+}
+
+async fn apps(client: &Client) -> launch::Apps {
+    launch::Apps {
+        editor: setting(client, "apps.editor").await,
+        terminal: setting(client, "apps.terminal").await,
+    }
+}
+
+/// Opens `url` with `apps.browser` (else `xdg-open`/`open`), split into words, no shell.
+async fn open_url(client: &Client, url: &str) -> Result<(), String> {
+    let browser = setting(client, "apps.browser").await;
+    let argv = vett_launch::apps::browser_argv(browser.as_deref(), url)?;
+    let program = argv[0].to_string_lossy().into_owned();
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    match child.wait().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{program} exited with {status}")),
+        Err(e) => Err(format!("{program}: {e}")),
+    }
 }
 
 async fn projects(client: &Client) -> Vec<String> {
@@ -86,9 +181,11 @@ async fn projects(client: &Client) -> Vec<String> {
 #[allow(clippy::too_many_lines, reason = "one select loop")]
 async fn event_loop(
     guard: &mut TerminalGuard,
+    signals: &mut Signals,
     app: &mut ScriptedApp,
     client: &Client,
     paths: &Paths,
+    options: &Options,
 ) -> anyhow::Result<()> {
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
@@ -110,6 +207,11 @@ async fn event_loop(
         let outs = tokio::select! {
             input = keys.next() => match input {
                 Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => app.key(k).await,
+                Some(Ok(Event::Mouse(m))) => match wheel_key(m.kind) {
+                    Some(k) => app.key(k).await,
+                    None => Vec::new(),
+                },
+                // A resize (and the like) just redraws: the loop draws every turn.
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),
                 None => return Ok(()),
@@ -149,6 +251,7 @@ async fn event_loop(
                 app.tick(std::time::Instant::now());
                 Vec::new()
             }
+            () = signals.any() => return Ok(()),
         };
         for out in outs {
             match out {
@@ -166,8 +269,22 @@ async fn event_loop(
                 Out::OpenUrl(url) => {
                     let client = client.clone();
                     tokio::spawn(async move {
-                        let _ = crate::runtime::open_url(&client, &url).await;
+                        let _ = open_url(&client, &url).await;
                     });
+                }
+                Out::Launch(l) => {
+                    let apps = apps(client).await;
+                    let result = if matches!(l, vett_view::Launch::Editor { .. }) {
+                        // The key reader must not compete with the editor for stdin.
+                        drop(keys);
+                        let r = launch::run(&l, &apps, options, &launch::System, &mut *guard);
+                        signals.drop_interrupts();
+                        keys = EventStream::new();
+                        r?
+                    } else {
+                        launch::run(&l, &apps, options, &launch::System, &mut *guard)?
+                    };
+                    app.launched(result);
                 }
             }
         }
@@ -182,6 +299,7 @@ async fn send(s: &ModelSender, m: ClientMsg) -> Result<(), vett_client::models::
         ClientMsg::Subscribe { tab } => s.subscribe(tab).await,
         ClientMsg::Unsubscribe { tab } => s.unsubscribe(tab).await,
         ClientMsg::Resync { tab } => s.resync(tab).await,
+        ClientMsg::Refresh { tab } => s.refresh(tab).await,
         ClientMsg::Action(a) => s.action(a).await,
         ClientMsg::Confirm(c) => s.confirm(c).await,
         _ => Ok(()),

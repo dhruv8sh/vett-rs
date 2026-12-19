@@ -15,9 +15,9 @@ use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, RequestId, Row,
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
-use vett_view::{Effect, KeyHelp, Move, TabView, ViewHost};
+use vett_view::{Effect, KeyHelp, Launch, Move, TabView, ViewHost};
 
-use super::effects;
+use super::launch::Launcher;
 use super::widget::GuiWidget;
 
 /// Builds the view host (again on every catalogue change, so edited packages reload).
@@ -194,12 +194,18 @@ pub struct Shell {
     form_errors: BTreeMap<String, String>,
     outbox: Vec<ClientMsg>,
     effects: Vec<UiEffect>,
-    open_tab: Option<TabId>,
+    /// A tab an `open_tab` effect asked for, and the query to give it.
+    open_tab: Option<(TabId, Option<String>)>,
+    launcher: Arc<dyn Launcher>,
+    /// `launch` effects waiting for [`Shell::settle`].
+    launches: Vec<Launch>,
 }
 
 impl Shell {
-    pub fn new(factory: HostFactory) -> Self {
+    pub fn new(factory: HostFactory, launcher: Arc<dyn Launcher>) -> Self {
         Shell {
+            launcher,
+            launches: Vec::new(),
             factory,
             host: None,
             status: Status::Connecting {
@@ -235,22 +241,18 @@ impl Shell {
         std::mem::take(&mut self.effects)
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
     pub fn active(&self) -> Option<&TabId> {
         self.active.as_ref()
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
     pub fn view(&self, tab: &str) -> Option<&TabView<GuiWidget>> {
         self.views.get(&TabId::from(tab))
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
     pub fn toasts(&self) -> &[Toast] {
         &self.toasts
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
     pub fn confirmation(&self) -> Option<&Confirmation> {
         self.confirm.as_ref()
     }
@@ -385,7 +387,10 @@ impl Shell {
                 let Some(p) = self.pending.remove(&r.id) else {
                     return;
                 };
-                self.outcome(p, r.outcome);
+                let (tab, action) = (p.tab.clone(), p.action.clone());
+                if let Some(result) = self.outcome(p, r.outcome) {
+                    self.on_result(&tab, &action, result).await;
+                }
             }
             ServerMsg::Diagnostics { diagnostics } => self.diagnostics = diagnostics,
             ServerMsg::Error(e) => self.toast(Level::Error, e.message),
@@ -393,9 +398,21 @@ impl Shell {
         }
     }
 
-    fn outcome(&mut self, p: Pending, outcome: ActionOutcome) {
+    /// Shows how an action ended; returns its `on_result` table (`{ action, ok, value?,
+    /// error? }`), or `None` while it waits for a confirmation.
+    fn outcome(&mut self, p: Pending, outcome: ActionOutcome) -> Option<Json> {
+        let action = p.action.clone();
+        let result = |ok: bool, key: &str, v: Json| {
+            let mut m = Map::new();
+            m.insert("action".into(), Json::String(action.clone()));
+            m.insert("ok".into(), Json::Bool(ok));
+            if !v.is_null() {
+                m.insert(key.into(), v);
+            }
+            Some(Json::Object(m))
+        };
         match outcome {
-            ActionOutcome::Done { .. } => {
+            ActionOutcome::Done { result: value } => {
                 if let Some(form) = &p.form {
                     if let Some(v) = self.views.get_mut(&p.tab) {
                         v.form_clear(form);
@@ -403,6 +420,7 @@ impl Shell {
                     self.form_errors.remove(form);
                 }
                 self.toast(Level::Success, format!("{} done", p.action));
+                result(true, "value", value)
             }
             ActionOutcome::Preview { preview } => {
                 let lines = effect_lines(&preview);
@@ -410,6 +428,7 @@ impl Shell {
                     Level::Info,
                     format!("{} (dry run): {}", p.action, lines.join("; ")),
                 );
+                result(true, "value", preview)
             }
             ActionOutcome::NeedsConfirmation { preview, token } => {
                 self.confirm = Some(Confirmation {
@@ -420,14 +439,30 @@ impl Shell {
                     token,
                     form: p.form,
                 });
+                None
             }
             ActionOutcome::Failed { error } => {
                 self.toast(
                     Level::Error,
                     format!("{} failed: {}", p.action, error.message),
                 );
+                result(false, "error", Json::String(error.message.into_owned()))
             }
-            _ => self.toast(Level::Info, format!("{}: unknown outcome", p.action)),
+            _ => {
+                self.toast(Level::Info, format!("{}: unknown outcome", p.action));
+                result(false, "error", Json::String("unknown outcome".into()))
+            }
+        }
+    }
+
+    /// Tells the view that started an action how it ended, and runs what it returns.
+    async fn on_result(&mut self, tab: &TabId, action: &str, result: Json) {
+        let Some(v) = self.views.get_mut(tab) else {
+            return;
+        };
+        match v.on_result(result).await {
+            Ok(effects) => self.run_in(Some(tab), effects, None),
+            Err(e) => self.toast(Level::Error, format!("{action}: {}", e.to_text())),
         }
     }
 
@@ -478,30 +513,17 @@ impl Shell {
                 }
             }
             Command::Button(effect) => {
-                let Some(v) = self.active_view() else {
+                let Some(v) = self.active_view_mut() else {
                     return;
                 };
-                match effects::parse(&effect, || v.action_rows()) {
-                    Ok(list) => {
-                        if let Some(q) = list.iter().find_map(|e| match e {
-                            Effect::Query(q) => Some(q.clone()),
-                            _ => None,
-                        }) && let Some(v) = self.active_view_mut()
-                        {
-                            v.set_query(q);
-                        }
-                        self.run(list, None);
-                    }
-                    Err(e) => self.toast(Level::Error, format!("button: {e}")),
+                match v.run_effects("button", &effect) {
+                    Ok(list) => self.run(list, None),
+                    Err(e) => self.toast(Level::Error, e.to_text()),
                 }
             }
             Command::Confirm(yes) => self.answer(yes),
             Command::DismissToast(id) => self.toasts.retain(|t| t.id != id),
         }
-    }
-
-    fn active_view(&self) -> Option<&TabView<GuiWidget>> {
-        self.active.as_ref().and_then(|a| self.views.get(a))
     }
 
     fn active_view_mut(&mut self) -> Option<&mut TabView<GuiWidget>> {
@@ -587,12 +609,18 @@ impl Shell {
         }
     }
 
-    /// Runs effects; `form` is the form an action submits.
+    /// Runs the active tab's effects; `form` is the form an action submits.
     fn run(&mut self, effects: Vec<Effect>, form: Option<&str>) {
+        let tab = self.active.clone();
+        self.run_in(tab.as_ref(), effects, form);
+    }
+
+    /// Runs effects of `tab`'s view (actions and refreshes go to that tab).
+    fn run_in(&mut self, tab: Option<&TabId>, effects: Vec<Effect>, form: Option<&str>) {
         for e in effects {
             match e {
                 Effect::Action { .. } => {
-                    let Some(tab) = self.active.clone() else {
+                    let Some(tab) = tab.cloned() else {
                         continue;
                     };
                     let id = self.request_id();
@@ -608,15 +636,14 @@ impl Shell {
                         self.outbox.push(ClientMsg::Action(req));
                     }
                 }
-                Effect::OpenTab(t) => {
-                    let tab = TabId::from(t.as_str());
-                    if self.tabs().iter().any(|i| i.id == tab) {
-                        // Selecting needs the async host; queue it as a command.
-                        self.open_tab = Some(tab);
-                    } else {
-                        self.toast(Level::Error, format!("no tab `{t}`"));
+                Effect::OpenTab(t) => self.queue_tab(&t, None),
+                Effect::OpenTabQuery { tab: t, query } => self.queue_tab(&t, Some(query)),
+                Effect::Refresh => {
+                    if let Some(tab) = tab.cloned() {
+                        self.outbox.push(ClientMsg::Refresh { tab });
                     }
                 }
+                Effect::Launch(l) => self.launches.push(l),
                 Effect::Notify(t) => self.toast(Level::Info, t),
                 Effect::Copy(t) => {
                     self.effects.push(UiEffect::Copy(t));
@@ -627,6 +654,16 @@ impl Shell {
                 // Applied by the view already.
                 _ => {}
             }
+        }
+    }
+
+    /// Selecting needs the async host: the switch waits for [`Shell::settle`].
+    fn queue_tab(&mut self, t: &str, query: Option<String>) {
+        let tab = TabId::from(t);
+        if self.tabs().iter().any(|i| i.id == tab) {
+            self.open_tab = Some((tab, query));
+        } else {
+            self.toast(Level::Error, format!("no tab `{t}`"));
         }
     }
 
@@ -651,10 +688,20 @@ impl Shell {
             .push(ClientMsg::Confirm(Confirm { id, token: c.token }));
     }
 
-    /// Switches to a tab an `open_tab` effect asked for.
+    /// Switches to a tab an `open_tab` effect asked for (setting its query), and runs the
+    /// queued launches, toasting how each went.
     pub async fn settle(&mut self) {
-        if let Some(t) = self.open_tab.take() {
-            self.select(t).await;
+        if let Some((t, query)) = self.open_tab.take() {
+            self.select(t.clone()).await;
+            if let (Some(q), Some(v)) = (query, self.views.get_mut(&t)) {
+                v.set_query(q);
+            }
+        }
+        for l in std::mem::take(&mut self.launches) {
+            match self.launcher.launch(l).await {
+                Ok(m) => self.toast(Level::Success, m),
+                Err(e) => self.toast(Level::Error, e),
+            }
         }
     }
 

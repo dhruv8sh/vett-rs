@@ -11,7 +11,9 @@
 //! - a `tree` node's `id` and a `list` item's `id` are for the view's own use.
 
 use std::borrow::Cow;
+use std::fmt;
 
+use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 use vett_engine::LuauType;
@@ -137,6 +139,7 @@ pub struct Field {
     pub label: String,
     pub kind: FieldKind,
     /// Choices for `select` and `multi`.
+    #[serde(default, deserialize_with = "opt_list")]
     pub options: Option<Vec<String>>,
     /// The initial value, used while the form has none for this field.
     pub value: Option<Json>,
@@ -174,12 +177,16 @@ pub struct Submit {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuiWidget {
     Col {
+        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
+        #[serde(default, deserialize_with = "opt_list")]
         sizes: Option<Vec<Size>>,
         gap: Option<f32>,
     },
     Row {
+        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
+        #[serde(default, deserialize_with = "opt_list")]
         sizes: Option<Vec<Size>>,
         gap: Option<f32>,
     },
@@ -200,6 +207,7 @@ pub enum GuiWidget {
     /// The model's rows, cursor and selection.
     Table {
         /// Column keys; default the model's columns.
+        #[serde(default, deserialize_with = "opt_list")]
         columns: Option<Vec<String>>,
         /// Show the rule tag column (default true).
         show_tags: Option<bool>,
@@ -207,6 +215,7 @@ pub enum GuiWidget {
         empty: Option<String>,
     },
     List {
+        #[serde(deserialize_with = "list")]
         items: Vec<ListItem>,
         /// 1-based.
         #[serde(default, deserialize_with = "de_index")]
@@ -220,6 +229,7 @@ pub enum GuiWidget {
         wrap: Option<bool>,
     },
     Spans {
+        #[serde(deserialize_with = "list")]
         spans: Vec<Span>,
     },
     Markdown {
@@ -230,6 +240,7 @@ pub enum GuiWidget {
         tone: Option<Tone>,
     },
     Kv {
+        #[serde(deserialize_with = "list")]
         pairs: Vec<KvPair>,
     },
     Progress {
@@ -238,6 +249,7 @@ pub enum GuiWidget {
         label: Option<String>,
     },
     Tree {
+        #[serde(deserialize_with = "list")]
         nodes: Vec<TreeNode>,
         /// 1-based, counting visible nodes depth first.
         #[serde(default, deserialize_with = "de_index")]
@@ -245,6 +257,7 @@ pub enum GuiWidget {
     },
     Form {
         id: String,
+        #[serde(deserialize_with = "list")]
         fields: Vec<Field>,
         submit: Submit,
     },
@@ -262,6 +275,47 @@ pub enum GuiWidget {
         text: String,
         url: String,
     },
+}
+
+/// A list that also accepts an empty table, which may cross from Luau as `{}`.
+fn list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct V<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = s.next_element()? {
+                out.push(v);
+            }
+            Ok(out)
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Vec<T>, A::Error> {
+            if m.next_key::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("expected a list, got a table with keys"));
+            }
+            Ok(Vec::new())
+        }
+    }
+    d.deserialize_any(V(std::marker::PhantomData))
+}
+
+/// [`list`], optional.
+fn opt_list<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(bound = "T: Deserialize<'de>")]
+    struct W<T>(#[serde(deserialize_with = "list")] Vec<T>);
+    Ok(Option::<W<T>>::deserialize(d)?.map(|w| w.0))
 }
 
 /// Luau numbers cross as floats; an index accepts any whole number `>= 1`.
@@ -344,6 +398,27 @@ impl GuiWidget {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn empty_tables_decode_as_empty_lists() {
+        let w: GuiWidget = serde_json::from_value(json!({
+            "type": "form", "id": "f",
+            "fields": [{ "key": "r", "label": "R", "kind": "select", "options": {} }],
+            "submit": { "label": "Go", "action": "a" }
+        }))
+        .unwrap();
+        let GuiWidget::Form { fields, .. } = w else {
+            panic!()
+        };
+        assert_eq!(fields[0].options, Some(Vec::new()));
+        let w: GuiWidget =
+            serde_json::from_value(json!({ "type": "col", "children": {} })).unwrap();
+        assert!(matches!(w, GuiWidget::Col { children, .. } if children.is_empty()));
+        let e =
+            serde_json::from_value::<GuiWidget>(json!({ "type": "col", "children": { "a": 1 } }))
+                .unwrap_err();
+        assert!(e.to_string().contains("table with keys"), "{e}");
+    }
 
     fn de(v: &Json) -> Result<GuiWidget, String> {
         serde_json::from_value(v.clone()).map_err(|e| e.to_string())

@@ -89,6 +89,8 @@ fn forward(scripting: &Arc<Scripting>, tab: TabId, out: Out) -> Option<JoinHandl
     if !send(&out, ServerMsg::Snapshot(snap)) {
         return None;
     }
+    // What the snapshot shows may be old (nobody watched the tab): refresh it now.
+    scripting.schedule(tab.clone());
     Some(tokio::spawn(async move {
         loop {
             match rx.recv().await {

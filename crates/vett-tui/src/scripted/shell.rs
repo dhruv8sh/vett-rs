@@ -1,6 +1,6 @@
 //! The scripted shell as a state machine: server messages and key presses in, client
 //! messages and local effects ([`Out`]) out. No terminal and no socket here; the runtime
-//! ([`super::run_scripted`]) does the I/O, tests drive it directly.
+//! ([`super::run`]) does the I/O, tests drive it directly.
 //!
 //! The shell owns only what the spec gives it: the tab bar, the query bar, project focus,
 //! the confirmation dialog, notifications, the diagnostics panel and the effects `copy`,
@@ -41,8 +41,22 @@ pub enum Out {
     Send(ClientMsg),
     Copy(String),
     OpenUrl(String),
+    /// Open a terminal, the editor or an agent session; report back with
+    /// [`ScriptedApp::launched`].
+    Launch(vett_view::Launch),
     Quit,
 }
+
+/// The shell's own keys, for the help screen.
+pub const GLOBAL_KEYS: &[(&str, &str)] = &[
+    ("tab/shift+tab", "next / previous tab"),
+    ("1-9", "go to tab"),
+    ("/", "edit the query (enter keeps, esc restores)"),
+    ("P", "focus projects"),
+    ("D", "package diagnostics"),
+    ("?", "this help"),
+    ("q, ctrl+c", "quit"),
+];
 
 /// How long a success or information message stays.
 pub const NOTICE_TTL: Duration = Duration::from_secs(3);
@@ -84,6 +98,8 @@ pub enum Mode {
         action: String,
         preview: Json,
     },
+    /// The key help (`?`); any key closes.
+    Help,
     /// Choosing the focused projects.
     Focus {
         items: Vec<(String, bool)>,
@@ -462,7 +478,7 @@ impl ScriptedApp {
             }
             ServerMsg::ActionResponse(r) => {
                 let p = self.pending.remove(&r.id);
-                self.outcome(p, r.outcome).await;
+                out = self.outcome(p, r.outcome).await;
             }
             ServerMsg::Error(e) => self.say(NoticeKind::Error, e.message),
             _ => {}
@@ -476,11 +492,54 @@ impl ScriptedApp {
         }
     }
 
-    async fn outcome(&mut self, p: Option<Pending>, outcome: ActionOutcome) {
+    /// Shows how an action ended, then tells the view that started it (`on_result`) and
+    /// runs what it returns.
+    async fn outcome(&mut self, p: Option<Pending>, outcome: ActionOutcome) -> Vec<Out> {
         let action = p
             .as_ref()
             .map_or("action", |p| p.action.as_str())
             .to_owned();
+        let result = match &outcome {
+            ActionOutcome::Done { result } => {
+                Some(serde_json::json!({ "action": action, "ok": true, "value": result }))
+            }
+            ActionOutcome::Preview { preview } => Some(
+                serde_json::json!({ "action": action, "ok": true, "value": preview, "dry_run": true }),
+            ),
+            ActionOutcome::Failed { error } => {
+                Some(serde_json::json!({ "action": action, "ok": false, "error": error.message }))
+            }
+            // Not a result yet: the confirmed request answers again.
+            _ => None,
+        };
+        let tab = p.as_ref().map(|p| p.tab.clone());
+        self.show_outcome(p, &action, outcome).await;
+        match (tab, result) {
+            (Some(tab), Some(result)) => self.view_result(&tab, result).await,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Calls `tab`'s `on_result` and applies its effects.
+    async fn view_result(&mut self, id: &TabId, result: Json) -> Vec<Out> {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return Vec::new();
+        };
+        match tab.view.on_result(result).await {
+            Ok(effects) => {
+                let out = self.effects(id, effects).await;
+                self.refresh().await;
+                out
+            }
+            Err(e) => {
+                tab.key_error = Some(e);
+                Vec::new()
+            }
+        }
+    }
+
+    async fn show_outcome(&mut self, p: Option<Pending>, action: &str, outcome: ActionOutcome) {
+        let action = action.to_owned();
         match outcome {
             ActionOutcome::Done { .. } => {
                 if let Some(Pending {
@@ -522,6 +581,14 @@ impl ScriptedApp {
         }
     }
 
+    /// How a [`Out::Launch`] went: the runtime's notice, or the error.
+    pub fn launched(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(t) => self.say(NoticeKind::Success, t),
+            Err(e) => self.say(NoticeKind::Error, e),
+        }
+    }
+
     // ---- keys ----
 
     /// Handles a key press.
@@ -555,7 +622,7 @@ impl ScriptedApp {
                 self.say(NoticeKind::Info, format!("{action}: cancelled"));
                 return Vec::new();
             }
-            Mode::Preview { .. } => {
+            Mode::Preview { .. } | Mode::Help => {
                 self.mode = Mode::Normal;
                 return Vec::new();
             }
@@ -660,6 +727,10 @@ impl ScriptedApp {
                 self.mode = Mode::Focus { items, cursor: 0 };
                 Vec::new()
             }
+            "?" => {
+                self.mode = Mode::Help;
+                Vec::new()
+            }
             "D" => {
                 self.show_diagnostics = !self.show_diagnostics;
                 Vec::new()
@@ -706,8 +777,30 @@ impl ScriptedApp {
                         .unwrap_or_default();
                     self.mode = Mode::Query { prev };
                 }
+                Effect::OpenTabQuery { tab: t, query } => {
+                    let t = TabId::from(t);
+                    out.extend(self.switch(&t).await);
+                    if self.active.as_ref() == Some(&t)
+                        && let Some(open) = self.tabs.get_mut(&t)
+                    {
+                        open.view.set_query(query);
+                        self.refresh().await;
+                    }
+                }
+                Effect::Refresh => {
+                    if self.connected {
+                        out.push(Out::Send(ClientMsg::Refresh { tab: tab.clone() }));
+                    }
+                }
+                Effect::Launch(l) => out.push(Out::Launch(l)),
                 // Already applied by the view.
-                _ => {}
+                Effect::Query(_) => {}
+                // `Effect` is non-exhaustive: a new effect this shell does not know yet is
+                // shown, never dropped silently.
+                other => self.say(
+                    NoticeKind::Error,
+                    format!("this terminal cannot run the effect {other:?}"),
+                ),
             }
         }
         out
@@ -1081,9 +1174,39 @@ impl ScriptedApp {
                     Style::new().cyan(),
                 );
             }
+            Mode::Help => dialog(
+                frame,
+                " Keys ",
+                self.help_lines(),
+                Line::from("any key closes".dim()),
+                Style::new().cyan(),
+            ),
             Mode::Normal | Mode::Query { .. } => {}
         }
         drawn
+    }
+
+    /// The help screen: the active view's keys, then the shell's.
+    pub fn help_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let row = |k: &str, h: &str| {
+            Line::from(vec![
+                Span::styled(format!("{k:>13}"), KEY),
+                Span::from(format!("  {h}")),
+            ])
+        };
+        lines.push(Line::from("Everywhere".bold()));
+        for (k, h) in GLOBAL_KEYS {
+            lines.push(row(k, h));
+        }
+        if let Some(t) = self.active_tab() {
+            lines.push(Line::default());
+            lines.push(Line::from(t.view.info().title.clone().bold()));
+            for k in t.view.key_help() {
+                lines.push(row(&k.key, &k.help));
+            }
+        }
+        lines
     }
 
     fn bar_line(&self) -> Line<'static> {
@@ -1186,6 +1309,7 @@ impl ScriptedApp {
             ("1-9", "tab"),
             ("P", "focus"),
             ("D", "diagnostics"),
+            ("?", "help"),
             ("q", "quit"),
         ] {
             spans.push(Span::styled(k, KEY));

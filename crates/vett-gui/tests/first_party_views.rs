@@ -1,20 +1,20 @@
-//! Every first-party `gui` view rendered into the GUI's widget set through `TabView`: on
-//! open, after each of its keys, and after clicking each of its buttons.
-//!
-//! vett-gui is a binary, so its widget module is compiled in here by path; the shell state
-//! machine (`scripted::shell`) depends on the whole app and cannot be reached from a test.
+//! Every first-party `gui` view rendered into the GUI's widget set: through `TabView` (on
+//! open, after each of its keys, after clicking each of its buttons) and through the real
+//! shell state machine (`vett_gui::scripted::shell::Shell`).
 
-#![allow(dead_code, reason = "the widget module is compiled in whole")]
-
-#[path = "../src/scripted/widget.rs"]
-mod widget;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value as Json, json};
+use vett_gui::scripted::launch::Launcher;
+use vett_gui::scripted::shell::{Body, Command, HostFactory, Level, Shell};
+use vett_gui::scripted::widget::GuiWidget;
 use vett_protocol::{
-    Column, ModelSnapshot, Row, RuleTag, Schema, Surface, TabInfo, Tone, Value, ValueKind,
+    Catalogue, Column, ModelSnapshot, Row, RuleTag, Schema, ServerMsg, Surface, TabInfo, Tone,
+    Value, ValueKind,
 };
-use vett_view::{TabView, ViewHost};
-use widget::GuiWidget;
+use vett_view::{Launch, TabView, ViewHost};
 
 /// `(tab, package)` of every first-party tab.
 const TABS: &[(&str, &str)] = &[
@@ -136,9 +136,7 @@ async fn open(h: &ViewHost, tab: &str, package: &str) -> TabView<GuiWidget> {
 }
 
 async fn render(v: &TabView<GuiWidget>, what: &str) -> GuiWidget {
-    v.render()
-        .await
-        .unwrap_or_else(|e| panic!("{what}: {e}"))
+    v.render().await.unwrap_or_else(|e| panic!("{what}: {e}"))
 }
 
 /// Every button in the tree: `(label, effect)`.
@@ -216,5 +214,104 @@ async fn gui_buttons_reach_the_model() {
     assert!(
         matches!(&e[..], [vett_view::Effect::Action { action, .. }] if action == "raise"),
         "{e:?}"
+    );
+}
+
+/// Records launches; never starts anything.
+#[derive(Default)]
+struct NoLaunch(Mutex<Vec<Launch>>);
+
+impl Launcher for NoLaunch {
+    fn launch(
+        &self,
+        l: Launch,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        self.0.lock().unwrap().push(l);
+        Box::pin(async { Ok("launched".to_owned()) })
+    }
+}
+
+/// The first-party host, built once and shared (it is cheap to clone).
+async fn first_party() -> HostFactory {
+    let h = host().await;
+    Arc::new(move || {
+        let h = h.clone();
+        Box::pin(async move { h })
+    })
+}
+
+async fn shell_on(factory: &HostFactory, tab: &str, launcher: Arc<NoLaunch>) -> Shell {
+    let tabs = TABS
+        .iter()
+        .enumerate()
+        .map(|(i, (t, p))| TabInfo {
+            position: i32::try_from(i).unwrap(),
+            ..info(t, p)
+        })
+        .collect();
+    let mut s = Shell::new(factory.clone(), launcher);
+    s.connected(Catalogue { tabs, rev: 1 }, Vec::new()).await;
+    s.command(Command::SelectTab(tab.into())).await;
+    s.server(ServerMsg::Snapshot(snapshot(tab))).await;
+    s
+}
+
+/// The frame's body is a tree and no error was toasted.
+async fn frame_ok(s: &mut Shell, what: &str) -> GuiWidget {
+    let f = s.frame().await;
+    let errors: Vec<_> = f
+        .toasts
+        .iter()
+        .filter(|t| t.level == Level::Error)
+        .map(|t| t.text.clone())
+        .collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
+    match f.body {
+        Body::Tree(t) => t,
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn every_gui_view_runs_in_the_shell() {
+    let launcher = Arc::new(NoLaunch::default());
+    let f = first_party().await;
+    for (tab, _) in TABS {
+        let mut s = shell_on(&f, tab, launcher.clone()).await;
+        let tree = frame_ok(&mut s, tab).await;
+        let keys: Vec<String> = s
+            .view(tab)
+            .unwrap()
+            .key_help()
+            .into_iter()
+            .filter(|k| k.from_view)
+            .map(|k| k.key)
+            .collect();
+        for k in &keys {
+            let mut s = shell_on(&f, tab, launcher.clone()).await;
+            s.command(Command::Key(k.clone())).await;
+            let after = frame_ok(&mut s, &format!("{tab} `{k}`")).await;
+            let mut bs = Vec::new();
+            buttons(&after, &mut bs);
+            for (label, effect) in bs {
+                let mut s = shell_on(&f, tab, launcher.clone()).await;
+                s.command(Command::Key(k.clone())).await;
+                s.frame().await;
+                s.command(Command::Button(effect)).await;
+                frame_ok(&mut s, &format!("{tab} `{k}` button {label}")).await;
+            }
+        }
+        let mut bs = Vec::new();
+        buttons(&tree, &mut bs);
+        for (label, effect) in bs {
+            let mut s = shell_on(&f, tab, launcher.clone()).await;
+            s.frame().await;
+            s.command(Command::Button(effect)).await;
+            frame_ok(&mut s, &format!("{tab} button {label}")).await;
+        }
+    }
+    assert!(
+        !launcher.0.lock().unwrap().is_empty(),
+        "some first-party button launches something"
     );
 }

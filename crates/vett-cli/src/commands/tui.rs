@@ -28,16 +28,14 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     // matching one if it was stopped.
     crate::version::check(ctx).await;
     ctx.client.get::<StatusDto>(routes::STATUS).await?;
-    // The launch form opens windows from here; a broken config file only disables that.
+    // Views open terminals and agent sessions from here; a broken config file only
+    // disables that config.
     let config = vett_daemon::config::Config::load(&ctx.paths.config_file()).unwrap_or_default();
     let options = vett_tui::Options {
         terminal: config.terminal.command,
         claude: config.agents.claude,
-        codex: config.agents.codex,
-        launchers: ctx.paths.data_dir.join("launchers"),
-        embed: None,
     };
-    vett_tui::run(ctx.plain_client.clone(), options)
+    vett_tui::run(ctx.plain_client.clone(), ctx.paths.clone(), options)
         .await
         .map_err(|e| ErrorBody::internal(format!("the terminal UI failed: {e:#}")))
 }

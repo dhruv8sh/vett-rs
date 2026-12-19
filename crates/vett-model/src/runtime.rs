@@ -198,6 +198,14 @@ impl Models {
         Ok((snap.clone(), slot.tx.subscribe()))
     }
 
+    /// Whether anyone receives the tab's deltas. Tabs nobody watches are not refreshed:
+    /// their sources may call GitHub, and the next subscriber refreshes them anyway.
+    pub fn is_watched(&self, id: &TabId) -> bool {
+        self.slots
+            .get(id)
+            .is_some_and(|s| s.tx.receiver_count() > 0)
+    }
+
     /// Tabs an event of `kind` refreshes.
     pub fn tabs_for_event(&self, kind: &str) -> Vec<TabId> {
         self.slots

@@ -128,6 +128,7 @@ async fn flush(shell: &mut Shell, sender: &ModelSender) -> bool {
             ClientMsg::Subscribe { tab } => sender.subscribe(tab).await,
             ClientMsg::Unsubscribe { tab } => sender.unsubscribe(tab).await,
             ClientMsg::Resync { tab } => sender.resync(tab).await,
+            ClientMsg::Refresh { tab } => sender.refresh(tab).await,
             ClientMsg::Action(a) => sender.action(a).await,
             ClientMsg::Confirm(c) => sender.confirm(c).await,
             ClientMsg::Ping { nonce } => sender.ping(nonce).await,
@@ -159,7 +160,8 @@ async fn run<W: Waker>(
     factory: HostFactory,
     client: Option<Client>,
 ) {
-    let mut shell = Shell::new(factory);
+    let launcher = Arc::new(super::launch::SystemLauncher::new(client.clone()));
+    let mut shell = Shell::new(factory, launcher);
     let mut backoff = BACKOFF_MIN;
     let mut attempt = 0u32;
     let info = ClientInfo {

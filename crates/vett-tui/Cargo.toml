@@ -27,11 +27,11 @@ futures.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 mlua.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

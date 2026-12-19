@@ -1560,3 +1560,166 @@ async fn end_to_end_with_a_real_package() {
         "view state survives"
     );
 }
+
+// ------------------------------------------------------------------ newer effects
+
+const FX_VIEW: &str = r#"{
+  render = function(model, state)
+    return { type = "text", text = "mode=" .. tostring(state.mode) .. " last=" .. tostring(state.last) }
+  end,
+  keys = {
+    t = { help = "items for alpha", run = function() return { open_tab = { tab = "items", query = "project:alpha" } } end },
+    r = { help = "refresh", run = function() return { refresh = true } end },
+    e = { help = "edit", run = function() return { launch = { kind = "editor", path = "/w/f.rs" } } end },
+    a = { help = "agent", run = function() return { launch = { kind = "agent", path = "/w", task = "t", mode = "plan" } } end },
+    s = { help = "submit", run = function(model, state) return { action = "create", state = { mode = "form" } } end },
+  },
+  on_result = function(model, state, result)
+    if result.ok then
+      return { state = { last = result.action .. ":" .. tostring(result.value) }, notify = "closed" }
+    end
+    return { state = { mode = "form", last = "error:" .. result.error } }
+  end,
+}"#;
+
+async fn fx() -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    package(
+        &path,
+        "views",
+        &[("fx.tui", FX_VIEW), ("items.tui", ITEMS_VIEW)],
+    );
+    let mut app = ScriptedApp::new(factory(path.clone())).await;
+    let d = app.host().host().diagnostics();
+    assert!(d.is_empty(), "{d:#?}");
+    app.connect(
+        catalogue(1, vec![info("fx", 0), info("items", 1)]),
+        Vec::new(),
+    )
+    .await;
+    Harness {
+        _dir: dir,
+        path,
+        app,
+    }
+}
+
+fn tree_text(app: &ScriptedApp) -> String {
+    match app.active_tab().unwrap().shown().unwrap() {
+        TuiWidget::Text { text, .. } => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn open_tab_with_a_query_switches_and_filters() {
+    let mut h = fx().await;
+    let out = h.app.key(key('t')).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("items")));
+    assert_eq!(h.app.active_tab().unwrap().view.query(), "project:alpha");
+    assert!(sent(&out).contains(&&ClientMsg::Subscribe {
+        tab: "items".into()
+    }));
+}
+
+#[tokio::test]
+async fn refresh_asks_the_daemon_for_this_tab() {
+    let mut h = fx().await;
+    assert_eq!(
+        h.app.key(key('r')).await,
+        [Out::Send(ClientMsg::Refresh { tab: "fx".into() })]
+    );
+    // Offline: nothing to send.
+    h.app.disconnect();
+    nothing(&h.app.key(key('r')).await);
+}
+
+#[tokio::test]
+async fn launches_reach_the_runtime_and_report_back() {
+    let mut h = fx().await;
+    assert_eq!(
+        h.app.key(key('e')).await,
+        [Out::Launch(vett_view::Launch::Editor {
+            path: "/w/f.rs".into()
+        })]
+    );
+    assert!(matches!(
+        h.app.key(key('a')).await.as_slice(),
+        [Out::Launch(vett_view::Launch::Agent { mode: Some(m), .. })] if m == "plan"
+    ));
+    h.app.launched(Ok("edited f.rs".into()));
+    let n = h.app.notice().unwrap();
+    assert_eq!(
+        (n.kind, n.text.as_str()),
+        (NoticeKind::Success, "edited f.rs")
+    );
+    h.app.launched(Err("no terminal found".into()));
+    assert_eq!(h.app.notice().unwrap().kind, NoticeKind::Error);
+}
+
+#[tokio::test]
+async fn on_result_tells_the_view_how_its_action_ended() {
+    let mut h = fx().await;
+    let id = action_id(&h.app.key(key('s')).await);
+    assert_eq!(tree_text(&h.app), "mode=form last=nil");
+    h.app
+        .server(respond(id, ActionOutcome::Done { result: json!(7) }))
+        .await;
+    // The view closed its form and its notify won over the shell's "done".
+    assert_eq!(tree_text(&h.app), "mode=nil last=create:7");
+    assert_eq!(h.app.notice().unwrap().text, "closed");
+
+    let id = action_id(&h.app.key(key('s')).await);
+    h.app
+        .server(respond(
+            id,
+            ActionOutcome::Failed {
+                error: PrimError::new(ErrKind::External, "bad title"),
+            },
+        ))
+        .await;
+    assert_eq!(tree_text(&h.app), "mode=form last=error:bad title");
+}
+
+#[tokio::test]
+async fn on_result_waits_for_the_confirmed_answer() {
+    let mut h = fx().await;
+    let id = action_id(&h.app.key(key('s')).await);
+    h.app
+        .server(respond(
+            id,
+            ActionOutcome::NeedsConfirmation {
+                preview: Json::Null,
+                token: ConfirmToken("tok".into()),
+            },
+        ))
+        .await;
+    assert_eq!(tree_text(&h.app), "mode=form last=nil");
+    let out = h.app.key(key('y')).await;
+    let [ClientMsg::Confirm(c)] = sent(&out).as_slice() else {
+        panic!("{out:?}")
+    };
+    h.app
+        .server(respond(
+            c.id,
+            ActionOutcome::Done {
+                result: json!("ok"),
+            },
+        ))
+        .await;
+    assert_eq!(tree_text(&h.app), "mode=nil last=create:ok");
+}
+
+#[tokio::test]
+async fn help_lists_view_and_shell_keys() {
+    let mut h = fx().await;
+    h.app.key(key('?')).await;
+    assert_eq!(h.app.mode(), &Mode::Help);
+    let (buf, _) = app_screen(&h.app, 90, 40);
+    let s = screen(&buf);
+    assert!(s.contains("items for alpha"), "{s}");
+    assert!(s.contains("this help"), "{s}");
+    h.app.key(key('x')).await;
+    assert_eq!(h.app.mode(), &Mode::Normal);
+}

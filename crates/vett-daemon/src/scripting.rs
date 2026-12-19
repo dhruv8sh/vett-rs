@@ -99,7 +99,6 @@ impl Scripting {
             tracing::error!("scripting started twice");
         }
         s.arm_timers();
-        s.refresh_all();
         tokio::spawn(s.clone().bridge_events(state.bus.subscribe()));
         tokio::spawn(s.clone().bridge_plugins());
         s
@@ -223,7 +222,7 @@ impl Scripting {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
         self.arm_timers();
-        self.refresh_all();
+        // Sessions resubscribe on the new generation, which refreshes what they watch.
         self.generation.send_replace(generation);
         tracing::info!(generation, "scripts reloaded");
     }
@@ -249,15 +248,20 @@ impl Scripting {
         }
     }
 
+    /// Refreshes every watched tab.
     fn refresh_all(self: &Arc<Self>) {
         for t in self.loaded().models.catalogue().tabs {
             self.schedule(t.id);
         }
     }
 
-    /// Refreshes `tab` soon; triggers within [`COALESCE`] of each other run it once.
+    /// Refreshes `tab` soon if anyone watches it; triggers within [`COALESCE`] of each
+    /// other run it once. A tab nobody subscribes to is left alone: subscribing refreshes it.
     pub fn schedule(self: &Arc<Self>, tab: TabId) {
         let l = self.loaded();
+        if !l.models.is_watched(&tab) {
+            return;
+        }
         if !lock(&self.scheduled).insert((l.generation, tab.clone())) {
             return;
         }

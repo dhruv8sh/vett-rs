@@ -391,3 +391,37 @@ async fn the_client_library_talks_to_the_server() {
     }
     assert_eq!(snap.unwrap().rows.len(), 1);
 }
+
+/// Tabs nobody watches are not refreshed (their sources may call GitHub); subscribing
+/// refreshes them.
+#[tokio::test]
+async fn only_watched_tabs_refresh() {
+    let h = harness();
+    std::fs::write(h.project.path().join("Cargo.toml"), "").unwrap();
+    h.register().await;
+    let sc = Scripting::start(&h.state).await;
+    let cargo = TabId("cargo".into());
+    sc.schedule(cargo.clone());
+    h.state
+        .events
+        .emit(NewEvent {
+            kind: EventKind::ProjectRemoved,
+            project: None,
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let models = sc.loaded().models.clone();
+    assert_eq!(
+        models.snapshot(&cargo).unwrap().rev,
+        0,
+        "an unwatched tab refreshed"
+    );
+    let (_snap, _rx) = models.subscribe(&cargo).unwrap();
+    sc.schedule(cargo.clone());
+    eventually("the watched tab to refresh", || {
+        models.snapshot(&cargo).unwrap().rev > 0
+    })
+    .await;
+}

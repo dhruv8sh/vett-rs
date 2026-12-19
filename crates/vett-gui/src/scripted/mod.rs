@@ -1,15 +1,16 @@
 //! The scripted shell: tabs are Luau views (`gui.luau`) over daemon models.
 //!
-//! Nothing here uses vett-tui. The shell owns the tab bar, the query field, project focus,
-//! toasts, the confirmation dialog and the effects `copy`, `open_url` and `open_tab`;
-//! everything inside a tab is its view, drawn from a [`widget::GuiWidget`] tree.
+//! The shell owns the tab bar, the query field, project focus, toasts, the confirmation
+//! dialog and the effects (`copy`, `open_url`, `open_tab`, `refresh`, `launch`, and each
+//! action's `on_result`); everything inside a tab is its view, drawn from a
+//! [`widget::GuiWidget`] tree.
 //!
-//! Started by `vett-gui --scripted` or `VETT_GUI_SCRIPTED=1`.
+//! The only GUI: `vett-gui` (and `vett gui`) starts it.
 
 pub mod app;
-pub mod effects;
 pub mod format;
 pub mod keys;
+pub mod launch;
 pub mod render;
 pub mod session;
 pub mod shell;
@@ -20,12 +21,6 @@ mod tests;
 
 use eframe::egui;
 use vett_paths::Paths;
-
-/// Whether this run should start the scripted shell.
-pub fn selected(args: impl IntoIterator<Item = String>, env: Option<&str>) -> bool {
-    args.into_iter().any(|a| a == "--scripted")
-        || env.is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
-}
 
 /// Runs the scripted shell's window.
 pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {

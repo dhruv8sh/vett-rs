@@ -156,3 +156,11 @@ unsafe_code = "forbid"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# Luau is C compiled by mlua-sys's build script: unoptimised, every daemon start and
+# every view call in dev builds and tests is several times slower.
+[profile.dev.package.mlua-sys]
+opt-level = 3
+
+[profile.dev.package.luau0-src]
+opt-level = 3

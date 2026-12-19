@@ -58,4 +58,10 @@ note: future is not `Send` as this value is used across an await
   |                            ^^^^^ await occurs here, with `rc` maybe used later
 note: required by a bound in `vett_engine::__private::mlua::Lua::create_async_function`
  --> $CARGO/mlua-$VERSION/src/state.rs
+  |
+  |     pub fn create_async_function<F, A, FR, R>(&self, func: F) -> Result<Function>
+  |            --------------------- required by a bound in this associated function
+...
+  |         FR: Future<Output = Result<R>> + MaybeSend + 'static,
+  |                                          ^^^^^^^^^ required by this bound in `Lua::create_async_function`
   = note: this error originates in the attribute macro `primitive` (in Nightly builds, run with -Z macro-backtrace for more info)

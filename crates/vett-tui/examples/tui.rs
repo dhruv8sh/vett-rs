@@ -9,5 +9,6 @@ use vett_paths::Paths;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let paths = Paths::resolve()?;
-    vett_tui::run(Client::new(paths.socket()), vett_tui::Options::default()).await
+    let client = Client::new(paths.socket());
+    vett_tui::run(client, paths, vett_tui::Options::default()).await
 }

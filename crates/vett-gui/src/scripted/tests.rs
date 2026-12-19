@@ -1,16 +1,20 @@
 //! The shell without a window, over real Luau view packages in a tempdir.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
-use serde_json::json;
+use serde_json::{Value as Json, json};
+use vett_launch::terminal::{Kind, Terminal};
 use vett_protocol::{
     ActionOutcome, ActionResponse, Catalogue, ClientMsg, Column, ConfirmToken, Field, FieldKind,
     ModelDelta, ModelSnapshot, RequestId, Row, RowOp, Schema, ServerMsg, Surface, TabId, TabInfo,
     ValueKind,
 };
-use vett_view::ViewHost;
+use vett_view::{Launch, ViewHost};
 
+use super::launch::{Launcher, Resolved, Spawn, Spawned, SystemLauncher};
 use super::shell::{Body, Command, HostFactory, Level, Shell, UiEffect};
 use super::widget::GuiWidget;
 
@@ -110,7 +114,7 @@ async fn shell() -> (tempfile::TempDir, Shell) {
     let d = tempfile::tempdir().unwrap();
     write(d.path(), "items", "items", ITEMS_VIEW);
     write(d.path(), "other", "other", BROKEN_VIEW);
-    let mut s = Shell::new(factory(d.path().to_path_buf()));
+    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
     s.connected(catalogue(1, &[("items", 0), ("other", 1)]), Vec::new())
         .await;
     s.server(ServerMsg::Snapshot(snap(
@@ -590,7 +594,7 @@ async fn diagnostics_are_listed() {
 #[tokio::test]
 async fn tabs_without_a_gui_view_use_the_default_table() {
     let d = tempfile::tempdir().unwrap();
-    let mut s = Shell::new(factory(d.path().to_path_buf()));
+    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
     s.connected(catalogue(1, &[("plain", 0)]), Vec::new()).await;
     s.server(ServerMsg::Snapshot(snap("plain", 1, &[("a", "x")])))
         .await;
@@ -616,4 +620,409 @@ async fn first_party_packages_load_for_the_gui() {
         .filter(|d| d.severity == vett_lua::Severity::Error)
         .collect();
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// ---- effects added with vett-view's launch/refresh/open_tab-query and on_result ----
+
+/// Records launches; a path of `/bad` fails.
+#[derive(Default)]
+struct FakeLauncher(Mutex<Vec<Launch>>);
+
+impl FakeLauncher {
+    fn new() -> Arc<Self> {
+        Arc::new(FakeLauncher::default())
+    }
+}
+
+impl Launcher for FakeLauncher {
+    fn launch(
+        &self,
+        l: Launch,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        let bad = matches!(&l, Launch::Terminal { path } if path == "/bad");
+        self.0.lock().unwrap().push(l);
+        Box::pin(async move {
+            if bad {
+                Err("cannot start kitty: nope".into())
+            } else {
+                Ok("launched".into())
+            }
+        })
+    }
+}
+
+const FX_VIEW: &str = r#"{
+  render = function(model, state)
+    if state.mode == "new" then
+      return { type = "col", children = {
+        { type = "text", text = "form open" },
+        { type = "form", id = "new", fields = { { key = "title", label = "Title", kind = "text" } },
+          submit = { label = "Create", action = "create" } },
+      } }
+    end
+    return { type = "text", text = "closed " .. tostring(state.last) }
+  end,
+  keys = {
+    n = { run = function() return { state = { mode = "new" } } end },
+    q = { run = function() return { open_tab = { tab = "items", query = "project:web" } } end },
+    r = { run = function() return { refresh = true } end },
+    t = { run = function() return { launch = { kind = "terminal", path = "/w" } } end },
+    b = { run = function() return { launch = { kind = "terminal", path = "/bad" } } end },
+  },
+  on_result = function(model, state, result)
+    if result.ok then
+      return { state = { last = result.action }, notify = "closed " .. result.action }
+    end
+    return { state = { mode = state.mode, last = "err:" .. tostring(result.error) } }
+  end,
+}"#;
+
+async fn fx_shell() -> (tempfile::TempDir, Shell, Arc<FakeLauncher>) {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "fx", "fx", FX_VIEW);
+    write(d.path(), "items", "items", ITEMS_VIEW);
+    let launcher = FakeLauncher::new();
+    let mut s = Shell::new(factory(d.path().to_path_buf()), launcher.clone());
+    s.connected(catalogue(1, &[("fx", 0), ("items", 1)]), Vec::new())
+        .await;
+    s.server(ServerMsg::Snapshot(snap("fx", 1, &[("a", "vett")])))
+        .await;
+    s.take_outbox();
+    (d, s, launcher)
+}
+
+fn body_text(f: &super::shell::Frame) -> String {
+    format!("{:?}", f.body)
+}
+
+#[tokio::test]
+async fn open_tab_with_a_query_switches_and_sets_it() {
+    let (_d, mut s, _) = fx_shell().await;
+    s.command(Command::Key("q".into())).await;
+    let f = s.frame().await;
+    assert_eq!(f.active, Some(TabId::from("items")));
+    assert_eq!(f.query, "project:web");
+    assert_eq!(s.view("items").unwrap().query(), "project:web");
+}
+
+#[tokio::test]
+async fn refresh_asks_the_daemon_for_the_tab() {
+    let (_d, mut s, _) = fx_shell().await;
+    s.command(Command::Key("r".into())).await;
+    assert_eq!(
+        s.take_outbox(),
+        [ClientMsg::Refresh {
+            tab: TabId::from("fx")
+        }]
+    );
+    s.command(Command::Button(json!({ "refresh": true }))).await;
+    assert_eq!(s.take_outbox().len(), 1);
+}
+
+#[tokio::test]
+async fn launches_go_to_the_launcher_and_toast() {
+    let (_d, mut s, launcher) = fx_shell().await;
+    s.command(Command::Key("t".into())).await;
+    s.command(Command::Button(json!({
+        "launch": { "kind": "agent", "path": "/w", "task": "t1", "mode": "plan" }
+    })))
+    .await;
+    assert!(launcher.0.lock().unwrap().is_empty(), "waits for settle");
+    s.frame().await;
+    assert_eq!(
+        *launcher.0.lock().unwrap(),
+        [
+            Launch::Terminal { path: "/w".into() },
+            Launch::Agent {
+                path: "/w".into(),
+                task: Some("t1".into()),
+                prompt: None,
+                mode: Some("plan".into()),
+                effort: None,
+                model: None
+            }
+        ]
+    );
+    assert_eq!(
+        s.toasts()
+            .iter()
+            .filter(|t| t.level == Level::Success && t.text == "launched")
+            .count(),
+        2
+    );
+    s.command(Command::Key("b".into())).await;
+    s.frame().await;
+    let last = s.toasts().last().unwrap();
+    assert_eq!(
+        (last.level, last.text.as_str()),
+        (Level::Error, "cannot start kitty: nope")
+    );
+    s.command(Command::Button(
+        json!({ "launch": { "kind": "shell", "path": "/" } }),
+    ))
+    .await;
+    assert!(
+        s.toasts().last().unwrap().text.contains("launch"),
+        "bad launch tables are refused: {:?}",
+        s.toasts()
+    );
+    assert_eq!(launcher.0.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn on_result_closes_the_form_after_success() {
+    let (_d, mut s, _) = fx_shell().await;
+    s.command(Command::Key("n".into())).await;
+    assert!(body_text(&s.frame().await).contains("form open"));
+    s.command(Command::FormSet {
+        form: "new".into(),
+        key: "title".into(),
+        value: json!("T"),
+    })
+    .await;
+    s.command(Command::FormSubmit {
+        form: "new".into(),
+        action: "create".into(),
+        args: Json::Null,
+    })
+    .await;
+    let id = action_id(&s.take_outbox());
+    // A failure keeps it open and tells the view why.
+    s.server(respond(
+        id,
+        ActionOutcome::Failed {
+            error: vett_engine::PrimError::new(vett_engine::ErrKind::InvalidArgs, "bad title"),
+        },
+    ))
+    .await;
+    let f = s.frame().await;
+    assert!(body_text(&f).contains("form open"), "{f:?}");
+    assert_eq!(s.view("fx").unwrap().state()["last"], "err:bad title");
+    s.command(Command::FormSubmit {
+        form: "new".into(),
+        action: "create".into(),
+        args: Json::Null,
+    })
+    .await;
+    let id = action_id(&s.take_outbox());
+    s.server(respond(id, ActionOutcome::Done { result: json!(7) }))
+        .await;
+    let f = s.frame().await;
+    assert!(body_text(&f).contains("closed create"), "{f:?}");
+    assert!(s.toasts().iter().any(|t| t.text == "closed create"));
+}
+
+#[tokio::test]
+async fn on_result_follows_a_confirmation_to_the_originating_tab() {
+    let (_d, mut s, _) = fx_shell().await;
+    s.command(Command::Key("n".into())).await;
+    s.frame().await;
+    s.command(Command::FormSet {
+        form: "new".into(),
+        key: "title".into(),
+        value: json!("T"),
+    })
+    .await;
+    s.command(Command::FormSubmit {
+        form: "new".into(),
+        action: "create".into(),
+        args: Json::Null,
+    })
+    .await;
+    let id = action_id(&s.take_outbox());
+    s.server(respond(
+        id,
+        ActionOutcome::NeedsConfirmation {
+            preview: json!({}),
+            token: ConfirmToken("tok".into()),
+        },
+    ))
+    .await;
+    assert_eq!(s.view("fx").unwrap().state().get("last"), None, "not yet");
+    s.command(Command::SelectTab("items".into())).await;
+    s.command(Command::Confirm(true)).await;
+    let id = action_id(&s.take_outbox());
+    s.server(respond(
+        id,
+        ActionOutcome::Done {
+            result: json!(null),
+        },
+    ))
+    .await;
+    assert_eq!(s.view("fx").unwrap().state()["last"], "create");
+}
+
+// ---- the system launcher, with a fake spawner ----
+
+#[derive(Default)]
+struct FakeSpawn {
+    seen: Mutex<Vec<Spawned>>,
+    fail: bool,
+}
+
+impl Spawn for FakeSpawn {
+    fn spawn(&self, p: &Spawned) -> std::io::Result<()> {
+        self.seen.lock().unwrap().push(p.clone());
+        if self.fail {
+            Err(std::io::Error::other("no such program"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn kitty() -> Resolved {
+    Resolved {
+        terminal: Some(Ok(Terminal {
+            kind: Kind::Kitty,
+            program: "kitty".into(),
+        })),
+        shell: "/bin/zsh".into(),
+        claude: "claude".into(),
+        ..Resolved::default()
+    }
+}
+
+fn args(p: &Spawned) -> Vec<String> {
+    p.args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn system(fail: bool) -> (SystemLauncher, Arc<FakeSpawn>) {
+    let spawn = Arc::new(FakeSpawn {
+        fail,
+        ..FakeSpawn::default()
+    });
+    (SystemLauncher::with_spawner(None, spawn.clone()), spawn)
+}
+
+#[test]
+fn terminal_launch_opens_the_shell_in_the_path() {
+    let (l, spawn) = system(false);
+    let msg = l
+        .run(
+            Launch::Terminal {
+                path: "/w/x".into(),
+            },
+            kitty(),
+        )
+        .unwrap();
+    assert_eq!(msg, "opened kitty in /w/x");
+    let seen = spawn.seen.lock().unwrap();
+    assert_eq!(seen[0].program, "kitty");
+    assert_eq!(seen[0].cwd, PathBuf::from("/w/x"));
+    assert!(args(&seen[0]).contains(&"/bin/zsh".to_owned()), "{seen:?}");
+}
+
+#[test]
+fn editor_launch_uses_the_setting_then_the_environment() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().to_string_lossy().into_owned();
+    let (l, spawn) = system(false);
+    let r = Resolved {
+        editor: Some("code -w".into()),
+        visual: Some("nvim".into()),
+        ..Resolved::default()
+    };
+    l.run(Launch::Editor { path: path.clone() }, r).unwrap();
+    let r = Resolved {
+        visual: Some("nvim".into()),
+        ..Resolved::default()
+    };
+    l.run(Launch::Editor { path: path.clone() }, r).unwrap();
+    let seen = spawn.seen.lock().unwrap();
+    assert_eq!(seen[0].program, "code");
+    assert_eq!(args(&seen[0]), ["-w".to_owned(), path.clone()]);
+    assert_eq!(seen[0].cwd, d.path());
+    assert_eq!(seen[1].program, "nvim");
+    let r = Resolved {
+        editor: Some("'unclosed".into()),
+        ..Resolved::default()
+    };
+    assert!(
+        l.run(Launch::Editor { path }, r)
+            .unwrap_err()
+            .contains("badly quoted")
+    );
+}
+
+#[test]
+fn agent_launch_plans_a_claude_session() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().to_string_lossy().into_owned();
+    let (l, spawn) = system(false);
+    let agent = |mode: Option<&str>, effort: Option<&str>| Launch::Agent {
+        path: path.clone(),
+        task: Some("t1".into()),
+        prompt: Some("fix it".into()),
+        mode: mode.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        model: Some("opus".into()),
+    };
+    let msg = l.run(agent(Some("edit"), Some("high")), kitty()).unwrap();
+    assert_eq!(msg, "launched t1 in kitty");
+    let seen = spawn.seen.lock().unwrap().clone();
+    assert_eq!(seen[0].program, "kitty");
+    assert_eq!(seen[0].cwd, d.path());
+    let a = args(&seen[0]);
+    for want in [
+        "VETT_TASK=t1",
+        "claude",
+        "--permission-mode",
+        "acceptEdits",
+        "--effort",
+        "high",
+        "--model",
+        "opus",
+        "fix it",
+    ] {
+        assert!(a.iter().any(|x| x == want), "{want} in {a:?}");
+    }
+    assert!(
+        l.run(agent(Some("yolo"), None), kitty())
+            .unwrap_err()
+            .contains("unknown launch mode")
+    );
+    assert!(
+        l.run(agent(None, Some("huge")), kitty())
+            .unwrap_err()
+            .contains("unknown effort")
+    );
+    let no_terminal = Resolved {
+        terminal: Some(Err("no terminal found".into())),
+        ..kitty()
+    };
+    assert_eq!(
+        l.run(agent(None, None), no_terminal).unwrap_err(),
+        "no terminal found"
+    );
+    let missing = Launch::Agent {
+        path: "/nonexistent/vett-wt".into(),
+        task: None,
+        prompt: None,
+        mode: None,
+        effort: None,
+        model: None,
+    };
+    assert!(
+        l.run(missing, kitty())
+            .unwrap_err()
+            .contains("worktree is missing")
+    );
+    assert_eq!(
+        spawn.seen.lock().unwrap().len(),
+        1,
+        "failures spawn nothing"
+    );
+}
+
+#[test]
+fn spawn_failures_are_errors() {
+    let (l, _) = system(true);
+    let e = l
+        .run(Launch::Terminal { path: "/w".into() }, kitty())
+        .unwrap_err();
+    assert_eq!(e, "cannot start kitty: no such program");
 }
