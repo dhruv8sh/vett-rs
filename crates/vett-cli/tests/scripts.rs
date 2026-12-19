@@ -252,7 +252,7 @@ fn lua_test_reports_a_file_that_does_not_load() {
 #[test]
 fn lua_check_local_packages() {
     let env = Env::new();
-    let good = env.root().join("good");
+    let good = env.root().join("tools");
     write(&good.join("init.luau"), TOOLS);
     let out = env.out(&["lua", "check", good.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
@@ -278,6 +278,22 @@ fn lua_check_local_packages() {
 
     let (code, v) = env.json(&["lua", "check", env.root().join("nothing").to_str().unwrap()]);
     assert_eq!(code, 3, "{v}");
+}
+
+/// A package that compiles but does not load (here a name that is not lowercase) is an
+/// error: check loads packages, as the daemon would.
+#[test]
+fn lua_check_loads_the_manifest() {
+    let env = Env::new();
+    let pkg = env.root().join("shout");
+    write(
+        &pkg.join("init.luau"),
+        r#"return vett.package({ name = "Shout", version = "1.0.0" })"#,
+    );
+    let out = env.out(&["lua", "check", pkg.to_str().unwrap()]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(t.contains("Shout") && t.contains("[a-z]"), "{t}");
 }
 
 // ---- vett api stubs ----

@@ -126,6 +126,26 @@ pub async fn inspect(dirs: &[PathBuf]) -> Result<Host, ErrorBody> {
         .await)
 }
 
+/// Everything wrong with local packages: each file's syntax, then, for packages that
+/// compile, a sandboxed load (manifest, names, caps, exports, `require`), as the daemon
+/// would load them.
+pub async fn local_diagnostics(dirs: &[PathBuf]) -> Result<Vec<ScriptDiagnosticDto>, ErrorBody> {
+    let mut out = Vec::new();
+    let mut compiled = Vec::new();
+    for d in dirs {
+        let syntax = vett_lua::check_package(d);
+        if syntax.is_empty() {
+            compiled.push(d.clone());
+        }
+        out.extend(syntax.iter().map(|x| diag_dto(x, "check")));
+    }
+    if !compiled.is_empty() {
+        let host = inspect(&compiled).await?;
+        out.extend(host.diagnostics().iter().map(|x| diag_dto(x, "load")));
+    }
+    Ok(out)
+}
+
 /// A local diagnostic in the daemon's shape.
 pub fn diag_dto(d: &vett_lua::Diagnostic, source: &str) -> ScriptDiagnosticDto {
     ScriptDiagnosticDto {
@@ -179,12 +199,7 @@ async fn check(ctx: &Ctx, paths: &[PathBuf]) -> CmdResult {
         report("daemon", ctx.client.scripts().await?.diagnostics)
     } else {
         let dirs = all_package_dirs(paths)?;
-        let diags = dirs
-            .iter()
-            .flat_map(|d| vett_lua::check_package(d))
-            .map(|d| diag_dto(&d, "check"))
-            .collect();
-        report("local", diags)
+        report("local", local_diagnostics(&dirs).await?)
     };
     print_check(ctx.json, &report, paths.len());
     if report.errors > 0 {
