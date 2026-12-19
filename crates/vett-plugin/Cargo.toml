@@ -1,0 +1,47 @@
+[package]
+name = "vett-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-process plugins over JSON-RPC whose methods become vett primitives"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time", "sync", "macros", "rt"] }
+tracing.workspace = true
+vett-engine.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[features]
+# Builds `vett-plugin-fixture`, the scripted test plugin. Only the tests enable it.
+fixture = []
+
+[dev-dependencies]
+# Enables `fixture` for this crate's own tests so `CARGO_BIN_EXE_vett-plugin-fixture` exists.
+vett-plugin = { path = ".", features = ["fixture"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
+
+# A plugin with scripted misbehaviours, used by the integration tests.
+[[bin]]
+name = "vett-plugin-fixture"
+path = "src/bin/vett-plugin-fixture.rs"
+test = false
+doc = false
+required-features = ["fixture"]
+
+[lints]
+workspace = true

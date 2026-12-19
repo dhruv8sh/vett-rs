@@ -16,6 +16,7 @@ members = [
   "crates/vett-engine",
   "crates/vett-launch",
   "crates/vett-paths",
+  "crates/vett-plugin",
   "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-protocol",
@@ -39,6 +40,7 @@ default-members = [
   "crates/vett-engine",
   "crates/vett-launch",
   "crates/vett-paths",
+  "crates/vett-plugin",
   "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-protocol",
@@ -68,6 +70,7 @@ vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
+vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
