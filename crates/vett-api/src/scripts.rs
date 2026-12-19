@@ -98,6 +98,9 @@ pub struct JournalParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct JournalEntryDto {
     pub seq: u64,
+    /// When it was recorded (RFC 3339).
+    #[serde(default)]
+    pub at: String,
     pub trace: u64,
     pub primitive: String,
     pub package: String,

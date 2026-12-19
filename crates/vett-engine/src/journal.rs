@@ -15,6 +15,8 @@ use crate::error::ErrKind;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
     pub seq: u64,
+    /// When it was recorded, in milliseconds since the Unix epoch (set by [`Journal::record`]).
+    pub at_ms: u64,
     /// The call chain it belongs to (one host call, one action): see [`Journal::for_trace`].
     pub trace: u64,
     pub primitive: String,
@@ -47,6 +49,9 @@ impl Journal {
     /// Appends an entry, filling in `seq`; returns it.
     pub fn record(&self, mut e: Entry) -> u64 {
         e.seq = self.next.fetch_add(1, Ordering::Relaxed);
+        e.at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let seq = e.seq;
         let mut q = self
             .entries
@@ -96,6 +101,7 @@ mod tests {
     fn e(p: &str) -> Entry {
         Entry {
             seq: 0,
+            at_ms: 0,
             trace: 0,
             primitive: p.into(),
             package: "pkg".into(),
@@ -131,7 +137,7 @@ mod tests {
         }
         let one: Vec<_> = j.for_trace(1).into_iter().map(|e| e.primitive).collect();
         assert_eq!(one, ["a", "c"]);
-        assert!(j.for_trace(9).is_empty());
+        assert_eq!(j.for_trace(9), Vec::<Entry>::new());
     }
 
     #[test]

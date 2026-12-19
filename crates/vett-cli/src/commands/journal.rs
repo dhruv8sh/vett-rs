@@ -56,6 +56,7 @@ pub async fn run(ctx: &Ctx, args: JournalArgs) -> CmdResult {
 pub fn table(entries: &[JournalEntryDto]) -> comfy_table::Table {
     let mut t = output::table(&[
         "SEQ",
+        "AT",
         "PACKAGE",
         "PRIMITIVE",
         "EFFECT",
@@ -66,6 +67,11 @@ pub fn table(entries: &[JournalEntryDto]) -> comfy_table::Table {
     for e in entries {
         t.add_row(vec![
             e.seq.to_string(),
+            if e.at.is_empty() {
+                "-".to_owned()
+            } else {
+                e.at.clone()
+            },
             e.package.clone(),
             e.primitive.clone(),
             e.effect.clone(),
@@ -85,6 +91,7 @@ mod tests {
     fn table_has_one_row_per_entry_and_dashes_for_no_error() {
         let e = |seq, error: Option<&str>| JournalEntryDto {
             seq,
+            at: "2026-01-01T00:00:00Z".into(),
             trace: 1,
             primitive: "fs.write".into(),
             package: "notes".into(),

@@ -7,6 +7,7 @@ return vett.package({
     name = "settings",
     version = "1.0.0",
     description = "Global and per-project settings",
-    caps = { "store_read", "store_write" },
+    -- `exec`: settings such as `apps.editor` name programs to run.
+    caps = { "store_read", "store_write", "exec" },
     tabs = model.tabs,
 })

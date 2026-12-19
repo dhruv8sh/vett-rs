@@ -35,6 +35,7 @@ pub const PRIMITIVES: &[PrimitiveDef] = &[
     NOTIFY_TEST,
     COST_REPORT,
     COST_SUMMARY,
+    EVENT_LIST,
 ];
 
 pub const COVERAGE: &[(&str, Coverage)] = &[
@@ -483,5 +484,64 @@ mod tests {
                 Coverage::No(_)
             ));
         }
+    }
+}
+
+/// Which daemon events to list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, LuauType)]
+pub struct EventListArgs {
+    /// Events after this sequence number (default: the newest `limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// At most this many, newest kept (default 100, at most 1000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Only these kinds (`task.created`) or kind prefixes (`task.*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+}
+
+/// Recent daemon events, oldest first: what hooks react to, for activity feeds.
+#[primitive(ns = "event", name = "list", caps = store_read, effect = read)]
+async fn event_list(cx: &Cx, args: EventListArgs) -> Result<Vec<vett_api::EventDto>, PrimError> {
+    let s = state(cx)?;
+    let limit = args.limit.unwrap_or(100).clamp(1, 1000);
+    let after = match args.after {
+        Some(a) => a,
+        None => s.last_seq().saturating_sub(u64::from(limit) * 4),
+    };
+    let events = s
+        .events
+        .since(after, 4 * limit)
+        .await
+        .map_err(|e| PrimError::new(ErrKind::Internal, e.to_string()))?;
+    let wanted = |kind: &str| {
+        args.kinds.as_ref().is_none_or(|ks| {
+            ks.iter().any(|k| match k.strip_suffix('*') {
+                Some(prefix) => kind.starts_with(prefix),
+                None => k == kind,
+            })
+        })
+    };
+    let mut out: Vec<vett_api::EventDto> = events
+        .iter()
+        .filter(|e| wanted(e.kind.as_str()))
+        .map(crate::convert::event)
+        .collect();
+    let keep = limit as usize;
+    if out.len() > keep {
+        out.drain(..out.len() - keep);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn event_list_args_are_optional() {
+        let a: EventListArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(a.after.is_none() && a.limit.is_none() && a.kinds.is_none());
     }
 }

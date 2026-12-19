@@ -188,6 +188,11 @@ pub async fn journal(
         .into_iter()
         .map(|e| JournalEntryDto {
             seq: e.seq,
+            at: i64::try_from(e.at_ms)
+                .ok()
+                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                .map(|t| t.to_string())
+                .unwrap_or_default(),
             trace: e.trace,
             primitive: e.primitive,
             package: e.package,
