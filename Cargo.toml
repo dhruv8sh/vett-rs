@@ -21,6 +21,7 @@ members = [
   "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-protocol",
+  "crates/vett-query",
   "crates/vett-testkit",
   "crates/vett-tui",
   "crates/vett-gui",
@@ -46,6 +47,7 @@ default-members = [
   "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-protocol",
+  "crates/vett-query",
   "crates/vett-testkit",
   "crates/vett-tui",
 ]
@@ -76,6 +78,7 @@ vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro"
 vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
+vett-query = { version = "0.4.1", path = "crates/vett-query" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
 vett-system = { version = "0.4.1", path = "crates/adapters/vett-system" }
 vett-testkit = { path = "crates/vett-testkit" }

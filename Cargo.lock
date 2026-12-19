@@ -5937,6 +5937,7 @@ dependencies = [
  "vett-build",
  "vett-client",
  "vett-core",
+ "vett-engine",
  "vett-forge-gh",
  "vett-paths",
  "vett-store-sqlite",
@@ -6086,6 +6087,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "vett-engine",
+]
+
+[[package]]
+name = "vett-query"
+version = "0.4.1"
+dependencies = [
+ "jiff",
+ "proptest",
+ "serde",
+ "serde_json",
+ "vett-engine",
+ "vett-protocol",
 ]
 
 [[package]]

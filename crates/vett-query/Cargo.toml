@@ -1,0 +1,24 @@
+[package]
+name = "vett-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The list query language of vett tabs: parse, validate against a model's schema, filter and sort rows"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+vett-engine = { workspace = true, default-features = false }
+vett-protocol.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
