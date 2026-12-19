@@ -614,3 +614,50 @@ async fn dashed_view_names_are_not_views() {
     let h = host(d.path()).await;
     assert_eq!(h.view_name("items"), None);
 }
+
+const FLOW: &str = r#"{
+  render = function(model, state) return { type = "text", text = tostring(state.mode) } end,
+  keys = {
+    n = { run = function() return { state = { mode = "new" } } end },
+    j = { help = "down and note", run = function() return { notify = "j", pass = true } end },
+  },
+  on_result = function(model, state, result)
+    if result.ok and result.action == "create" then return { state = { mode = "closed" }, refresh = true } end
+    return { notify = "failed: " .. tostring(result.error) }
+  end,
+}"#;
+
+#[tokio::test]
+async fn pass_runs_the_builtin_too_and_on_result_reacts() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = open(d.path(), FLOW, &["a", "b"]).await;
+    let before = v.cursor();
+    let fx = v.key("j").await.unwrap().unwrap();
+    assert_eq!(fx, vec![Effect::Notify("j".into())]);
+    assert_ne!(v.cursor(), before, "pass = true also moved the cursor");
+    v.key("n").await.unwrap();
+    assert_eq!(text(&v.render().await.unwrap()), "new");
+    let fx = v
+        .on_result(json!({"action": "create", "ok": true, "value": 1}))
+        .await
+        .unwrap();
+    assert_eq!(fx, vec![Effect::Refresh]);
+    assert_eq!(text(&v.render().await.unwrap()), "closed");
+    let fx = v
+        .on_result(json!({"action": "create", "ok": false, "error": "nope"}))
+        .await
+        .unwrap();
+    assert_eq!(fx, vec![Effect::Notify("failed: nope".into())]);
+}
+
+#[tokio::test]
+async fn views_without_on_result_ignore_results() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = open(d.path(), RICH, &["a"]).await;
+    assert_eq!(
+        v.on_result(json!({"action": "x", "ok": true}))
+            .await
+            .unwrap(),
+        vec![]
+    );
+}

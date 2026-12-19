@@ -55,6 +55,11 @@ impl ModelSender {
         self.send(&ClientMsg::Resync { tab }).await
     }
 
+    /// Asks the daemon to rerun the tab's source now.
+    pub async fn refresh(&self, tab: TabId) -> Result<(), ModelError> {
+        self.send(&ClientMsg::Refresh { tab }).await
+    }
+
     pub async fn action(&self, req: ActionRequest) -> Result<(), ModelError> {
         self.send(&ClientMsg::Action(req)).await
     }

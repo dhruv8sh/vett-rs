@@ -8,7 +8,7 @@ use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
 /// The effect keys a handler may return.
 pub const EFFECT_KEYS: &[&str] = &[
     "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy",
-    "open_url", "form", "launch",
+    "open_url", "form", "launch", "refresh", "pass",
 ];
 
 /// One thing for the frontend to do. `state` is applied by the [`TabView`](crate::TabView)
@@ -38,6 +38,10 @@ pub enum Effect {
     OpenUrl(String),
     /// Focus the query input (the built-in `/`; handlers cannot return it).
     FocusQuery,
+    /// Open (or switch to) another tab and set its query.
+    OpenTabQuery { tab: String, query: String },
+    /// Ask the daemon to rerun this tab's source now.
+    Refresh,
     /// Open something on this machine: a terminal, the editor, or an agent session.
     Launch(Launch),
 }
@@ -96,10 +100,42 @@ pub(crate) type FormSet = (String, Map<String, Json>);
 /// Parsed handler output.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Parsed {
+    /// `pass = true`: the key's built-in runs too.
+    pub pass: bool,
     pub state: Option<Json>,
     /// `form = { id, values }`: values to set, applied by the instance.
     pub form: Option<FormSet>,
     pub effects: Vec<Effect>,
+}
+
+/// `open_tab = "tab"` or `open_tab = { tab, query }`.
+fn parse_open_tab(v: Option<&Json>) -> Result<Option<Effect>, String> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(t)) => Ok(Some(Effect::OpenTab(t.clone()))),
+        Some(Json::Object(o)) => {
+            let tab = text(o, "tab")?.ok_or("`open_tab.tab` is required")?;
+            let query = text(o, "query")?.unwrap_or_default();
+            if let Some(k) = o.keys().find(|k| *k != "tab" && *k != "query") {
+                return Err(format!(
+                    "unknown `open_tab` key `{k}`; use `tab` and `query`"
+                ));
+            }
+            Ok(Some(Effect::OpenTabQuery { tab, query }))
+        }
+        Some(other) => Err(format!(
+            "`open_tab` must be a tab id or {{ tab, query }}, got {}",
+            kind(other)
+        )),
+    }
+}
+
+fn flag(m: &Map<String, Json>, k: &str) -> Result<bool, String> {
+    match m.get(k) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!("`{k}` must be a boolean, got {}", kind(other))),
+    }
 }
 
 fn text(m: &Map<String, Json>, k: &str) -> Result<Option<String>, String> {
@@ -195,6 +231,7 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
         }
     }
     let mut out = Parsed {
+        pass: false,
         state: m.get("state").filter(|s| !s.is_null()).cloned(),
         form: None,
         effects: Vec::new(),
@@ -248,8 +285,12 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
     if let Some(q) = text(m, "query")? {
         out.effects.push(Effect::Query(q));
     }
-    if let Some(t) = text(m, "open_tab")? {
-        out.effects.push(Effect::OpenTab(t));
+    if let Some(e) = parse_open_tab(m.get("open_tab"))? {
+        out.effects.push(e);
+    }
+    out.pass = flag(m, "pass")?;
+    if flag(m, "refresh")? {
+        out.effects.push(Effect::Refresh);
     }
     if let Some(t) = text(m, "notify")? {
         out.effects.push(Effect::Notify(t));
@@ -277,6 +318,33 @@ mod tests {
     )]
     fn p(v: Json) -> Result<Parsed, String> {
         parse(&v, || vec![RowId::from("focused")])
+    }
+
+    #[test]
+    fn open_tab_query_refresh_and_pass() {
+        let out = p(json!({"open_tab": {"tab": "items", "query": "milestone:v1"}, "refresh": true, "pass": true})).unwrap();
+        assert!(out.pass);
+        assert_eq!(
+            out.effects,
+            vec![
+                Effect::OpenTabQuery {
+                    tab: "items".into(),
+                    query: "milestone:v1".into()
+                },
+                Effect::Refresh
+            ]
+        );
+        assert!(
+            p(json!({"open_tab": {"tab": "a", "q": "x"}}))
+                .unwrap_err()
+                .contains("unknown `open_tab` key")
+        );
+        assert!(p(json!({"open_tab": {}})).unwrap_err().contains("required"));
+        assert!(
+            p(json!({"refresh": "yes"}))
+                .unwrap_err()
+                .contains("boolean")
+        );
     }
 
     #[test]

@@ -248,6 +248,16 @@ fn handle(
                 );
             }
         }
+        ClientMsg::Refresh { tab } => {
+            if scripting.loaded().models.tab(&tab).is_some() {
+                scripting.schedule(tab);
+            } else {
+                send(
+                    out,
+                    error(ErrorCode::UnknownTab, format!("no tab `{tab}`"), Some(tab)),
+                );
+            }
+        }
         ClientMsg::Unsubscribe { tab } => {
             if let Some(h) = subs.remove(&tab) {
                 h.abort();

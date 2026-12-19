@@ -35,6 +35,11 @@ pub enum ClientMsg {
         /// The tab.
         tab: TabId,
     },
+    /// Rerun the tab's source now (a person asked); deltas follow as usual.
+    Refresh {
+        /// The tab.
+        tab: TabId,
+    },
     /// Run an action.
     Action(ActionRequest),
     /// Run a confirmed action.

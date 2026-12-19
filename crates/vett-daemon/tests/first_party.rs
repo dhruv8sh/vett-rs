@@ -635,7 +635,13 @@ fn cases(w: &World) -> Vec<Case> {
             json!({"destination": w.root, "paths": "target/app target/lib"}),
             &["build.fetch"],
         ),
-        case("builds", "cancel", &[&running_build], json!({"reason": ""}), &["build.cancel"]),
+        case(
+            "builds",
+            "cancel",
+            &[&running_build],
+            json!({"reason": ""}),
+            &["build.cancel"],
+        ),
         case(
             "dashboard",
             "task",

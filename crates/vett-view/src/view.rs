@@ -522,7 +522,11 @@ where
                     phase: format!("key `{key}`"),
                     error,
                 })?;
-            return self.apply_effects(&name, key, &out).map(Some);
+            let (mut effects, pass) = self.apply_effects(&name, key, &out)?;
+            if pass && let Some(b) = self.keymap.lookup(key) {
+                effects.extend(self.builtin(b));
+            }
+            return Ok(Some(effects));
         }
         let Some(b) = self.keymap.lookup(key) else {
             return Ok(None);
@@ -539,7 +543,32 @@ where
         table: &serde_json::Value,
     ) -> Result<Vec<Effect>, ViewError> {
         let name = self.view_name().unwrap_or("default").to_owned();
-        self.apply_effects(&name, source, table)
+        self.apply_effects(&name, source, table).map(|(e, _)| e)
+    }
+
+    /// Tells the view how an action it started ended, through its optional
+    /// `on_result(model, state, result)`; `result` is `{ action, ok, value?, error? }`. The
+    /// returned effects apply like a key's (close a form: `state = { mode = nil }`).
+    pub async fn on_result(&mut self, result: serde_json::Value) -> Result<Vec<Effect>, ViewError> {
+        let Some(name) = self.view_name().map(str::to_owned) else {
+            return Ok(Vec::new());
+        };
+        let mut args = self.lua_args();
+        args.push(result);
+        let out = match self.call(&name, &["on_result"], args).await {
+            Ok(v) => v,
+            Err(e) if e.kind == vett_engine::ErrKind::NotFound && e.message.contains("is nil") => {
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(ViewError::Call {
+                    view: name,
+                    phase: "on_result".into(),
+                    error,
+                });
+            }
+        };
+        self.apply_effects(&name, "on_result", &out).map(|(e, _)| e)
     }
 
     fn apply_effects(
@@ -547,7 +576,7 @@ where
         name: &str,
         source: &str,
         out: &serde_json::Value,
-    ) -> Result<Vec<Effect>, ViewError> {
+    ) -> Result<(Vec<Effect>, bool), ViewError> {
         let err = |message: String| ViewError::Effects {
             view: name.to_owned(),
             key: source.to_owned(),
@@ -567,7 +596,7 @@ where
                 self.set_query(q.clone());
             }
         }
-        Ok(parsed.effects)
+        Ok((parsed.effects, parsed.pass))
     }
 
     /// Runs a built-in directly.
