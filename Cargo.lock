@@ -5920,6 +5920,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "mlua",
+ "proptest",
  "rustix 1.1.6",
  "semver",
  "serde",

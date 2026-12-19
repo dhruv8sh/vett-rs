@@ -1,18 +1,18 @@
-mod authoring;
-mod builds;
-mod costs;
-mod events;
-mod forge;
-mod issue_graph;
-mod milestones;
-mod projects;
-mod reviews;
-mod selection;
-mod settings;
-mod setup;
-mod system;
-mod tasks;
-mod worktrees;
+pub(crate) mod authoring;
+pub(crate) mod builds;
+pub(crate) mod costs;
+pub(crate) mod events;
+pub(crate) mod forge;
+pub(crate) mod issue_graph;
+pub(crate) mod milestones;
+pub(crate) mod projects;
+pub(crate) mod reviews;
+pub(crate) mod selection;
+pub(crate) mod settings;
+pub(crate) mod setup;
+pub(crate) mod system;
+pub(crate) mod tasks;
+pub(crate) mod worktrees;
 
 use std::path::Path;
 

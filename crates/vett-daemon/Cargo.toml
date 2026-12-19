@@ -14,6 +14,7 @@ rust-version.workspace = true
 vett-agent-claude.workspace = true
 vett-agent-codex.workspace = true
 vett-api.workspace = true
+vett-engine.workspace = true
 vett-build.workspace = true
 vett-core.workspace = true
 vett-paths.workspace = true
@@ -46,6 +47,8 @@ tower.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 bytes.workspace = true
+mlua.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
