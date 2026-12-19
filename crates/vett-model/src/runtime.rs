@@ -105,14 +105,38 @@ impl Models {
     pub fn load(host: Arc<Host>, journal: Arc<Journal>, now: jiff::Timestamp) -> Models {
         let mut slots = BTreeMap::new();
         let mut diagnostics = Vec::new();
+        // The root file's `tabs`: only these show, in this order.
+        let shown: Option<Vec<String>> = host.root_tabs().map(<[String]>::to_vec);
+        if let Some(shown) = &shown {
+            let exports = host.exports(ExportKind::Tab);
+            for name in shown {
+                if !exports.iter().any(|e| &e.name == name) {
+                    diagnostics.push(diag(
+                        vett_lua::ROOT_DIAG,
+                        format!("`tabs` lists `{name}`, but no loaded package provides it"),
+                        Severity::Warning,
+                    ));
+                }
+            }
+        }
         for export in host.exports(ExportKind::Tab) {
+            let position = match &shown {
+                None => None,
+                Some(list) => match list.iter().position(|t| t == &export.name) {
+                    Some(i) => Some(i32::try_from(i).unwrap_or(i32::MAX)),
+                    None => continue,
+                },
+            };
             let compiled = host
                 .export_json(ExportKind::Tab, &export.name)
                 .map_err(|e| vec![e.message.to_string()])
                 .and_then(|v| serde_json::from_value::<TabSpec>(v).map_err(|e| vec![e.to_string()]))
                 .and_then(|spec| Tab::compile(&export.name, &export.package, spec, now));
             match compiled {
-                Ok(tab) => {
+                Ok(mut tab) => {
+                    if let Some(p) = position {
+                        tab.spec.position = p;
+                    }
                     let (tx, _) = broadcast::channel(CHANNEL);
                     let snap = ModelSnapshot {
                         columns: tab.columns.clone(),

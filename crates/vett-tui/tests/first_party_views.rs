@@ -99,7 +99,7 @@ async fn host(surface: Surface) -> ViewHost {
     let dir = tempfile::tempdir().unwrap();
     let host = ViewHost::builder(surface)
         .embedded(vett_packages::first_party())
-        .user_dir(dir.path())
+        .user_dir(&vett_lua::rooted(dir.path()))
         .build()
         .await;
     let diags = host.host().diagnostics();

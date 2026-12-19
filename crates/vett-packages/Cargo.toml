@@ -12,7 +12,13 @@ rust-version.workspace = true
 
 [dependencies]
 include_dir.workspace = true
+serde.workspace = true
+sha2.workspace = true
+toml.workspace = true
 vett-lua.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

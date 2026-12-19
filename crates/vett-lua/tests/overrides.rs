@@ -24,7 +24,12 @@ fn core() -> EmbeddedFiles {
 }
 
 async fn host(user: &std::path::Path) -> Host {
-    builder().0.embedded([core()]).user_dir(user).build().await
+    builder()
+        .0
+        .embedded([core()])
+        .user_dir(&rooted(user))
+        .build()
+        .await
 }
 
 #[tokio::test]

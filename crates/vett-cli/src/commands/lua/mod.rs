@@ -1,4 +1,4 @@
-//! `vett lua check|list|reload|test`: Luau packages, locally and in the daemon.
+//! `vett lua check|list|reload|sync|test`: Luau packages, locally and in the daemon.
 
 pub mod fakes;
 pub mod harness;
@@ -22,12 +22,64 @@ pub async fn run(ctx: &Ctx, command: LuaCommand) -> CmdResult {
         LuaCommand::Check { paths } => check(ctx, &paths).await,
         LuaCommand::List => list(ctx).await,
         LuaCommand::Reload => reload(ctx).await,
+        LuaCommand::Sync { dry_run, force } => sync(ctx, dry_run, force),
         LuaCommand::Test { paths } => harness::run(ctx, &paths).await,
     }
 }
 
-/// The package directories `path` names: itself when it holds `init.luau`, else each
-/// subdirectory that does, sorted.
+#[derive(Debug, Serialize)]
+struct SyncReport {
+    dir: String,
+    dry_run: bool,
+    actions: Vec<String>,
+}
+
+fn sync(ctx: &Ctx, dry_run: bool, force: Vec<String>) -> CmdResult {
+    let dir = ctx.paths.lua_dir();
+    let names = vett_packages::names();
+    if let Some(bad) = force.iter().find(|f| !names.contains(f)) {
+        return Err(ErrorBody::new(
+            ErrorCode::Invalid,
+            format!("`{bad}` is not a first-party package"),
+        )
+        .with_hint(format!("first-party packages: {}", names.join(", "))));
+    }
+    let actions = vett_packages::sync(
+        &dir,
+        env!("CARGO_PKG_VERSION"),
+        &vett_packages::SyncOptions { dry_run, force },
+    )
+    .map_err(|e| ErrorBody::internal(e.to_string()))?;
+    let r = SyncReport {
+        dir: dir.display().to_string(),
+        dry_run,
+        actions: actions.iter().map(ToString::to_string).collect(),
+    };
+    if ctx.json {
+        output::print_json(&r);
+        return Ok(());
+    }
+    for a in &r.actions {
+        out!("{a}");
+    }
+    let verb = if dry_run { "would sync" } else { "synced" };
+    if r.actions.is_empty() {
+        out!("{} is up to date", r.dir);
+    } else {
+        out!("{verb} {}", r.dir);
+    }
+    Ok(())
+}
+
+/// Whether `dir` is a package directory with a root file (`init.luau` that returns
+/// `{ packages = ... }`) rather than a package.
+fn is_root_dir(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(vett_lua::ROOT_FILE))
+        .is_ok_and(|s| !s.contains("vett.package") && vett_lua::RootConfig::parse(&s).is_ok())
+}
+
+/// The package directories `path` names: itself when it holds a package's `init.luau`,
+/// else each subdirectory that does, sorted.
 pub fn package_dirs(path: &Path) -> Result<Vec<PathBuf>, ErrorBody> {
     if !path.is_dir() {
         return Err(ErrorBody::new(
@@ -36,7 +88,7 @@ pub fn package_dirs(path: &Path) -> Result<Vec<PathBuf>, ErrorBody> {
         )
         .with_hint("pass a package directory (with init.luau) or a directory of packages"));
     }
-    if path.join("init.luau").is_file() {
+    if path.join("init.luau").is_file() && !is_root_dir(path) {
         return Ok(vec![path.to_owned()]);
     }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(path)

@@ -135,10 +135,15 @@ struct World {
 }
 
 async fn world(ttl: Option<Duration>) -> World {
+    world_with(ttl, r#"return { packages = { "demo" } }"#).await
+}
+
+async fn world_with(ttl: Option<Duration>, root: &str) -> World {
     let dir = tempfile::tempdir().unwrap();
     let pkg = dir.path().join("demo");
     std::fs::create_dir_all(&pkg).unwrap();
     std::fs::write(pkg.join("init.luau"), TAB).unwrap();
+    std::fs::write(dir.path().join("init.luau"), root).unwrap();
     let store = Arc::new(Store::default());
     *store.items.lock().unwrap() = vec![
         Item {
@@ -194,6 +199,35 @@ fn req(action: &str, rows: &[&str]) -> ActionRequest {
         args: Json::Null,
         dry_run: false,
     }
+}
+
+#[tokio::test]
+async fn root_tabs_pick_and_order_the_catalogue() {
+    let w = world_with(
+        None,
+        r#"return { packages = { "demo" }, tabs = { "sneaky", "items", "ghost" } }"#,
+    )
+    .await;
+    let mut tabs: Vec<(i32, String)> = w
+        .models
+        .catalogue()
+        .tabs
+        .into_iter()
+        .map(|t| (t.position, t.id.0))
+        .collect();
+    tabs.sort();
+    assert_eq!(tabs, [(0, "sneaky".to_owned()), (1, "items".to_owned())]);
+    let msgs: Vec<&str> = w
+        .models
+        .diagnostics()
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("`ghost`")), "{msgs:?}");
+    assert!(
+        !msgs.iter().any(|m| m.contains("broken")),
+        "hidden tabs are not compiled: {msgs:?}"
+    );
 }
 
 #[tokio::test]

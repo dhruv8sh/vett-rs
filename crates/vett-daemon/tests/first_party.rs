@@ -218,6 +218,13 @@ async fn world() -> World {
         }),
         releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
     };
+    // First-party packages load from the user's directory once synced there.
+    vett_packages::sync(
+        &Paths::from_home(home.path()).lua_dir(),
+        "test",
+        &vett_packages::SyncOptions::default(),
+    )
+    .unwrap();
     let state = AppState::new(ports, Paths::from_home(home.path()), Config::default()).unwrap();
     let app = vett_daemon::app(state.clone());
 
@@ -543,7 +550,10 @@ async fn worktrees_graph_boards_dashboard_and_settings() {
     assert_eq!(x["totals"]["builds"], 1, "{x:#}");
     assert_eq!(x["builds"].as_array().map(Vec::len), Some(1), "{x:#}");
     assert_eq!(x["reviews"].as_array().map(Vec::len), Some(1), "{x:#}");
-    assert!(x["events"].as_array().is_some_and(|e| !e.is_empty()), "{x:#}");
+    assert!(
+        x["events"].as_array().is_some_and(|e| !e.is_empty()),
+        "{x:#}"
+    );
     assert_eq!(s.error, None);
 
     let s = w.snap("settings").await;

@@ -37,7 +37,7 @@ async fn untrusted_projects_do_not_load_at_all() {
     let (_cfg, trust) = store();
     let h = builder()
         .0
-        .user_dir(user.path())
+        .user_dir(&rooted(user.path()))
         .project(root.path(), &trust)
         .build()
         .await;
@@ -167,7 +167,7 @@ async fn project_packages_may_override_user_packages_when_declared() {
     trust.trust(root.path(), Caps::empty(), vec![]).unwrap();
     let h = builder()
         .0
-        .user_dir(user.path())
+        .user_dir(&rooted(user.path()))
         .project(root.path(), &trust)
         .build()
         .await;

@@ -208,7 +208,7 @@ async fn hooks_run_in_load_order_and_failures_stay_isolated() {
     let h = builder()
         .0
         .first_party_dir(first.path())
-        .user_dir(user.path())
+        .user_dir(&rooted(user.path()))
         .build()
         .await;
     assert_clean(&h);

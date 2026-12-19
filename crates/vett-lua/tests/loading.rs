@@ -554,7 +554,10 @@ async fn missing_directories_are_fine() {
         .build()
         .await;
     assert_eq!(h.packages().len(), 0);
-    assert_clean(&h);
+    assert!(h.no_root());
+    let d = h.diagnostics();
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert!(d[0].message.contains("run `vett lua sync`"), "{d:#?}");
     let e = h
         .call_fn("x.y", json!(null), CallOpts::default())
         .await
@@ -611,4 +614,51 @@ async fn views_take_dotted_names_many_args_and_dotted_segments() {
         let h = user_host(d.path()).await;
         assert!(!h.diagnostics().is_empty(), "{bad} loaded");
     }
+}
+
+#[tokio::test]
+async fn root_file_picks_and_orders_user_packages() {
+    let d = tempfile::tempdir().unwrap();
+    for n in ["a", "b", "c"] {
+        simple_pkg(d.path(), n, "", "");
+    }
+    std::fs::write(
+        d.path().join("init.luau"),
+        r#"return { packages = { "c", "a", "ghost" }, exclude = { "b" }, tabs = { "x" } }"#,
+    )
+    .unwrap();
+    let h = builder().0.user_dir(d.path()).build().await;
+    let names: Vec<String> = h.packages().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["c", "a"]);
+    assert_eq!(h.root_tabs(), Some(&["x".to_owned()][..]));
+    let msgs: Vec<String> = h.diagnostics().into_iter().map(|d| d.message).collect();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("`ghost`"), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn unlisted_user_package_warns_and_does_not_load() {
+    let d = tempfile::tempdir().unwrap();
+    simple_pkg(d.path(), "a", "", "");
+    simple_pkg(d.path(), "b", "", "");
+    std::fs::write(
+        d.path().join("init.luau"),
+        r#"return { packages = { "a" } }"#,
+    )
+    .unwrap();
+    let h = builder().0.user_dir(d.path()).build().await;
+    assert_eq!(h.packages().len(), 1);
+    let msgs: Vec<String> = h.diagnostics().into_iter().map(|d| d.message).collect();
+    assert!(msgs[0].contains("`b` is not in `packages`"), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn invalid_root_file_loads_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    simple_pkg(d.path(), "a", "", "");
+    std::fs::write(d.path().join("init.luau"), r"return { pkgs = {} }").unwrap();
+    let h = builder().0.user_dir(d.path()).build().await;
+    assert_eq!(h.packages().len(), 0);
+    assert!(!h.no_root());
+    assert!(h.diagnostics()[0].message.contains("unknown key `pkgs`"));
 }

@@ -127,7 +127,7 @@ pub fn delta(base: u64, ops: Vec<RowOp>) -> ModelDelta {
 pub async fn host_with(dir: &Path, surface: Surface, limits: Limits) -> ViewHost {
     ViewHost::builder(surface)
         .limits(limits)
-        .user_dir(dir)
+        .user_dir(&vett_lua::rooted(dir))
         .build()
         .await
 }

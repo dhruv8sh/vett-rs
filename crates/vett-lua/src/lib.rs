@@ -62,6 +62,7 @@ mod files;
 mod host;
 mod limits;
 mod manifest;
+mod root;
 pub mod trust;
 mod util;
 mod vm;
@@ -77,6 +78,7 @@ pub use host::{
 };
 pub use limits::Limits;
 pub use manifest::{Manifest, ManifestError, ManifestErrors, OverrideKind, PluginSpec, Symbol};
+pub use root::{ROOT_DIAG, ROOT_FILE, RootConfig, rooted};
 pub use trust::{TrustEntry, TrustError, TrustStatus, TrustStore, tree_hash};
 
 #[cfg(test)]

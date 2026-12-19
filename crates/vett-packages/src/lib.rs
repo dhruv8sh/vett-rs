@@ -1,11 +1,16 @@
 //! vett's first-party Luau packages, from this crate's `lua/` directory, compiled into
 //! the binary. Each directory under `lua/` is one package (`lua/<name>/init.luau`).
 //!
-//! First-party packages use exactly the API user packages do; they are only loaded first
-//! and may be overridden (`overrides = { "tab:prs" }`).
+//! First-party packages use exactly the API user packages do. They do not load from the
+//! binary: [`sync`] writes them into the user's package directory (`<config>/lua`), where
+//! the root file (`init.luau`) decides which load.
 
 use include_dir::{Dir, include_dir};
 use vett_lua::EmbeddedFiles;
+
+mod sync;
+
+pub use sync::{Action, MANAGED_FILE, Status, SyncError, SyncOptions, status, sync};
 
 static LUA: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/lua");
 

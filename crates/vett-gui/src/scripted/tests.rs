@@ -61,7 +61,12 @@ fn write(root: &Path, pkg: &str, tab: &str, view: &str) {
 fn factory(dir: PathBuf) -> HostFactory {
     Arc::new(move || {
         let dir = dir.clone();
-        Box::pin(async move { ViewHost::builder(Surface::Gui).user_dir(&dir).build().await })
+        Box::pin(async move {
+            ViewHost::builder(Surface::Gui)
+                .user_dir(&vett_lua::rooted(&dir))
+                .build()
+                .await
+        })
     })
 }
 

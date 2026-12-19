@@ -279,7 +279,7 @@ impl eframe::App for ScriptedApp {
         egui::CentralPanel::default().show(ui, |ui| match &self.frame.body {
             Body::None => {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("no tabs yet").color(theme::TEXT3));
+                    ui.label(RichText::new("no tabs: run `vett lua sync` to install vett's packages, or check init.luau").color(theme::TEXT3));
                 });
             }
             Body::Error(e) => {

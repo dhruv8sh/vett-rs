@@ -6011,6 +6011,10 @@ name = "vett-packages"
 version = "0.4.1"
 dependencies = [
  "include_dir",
+ "serde",
+ "sha2",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
  "vett-lua",
 ]
 
@@ -6113,6 +6117,7 @@ dependencies = [
  "vett-engine",
  "vett-launch",
  "vett-lua",
+ "vett-packages",
  "vett-paths",
  "vett-testkit",
  "vett-tui",

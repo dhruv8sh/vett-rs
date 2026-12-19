@@ -64,6 +64,12 @@ fn harness() -> H {
         }),
         releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
     };
+    vett_packages::sync(
+        &Paths::from_home(home.path()).lua_dir(),
+        "test",
+        &vett_packages::SyncOptions::default(),
+    )
+    .unwrap();
     let state = AppState::new(ports, Paths::from_home(home.path()), Config::default()).unwrap();
     let app = vett_daemon::app(state.clone());
     H {
@@ -115,6 +121,20 @@ impl H {
         let dir = Paths::from_home(self.home.path()).lua_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("init.luau"), src).unwrap();
+        // The root file lists every user package.
+        let lua = Paths::from_home(self.home.path()).lua_dir();
+        let mut names: Vec<String> = std::fs::read_dir(&lua)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        std::fs::write(
+            lua.join(vett_lua::ROOT_FILE),
+            vett_lua::RootConfig::default_source(&names),
+        )
+        .unwrap();
     }
 }
 
@@ -143,7 +163,7 @@ async fn first_party_packages_load_cleanly() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["name"] == "cargo" && p["layer"] == "first_party")
+            .any(|p| p["name"] == "cargo" && p["layer"] == "user")
     );
 }
 

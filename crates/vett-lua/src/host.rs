@@ -17,6 +17,7 @@ use crate::diag::{DiagKind, Diagnostic};
 use crate::files::{DirFiles, EmbeddedFiles, ModulePath, PackageFiles};
 use crate::limits::Limits;
 use crate::manifest::{Manifest, OverrideKind, PluginSpec, Symbol};
+use crate::root::{ROOT_DIAG, ROOT_FILE, RootConfig};
 use crate::trust::{PROJECT_DIR, TrustStatus, TrustStore};
 use crate::vm::{Frame, Staged, Vm, VmConfig};
 use vett_engine::suggest::{hint, suggest};
@@ -202,6 +203,8 @@ pub(crate) struct Inner {
     next_trace: AtomicU64,
     diags: Mutex<VecDeque<Diagnostic>>,
     logs: Mutex<VecDeque<LogLine>>,
+    root_tabs: Option<Vec<String>>,
+    no_root: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -226,6 +229,10 @@ pub struct HostBuilder {
     limits: Limits,
     candidates: Vec<Candidate>,
     diags: Vec<Diagnostic>,
+    /// From the user directory's root file; `None` until [`HostBuilder::user_dir`] reads one.
+    root: Option<RootConfig>,
+    /// [`HostBuilder::user_dir`] found no root file.
+    no_root: bool,
 }
 
 impl HostBuilder {
@@ -278,17 +285,74 @@ impl HostBuilder {
         )
     }
 
-    /// The person's own packages: `<config>/lua`.
+    /// The person's own packages: `<config>/lua`. Its root file (`init.luau`, see
+    /// [`RootConfig`]) says which of them load, in which order, which packages of any layer
+    /// are excluded, and which tabs show. Without a root file none load; with an invalid one
+    /// none load and the problems are diagnostics.
     #[must_use]
-    pub fn user_dir(self, dir: &Path) -> Self {
-        self.scan(
+    pub fn user_dir(mut self, dir: &Path) -> Self {
+        let root = match RootConfig::load(dir) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.no_root = true;
+                self.diags.push(
+                    Diagnostic::warning(
+                        DiagKind::Io,
+                        ROOT_DIAG,
+                        format!(
+                            "no packages: {} has no {ROOT_FILE}; run `vett lua sync`",
+                            dir.display()
+                        ),
+                    )
+                    .in_file(ROOT_FILE),
+                );
+                return self;
+            }
+            Err(errs) => {
+                self.diags.extend(errs);
+                return self;
+            }
+        };
+        let before = self.candidates.len();
+        self = self.scan(
             dir,
             Layer::UserGlobal,
             &Source::UserGlobal,
             true,
             Caps::empty(),
             &[],
-        )
+        );
+        let mut found: Vec<Candidate> = self.candidates.drain(before..).collect();
+        for c in &found {
+            if !root.packages.contains(&c.id) && !root.exclude.contains(&c.id) {
+                self.diags.push(
+                    Diagnostic::warning(
+                        DiagKind::Io,
+                        &c.id,
+                        format!("not loaded: `{}` is not in `packages` in {ROOT_FILE}", c.id),
+                    )
+                    .in_file(ROOT_FILE),
+                );
+            }
+        }
+        for name in &root.packages {
+            match found.iter().position(|c| &c.id == name) {
+                Some(i) => self.candidates.push(found.remove(i)),
+                None => self.diags.push(
+                    Diagnostic::warning(
+                        DiagKind::Io,
+                        ROOT_DIAG,
+                        format!(
+                            "`packages` lists `{name}`, but {} has no such package",
+                            dir.display()
+                        ),
+                    )
+                    .in_file(ROOT_FILE),
+                ),
+            }
+        }
+        self.root = Some(root);
+        self
     }
 
     /// A project's packages in `<root>/.vett/lua`. They load only when `trust` has a grant
@@ -429,8 +493,14 @@ impl HostBuilder {
             next_trace: AtomicU64::new(1),
             diags: Mutex::new(self.diags.into()),
             logs: Mutex::new(VecDeque::new()),
+            root_tabs: self.root.as_ref().and_then(|r| r.tabs.clone()),
+            no_root: self.no_root,
         });
         let mut candidates = self.candidates;
+        if let Some(root) = &self.root {
+            candidates.retain(|c| !root.exclude.contains(&c.id));
+        }
+        // Stable: the user layer keeps the root file's order.
         candidates.sort_by_key(|c| c.layer);
         for c in candidates {
             let id = c.id.clone();
@@ -870,7 +940,19 @@ impl Host {
             limits: Limits::default(),
             candidates: Vec::new(),
             diags: Vec::new(),
+            root: None,
+            no_root: false,
         }
+    }
+
+    /// The root file's `tabs`: the tab ids to show, in order. `None` shows every tab.
+    pub fn root_tabs(&self) -> Option<&[String]> {
+        self.inner.root_tabs.as_deref()
+    }
+
+    /// The user directory had no root file, so no user packages loaded.
+    pub fn no_root(&self) -> bool {
+        self.inner.no_root
     }
 
     /// Load problems and hook failures, oldest first.

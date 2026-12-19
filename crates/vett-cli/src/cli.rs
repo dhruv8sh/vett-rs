@@ -1943,6 +1943,19 @@ pub enum LuaCommand {
     List,
     /// Reload every package in the daemon (and read trust again)
     Reload,
+    /// Write vett's first-party packages into your package directory (<config>/lua)
+    ///
+    /// Files you have not edited are replaced by this vett's versions; your edits are kept
+    /// and listed. Writes the root file (init.luau, which packages load and which tabs
+    /// show) only if there is none. Run `vett lua reload` afterwards for a running daemon.
+    Sync {
+        /// Show what would change; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace these packages' files even where you edited them
+        #[arg(long, value_name = "PACKAGE", num_args = 1..)]
+        force: Vec<String>,
+    },
     /// Run `*_test.luau` files with the `vett.test` harness and fake primitives
     ///
     /// No daemon is used: every primitive is a fake the test sets with

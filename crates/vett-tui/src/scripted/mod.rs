@@ -51,9 +51,7 @@ pub fn host_factory(client: Client, paths: Paths) -> HostFactory {
         let client = client.clone();
         let paths = paths.clone();
         Box::pin(async move {
-            let mut b = ViewHost::builder(Surface::Tui)
-                .embedded(vett_packages::first_party())
-                .user_dir(&paths.lua_dir());
+            let mut b = ViewHost::builder(Surface::Tui).user_dir(&paths.lua_dir());
             let projects: Vec<ProjectDto> = client.get(routes::PROJECTS).await.unwrap_or_default();
             if let Ok(trust) = vett_lua::TrustStore::load(paths.trust_file()) {
                 for p in &projects {

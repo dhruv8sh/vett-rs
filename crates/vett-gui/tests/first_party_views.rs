@@ -116,7 +116,7 @@ async fn host() -> ViewHost {
     let dir = tempfile::tempdir().unwrap();
     let h = ViewHost::builder(Surface::Gui)
         .embedded(vett_packages::first_party())
-        .user_dir(dir.path())
+        .user_dir(&vett_lua::rooted(dir.path()))
         .build()
         .await;
     let d = h.host().diagnostics();

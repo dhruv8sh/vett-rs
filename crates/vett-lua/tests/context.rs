@@ -110,7 +110,7 @@ async fn confirm_free_is_respected_only_for_listed_names() {
     );
     simple_pkg(d.path(), "strict", body, r#"caps = { "fs_write" }"#);
     let (b, counter) = builder();
-    let h = b.user_dir(d.path()).build().await;
+    let h = b.user_dir(&rooted(d.path())).build().await;
     assert_clean(&h);
     let out = h.emit("cleanup", json!({"path": "/wt"})).await;
     assert_eq!(out.len(), 2);
@@ -208,7 +208,7 @@ async fn trace_ids_select_a_calls_journal_entries() {
     let h = builder()
         .0
         .journal(journal.clone())
-        .user_dir(d.path())
+        .user_dir(&rooted(d.path()))
         .build()
         .await;
     assert_clean(&h);

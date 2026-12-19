@@ -140,11 +140,33 @@ pub fn builder() -> (HostBuilder, Arc<Counter>) {
     (Host::builder(registry()).services(services), counter)
 }
 
+/// Writes `<dir>/init.luau` listing every package directory (sorted), unless the test
+/// wrote one.
+pub fn root_all(dir: &Path) {
+    let root = dir.join(vett_lua::ROOT_FILE);
+    if root.exists() {
+        return;
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().join("init.luau").exists())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(root, vett_lua::RootConfig::default_source(&names)).unwrap();
+}
+
 pub async fn user_host(dir: &Path) -> Host {
+    root_all(dir);
     builder().0.user_dir(dir).build().await
 }
 
 pub async fn user_host_with(dir: &Path, limits: Limits) -> Host {
+    root_all(dir);
     builder().0.limits(limits).user_dir(dir).build().await
 }
 
@@ -157,4 +179,10 @@ pub fn assert_clean(h: &Host) {
 #[test]
 fn primitives_are_sound() {
     vett_engine::testing::assert_sound(PRIMS);
+}
+
+/// [`root_all`], then `dir` (for `HostBuilder::user_dir`).
+pub fn rooted(dir: &Path) -> std::path::PathBuf {
+    root_all(dir);
+    dir.to_path_buf()
 }

@@ -140,7 +140,6 @@ impl Scripting {
         let mut b = Host::builder(registry)
             .services(Arc::new(services))
             .journal(journal.clone())
-            .embedded(vett_packages::first_party())
             .user_dir(&state.paths.lua_dir());
         match TrustStore::load(state.paths.trust_file()) {
             Ok(trust) => match state.projects.list().await {

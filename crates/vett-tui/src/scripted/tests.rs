@@ -124,7 +124,7 @@ fn now() -> jiff::Timestamp {
 async fn instance(snapshot: ModelSnapshot) -> TabView<TuiWidget> {
     let dir = tempfile::tempdir().unwrap();
     let host = ViewHost::builder(Surface::Tui)
-        .user_dir(dir.path())
+        .user_dir(&vett_lua::rooted(dir.path()))
         .build()
         .await;
     let mut v: TabView<TuiWidget> = host.open(info(snapshot.tab.as_ref(), 0)).await;
@@ -234,7 +234,12 @@ struct Harness {
 fn factory(path: PathBuf) -> HostFactory {
     Arc::new(move || {
         let p = path.clone();
-        Box::pin(async move { ViewHost::builder(Surface::Tui).user_dir(&p).build().await })
+        Box::pin(async move {
+            ViewHost::builder(Surface::Tui)
+                .user_dir(&vett_lua::rooted(&p))
+                .build()
+                .await
+        })
     })
 }
 
@@ -2177,7 +2182,7 @@ async fn a_long_hints_line_never_overflows_a_narrow_screen() {
         )],
     );
     let host = ViewHost::builder(Surface::Tui)
-        .user_dir(dir.path())
+        .user_dir(&vett_lua::rooted(dir.path()))
         .build()
         .await;
     let mut v: TabView<TuiWidget> = host.open(info("items", 0)).await;
@@ -2324,7 +2329,9 @@ async fn the_bar_shows_short_names_and_the_overlay_the_full_help() {
 #[tokio::test]
 async fn table_draws_column_lines_and_aligns_text() {
     let mut model = snap("items", 1, vec![row("a", "p")]);
-    model.columns.push(col("project", "Project", ValueKind::String));
+    model
+        .columns
+        .push(col("project", "Project", ValueKind::String));
     let v = instance(model).await;
     let width = 42;
     let (buf, _) = draw_tree(

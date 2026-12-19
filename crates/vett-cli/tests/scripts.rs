@@ -83,6 +83,10 @@ impl Env {
             .join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("init.luau"), src).unwrap();
+        // The root file lists every package written so far.
+        let lua = dir.parent().unwrap();
+        let _ = std::fs::remove_file(lua.join(vett_lua::ROOT_FILE));
+        vett_lua::rooted(lua);
     }
 
     /// Runs `args` until the daemon's scripts have loaded.
@@ -456,6 +460,33 @@ return vett.package({
     },
 })
 "#;
+
+#[test]
+fn lua_sync_writes_first_party_packages_and_keeps_edits() {
+    let env = Env::new();
+    let lua = vett_paths::Paths::from_home(env.home.path()).lua_dir();
+    let (code, v) = env.json(&["lua", "sync", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!lua.join("init.luau").exists(), "dry run wrote files");
+    let (code, v) = env.json(&["lua", "sync"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(lua.join("init.luau").exists());
+    assert!(lua.join("dashboard/init.luau").exists());
+    std::fs::write(lua.join("dashboard/init.luau"), "-- mine").unwrap();
+    let out = env.out(&["lua", "sync"]);
+    assert!(
+        text(&out).contains("kept your edit: dashboard/init.luau"),
+        "{}",
+        text(&out)
+    );
+    let out = env.out(&["lua", "sync", "--force", "dashboard"]);
+    assert!(text(&out).contains("replaced your edit"), "{}", text(&out));
+    let (code, v) = env.json(&["lua", "sync", "--force", "nope"]);
+    assert_ne!(code, 0, "{v}");
+    // `lua check` on the directory checks its packages, not the root file as one.
+    let (code, v) = env.json(&["lua", "check", lua.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+}
 
 #[test]
 fn run_previews_confirms_and_journals() {
