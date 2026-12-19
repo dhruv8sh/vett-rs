@@ -6,6 +6,7 @@ mod forge;
 mod milestones;
 pub mod models;
 mod reviews;
+mod scripts;
 mod selection;
 mod settings;
 mod sse;

@@ -1,3 +1,4 @@
+mod api;
 mod apps;
 mod author;
 mod branch;
@@ -11,20 +12,24 @@ mod gh;
 mod gui;
 mod issue_graph;
 mod item;
+mod journal;
 mod label;
 mod launch;
 mod launcher;
 mod list;
+mod lua;
 pub mod milestone;
 mod notify;
 mod profile;
 mod project;
 mod review;
 mod review_guide;
+mod run;
 mod selection_args;
 pub mod setup;
 mod status;
 mod task;
+pub mod trust;
 mod tui;
 pub mod update;
 mod worktree;
@@ -84,6 +89,11 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Gh { command } => gh::run(&ctx, command).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
+        Command::Trust(args) => trust::run(&ctx, args).await,
+        Command::Run(args) => run::run(&ctx, args).await,
+        Command::Lua { command } => lua::run(&ctx, command).await,
+        Command::Api { command } => api::run(&ctx, command),
+        Command::Journal(args) => journal::run(&ctx, args).await,
         Command::Tui => tui::run(&ctx).await,
         Command::Gui(args) => gui::run(&ctx, args).await,
         Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
