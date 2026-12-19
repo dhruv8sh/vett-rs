@@ -1040,8 +1040,8 @@ async fn table_draws_cursor_selection_and_tags() {
     assert_eq!(y, 2);
     assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
     // c is selected.
-    assert!(line_text(&buf, 3).starts_with("●"), "{}", screen(&buf));
-    assert!(!line_text(&buf, 1).starts_with("●"));
+    assert!(line_text(&buf, 3).starts_with("☑"), "{}", screen(&buf));
+    assert!(line_text(&buf, 1).starts_with("☐"), "{}", screen(&buf));
     // The tag, in its tone.
     let (x, y) = find_text(&buf, "hot").unwrap();
     assert_eq!(y, 2);
@@ -1174,12 +1174,8 @@ async fn hints_show_view_and_builtin_keys() {
     let v = instance(snap("items", 1, vec![])).await;
     let (buf, _) = draw_tree(&TuiWidget::Hints {}, &v, &FormUi::default(), 200, 1);
     let line = line_text(&buf, 0);
-    assert!(
-        line.starts_with("k/up up  j/down down  g/home top"),
-        "{line}"
-    );
-    assert!(line.contains("/ filter"), "{line}");
-    assert_eq!(buf[(0, 0)].fg, Color::Cyan);
+    // Built-in (global) keys are always collapsed behind `?`.
+    assert_eq!(line.trim_end(), "… ? more", "{line}");
     let l = render::hints(&[KeyHelp {
         short: None,
         key: "d".into(),
@@ -1213,8 +1209,8 @@ async fn forms_render_masked_and_focused() {
     assert!(s.contains("Token   ••"), "{s}");
     assert!(!s.contains("pw"));
     assert!(s.contains("‹ bug ›"), "{s}");
-    assert!(s.contains("Draft   [x]"), "{s}");
-    assert!(s.contains("[ ] a") && s.contains("[x] b"), "{s}");
+    assert!(s.contains("Draft   ☑"), "{s}");
+    assert!(s.contains("☐ a") && s.contains("☑ b"), "{s}");
     assert!(s.contains("[ Create ]"), "{s}");
     // The text cursor sits after the text on the focused field.
     let (x, y) = find_text(&buf, "hello").unwrap();
@@ -2298,12 +2294,8 @@ async fn built_in_keys_have_short_names() {
     let space = help.iter().find(|k| k.key == "space").unwrap();
     assert_eq!(space.short.as_deref(), Some("select"));
     assert_eq!(space.help, "toggle selection");
-    let (buf, _) = draw_tree(&TuiWidget::Hints {}, &v, &FormUi::default(), 300, 1);
-    let line = line_text(&buf, 0);
-    assert!(
-        line.contains("space select") && line.contains("ctrl+a all"),
-        "{line}"
-    );
+    let ctrl_a = help.iter().find(|k| k.key == "ctrl+a").unwrap();
+    assert_eq!(ctrl_a.short.as_deref(), Some("all"));
 }
 
 #[tokio::test]
@@ -2437,4 +2429,33 @@ async fn empty_states_say_loading_until_the_first_refresh() {
         text.contains("no rows here") && text.contains("nothing selected"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn the_bar_shows_view_keys_and_collapses_the_global_ones() {
+    let keys = [
+        KeyHelp {
+            short: Some("new".into()),
+            key: "n".into(),
+            help: "new thing".into(),
+            from_view: true,
+        },
+        KeyHelp {
+            short: Some("down".into()),
+            key: "j".into(),
+            help: "move down".into(),
+            from_view: false,
+        },
+    ];
+    let line = render::hints_fit(&keys, 80).to_string();
+    assert!(line.starts_with("n new"), "{line}");
+    assert!(!line.contains("down"), "{line}");
+    assert!(line.ends_with("… ? more"), "{line}");
+}
+
+#[tokio::test]
+async fn table_shows_no_boxes_until_something_is_selected() {
+    let v = instance(snap("t", 1, vec![row("a", "alpha")])).await;
+    let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 30, 3);
+    assert!(!screen(&buf).contains('☐'), "{}", screen(&buf));
 }

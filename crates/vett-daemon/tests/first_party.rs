@@ -37,10 +37,8 @@ const REPO: &str = "o/demo";
 
 /// Every tab the first-party packages declare.
 const TABS: &[&str] = &[
-    "boards",
     "builds",
     "dashboard",
-    "graph",
     "milestone_items",
     "milestones",
     "prs",
@@ -496,7 +494,7 @@ async fn milestones_and_their_items() {
 }
 
 #[tokio::test]
-async fn worktrees_graph_boards_dashboard_and_settings() {
+async fn worktrees_dashboard_and_settings() {
     let w = world().await;
     let s = w.snap("worktrees").await;
     let main = row(&s, &w.root);
@@ -507,28 +505,6 @@ async fn worktrees_graph_boards_dashboard_and_settings() {
     assert_eq!(text(wt, "status"), "● dirty · in_progress");
     assert_eq!(wt.cells["idle"], Value::Bool(true));
     assert_eq!(tag(wt), Some("Dirty"));
-
-    let s = w.snap("graph").await;
-    let blocked = row(&s, "o/demo#21");
-    assert_eq!(text(blocked, "status"), "blocked");
-    assert_eq!(
-        blocked.cells["blocked_by"],
-        Value::List(vec![Value::String("#20".into())])
-    );
-    assert_eq!(text(row(&s, "o/demo#20"), "status"), "ready");
-    assert_eq!(
-        tag_count(&s, "critical"),
-        2,
-        "#20 → #21 is v1.0's critical path"
-    );
-
-    let s = w.snap("boards").await;
-    let item = row(&s, "o/demo/7/1/o/demo#30");
-    assert_eq!(
-        (text(item, "board"), text(item, "view")),
-        ("Roadmap", "Bugs")
-    );
-    assert_eq!(text(item, "project"), w.name);
 
     let s = w.snap("dashboard").await;
     let p = &s.rows[0];
@@ -601,7 +577,6 @@ fn cases(w: &World) -> Vec<Case> {
     let (failed_build, running_build) = (uuid(200), uuid(201));
     let fix = uuid(100);
     let project = uuid(1);
-    let board_item = "o/demo/7/1/o/demo#30";
     let mut v = vec![
         case("prs", "review", &[pr1], json!({}), &["review.start"]),
         case("prs", "merge", &[pr1], json!({}), &["pr.merge"]),
@@ -894,71 +869,6 @@ fn cases(w: &World) -> Vec<Case> {
             &["setting.unset"],
         ),
         case(
-            "graph",
-            "block",
-            &["o/demo#20"],
-            json!({"by": 21}),
-            &["issue.set_blocked_by"],
-        ),
-        case(
-            "graph",
-            "unblock",
-            &["o/demo#21"],
-            json!({"by": 20}),
-            &["issue.set_blocked_by"],
-        ),
-        case(
-            "graph",
-            "milestone",
-            &["o/demo#21"],
-            json!({"milestone": "v2.0"}),
-            &["forge.set_milestone"],
-        ),
-        case(
-            "graph",
-            "labels",
-            &["o/demo#21"],
-            json!({"add": ["blocked"]}),
-            &["forge.edit_labels"],
-        ),
-        case("graph", "task", &["o/demo#20"], json!({}), &["task.create"]),
-        case(
-            "graph",
-            "export",
-            &["o/demo#20"],
-            json!({"path": "issues.mmd", "format": "mmd", "milestone": ""}),
-            &["fs.write"],
-        ),
-        case(
-            "graph",
-            "labels",
-            &["o/demo#20"],
-            json!({"edit": "+bug -wip"}),
-            &["forge.edit_labels"],
-        ),
-        case(
-            "boards",
-            "status",
-            &[board_item],
-            json!({"status": "Done"}),
-            &["forge.set_status"],
-        ),
-        case(
-            "boards",
-            "milestone",
-            &[board_item],
-            json!({"milestone": "v1.0"}),
-            &["forge.set_milestone"],
-        ),
-        case(
-            "boards",
-            "labels",
-            &[board_item],
-            json!({"add": ["bug"]}),
-            &["forge.edit_labels"],
-        ),
-        case("boards", "task", &[board_item], json!({}), &["task.create"]),
-        case(
             "dashboard",
             "task",
             &[&project],
@@ -1118,7 +1028,6 @@ async fn every_command_dry_runs() {
             json!({"project": w.name, "description": "login breaks"}),
             &["issue.draft", "issue.create"],
         ),
-        ("export_graph", json!({"path": "issues.md"}), &["fs.write"]),
         (
             "forget_review_guide",
             json!({"project": w.name}),

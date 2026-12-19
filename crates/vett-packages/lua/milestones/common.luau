@@ -200,13 +200,6 @@ function M.milestone_keys(): any
                 return { open_url = ui.s(r.url) }
             end),
         },
-        V = {
-            short = "boards",
-            help = "open the project views (boards)",
-            run = function()
-                return { open_tab = "boards" }
-            end,
-        },
         n = {
             short = "new",
             help = "new milestone: the next version, or a typed title",

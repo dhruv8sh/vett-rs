@@ -18,10 +18,8 @@ use vett_view::{Launch, TabView, ViewHost};
 
 /// `(tab, package)` of every first-party tab.
 const TABS: &[(&str, &str)] = &[
-    ("boards", "boards"),
     ("builds", "builds"),
     ("dashboard", "dashboard"),
-    ("graph", "graph"),
     ("milestone_items", "milestones"),
     ("milestones", "milestones"),
     ("prs", "prs"),

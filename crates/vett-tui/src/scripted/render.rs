@@ -47,8 +47,20 @@ fn loading_or<'t>(cx: &Ctx<'_>, text: &'t str) -> &'t str {
 }
 
 const LOADING: &str = "loading…";
-const SELECTED: &str = "● ";
-const UNSELECTED: &str = "  ";
+const SELECTED: &str = "☑ ";
+const UNSELECTED: &str = "☐ ";
+const NO_SELECTION: &str = "  ";
+const CHECKED: &str = "☑";
+const UNCHECKED: &str = "☐";
+
+/// A check box: a green ticked box, or a dim empty one.
+fn check_box(on: bool) -> RSpan<'static> {
+    if on {
+        RSpan::from(CHECKED).green().bold()
+    } else {
+        RSpan::from(UNCHECKED).dim()
+    }
+}
 const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 /// Draws `w` into `area`.
@@ -635,12 +647,15 @@ fn table(
         .iter()
         .enumerate()
         .map(|(i, r)| {
+            // Boxes show only while something is selected.
             let mark = if m.selected.contains(&r.id) {
-                SELECTED
+                RSpan::from(SELECTED).green().bold()
+            } else if m.selected.is_empty() {
+                RSpan::from(NO_SELECTION)
             } else {
-                UNSELECTED
+                RSpan::from(UNSELECTED).dim()
             };
-            let mut cells = vec![Cell::from(RSpan::from(mark).green())];
+            let mut cells = vec![Cell::from(mark)];
             for (i, c) in cols.iter().enumerate() {
                 if look.lines && i > 0 {
                     cells.push(sep());
@@ -886,12 +901,15 @@ pub const MORE: &str = "… ? more";
 /// fit (in order) and [`MORE`]. Never wider than `width`, never cut inside a hint.
 pub fn hints_fit(keys: &[KeyHelp], width: u16) -> Line<'static> {
     let width = usize::from(width);
-    let short: Vec<(String, String)> = hint_groups(keys)
+    // The built-in (global) keys are always collapsed behind `?`; the bar shows the view's.
+    let view_keys: Vec<KeyHelp> = keys.iter().filter(|k| k.from_view).cloned().collect();
+    let has_global = view_keys.len() < keys.len();
+    let short: Vec<(String, String)> = hint_groups(&view_keys)
         .into_iter()
         .map(|(k, h)| (k, h.to_owned()))
         .collect();
     let line = Line::from(hint_spans(&short));
-    if line.width() <= width {
+    if !has_global && line.width() <= width {
         return line;
     }
     let more = RSpan::width(&RSpan::from(MORE));
@@ -1082,8 +1100,7 @@ fn form(
                 }
             }
             FieldKind::Check => {
-                let on = v.as_bool().unwrap_or(false);
-                line.push(RSpan::from(if on { "[x]" } else { "[ ]" }));
+                line.push(check_box(v.as_bool().unwrap_or(false)));
             }
             FieldKind::Multi => {
                 lines.push(Line::from(line));
@@ -1093,16 +1110,15 @@ fn form(
                     .unwrap_or_default();
                 let oc = cx.ui.option(id, &f.key);
                 for (j, o) in f.options.iter().enumerate() {
-                    let mark = if picked.contains(&o.as_str()) {
-                        "[x]"
-                    } else {
-                        "[ ]"
-                    };
-                    let mut s = RSpan::from(format!("{:w$}  {mark} {o}", ""));
+                    let mut l = Line::from(vec![
+                        RSpan::from(format!("{:w$}  ", "")),
+                        check_box(picked.contains(&o.as_str())),
+                        RSpan::from(format!(" {o}")),
+                    ]);
                     if focused && j == oc {
-                        s = s.style(CURSOR);
+                        l = l.style(CURSOR);
                     }
-                    lines.push(Line::from(s));
+                    lines.push(l);
                 }
                 continue;
             }

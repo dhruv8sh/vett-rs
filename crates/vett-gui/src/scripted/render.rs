@@ -651,6 +651,58 @@ fn tree_node(ui: &mut Ui, n: &TreeNode, depth: usize, cursor: Option<usize>, cou
     }
 }
 
+/// A check box: a rounded square, filled green with a tick when on, outlined when off; the
+/// label is part of what can be clicked.
+fn check_box(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
+    const SIDE: f32 = 16.0;
+    let galley = (!label.is_empty()).then(|| {
+        egui::WidgetText::from(RichText::new(label).color(theme::TEXT)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+    });
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+    let height = SIDE.max(galley.as_ref().map_or(0.0, |g| g.size().y));
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(SIDE + text_w, height), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + SIDE / 2.0, rect.center().y),
+        egui::vec2(SIDE, SIDE),
+    );
+    let p = ui.painter();
+    let hover = resp.hovered();
+    if *on {
+        p.rect_filled(box_rect, 4.0, theme::GREEN);
+        let a = box_rect.left_top();
+        let tick = [
+            a + egui::vec2(3.5, 8.5),
+            a + egui::vec2(6.8, 11.8),
+            a + egui::vec2(12.5, 4.5),
+        ];
+        p.line_segment([tick[0], tick[1]], egui::Stroke::new(2.0, theme::BG0));
+        p.line_segment([tick[1], tick[2]], egui::Stroke::new(2.0, theme::BG0));
+    } else {
+        p.rect_filled(box_rect, 4.0, if hover { theme::BG3 } else { theme::BG2 });
+        p.rect_stroke(
+            box_rect,
+            4.0,
+            egui::Stroke::new(1.5, if hover { theme::TEXT2 } else { theme::LINE_HI }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(g) = galley {
+        let pos = egui::pos2(box_rect.right() + 6.0, rect.center().y - g.size().y / 2.0);
+        p.galley(pos, g, theme::TEXT);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn markdown(ui: &mut Ui, text: &str) {
     type Cache = std::sync::Arc<std::sync::Mutex<egui_commonmark::CommonMarkCache>>;
     let id = egui::Id::unique("scripted-markdown-cache");
@@ -660,10 +712,17 @@ fn markdown(ui: &mut Ui, text: &str) {
     }
 }
 
-/// The key bar: the view's keys first, then the built-ins.
+/// The key bar: the view's keys; the built-in (global) keys are always collapsed into the
+/// menu, which lists every key.
 pub fn hints(ui: &mut Ui, frame: &Frame) {
-    let items: Vec<Action<'_>> = frame.keys.iter().map(Action::Hint).collect();
-    collapsing(ui, &items, 8.0, &mut Vec::new(), &frame.keys);
+    let items: Vec<Action<'_>> = frame
+        .keys
+        .iter()
+        .filter(|k| k.from_view)
+        .map(Action::Hint)
+        .collect();
+    let has_global = items.len() < frame.keys.len();
+    collapsing(ui, &items, 8.0, &mut Vec::new(), &frame.keys, has_global);
 }
 
 /// One item of a row that collapses: a toolbar's button or link, or a key hint.
@@ -699,7 +758,7 @@ fn toolbar(ui: &mut Ui, children: &[Node], gap: f32, cx: &mut Cx<'_>) {
             _ => None,
         })
         .collect();
-    collapsing(ui, &items, gap, cx.out, &[]);
+    collapsing(ui, &items, gap, cx.out, &[], false);
 }
 
 fn galley_width(ui: &Ui, t: RichText, style: egui::TextStyle) -> f32 {
@@ -743,13 +802,14 @@ fn collapsing(
     gap: f32,
     out: &mut Vec<Command>,
     all_keys: &[vett_view::KeyHelp],
+    always_more: bool,
 ) {
     let avail = ui.available_width();
     let widths: Vec<f32> = items.iter().map(|a| measure(ui, *a) + gap).collect();
     let more_w = galley_width(ui, RichText::new(MORE), egui::TextStyle::Button)
         + 2.0 * ui.spacing().button_padding.x;
     let total: f32 = widths.iter().sum();
-    let shown = if total <= avail {
+    let shown = if total <= avail && !always_more {
         items.len()
     } else {
         let mut used = 0.0;
@@ -766,7 +826,7 @@ fn collapsing(
         for a in &items[..shown] {
             draw_action(ui, *a, out, false);
         }
-        if shown < items.len() {
+        if shown < items.len() || always_more {
             ui.menu_button(MORE, |ui| {
                 if all_keys.is_empty() {
                     for a in &items[shown..] {
@@ -1086,7 +1146,7 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                     }
                     FieldKind::Check => {
                         let mut b = values.get(&f.key).and_then(Json::as_bool).unwrap_or(false);
-                        if ui.checkbox(&mut b, "").changed() {
+                        if check_box(ui, &mut b, "").changed() {
                             set(cx, Json::Bool(b));
                         }
                     }
@@ -1104,7 +1164,7 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                         ui.horizontal_wrapped(|ui| {
                             for o in f.options.iter().flatten() {
                                 let mut on = cur.contains(o);
-                                if ui.checkbox(&mut on, o).changed() {
+                                if check_box(ui, &mut on, o).changed() {
                                     let mut v: Vec<String> =
                                         cur.iter().filter(|c| *c != o).cloned().collect();
                                     if on {
@@ -1244,7 +1304,7 @@ mod tests {
                 key: "j".into(),
                 help: "down".into(),
                 short: None,
-                from_view: false,
+                from_view: true,
             }],
             ..f
         };
