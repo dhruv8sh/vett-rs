@@ -1,0 +1,777 @@
+//! The shell's state machine, without a window: tabs from the catalogue, one [`TabView`] per
+//! tab, subscriptions, actions and their confirmation, toasts, focus and diagnostics.
+//!
+//! The session driver feeds it [`ServerMsg`]s and the window's [`Command`]s, sends what
+//! [`Shell::take_outbox`] returns, and hands each [`Shell::frame`] to the window.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Map, Value as Json};
+use vett_protocol::{
+    ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, RequestId, Row,
+    RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
+};
+use vett_view::{Effect, KeyHelp, Move, TabView, ViewHost};
+
+use super::effects;
+use super::widget::GuiWidget;
+
+/// Builds the view host (again on every catalogue change, so edited packages reload).
+pub type HostFactory =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ViewHost> + Send>> + Send + Sync>;
+
+/// What the window asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    SelectTab(TabId),
+    /// A key, named as vett-view names keys.
+    Key(String),
+    SetQuery(String),
+    /// Focus these projects (empty: all).
+    SetFocus(Vec<String>),
+    /// A table row was clicked (0-based into the shown rows).
+    Click {
+        row: usize,
+        ctrl: bool,
+        shift: bool,
+    },
+    FormSet {
+        form: String,
+        key: String,
+        value: Json,
+    },
+    FormSubmit {
+        form: String,
+        action: String,
+        args: Json,
+    },
+    /// A `button` was clicked: its effect table.
+    Button(Json),
+    /// Answer the open confirmation.
+    Confirm(bool),
+    DismissToast(u64),
+}
+
+/// Effects only the window can run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiEffect {
+    Copy(String),
+    OpenUrl(String),
+    FocusQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub level: Level,
+    pub text: String,
+    pub at: Instant,
+}
+
+/// The open confirmation dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confirmation {
+    pub tab: TabId,
+    pub action: String,
+    /// `primitive: effect` lines from the preview's `effects`.
+    pub effects: Vec<String>,
+    /// The whole preview, pretty-printed.
+    pub preview: String,
+    pub token: ConfirmToken,
+    /// The form whose submit this is, cleared when the confirmed run succeeds.
+    pub form: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Connecting { attempt: u32, error: Option<String> },
+    Connected,
+}
+
+/// What the tab body shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    /// No tab (yet).
+    None,
+    Tree(GuiWidget),
+    /// A view failed: `ViewError::to_text()`.
+    Error(String),
+}
+
+/// The active tab's rows, for `table` widgets.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableData {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
+    pub cursor: Option<usize>,
+    pub selected: BTreeSet<RowId>,
+    pub error: Option<String>,
+}
+
+/// Everything the window draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub status: Status,
+    pub tabs: Vec<(TabId, String)>,
+    pub active: Option<TabId>,
+    pub body: Body,
+    pub table: TableData,
+    pub keys: Vec<KeyHelp>,
+    pub forms: BTreeMap<String, Map<String, Json>>,
+    pub form_errors: BTreeMap<String, String>,
+    pub query: String,
+    pub problems: Vec<String>,
+    pub projects: Vec<String>,
+    pub focus: Vec<String>,
+    pub toasts: Vec<Toast>,
+    pub confirm: Option<Confirmation>,
+    pub diagnostics: Vec<String>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Frame {
+            status: Status::Connecting {
+                attempt: 0,
+                error: None,
+            },
+            tabs: Vec::new(),
+            active: None,
+            body: Body::None,
+            table: TableData::default(),
+            keys: Vec::new(),
+            forms: BTreeMap::new(),
+            form_errors: BTreeMap::new(),
+            query: String::new(),
+            problems: Vec::new(),
+            projects: Vec::new(),
+            focus: Vec::new(),
+            toasts: Vec::new(),
+            confirm: None,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Pending {
+    tab: TabId,
+    action: String,
+    form: Option<String>,
+}
+
+/// Toasts kept at most.
+const MAX_TOASTS: usize = 8;
+
+pub struct Shell {
+    factory: HostFactory,
+    host: Option<ViewHost>,
+    status: Status,
+    catalogue: Option<Catalogue>,
+    views: HashMap<TabId, TabView<GuiWidget>>,
+    active: Option<TabId>,
+    /// Tabs we asked to resync and have not had a snapshot for since.
+    resyncing: BTreeSet<TabId>,
+    next_id: u64,
+    pending: HashMap<RequestId, Pending>,
+    confirm: Option<Confirmation>,
+    toasts: Vec<Toast>,
+    next_toast: u64,
+    diagnostics: Vec<Diagnostic>,
+    projects: Vec<String>,
+    focus: Vec<String>,
+    form_errors: BTreeMap<String, String>,
+    outbox: Vec<ClientMsg>,
+    effects: Vec<UiEffect>,
+    open_tab: Option<TabId>,
+}
+
+impl Shell {
+    pub fn new(factory: HostFactory) -> Self {
+        Shell {
+            factory,
+            host: None,
+            status: Status::Connecting {
+                attempt: 0,
+                error: None,
+            },
+            catalogue: None,
+            views: HashMap::new(),
+            active: None,
+            resyncing: BTreeSet::new(),
+            next_id: 1,
+            pending: HashMap::new(),
+            confirm: None,
+            toasts: Vec::new(),
+            next_toast: 1,
+            diagnostics: Vec::new(),
+            projects: Vec::new(),
+            focus: Vec::new(),
+            form_errors: BTreeMap::new(),
+            outbox: Vec::new(),
+            effects: Vec::new(),
+            open_tab: None,
+        }
+    }
+
+    /// Messages for the daemon, in order.
+    pub fn take_outbox(&mut self) -> Vec<ClientMsg> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Effects for the window, in order.
+    pub fn take_effects(&mut self) -> Vec<UiEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
+    pub fn active(&self) -> Option<&TabId> {
+        self.active.as_ref()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
+    pub fn view(&self, tab: &str) -> Option<&TabView<GuiWidget>> {
+        self.views.get(&TabId::from(tab))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
+    pub fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "inspection for tests and tools"))]
+    pub fn confirmation(&self) -> Option<&Confirmation> {
+        self.confirm.as_ref()
+    }
+
+    pub fn set_projects(&mut self, projects: Vec<String>) {
+        self.projects = projects;
+    }
+
+    fn toast(&mut self, level: Level, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            id: self.next_toast,
+            level,
+            text: text.into(),
+            at: Instant::now(),
+        });
+        self.next_toast += 1;
+        if self.toasts.len() > MAX_TOASTS {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    fn tabs(&self) -> Vec<TabInfo> {
+        self.catalogue
+            .as_ref()
+            .map(|c| c.for_surface(&Surface::Gui).into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    // ---- connection ----
+
+    /// A session opened: build the host, open the tabs, subscribe the active one. View
+    /// state (queries, cursors, forms) survives a reconnect.
+    pub async fn connected(&mut self, catalogue: Catalogue, diagnostics: Vec<Diagnostic>) {
+        self.status = Status::Connected;
+        self.pending.clear();
+        self.confirm = None;
+        self.resyncing.clear();
+        self.diagnostics = diagnostics;
+        self.load_catalogue(catalogue).await;
+        if let Some(t) = self.active.clone() {
+            self.outbox.push(ClientMsg::Subscribe { tab: t });
+        }
+    }
+
+    pub fn disconnected(&mut self, attempt: u32, error: Option<String>) {
+        if self.status == Status::Connected {
+            self.toast(Level::Error, "lost the daemon; reconnecting");
+        }
+        self.status = Status::Connecting { attempt, error };
+        self.pending.clear();
+        self.confirm = None;
+    }
+
+    /// Replaces the catalogue and rebuilds the host; reopened views keep their query.
+    async fn load_catalogue(&mut self, catalogue: Catalogue) {
+        let host = (self.factory)().await;
+        self.host = Some(host);
+        self.catalogue = Some(catalogue);
+        let tabs = self.tabs();
+        let queries: HashMap<TabId, String> = self
+            .views
+            .drain()
+            .map(|(id, v)| (id, v.query().to_owned()))
+            .collect();
+        let keep = self
+            .active
+            .take()
+            .filter(|a| tabs.iter().any(|t| &t.id == a));
+        let active = keep.or_else(|| tabs.first().map(|t| t.id.clone()));
+        if let Some(a) = &active {
+            self.open_view(a).await;
+            if let (Some(q), Some(v)) = (queries.get(a), self.views.get_mut(a)) {
+                v.set_query(q.clone());
+            }
+        }
+        self.active = active;
+    }
+
+    async fn open_view(&mut self, tab: &TabId) {
+        if self.views.contains_key(tab) {
+            return;
+        }
+        let (Some(host), Some(info)) = (
+            self.host.as_ref(),
+            self.tabs().into_iter().find(|t| &t.id == tab),
+        ) else {
+            return;
+        };
+        let mut v: TabView<GuiWidget> = host.open(info).await;
+        v.set_focus(self.focus.clone());
+        self.views.insert(tab.clone(), v);
+    }
+
+    // ---- server messages ----
+
+    pub async fn server(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Catalogue(c) => {
+                let before = self.active.clone();
+                self.load_catalogue(c).await;
+                match (&before, &self.active) {
+                    (Some(b), Some(a)) if b == a => {
+                        self.resyncing.insert(a.clone());
+                        self.outbox.push(ClientMsg::Resync { tab: a.clone() });
+                    }
+                    (_, Some(a)) => self.outbox.push(ClientMsg::Subscribe { tab: a.clone() }),
+                    _ => {}
+                }
+                self.toast(Level::Info, "packages reloaded");
+            }
+            ServerMsg::Snapshot(s) => {
+                self.resyncing.remove(&s.tab);
+                if let Some(v) = self.views.get_mut(&s.tab) {
+                    v.apply_snapshot(s);
+                }
+            }
+            ServerMsg::Delta(d) => {
+                if let Some(v) = self.views.get_mut(&d.tab)
+                    && v.apply_delta(&d).is_err()
+                    && self.resyncing.insert(d.tab.clone())
+                {
+                    self.outbox.push(ClientMsg::Resync { tab: d.tab });
+                }
+            }
+            ServerMsg::ActionResponse(r) => {
+                let Some(p) = self.pending.remove(&r.id) else {
+                    return;
+                };
+                self.outcome(p, r.outcome);
+            }
+            ServerMsg::Diagnostics { diagnostics } => self.diagnostics = diagnostics,
+            ServerMsg::Error(e) => self.toast(Level::Error, e.message),
+            _ => {}
+        }
+    }
+
+    fn outcome(&mut self, p: Pending, outcome: ActionOutcome) {
+        match outcome {
+            ActionOutcome::Done { .. } => {
+                if let Some(form) = &p.form {
+                    if let Some(v) = self.views.get_mut(&p.tab) {
+                        v.form_clear(form);
+                    }
+                    self.form_errors.remove(form);
+                }
+                self.toast(Level::Success, format!("{} done", p.action));
+            }
+            ActionOutcome::Preview { preview } => {
+                let lines = effect_lines(&preview);
+                self.toast(
+                    Level::Info,
+                    format!("{} (dry run): {}", p.action, lines.join("; ")),
+                );
+            }
+            ActionOutcome::NeedsConfirmation { preview, token } => {
+                self.confirm = Some(Confirmation {
+                    tab: p.tab,
+                    action: p.action,
+                    effects: effect_lines(&preview),
+                    preview: serde_json::to_string_pretty(&preview).unwrap_or_default(),
+                    token,
+                    form: p.form,
+                });
+            }
+            ActionOutcome::Failed { error } => {
+                self.toast(
+                    Level::Error,
+                    format!("{} failed: {}", p.action, error.message),
+                );
+            }
+            _ => self.toast(Level::Info, format!("{}: unknown outcome", p.action)),
+        }
+    }
+
+    // ---- commands ----
+
+    pub async fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::SelectTab(t) => self.select(t).await,
+            Command::Key(k) => self.key(&k).await,
+            Command::SetQuery(q) => {
+                if let Some(v) = self.active_view_mut() {
+                    v.set_query(q);
+                }
+            }
+            Command::SetFocus(f) => {
+                self.focus.clone_from(&f);
+                for v in self.views.values_mut() {
+                    v.set_focus(f.clone());
+                }
+            }
+            Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
+            Command::FormSet { form, key, value } => {
+                let r = self
+                    .active_view_mut()
+                    .map(|v| v.form_set(&form, &key, value));
+                match r {
+                    Some(Err(e)) => {
+                        self.form_errors.insert(form, e.to_string());
+                    }
+                    Some(Ok(())) => {
+                        self.form_errors.remove(&form);
+                    }
+                    None => {}
+                }
+            }
+            Command::FormSubmit { form, action, args } => {
+                let Some(v) = self.active_view_mut() else {
+                    return;
+                };
+                match v.form_submit(&form, &action, args) {
+                    Ok(e) => {
+                        self.form_errors.remove(&form);
+                        self.run(vec![e], Some(&form));
+                    }
+                    Err(e) => {
+                        self.form_errors.insert(form, e.to_string());
+                    }
+                }
+            }
+            Command::Button(effect) => {
+                let Some(v) = self.active_view() else {
+                    return;
+                };
+                match effects::parse(&effect, || v.action_rows()) {
+                    Ok(list) => {
+                        if let Some(q) = list.iter().find_map(|e| match e {
+                            Effect::Query(q) => Some(q.clone()),
+                            _ => None,
+                        }) && let Some(v) = self.active_view_mut()
+                        {
+                            v.set_query(q);
+                        }
+                        self.run(list, None);
+                    }
+                    Err(e) => self.toast(Level::Error, format!("button: {e}")),
+                }
+            }
+            Command::Confirm(yes) => self.answer(yes),
+            Command::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+        }
+    }
+
+    fn active_view(&self) -> Option<&TabView<GuiWidget>> {
+        self.active.as_ref().and_then(|a| self.views.get(a))
+    }
+
+    fn active_view_mut(&mut self) -> Option<&mut TabView<GuiWidget>> {
+        self.active.as_ref().and_then(|a| self.views.get_mut(a))
+    }
+
+    async fn select(&mut self, tab: TabId) {
+        if self.active.as_ref() == Some(&tab) || !self.tabs().iter().any(|t| t.id == tab) {
+            return;
+        }
+        if let Some(old) = self.active.take() {
+            self.outbox.push(ClientMsg::Unsubscribe { tab: old });
+        }
+        self.open_view(&tab).await;
+        self.outbox.push(ClientMsg::Subscribe { tab: tab.clone() });
+        self.active = Some(tab);
+    }
+
+    async fn key(&mut self, key: &str) {
+        if self.confirm.is_some() {
+            match key {
+                "y" | "enter" => self.answer(true),
+                "n" | "esc" => self.answer(false),
+                _ => {}
+            }
+            return;
+        }
+        let result = match self.active_view_mut() {
+            Some(v) => v.key(key).await,
+            None => Ok(None),
+        };
+        match result {
+            Ok(Some(effects)) => self.run(effects, None),
+            Ok(None) => self.shell_key(key).await,
+            Err(e) => self.toast(Level::Error, e.to_text()),
+        }
+    }
+
+    /// Keys no view or built-in took: `]`/`[` (or `tab`/`shift+tab`) switch tabs, `1`..`9`
+    /// pick one.
+    async fn shell_key(&mut self, key: &str) {
+        let tabs = self.tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let at = self
+            .active
+            .as_ref()
+            .and_then(|a| tabs.iter().position(|t| &t.id == a))
+            .unwrap_or(0);
+        let to = match key {
+            "]" | "tab" => Some((at + 1) % tabs.len()),
+            "[" | "shift+tab" => Some((at + tabs.len() - 1) % tabs.len()),
+            k => k
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=tabs.len()).contains(n))
+                .map(|n| n - 1),
+        };
+        if let Some(i) = to {
+            self.select(tabs[i].id.clone()).await;
+        }
+    }
+
+    fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
+        let Some(v) = self.active_view_mut() else {
+            return;
+        };
+        if shift {
+            let from = v.cursor().unwrap_or(0);
+            let (lo, hi) = (from.min(row), from.max(row));
+            for i in lo..=hi {
+                v.move_cursor(Move::To(i));
+                let id = v.focused().map(|r| r.id.clone());
+                if id.is_some_and(|id| !v.selected().contains(&id)) {
+                    v.toggle_selection();
+                }
+            }
+        }
+        v.move_cursor(Move::To(row));
+        if ctrl && !shift {
+            v.toggle_selection();
+        }
+    }
+
+    /// Runs effects; `form` is the form an action submits.
+    fn run(&mut self, effects: Vec<Effect>, form: Option<&str>) {
+        for e in effects {
+            match e {
+                Effect::Action { .. } => {
+                    let Some(tab) = self.active.clone() else {
+                        continue;
+                    };
+                    let id = self.request_id();
+                    if let Some(req) = e.to_request(id, &tab) {
+                        self.pending.insert(
+                            id,
+                            Pending {
+                                tab,
+                                action: req.action.clone(),
+                                form: form.map(str::to_owned),
+                            },
+                        );
+                        self.outbox.push(ClientMsg::Action(req));
+                    }
+                }
+                Effect::OpenTab(t) => {
+                    let tab = TabId::from(t.as_str());
+                    if self.tabs().iter().any(|i| i.id == tab) {
+                        // Selecting needs the async host; queue it as a command.
+                        self.open_tab = Some(tab);
+                    } else {
+                        self.toast(Level::Error, format!("no tab `{t}`"));
+                    }
+                }
+                Effect::Notify(t) => self.toast(Level::Info, t),
+                Effect::Copy(t) => {
+                    self.effects.push(UiEffect::Copy(t));
+                    self.toast(Level::Info, "copied");
+                }
+                Effect::OpenUrl(u) => self.effects.push(UiEffect::OpenUrl(u)),
+                Effect::FocusQuery => self.effects.push(UiEffect::FocusQuery),
+                // Applied by the view already.
+                _ => {}
+            }
+        }
+    }
+
+    fn answer(&mut self, yes: bool) {
+        let Some(c) = self.confirm.take() else {
+            return;
+        };
+        if !yes {
+            self.toast(Level::Info, format!("{} cancelled", c.action));
+            return;
+        }
+        let id = self.request_id();
+        self.pending.insert(
+            id,
+            Pending {
+                tab: c.tab,
+                action: c.action,
+                form: c.form,
+            },
+        );
+        self.outbox
+            .push(ClientMsg::Confirm(Confirm { id, token: c.token }));
+    }
+
+    /// Switches to a tab an `open_tab` effect asked for.
+    pub async fn settle(&mut self) {
+        if let Some(t) = self.open_tab.take() {
+            self.select(t).await;
+        }
+    }
+
+    // ---- frame ----
+
+    /// Renders the active tab and gathers what the window draws. Declares every rendered
+    /// form's fields, seeding their initial values.
+    pub async fn frame(&mut self) -> Frame {
+        self.settle().await;
+        let tabs = self.tabs();
+        let mut f = Frame {
+            status: self.status.clone(),
+            tabs: tabs
+                .iter()
+                .map(|t| (t.id.clone(), t.title.clone()))
+                .collect(),
+            active: self.active.clone(),
+            projects: self.projects.clone(),
+            focus: self.focus.clone(),
+            toasts: self.toasts.clone(),
+            confirm: self.confirm.clone(),
+            form_errors: self.form_errors.clone(),
+            diagnostics: self.diagnostic_lines(),
+            ..Frame::default()
+        };
+        let Some(v) = self.active.as_ref().and_then(|a| self.views.get_mut(a)) else {
+            return f;
+        };
+        f.body = match v.render().await {
+            Ok(tree) => {
+                for (id, fields) in tree.forms() {
+                    v.form_declare(
+                        id,
+                        fields
+                            .iter()
+                            .map(super::widget::Field::declaration)
+                            .collect(),
+                    );
+                    let have = v.form_values(id);
+                    for field in fields {
+                        if let Some(init) = &field.value
+                            && !have.contains_key(&field.key)
+                        {
+                            let _ = v.form_set(id, &field.key, init.clone());
+                        }
+                    }
+                    f.forms.insert(id.to_owned(), v.form_values(id));
+                }
+                Body::Tree(tree)
+            }
+            Err(e) => Body::Error(e.to_text()),
+        };
+        f.table = TableData {
+            columns: v.snapshot().columns.clone(),
+            rows: v.rows().into_iter().cloned().collect(),
+            cursor: v.cursor(),
+            selected: v.selected().clone(),
+            error: v.snapshot().error.as_ref().map(|e| e.message.clone()),
+        };
+        f.keys = v.key_help();
+        f.query = v.query().to_owned();
+        f.problems = v
+            .query_problems()
+            .iter()
+            .map(|p| p.message.clone())
+            .collect();
+        f
+    }
+
+    fn diagnostic_lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let sev = match d.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    _ => "info",
+                };
+                let at = match (&d.package, &d.file, d.line) {
+                    (Some(p), Some(f), Some(l)) => format!(" {p}/{f}:{l}"),
+                    (Some(p), Some(f), None) => format!(" {p}/{f}"),
+                    (Some(p), None, _) => format!(" {p}"),
+                    _ => String::new(),
+                };
+                format!("daemon {sev} [{}]{at}: {}", d.source, d.message)
+            })
+            .collect();
+        if let Some(h) = &self.host {
+            for d in h.host().diagnostics() {
+                let at = match (&d.file, d.line) {
+                    (Some(f), Some(l)) => format!("/{f}:{l}"),
+                    (Some(f), None) => format!("/{f}"),
+                    _ => String::new(),
+                };
+                out.push(format!(
+                    "view {:?} {}{at}: {}",
+                    d.severity, d.package, d.message
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// `primitive: effect` for each entry of a preview's `effects`.
+fn effect_lines(preview: &Json) -> Vec<String> {
+    preview
+        .get("effects")
+        .and_then(Json::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|e| {
+                    let s = |k: &str| e.get(k).and_then(Json::as_str).unwrap_or("?").to_owned();
+                    format!("{} ({})", s("primitive"), s("effect"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

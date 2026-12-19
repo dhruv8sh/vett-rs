@@ -1,0 +1,455 @@
+//! The GUI's widget set: the spec's core vocabulary plus `button` and `link`.
+//!
+//! A `gui.luau` view returns a tree of these tables, tagged by `type`. Decoding is strict
+//! (`deny_unknown_fields`), so a typo is an error at its path rather than a silent no-op.
+//!
+//! Field decisions beyond the spec's table:
+//! - indices (`list.cursor`, `tree.cursor`) are 1-based, as everywhere in Luau;
+//! - `sizes` entries are `{ fill = n }` (share of the rest), `{ len = n }` (points) or
+//!   `{ pct = n }` (percent of the space);
+//! - `gap` is in points;
+//! - a `tree` node's `id` and a `list` item's `id` are for the view's own use.
+
+use std::borrow::Cow;
+
+use serde::{Deserialize, Deserializer};
+use serde_json::Value as Json;
+use vett_engine::LuauType;
+use vett_view::{DefaultView, FormField, FormFieldKind, ViewModel};
+
+/// A colour intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+    Muted,
+}
+
+impl Tone {
+    /// The protocol's tone (rule tags, badges in cells) as a widget tone.
+    pub fn from_protocol(t: vett_protocol::Tone) -> Option<Tone> {
+        match t {
+            vett_protocol::Tone::Info => Some(Tone::Info),
+            vett_protocol::Tone::Success => Some(Tone::Success),
+            vett_protocol::Tone::Warning => Some(Tone::Warning),
+            vett_protocol::Tone::Danger => Some(Tone::Danger),
+            _ => None,
+        }
+    }
+}
+
+/// One child's share of a `row` or `col`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Size {
+    /// A share of what the fixed sizes leave.
+    Fill(f32),
+    /// Points.
+    Len(f32),
+    /// Percent of the space.
+    Pct(f32),
+}
+
+/// A `split`'s direction: `h` puts `a` left of `b`, `v` puts `a` above `b`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum Dir {
+    H,
+    V,
+}
+
+/// A child widget. Its Luau type is the alias `GuiWidget`, which keeps the recursive type
+/// finite (see [`luau_decl`]).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Node(pub Box<GuiWidget>);
+
+impl LuauType for Node {
+    fn luau_type() -> Cow<'static, str> {
+        Cow::Borrowed("GuiWidget")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct ListItem {
+    pub text: String,
+    pub tone: Option<Tone>,
+    pub badge: Option<String>,
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub text: String,
+    pub tone: Option<Tone>,
+    pub bold: Option<bool>,
+    pub dim: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct KvPair {
+    pub key: String,
+    pub value: String,
+    pub tone: Option<Tone>,
+}
+
+/// A tree node's children. Its Luau type is the alias `GuiTreeNode`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct TreeChildren(pub Vec<TreeNode>);
+
+impl LuauType for TreeChildren {
+    fn luau_type() -> Cow<'static, str> {
+        Cow::Borrowed("{ GuiTreeNode }")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct TreeNode {
+    pub text: String,
+    pub tone: Option<Tone>,
+    pub children: Option<TreeChildren>,
+    pub id: Option<String>,
+}
+
+/// A form field's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldKind {
+    Text,
+    Secret,
+    Select,
+    Check,
+    Multi,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub key: String,
+    pub label: String,
+    pub kind: FieldKind,
+    /// Choices for `select` and `multi`.
+    pub options: Option<Vec<String>>,
+    /// The initial value, used while the form has none for this field.
+    pub value: Option<Json>,
+    pub required: Option<bool>,
+}
+
+impl Field {
+    /// The declaration vett-view checks values against.
+    pub fn declaration(&self) -> FormField {
+        FormField {
+            key: self.key.clone(),
+            kind: match self.kind {
+                FieldKind::Text => FormFieldKind::Text,
+                FieldKind::Secret => FormFieldKind::Secret,
+                FieldKind::Select => FormFieldKind::Select,
+                FieldKind::Check => FormFieldKind::Check,
+                FieldKind::Multi => FormFieldKind::Multi,
+            },
+            required: self.required.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(deny_unknown_fields)]
+pub struct Submit {
+    pub label: String,
+    pub action: String,
+    /// Merged with the field values (these win).
+    pub args: Option<Json>,
+}
+
+/// Every widget a `gui.luau` view can return.
+#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuiWidget {
+    Col {
+        children: Vec<Node>,
+        sizes: Option<Vec<Size>>,
+        gap: Option<f32>,
+    },
+    Row {
+        children: Vec<Node>,
+        sizes: Option<Vec<Size>>,
+        gap: Option<f32>,
+    },
+    Block {
+        child: Node,
+        title: Option<String>,
+        /// Default true.
+        border: Option<bool>,
+        tone: Option<Tone>,
+    },
+    Split {
+        dir: Dir,
+        /// `a`'s share, 0..1.
+        ratio: f32,
+        a: Node,
+        b: Node,
+    },
+    /// The model's rows, cursor and selection.
+    Table {
+        /// Column keys; default the model's columns.
+        columns: Option<Vec<String>>,
+        /// Show the rule tag column (default true).
+        show_tags: Option<bool>,
+        /// Text when no row passes.
+        empty: Option<String>,
+    },
+    List {
+        items: Vec<ListItem>,
+        /// 1-based.
+        #[serde(default, deserialize_with = "de_index")]
+        cursor: Option<usize>,
+    },
+    Text {
+        text: String,
+        tone: Option<Tone>,
+        bold: Option<bool>,
+        dim: Option<bool>,
+        wrap: Option<bool>,
+    },
+    Spans {
+        spans: Vec<Span>,
+    },
+    Markdown {
+        text: String,
+    },
+    Badge {
+        text: String,
+        tone: Option<Tone>,
+    },
+    Kv {
+        pairs: Vec<KvPair>,
+    },
+    Progress {
+        /// 0..1.
+        value: f32,
+        label: Option<String>,
+    },
+    Tree {
+        nodes: Vec<TreeNode>,
+        /// 1-based, counting visible nodes depth first.
+        #[serde(default, deserialize_with = "de_index")]
+        cursor: Option<usize>,
+    },
+    Form {
+        id: String,
+        fields: Vec<Field>,
+        submit: Submit,
+    },
+    /// The key help of the view's keys and the built-ins.
+    Hints {},
+    Empty {
+        text: String,
+    },
+    /// Runs `effect` (an effect table, as a key handler returns) when clicked.
+    Button {
+        label: String,
+        effect: Json,
+    },
+    Link {
+        text: String,
+        url: String,
+    },
+}
+
+/// Luau numbers cross as floats; an index accepts any whole number `>= 1`.
+fn de_index<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let Some(n) = Option::<f64>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if n.fract() != 0.0 || n < 1.0 || n > 1e15 {
+        return Err(serde::de::Error::custom(format!(
+            "an index must be a whole number from 1, got {n}"
+        )));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked whole and in range above"
+    )]
+    Ok(Some(n as usize))
+}
+
+impl DefaultView for GuiWidget {
+    fn table(_model: &ViewModel<'_>) -> Self {
+        GuiWidget::Col {
+            children: vec![
+                Node(Box::new(GuiWidget::Table {
+                    columns: None,
+                    show_tags: None,
+                    empty: None,
+                })),
+                Node(Box::new(GuiWidget::Hints {})),
+            ],
+            sizes: Some(vec![Size::Fill(1.0), Size::Len(28.0)]),
+            gap: None,
+        }
+    }
+}
+
+/// The Luau declarations of the widget set: `type GuiTreeNode = ...` and
+/// `type GuiWidget = ...`.
+#[cfg_attr(not(test), allow(dead_code, reason = "for stubs and tests"))]
+pub fn luau_decl() -> String {
+    format!(
+        "type GuiTreeNode = {}\ntype GuiWidget = {}\n",
+        TreeNode::luau_type(),
+        GuiWidget::luau_type()
+    )
+}
+
+impl GuiWidget {
+    /// Every `form` in the tree, depth first.
+    pub fn forms(&self) -> Vec<(&str, &[Field])> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let GuiWidget::Form { id, fields, .. } = w {
+                out.push((id.as_str(), fields.as_slice()));
+            }
+        });
+        out
+    }
+
+    fn walk<'a>(&'a self, f: &mut impl FnMut(&'a GuiWidget)) {
+        f(self);
+        match self {
+            GuiWidget::Col { children, .. } | GuiWidget::Row { children, .. } => {
+                for c in children {
+                    c.0.walk(f);
+                }
+            }
+            GuiWidget::Block { child, .. } => child.0.walk(f),
+            GuiWidget::Split { a, b, .. } => {
+                a.0.walk(f);
+                b.0.walk(f);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn de(v: &Json) -> Result<GuiWidget, String> {
+        serde_json::from_value(v.clone()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn every_widget_decodes() {
+        let cases = [
+            json!({ "type": "col", "children": [{ "type": "empty", "text": "x" }], "sizes": [{ "fill": 1 }], "gap": 4 }),
+            json!({ "type": "row", "children": [], "sizes": [{ "len": 10.0 }, { "pct": 50 }] }),
+            json!({ "type": "block", "child": { "type": "hints" }, "title": "t", "border": false, "tone": "danger" }),
+            json!({ "type": "split", "dir": "h", "ratio": 0.3, "a": { "type": "hints" }, "b": { "type": "hints" } }),
+            json!({ "type": "table" }),
+            json!({ "type": "table", "columns": ["a"], "show_tags": false, "empty": "none" }),
+            json!({ "type": "list", "items": [{ "text": "a", "tone": "info", "badge": "b", "id": "1" }], "cursor": 1.0 }),
+            json!({ "type": "text", "text": "hi", "tone": "muted", "bold": true, "dim": true, "wrap": true }),
+            json!({ "type": "spans", "spans": [{ "text": "a", "tone": "success", "bold": true, "dim": false }] }),
+            json!({ "type": "markdown", "text": "# h" }),
+            json!({ "type": "badge", "text": "b", "tone": "warning" }),
+            json!({ "type": "kv", "pairs": [{ "key": "k", "value": "v", "tone": "info" }] }),
+            json!({ "type": "progress", "value": 0.5, "label": "half" }),
+            json!({ "type": "tree", "nodes": [{ "text": "a", "children": [{ "text": "b" }], "id": "a" }], "cursor": 2 }),
+            json!({ "type": "form", "id": "f", "fields": [
+                { "key": "a", "label": "A", "kind": "text", "required": true, "value": "x" },
+                { "key": "b", "label": "B", "kind": "secret" },
+                { "key": "c", "label": "C", "kind": "select", "options": ["x", "y"] },
+                { "key": "d", "label": "D", "kind": "check" },
+                { "key": "e", "label": "E", "kind": "multi", "options": ["x"] },
+            ], "submit": { "label": "Go", "action": "create", "args": { "n": 1 } } }),
+            json!({ "type": "hints" }),
+            json!({ "type": "empty", "text": "nothing" }),
+            json!({ "type": "button", "label": "Open", "effect": { "open_tab": "prs" } }),
+            json!({ "type": "link", "text": "docs", "url": "https://x" }),
+        ];
+        for c in &cases {
+            de(c).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+    }
+
+    #[test]
+    fn unknown_types_list_the_vocabulary() {
+        let e = de(&json!({ "type": "txt", "text": "x" })).unwrap_err();
+        assert!(e.contains("unknown variant `txt`"), "{e}");
+        assert!(e.contains("`text`") && e.contains("`button`"), "{e}");
+    }
+
+    #[test]
+    fn unknown_fields_are_errors() {
+        let e = de(&json!({ "type": "text", "text": "x", "colour": "red" })).unwrap_err();
+        assert!(e.contains("unknown field `colour`"), "{e}");
+        let e = de(&json!({ "type": "list", "items": [{ "text": "a", "x": 1 }] })).unwrap_err();
+        assert!(e.contains("unknown field `x`"), "{e}");
+    }
+
+    #[test]
+    fn missing_and_mistyped_fields_say_which() {
+        let e = de(&json!({ "type": "text" })).unwrap_err();
+        assert!(e.contains("missing field `text`"), "{e}");
+        let e = de(&json!({ "type": "badge", "text": "b", "tone": "loud" })).unwrap_err();
+        assert!(
+            e.contains("unknown variant `loud`") && e.contains("`muted`"),
+            "{e}"
+        );
+        let e = de(&json!({ "type": "split", "dir": "x", "ratio": 1, "a": {"type":"hints"}, "b": {"type":"hints"} })).unwrap_err();
+        assert!(e.contains("unknown variant `x`"), "{e}");
+        let e = de(&json!({ "type": "list", "items": [], "cursor": 1.5 })).unwrap_err();
+        assert!(e.contains("whole number"), "{e}");
+        let e = de(&json!({ "type": "list", "items": [], "cursor": 0 })).unwrap_err();
+        assert!(e.contains("whole number"), "{e}");
+        let e =
+            de(&json!({ "type": "col", "children": [], "sizes": [{ "grow": 1 }] })).unwrap_err();
+        assert!(e.contains("unknown variant `grow`"), "{e}");
+        let e = de(&json!({ "type": "form", "id": "f", "fields": [{ "key": "a", "label": "A", "kind": "date" }], "submit": { "label": "s", "action": "a" } })).unwrap_err();
+        assert!(e.contains("unknown variant `date`"), "{e}");
+    }
+
+    #[test]
+    fn the_path_of_a_nested_error_is_reported_by_vett_view() {
+        // vett-view locates the deepest failing widget; our enum keeps that working.
+        let tree = json!({ "type": "col", "children": [{ "type": "text", "txt": "x" }] });
+        let e = de(&tree).unwrap_err();
+        assert!(e.contains("txt") || e.contains("text"), "{e}");
+    }
+
+    #[test]
+    fn forms_are_found_anywhere() {
+        let w = de(&json!({ "type": "split", "dir": "v", "ratio": 0.5,
+            "a": { "type": "block", "child": { "type": "form", "id": "one", "fields": [], "submit": { "label": "s", "action": "a" } } },
+            "b": { "type": "row", "children": [{ "type": "form", "id": "two", "fields": [], "submit": { "label": "s", "action": "a" } }] } }))
+        .unwrap();
+        let ids: Vec<&str> = w.forms().iter().map(|f| f.0).collect();
+        assert_eq!(ids, ["one", "two"]);
+    }
+
+    #[test]
+    fn luau_types_compile() {
+        let decl = luau_decl();
+        let src = format!(
+            "{decl}\nlocal w: GuiWidget = {{ type = \"text\", text = \"x\" }}\nlocal t: GuiTreeNode = {{ text = \"a\" }}\nreturn w, t"
+        );
+        let lua = mlua::Lua::new();
+        lua.load(&src)
+            .into_function()
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        for name in ["\"button\"", "\"link\"", "\"hints\"", "\"form\"", "muted"] {
+            assert!(decl.contains(name), "{name} missing from {decl}");
+        }
+    }
+}

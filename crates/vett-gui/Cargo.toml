@@ -21,6 +21,11 @@ vett-launch.workspace = true
 vett-client.workspace = true
 vett-paths.workspace = true
 vett-tui.workspace = true
+vett-engine.workspace = true
+vett-lua.workspace = true
+vett-packages.workspace = true
+vett-protocol.workspace = true
+vett-view.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 jiff.workspace = true
@@ -36,6 +41,10 @@ vt100 = "0.18"
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+mlua.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

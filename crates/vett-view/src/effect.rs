@@ -155,6 +155,22 @@ fn parse_form(v: Option<&Json>) -> Result<Option<FormSet>, String> {
     }
 }
 
+fn parse_launch(v: Option<&Json>) -> Result<Option<Launch>, String> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let l: Launch = serde_json::from_value(v.clone()).map_err(|e| {
+        format!(
+            "`launch` must be {{ kind = \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}"
+        )
+    })?;
+    let (Launch::Terminal { path } | Launch::Editor { path } | Launch::Agent { path, .. }) = &l;
+    if path.is_empty() {
+        return Err("`launch.path` is empty".into());
+    }
+    Ok(Some(l))
+}
+
 /// Parses a handler's return value. `default_rows` is used when an action names no rows.
 pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Result<Parsed, String> {
     let m = match v {
@@ -244,19 +260,8 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
     if let Some(t) = text(m, "open_url")? {
         out.effects.push(Effect::OpenUrl(t));
     }
-    match m.get("launch") {
-        None | Some(Json::Null) => {}
-        Some(v) => {
-            let l: Launch = serde_json::from_value(v.clone()).map_err(|e| {
-                format!("`launch` must be {{ kind = \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}")
-            })?;
-            let (Launch::Terminal { path } | Launch::Editor { path } | Launch::Agent { path, .. }) =
-                &l;
-            if path.is_empty() {
-                return Err("`launch.path` is empty".into());
-            }
-            out.effects.push(Effect::Launch(l));
-        }
+    if let Some(l) = parse_launch(m.get("launch"))? {
+        out.effects.push(Effect::Launch(l));
     }
     Ok(out)
 }

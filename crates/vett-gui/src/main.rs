@@ -9,6 +9,7 @@ mod engine;
 mod input;
 mod palette;
 mod query;
+mod scripted;
 mod term;
 mod theme;
 mod views;
@@ -41,6 +42,18 @@ fn vett_binary() -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result {
+    let env = std::env::var("VETT_GUI_SCRIPTED").ok();
+    if scripted::selected(std::env::args().skip(1), env.as_deref()) {
+        let paths = match Paths::resolve() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("vett-gui: {e}");
+                std::process::exit(2);
+            }
+        };
+        let client = client(&paths);
+        return scripted::run(paths, client);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vett")

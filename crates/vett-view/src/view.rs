@@ -522,36 +522,52 @@ where
                     phase: format!("key `{key}`"),
                     error,
                 })?;
-            let parsed = effect::parse(&out, || self.action_rows()).map_err(|message| {
-                ViewError::Effects {
-                    view: name.clone(),
-                    key: key.to_owned(),
-                    message,
-                }
-            })?;
-            if let Some((id, values)) = &parsed.form {
-                self.forms
-                    .set_all(id, values)
-                    .map_err(|e| ViewError::Effects {
-                        view: name.clone(),
-                        key: key.to_owned(),
-                        message: e.to_string(),
-                    })?;
-            }
-            if let Some(s) = parsed.state {
-                self.state = strip_forms(s);
-            }
-            for e in &parsed.effects {
-                if let Effect::Query(q) = e {
-                    self.set_query(q.clone());
-                }
-            }
-            return Ok(Some(parsed.effects));
+            return self.apply_effects(&name, key, &out).map(Some);
         }
         let Some(b) = self.keymap.lookup(key) else {
             return Ok(None);
         };
         Ok(Some(self.builtin(b)))
+    }
+
+    /// Applies an effect table (what a key handler returns, or a GUI button's `effect`):
+    /// `state` and `form` change this instance, `query` too; the rest is returned for the
+    /// shell. `source` names where it came from, for errors (a key, or `button Merge`).
+    pub fn run_effects(
+        &mut self,
+        source: &str,
+        table: &serde_json::Value,
+    ) -> Result<Vec<Effect>, ViewError> {
+        let name = self.view_name().unwrap_or("default").to_owned();
+        self.apply_effects(&name, source, table)
+    }
+
+    fn apply_effects(
+        &mut self,
+        name: &str,
+        source: &str,
+        out: &serde_json::Value,
+    ) -> Result<Vec<Effect>, ViewError> {
+        let err = |message: String| ViewError::Effects {
+            view: name.to_owned(),
+            key: source.to_owned(),
+            message,
+        };
+        let parsed = effect::parse(out, || self.action_rows()).map_err(err)?;
+        if let Some((id, values)) = &parsed.form {
+            self.forms
+                .set_all(id, values)
+                .map_err(|e| err(e.to_string()))?;
+        }
+        if let Some(s) = parsed.state {
+            self.state = strip_forms(s);
+        }
+        for e in &parsed.effects {
+            if let Effect::Query(q) = e {
+                self.set_query(q.clone());
+            }
+        }
+        Ok(parsed.effects)
     }
 
     /// Runs a built-in directly.
