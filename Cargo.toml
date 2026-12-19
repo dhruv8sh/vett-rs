@@ -15,6 +15,7 @@ members = [
   "crates/vett-daemon",
   "crates/vett-engine",
   "crates/vett-launch",
+  "crates/vett-lua",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -39,6 +40,7 @@ default-members = [
   "crates/vett-daemon",
   "crates/vett-engine",
   "crates/vett-launch",
+  "crates/vett-lua",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -68,6 +70,7 @@ vett-daemon = { version = "0.4.1", path = "crates/vett-daemon" }
 vett-engine = { version = "0.4.1", path = "crates/vett-engine" }
 vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
+vett-lua = { version = "0.4.1", path = "crates/vett-lua" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
 vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }

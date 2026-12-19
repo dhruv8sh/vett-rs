@@ -1,0 +1,58 @@
+//! Luau host: sandboxed packages, trust, functions, hooks and budgets.
+//!
+//! vett's tabs, commands and hooks are Luau packages. Each package runs in its own Luau VM
+//! (own heap and memory limit, sandboxed standard library, frozen `vett` table) and can reach
+//! the world only through the engine's primitives, under the capabilities its manifest
+//! declares, clamped by its source and, for project packages, by `vett trust`.
+//!
+//! ```text
+//! Host::builder(registry)
+//!     .embedded(first_party)          // or .first_party_dir(dir)
+//!     .user_dir(&config.join("lua"))
+//!     .project(&repo, &trust_store)   // loads only if trusted and unchanged
+//!     .build().await                  // never fails; see Host::diagnostics()
+//! ```
+//!
+//! Inside a package:
+//!
+//! - `vett.package{ name, version, caps, confirm_free, overrides, plugins, tabs, commands,
+//!   views, fns, hooks }` declares the package; `init.luau` must return its result.
+//! - `vett.fn.register(name, f)` / `vett.fn.call("pkg.name", args)`: functions callable from
+//!   other packages and the host; values cross as data (JSON), never as shared references.
+//! - `vett.hook.on(kind, f)` / `vett.hook.emit(kind, payload)`: event hooks, run with
+//!   `Initiator::Hook`.
+//! - `vett.dry_run()`, `vett.log([level,] message)`, `vett.err(e)`.
+//! - `require("./module")` loads `<package>/module.luau` (or `module/init.luau`) once.
+
+mod check;
+mod diag;
+mod files;
+mod host;
+mod limits;
+mod manifest;
+pub mod trust;
+mod util;
+mod vm;
+
+pub use check::{check_files, check_package};
+pub use diag::{DiagKind, Diagnostic, Severity};
+pub use files::{
+    DirFiles, EmbeddedFiles, MAX_FILE_BYTES, ModulePath, PackageFiles, RequireError,
+    resolve_require,
+};
+pub use host::{
+    CallOpts, ExportKind, ExportRef, HookOutcome, Host, HostBuilder, Layer, LogLine, PackageInfo,
+};
+pub use limits::Limits;
+pub use manifest::{Manifest, ManifestError, ManifestErrors, OverrideKind, PluginSpec, Symbol};
+pub use trust::{TrustEntry, TrustError, TrustStatus, TrustStore, tree_hash};
+
+#[cfg(test)]
+mod tests {
+    /// The host is shared across tasks.
+    #[test]
+    fn host_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<super::Host>();
+    }
+}
