@@ -1708,7 +1708,7 @@ async fn app_setting(client: &Client, project: Option<&str>, key: &str) -> Optio
 }
 
 /// Opens `url` with `apps.browser` (else `xdg-open`/`open`), split into words, no shell.
-async fn open_url(client: &Client, url: &str) -> Result<(), String> {
+pub(crate) async fn open_url(client: &Client, url: &str) -> Result<(), String> {
     let browser = app_setting(client, None, "apps.browser").await;
     let argv = vett_launch::apps::browser_argv(browser.as_deref(), url)?;
     let program = argv[0].to_string_lossy().into_owned();

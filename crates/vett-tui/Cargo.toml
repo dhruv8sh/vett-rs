@@ -14,6 +14,13 @@ description = "Terminal UI for the vett daemon"
 vett-api.workspace = true
 vett-client.workspace = true
 vett-launch.workspace = true
+vett-engine.workspace = true
+vett-lua.workspace = true
+vett-packages.workspace = true
+vett-paths.workspace = true
+vett-protocol.workspace = true
+vett-view.workspace = true
+serde.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 futures.workspace = true
@@ -24,7 +31,7 @@ tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-vett-paths.workspace = true
+mlua.workspace = true
 
 [lints]
 workspace = true

@@ -11,6 +11,7 @@ pub mod fmt;
 pub mod msg;
 pub mod refresh;
 pub mod runtime;
+pub mod scripted;
 pub mod terminal;
 pub mod theme;
 pub mod ui;
@@ -23,3 +24,4 @@ mod input_tests;
 mod testutil;
 
 pub use runtime::{Embed, Embedded, Options, run};
+pub use scripted::run_scripted;

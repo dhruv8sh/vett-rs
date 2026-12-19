@@ -1,0 +1,1344 @@
+//! The scripted shell as a state machine: server messages and key presses in, client
+//! messages and local effects ([`Out`]) out. No terminal and no socket here; the runtime
+//! ([`super::run_scripted`]) does the I/O, tests drive it directly.
+//!
+//! The shell owns only what the spec gives it: the tab bar, the query bar, project focus,
+//! the confirmation dialog, notifications, the diagnostics panel and the effects `copy`,
+//! `open_url` and `open_tab`. Everything inside a tab is its view.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use serde_json::{Map, Value as Json};
+use vett_protocol::{
+    ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, ServerMsg,
+    Severity, Surface, TabId, TabInfo,
+};
+use vett_view::{Effect, FormField, TabView, ViewError, ViewHost};
+
+use super::form::{FormUi, Popup, Target, field_value, form_fields, insert_char, remove_char};
+use super::keys::key_name;
+use super::render::{self, Ctx, Drawn};
+use super::widget::{FieldKind, TuiWidget};
+use crate::theme::KEY;
+
+/// Builds the view host (again after a reload, so changed packages take effect).
+pub type HostFactory =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ViewHost> + Send>> + Send + Sync>;
+
+/// Something for the runtime to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Send(ClientMsg),
+    Copy(String),
+    OpenUrl(String),
+    Quit,
+}
+
+/// How long a success or information message stays.
+pub const NOTICE_TTL: Duration = Duration::from_secs(3);
+/// How long an error stays.
+pub const ERROR_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub until: Instant,
+}
+
+/// What has the keyboard besides the tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mode {
+    Normal,
+    /// Editing the query; `prev` comes back on esc.
+    Query {
+        prev: String,
+    },
+    /// `NeedsConfirmation`: y sends [`Confirm`].
+    Confirm {
+        tab: TabId,
+        action: String,
+        form: Option<String>,
+        preview: Json,
+        token: ConfirmToken,
+    },
+    /// A dry run's preview; any key closes.
+    Preview {
+        action: String,
+        preview: Json,
+    },
+    /// Choosing the focused projects.
+    Focus {
+        items: Vec<(String, bool)>,
+        cursor: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    tab: TabId,
+    action: String,
+    form: Option<String>,
+}
+
+/// One open tab instance.
+#[derive(Debug)]
+pub struct Tab {
+    pub view: TabView<TuiWidget>,
+    pub tree: Result<TuiWidget, ViewError>,
+    /// The last key handler's error, shown in place of the tab until the next key.
+    pub key_error: Option<ViewError>,
+    pub ui: FormUi,
+}
+
+impl Tab {
+    /// What the tab shows: a view error, else its tree.
+    pub fn shown(&self) -> Result<&TuiWidget, &ViewError> {
+        if let Some(e) = &self.key_error {
+            return Err(e);
+        }
+        self.tree.as_ref()
+    }
+}
+
+/// The shell.
+pub struct ScriptedApp {
+    factory: HostFactory,
+    host: ViewHost,
+    catalogue: Option<Catalogue>,
+    diagnostics: Vec<Diagnostic>,
+    show_diagnostics: bool,
+    tabs: BTreeMap<TabId, Tab>,
+    active: Option<TabId>,
+    subscribed: Option<TabId>,
+    mode: Mode,
+    focus: Vec<String>,
+    projects: Vec<String>,
+    notice: Option<Notice>,
+    pending: BTreeMap<RequestId, Pending>,
+    next_id: u64,
+    connected: bool,
+    height: Option<usize>,
+    prefix: Option<String>,
+    quit: bool,
+    now: jiff::Timestamp,
+}
+
+impl ScriptedApp {
+    /// A shell over the host `factory` builds. Not connected yet.
+    pub async fn new(factory: HostFactory) -> Self {
+        let host = factory().await;
+        ScriptedApp {
+            factory,
+            host,
+            catalogue: None,
+            diagnostics: Vec::new(),
+            show_diagnostics: false,
+            tabs: BTreeMap::new(),
+            active: None,
+            subscribed: None,
+            mode: Mode::Normal,
+            focus: Vec::new(),
+            projects: Vec::new(),
+            notice: None,
+            pending: BTreeMap::new(),
+            next_id: 0,
+            connected: false,
+            height: None,
+            prefix: None,
+            quit: false,
+            now: jiff::Timestamp::now(),
+        }
+    }
+
+    // ---- accessors (for the runtime and tests) ----
+
+    pub fn quit(&self) -> bool {
+        self.quit
+    }
+    pub fn mode(&self) -> &Mode {
+        &self.mode
+    }
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+    pub fn active(&self) -> Option<&TabId> {
+        self.active.as_ref()
+    }
+    pub fn tab(&self, id: &str) -> Option<&Tab> {
+        self.tabs.get(&TabId::from(id))
+    }
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active.as_ref().and_then(|a| self.tabs.get(a))
+    }
+    pub fn focus(&self) -> &[String] {
+        &self.focus
+    }
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+    pub fn showing_diagnostics(&self) -> bool {
+        self.show_diagnostics
+    }
+    pub fn host(&self) -> &ViewHost {
+        &self.host
+    }
+
+    /// The tabs of the bar, in order.
+    pub fn bar(&self) -> Vec<&TabInfo> {
+        self.catalogue
+            .as_ref()
+            .map(|c| c.for_surface(&Surface::Tui))
+            .unwrap_or_default()
+    }
+
+    /// The registered projects for the focus picker.
+    pub fn set_projects(&mut self, projects: Vec<String>) {
+        self.projects = projects;
+    }
+
+    /// The wall clock for ages in tables (tests pin it).
+    pub fn set_now(&mut self, now: jiff::Timestamp) {
+        self.now = now;
+    }
+
+    // ---- notices ----
+
+    fn say(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        let ttl = if kind == NoticeKind::Error {
+            ERROR_TTL
+        } else {
+            NOTICE_TTL
+        };
+        self.notice = Some(Notice {
+            text: text.into(),
+            kind,
+            until: Instant::now() + ttl,
+        });
+    }
+
+    /// Expires the notice. Returns whether the screen changed.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if self.notice.as_ref().is_some_and(|n| n.until <= now) {
+            self.notice = None;
+            return true;
+        }
+        false
+    }
+
+    fn request_id(&mut self) -> RequestId {
+        self.next_id += 1;
+        RequestId(self.next_id)
+    }
+
+    // ---- connection ----
+
+    /// A session opened: its handshake catalogue and diagnostics. Subscribes the active tab.
+    pub async fn connect(
+        &mut self,
+        catalogue: Catalogue,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Vec<Out> {
+        let reconnect = self.catalogue.is_some();
+        self.connected = true;
+        self.subscribed = None;
+        self.diagnostics = diagnostics;
+        if reconnect {
+            self.say(NoticeKind::Success, "reconnected to the daemon");
+        }
+        self.apply_catalogue(catalogue, reconnect).await
+    }
+
+    /// The session ended; the runtime reconnects.
+    pub fn disconnect(&mut self) {
+        self.connected = false;
+        self.subscribed = None;
+        self.pending.clear();
+        if matches!(self.mode, Mode::Confirm { .. }) {
+            self.mode = Mode::Normal;
+        }
+        self.say(NoticeKind::Error, "lost the daemon; reconnecting");
+    }
+
+    /// Replaces the catalogue. With `reload`, the view host is rebuilt and every open tab
+    /// reopened (keeping its query), so changed packages take effect.
+    async fn apply_catalogue(&mut self, catalogue: Catalogue, reload: bool) -> Vec<Out> {
+        self.catalogue = Some(catalogue);
+        let infos: BTreeMap<TabId, TabInfo> = self
+            .bar()
+            .into_iter()
+            .map(|t| (t.id.clone(), t.clone()))
+            .collect();
+        if reload {
+            self.host = (self.factory)().await;
+        }
+        let open: Vec<TabId> = self.tabs.keys().cloned().collect();
+        for id in open {
+            match infos.get(&id) {
+                None => {
+                    self.tabs.remove(&id);
+                }
+                Some(info) => {
+                    let changed = self.tabs[&id].view.info() != info;
+                    if reload || changed {
+                        let query = self.tabs[&id].view.query().to_owned();
+                        let mut t = self.open_view(info.clone()).await;
+                        t.view.set_query(query);
+                        self.tabs.insert(id, t);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(a) = &self.active
+            && !infos.contains_key(a)
+        {
+            if self.subscribed.as_ref() == Some(a) {
+                out.push(Out::Send(ClientMsg::Unsubscribe { tab: a.clone() }));
+            }
+            self.active = None;
+            self.subscribed = None;
+        }
+        let target = self
+            .active
+            .clone()
+            .or_else(|| self.bar().first().map(|t| t.id.clone()));
+        if let Some(t) = target {
+            // A reload (or reconnect) loses the daemon's subscription: subscribe again.
+            if reload {
+                self.subscribed = None;
+            }
+            out.extend(self.switch(&t).await);
+        }
+        self.refresh().await;
+        out
+    }
+
+    async fn open_view(&self, info: TabInfo) -> Tab {
+        let mut view: TabView<TuiWidget> = self.host.open(info).await;
+        view.set_focus(self.focus.clone());
+        view.set_window_height(self.height);
+        Tab {
+            view,
+            tree: Ok(TuiWidget::Empty {
+                text: "loading".into(),
+            }),
+            key_error: None,
+            ui: FormUi::default(),
+        }
+    }
+
+    /// Makes `id` the active tab: opens it if needed, moves the subscription.
+    pub async fn switch(&mut self, id: &TabId) -> Vec<Out> {
+        let Some(info) = self.bar().into_iter().find(|t| &t.id == id).cloned() else {
+            self.say(NoticeKind::Error, format!("no tab `{id}`"));
+            return Vec::new();
+        };
+        if !self.tabs.contains_key(id) {
+            let t = self.open_view(info).await;
+            self.tabs.insert(id.clone(), t);
+        }
+        self.active = Some(id.clone());
+        self.mode = Mode::Normal;
+        let mut out = Vec::new();
+        if self.connected && self.subscribed.as_ref() != Some(id) {
+            if let Some(old) = self.subscribed.take() {
+                out.push(Out::Send(ClientMsg::Unsubscribe { tab: old }));
+            }
+            out.push(Out::Send(ClientMsg::Subscribe { tab: id.clone() }));
+            self.subscribed = Some(id.clone());
+        }
+        self.refresh().await;
+        out
+    }
+
+    /// Re-renders the active tab and declares its forms.
+    pub async fn refresh(&mut self) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return;
+        };
+        tab.tree = tab.view.render().await;
+        if let Ok(tree) = &tab.tree {
+            for f in tree.forms() {
+                if let TuiWidget::Form { id, fields, .. } = f {
+                    let decl = fields
+                        .iter()
+                        .map(|f| FormField {
+                            key: f.key.clone(),
+                            kind: f.kind.into(),
+                            required: f.required,
+                        })
+                        .collect();
+                    tab.view.form_declare(id, decl);
+                }
+            }
+            tab.ui.sync(tree);
+        }
+    }
+
+    /// The table body height the last draw found; sets every view's window. Returns
+    /// whether to draw again.
+    pub async fn set_table_height(&mut self, h: Option<u16>) -> bool {
+        let h = h.map(usize::from);
+        if h == self.height || h.is_none() {
+            return false;
+        }
+        self.height = h;
+        for t in self.tabs.values_mut() {
+            t.view.set_window_height(h);
+        }
+        self.refresh().await;
+        true
+    }
+
+    // ---- server messages ----
+
+    /// Handles one message from the daemon.
+    pub async fn server(&mut self, msg: ServerMsg) -> Vec<Out> {
+        let mut out = Vec::new();
+        match msg {
+            ServerMsg::Catalogue(c) => {
+                let reload = self.catalogue.as_ref().is_some_and(|old| old.rev != c.rev);
+                out = self.apply_catalogue(c, reload).await;
+                if reload {
+                    self.say(NoticeKind::Info, "packages reloaded");
+                }
+            }
+            ServerMsg::Diagnostics { diagnostics } => {
+                let errors = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .count();
+                if errors > 0 {
+                    self.say(
+                        NoticeKind::Error,
+                        format!("{errors} package error(s); press D for diagnostics"),
+                    );
+                }
+                self.diagnostics = diagnostics;
+            }
+            ServerMsg::Snapshot(s) => {
+                let id = s.tab.clone();
+                if let Some(t) = self.tabs.get_mut(&id) {
+                    t.view.apply_snapshot(s);
+                    self.refresh_if_active(&id).await;
+                }
+            }
+            ServerMsg::Delta(d) => {
+                let id = d.tab.clone();
+                if let Some(t) = self.tabs.get_mut(&id) {
+                    let waiting = t.view.needs_resync();
+                    if t.view.apply_delta(&d).is_err() {
+                        if !waiting && t.view.needs_resync() {
+                            out.push(Out::Send(ClientMsg::Resync { tab: id }));
+                        }
+                    } else {
+                        self.refresh_if_active(&id).await;
+                    }
+                }
+            }
+            ServerMsg::ActionResponse(r) => {
+                let p = self.pending.remove(&r.id);
+                self.outcome(p, r.outcome).await;
+            }
+            ServerMsg::Error(e) => self.say(NoticeKind::Error, e.message),
+            _ => {}
+        }
+        out
+    }
+
+    async fn refresh_if_active(&mut self, id: &TabId) {
+        if self.active.as_ref() == Some(id) {
+            self.refresh().await;
+        }
+    }
+
+    async fn outcome(&mut self, p: Option<Pending>, outcome: ActionOutcome) {
+        let action = p
+            .as_ref()
+            .map_or("action", |p| p.action.as_str())
+            .to_owned();
+        match outcome {
+            ActionOutcome::Done { .. } => {
+                if let Some(Pending {
+                    tab,
+                    form: Some(form),
+                    ..
+                }) = &p
+                    && let Some(t) = self.tabs.get_mut(tab)
+                {
+                    t.view.form_clear(form);
+                    t.ui.errors.remove(form);
+                    t.ui.cursors.retain(|(f, _), _| f != form);
+                }
+                self.say(NoticeKind::Success, format!("{action}: done"));
+                self.refresh().await;
+            }
+            ActionOutcome::Preview { preview } => {
+                self.mode = Mode::Preview { action, preview };
+            }
+            ActionOutcome::NeedsConfirmation { preview, token } => match p {
+                Some(p) => {
+                    self.mode = Mode::Confirm {
+                        tab: p.tab,
+                        action: p.action,
+                        form: p.form,
+                        preview,
+                        token,
+                    };
+                }
+                None => self.say(NoticeKind::Error, "a confirmation for an unknown request"),
+            },
+            ActionOutcome::Failed { error } => {
+                self.say(
+                    NoticeKind::Error,
+                    format!("{action} failed: {}", error.message),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // ---- keys ----
+
+    /// Handles a key press.
+    pub async fn key(&mut self, ev: KeyEvent) -> Vec<Out> {
+        if ev.code == KeyCode::Char('c') && ev.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return vec![Out::Quit];
+        }
+        let Some(name) = key_name(ev) else {
+            return Vec::new();
+        };
+        match self.mode.clone() {
+            Mode::Normal => {}
+            Mode::Query { prev } => {
+                self.query_key(ev, &prev).await;
+                return Vec::new();
+            }
+            Mode::Confirm {
+                tab,
+                action,
+                form,
+                token,
+                ..
+            } => {
+                self.mode = Mode::Normal;
+                if matches!(name.as_str(), "y" | "Y") {
+                    let id = self.request_id();
+                    self.pending.insert(id, Pending { tab, action, form });
+                    return vec![Out::Send(ClientMsg::Confirm(Confirm { id, token }))];
+                }
+                self.say(NoticeKind::Info, format!("{action}: cancelled"));
+                return Vec::new();
+            }
+            Mode::Preview { .. } => {
+                self.mode = Mode::Normal;
+                return Vec::new();
+            }
+            Mode::Focus { items, cursor } => {
+                self.focus_key(&name, items, cursor).await;
+                return Vec::new();
+            }
+        }
+        if let Some(out) = self.form_key(ev, &name).await {
+            return out;
+        }
+        // Multi-key tab shortcuts ("g p"): wait for the next key.
+        let seq = match self.prefix.take() {
+            Some(p) => format!("{p} {name}"),
+            None => name.clone(),
+        };
+        if let Some(id) = self.shortcut(&seq) {
+            return self.switch(&id).await;
+        }
+        if self.is_prefix(&seq) {
+            self.prefix = Some(seq);
+            return Vec::new();
+        }
+        // An abandoned sequence: replay its keys as plain presses.
+        let keys: Vec<String> = seq.split(' ').map(str::to_owned).collect();
+        let mut out = Vec::new();
+        for k in keys {
+            out.extend(self.plain_key(&k).await);
+        }
+        out
+    }
+
+    fn shortcut(&self, seq: &str) -> Option<TabId> {
+        self.bar()
+            .into_iter()
+            .find(|t| t.shortcut.as_deref() == Some(seq) && seq.contains(' '))
+            .map(|t| t.id.clone())
+    }
+
+    fn is_prefix(&self, seq: &str) -> bool {
+        self.bar().iter().any(|t| {
+            t.shortcut
+                .as_deref()
+                .is_some_and(|s| s.len() > seq.len() && s.starts_with(&format!("{seq} ")))
+        })
+    }
+
+    async fn plain_key(&mut self, name: &str) -> Vec<Out> {
+        let Some(id) = self.active.clone() else {
+            return self.shell_key(name).await;
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return Vec::new();
+        };
+        tab.key_error = None;
+        match tab.view.key(name).await {
+            Ok(Some(effects)) => {
+                let out = self.effects(&id, effects).await;
+                self.refresh().await;
+                out
+            }
+            Ok(None) => self.shell_key(name).await,
+            Err(e) => {
+                tab.key_error = Some(e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Keys no view and no built-in took.
+    async fn shell_key(&mut self, name: &str) -> Vec<Out> {
+        let bar: Vec<TabId> = self.bar().iter().map(|t| t.id.clone()).collect();
+        let at = self
+            .active
+            .as_ref()
+            .and_then(|a| bar.iter().position(|b| b == a));
+        match name {
+            "q" => {
+                self.quit = true;
+                vec![Out::Quit]
+            }
+            "tab" | "shift+tab" if !bar.is_empty() => {
+                let n = bar.len();
+                let i = match (at, name == "tab") {
+                    (None, _) => 0,
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                };
+                self.switch(&bar[i].clone()).await
+            }
+            "P" => {
+                let items = self
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            self.focus.iter().any(|f| f.eq_ignore_ascii_case(p)),
+                        )
+                    })
+                    .collect();
+                self.mode = Mode::Focus { items, cursor: 0 };
+                Vec::new()
+            }
+            "D" => {
+                self.show_diagnostics = !self.show_diagnostics;
+                Vec::new()
+            }
+            _ => {
+                if let Some(d) = name.chars().next().and_then(|c| c.to_digit(10))
+                    && name.len() == 1
+                    && d >= 1
+                    && let Some(id) = bar.get(d as usize - 1)
+                {
+                    return self.switch(&id.clone()).await;
+                }
+                if let Some(id) = self
+                    .bar()
+                    .into_iter()
+                    .find(|t| t.shortcut.as_deref() == Some(name))
+                    .map(|t| t.id.clone())
+                {
+                    return self.switch(&id).await;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Runs a view's effects.
+    async fn effects(&mut self, tab: &TabId, effects: Vec<Effect>) -> Vec<Out> {
+        let mut out = Vec::new();
+        for e in effects {
+            match e {
+                Effect::Action { .. } => out.extend(self.send_action(tab, &e, None)),
+                Effect::OpenTab(t) => out.extend(self.switch(&TabId::from(t)).await),
+                Effect::Notify(t) => self.say(NoticeKind::Info, t),
+                Effect::Copy(t) => {
+                    out.push(Out::Copy(t));
+                    self.say(NoticeKind::Info, "copied");
+                }
+                Effect::OpenUrl(u) => out.push(Out::OpenUrl(u)),
+                Effect::FocusQuery => {
+                    let prev = self
+                        .tabs
+                        .get(tab)
+                        .map(|t| t.view.query().to_owned())
+                        .unwrap_or_default();
+                    self.mode = Mode::Query { prev };
+                }
+                // Already applied by the view.
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn send_action(&mut self, tab: &TabId, e: &Effect, form: Option<String>) -> Option<Out> {
+        let id = self.request_id();
+        let req = e.to_request(id, tab)?;
+        self.pending.insert(
+            id,
+            Pending {
+                tab: tab.clone(),
+                action: req.action.clone(),
+                form,
+            },
+        );
+        Some(Out::Send(ClientMsg::Action(req)))
+    }
+
+    async fn query_key(&mut self, ev: KeyEvent, prev: &str) {
+        let Some(id) = self.active.clone() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return;
+        };
+        let mut q = tab.view.query().to_owned();
+        match ev.code {
+            KeyCode::Esc => {
+                q = prev.to_owned();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => self.mode = Mode::Normal,
+            KeyCode::Backspace => {
+                q.pop();
+            }
+            KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => q.push(c),
+            _ => return,
+        }
+        tab.view.set_query(q);
+        self.refresh().await;
+    }
+
+    async fn focus_key(&mut self, name: &str, mut items: Vec<(String, bool)>, mut cursor: usize) {
+        match name {
+            "esc" | "q" => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            "up" | "k" => cursor = cursor.saturating_sub(1),
+            "down" | "j" => cursor = (cursor + 1).min(items.len().saturating_sub(1)),
+            "space" => {
+                if let Some(i) = items.get_mut(cursor) {
+                    i.1 = !i.1;
+                }
+            }
+            "a" => {
+                for i in &mut items {
+                    i.1 = false;
+                }
+            }
+            "enter" => {
+                let focus: Vec<String> =
+                    items.iter().filter(|i| i.1).map(|i| i.0.clone()).collect();
+                self.set_focus(focus).await;
+                self.mode = Mode::Normal;
+                return;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Focus { items, cursor };
+    }
+
+    /// Sets the focused projects (empty: all) on every view.
+    pub async fn set_focus(&mut self, focus: Vec<String>) {
+        self.focus = focus;
+        for t in self.tabs.values_mut() {
+            t.view.set_focus(self.focus.clone());
+        }
+        let text = if self.focus.is_empty() {
+            "focus: all projects".to_owned()
+        } else {
+            format!("focus: {}", self.focus.join(", "))
+        };
+        self.say(NoticeKind::Info, text);
+        self.refresh().await;
+    }
+
+    // ---- forms ----
+
+    /// Keys for the focused form field. `None`: the form does not have focus or let the key
+    /// through.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "one arm per field kind"
+    )]
+    async fn form_key(&mut self, ev: KeyEvent, name: &str) -> Option<Vec<Out>> {
+        let id = self.active.clone()?;
+        let tab = self.tabs.get_mut(&id)?;
+        let Ok(tree) = &tab.tree else { return None };
+        let tree = tree.clone();
+        if tab.ui.focus.is_none() {
+            // Tab steps into the form when one is shown.
+            if name == "tab" && !tree.forms().is_empty() {
+                tab.ui.cycle(&tree, true);
+                return Some(Vec::new());
+            }
+            return None;
+        }
+        let focused = tab.ui.focused(&tree)?;
+        // An open select list.
+        if let Some(p) = tab.ui.popup.clone() {
+            let opts = form_fields(&tree, &p.form)
+                .and_then(|fs| fs.iter().find(|f| f.key == p.key))
+                .map(|f| f.options.clone())
+                .unwrap_or_default();
+            match name {
+                "up" | "k" => {
+                    tab.ui.popup = Some(Popup {
+                        cursor: p.cursor.saturating_sub(1),
+                        ..p
+                    });
+                }
+                "down" | "j" => {
+                    tab.ui.popup = Some(Popup {
+                        cursor: (p.cursor + 1).min(opts.len().saturating_sub(1)),
+                        ..p
+                    });
+                }
+                "enter" => {
+                    tab.ui.popup = None;
+                    if let Some(o) = opts.get(p.cursor) {
+                        set(tab, &p.form, &p.key, Json::String(o.clone()));
+                    }
+                }
+                _ => tab.ui.popup = None,
+            }
+            self.refresh().await;
+            return Some(Vec::new());
+        }
+        match name {
+            "tab" | "shift+tab" => {
+                tab.ui.cycle(&tree, name == "tab");
+                return Some(Vec::new());
+            }
+            "esc" => {
+                tab.ui.focus = None;
+                return Some(Vec::new());
+            }
+            _ => {}
+        }
+        let form = focused.form.clone();
+        let fields = form_fields(&tree, &form)?.to_vec();
+        let values = tab.view.form_values(&form);
+        let Target::Field(i) = focused.target else {
+            // The submit button.
+            if name == "enter" || name == "space" {
+                return Some(self.submit(&id, &tree, &form));
+            }
+            return Some(Vec::new());
+        };
+        let f = &fields[i];
+        let v = field_value(&values, f);
+        let up_down = |tab: &mut Tab, fwd: bool| tab.ui.cycle(&tree, fwd);
+        match f.kind {
+            FieldKind::Text | FieldKind::Secret => {
+                let text = v.as_str().unwrap_or_default().to_owned();
+                let at = tab.ui.cursor(&form, &f.key, &text);
+                let len = text.chars().count();
+                match ev.code {
+                    KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                        set(tab, &form, &f.key, Json::String(insert_char(&text, at, c)));
+                        tab.ui.set_cursor(&form, &f.key, at + 1);
+                    }
+                    KeyCode::Backspace if at > 0 => {
+                        set(tab, &form, &f.key, Json::String(remove_char(&text, at - 1)));
+                        tab.ui.set_cursor(&form, &f.key, at - 1);
+                    }
+                    KeyCode::Delete if at < len => {
+                        set(tab, &form, &f.key, Json::String(remove_char(&text, at)));
+                    }
+                    KeyCode::Left => tab.ui.set_cursor(&form, &f.key, at.saturating_sub(1)),
+                    KeyCode::Right => tab.ui.set_cursor(&form, &f.key, (at + 1).min(len)),
+                    KeyCode::Home => tab.ui.set_cursor(&form, &f.key, 0),
+                    KeyCode::End => tab.ui.set_cursor(&form, &f.key, len),
+                    KeyCode::Enter | KeyCode::Down => up_down(tab, true),
+                    KeyCode::Up => up_down(tab, false),
+                    _ => {}
+                }
+            }
+            FieldKind::Select => {
+                let cur = v.as_str().unwrap_or_default();
+                let n = f.options.len();
+                let at = f.options.iter().position(|o| o == cur).unwrap_or(0);
+                match name {
+                    "space" | "right" | "l" if n > 0 => {
+                        set(
+                            tab,
+                            &form,
+                            &f.key,
+                            Json::String(f.options[(at + 1) % n].clone()),
+                        );
+                    }
+                    "left" | "h" if n > 0 => {
+                        set(
+                            tab,
+                            &form,
+                            &f.key,
+                            Json::String(f.options[(at + n - 1) % n].clone()),
+                        );
+                    }
+                    "enter" if n > 0 => {
+                        tab.ui.popup = Some(Popup {
+                            form: form.clone(),
+                            key: f.key.clone(),
+                            cursor: at,
+                        });
+                    }
+                    "down" | "j" => up_down(tab, true),
+                    "up" | "k" => up_down(tab, false),
+                    _ => {}
+                }
+            }
+            FieldKind::Check => match name {
+                "space" | "enter" | "x" => {
+                    let on = v.as_bool().unwrap_or(false);
+                    set(tab, &form, &f.key, Json::Bool(!on));
+                }
+                "down" | "j" => up_down(tab, true),
+                "up" | "k" => up_down(tab, false),
+                _ => {}
+            },
+            FieldKind::Multi => {
+                let oc = tab.ui.option(&form, &f.key);
+                let n = f.options.len();
+                let k = (form.clone(), f.key.clone());
+                match name {
+                    "down" | "j" if oc + 1 < n => {
+                        tab.ui.options.insert(k, oc + 1);
+                    }
+                    "up" | "k" if oc > 0 => {
+                        tab.ui.options.insert(k, oc - 1);
+                    }
+                    "down" | "j" => up_down(tab, true),
+                    "up" | "k" => up_down(tab, false),
+                    "space" | "x" | "enter" if n > 0 => {
+                        let mut picked: Vec<Json> = v.as_array().cloned().unwrap_or_default();
+                        let o = Json::String(f.options[oc].clone());
+                        if let Some(p) = picked.iter().position(|x| x == &o) {
+                            picked.remove(p);
+                        } else {
+                            picked.push(o);
+                        }
+                        set(tab, &form, &f.key, Json::Array(picked));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.refresh().await;
+        Some(Vec::new())
+    }
+
+    fn submit(&mut self, id: &TabId, tree: &TuiWidget, form: &str) -> Vec<Out> {
+        let Some(TuiWidget::Form { fields, submit, .. }) = tree
+            .forms()
+            .into_iter()
+            .find(|f| matches!(f, TuiWidget::Form { id, .. } if id == form))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return Vec::new();
+        };
+        // Fields still showing their initial value are submitted with it.
+        let values = tab.view.form_values(form);
+        for f in &fields {
+            if !values.contains_key(&f.key) && f.value.is_some() {
+                set(tab, form, &f.key, field_value(&Map::new(), f));
+            }
+        }
+        let args = submit.args.clone().unwrap_or(Json::Null);
+        match tab.view.form_submit(form, &submit.action, args) {
+            Ok(e) => {
+                tab.ui.errors.remove(form);
+                self.send_action(id, &e, Some(form.to_owned()))
+                    .into_iter()
+                    .collect()
+            }
+            Err(e) => {
+                tab.ui.errors.insert(form.to_owned(), e.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    /// Draws the whole screen.
+    pub fn draw(&self, frame: &mut Frame<'_>) -> Drawn {
+        let area = frame.area();
+        let query = self.query_line();
+        let [bar, body, qline, status] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(query.is_some())),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        frame.render_widget(self.bar_line(), bar);
+        let mut drawn = Drawn::default();
+        self.draw_body(frame, body, &mut drawn);
+        if let Some(q) = query {
+            frame.render_widget(q, qline);
+        }
+        frame.render_widget(self.status_line(), status);
+        if self.show_diagnostics {
+            self.draw_diagnostics(frame, body);
+        }
+        match &self.mode {
+            Mode::Confirm {
+                action, preview, ..
+            } => dialog(
+                frame,
+                &format!(" Confirm {action} "),
+                preview_lines(preview),
+                Line::from(vec![
+                    Span::styled("y", KEY),
+                    Span::from(" run   "),
+                    Span::styled("N", KEY),
+                    Span::from(" cancel"),
+                ]),
+                Style::new().yellow(),
+            ),
+            Mode::Preview { action, preview } => dialog(
+                frame,
+                &format!(" Dry run: {action} "),
+                preview_lines(preview),
+                Line::from("any key closes".dim()),
+                Style::new().cyan(),
+            ),
+            Mode::Focus { items, cursor } => {
+                let mut lines: Vec<Line> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, on))| {
+                        let l = Line::from(format!("{} {name}", if *on { "[x]" } else { "[ ]" }));
+                        if i == *cursor { l.reversed() } else { l }
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    lines.push(Line::from("no registered projects".dim()));
+                }
+                dialog(
+                    frame,
+                    " Focus projects ",
+                    lines,
+                    Line::from(vec![
+                        Span::styled("space", KEY),
+                        Span::from(" toggle  "),
+                        Span::styled("a", KEY),
+                        Span::from(" all  "),
+                        Span::styled("enter", KEY),
+                        Span::from(" apply  "),
+                        Span::styled("esc", KEY),
+                        Span::from(" cancel"),
+                    ]),
+                    Style::new().cyan(),
+                );
+            }
+            Mode::Normal | Mode::Query { .. } => {}
+        }
+        drawn
+    }
+
+    fn bar_line(&self) -> Line<'static> {
+        let mut spans = Vec::new();
+        for (i, t) in self.bar().iter().enumerate() {
+            let label = match &t.shortcut {
+                Some(s) => format!(" {} {} ({s}) ", i + 1, t.title),
+                None => format!(" {} {} ", i + 1, t.title),
+            };
+            let s = Span::from(label);
+            spans.push(if Some(&t.id) == self.active.as_ref() {
+                s.bold().reversed()
+            } else {
+                s
+            });
+            spans.push(Span::from(" "));
+        }
+        if !self.focus.is_empty() {
+            spans.push(Span::from(format!(" focus: {}", self.focus.join(", "))).cyan());
+        }
+        if !self.connected {
+            spans.push(Span::from(" ● offline").red());
+        }
+        Line::from(spans)
+    }
+
+    fn draw_body(&self, frame: &mut Frame<'_>, area: Rect, drawn: &mut Drawn) {
+        let Some(tab) = self.active_tab() else {
+            let text = if self.connected {
+                "no tabs for the terminal"
+            } else {
+                "connecting to the daemon…"
+            };
+            frame.render_widget(Paragraph::new(text.dim()).centered(), area);
+            return;
+        };
+        match tab.shown() {
+            Err(e) => frame.render_widget(
+                Paragraph::new(e.to_text().red())
+                    .wrap(Wrap { trim: false })
+                    .block(Block::bordered().title(" view error ").red()),
+                area,
+            ),
+            Ok(tree) => {
+                let model = tab.view.model();
+                let keys = tab.view.key_help();
+                let values: BTreeMap<String, Map<String, Json>> = tree
+                    .forms()
+                    .iter()
+                    .filter_map(|f| match f {
+                        TuiWidget::Form { id, .. } => Some((id.clone(), tab.view.form_values(id))),
+                        _ => None,
+                    })
+                    .collect();
+                let cx = Ctx {
+                    model: &model,
+                    keys: &keys,
+                    values: &values,
+                    ui: &tab.ui,
+                    root: tree,
+                    now: self.now,
+                };
+                render::render(tree, area, frame.buffer_mut(), &cx, drawn);
+            }
+        }
+    }
+
+    fn query_line(&self) -> Option<Line<'static>> {
+        let tab = self.active_tab()?;
+        let editing = matches!(self.mode, Mode::Query { .. });
+        let q = tab.view.query();
+        if !editing && q.is_empty() {
+            return None;
+        }
+        let mut spans = vec![Span::styled("/", KEY), Span::from(q.to_owned())];
+        if editing {
+            spans.push(Span::from(" ").reversed());
+        }
+        for p in tab.view.query_problems() {
+            spans.push(Span::from(format!("  ⚠ {}", p.message)).yellow());
+        }
+        Some(Line::from(spans))
+    }
+
+    fn status_line(&self) -> Line<'static> {
+        if let Some(n) = &self.notice {
+            let s = Span::from(n.text.clone());
+            return Line::from(match n.kind {
+                NoticeKind::Info => s,
+                NoticeKind::Success => s.green(),
+                NoticeKind::Error => s.red(),
+            });
+        }
+        if let Some(p) = &self.prefix {
+            return Line::from(format!("{p} …").dim());
+        }
+        let mut spans = vec![];
+        for (k, h) in [
+            ("tab", "next tab"),
+            ("1-9", "tab"),
+            ("P", "focus"),
+            ("D", "diagnostics"),
+            ("q", "quit"),
+        ] {
+            spans.push(Span::styled(k, KEY));
+            spans.push(Span::from(format!(" {h}  ")).dim());
+        }
+        if !self.diagnostics.is_empty() {
+            spans.push(Span::from(format!("{} diagnostic(s)", self.diagnostics.len())).yellow());
+        }
+        Line::from(spans)
+    }
+
+    fn draw_diagnostics(&self, frame: &mut Frame<'_>, body: Rect) {
+        let h = (body.height / 2).max(3).min(body.height);
+        let area = Rect {
+            y: body.y + body.height - h,
+            height: h,
+            ..body
+        };
+        let mut lines: Vec<Line> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let sev = match d.severity {
+                    Severity::Error => Span::from("error ").red(),
+                    Severity::Warning => Span::from("warn  ").yellow(),
+                    _ => Span::from("info  ").cyan(),
+                };
+                let at = [
+                    d.package.clone(),
+                    d.file.clone(),
+                    d.line.map(|l| l.to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(":");
+                Line::from(vec![
+                    sev,
+                    Span::from(format!("[{}] ", d.source)).dim(),
+                    Span::from(if at.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{at}: ")
+                    })
+                    .bold(),
+                    Span::from(d.message.clone()),
+                ])
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(Line::from("no diagnostics".dim()));
+        }
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" Diagnostics (D closes) ").yellow()),
+            area,
+        );
+    }
+}
+
+/// Sets a form value; a refused value is shown under the form.
+fn set(tab: &mut Tab, form: &str, key: &str, v: Json) {
+    match tab.view.form_set(form, key, v) {
+        Ok(()) => {
+            tab.ui.errors.remove(form);
+        }
+        Err(e) => {
+            tab.ui.errors.insert(form.to_owned(), e.to_string());
+        }
+    }
+}
+
+/// A confirmation preview (`{ result, effects = { { primitive, effect, preview } } }`) as
+/// readable lines: one per effect, its preview indented.
+pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let effects = preview.get("effects").and_then(Json::as_array);
+    match effects {
+        Some(effects) if !effects.is_empty() => {
+            lines.push(Line::from("This will:".bold()));
+            for e in effects {
+                let prim = e.get("primitive").and_then(Json::as_str).unwrap_or("?");
+                let kind = e.get("effect").and_then(Json::as_str).unwrap_or("");
+                let mut head = vec![Span::from("• "), Span::from(prim.to_owned()).bold()];
+                if !kind.is_empty() {
+                    let s = Span::from(format!(" ({kind})"));
+                    head.push(if kind.eq_ignore_ascii_case("destructive") {
+                        s.red()
+                    } else {
+                        s.yellow()
+                    });
+                }
+                lines.push(Line::from(head));
+                if let Some(p) = e.get("preview").filter(|p| !p.is_null()) {
+                    for l in describe(p) {
+                        lines.push(Line::from(format!("    {l}")).dim());
+                    }
+                }
+            }
+        }
+        _ => {
+            lines.push(Line::from("No recorded effects.".dim()));
+        }
+    }
+    if let Some(r) = preview.get("result").filter(|r| !r.is_null()) {
+        lines.push(Line::default());
+        lines.push(Line::from("Result:".bold()));
+        for l in describe(r) {
+            lines.push(Line::from(format!("    {l}")));
+        }
+    }
+    lines
+}
+
+/// A JSON value as `key: value` lines.
+fn describe(v: &Json) -> Vec<String> {
+    match v {
+        Json::Object(m) => m
+            .iter()
+            .map(|(k, v)| match v {
+                Json::String(s) => format!("{k}: {s}"),
+                other => format!("{k}: {other}"),
+            })
+            .collect(),
+        Json::String(s) => vec![s.clone()],
+        other => vec![other.to_string()],
+    }
+}
+
+fn dialog(
+    frame: &mut Frame<'_>,
+    title: &str,
+    mut lines: Vec<Line<'static>>,
+    footer: Line<'static>,
+    style: Style,
+) {
+    let a = frame.area();
+    let w = a.width.saturating_sub(4).clamp(20, 72).min(a.width);
+    lines.push(Line::default());
+    lines.push(footer);
+    let h = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(a.height);
+    let r = Rect::new(a.x + (a.width - w) / 2, a.y + (a.height - h) / 2, w, h);
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(title.to_owned())
+                .border_style(style),
+        ),
+        r,
+    );
+}
