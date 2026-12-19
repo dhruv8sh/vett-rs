@@ -5845,10 +5845,12 @@ dependencies = [
 name = "vett-api"
 version = "0.4.1"
 dependencies = [
+ "mlua",
  "percent-encoding",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "vett-engine",
 ]
 
 [[package]]

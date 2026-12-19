@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ForgeItemDto, MilestoneDto};
 
 /// Body of `POST /v1/forge/milestones/create`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CreateMilestoneReq {
     pub repo: String,
     pub title: String,
@@ -19,7 +19,7 @@ pub struct CreateMilestoneReq {
 }
 
 /// Body of `POST /v1/forge/milestones/edit`: only the given fields change.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct EditMilestoneReq {
     pub repo: String,
     pub milestone: String,
@@ -37,7 +37,7 @@ pub struct EditMilestoneReq {
 
 /// Query of `GET /v1/forge/milestones/show`, and body of `POST .../reopen` and
 /// `POST .../delete`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MilestoneRefReq {
     pub repo: String,
     pub milestone: String,
@@ -45,7 +45,7 @@ pub struct MilestoneRefReq {
 
 /// Body of `POST /v1/forge/milestones/close`. With open items it is refused (409) unless
 /// `roll_to` moves them first or `force` leaves them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CloseMilestoneReq {
     pub repo: String,
     pub milestone: String,
@@ -57,7 +57,7 @@ pub struct CloseMilestoneReq {
 
 /// Body of `POST /v1/forge/milestones/roll`: moves the open issues and pull requests of
 /// `from` to the open milestone `to` (only those numbered in `only`, when given).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct RollMilestoneReq {
     pub repo: String,
     pub from: String,
@@ -69,7 +69,9 @@ pub struct RollMilestoneReq {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BumpDto {
     Major,
@@ -79,7 +81,7 @@ pub enum BumpDto {
 }
 
 /// Query of `GET /v1/forge/milestones/next`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct NextMilestoneParams {
     pub repo: String,
     #[serde(default)]
@@ -87,7 +89,7 @@ pub struct NextMilestoneParams {
 }
 
 /// Response of `GET /v1/forge/milestones/next`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct NextMilestoneDto {
     pub repo: String,
     /// `vX.Y.Z`.
@@ -95,7 +97,7 @@ pub struct NextMilestoneDto {
 }
 
 /// Response of `GET /v1/forge/milestones/show`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MilestoneDetailDto {
     pub milestone: MilestoneDto,
     /// Open issues and pull requests, issues first, then by number.
@@ -105,7 +107,7 @@ pub struct MilestoneDetailDto {
 }
 
 /// Response of `POST /v1/forge/milestones/roll`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MilestoneRollDto {
     pub from: MilestoneDto,
     pub to: MilestoneDto,
@@ -116,7 +118,7 @@ pub struct MilestoneRollDto {
 }
 
 /// Response of `POST /v1/forge/milestones/close`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ClosedMilestoneDto {
     pub milestone: MilestoneDto,
     /// The items `roll_to` moved.
@@ -125,7 +127,7 @@ pub struct ClosedMilestoneDto {
 
 /// Body of `POST /v1/forge/milestones/notes`: an agent drafts release notes from the
 /// milestone's closed issues and merged pull requests. Changes nothing on the forge.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReleaseNotesReq {
     pub repo: String,
     pub milestone: String,
@@ -141,7 +143,7 @@ pub struct ReleaseNotesReq {
 }
 
 /// Response of `POST /v1/forge/milestones/notes`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReleaseNotesDto {
     pub repo: String,
     /// The milestone's title.
@@ -160,7 +162,7 @@ pub struct ReleaseNotesDto {
 
 /// Request of `POST /v1/forge/milestones/release`: create a *draft* release of the
 /// milestone (tagged with its title) with these notes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DraftReleaseReq {
     pub repo: String,
     pub milestone: String,
@@ -171,7 +173,7 @@ pub struct DraftReleaseReq {
 }
 
 /// Response of `POST /v1/forge/milestones/release`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReleaseDto {
     pub tag: String,
     pub url: String,

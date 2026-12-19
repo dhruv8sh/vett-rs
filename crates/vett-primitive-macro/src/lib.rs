@@ -451,37 +451,45 @@ fn emit(a: &Args, plan: &Plan<'_>) -> TokenStream2 {
 }
 
 // ---------------------------------------------------------------- derive(LuauType)
+//
+// The Luau type mirrors what serde reads and writes, for every representation serde has:
+// renames, defaults, skipped and flattened fields, the four enum encodings (external,
+// internal `tag`, adjacent `tag` + `content`, `untagged`), `transparent` and `into`/`from`.
 
 #[derive(Clone, Copy)]
 enum Case {
     None,
     Snake,
     Camel,
+    Pascal,
     Lower,
     Upper,
     ScreamingSnake,
     Kebab,
+    ScreamingKebab,
 }
 
 fn parse_case(s: &LitStr) -> syn::Result<Case> {
     Ok(match s.value().as_str() {
         "snake_case" => Case::Snake,
         "camelCase" => Case::Camel,
+        "PascalCase" => Case::Pascal,
         "lowercase" => Case::Lower,
         "UPPERCASE" => Case::Upper,
         "SCREAMING_SNAKE_CASE" => Case::ScreamingSnake,
         "kebab-case" => Case::Kebab,
+        "SCREAMING-KEBAB-CASE" => Case::ScreamingKebab,
         other => {
             return Err(Error::new(
                 s.span(),
-                format!("rename_all = \"{other}\" is not supported by LuauType"),
+                format!("unknown rename_all = \"{other}\""),
             ));
         }
     })
 }
 
+/// Splits `snake_case` and `PascalCase` alike into lowercase words.
 fn words(ident: &str) -> Vec<String> {
-    // Splits snake_case and PascalCase alike.
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in ident.chars() {
@@ -502,72 +510,122 @@ fn words(ident: &str) -> Vec<String> {
     out
 }
 
-fn apply_case(ident: &str, case: Case, is_variant: bool) -> String {
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+        .unwrap_or_default()
+}
+
+fn apply_case(ident: &str, case: Case) -> String {
     let w = words(ident);
     match case {
-        Case::None if is_variant => ident.to_owned(),
         Case::None => ident.to_owned(),
         Case::Snake => w.join("_"),
         Case::Kebab => w.join("-"),
         Case::Lower => w.concat(),
         Case::Upper => w.concat().to_ascii_uppercase(),
         Case::ScreamingSnake => w.join("_").to_ascii_uppercase(),
+        Case::ScreamingKebab => w.join("-").to_ascii_uppercase(),
+        Case::Pascal => w.iter().map(|s| capitalize(s)).collect(),
         Case::Camel => w
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                if i == 0 {
-                    s.clone()
-                } else {
-                    s[..1].to_ascii_uppercase() + &s[1..]
-                }
-            })
+            .map(|(i, s)| if i == 0 { s.clone() } else { capitalize(s) })
             .collect(),
     }
 }
 
+/// The serde attributes that change the shape of the data.
+#[allow(clippy::struct_excessive_bools, reason = "mirrors serde's independent flags")]
 #[derive(Default)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "mirrors serde's independent flags"
-)]
 struct SerdeAttrs {
     rename: Option<String>,
     rename_all: Option<Case>,
-    default: bool,
+    /// The field may be missing on input (`default`) or output (`skip_serializing_if`).
+    may_be_absent: bool,
     skip: bool,
     flatten: bool,
-    untagged_or_tagged: bool,
+    transparent: bool,
+    untagged: bool,
+    tag: Option<String>,
+    content: Option<String>,
+    /// `into`, `from` or `try_from`: the type that is really on the wire.
+    proxy: Option<Type>,
+}
+
+/// `rename = "x"` or `rename(serialize = "x", deserialize = "y")` (the deserialize name wins:
+/// scripts mostly pass values in).
+fn rename_value(m: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<String> {
+    if m.input.peek(syn::Token![=]) {
+        return Ok(m.value()?.parse::<LitStr>()?.value());
+    }
+    let mut out = None;
+    m.parse_nested_meta(|n| {
+        let v = n.value()?.parse::<LitStr>()?.value();
+        if n.path.is_ident("deserialize") || out.is_none() {
+            out = Some(v);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| m.error("empty rename"))
 }
 
 fn serde_attrs(attrs: &[Attribute]) -> syn::Result<SerdeAttrs> {
     let mut s = SerdeAttrs::default();
     for a in attrs.iter().filter(|a| a.path().is_ident("serde")) {
         a.parse_nested_meta(|m| {
-            if m.path.is_ident("rename") {
-                s.rename = Some(m.value()?.parse::<LitStr>()?.value());
-            } else if m.path.is_ident("rename_all") {
-                s.rename_all = Some(parse_case(&m.value()?.parse::<LitStr>()?)?);
-            } else if m.path.is_ident("default") {
-                s.default = true;
+            let p = &m.path;
+            if p.is_ident("rename") {
+                s.rename = Some(rename_value(&m)?);
+            } else if p.is_ident("rename_all") {
+                if m.input.peek(syn::Token![=]) {
+                    s.rename_all = Some(parse_case(&m.value()?.parse::<LitStr>()?)?);
+                } else {
+                    m.parse_nested_meta(|n| {
+                        let c = parse_case(&n.value()?.parse::<LitStr>()?)?;
+                        if n.path.is_ident("deserialize") || s.rename_all.is_none() {
+                            s.rename_all = Some(c);
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else if p.is_ident("default") {
+                s.may_be_absent = true;
                 if m.input.peek(syn::Token![=]) {
                     m.value()?.parse::<LitStr>()?;
                 }
-            } else if m.path.is_ident("skip") || m.path.is_ident("skip_deserializing") {
+            } else if p.is_ident("skip_serializing_if") {
+                s.may_be_absent = true;
+                m.value()?.parse::<LitStr>()?;
+            } else if p.is_ident("skip") || p.is_ident("skip_deserializing") {
                 s.skip = true;
-            } else if m.path.is_ident("flatten") {
+            } else if p.is_ident("flatten") {
                 s.flatten = true;
-            } else if m.path.is_ident("tag")
-                || m.path.is_ident("untagged")
-                || m.path.is_ident("content")
-            {
-                s.untagged_or_tagged = true;
-                if m.input.peek(syn::Token![=]) {
-                    m.value()?.parse::<LitStr>()?;
+            } else if p.is_ident("transparent") {
+                s.transparent = true;
+            } else if p.is_ident("untagged") {
+                s.untagged = true;
+            } else if p.is_ident("tag") {
+                s.tag = Some(m.value()?.parse::<LitStr>()?.value());
+            } else if p.is_ident("content") {
+                s.content = Some(m.value()?.parse::<LitStr>()?.value());
+            } else if p.is_ident("into") || p.is_ident("from") || p.is_ident("try_from") {
+                let ty: Type = m.value()?.parse::<LitStr>()?.parse()?;
+                // `into` describes what is written; prefer it, else what is read.
+                if p.is_ident("into") || s.proxy.is_none() {
+                    s.proxy = Some(ty);
                 }
             } else if m.input.peek(syn::Token![=]) {
-                // Other serde options (skip_serializing_if, with, ...) do not change the shape.
+                // with, serialize_with, bound, alias, ...: same shape.
                 let _: Expr = m.value()?.parse()?;
+            } else if m.input.peek(syn::token::Paren) {
+                m.parse_nested_meta(|n| {
+                    if n.input.peek(syn::Token![=]) {
+                        let _: Expr = n.value()?.parse()?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })?;
@@ -575,14 +633,171 @@ fn serde_attrs(attrs: &[Attribute]) -> syn::Result<SerdeAttrs> {
     Ok(s)
 }
 
+/// Luau's reserved words: not usable as bare table keys.
+const LUAU_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
+    "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
 fn is_luau_ident(s: &str) -> bool {
+    if LUAU_KEYWORDS.contains(&s) {
+        return false;
+    }
     let mut c = s.chars();
     c.next()
         .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
         && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// Gives a struct or unit-only enum its Luau type, following its serde attributes.
+fn key_of(name: &str) -> String {
+    if is_luau_ident(name) {
+        name.to_owned()
+    } else {
+        format!("[\"{}\"]", name.replace('"', "\\\""))
+    }
+}
+
+fn luau_of(ty: &Type) -> TokenStream2 {
+    quote!(<#ty as ::vett_engine::LuauType>::luau_type())
+}
+
+/// An expression building `{ k: T, ... } & Flat & ...` for named fields. `prefix` entries
+/// (an internal tag) come first. `default_all` marks every field as possibly absent.
+fn table_type(
+    fields: &syn::FieldsNamed,
+    case: Case,
+    default_all: bool,
+    prefix: &[String],
+) -> syn::Result<TokenStream2> {
+    let mut parts = Vec::new();
+    let mut flats = Vec::new();
+    for p in prefix {
+        parts.push(quote!(::std::string::String::from(#p)));
+    }
+    for field in &fields.named {
+        let fa = serde_attrs(&field.attrs)?;
+        if fa.skip {
+            continue;
+        }
+        let ty = fa.proxy.as_ref().unwrap_or(&field.ty);
+        if fa.flatten {
+            flats.push(luau_of(ty));
+            continue;
+        }
+        let ident = field.ident.as_ref().expect("named field").to_string();
+        let ident = ident.strip_prefix("r#").unwrap_or(&ident).to_owned();
+        let key = key_of(&fa.rename.unwrap_or_else(|| apply_case(&ident, case)));
+        let maybe = fa.may_be_absent || default_all;
+        parts.push(quote! {{
+            let t = <#ty as ::vett_engine::LuauType>::luau_type();
+            if #maybe && !<#ty as ::vett_engine::LuauType>::optional() {
+                if t.contains('|') || t.contains('&') { format!("{}: ({})?", #key, t) } else { format!("{}: {}?", #key, t) }
+            } else {
+                format!("{}: {}", #key, t)
+            }
+        }});
+    }
+    Ok(quote! {{
+        let parts: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#parts),*];
+        let flats: ::std::vec::Vec<::std::string::String> = ::std::vec![#(::std::string::String::from(#flats)),*]
+            .into_iter()
+            .map(|f: ::std::string::String| if f.contains(" | ") { format!("({f})") } else { f })
+            .collect();
+        let table = if parts.is_empty() { ::std::string::String::from("{}") } else { format!("{{ {} }}", parts.join(", ")) };
+        if flats.is_empty() {
+            table
+        } else if parts.is_empty() {
+            flats.join(" & ")
+        } else {
+            ::std::iter::once(table).chain(flats).collect::<::std::vec::Vec<_>>().join(" & ")
+        }
+    }})
+}
+
+/// The payload of one variant, without its tag.
+fn variant_payload(v: &syn::Variant, va: &SerdeAttrs) -> syn::Result<Option<TokenStream2>> {
+    Ok(match &v.fields {
+        Fields::Unit => None,
+        Fields::Named(f) => Some(table_type(
+            f,
+            va.rename_all.unwrap_or(Case::None),
+            false,
+            &[],
+        )?),
+        Fields::Unnamed(f) if f.unnamed.len() == 1 => {
+            let l = luau_of(&f.unnamed[0].ty);
+            Some(quote!(::std::string::String::from(#l)))
+        }
+        Fields::Unnamed(_) => Some(quote!(::std::string::String::from("{ any }"))),
+    })
+}
+
+fn enum_type(e: &syn::DataEnum, c: &SerdeAttrs) -> syn::Result<TokenStream2> {
+    let case = c.rename_all.unwrap_or(Case::None);
+    let mut alts = Vec::new();
+    for v in &e.variants {
+        let va = serde_attrs(&v.attrs)?;
+        if va.skip {
+            continue;
+        }
+        let name = va
+            .rename
+            .clone()
+            .unwrap_or_else(|| apply_case(&v.ident.to_string(), case));
+        let lit = format!("\"{name}\"");
+        let payload = variant_payload(v, &va)?;
+        let alt = match (&c.tag, &c.content, c.untagged) {
+            (_, _, true) => payload.unwrap_or_else(|| quote!(::std::string::String::from("nil"))),
+            (Some(tag), Some(content), false) => {
+                let head = format!("{}: {lit}", key_of(tag));
+                match payload {
+                    None => quote!(format!("{{ {} }}", #head)),
+                    Some(p) => {
+                        let ck = key_of(content);
+                        quote!(format!("{{ {}, {}: {} }}", #head, #ck, #p))
+                    }
+                }
+            }
+            (Some(tag), None, false) => {
+                let head = format!("{}: {lit}", key_of(tag));
+                match &v.fields {
+                    Fields::Named(f) => {
+                        table_type(f, va.rename_all.unwrap_or(Case::None), false, &[head])?
+                    }
+                    Fields::Unit => quote!(format!("{{ {} }}", #head)),
+                    Fields::Unnamed(f) if f.unnamed.len() == 1 => {
+                        let l = luau_of(&f.unnamed[0].ty);
+                        quote!(format!("{{ {} }} & {}", #head, #l))
+                    }
+                    Fields::Unnamed(f) => {
+                        return Err(Error::new(
+                            f.span(),
+                            "serde cannot internally tag a tuple variant",
+                        ));
+                    }
+                }
+            }
+            (None, _, false) => match payload {
+                None => quote!(::std::string::String::from(#lit)),
+                Some(p) => {
+                    let k = key_of(&name);
+                    quote!(format!("{{ {}: {} }}", #k, #p))
+                }
+            },
+        };
+        alts.push(alt);
+    }
+    Ok(quote! {{
+        // Luau forbids mixing `|` and `&` without parentheses.
+        let alts: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#alts),*]
+            .into_iter()
+            .map(|a: ::std::string::String| if a.contains(" & ") { format!("({a})") } else { a })
+            .collect();
+        ::std::borrow::Cow::Owned(if alts.is_empty() { ::std::string::String::from("never") } else { alts.join(" | ") })
+    }})
+}
+
+/// Gives a type its Luau type, following its serde attributes.
 #[proc_macro_derive(LuauType, attributes(serde))]
 pub fn derive_luau_type(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
@@ -592,115 +807,46 @@ pub fn derive_luau_type(item: TokenStream) -> TokenStream {
     }
 }
 
-fn named_struct_body(f: &syn::FieldsNamed, container: &SerdeAttrs) -> syn::Result<TokenStream2> {
-    let mut parts = Vec::new();
-    for field in &f.named {
-        let fa = serde_attrs(&field.attrs)?;
-        if fa.skip {
-            continue;
-        }
-        if fa.flatten {
-            return Err(Error::new(
-                field.span(),
-                "LuauType does not support #[serde(flatten)]",
-            ));
-        }
-        let ident = field.ident.as_ref().expect("named field").to_string();
-        let ident = ident.strip_prefix("r#").unwrap_or(&ident).to_owned();
-        let key = fa.rename.unwrap_or_else(|| {
-            apply_case(&ident, container.rename_all.unwrap_or(Case::None), false)
-        });
-        let key = if is_luau_ident(&key) {
-            key
-        } else {
-            format!("[\"{key}\"]")
-        };
-        let ty = &field.ty;
-        let maybe = fa.default || container.default;
-        parts.push(quote! {{
-            let t = <#ty as ::vett_engine::LuauType>::luau_type();
-            let opt = #maybe && !<#ty as ::vett_engine::LuauType>::optional();
-            if opt {
-                if t.contains('|') { format!("{}: ({})?", #key, t) } else { format!("{}: {}?", #key, t) }
-            } else {
-                format!("{}: {}", #key, t)
-            }
-        }});
-    }
-    Ok(if parts.is_empty() {
-        quote!(::std::borrow::Cow::Borrowed("{}"))
-    } else {
-        quote!(::std::borrow::Cow::Owned(
-            format!("{{ {} }}", [#(#parts),*].join(", "))
-        ))
-    })
-}
-
-fn enum_body(name: &Ident, e: &syn::DataEnum, container: &SerdeAttrs) -> syn::Result<TokenStream2> {
-    if container.untagged_or_tagged {
-        return Err(Error::new(
-            name.span(),
-            "LuauType supports only unit-variant enums (strings)",
-        ));
-    }
-    let mut names = Vec::new();
-    for v in &e.variants {
-        if !matches!(v.fields, Fields::Unit) {
-            return Err(Error::new(
-                v.span(),
-                "LuauType supports only unit variants: use a struct for data",
-            ));
-        }
-        let va = serde_attrs(&v.attrs)?;
-        if va.skip {
-            continue;
-        }
-        names.push(va.rename.unwrap_or_else(|| {
-            apply_case(
-                &v.ident.to_string(),
-                container.rename_all.unwrap_or(Case::None),
-                true,
-            )
-        }));
-    }
-    let s = names
-        .iter()
-        .map(|n| format!("\"{n}\""))
-        .collect::<Vec<_>>()
-        .join(" | ");
-    Ok(quote!(::std::borrow::Cow::Borrowed(#s)))
-}
-
 fn expand_derive(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
-    let container = serde_attrs(&input.attrs)?;
+    let c = serde_attrs(&input.attrs)?;
     let mut generics = input.generics.clone();
     for tp in generics.type_params_mut() {
         tp.bounds.push(syn::parse_quote!(::vett_engine::LuauType));
     }
     let (ig, tg, wc) = generics.split_for_impl();
 
-    let body = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => named_struct_body(f, &container)?,
-            Fields::Unnamed(f) if f.unnamed.len() == 1 => {
-                let ty = &f.unnamed[0].ty;
-                quote!(<#ty as ::vett_engine::LuauType>::luau_type())
-            }
-            Fields::Unit => quote!(::std::borrow::Cow::Borrowed("nil")),
-            Fields::Unnamed(f) => {
+    let body = if let Some(proxy) = &c.proxy {
+        luau_of(proxy)
+    } else {
+        match &input.data {
+            Data::Struct(s) => match &s.fields {
+                Fields::Named(f) if c.transparent => {
+                    let field = f
+                        .named
+                        .iter()
+                        .find(|f| !serde_attrs(&f.attrs).is_ok_and(|a| a.skip));
+                    let ty = &field
+                        .ok_or_else(|| Error::new(f.span(), "transparent struct without a field"))?
+                        .ty;
+                    luau_of(ty)
+                }
+                Fields::Named(f) => {
+                    let t =
+                        table_type(f, c.rename_all.unwrap_or(Case::None), c.may_be_absent, &[])?;
+                    quote!(::std::borrow::Cow::Owned(#t))
+                }
+                Fields::Unnamed(f) if f.unnamed.len() == 1 => luau_of(&f.unnamed[0].ty),
+                Fields::Unnamed(_) => quote!(::std::borrow::Cow::Borrowed("{ any }")),
+                Fields::Unit => quote!(::std::borrow::Cow::Borrowed("nil")),
+            },
+            Data::Enum(e) => enum_type(e, &c)?,
+            Data::Union(u) => {
                 return Err(Error::new(
-                    f.span(),
-                    "LuauType supports named-field and newtype structs",
+                    u.union_token.span(),
+                    "LuauType does not support unions",
                 ));
             }
-        },
-        Data::Enum(e) => enum_body(name, e, &container)?,
-        Data::Union(u) => {
-            return Err(Error::new(
-                u.union_token.span(),
-                "LuauType does not support unions",
-            ));
         }
     };
 
@@ -718,14 +864,14 @@ mod tests {
     #[test]
     fn case_conversion() {
         assert_eq!(
-            apply_case("ChangesRequested", Case::Snake, true),
+            apply_case("ChangesRequested", Case::Snake),
             "changes_requested"
         );
-        assert_eq!(apply_case("base_view", Case::Camel, false), "baseView");
-        assert_eq!(apply_case("base_view", Case::Kebab, false), "base-view");
-        assert_eq!(apply_case("Open", Case::ScreamingSnake, true), "OPEN");
-        assert_eq!(apply_case("Open", Case::None, true), "Open");
-        assert_eq!(apply_case("pr_url", Case::Lower, false), "prurl");
+        assert_eq!(apply_case("base_view", Case::Camel), "baseView");
+        assert_eq!(apply_case("base_view", Case::Kebab), "base-view");
+        assert_eq!(apply_case("Open", Case::ScreamingSnake), "OPEN");
+        assert_eq!(apply_case("Open", Case::None), "Open");
+        assert_eq!(apply_case("pr_url", Case::Lower), "prurl");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! unit-variant enums; these impls cover the standard types.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub trait LuauType {
     /// The Luau type, e.g. `number`, `{ string }`, `{ id: number, title: string? }`.
@@ -74,9 +74,30 @@ impl<K: LuauType, V: LuauType> LuauType for BTreeMap<K, V> {
     }
 }
 
+impl<T: LuauType, S> LuauType for HashSet<T, S> {
+    fn luau_type() -> Cow<'static, str> {
+        Vec::<T>::luau_type()
+    }
+}
+impl<T: LuauType> LuauType for BTreeSet<T> {
+    fn luau_type() -> Cow<'static, str> {
+        Vec::<T>::luau_type()
+    }
+}
+impl<T: LuauType, const N: usize> LuauType for [T; N] {
+    fn luau_type() -> Cow<'static, str> {
+        Vec::<T>::luau_type()
+    }
+}
+impl<T: LuauType + ToOwned + ?Sized> LuauType for Cow<'_, T> {
+    fn luau_type() -> Cow<'static, str> {
+        T::luau_type()
+    }
+}
+
 /// Wraps unions and function types in parentheses before a `?`.
 fn paren(t: &str) -> Cow<'_, str> {
-    if t.contains('|') || t.contains("->") {
+    if t.contains('|') || t.contains('&') || t.contains("->") {
         Cow::Owned(format!("({t})"))
     } else {
         Cow::Borrowed(t)

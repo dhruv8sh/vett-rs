@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Error categories. Unknown names (from a newer daemon) decode as [`ErrorCode::Unknown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, vett_engine::LuauType,
+)]
 #[serde(rename_all = "snake_case", from = "String")]
 pub enum ErrorCode {
     Internal,
@@ -99,7 +101,7 @@ impl From<String> for ErrorCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
@@ -127,7 +129,7 @@ impl ErrorBody {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ErrorEnvelope {
     pub error: ErrorBody,
 }

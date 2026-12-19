@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ErrorBody, ErrorCode};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct HealthDto {
     pub ok: bool,
     pub version: String,
@@ -10,7 +10,7 @@ pub struct HealthDto {
 }
 
 /// Answer of `POST /v1/notify/test`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct NotifyTestDto {
     /// Whether it was handed to the desktop (`false` never happens; failures are errors).
     pub sent: bool,
@@ -19,7 +19,7 @@ pub struct NotifyTestDto {
 }
 
 /// A vett release newer than the running daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct UpdateDto {
     /// The running version, e.g. `0.4.0`.
     pub current: String,
@@ -31,7 +31,7 @@ pub struct UpdateDto {
 }
 
 /// Answer of `POST /v1/update/check`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct UpdateCheckDto {
     /// The daemon's version.
     pub current: String,
@@ -44,7 +44,7 @@ pub struct UpdateCheckDto {
 }
 
 /// Body of `POST /v1/update/installed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct UpdateInstalledReq {
     pub from: String,
     pub to: String,
@@ -53,7 +53,7 @@ pub struct UpdateInstalledReq {
 }
 
 /// Answer of `POST /v1/update/installed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct UpdateInstalledDto {
     /// The daemon restarts now (`false`: once the work in `waiting_for` ended).
     pub restarting_now: bool,
@@ -67,7 +67,7 @@ pub struct UpdateInstalledDto {
     pub manual: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct StatusDto {
     pub version: String,
     pub pid: u32,
@@ -110,7 +110,7 @@ pub struct StatusDto {
 }
 
 /// One GitHub API budget (`GET /rate_limit`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GhBudgetDto {
     pub limit: u64,
     pub remaining: u64,
@@ -123,7 +123,7 @@ pub struct GhBudgetDto {
 }
 
 /// Both GitHub API budgets, and how vett routes its reads (`/v1/github/limits`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GhLimitsDto {
     pub rest: GhBudgetDto,
     pub graphql: GhBudgetDto,
@@ -135,7 +135,7 @@ pub struct GhLimitsDto {
 }
 
 /// Work a previous daemon left running, and what this one did with it when it started.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct RecoveredDto {
     /// Interrupted reviews queued again: they draft again, and never post on their own.
     #[serde(default)]
@@ -165,7 +165,7 @@ impl RecoveredDto {
 }
 
 /// A queued review and why it waits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct QueuedReviewDto {
     pub id: String,
     pub repo: String,
@@ -177,7 +177,7 @@ pub struct QueuedReviewDto {
 }
 
 /// A remote build host's load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct RemoteStatusDto {
     pub name: String,
     pub running: usize,
@@ -187,7 +187,7 @@ pub struct RemoteStatusDto {
 
 /// `power.keep_awake` and what it does right now. Also the payload of `power.keep_awake`
 /// events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct KeepAwakeDto {
     /// `off`, `while_busy` or `always`.
     pub mode: String,
@@ -208,7 +208,7 @@ impl Default for KeepAwakeDto {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ProjectDto {
     pub id: String,
     pub name: String,
@@ -218,13 +218,13 @@ pub struct ProjectDto {
     pub registered_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct RegisterProjectReq {
     /// Absolute path inside the repository.
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStateDto {
     Open,
@@ -232,7 +232,7 @@ pub enum ItemStateDto {
     Merged,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CiCheckDto {
     pub name: String,
     /// `success`, `failure`, `pending` or `neutral`.
@@ -243,7 +243,7 @@ pub struct CiCheckDto {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CiStatusDto {
     /// `success`, `failure`, `pending`, `neutral`, or `null` when no checks exist.
     #[serde(default)]
@@ -257,7 +257,7 @@ pub struct CiStatusDto {
     pub pending: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PullRequestDto {
     pub repo: String,
     pub number: u64,
@@ -294,7 +294,7 @@ pub struct PullRequestDto {
 }
 
 /// A pull request's overall review status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewStatusDto {
     /// `approved`, `changes_requested`, `pending` (requested reviews outstanding) or `none`.
     pub status: String,
@@ -308,7 +308,7 @@ pub struct ReviewStatusDto {
     pub pending_from: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IssueDto {
     pub repo: String,
     pub number: u64,
@@ -333,7 +333,7 @@ pub struct IssueDto {
     pub blocked_by: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct WorktreeDto {
     pub project: String,
     pub path: String,
@@ -348,7 +348,7 @@ fn default_launcher() -> String {
 }
 
 /// A live agent/launcher session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct AgentDto {
     pub pid: u32,
     /// When the process started (RFC 3339).
@@ -374,7 +374,7 @@ impl AgentDto {
 }
 
 /// A worktree of a registered project and the sessions running in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct WorktreeRowDto {
     pub project: String,
     pub path: String,
@@ -415,7 +415,7 @@ pub struct WorktreeRowDto {
 }
 
 /// `GET /v1/worktrees/map`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct WorktreeMapDto {
     /// Asked with `quick`: `dirty`, `unpushed` and the suggestion fields were not computed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -428,7 +428,7 @@ pub struct WorktreeMapDto {
 }
 
 /// `POST /v1/worktrees/prune`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PruneReq {
     #[serde(default)]
@@ -453,7 +453,7 @@ pub struct PruneReq {
 }
 
 /// `POST /v1/branches/prune`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BranchPruneReq {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -475,14 +475,14 @@ pub struct BranchPruneReq {
 }
 
 /// A local branch of a project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BranchRefDto {
     pub project: String,
     pub branch: String,
 }
 
 /// A branch `vett branch prune` deleted (or would).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PrunedBranchDto {
     pub project: String,
     pub branch: String,
@@ -499,7 +499,7 @@ pub struct PrunedBranchDto {
 }
 
 /// A branch `vett branch prune` kept.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SkippedBranchDto {
     pub project: String,
     pub branch: String,
@@ -508,14 +508,14 @@ pub struct SkippedBranchDto {
     pub forcible: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct FailedBranchDto {
     pub project: String,
     pub branch: String,
     pub error: ErrorBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BranchPruneReportDto {
     pub deleted: Vec<PrunedBranchDto>,
     pub skipped: Vec<SkippedBranchDto>,
@@ -525,7 +525,7 @@ pub struct BranchPruneReportDto {
 }
 
 /// `POST /v1/worktrees/gc`: applies each project's `worktree.gc.*` policy.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GcReq {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -540,7 +540,7 @@ pub struct GcReq {
 }
 
 /// One thing garbage collection did (or, in a dry run, would do).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GcActionDto {
     pub project: String,
     pub path: String,
@@ -553,7 +553,7 @@ pub struct GcActionDto {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GcReportDto {
     pub actions: Vec<GcActionDto>,
     /// Worktrees a rule matched but that were kept (local changes, unpushed commits, a
@@ -563,7 +563,7 @@ pub struct GcReportDto {
 }
 
 /// `GET /v1/worktrees/du`: the disk each worktree uses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DiskUsageDto {
     pub project: String,
     pub path: String,
@@ -579,19 +579,19 @@ pub struct DiskUsageDto {
     pub build_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SkippedDto {
     pub path: String,
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct FailedDto {
     pub path: String,
     pub error: ErrorBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PrunedItemDto {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,7 +602,7 @@ pub struct PrunedItemDto {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PruneReportDto {
     /// With `dry_run`: what would be removed.
     pub removed: Vec<String>,
@@ -616,7 +616,7 @@ pub struct PruneReportDto {
     pub tasks_done: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct WarningDto {
     pub repo: String,
     pub code: ErrorCode,
@@ -629,7 +629,7 @@ pub struct WarningDto {
 }
 
 /// The Status column an issue or PR sits in on a GitHub Projects board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BoardStatusDto {
     /// The project's title.
     pub project: String,
@@ -640,13 +640,13 @@ pub struct BoardStatusDto {
     pub color: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ListDto<T> {
     pub items: Vec<T>,
     pub warnings: Vec<WarningDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct EventDto {
     pub seq: u64,
     pub at: String,
@@ -655,17 +655,19 @@ pub struct EventDto {
     pub payload: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IdentityDto {
     pub login: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct StopDto {
     pub stopped: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeParam {
     #[default]
@@ -673,7 +675,9 @@ pub enum ScopeParam {
     Current,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StateParam {
     #[default]
@@ -690,7 +694,7 @@ fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ListParams {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -725,7 +729,7 @@ impl Default for ListParams {
 
 /// Frame emitted on streaming list endpoints (`GET /v1/forge/prs/stream`,
 /// `GET /v1/reviews/requests/stream`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamFrameDto<T> {
     Batch {
@@ -741,7 +745,7 @@ pub enum StreamFrameDto<T> {
 
 /// Query for `GET /v1/worktrees/map`: [`ScopeParams`], and `quick` to skip the slow
 /// per-worktree git work (local changes, unpushed and merged state, removal suggestions).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct WorktreeMapParams {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -753,7 +757,7 @@ pub struct WorktreeMapParams {
     pub quick: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ScopeParams {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -772,7 +776,7 @@ pub struct ScopeParams {
 /// The stream ends early, without a terminal frame, when the replay hits its page limit or the
 /// client falls behind; the client then reconnects with the last `seq` it saw. On daemon
 /// shutdown the last frame is `event: shutdown` ([`crate::routes::SHUTDOWN_EVENT`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct EventsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
@@ -780,7 +784,7 @@ pub struct EventsParams {
     pub tail: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskDto {
     pub id: String,
     /// Project name.
@@ -820,7 +824,7 @@ fn normal() -> String {
 pub const PRIORITIES: [&str; 4] = ["urgent", "high", "normal", "low"];
 
 /// `PUT /v1/tasks/{key}/priority`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetPriorityReq {
     /// One of [`PRIORITIES`].
     pub priority: String,
@@ -838,14 +842,14 @@ pub const TASK_STATUSES: [&str; 7] = [
 ];
 
 /// `PUT /v1/tasks/{key}/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetTaskStatusReq {
     /// One of [`TASK_STATUSES`] but `abandoned` (that is `POST /v1/tasks/{key}/abandon`).
     pub status: String,
 }
 
 /// A task `POST /v1/tasks/sync-prs` moved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskMovedDto {
     pub task: TaskDto,
     /// Its status before; [`TaskDto::status`] is the new one.
@@ -856,7 +860,7 @@ pub struct TaskMovedDto {
 }
 
 /// `POST /v1/tasks/sync-prs` (the project is in the query, as for listing tasks).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskSyncDto {
     pub moved: Vec<TaskMovedDto>,
     /// Projects whose pull requests could not be read, with why.
@@ -866,7 +870,7 @@ pub struct TaskSyncDto {
 
 /// The project is `project` (name, id, root or `owner/name`), or else the one containing
 /// `cwd`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CreateTaskReq {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -901,7 +905,7 @@ pub struct CreateTaskReq {
 }
 
 /// An issue a task is started from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IssueRef {
     /// `owner/name`; empty means the project's repository.
     #[serde(default)]
@@ -911,7 +915,7 @@ pub struct IssueRef {
 
 /// `POST /v1/tasks/suggest-base`: asks the agent for a new task's base branch. Creates
 /// nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SuggestBaseReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -934,7 +938,7 @@ pub struct SuggestBaseReq {
 
 /// The checked suggestion: `base` is a known branch (else the default branch, and `reason`
 /// says so); `reason` is one line of at most 200 characters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SuggestBaseDto {
     pub base: String,
     pub reason: String,
@@ -942,13 +946,13 @@ pub struct SuggestBaseDto {
 }
 
 /// Narrows task lookups to one project (name or id).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct AbandonTaskReq {
     #[serde(default)]
     pub remove_worktree: bool,
@@ -957,7 +961,7 @@ pub struct AbandonTaskReq {
 }
 
 /// Query parameters for `DELETE /v1/tasks/{key}`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DeleteTaskQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -970,7 +974,7 @@ pub struct DeleteTaskQuery {
 }
 
 /// Outcome of `DELETE /v1/tasks/{key}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DeletedTaskDto {
     #[serde(flatten)]
     pub task: TaskDto,
@@ -981,7 +985,7 @@ pub struct DeletedTaskDto {
 }
 
 /// An interactive session the client launched for a task. The prompt is never sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskLaunchedReq {
     /// The permission mode, e.g. `plan` or `bypassPermissions`.
     pub mode: String,
@@ -999,7 +1003,7 @@ pub struct TaskLaunchedReq {
 ///
 /// The selection's `model`, `effort` and `permission_mode` are the launch's own: the client
 /// puts its flags there, and there are no separate outer fields (so no duplicate JSON keys).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskLaunchReq {
     /// The `@path` references of the prompt (without the `@`), in order. They come first in
     /// the context and are never read by the daemon: the prompt carries them. The prompt
@@ -1012,7 +1016,7 @@ pub struct TaskLaunchReq {
 }
 
 /// What `POST /v1/tasks/{key}/launch-plan` resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TaskLaunchPlanDto {
     /// The profile that applies, if any.
     #[serde(default)]
@@ -1042,7 +1046,7 @@ pub struct TaskLaunchPlanDto {
     pub project_root: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BuildDto {
     pub id: String,
     /// Last 8 characters of `id` (ids made close together share their leading characters);
@@ -1079,7 +1083,7 @@ fn local_target() -> String {
     "local".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SubmitBuildReq {
     pub command: String,
     /// Absolute directory to run in.
@@ -1118,7 +1122,7 @@ impl SubmitBuildReq {
 }
 
 /// `POST /v1/builds/{key}/fetch`: copy files from a remote build's source tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct FetchBuildReq {
     /// An existing absolute local directory.
     pub destination: String,
@@ -1126,7 +1130,7 @@ pub struct FetchBuildReq {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct FetchBuildDto {
     pub build: BuildDto,
     pub destination: String,
@@ -1138,7 +1142,7 @@ fn default_build_limit() -> u32 {
     20
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BuildListParams {
     /// Finished builds too (newest first); otherwise only queued and running ones.
     #[serde(default)]
@@ -1161,20 +1165,20 @@ impl Default for BuildListParams {
 }
 
 /// Query for `POST /v1/daemon/shutdown`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ShutdownParams {
     /// Refuse (409 `conflict`) unless no build and no review is queued or running.
     #[serde(default)]
     pub if_idle: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CancelBuildReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BuildLogParams {
     #[serde(default)]
     pub offset: u64,
@@ -1185,7 +1189,7 @@ pub struct BuildLogParams {
 
 /// A slice of a build's log. Keep requesting from `next_offset`; once `finished` is true and
 /// `data` comes back empty, the whole log has been read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BuildLogDto {
     pub offset: u64,
     pub next_offset: u64,
@@ -1223,7 +1227,7 @@ fn default_true() -> bool {
 }
 
 /// One inline comment of a review draft.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DraftCommentDto {
     /// File path relative to the repository root.
     pub path: String,
@@ -1241,7 +1245,7 @@ pub struct DraftCommentDto {
 }
 
 /// What the agent proposes to post; editable until posted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewDraftDto {
     /// `approve` or `request_changes` (a legacy `comment` is refused on save and post).
     pub verdict: String,
@@ -1253,7 +1257,7 @@ pub struct ReviewDraftDto {
 
 /// A diff over what one agent reviews (sizes in bytes): the review did not run, and runs
 /// only with `agents` agents, each reviewing part of the files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct TooLargeDto {
     pub diff_bytes: u64,
     pub limit_bytes: u64,
@@ -1265,7 +1269,7 @@ fn one() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewDto {
     pub id: String,
     /// Last 8 characters of `id`; accepted wherever a review id is.
@@ -1322,7 +1326,7 @@ pub struct ReviewDto {
 }
 
 /// A review guide given to a review run (its content stays in the daemon).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewGuideDto {
     /// Relative to the project root.
     pub path: String,
@@ -1331,7 +1335,7 @@ pub struct ReviewGuideDto {
 }
 
 /// A review guide file found in a project's clone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct GuideCandidateDto {
     /// Relative to the project root.
     pub path: String,
@@ -1341,7 +1345,7 @@ pub struct GuideCandidateDto {
 /// A project's remembered review guide choice: `{"mode": "always", "path": ...}` or
 /// `{"mode": "never"}` (no guide, and do not ask again). Body of
 /// `PUT /v1/projects/{project}/review-guide`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum GuideChoiceDto {
     Always {
@@ -1353,7 +1357,7 @@ pub enum GuideChoiceDto {
 
 /// `GET /v1/projects/{project}/review-guides` (also the answer to setting or forgetting the
 /// remembered choice).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewGuidesDto {
     /// Project name.
     pub project: String,
@@ -1371,7 +1375,7 @@ pub struct ReviewGuidesDto {
 /// Which review guide a start uses for a project: `"default"` (the project's remembered
 /// `always` guide, if any, else none), `"none"`, or `{"path": "..."}` (relative to the
 /// project root, or absolute inside it).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(try_from = "GuideSelectionWire", into = "GuideSelectionWire")]
 pub enum GuideSelectionDto {
     #[default]
@@ -1386,7 +1390,7 @@ impl GuideSelectionDto {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(untagged)]
 enum GuideSelectionWire {
     Word(String),
@@ -1418,7 +1422,7 @@ impl From<GuideSelectionDto> for GuideSelectionWire {
 }
 
 /// The newest review run of a review request's current head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewRefDto {
     pub id: String,
     pub short_id: String,
@@ -1426,7 +1430,7 @@ pub struct ReviewRefDto {
 }
 
 /// An open pull request awaiting the current user's review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewRequestDto {
     /// Project name.
     pub project: String,
@@ -1463,7 +1467,7 @@ pub struct ReviewRequestDto {
 }
 
 /// Query for `GET /v1/reviews/requests` and `GET /v1/reviews/requests/stream`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewRequestsParams {
     /// Project name, id, root path or `owner/name` repository; every project when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1480,7 +1484,7 @@ pub struct ReviewRequestsParams {
 }
 
 /// A pull request to review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewPrRef {
     /// Project name, id, root path or `owner/name` repository.
     pub project: String,
@@ -1489,7 +1493,7 @@ pub struct ReviewPrRef {
 
 /// What a piece of agent work runs as, as chosen on the command line; flattened into the
 /// start requests. Every field is optional: `{}` is the default selection.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SelectionRequestDto {
     /// A profile name (`vett profile list`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1515,7 +1519,7 @@ pub struct SelectionRequestDto {
 }
 
 /// A profile or persona file found for a project (`GET /v1/projects/{p}/selection`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SelectionEntryDto {
     pub name: String,
     /// `project` or `user`.
@@ -1529,7 +1533,7 @@ pub struct SelectionEntryDto {
 }
 
 /// The profiles and personas of a project, and its effective defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SelectionCatalogDto {
     pub profiles: Vec<SelectionEntryDto>,
     pub personas: Vec<SelectionEntryDto>,
@@ -1539,7 +1543,7 @@ pub struct SelectionCatalogDto {
 }
 
 /// One profile (`GET /v1/projects/{p}/profiles/{name}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ProfileDto {
     pub name: String,
     /// `project` or `user`.
@@ -1564,13 +1568,13 @@ pub struct ProfileDto {
 }
 
 /// Body of `PUT /v1/projects/{p}/defaults/{kind}` and `PUT /v1/defaults/{kind}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetDefaultReq {
     pub profile: String,
 }
 
 /// A default profile after it was set or forgotten.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct DefaultDto {
     /// `task`, `review` or `build`.
     pub kind: String,
@@ -1584,7 +1588,7 @@ pub struct DefaultDto {
 }
 
 /// Body of `POST /v1/projects/{p}/selection/resolve`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ResolveRequestDto {
     /// `task`, `review` or `build`.
     pub kind: String,
@@ -1593,7 +1597,7 @@ pub struct ResolveRequestDto {
 }
 
 /// One context entry of a resolved selection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ContextItemDto {
     /// The file path in the project clone; the label of a generated item.
     pub path: String,
@@ -1602,7 +1606,7 @@ pub struct ContextItemDto {
 }
 
 /// What a selection resolves to (nothing is stored).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ResolvedSelectionDto {
     #[serde(default)]
     pub profile: Option<String>,
@@ -1626,7 +1630,7 @@ pub struct ResolvedSelectionDto {
 /// Body of `POST /v1/reviews/start`: either `prs` (non-empty), or `pending: true` (with
 /// `prs` empty) to review every non-draft pull request awaiting your review, optionally only
 /// those last updated at least `older_than_secs` ago and only in `project`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct StartReviewsRequest {
     #[serde(default)]
     pub prs: Vec<ReviewPrRef>,
@@ -1681,7 +1685,7 @@ fn default_review_limit() -> u32 {
 }
 
 /// Query for `GET /v1/reviews`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewListParams {
     /// Comma-separated states (see [`REVIEW_STATES`]); every state when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1713,7 +1717,7 @@ impl Default for ReviewListParams {
 }
 
 /// Body of `POST /v1/reviews/{id}/post`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PostReviewRequest {
     /// Post even though the pull request's head moved since the draft (the review is still
     /// posted against the reviewed commit).
@@ -1726,7 +1730,7 @@ pub struct PostReviewRequest {
 }
 
 /// Body of `POST /v1/reviews/{id}/cancel`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CancelReviewReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1739,7 +1743,7 @@ pub type ReviewLogParams = BuildLogParams;
 /// once the agent no longer runs (any state but `queued` and `running`).
 pub type ReviewLogDto = BuildLogDto;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(rename_all = "snake_case")]
 pub enum MilestoneStateDto {
     Open,
@@ -1747,7 +1751,7 @@ pub enum MilestoneStateDto {
 }
 
 /// Item of `GET /v1/forge/milestones`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MilestoneDto {
     pub repo: String,
     pub number: u64,
@@ -1768,7 +1772,7 @@ pub struct MilestoneDto {
 }
 
 /// Item of `GET /v1/forge/labels`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct LabelDto {
     pub repo: String,
     pub name: String,
@@ -1777,7 +1781,9 @@ pub struct LabelDto {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, vett_engine::LuauType,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKindDto {
     Issue,
@@ -1786,7 +1792,7 @@ pub enum ItemKindDto {
 
 /// An issue or pull request. Items of `GET /v1/forge/milestones/items` are issues only
 /// (`kind` is always `issue`; the PRs are the issues' `linked_prs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ForgeItemDto {
     pub repo: String,
     pub kind: ItemKindDto,
@@ -1816,7 +1822,7 @@ pub struct ForgeItemDto {
 }
 
 /// A pull request linked to (closing) an issue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct LinkedPrDto {
     pub number: u64,
     pub title: String,
@@ -1831,7 +1837,7 @@ pub struct LinkedPrDto {
 /// Query of `GET /v1/forge/milestones` and `GET /v1/forge/labels`. The repositories asked
 /// are those of `repo` (`owner/name`, a registered project's), else of `project` (name, id,
 /// root or `owner/name`), else of `scope`/`cwd` as for the other forge lists.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ForgeMetaParams {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -1847,7 +1853,7 @@ pub struct ForgeMetaParams {
 }
 
 /// A table view of a GitHub Projects board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ProjectViewDto {
     pub number: u64,
     pub name: String,
@@ -1857,7 +1863,7 @@ pub struct ProjectViewDto {
 }
 
 /// Item of `GET /v1/forge/project-views`: a repository's board and its table views.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BoardViewsDto {
     pub repo: String,
     pub board: u64,
@@ -1866,7 +1872,7 @@ pub struct BoardViewsDto {
 }
 
 /// An issue of a project view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ViewItemDto {
     pub repo: String,
     pub number: u64,
@@ -1894,14 +1900,14 @@ pub struct ViewItemDto {
 
 /// Body of `GET /v1/forge/project-views/items`: the view's issues, filtered by GitHub and
 /// sorted as the view says.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ViewItemsDto {
     pub items: Vec<ViewItemDto>,
 }
 
 /// Query of `GET /v1/forge/project-views/items`: view `view` of board `board` of `repo`
 /// (`owner/name`); `refresh` bypasses the cached board snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ViewItemsParams {
     pub repo: String,
     pub board: u64,
@@ -1911,7 +1917,7 @@ pub struct ViewItemsParams {
 }
 
 /// Query of `GET /v1/forge/milestones/items`: milestone `number` of `repo` (`owner/name`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MilestoneItemsParams {
     pub repo: String,
     pub number: u64,
@@ -1919,7 +1925,7 @@ pub struct MilestoneItemsParams {
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/milestone`: the title of an open
 /// milestone of the repo, or `null` to remove the item from its milestone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetMilestoneReq {
     pub kind: ItemKindDto,
     pub milestone: Option<String>,
@@ -1927,13 +1933,13 @@ pub struct SetMilestoneReq {
 
 /// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/draft`: `true` marks the pull request
 /// a draft, `false` ready for review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetDraftReq {
     pub draft: bool,
 }
 
 /// Body of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MergePrReq {
     /// `merge`, `squash` or `rebase`; absent: the first the repository allows, in that order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1950,7 +1956,7 @@ pub struct MergePrReq {
 }
 
 /// One check `vett pr merge` ran.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct MergeCheckDto {
     /// The pull request it is about.
     pub pr: u64,
@@ -1963,7 +1969,7 @@ pub struct MergeCheckDto {
 }
 
 /// A pull request below the one asked for, merged first (`--stack`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct StackMergeDto {
     pub number: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1979,7 +1985,7 @@ pub struct StackMergeDto {
 }
 
 /// An issue no longer blocked once the merged pull requests' issues close.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct UnblockedIssueDto {
     pub repo: String,
     pub number: u64,
@@ -1988,7 +1994,7 @@ pub struct UnblockedIssueDto {
 }
 
 /// Answer of `POST /v1/forge/prs/{owner}/{name}/{number}/merge`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[allow(clippy::struct_excessive_bools)] // Flat wire flags.
 pub struct MergedPrDto {
     pub repo: String,
@@ -2026,7 +2032,7 @@ pub struct MergedPrDto {
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/labels`: existing labels to add
 /// and to remove (at least one; no name twice).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct EditLabelsReq {
     pub kind: ItemKindDto,
     #[serde(default)]
@@ -2036,7 +2042,7 @@ pub struct EditLabelsReq {
 }
 
 /// What a milestone or label change applied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum ItemChangeDto {
     Milestone {
@@ -2074,7 +2080,7 @@ pub enum ItemChangeDto {
 
 /// Body of `POST /v1/forge/labels`: a label to create in `repo` (`owner/name`). `color` is
 /// six hex digits (`#` optional); without it GitHub picks one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CreateLabelReq {
     pub repo: String,
     pub name: String,
@@ -2086,32 +2092,32 @@ pub struct CreateLabelReq {
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/parent`: the issue to make it a
 /// sub-issue of, or `null` for none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetParentReq {
     pub parent: Option<u64>,
 }
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/assignees`: logins to add.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct AddAssigneesReq {
     pub add: Vec<String>,
 }
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/comment`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CommentReq {
     pub body: String,
 }
 
 /// A posted comment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CommentDto {
     pub url: String,
 }
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/blocked-by`: issue `number` is
 /// blocked by issue `by` (`blocked`), or no longer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetBlockedByReq {
     pub by: u64,
     pub blocked: bool,
@@ -2119,14 +2125,14 @@ pub struct SetBlockedByReq {
 
 /// Body of `POST /v1/forge/items/{owner}/{name}/{number}/status`: the Status to set on the
 /// repository's configured board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetStatusReq {
     pub kind: ItemKindDto,
     pub status: String,
 }
 
 /// Answer of the item edit routes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ItemUpdateDto {
     pub repo: String,
     pub kind: ItemKindDto,
@@ -2150,7 +2156,7 @@ pub const SETTING_SECTIONS: &[&str] = &[
 pub const SETTING_SOURCES: &[&str] = &["system", "global", "project"];
 
 /// One setting, resolved for a scope (global, or a project).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SettingDto {
     /// E.g. `agent.review.model`.
     pub key: String,
@@ -2211,7 +2217,7 @@ impl SettingDto {
 }
 
 /// `GET /v1/settings`: every setting of a scope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SettingsDto {
     /// `global`, or the project's name.
     pub scope: String,
@@ -2234,7 +2240,7 @@ impl SettingsDto {
 
 /// Query of the settings routes: the project (name, id, root or `owner/name`); the global
 /// scope when absent.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SettingsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -2242,14 +2248,14 @@ pub struct SettingsParams {
 
 /// Body of `PUT /v1/settings/{key}`. A string is accepted for any type and converted (`true`,
 /// `12`, `a.md,b.md`), as the command line sends it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct SetSettingReq {
     pub value: serde_json::Value,
 }
 
 /// `POST /v1/tasks/{key}/pr/draft`: checks the task's branch has commits ahead of the base
 /// and drafts the pull request (the agent writes what is not given). Changes nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PrDraftReq {
     /// Default: the task's base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2271,7 +2277,7 @@ pub struct PrDraftReq {
 }
 
 /// The issue a task is for (its name starts with the number), as the forge has it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct LinkedIssueDto {
     pub number: u64,
     pub title: String,
@@ -2281,7 +2287,7 @@ pub struct LinkedIssueDto {
     pub labels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PrDraftDto {
     pub task: TaskDto,
     /// `owner/name`.
@@ -2302,7 +2308,7 @@ pub struct PrDraftDto {
 }
 
 /// `POST /v1/tasks/{key}/pr`: pushes the branch (never forced) and opens the pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CreatePrReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -2318,7 +2324,7 @@ pub struct CreatePrReq {
     pub labels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct PrCreatedDto {
     pub task: TaskDto,
     pub repo: String,
@@ -2337,7 +2343,7 @@ pub struct PrCreatedDto {
 }
 
 /// A comment of a review run's draft (`comment` is 1-based, as listed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct ReviewFindingRef {
     /// The run's id or short id.
     pub review: String,
@@ -2346,7 +2352,7 @@ pub struct ReviewFindingRef {
 
 /// `POST /v1/issues/draft`: drafts an issue. With a rough `description` (or a review
 /// comment), the agent writes what is not given. Changes nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IssueDraftReq {
     /// The project (default: the review's, else the one containing `cwd`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2375,7 +2381,7 @@ pub struct IssueDraftReq {
     pub force_over_cap: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IssueDraftDto {
     /// Project name.
     pub project: String,
@@ -2393,7 +2399,7 @@ pub struct IssueDraftDto {
 }
 
 /// `POST /v1/issues`: creates an issue; its milestone, labels and board Status must exist.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CreateIssueReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -2418,7 +2424,7 @@ pub struct CreateIssueReq {
 }
 
 /// How linking the new issue to another one (its parent or a blocker) went.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct LinkOutcomeDto {
     pub number: u64,
     /// Why it was not linked (the issue exists regardless).
@@ -2426,7 +2432,7 @@ pub struct LinkOutcomeDto {
 }
 
 /// How adding the new issue to the configured board went.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BoardOutcomeDto {
     pub board: String,
     pub status: Option<String>,
@@ -2434,7 +2440,7 @@ pub struct BoardOutcomeDto {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct IssueCreatedDto {
     pub project: String,
     pub project_id: String,
@@ -2457,7 +2463,7 @@ pub struct IssueCreatedDto {
 }
 
 /// `GET /v1/projects/{selector}/board`: the board new issues go on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct BoardDto {
     /// Whether `[projects."owner/name"] board` is set for the project's repository.
     pub configured: bool,
@@ -2473,7 +2479,7 @@ pub struct BoardDto {
 pub const COST_GROUPS: &[&str] = &["project", "action", "day", "model"];
 
 /// Query of `GET /v1/costs`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostParams {
     /// `today` (default: since local midnight), `24h`, `7d`, `30d`, or a date (`2026-11-01`,
     /// from its local midnight).
@@ -2491,7 +2497,7 @@ pub struct CostParams {
 }
 
 /// Query of `GET /v1/costs/summary`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostSummaryParams {
     /// Only this project (name, id, root or `owner/name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2502,7 +2508,7 @@ pub struct CostSummaryParams {
 }
 
 /// A cost total: of one group, or of everything (`key` = `total`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostRowDto {
     pub key: String,
     pub calls: u64,
@@ -2514,7 +2520,7 @@ pub struct CostRowDto {
 }
 
 /// Today's spending against `cost.daily_cap_usd`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostCapDto {
     /// `null`: no cap.
     pub cap_usd: Option<f64>,
@@ -2527,7 +2533,7 @@ pub struct CostCapDto {
 }
 
 /// Answer of `GET /v1/costs`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostReportDto {
     /// RFC 3339.
     pub since: String,
@@ -2542,7 +2548,7 @@ pub struct CostReportDto {
 }
 
 /// One local day's total.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostDayDto {
     /// `2026-11-28`.
     pub day: String,
@@ -2550,7 +2556,7 @@ pub struct CostDayDto {
 }
 
 /// Answer of `GET /v1/costs/summary`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
 pub struct CostSummaryDto {
     /// Today by action.
     pub today: Vec<CostRowDto>,
