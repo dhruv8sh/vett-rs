@@ -134,6 +134,7 @@ where
 fn journal(meta: Meta<'_>, cx: &Cx, preview: serde_json::Value, err: Option<&PrimError>) {
     cx.journal().record(Entry {
         seq: 0,
+        trace: cx.trace(),
         primitive: meta.full.to_owned(),
         package: cx.caller().package.to_string(),
         effect: meta.effect,

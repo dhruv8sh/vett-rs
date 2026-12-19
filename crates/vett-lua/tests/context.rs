@@ -126,6 +126,7 @@ async fn confirm_free_is_respected_only_for_listed_names() {
     let unattended = CallOpts {
         initiator: Initiator::Unattended,
         mode: Mode::Live,
+        trace: None,
     };
     let e = h
         .call_fn("strict.wipe", json!({"path": "/u"}), unattended)
@@ -191,4 +192,39 @@ async fn initiator_and_depth_follow_the_chain() {
     let v = ev[0].result.clone().unwrap();
     assert_eq!(v["initiator"], "hook");
     assert_eq!(v["depth"], 1);
+}
+
+/// Calls made with one trace id are the journal entries for that id, and nothing else's.
+#[tokio::test]
+async fn trace_ids_select_a_calls_journal_entries() {
+    let d = tempfile::tempdir().unwrap();
+    simple_pkg(
+        d.path(),
+        "notes",
+        r#"vett.fn.register("save", function(text) return vett.t.write({ text = text }) end)"#,
+        r#"caps = { "store_write" }"#,
+    );
+    let journal = std::sync::Arc::new(vett_engine::Journal::new(100));
+    let h = builder()
+        .0
+        .journal(journal.clone())
+        .user_dir(d.path())
+        .build()
+        .await;
+    assert_clean(&h);
+    let trace = h.new_trace();
+    let dry = CallOpts {
+        mode: Mode::DryRun,
+        trace: Some(trace),
+        ..CallOpts::default()
+    };
+    h.call_fn("notes.save", json!("a"), dry).await.unwrap();
+    h.call_fn("notes.save", json!("b"), CallOpts::default())
+        .await
+        .unwrap();
+    let mine = journal.for_trace(trace);
+    assert_eq!(mine.len(), 1, "{mine:#?}");
+    assert_eq!(mine[0].mode, Mode::DryRun);
+    assert_eq!(journal.len(), 2);
+    assert_ne!(h.new_trace(), trace);
 }

@@ -49,6 +49,9 @@ impl Layer {
 pub struct CallOpts {
     pub initiator: Initiator,
     pub mode: Mode,
+    /// The call chain's trace id (from [`Host::new_trace`]) so its journal entries can be
+    /// found; `None` takes a fresh one.
+    pub trace: Option<u64>,
 }
 
 impl Default for CallOpts {
@@ -57,6 +60,7 @@ impl Default for CallOpts {
         CallOpts {
             initiator: Initiator::Person,
             mode: Mode::Live,
+            trace: None,
         }
     }
 }
@@ -461,12 +465,16 @@ impl Inner {
         });
     }
 
+    fn new_trace(&self) -> u64 {
+        self.next_trace.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn frame(&self, opts: CallOpts) -> Frame {
         Frame {
             initiator: opts.initiator,
             mode: opts.mode,
             depth: 0,
-            trace: self.next_trace.fetch_add(1, Ordering::Relaxed),
+            trace: opts.trace.unwrap_or_else(|| self.new_trace()),
             deadline: Instant::now() + self.limits.timeout,
         }
     }
@@ -527,6 +535,7 @@ impl Inner {
         let frame = self.frame(CallOpts {
             initiator: Initiator::Unattended,
             mode: Mode::Live,
+            trace: None,
         });
         let returned = vm
             .run_init(frame)
@@ -739,6 +748,7 @@ impl Inner {
                 None => self.frame(CallOpts {
                     initiator: Initiator::Hook,
                     mode,
+                    trace: None,
                 }),
             };
             let key = h.key.clone();
@@ -901,6 +911,12 @@ impl Host {
             .iter()
             .map(|h| (h.kind.clone(), h.package.clone()))
             .collect()
+    }
+
+    /// A fresh trace id for [`CallOpts::trace`]: the journal entries of calls made with it
+    /// are [`Journal::for_trace`](vett_engine::Journal::for_trace)`(id)`.
+    pub fn new_trace(&self) -> u64 {
+        self.inner.new_trace()
     }
 
     /// Calls the function `name` (`pkg.fn`). Arguments and the result are JSON data.

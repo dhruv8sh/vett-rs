@@ -15,6 +15,8 @@ use crate::error::ErrKind;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
     pub seq: u64,
+    /// The call chain it belongs to (one host call, one action): see [`Journal::for_trace`].
+    pub trace: u64,
     pub primitive: String,
     pub package: String,
     pub effect: Effect,
@@ -66,6 +68,15 @@ impl Journal {
         q.iter().filter(|e| e.seq > after).cloned().collect()
     }
 
+    /// The entries of one call chain, oldest first.
+    pub fn for_trace(&self, trace: u64) -> Vec<Entry> {
+        let q = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.iter().filter(|e| e.trace == trace).cloned().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.entries
             .lock()
@@ -85,6 +96,7 @@ mod tests {
     fn e(p: &str) -> Entry {
         Entry {
             seq: 0,
+            trace: 0,
             primitive: p.into(),
             package: "pkg".into(),
             effect: Effect::Write,
@@ -109,6 +121,17 @@ mod tests {
         );
         assert_eq!(all.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(j.since(2).len(), 1);
+    }
+
+    #[test]
+    fn for_trace_selects_one_chain() {
+        let j = Journal::new(10);
+        for (p, t) in [("a", 1), ("b", 2), ("c", 1)] {
+            j.record(Entry { trace: t, ..e(p) });
+        }
+        let one: Vec<_> = j.for_trace(1).into_iter().map(|e| e.primitive).collect();
+        assert_eq!(one, ["a", "c"]);
+        assert!(j.for_trace(9).is_empty());
     }
 
     #[test]
