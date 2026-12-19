@@ -144,8 +144,9 @@ M.tabs = {
                 rows = "many",
                 run = function(ctx)
                     local a = ctx.args or {}
+                    local reason = if a.reason == "" then nil else a.reason
                     return each(ctx, function(r)
-                        return vett.build.cancel({ key = r.id, reason = a.reason })
+                        return vett.build.cancel({ key = r.id, reason = reason })
                     end)
                 end,
             },
@@ -171,10 +172,18 @@ M.tabs = {
                 rows = "one",
                 run = function(ctx)
                     local a, r = ctx.args or {}, ctx.rows[1]
+                    local paths = a.paths
+                    if type(paths) == "string" then
+                        local list = {}
+                        for w in string.gmatch(paths, "[^,%s]+") do
+                            table.insert(list, w)
+                        end
+                        paths = list
+                    end
                     return vett.build.fetch({
                         key = r.id,
                         destination = a.destination,
-                        paths = a.paths,
+                        paths = paths,
                     })
                 end,
             },

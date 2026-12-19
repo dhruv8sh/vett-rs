@@ -99,7 +99,15 @@ M.tabs = {
                 key = "n",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = {}, ctx.rows[1]
+                    for k, v in ctx.args or {} do
+                        if v ~= "" then
+                            a[k] = v
+                        end
+                    end
+                    if type(a.issue) == "string" then
+                        a.issue = tonumber((string.gsub(a.issue, "^#", "")))
+                    end
                     return vett.task.create({
                         name = a.name,
                         project = r.project,

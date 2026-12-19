@@ -49,6 +49,17 @@ local function step(p: string, by: number): string
     return PRIORITIES[i]
 end
 
+-- Form values arrive as text; an empty field means "not given".
+local function given(a)
+    local out = {}
+    for k, v in a or {} do
+        if v ~= "" then
+            out[k] = v
+        end
+    end
+    return out
+end
+
 local function each(ctx, f)
     local out = {}
     for _, r in ctx.rows do
@@ -180,6 +191,19 @@ M.tabs = {
                     })
                 end,
             },
+            -- The new-task wizard: `new_task` as an action (any focused row is ignored).
+            create = {
+                label = "New task",
+                key = "n",
+                rows = "any",
+                run = function(ctx)
+                    local a = given(ctx.args)
+                    if type(a.issue) == "string" then
+                        a.issue = tonumber((string.gsub(a.issue, "^#", "")))
+                    end
+                    return vett.task.create(create_args(a, nil))
+                end,
+            },
             -- The agent drafts the title and body unless given; then the branch is pushed
             -- and the pull request opened.
             open_pr = {
@@ -188,7 +212,7 @@ M.tabs = {
                 rows = "one",
                 confirm = "always",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     local title, body = a.title, a.body
                     if title == nil then
                         local d = vett.pr.draft({ key = r.id, base = a.base, model = a.model, effort = a.effort })
@@ -217,7 +241,14 @@ M.tabs = {
                 rows = "one",
                 confirm = "always",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
+                    if type(a.mentions) == "string" then
+                        local m = {}
+                        for w in string.gmatch(a.mentions, "[^,%s]+") do
+                            table.insert(m, (string.gsub(w, "^@", "")))
+                        end
+                        a.mentions = m
+                    end
                     local plan = vett.task.launch_plan({
                         key = r.id,
                         mentions = a.mentions,

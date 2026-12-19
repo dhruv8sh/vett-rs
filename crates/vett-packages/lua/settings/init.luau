@@ -1,5 +1,5 @@
 --!strict
--- Settings: the model is in `model.luau`.
+-- Settings: the model is in `model.luau`, the views in `tui.luau` and `gui.luau`.
 
 local model = require("./model")
 
@@ -10,4 +10,8 @@ return vett.package({
     -- `exec`: settings such as `apps.editor` name programs to run.
     caps = { "store_read", "store_write", "exec" },
     tabs = model.tabs,
+    views = {
+        ["settings.tui"] = require("./tui"),
+        ["settings.gui"] = require("./gui"),
+    },
 })

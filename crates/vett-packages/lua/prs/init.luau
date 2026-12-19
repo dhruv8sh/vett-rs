@@ -9,4 +9,8 @@ return vett.package({
     description = "Your open pull requests across registered projects",
     caps = { "forge_read", "forge_write", "store_read", "store_write", "agent" },
     tabs = model.tabs,
+    views = {
+        ["prs.tui"] = require("./tui"),
+        ["prs.gui"] = require("./gui"),
+    },
 })

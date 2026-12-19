@@ -19,6 +19,51 @@ local function tags(list: { string }?): { string }?
     return list
 end
 
+-- Form values arrive as text: "" is absent, numbers may be text, label lists may be
+-- `a, b` text and `edit = "+a -b"` adds and removes.
+local function given(a)
+    local out = {}
+    for k, v in a or {} do
+        if v ~= "" then
+            out[k] = v
+        end
+    end
+    for _, k in { "by", "parent", "number" } do
+        if type(out[k]) == "string" then
+            out[k] = tonumber((string.gsub(out[k], "^#", "")))
+        end
+    end
+    local function words(s)
+        local l = {}
+        for w in string.gmatch(s, "[^,%s]+") do
+            table.insert(l, w)
+        end
+        return l
+    end
+    for _, k in { "add", "remove", "labels", "only" } do
+        if type(out[k]) == "string" then
+            out[k] = words(out[k])
+        end
+    end
+    if type(out.edit) == "string" then
+        local add, remove = out.add or {}, out.remove or {}
+        for _, w in words(out.edit) do
+            if string.sub(w, 1, 1) == "-" then
+                table.insert(remove, string.sub(w, 2))
+            else
+                table.insert(add, (string.gsub(w, "^%+", "")))
+            end
+        end
+        out.add = if #add > 0 then add else nil
+        out.remove = if #remove > 0 then remove else nil
+        out.edit = nil
+    end
+    if type(out.due_on) == "string" and #out.due_on == 10 then
+        out.due_on = out.due_on .. "T12:00:00Z"
+    end
+    return out
+end
+
 local function each(ctx, f)
     local out = {}
     for _, r in ctx.rows do
@@ -43,6 +88,20 @@ local function shortener(nodes)
         end
         return string.match(key, "(#%d+)$") or key
     end
+end
+
+local render
+
+local function export(a)
+    local format = a.format or string.match(a.path or "", "%.(%w+)$") or "md"
+    if format == "markdown" then
+        format = "md"
+    end
+    if format ~= "md" and format ~= "mmd" and format ~= "dot" then
+        error("format is md, mmd or dot, not `" .. tostring(format) .. "`")
+    end
+    local g = vett.issue.graph({ state = a.state, milestone = a.milestone, labels = a.labels })
+    return vett.fs.write({ path = a.path, text = render(g, format), create = true })
 end
 
 local function source(_ctx)
@@ -94,7 +153,7 @@ local function source(_ctx)
 end
 
 -- Mermaid (`md` in a fence, or bare `mmd`) or Graphviz `dot` of the graph's blocking edges.
-local function render(g, format: string): string
+function render(g, format: string): string
     local id = function(k: string): string
         return (string.gsub(k, "[^%w]", "_"))
     end
@@ -180,7 +239,7 @@ M.tabs = {
                 key = "b",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.issue.set_blocked_by({ repo = r.repo, number = r.number, by = a.by, blocked = true })
                 end,
             },
@@ -189,7 +248,7 @@ M.tabs = {
                 key = "u",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.issue.set_blocked_by({ repo = r.repo, number = r.number, by = a.by, blocked = false })
                 end,
             },
@@ -198,7 +257,7 @@ M.tabs = {
                 key = "m",
                 rows = "many",
                 run = function(ctx)
-                    local a = ctx.args or {}
+                    local a = given(ctx.args)
                     return each(ctx, function(r)
                         return vett.forge.set_milestone({
                             repo = r.repo,
@@ -214,7 +273,7 @@ M.tabs = {
                 key = "L",
                 rows = "many",
                 run = function(ctx)
-                    local a = ctx.args or {}
+                    local a = given(ctx.args)
                     return each(ctx, function(r)
                         return vett.forge.edit_labels({
                             repo = r.repo,
@@ -226,12 +285,21 @@ M.tabs = {
                     end)
                 end,
             },
+            -- The export wizard: `export_graph` as an action (rows are ignored).
+            export = {
+                label = "Export the graph",
+                key = "x",
+                rows = "any",
+                run = function(ctx)
+                    return export(given(ctx.args))
+                end,
+            },
             task = {
                 label = "Start a task",
                 key = "l",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.task.create({
                         name = a.name or string.format("issue %d %s", r.number, r.title),
                         project = r.project or r.repo,
@@ -252,16 +320,7 @@ M.commands = {
     -- the path is inside a registered project.
     export_graph = {
         run = function(args)
-            local a = args or {}
-            local format = a.format or string.match(a.path or "", "%.(%w+)$") or "md"
-            if format == "markdown" then
-                format = "md"
-            end
-            if format ~= "md" and format ~= "mmd" and format ~= "dot" then
-                error("format is md, mmd or dot, not `" .. tostring(format) .. "`")
-            end
-            local g = vett.issue.graph({ state = a.state, milestone = a.milestone, labels = a.labels })
-            return vett.fs.write({ path = a.path, text = render(g, format), create = true })
+            return export(args or {})
         end,
     },
 }

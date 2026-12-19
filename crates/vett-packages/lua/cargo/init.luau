@@ -48,4 +48,8 @@ return vett.package({
             refresh_every = "5m",
         },
     },
+    views = {
+        ["cargo.tui"] = require("./tui"),
+        ["cargo.gui"] = require("./gui"),
+    },
 })

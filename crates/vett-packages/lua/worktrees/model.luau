@@ -149,16 +149,16 @@ M.tabs = {
             prune = {
                 label = "Prune idle",
                 key = "P",
-                rows = "none",
+                rows = "any",
                 run = function(ctx)
                     local a = ctx.args or {}
-                    return vett.worktree.prune({ only = a.only })
+                    return vett.worktree.prune({ only = a.only, delete_branch = a.delete_branch })
                 end,
             },
             prune_suggested = {
                 label = "Remove suggested",
                 key = "S",
-                rows = "none",
+                rows = "any",
                 run = function(ctx)
                     local a = ctx.args or {}
                     return vett.worktree.prune({

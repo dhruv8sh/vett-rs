@@ -29,6 +29,36 @@ local function checks_text(conflict: boolean, ci: string): string
     return table.concat(parts, " ")
 end
 
+-- Form values arrive as text: "" is "not given", numbers and lists come as text.
+local function given(a)
+    local out = {}
+    for k, v in a or {} do
+        if v ~= "" then
+            out[k] = v
+        end
+    end
+    if type(out.agents) == "string" then
+        out.agents = tonumber(out.agents)
+    end
+    return out
+end
+
+local function words(v): { string }?
+    if type(v) ~= "string" then
+        return v
+    end
+    local out = {}
+    for w in string.gmatch(v, "[^,%s]+") do
+        table.insert(out, w)
+    end
+    return out
+end
+
+-- A draft comment as one line: `path:line severity: body`.
+local function comment_line(c): string
+    return string.format("%s:%d %s: %s", c.path, c.line, c.severity, c.body)
+end
+
 local function each(ctx, f)
     local out = {}
     for _, r in ctx.rows do
@@ -99,8 +129,16 @@ local function runs(_ctx)
     local rows = {}
     for _, r in vett.review.list({ limit = 100 }) do
         local comments = 0
+        local lines, included = {}, {}
         if r.draft and r.draft.comments then
             comments = #r.draft.comments
+            for _, c in r.draft.comments do
+                local l = comment_line(c)
+                table.insert(lines, l)
+                if c.included ~= false then
+                    table.insert(included, l)
+                end
+            end
         end
         table.insert(rows, {
             id = r.id,
@@ -117,6 +155,9 @@ local function runs(_ctx)
             priority = r.priority or "normal",
             guide = if r.guide then r.guide.path else nil,
             verdict = if r.draft then r.draft.verdict else nil,
+            summary = if r.draft then r.draft.summary else nil,
+            draft_comments = tags(lines),
+            included = tags(included),
             comments = comments,
             cost = r.cost_usd,
             reason = r.reason,
@@ -192,7 +233,7 @@ M.tabs = {
                     local prs = each(ctx, function(r)
                         return { project = r.project, number = r.number }
                     end)
-                    return vett.review.start(start_args(prs, ctx.args or {}))
+                    return vett.review.start(start_args(prs, given(ctx.args)))
                 end,
             },
             milestone = {
@@ -206,7 +247,7 @@ M.tabs = {
                             repo = r.repo,
                             number = r.number,
                             kind = "pr",
-                            milestone = a.milestone,
+                            milestone = if a.milestone == "" then nil else a.milestone,
                         })
                     end)
                 end,
@@ -222,8 +263,8 @@ M.tabs = {
                             repo = r.repo,
                             number = r.number,
                             kind = "pr",
-                            add = a.add,
-                            remove = a.remove,
+                            add = words(a.add),
+                            remove = words(a.remove),
                         })
                     end)
                 end,
@@ -257,6 +298,9 @@ M.tabs = {
             { key = "guide", kind = "text" },
             { key = "verdict", kind = "text" },
             { key = "comments", kind = "number" },
+            { key = "summary", kind = "text", text = true, sortable = false },
+            { key = "draft_comments", kind = "tags" },
+            { key = "included", kind = "tags" },
             { key = "cost", kind = "number" },
             { key = "reason", kind = "text", text = true },
             { key = "note", kind = "text", sortable = false },
@@ -313,13 +357,54 @@ M.tabs = {
                     end)
                 end,
             },
+            -- The draft editor's save: verdict, summary and which comments are included
+            -- (`include`: the comment lines, as in `draft_comments`).
+            edit_draft = {
+                label = "Save draft",
+                key = "w",
+                rows = "one",
+                run = function(ctx)
+                    local a, r = given(ctx.args), ctx.rows[1]
+                    local run = vett.review.get({ key = r.id })
+                    local d = run.draft or { verdict = "approve", summary = "", comments = {} }
+                    local keep = nil
+                    if a.include ~= nil then
+                        keep = {}
+                        for _, l in words(a.include) or {} do
+                            keep[l] = true
+                        end
+                    end
+                    local comments = {}
+                    for _, c in d.comments or {} do
+                        local included = c.included ~= false
+                        if keep then
+                            included = keep[comment_line(c)] == true
+                        end
+                        table.insert(comments, {
+                            path = c.path,
+                            line = c.line,
+                            side = c.side,
+                            body = c.body,
+                            severity = c.severity,
+                            included = included,
+                        })
+                    end
+                    return vett.review.edit_draft({
+                        key = r.id,
+                        verdict = a.verdict or d.verdict,
+                        summary = if (ctx.args or {}).summary ~= nil then ctx.args.summary else d.summary,
+                        -- An empty Luau table would cross as a map; omitted means none.
+                        comments = if #comments > 0 then comments else nil,
+                    })
+                end,
+            },
             retry = {
                 label = "Retry",
                 key = "R",
                 rows = "many",
                 confirm = "always",
                 run = function(ctx)
-                    local a = ctx.args or {}
+                    local a = given(ctx.args)
                     local prs = each(ctx, function(r)
                         return { project = r.project, number = r.number }
                     end)

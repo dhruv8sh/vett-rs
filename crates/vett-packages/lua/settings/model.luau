@@ -18,6 +18,31 @@ local function show(v: any): string
     return tostring(v)
 end
 
+-- A value typed into a form (text) as the setting's kind takes it: `true`/`false` (or
+-- on/off) for a bool, a number for an int, a list for files and names.
+local function coerce(kind: string?, v: any): any
+    if type(v) ~= "string" then
+        return v
+    end
+    if kind == "bool" then
+        local l = string.lower(v)
+        if l == "true" or l == "on" or l == "yes" then
+            return true
+        elseif l == "false" or l == "off" or l == "no" then
+            return false
+        end
+    elseif kind == "int" then
+        return tonumber(v) or v
+    elseif kind == "files" or kind == "names" then
+        local out = {}
+        for w in string.gmatch(v, "[^,%s]+") do
+            table.insert(out, (string.gsub(w, "^@", "")))
+        end
+        return out
+    end
+    return v
+end
+
 local function tags(list: { string }?): { string }?
     if list == nil or #list == 0 then
         return nil
@@ -99,7 +124,7 @@ M.tabs = {
                 rows = "one",
                 run = function(ctx)
                     local a, r = ctx.args or {}, ctx.rows[1]
-                    return vett.setting.set({ key = r.key, value = a.value, project = r.project })
+                    return vett.setting.set({ key = r.key, value = coerce(r.kind, a.value), project = r.project })
                 end,
             },
             reset = {

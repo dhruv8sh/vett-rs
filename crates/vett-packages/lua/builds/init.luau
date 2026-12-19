@@ -9,5 +9,9 @@ return vett.package({
     description = "The build queue and recent builds",
     caps = { "store_read", "build", "fs_write" },
     tabs = model.tabs,
+    views = {
+        ["builds.tui"] = require("./tui"),
+        ["builds.gui"] = require("./gui"),
+    },
     commands = model.commands,
 })

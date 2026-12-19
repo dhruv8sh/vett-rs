@@ -88,6 +88,47 @@ local function source(_ctx)
     return rows
 end
 
+-- Form values arrive as text: "" means not given, lists are space or comma separated
+-- words, numbers are digits, and a label edit is `+a -b` (a bare word adds).
+local function given(a)
+    local out = {}
+    for k, v in a or {} do
+        if v ~= "" then
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function words(v): { string }?
+    if type(v) ~= "string" then
+        return v
+    end
+    local out = {}
+    for w in string.gmatch(v, "[^,%s]+") do
+        table.insert(out, w)
+    end
+    return out
+end
+
+local function label_args(a): ({ string }?, { string }?)
+    local add, remove = words(a.add), words(a.remove)
+    if type(a.edit) == "string" then
+        add, remove = add or {}, remove or {}
+        for _, w in words(a.edit) or {} do
+            local c = string.sub(w, 1, 1)
+            if c == "-" then
+                table.insert(remove, string.sub(w, 2))
+            elseif c == "+" then
+                table.insert(add, string.sub(w, 2))
+            else
+                table.insert(add, w)
+            end
+        end
+    end
+    return add, remove
+end
+
 local function each(ctx, f)
     local out = {}
     for _, r in ctx.rows do
@@ -157,7 +198,10 @@ M.tabs = {
                 rows = "many",
                 confirm = "always",
                 run = function(ctx)
-                    local a = ctx.args or {}
+                    local a = given(ctx.args)
+                    if type(a.agents) == "string" then
+                        a.agents = tonumber(a.agents)
+                    end
                     local prs = each(ctx, function(r)
                         return { project = r.project or r.repo, number = r.number }
                     end)
@@ -177,7 +221,7 @@ M.tabs = {
                 key = "M",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.pr.merge({
                         repo = r.repo,
                         number = r.number,
@@ -220,14 +264,15 @@ M.tabs = {
                 key = "L",
                 rows = "many",
                 run = function(ctx)
-                    local a = ctx.args or {}
+                    local a = given(ctx.args)
+                    local add, remove = label_args(a)
                     return each(ctx, function(r)
                         return vett.forge.edit_labels({
                             repo = r.repo,
                             number = r.number,
                             kind = "pr",
-                            add = a.add,
-                            remove = a.remove,
+                            add = add,
+                            remove = remove,
                         })
                     end)
                 end,
@@ -237,7 +282,7 @@ M.tabs = {
                 key = "l",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.task.create({
                         name = a.name or string.format("pr %d %s", r.number, r.title),
                         project = r.project or r.repo,
@@ -252,12 +297,12 @@ M.tabs = {
                 key = "I",
                 rows = "one",
                 run = function(ctx)
-                    local a, r = ctx.args or {}, ctx.rows[1]
+                    local a, r = given(ctx.args), ctx.rows[1]
                     return vett.issue.create({
                         project = r.project or r.repo,
                         title = a.title,
                         body = a.body,
-                        labels = a.labels,
+                        labels = words(a.labels),
                         milestone = a.milestone,
                     })
                 end,

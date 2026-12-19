@@ -1,5 +1,5 @@
 --!strict
--- Issue graph: the model is in `model.luau`.
+-- Issue graph: the model is in `model.luau`, the views in `tui.luau` and `gui.luau`.
 
 local model = require("./model")
 
@@ -10,4 +10,8 @@ return vett.package({
     caps = { "forge_read", "forge_write", "store_read", "store_write", "fs_write" },
     tabs = model.tabs,
     commands = model.commands,
+    views = {
+        ["graph.tui"] = require("./tui"),
+        ["graph.gui"] = require("./gui"),
+    },
 })

@@ -9,5 +9,9 @@ return vett.package({
     description = "Registered projects with their work in flight",
     caps = { "store_read", "store_write", "forge_read" },
     tabs = model.tabs,
+    views = {
+        ["dashboard.tui"] = require("./tui"),
+        ["dashboard.gui"] = require("./gui"),
+    },
     commands = model.commands,
 })

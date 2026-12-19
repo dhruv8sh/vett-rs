@@ -606,6 +606,43 @@ fn cases(w: &World) -> Vec<Case> {
             &["forge.edit_labels"],
         ),
         case("prs", "task", &[pr1], json!({}), &["task.create"]),
+        // Form-shaped arguments: text for lists, `+a -b` label edits, "" for absent.
+        case(
+            "prs",
+            "labels",
+            &[pr1],
+            json!({"edit": "+bug -wip"}),
+            &["forge.edit_labels"],
+        ),
+        case(
+            "prs",
+            "review",
+            &[pr1],
+            json!({"effort": "high", "model": "", "agents": "2", "force_over_cap": false}),
+            &["review.start"],
+        ),
+        case(
+            "prs",
+            "issue",
+            &[pr1],
+            json!({"title": "Flaky", "body": "", "labels": "bug p1"}),
+            &["issue.create"],
+        ),
+        case(
+            "builds",
+            "fetch",
+            &[&failed_build],
+            json!({"destination": w.root, "paths": "target/app target/lib"}),
+            &["build.fetch"],
+        ),
+        case("builds", "cancel", &[&running_build], json!({"reason": ""}), &["build.cancel"]),
+        case(
+            "dashboard",
+            "task",
+            &[&project],
+            json!({"name": "x", "base": "", "issue": "#4", "priority": "high"}),
+            &["task.create"],
+        ),
         case(
             "prs",
             "issue",
@@ -633,6 +670,20 @@ fn cases(w: &World) -> Vec<Case> {
             &["o/demo#5"],
             json!({"remove": ["wip"]}),
             &["forge.edit_labels"],
+        ),
+        case(
+            "review_runs",
+            "edit_draft",
+            &[&drafted],
+            json!({"verdict": "request_changes", "summary": "needs work", "include": []}),
+            &["review.edit_draft"],
+        ),
+        case(
+            "reviews",
+            "start",
+            &["o/demo#5"],
+            json!({"effort": "", "agents": "2", "force_over_cap": false}),
+            &["review.start"],
         ),
         case(
             "review_runs",
@@ -693,6 +744,13 @@ fn cases(w: &World) -> Vec<Case> {
             &["task.set_status"],
         ),
         case("tasks", "delete", &[&fix], json!({}), &["task.delete"]),
+        case(
+            "tasks",
+            "create",
+            &[],
+            json!({"name": "new thing", "project": w.name, "base": "", "issue": "#7"}),
+            &["task.create"],
+        ),
         case("tasks", "abandon", &[&fix], json!({}), &["task.abandon"]),
         case(
             "tasks",
@@ -712,7 +770,7 @@ fn cases(w: &World) -> Vec<Case> {
             "milestones",
             "new",
             &[],
-            json!({"repo": REPO, "title": "v3.0"}),
+            json!({"repo": REPO, "title": "v3.0", "due_on": "2027-01-31", "description": ""}),
             &["milestone.create"],
         ),
         case(
@@ -775,7 +833,7 @@ fn cases(w: &World) -> Vec<Case> {
             "milestone_items",
             "blocker",
             &["o/demo#10"],
-            json!({"by": 11, "blocked": false}),
+            json!({"by": "#11", "blocked": false}),
             &["issue.set_blocked_by"],
         ),
         case(
@@ -843,6 +901,20 @@ fn cases(w: &World) -> Vec<Case> {
             &["forge.edit_labels"],
         ),
         case("graph", "task", &["o/demo#20"], json!({}), &["task.create"]),
+        case(
+            "graph",
+            "export",
+            &["o/demo#20"],
+            json!({"path": "issues.mmd", "format": "mmd", "milestone": ""}),
+            &["fs.write"],
+        ),
+        case(
+            "graph",
+            "labels",
+            &["o/demo#20"],
+            json!({"edit": "+bug -wip"}),
+            &["forge.edit_labels"],
+        ),
         case(
             "boards",
             "status",
@@ -1105,7 +1177,8 @@ async fn every_command_dry_runs() {
 /// a stub: a typo fails here, not only when that line runs.
 #[test]
 fn packages_call_only_registered_primitives() {
-    const HOST: &[&str] = &["package", "fn", "hook", "log", "err", "dry_run"];
+    // `view.*` are the frontends' view primitives (vett-view checks those).
+    const HOST: &[&str] = &["package", "fn", "hook", "log", "err", "dry_run", "view"];
     let reg = vett_daemon::prims::registry().unwrap();
     let stubs = vett_engine::stubs::luau_declarations(&reg);
     let lua = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vett-packages/lua");
