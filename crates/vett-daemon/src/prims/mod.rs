@@ -71,7 +71,9 @@ pub fn registry() -> Result<Registry, RegistryError> {
 
 /// The daemon's state, as installed in the engine's services.
 pub(crate) fn state(cx: &Cx) -> Result<AppState, PrimError> {
-    cx.service::<AppState>().map(|s| (*s).clone())
+    cx.service::<crate::state::WeakState>()?
+        .upgrade()
+        .ok_or_else(|| PrimError::new(ErrKind::Unavailable, "the daemon is stopping"))
 }
 
 /// A preview for a mutating call without its own dry-run: what would run, and with what.

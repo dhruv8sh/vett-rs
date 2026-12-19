@@ -100,6 +100,26 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
         "events::stream",
         Coverage::No("events reach scripts as hooks (vett.hook.on)"),
     ),
+    (
+        "scripts::list",
+        Coverage::No("scripts see packages through their own manifests; the list is for people"),
+    ),
+    (
+        "scripts::reload",
+        Coverage::No("a script must not reload the host it runs in"),
+    ),
+    (
+        "scripts::run",
+        Coverage::No("scripts call other packages' functions with `vett.fn.call`"),
+    ),
+    (
+        "scripts::stubs",
+        Coverage::No("declarations are for editors, not for running scripts"),
+    ),
+    (
+        "scripts::journal",
+        Coverage::No("the journal audits scripts; scripts must not read or depend on it"),
+    ),
 ];
 
 // ---- projects -------------------------------------------------------------------------

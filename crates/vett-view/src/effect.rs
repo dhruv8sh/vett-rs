@@ -1,0 +1,301 @@
+//! What a key handler asks for. Handlers return a table of effects; it is parsed strictly
+//! so a typo is an error with a suggestion, not a silent no-op.
+
+use serde_json::{Map, Value as Json};
+use vett_engine::suggest::{hint, suggest};
+use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
+
+/// The effect keys a handler may return.
+pub const EFFECT_KEYS: &[&str] = &[
+    "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy", "open_url",
+];
+
+/// One thing for the frontend to do. `state` is applied by the [`TabView`](crate::TabView)
+/// itself and never surfaces here; `query` is applied too and also surfaces, so the
+/// frontend can update its query input.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Effect {
+    /// Run a model action on the daemon.
+    Action {
+        action: String,
+        /// The rows: given by the handler, else the selection, else the focused row.
+        rows: Vec<RowId>,
+        /// `null` when absent.
+        args: Json,
+        dry_run: bool,
+    },
+    /// The instance's query changed to this text.
+    Query(String),
+    /// Open (or switch to) another tab.
+    OpenTab(String),
+    /// Show a transient message.
+    Notify(String),
+    /// Put text on the clipboard.
+    Copy(String),
+    /// Open a URL in the system browser.
+    OpenUrl(String),
+    /// Focus the query input (the built-in `/`; handlers cannot return it).
+    FocusQuery,
+}
+
+impl Effect {
+    /// The daemon request for an [`Effect::Action`] on `tab`; `None` for other effects.
+    pub fn to_request(&self, id: RequestId, tab: &TabId) -> Option<ActionRequest> {
+        match self {
+            Effect::Action {
+                action,
+                rows,
+                args,
+                dry_run,
+            } => Some(ActionRequest {
+                id,
+                tab: tab.clone(),
+                action: action.clone(),
+                rows: rows.clone(),
+                args: args.clone(),
+                dry_run: *dry_run,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed handler output.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Parsed {
+    pub state: Option<Json>,
+    pub effects: Vec<Effect>,
+}
+
+fn text(m: &Map<String, Json>, k: &str) -> Result<Option<String>, String> {
+    match m.get(k) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(format!("`{k}` must be a string, got {}", kind(other))),
+    }
+}
+
+fn kind(v: &Json) -> &'static str {
+    match v {
+        Json::Null => "nil",
+        Json::Bool(_) => "a boolean",
+        Json::Number(_) => "a number",
+        Json::String(_) => "a string",
+        Json::Array(_) => "a list",
+        Json::Object(_) => "a table",
+    }
+}
+
+/// Parses a handler's return value. `default_rows` is used when an action names no rows.
+pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Result<Parsed, String> {
+    let m = match v {
+        Json::Null => return Ok(Parsed::default()),
+        // An empty Luau table crosses as an empty list.
+        Json::Array(a) if a.is_empty() => return Ok(Parsed::default()),
+        Json::Object(m) => m,
+        other => {
+            return Err(format!(
+                "a key handler must return a table of effects (or nil), got {}",
+                kind(other)
+            ));
+        }
+    };
+    for k in m.keys() {
+        if !EFFECT_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "unknown effect `{k}`{}; effects are {}",
+                hint(suggest(k, EFFECT_KEYS.iter().copied())),
+                EFFECT_KEYS.join(", ")
+            ));
+        }
+    }
+    let mut out = Parsed {
+        state: m.get("state").filter(|s| !s.is_null()).cloned(),
+        effects: Vec::new(),
+    };
+    if let Some(s) = &out.state
+        && !matches!(s, Json::Object(_) | Json::Array(_))
+    {
+        return Err(format!("`state` must be a table, got {}", kind(s)));
+    }
+    let action = text(m, "action")?;
+    if action.is_none() {
+        for k in ["args", "rows", "dry_run"] {
+            if m.get(k).is_some_and(|v| !v.is_null()) {
+                return Err(format!("`{k}` is only allowed together with `action`"));
+            }
+        }
+    }
+    if let Some(action) = action {
+        let rows = match m.get("rows") {
+            None | Some(Json::Null) => default_rows(),
+            Some(Json::Array(a)) => a
+                .iter()
+                .map(|r| match r {
+                    Json::String(s) => Ok(RowId(s.clone())),
+                    other => Err(format!(
+                        "`rows` must list row ids (strings), got {}",
+                        kind(other)
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(other) => {
+                return Err(format!(
+                    "`rows` must be a list of row ids, got {}",
+                    kind(other)
+                ));
+            }
+        };
+        let dry_run = match m.get("dry_run") {
+            None | Some(Json::Null) => false,
+            Some(Json::Bool(b)) => *b,
+            Some(other) => return Err(format!("`dry_run` must be a boolean, got {}", kind(other))),
+        };
+        out.effects.push(Effect::Action {
+            action,
+            rows,
+            args: m.get("args").cloned().unwrap_or(Json::Null),
+            dry_run,
+        });
+    }
+    if let Some(q) = text(m, "query")? {
+        out.effects.push(Effect::Query(q));
+    }
+    if let Some(t) = text(m, "open_tab")? {
+        out.effects.push(Effect::OpenTab(t));
+    }
+    if let Some(t) = text(m, "notify")? {
+        out.effects.push(Effect::Notify(t));
+    }
+    if let Some(t) = text(m, "copy")? {
+        out.effects.push(Effect::Copy(t));
+    }
+    if let Some(t) = text(m, "open_url")? {
+        out.effects.push(Effect::OpenUrl(t));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "reads better with json! literals"
+    )]
+    fn p(v: Json) -> Result<Parsed, String> {
+        parse(&v, || vec![RowId::from("focused")])
+    }
+
+    #[test]
+    fn nil_and_empty_mean_nothing() {
+        assert_eq!(p(json!(null)).unwrap(), Parsed::default());
+        assert_eq!(p(json!([])).unwrap(), Parsed::default());
+        assert_eq!(p(json!({})).unwrap(), Parsed::default());
+    }
+
+    #[test]
+    fn every_effect_parses() {
+        let out = p(json!({
+            "state": { "n": 1 }, "action": "merge", "args": { "squash": true },
+            "rows": ["a", "b"], "dry_run": true, "query": "is:open", "open_tab": "prs",
+            "notify": "hi", "copy": "c", "open_url": "https://x"
+        }))
+        .unwrap();
+        assert_eq!(out.state, Some(json!({ "n": 1 })));
+        assert_eq!(
+            out.effects,
+            vec![
+                Effect::Action {
+                    action: "merge".into(),
+                    rows: vec!["a".into(), "b".into()],
+                    args: json!({ "squash": true }),
+                    dry_run: true
+                },
+                Effect::Query("is:open".into()),
+                Effect::OpenTab("prs".into()),
+                Effect::Notify("hi".into()),
+                Effect::Copy("c".into()),
+                Effect::OpenUrl("https://x".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn action_rows_default() {
+        let out = p(json!({ "action": "delete" })).unwrap();
+        assert_eq!(
+            out.effects,
+            vec![Effect::Action {
+                action: "delete".into(),
+                rows: vec!["focused".into()],
+                args: Json::Null,
+                dry_run: false
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_effects_suggest() {
+        let e = p(json!({ "acton": "x" })).unwrap_err();
+        assert!(
+            e.contains("unknown effect `acton` (did you mean `action`?)"),
+            "{e}"
+        );
+        let e = p(json!({ "zzzzzzzz": 1 })).unwrap_err();
+        assert!(e.contains("unknown effect `zzzzzzzz`;"), "{e}");
+    }
+
+    #[test]
+    fn bad_shapes_are_errors() {
+        assert!(p(json!("x")).unwrap_err().contains("table of effects"));
+        assert!(
+            p(json!({ "notify": 3 }))
+                .unwrap_err()
+                .contains("`notify` must be a string")
+        );
+        assert!(
+            p(json!({ "rows": ["a"] }))
+                .unwrap_err()
+                .contains("only allowed together")
+        );
+        assert!(
+            p(json!({ "action": "a", "rows": [1] }))
+                .unwrap_err()
+                .contains("row ids")
+        );
+        assert!(
+            p(json!({ "action": "a", "dry_run": "y" }))
+                .unwrap_err()
+                .contains("boolean")
+        );
+        assert!(
+            p(json!({ "state": 1 }))
+                .unwrap_err()
+                .contains("`state` must be a table")
+        );
+    }
+
+    #[test]
+    fn requests_carry_the_action() {
+        let e = Effect::Action {
+            action: "a".into(),
+            rows: vec!["r".into()],
+            args: json!(1),
+            dry_run: true,
+        };
+        let r = e.to_request(RequestId(7), &TabId::from("t")).unwrap();
+        assert_eq!(
+            (r.id, r.action.as_str(), r.dry_run),
+            (RequestId(7), "a", true)
+        );
+        assert!(
+            Effect::Notify("x".into())
+                .to_request(RequestId(1), &TabId::from("t"))
+                .is_none()
+        );
+    }
+}

@@ -1,0 +1,61 @@
+//! vett's first-party Luau packages, from this crate's `lua/` directory, compiled into
+//! the binary. Each directory under `lua/` is one package (`lua/<name>/init.luau`).
+//!
+//! First-party packages use exactly the API user packages do; they are only loaded first
+//! and may be overridden (`overrides = { "tab:prs" }`).
+
+use include_dir::{Dir, include_dir};
+use vett_lua::EmbeddedFiles;
+
+static LUA: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/lua");
+
+/// Every first-party package.
+///
+/// # Panics
+/// If a file under `lua/` is not UTF-8 or has a path that is not a module path; the
+/// `every_file_embeds` test keeps that from shipping.
+pub fn first_party() -> Vec<EmbeddedFiles> {
+    LUA.dirs()
+        .map(|pkg| {
+            let name = pkg.path().to_string_lossy().into_owned();
+            let mut files = EmbeddedFiles::new(name.clone());
+            let mut stack = vec![pkg];
+            while let Some(d) = stack.pop() {
+                stack.extend(d.dirs());
+                for f in d.files() {
+                    let rel = f
+                        .path()
+                        .strip_prefix(pkg.path())
+                        .expect("inside its package");
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    let src = f
+                        .contents_utf8()
+                        .unwrap_or_else(|| panic!("lua/{name}/{rel} is not UTF-8"));
+                    files = files
+                        .with(&rel, src)
+                        .unwrap_or_else(|e| panic!("lua/{name}/{rel}: {e}"));
+                }
+            }
+            files
+        })
+        .collect()
+}
+
+/// Names of the first-party packages, sorted.
+pub fn names() -> Vec<String> {
+    let mut v: Vec<String> = LUA
+        .dirs()
+        .map(|d| d.path().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_file_embeds() {
+        let pkgs = super::first_party();
+        assert_eq!(pkgs.len(), super::names().len());
+    }
+}

@@ -39,6 +39,7 @@ struct Started {
     _lock: InstanceLock,
     listener: UnixListener,
     socket: SocketFile,
+    _models_socket: SocketFile,
     state: AppState,
 }
 
@@ -55,6 +56,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         _lock,
         listener,
         socket,
+        _models_socket,
         state,
     } = started;
     tracing::info!(socket = %socket.0.display(), pid = std::process::id(), "vett daemon listening");
@@ -73,6 +75,9 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         tracing::info!("vett daemon shutting down");
         // Requests keep being served meanwhile, so clients can follow running builds and reviews.
         shutdown_state.stop_work().await;
+        if let Some(s) = shutdown_state.scripting.get() {
+            s.stop().await;
+        }
     };
 
     let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
@@ -89,6 +94,21 @@ pub fn preflight(paths: &Paths) -> Result<(), ErrorBody> {
     Config::load(&paths.config_file())
         .map_err(|e| startup_error_body(&ConfigError(format!("{e:#}")).into()))?;
     vett_store_sqlite::check_schema(&paths.db_file()).map_err(crate::error::port_body)
+}
+
+/// Loads the Luau packages and serves the tab-model socket.
+async fn start_scripting(state: &AppState, paths: &Paths) -> anyhow::Result<SocketFile> {
+    let path = paths.models_socket();
+    let listener = crate::models_server::bind(&path)
+        .with_context(|| format!("cannot bind {}", path.display()))?;
+    let socket = SocketFile(path);
+    let scripting = crate::scripting::Scripting::start(state).await;
+    tokio::spawn(crate::models_server::serve(
+        listener,
+        scripting,
+        state.shutdown.subscribe(),
+    ));
+    Ok(socket)
 }
 
 /// Everything that can fail before the daemon serves: the lock first, then config and
@@ -187,6 +207,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     state.start_worktree_gc();
     state.enable_self_restart();
     state.start_updates();
+    let models_socket = start_scripting(&state, paths).await?;
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }
@@ -194,6 +215,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
         _lock: lock,
         listener,
         socket,
+        _models_socket: models_socket,
         state,
     })
 }

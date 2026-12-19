@@ -90,6 +90,21 @@ impl Paths {
         self.runtime_dir.join("vett.sock")
     }
 
+    /// The tab-model protocol socket (`vett-protocol`, newline-delimited JSON).
+    pub fn models_socket(&self) -> PathBuf {
+        self.runtime_dir.join("vett-models.sock")
+    }
+
+    /// Which project packages the person trusts (`vett trust`).
+    pub fn trust_file(&self) -> PathBuf {
+        self.data_dir.join("trust.json")
+    }
+
+    /// The person's own Luau packages: `<config>/lua/<package>/init.luau`.
+    pub fn lua_dir(&self) -> PathBuf {
+        self.config_dir.join("lua")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.runtime_dir.join("vett.pid")
     }
@@ -119,15 +134,17 @@ impl Paths {
         self.data_dir.join("worktrees")
     }
 
+    /// Every socket path fits the platform's limit (checked on the longest name).
     pub fn check_socket_len(&self) -> Result<(), PathsError> {
-        let path = self.socket();
-        let len = path.as_os_str().len();
-        if len > MAX_SOCKET_PATH {
-            return Err(PathsError::SocketTooLong {
-                path,
-                len,
-                max: MAX_SOCKET_PATH,
-            });
+        for path in [self.socket(), self.models_socket()] {
+            let len = path.as_os_str().len();
+            if len > MAX_SOCKET_PATH {
+                return Err(PathsError::SocketTooLong {
+                    path,
+                    len,
+                    max: MAX_SOCKET_PATH,
+                });
+            }
         }
         Ok(())
     }

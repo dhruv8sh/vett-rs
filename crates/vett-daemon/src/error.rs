@@ -24,6 +24,24 @@ impl ApiError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self(ErrorBody::internal(message))
     }
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self(ErrorBody::new(ErrorCode::Unavailable, message))
+    }
+    /// A primitive's or script's error, as the REST error it corresponds to.
+    pub fn from_prim(e: &vett_engine::PrimError) -> Self {
+        use vett_engine::ErrKind;
+        let code = match e.kind {
+            ErrKind::InvalidArgs => ErrorCode::Invalid,
+            ErrKind::NotFound => ErrorCode::NotFound,
+            ErrKind::Denied | ErrKind::NeedsConfirmation => ErrorCode::Refused,
+            ErrKind::Conflict => ErrorCode::Conflict,
+            ErrKind::Unavailable | ErrKind::Timeout | ErrKind::Budget | ErrKind::External => {
+                ErrorCode::Unavailable
+            }
+            _ => ErrorCode::Internal,
+        };
+        Self(ErrorBody::new(code, e.message.to_string()))
+    }
 }
 
 pub fn port_code(kind: PortErrorKind) -> ErrorCode {

@@ -17,6 +17,7 @@ members = [
   "crates/vett-launch",
   "crates/vett-lua",
   "crates/vett-model",
+  "crates/vett-packages",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -25,6 +26,7 @@ members = [
   "crates/vett-query",
   "crates/vett-testkit",
   "crates/vett-tui",
+  "crates/vett-view",
   "crates/vett-gui",
 ]
 # vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
@@ -44,6 +46,7 @@ default-members = [
   "crates/vett-launch",
   "crates/vett-lua",
   "crates/vett-model",
+  "crates/vett-packages",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -52,6 +55,7 @@ default-members = [
   "crates/vett-query",
   "crates/vett-testkit",
   "crates/vett-tui",
+  "crates/vett-view",
 ]
 
 [workspace.package]
@@ -81,12 +85,14 @@ vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
 vett-model = { version = "0.4.1", path = "crates/vett-model" }
+vett-packages = { version = "0.4.1", path = "crates/vett-packages" }
 vett-query = { version = "0.4.1", path = "crates/vett-query" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
 vett-system = { version = "0.4.1", path = "crates/adapters/vett-system" }
 vett-testkit = { path = "crates/vett-testkit" }
 vett-tui = { version = "0.4.1", path = "crates/vett-tui" }
 vett-vcs-git = { version = "0.4.1", path = "crates/adapters/vett-vcs-git" }
+vett-view = { version = "0.4.1", path = "crates/vett-view" }
 
 anyhow = "1"
 include_dir = "0.7"
