@@ -92,14 +92,15 @@ impl ViewHost {
         &self.surface
     }
 
-    /// The export that renders `tab` on this surface, if a package provides one. Tried in
-    /// order: `"<tab>.<surface>"`, then `"<tab>-<surface>"` (manifest export names may not
-    /// contain dots yet; see the crate docs).
+    /// The export `"<tab>.<surface>"` that renders `tab` on this surface, if a package
+    /// provides one.
     pub fn view_name(&self, tab: &str) -> Option<String> {
-        let exports = self.host.exports(ExportKind::View);
-        export_names(tab, &self.surface)
-            .into_iter()
-            .find(|n| exports.iter().any(|e| &e.name == n))
+        let name = format!("{tab}.{}", self.surface);
+        self.host
+            .exports(ExportKind::View)
+            .iter()
+            .any(|e| e.name == name)
+            .then_some(name)
     }
 
     /// Opens a new instance of `info`'s tab, running the view's `init`. Uses the surface's
@@ -126,19 +127,13 @@ impl ViewHost {
     }
 }
 
-fn export_names(tab: &str, surface: &Surface) -> [String; 2] {
-    [format!("{tab}.{surface}"), format!("{tab}-{surface}")]
-}
-
 /// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help`).
-/// Keys containing `.` cannot be addressed by the host's dotted export paths and are left
-/// out.
 fn view_keys(v: &Json) -> BTreeMap<String, Option<String>> {
     let Some(Json::Object(keys)) = v.get("keys") else {
         return BTreeMap::new();
     };
     keys.iter()
-        .filter(|(k, _)| !k.contains('.') && !k.is_empty())
+        .filter(|(k, _)| !k.is_empty())
         .map(|(k, e)| {
             let help = e.get("help").and_then(Json::as_str).map(str::to_owned);
             (k.clone(), help)
@@ -152,19 +147,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn keys_keep_help_and_skip_dotted() {
+    fn keys_keep_help() {
         let k = view_keys(&json!({ "keys": { "d": { "help": "delete" }, "x": [], ".": {} } }));
-        assert_eq!(k.len(), 2);
+        assert_eq!(k.len(), 3);
         assert_eq!(k["d"].as_deref(), Some("delete"));
         assert_eq!(k["x"], None);
         assert!(view_keys(&json!({})).is_empty());
-    }
-
-    #[test]
-    fn export_names_try_dot_then_dash() {
-        assert_eq!(
-            export_names("items", &Surface::Tui),
-            ["items.tui", "items-tui"]
-        );
     }
 }

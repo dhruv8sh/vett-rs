@@ -828,11 +828,11 @@ fn unused_overrides(manifest: &Manifest, provided: &[Symbol], used: &[&Symbol]) 
 }
 
 /// Walks `kind.name.path...` in a manifest table with raw gets (no metamethods run).
-fn lookup(manifest: &Table, kind: ExportKind, name: &str, path: &str) -> mlua::Result<Value> {
+fn lookup(manifest: &Table, kind: ExportKind, name: &str, path: &[String]) -> mlua::Result<Value> {
     let mut v: Value = manifest.raw_get::<Table>(kind.key())?.raw_get(name)?;
-    for seg in path.split('.').filter(|s| !s.is_empty()) {
+    for seg in path {
         v = match v {
-            Value::Table(t) => t.raw_get(seg)?,
+            Value::Table(t) => t.raw_get(seg.as_str())?,
             _ => Value::Nil,
         };
     }
@@ -978,7 +978,7 @@ impl Host {
         let vm = self.inner.export_owner(kind, name)?;
         let v = vm
             .manifest_table()
-            .and_then(|m| lookup(&m, kind, name, ""))
+            .and_then(|m| lookup(&m, kind, name, &[]))
             .map_err(|e| crate::vm::to_prim(&e))?;
         vm.lua
             .from_value_with::<serde_json::Value>(
@@ -998,21 +998,41 @@ impl Host {
         args: serde_json::Value,
         opts: CallOpts,
     ) -> Result<serde_json::Value, PrimError> {
+        let segs: Vec<String> = path
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.call_export_at(kind, name, &segs, vec![args], opts)
+            .await
+    }
+
+    /// Like [`Host::call_export`], with the path as segments (so a segment may hold a dot,
+    /// like the key `"."`) and several arguments.
+    pub async fn call_export_at(
+        &self,
+        kind: ExportKind,
+        name: &str,
+        path: &[String],
+        args: Vec<serde_json::Value>,
+        opts: CallOpts,
+    ) -> Result<serde_json::Value, PrimError> {
         let vm = self.inner.export_owner(kind, name)?;
         let frame = self.inner.frame(opts);
-        let (name_s, path_s) = (name.to_owned(), path.to_owned());
+        let (name_s, path_v) = (name.to_owned(), path.to_vec());
         let owner = vm.clone();
-        vm.call(
+        vm.call_many(
             frame,
             move |_| {
                 let m = owner.manifest_table()?;
-                match lookup(&m, kind, &name_s, &path_s)? {
+                match lookup(&m, kind, &name_s, &path_v)? {
                     Value::Function(f) => Ok(f),
                     other => Err(vett_engine::lua::into_lua_err(PrimError::not_found(
                         format!(
-                            "`{}.{name_s}{}{path_s}` is {}, not a function",
+                            "`{}.{name_s}{}{}` is {}, not a function",
                             kind.key(),
-                            if path_s.is_empty() { "" } else { "." },
+                            if path_v.is_empty() { "" } else { "." },
+                            path_v.join("."),
                             other.type_name()
                         ),
                     ))),

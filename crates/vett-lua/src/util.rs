@@ -8,6 +8,14 @@ pub(crate) fn is_ident_dash(s: &str) -> bool {
         && c.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
+/// A view name: `<tab>` or `<tab>.<surface>`, each part like [`is_ident_dash`].
+pub(crate) fn is_view_name(s: &str) -> bool {
+    match s.split_once('.') {
+        Some((tab, surface)) => is_ident_dash(tab) && is_ident_dash(surface),
+        None => is_ident_dash(s),
+    }
+}
+
 /// `[a-z_][a-z0-9_]*`, at most 64 bytes: function names (one segment).
 pub(crate) fn is_ident(s: &str) -> bool {
     let mut c = s.chars();

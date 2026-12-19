@@ -44,7 +44,7 @@ fn text(t: &Toy) -> &str {
 async fn renders_the_toy_tree() {
     let d = tempfile::tempdir().unwrap();
     let v = open(d.path(), LIST_VIEW, &["a", "b", "c"]).await;
-    assert_eq!(v.view_name(), Some("items-tui"));
+    assert_eq!(v.view_name(), Some("items.tui"));
     assert_eq!(ids(&v.render().await.unwrap()), ["a", "b", "c"]);
 }
 
@@ -68,7 +68,7 @@ async fn invalid_trees_name_the_view_and_path() {
     let e = v.render().await.unwrap_err();
     match &e {
         ViewError::Tree { view, path, .. } => {
-            assert_eq!(view, "items-tui");
+            assert_eq!(view, "items.tui");
             assert_eq!(path, "children[1]");
         }
         other => panic!("{other:?}"),
@@ -182,7 +182,7 @@ async fn unknown_effects_suggest_the_right_one() {
     let e = v.key("x").await.unwrap_err();
     match &e {
         ViewError::Effects { view, key, message } => {
-            assert_eq!((view.as_str(), key.as_str()), ("items-tui", "x"));
+            assert_eq!((view.as_str(), key.as_str()), ("items.tui", "x"));
             assert!(message.contains("did you mean `action`?"), "{message}");
         }
         other => panic!("{other:?}"),
@@ -558,7 +558,7 @@ async fn untrusted_project_views_do_not_load() {
         .trust(root.path(), vett_engine::Caps::empty(), vec![])
         .unwrap();
     let h = project_host(root.path(), &trust).await;
-    assert_eq!(h.view_name("items").as_deref(), Some("items-tui"));
+    assert_eq!(h.view_name("items").as_deref(), Some("items.tui"));
 }
 
 async fn project_host(root: &std::path::Path, trust: &vett_lua::TrustStore) -> vett_view::ViewHost {
@@ -566,4 +566,51 @@ async fn project_host(root: &std::path::Path, trust: &vett_lua::TrustStore) -> v
         .project(root, trust)
         .build()
         .await
+}
+
+#[tokio::test]
+async fn render_and_keys_get_model_and_state_as_two_arguments() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = open(
+        d.path(),
+        r#"{
+          init = function() return { n = 1 } end,
+          render = function(model, state)
+            return { type = "text", text = state.n .. "/" .. model.state.n }
+          end,
+          keys = {
+            ["."] = { help = "repeat", run = function(model, state) return { state = { n = state.n + 1 } } end },
+            ["ctrl+."] = { run = function(model, state) return { notify = "dot " .. model.state.n } end },
+          },
+        }"#,
+        &["a"],
+    )
+    .await;
+    assert_eq!(text(&v.render().await.unwrap()), "1/1");
+    assert_eq!(v.key(".").await.unwrap(), Some(vec![]));
+    assert_eq!(text(&v.render().await.unwrap()), "2/2");
+    assert_eq!(
+        v.key("ctrl+.").await.unwrap().unwrap(),
+        [Effect::Notify("dot 2".into())]
+    );
+    assert!(
+        v.key_help()
+            .iter()
+            .any(|h| h.key == "." && h.help == "repeat")
+    );
+}
+
+#[tokio::test]
+async fn dashed_view_names_are_not_views() {
+    let d = tempfile::tempdir().unwrap();
+    write_pkg(
+        d.path(),
+        "items",
+        &[(
+            "init.luau",
+            r#"return vett.package{ name = "items", version = "1.0.0", views = { ["items-tui"] = { render = function() return { type = "text", text = "x" } end } } }"#,
+        )],
+    );
+    let h = host(d.path()).await;
+    assert_eq!(h.view_name("items"), None);
 }

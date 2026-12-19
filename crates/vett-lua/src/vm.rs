@@ -538,12 +538,25 @@ impl Vm {
         get: impl FnOnce(&Lua) -> mlua::Result<Function>,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, PrimError> {
+        self.call_many(frame, get, vec![args]).await
+    }
+
+    /// Calls with several arguments (each converted from JSON).
+    pub async fn call_many(
+        &self,
+        frame: Frame,
+        get: impl FnOnce(&Lua) -> mlua::Result<Function>,
+        args: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value, PrimError> {
         let deadline = frame.deadline;
         let _in = self.enter(frame).await?;
         let lua = &self.lua;
         let run = async {
             let f = get(lua)?;
-            let a = encode(lua, &args)?;
+            let a = args
+                .iter()
+                .map(|v| encode(lua, v))
+                .collect::<mlua::Result<mlua::MultiValue>>()?;
             f.call_async::<Value>(a).await
         };
         let res = tokio::time::timeout_at(deadline, run).await;

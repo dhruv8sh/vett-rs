@@ -348,3 +348,46 @@ async fn model_socket_speaks_the_protocol() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_client_library_talks_to_the_server() {
+    let h = harness();
+    std::fs::write(h.project.path().join("Cargo.toml"), "").unwrap();
+    h.register().await;
+    let sc = Scripting::start(&h.state).await;
+    let sock = h.home.path().join("c.sock");
+    let l = vett_daemon::models_server::bind(&sock).unwrap();
+    tokio::spawn(vett_daemon::models_server::serve(
+        l,
+        sc,
+        h.state.shutdown.subscribe(),
+    ));
+    let mut s = vett_client::models::connect(
+        &sock,
+        vett_protocol::ClientInfo {
+            surface: vett_protocol::Surface::Gui,
+            version: "t".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.catalogue.tabs.iter().any(|t| t.id.0 == "cargo"));
+    s.sender.subscribe(TabId("cargo".into())).await.unwrap();
+    // The snapshot, then deltas until the manifest shows (the first refresh is async).
+    let mut snap = None;
+    while snap
+        .as_ref()
+        .is_none_or(|s: &vett_protocol::ModelSnapshot| s.rows.is_empty())
+    {
+        match tokio::time::timeout(Duration::from_secs(5), s.messages.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Snapshot(x) => snap = Some(x),
+            ServerMsg::Delta(d) => snap.as_mut().unwrap().apply(&d).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(snap.unwrap().rows.len(), 1);
+}

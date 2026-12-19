@@ -9,7 +9,7 @@ use mlua::{Function, Table, Value};
 use serde::Serialize;
 use vett_engine::{Caps, Effect, Registry};
 
-use crate::util::{is_ident, is_ident_dash};
+use crate::util::{is_ident, is_ident_dash, is_view_name};
 use vett_engine::suggest::{hint, suggest};
 
 /// Keys a manifest may have.
@@ -566,7 +566,12 @@ pub(crate) fn parse(
     }
     let mut names = |c: &mut Checker, k: &'static str| -> Vec<String> {
         take(k).map_or_else(Vec::new, |v| {
-            c.named(k, v, is_ident_dash, "[a-z][a-z0-9_-]*")
+            let (check, rule): (fn(&str) -> bool, &'static str) = if k == "views" {
+                (is_view_name, "<tab>.<surface>, each part [a-z][a-z0-9_-]*")
+            } else {
+                (is_ident_dash, "[a-z][a-z0-9_-]*")
+            };
+            c.named(k, v, check, rule)
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect()

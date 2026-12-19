@@ -123,7 +123,7 @@ where
             return;
         };
         let info = serde_json::to_value(&self.info).unwrap_or(Json::Null);
-        match self.call(name, "init", info).await {
+        match self.call(name, &["init"], vec![info]).await {
             Ok(Json::Null) => {}
             Ok(s) => self.state = s,
             Err(e)
@@ -142,12 +142,13 @@ where
     async fn call(
         &self,
         name: &str,
-        path: &str,
-        args: Json,
+        path: &[&str],
+        args: Vec<Json>,
     ) -> Result<Json, vett_engine::PrimError> {
+        let path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
         self.host
             .host()
-            .call_export(ExportKind::View, name, path, args, CallOpts::default())
+            .call_export_at(ExportKind::View, name, &path, args, CallOpts::default())
             .await
     }
 
@@ -425,11 +426,11 @@ where
         }
     }
 
-    fn lua_model(&self) -> Json {
+    /// `(model, state)`; the state is also at `model.state`.
+    fn lua_args(&self) -> Vec<Json> {
         let mut m = self.model().to_json();
-        // Also reachable as `model.state` (see the crate docs on calling conventions).
         m["state"] = self.state.clone();
-        m
+        vec![m, self.state.clone()]
     }
 
     /// Renders the widget tree. Errors (raised, over budget, or an invalid tree) come back
@@ -443,7 +444,7 @@ where
             Binding::Lua { name, .. } => name,
         };
         let tree = self
-            .call(name, "render", self.lua_model())
+            .call(name, &["render"], self.lua_args())
             .await
             .map_err(|error| ViewError::Call {
                 view: name.clone(),
@@ -467,7 +468,7 @@ where
         {
             let name = name.clone();
             let out = self
-                .call(&name, &format!("keys.{key}.run"), self.lua_model())
+                .call(&name, &["keys", key, "run"], self.lua_args())
                 .await
                 .map_err(|error| ViewError::Call {
                     view: name.clone(),

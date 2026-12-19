@@ -23,6 +23,30 @@
 //!   `Initiator::Hook`.
 //! - `vett.dry_run()`, `vett.log([level,] message)`, `vett.err(e)`.
 //! - `require("./module")` loads `<package>/module.luau` (or `module/init.luau`) once.
+//!
+//! # Views
+//!
+//! `views` maps `"<tab>.<surface>"` (one dot; surfaces are `tui`, `gui`, `mobile`, ...) to
+//! a view table that frontends run locally (see the `vett-view` crate), in a host with no
+//! daemon primitives:
+//!
+//! ```luau
+//! views = { ["items.tui"] = require("./tui") }
+//! -- tui.luau
+//! return {
+//!   init = function(tab_info) return { --[[ state ]] } end,         -- optional
+//!   render = function(model, state) return --[[ widget tree ]] end, -- required
+//!   keys = { ["d"] = { help = "delete",                             -- optional; any key name
+//!     run = function(model, state) return { action = "delete" } end } },
+//! }
+//! ```
+//!
+//! `model` holds the tab's filtered rows and list state (`rows`, `cursor`, `selected`,
+//! `focused`, `query`, `focus`, ...); the state is also at `model.state`. `render` returns a
+//! tree of the surface's widgets. A key handler returns a table of effects, any of:
+//! `state` (the new state), `action` (with optional `args`, `rows`, `dry_run`; rows default
+//! to the selection, else the focused row), `query`, `open_tab`, `notify`, `copy`,
+//! `open_url`. Unknown effect keys are errors.
 
 mod check;
 mod diag;

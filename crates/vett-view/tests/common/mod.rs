@@ -47,7 +47,7 @@ pub fn write_pkg(root: &Path, name: &str, files: &[(&str, &str)]) {
 }
 
 /// A package `items` exporting `view_src` (a Luau expression evaluating to the view table)
-/// as `items-<surface>`.
+/// as `items.<surface>`.
 pub fn view_pkg(root: &Path, surface: &str, view_src: &str) {
     write_pkg(
         root,
@@ -57,7 +57,7 @@ pub fn view_pkg(root: &Path, surface: &str, view_src: &str) {
             (
                 "init.luau",
                 &format!(
-                    "local v = require(\"./view\")\nreturn vett.package{{ name = \"items\", version = \"1.0.0\", views = {{ [\"items-{surface}\"] = v }} }}"
+                    "local v = require(\"./view\")\nreturn vett.package{{ name = \"items\", version = \"1.0.0\", views = {{ [\"items.{surface}\"] = v }} }}"
                 ),
             ),
         ],

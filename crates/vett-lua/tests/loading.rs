@@ -562,3 +562,53 @@ async fn missing_directories_are_fine() {
     assert_eq!(e.kind, ErrKind::NotFound);
     assert_eq!(h.emit("nothing", json!(null)).await.len(), 0);
 }
+
+/// Views are named `<tab>.<surface>`; export calls take several arguments and path
+/// segments that hold dots.
+#[tokio::test]
+async fn views_take_dotted_names_many_args_and_dotted_segments() {
+    let d = tempfile::tempdir().unwrap();
+    simple_pkg(
+        d.path(),
+        "v",
+        "",
+        r#"views = { ["items.tui"] = {
+            render = function(model, state) return model.n + state.n end,
+            keys = { ["."] = { run = function() return "dot" end } },
+        } }"#,
+    );
+    let h = user_host(d.path()).await;
+    assert_clean(&h);
+    let out = h
+        .call_export_at(
+            vett_lua::ExportKind::View,
+            "items.tui",
+            &["render".into()],
+            vec![serde_json::json!({"n": 2}), serde_json::json!({"n": 3})],
+            vett_lua::CallOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, serde_json::json!(5));
+    let dot = h
+        .call_export_at(
+            vett_lua::ExportKind::View,
+            "items.tui",
+            &["keys".into(), ".".into(), "run".into()],
+            vec![],
+            vett_lua::CallOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dot, serde_json::json!("dot"));
+    // Dots stay out of other export names, and a view name has at most one.
+    for bad in [
+        r#"tabs = { ["a.b"] = {} }"#,
+        r#"views = { ["a.b.c"] = {} }"#,
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        simple_pkg(d.path(), "w", "", bad);
+        let h = user_host(d.path()).await;
+        assert!(!h.diagnostics().is_empty(), "{bad} loaded");
+    }
+}

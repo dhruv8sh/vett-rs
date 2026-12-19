@@ -4,20 +4,13 @@
 //! same packages the daemon loads, exported per surface:
 //!
 //! ```luau
-//! views = { ["items-tui"] = require("./tui") }   -- "<tab>.<surface>" once allowed
+//! views = { ["items.tui"] = require("./tui"), ["items.gui"] = require("./gui") }
 //! ```
 //!
-//! A view is a table: `init(tab_info) -> state` (optional), `render(model) -> widget tree`
-//! (required) and `keys = { [key] = { help, run = function(model) return effects end } }`
-//! (optional).
-//!
-//! # Calling conventions
-//!
-//! The host passes exactly one argument to an export function, so `render`, `init` and key
-//! handlers receive one table. For render and keys it is the model, with the view state at
-//! `model.state`. When the host gains multi-argument calls the second argument will be the
-//! state too, so `function(model, state) state = state or model.state ... end` works with
-//! both.
+//! A view is a table: `init(tab_info) -> state` (optional), `render(model, state) -> widget
+//! tree` (required) and `keys = { [key] = { help, run = function(model, state) return
+//! effects end } }` (optional). The state is also at `model.state`. Any key name works,
+//! including ones containing `.`.
 //!
 //! # The model
 //!

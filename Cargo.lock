@@ -5905,6 +5905,7 @@ dependencies = [
  "tokio",
  "vett-api",
  "vett-paths",
+ "vett-protocol",
 ]
 
 [[package]]
