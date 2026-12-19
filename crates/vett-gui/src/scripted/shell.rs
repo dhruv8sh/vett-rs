@@ -125,6 +125,8 @@ pub struct TableData {
     pub cursor: Option<usize>,
     pub selected: BTreeSet<RowId>,
     pub error: Option<String>,
+    /// No refresh has arrived yet.
+    pub loading: bool,
 }
 
 /// Everything the window draws.
@@ -785,6 +787,7 @@ impl Shell {
             cursor: v.cursor(),
             selected: v.selected().clone(),
             error: v.snapshot().error.as_ref().map(|e| e.message.clone()),
+            loading: v.loading(),
         };
         f.keys = v.key_help();
         f.query = v.query().to_owned();

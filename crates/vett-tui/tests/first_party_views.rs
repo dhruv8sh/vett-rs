@@ -2417,3 +2417,12 @@ async fn every_key_has_a_short_name_and_a_help() {
         }
     }
 }
+
+#[tokio::test]
+async fn first_party_views_say_loading_before_the_first_refresh() {
+    let v = open("prs", "prs", &ModelSnapshot::empty("prs")).await;
+    let (_, text) = screen(&v).await;
+    assert!(text.contains("loading…"), "{text}");
+    assert!(!text.contains("nothing needs attention"), "{text}");
+    assert!(!text.contains("no open pull requests"), "{text}");
+}

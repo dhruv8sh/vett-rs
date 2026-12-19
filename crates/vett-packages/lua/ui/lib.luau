@@ -251,7 +251,7 @@ function M.counts(model: any, rules: { any }): any
         end
     end
     if #spans == 0 then
-        table.insert(spans, { text = "nothing needs attention", dim = true })
+        table.insert(spans, { text = if model.loading then "loading…" else "nothing needs attention", dim = true })
     end
     return M.spans(spans)
 end

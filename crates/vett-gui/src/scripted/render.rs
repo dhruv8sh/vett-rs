@@ -179,6 +179,11 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Empty { text } => {
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
+                let text = if cx.frame.table.loading {
+                    "loading…"
+                } else {
+                    text.as_str()
+                };
                 ui.label(RichText::new(text).color(theme::TEXT3));
             });
         }
@@ -878,7 +883,12 @@ fn table(
         ui.label(RichText::new(format!("refresh failed: {e}")).color(theme::RED));
     }
     if data.rows.is_empty() {
-        ui.label(RichText::new(empty.unwrap_or("nothing to show")).color(theme::TEXT3));
+        let text = if data.loading {
+            "loading…"
+        } else {
+            empty.unwrap_or("nothing to show")
+        };
+        ui.label(RichText::new(text).color(theme::TEXT3));
         return;
     }
     let cols = table_columns(data, keys);
@@ -1310,6 +1320,7 @@ mod tests {
             cursor: Some(0),
             selected: std::iter::once(vett_protocol::RowId::from("b")).collect(),
             error: None,
+            loading: false,
         };
         f
     }

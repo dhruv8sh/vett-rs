@@ -417,6 +417,11 @@ where
 
     // ---- views ----
 
+    /// No snapshot from a refresh yet (revision 0): the tab's data is still loading.
+    pub fn loading(&self) -> bool {
+        self.snapshot.rev == 0
+    }
+
     /// The model as the view sees it.
     pub fn model(&self) -> ViewModel<'_> {
         let (rows, window) = match self.window() {
@@ -447,6 +452,7 @@ where
             cursor: self.cursor,
             selected: &self.selected,
             focused: self.focused(),
+            loading: self.loading(),
         }
     }
 

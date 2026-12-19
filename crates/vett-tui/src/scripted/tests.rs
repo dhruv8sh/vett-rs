@@ -2418,3 +2418,23 @@ async fn the_empty_body_says_loading_until_packages_are_known() {
     let (buf, _) = app_screen(&h.app, 120, 10);
     assert!(screen(&buf).contains("vett lua sync"), "{}", screen(&buf));
 }
+
+#[tokio::test]
+async fn empty_states_say_loading_until_the_first_refresh() {
+    let src = r#"{ type = "col", children = {
+        { type = "table", empty = "no rows here" },
+        { type = "empty", text = "nothing selected" } } }"#;
+    let loading = instance(snap("t", 0, vec![])).await;
+    assert!(loading.loading());
+    let text = screen(&draw_tree(&ok(src), &loading, &FormUi::default(), 40, 6).0);
+    assert!(text.contains("loading…"), "{text}");
+    assert!(
+        !text.contains("no rows here") && !text.contains("nothing selected"),
+        "{text}"
+    );
+    let text = screen(&draw_src(src, 40, 6).await);
+    assert!(
+        text.contains("no rows here") && text.contains("nothing selected"),
+        "{text}"
+    );
+}

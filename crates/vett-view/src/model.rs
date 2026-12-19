@@ -42,6 +42,8 @@ pub struct ViewModel<'a> {
     pub cursor: Option<usize>,
     pub selected: &'a BTreeSet<RowId>,
     pub focused: Option<&'a Row>,
+    /// No refresh has arrived yet: the rows and extras are not known, not empty.
+    pub loading: bool,
 }
 
 impl ViewModel<'_> {
@@ -79,6 +81,7 @@ impl ViewModel<'_> {
             "window": window,
             "selected": self.selected.iter().collect::<Vec<_>>(),
             "focused": self.focused.map(row_json),
+            "loading": self.loading,
         })
     }
 }

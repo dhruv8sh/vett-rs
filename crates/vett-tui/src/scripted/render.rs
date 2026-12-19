@@ -40,6 +40,13 @@ pub struct Drawn {
     pub table_height: Option<u16>,
 }
 
+/// `text`, or "loading…" while the tab's data has not arrived: an empty state is only
+/// true once it has.
+fn loading_or<'t>(cx: &Ctx<'_>, text: &'t str) -> &'t str {
+    if cx.model.loading { LOADING } else { text }
+}
+
+const LOADING: &str = "loading…";
 const SELECTED: &str = "● ";
 const UNSELECTED: &str = "  ";
 const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -219,7 +226,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
         }
         TuiWidget::Form { id, fields, submit } => form(id, fields, &submit.label, area, buf, cx),
         TuiWidget::Hints {} => hints_fit(cx.keys, area.width).render(area, buf),
-        TuiWidget::Empty { text } => Paragraph::new(text.clone().dim())
+        TuiWidget::Empty { text } => Paragraph::new(loading_or(cx, text).to_owned().dim())
             .centered()
             .render(area, buf),
         TuiWidget::Grid {
@@ -585,7 +592,7 @@ fn table(
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let _ = head;
-        Paragraph::new(empty.unwrap_or("nothing here").dim())
+        Paragraph::new(loading_or(cx, empty.unwrap_or("nothing here")).dim())
             .centered()
             .render(body, buf);
         return;
