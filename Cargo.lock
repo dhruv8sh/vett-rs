@@ -6033,6 +6033,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vett-model"
+version = "0.4.1"
+dependencies = [
+ "jiff",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vett-engine",
+ "vett-lua",
+ "vett-protocol",
+ "vett-query",
+]
+
+[[package]]
 name = "vett-paths"
 version = "0.4.1"
 dependencies = [

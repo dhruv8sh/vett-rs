@@ -65,6 +65,16 @@ impl Default for CallOpts {
     }
 }
 
+impl CallOpts {
+    /// Nobody watching, live: package loading, timers.
+    pub fn unattended() -> Self {
+        CallOpts {
+            initiator: Initiator::Unattended,
+            ..CallOpts::default()
+        }
+    }
+}
+
 /// What a package exports for the host to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExportKind {
@@ -532,11 +542,7 @@ impl Inner {
         })
         .map_err(|e| one(Diagnostic::from_lua(&id, &e, DiagKind::Runtime)))?;
 
-        let frame = self.frame(CallOpts {
-            initiator: Initiator::Unattended,
-            mode: Mode::Live,
-            trace: None,
-        });
+        let frame = self.frame(CallOpts::unattended());
         let returned = vm
             .run_init(frame)
             .await

@@ -1,0 +1,31 @@
+[package]
+name = "vett-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "vett's tab model runtime: runs Luau tab models, keeps snapshots, sends deltas, confirms actions"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+vett-engine.workspace = true
+vett-lua.workspace = true
+vett-protocol.workspace = true
+vett-query.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
