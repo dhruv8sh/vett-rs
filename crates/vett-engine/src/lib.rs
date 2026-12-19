@@ -17,6 +17,7 @@ pub mod luau_type;
 pub mod registry;
 pub mod services;
 pub mod stubs;
+pub mod suggest;
 pub mod testing;
 
 pub use caps::Caps;

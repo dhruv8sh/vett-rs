@@ -1,41 +1,5 @@
 //! Small helpers shared by the modules: "did you mean" suggestions and name rules.
 
-/// Levenshtein distance over bytes. Only used on error paths.
-pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b.len()]
-}
-
-/// The closest candidate within a distance that scales with the name's length.
-pub(crate) fn suggest<'a, I>(name: &str, candidates: I) -> Option<&'a str>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let max = (name.len() / 3).clamp(1, 3);
-    candidates
-        .into_iter()
-        .map(|c| (c, edit_distance(name, c)))
-        .filter(|(_, d)| *d <= max)
-        .min_by_key(|(_, d)| *d)
-        .map(|(c, _)| c)
-}
-
-/// `" (did you mean `x`?)"` or nothing.
-pub(crate) fn hint(s: Option<&str>) -> String {
-    s.map(|s| format!(" (did you mean `{s}`?)"))
-        .unwrap_or_default()
-}
-
 /// `[a-z][a-z0-9_-]*`, at most 64 bytes: package, tab, command and view names.
 pub(crate) fn is_ident_dash(s: &str) -> bool {
     let mut c = s.chars();
@@ -55,6 +19,7 @@ pub(crate) fn is_ident(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vett_engine::suggest::{edit_distance, hint, suggest};
 
     #[test]
     fn suggestions_are_close_only() {

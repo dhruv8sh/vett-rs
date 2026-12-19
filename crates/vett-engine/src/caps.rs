@@ -129,7 +129,9 @@ impl Caps {
     }
 }
 
-/// Serialized as a list of names (`["exec", "ui"]`): readable in manifests and on the wire.
+/// Serialized as a list of names (`["exec", "ui"]`). Decoding ignores names it does not know:
+/// a newer peer may name newer capabilities, and dropping one only ever grants less.
+/// Manifests and the CLI use the strict [`Caps::parse_all`] instead, which reports typos.
 impl serde::Serialize for Caps {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_seq(self.names())
@@ -139,7 +141,10 @@ impl serde::Serialize for Caps {
 impl<'de> serde::Deserialize<'de> for Caps {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let names = Vec::<String>::deserialize(d)?;
-        Caps::parse_all(&names).map_err(serde::de::Error::custom)
+        Ok(names
+            .iter()
+            .filter_map(|n| Caps::parse(n).ok())
+            .fold(Caps::empty(), |a, c| a | c))
     }
 }
 
@@ -160,29 +165,7 @@ impl fmt::Display for Caps {
 
 /// The closest known name within edit distance 2.
 fn closest(name: &str) -> Option<&'static str> {
-    CAP_NAMES
-        .iter()
-        .chain(CAP_GROUPS)
-        .map(|(n, _)| (*n, edit_distance(name, n)))
-        .filter(|(_, d)| *d <= 2)
-        .min_by_key(|(_, d)| *d)
-        .map(|(n, _)| n)
-}
-
-/// Levenshtein distance over bytes. Only used on error paths (suggestions).
-pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b.len()]
+    crate::suggest::suggest(name, CAP_NAMES.iter().chain(CAP_GROUPS).map(|(n, _)| *n))
 }
 
 #[cfg(test)]
@@ -266,11 +249,10 @@ mod tests {
             serde_json::from_value::<Caps>(serde_json::json!(["read"])).unwrap(),
             Caps::parse("read").unwrap()
         );
-        assert!(
-            serde_json::from_value::<Caps>(serde_json::json!(["exce"]))
-                .unwrap_err()
-                .to_string()
-                .contains("did you mean")
+        // Unknown names (a newer peer's caps, typos) are dropped: never more access.
+        assert_eq!(
+            serde_json::from_value::<Caps>(serde_json::json!(["exec", "teleport"])).unwrap(),
+            Caps::EXEC
         );
     }
 
@@ -283,13 +265,6 @@ mod tests {
                 Caps::parse_all(text.split(',')).unwrap()
             };
             prop_assert_eq!(back, caps);
-        }
-
-        #[test]
-        fn edit_distance_is_a_metric(a in "[a-z_]{0,12}", b in "[a-z_]{0,12}") {
-            prop_assert_eq!(edit_distance(&a, &b), edit_distance(&b, &a));
-            prop_assert_eq!(edit_distance(&a, &a), 0);
-            prop_assert!(edit_distance(&a, &b) <= a.len().max(b.len()));
         }
     }
 }

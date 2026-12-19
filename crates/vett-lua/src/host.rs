@@ -18,8 +18,8 @@ use crate::files::{DirFiles, EmbeddedFiles, ModulePath, PackageFiles};
 use crate::limits::Limits;
 use crate::manifest::{Manifest, OverrideKind, PluginSpec, Symbol};
 use crate::trust::{PROJECT_DIR, TrustStatus, TrustStore};
-use crate::util::{hint, suggest};
 use crate::vm::{Frame, Staged, Vm, VmConfig};
+use vett_engine::suggest::{hint, suggest};
 
 /// Most diagnostics and log lines kept; older runtime entries are dropped first.
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -511,6 +511,11 @@ impl Inner {
             pkg: &id,
             source: c.source.clone(),
             trusted: c.trusted,
+            exec_allow: c
+                .exec
+                .iter()
+                .map(|p| Arc::<str>::from(p.as_str()))
+                .collect(),
             files: c.files.clone(),
             registry: &self.registry,
             services: self.services.clone(),

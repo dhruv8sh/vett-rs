@@ -85,6 +85,8 @@ pub struct Cx {
     grant: Caps,
     /// Destructive primitives this caller may run without a person (from its manifest).
     confirm_free: Arc<[Arc<str>]>,
+    /// Programs `vett.exec` may run for a project caller (from its trust grant).
+    exec_allow: Arc<[Arc<str>]>,
     initiator: Initiator,
     mode: Mode,
     journal: Arc<Journal>,
@@ -121,6 +123,7 @@ impl Cx {
             caller,
             grant,
             confirm_free: Arc::from([]),
+            exec_allow: Arc::from([]),
             initiator: Initiator::Person,
             mode: Mode::Live,
             journal,
@@ -159,6 +162,22 @@ impl Cx {
         self
     }
     #[must_use]
+    pub fn with_exec_allow(mut self, programs: Arc<[Arc<str>]>) -> Self {
+        self.exec_allow = programs;
+        self
+    }
+
+    /// The context `depth` calls deep, e.g. when a call chain continues in another VM.
+    /// Past [`MAX_DEPTH`] it is a `Budget` error, like [`Cx::nested`].
+    pub fn with_depth(mut self, depth: u8) -> Result<Cx, PrimError> {
+        if depth > MAX_DEPTH {
+            return Err(depth_error());
+        }
+        self.depth = depth;
+        Ok(self)
+    }
+
+    #[must_use]
     pub fn with_trace(mut self, trace: u64) -> Self {
         self.trace = trace;
         self
@@ -167,10 +186,7 @@ impl Cx {
     /// The context for a nested call (a hook calling a function calling a primitive).
     pub fn nested(&self) -> Result<Cx, PrimError> {
         if self.depth >= MAX_DEPTH {
-            return Err(PrimError::new(
-                crate::ErrKind::Budget,
-                format!("call depth {MAX_DEPTH} exceeded (a hook or function calls itself?)"),
-            ));
+            return Err(depth_error());
         }
         let mut cx = self.clone();
         cx.depth += 1;
@@ -213,6 +229,23 @@ impl Cx {
     pub fn is_confirm_free(&self, primitive: &str) -> bool {
         self.confirm_free.iter().any(|n| &**n == primitive)
     }
+
+    /// Whether `program` may run through `vett.exec` for this caller. First-party and user
+    /// packages are limited only by the `EXEC` cap. Project packages run only what `vett trust`
+    /// listed: a bare name (`cargo`) matches by name, a path must be listed exactly.
+    pub fn exec_allowed(&self, program: &str) -> bool {
+        if !matches!(self.caller.source, Source::Project { .. }) {
+            return true;
+        }
+        self.exec_allow.iter().any(|a| &**a == program)
+    }
+}
+
+fn depth_error() -> PrimError {
+    PrimError::new(
+        crate::ErrKind::Budget,
+        format!("call depth {MAX_DEPTH} exceeded (a hook or function calls itself?)"),
+    )
 }
 
 #[cfg(test)]
@@ -271,6 +304,34 @@ mod tests {
             .with_confirm_free(Arc::from([Arc::<str>::from("worktree.remove")]));
         assert!(c.is_confirm_free("worktree.remove"));
         assert!(!c.is_confirm_free("worktree"));
+    }
+
+    #[test]
+    fn with_depth_is_bounded() {
+        let c = cx(Source::FirstParty, Caps::all());
+        assert_eq!(c.clone().with_depth(MAX_DEPTH).unwrap().depth(), MAX_DEPTH);
+        assert_eq!(
+            c.with_depth(MAX_DEPTH + 1).unwrap_err().kind,
+            crate::ErrKind::Budget
+        );
+    }
+
+    #[test]
+    fn exec_allowlist_applies_to_projects_only() {
+        let allow: Arc<[Arc<str>]> =
+            Arc::from([Arc::<str>::from("cargo"), Arc::<str>::from("/opt/x/lint")]);
+        let root: Arc<Path> = Arc::from(Path::new("/r"));
+        let p = cx(Source::Project { root }, Caps::all()).with_exec_allow(allow);
+        assert!(p.exec_allowed("cargo"));
+        assert!(p.exec_allowed("/opt/x/lint"));
+        assert!(
+            !p.exec_allowed("/tmp/evil/cargo"),
+            "a path must be listed exactly"
+        );
+        assert!(!p.exec_allowed("./cargo"));
+        assert!(!p.exec_allowed("rm"));
+        assert!(!p.exec_allowed("lint"));
+        assert!(cx(Source::UserGlobal, Caps::all()).exec_allowed("anything"));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use mlua::{Function, Table, Value};
 use serde::Serialize;
 use vett_engine::{Caps, Effect, Registry};
 
-use crate::util::{hint, is_ident, is_ident_dash, suggest};
+use crate::util::{is_ident, is_ident_dash};
+use vett_engine::suggest::{hint, suggest};
 
 /// Keys a manifest may have.
 pub const KEYS: &[&str] = &[

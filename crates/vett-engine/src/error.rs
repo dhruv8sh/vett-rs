@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::caps::Caps;
 
+/// New kinds may be added: match with a wildcard. A kind this build does not know decodes as
+/// [`ErrKind::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrKind {
     /// The arguments do not decode or fail validation.
     InvalidArgs,
@@ -31,6 +34,9 @@ pub enum ErrKind {
     External,
     /// A bug in vett.
     Internal,
+    /// A kind from a newer peer that this build does not know.
+    #[serde(other)]
+    Other,
 }
 
 impl ErrKind {
@@ -46,6 +52,7 @@ impl ErrKind {
             ErrKind::Conflict => "conflict",
             ErrKind::External => "external",
             ErrKind::Internal => "internal",
+            ErrKind::Other => "other",
         }
     }
 
@@ -220,6 +227,15 @@ mod tests {
     }
 
     #[test]
+    fn unknown_kinds_decode_as_other() {
+        let e: PrimError = serde_json::from_value(
+            serde_json::json!({"kind":"quantum","message":"m","retryable":false}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, ErrKind::Other);
+    }
+
+    #[test]
     fn null_preview_is_no_preview() {
         let e = PrimError::needs_confirmation("x.y", serde_json::Value::Null);
         assert_eq!(e.preview, None);
@@ -247,6 +263,7 @@ mod tests {
             ErrKind::Conflict,
             ErrKind::External,
             ErrKind::Internal,
+            ErrKind::Other,
         ] {
             assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
         }

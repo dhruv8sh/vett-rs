@@ -80,6 +80,8 @@ pub(crate) struct Shared {
     pub limits: Limits,
     /// Capabilities a trust grant adds beyond the source ceiling.
     pub trusted: Caps,
+    /// Programs the trust grant lets `vett.exec` run (project packages).
+    pub exec_allow: Arc<[Arc<str>]>,
     host: Weak<Inner>,
     frames: Mutex<Vec<Frame>>,
     ticks: AtomicU64,
@@ -230,7 +232,7 @@ impl CxProvider for VmCx {
                 (g.declared, g.confirm_free.clone())
             });
         let left = frame.deadline.saturating_duration_since(Instant::now());
-        let mut cx = Cx::new(
+        let cx = Cx::new(
             self.services.clone(),
             self.journal.clone(),
             self.caller.clone(),
@@ -238,14 +240,12 @@ impl CxProvider for VmCx {
         )
         .with_trusted_grant(declared, self.shared.trusted)
         .with_confirm_free(confirm_free)
+        .with_exec_allow(self.shared.exec_allow.clone())
         .with_initiator(frame.initiator)
         .with_mode(frame.mode)
         .with_trace(frame.trace)
         .with_timeout(Some(left));
-        for _ in 0..frame.depth {
-            cx = cx.nested()?;
-        }
-        Ok(cx)
+        cx.with_depth(frame.depth)
     }
 }
 
@@ -400,6 +400,7 @@ pub(crate) struct VmConfig<'a> {
     pub pkg: &'a str,
     pub source: Source,
     pub trusted: Caps,
+    pub exec_allow: Arc<[Arc<str>]>,
     pub files: Arc<dyn PackageFiles>,
     pub registry: &'a Registry,
     pub services: Arc<Services>,
@@ -416,6 +417,7 @@ impl Vm {
             pkg: pkg.clone(),
             limits: cfg.limits,
             trusted: cfg.trusted,
+            exec_allow: cfg.exec_allow,
             host: cfg.host,
             frames: Mutex::new(Vec::new()),
             ticks: AtomicU64::new(0),

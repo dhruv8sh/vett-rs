@@ -288,7 +288,11 @@ pub fn validate(
 /// Maps a JSON-RPC error from a `call` back to the engine's error type.
 pub fn error_to_prim(full: &str, code: i64, message: &str, data: Option<&Value>) -> PrimError {
     let kind = match data.and_then(|d| d.get("kind")) {
-        Some(k) => serde_json::from_value::<ErrKind>(k.clone()).unwrap_or(ErrKind::External),
+        // A kind this build does not know is a plugin failure like any other.
+        Some(k) => match serde_json::from_value::<ErrKind>(k.clone()) {
+            Ok(ErrKind::Other) | Err(_) => ErrKind::External,
+            Ok(kind) => kind,
+        },
         None => match code {
             INVALID_PARAMS => ErrKind::InvalidArgs,
             METHOD_NOT_FOUND => ErrKind::NotFound,

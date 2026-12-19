@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use stackfuture::StackFuture;
 
-use crate::caps::{Caps, edit_distance};
+use crate::caps::Caps;
 use crate::cx::Cx;
 use crate::effect::Effect;
 use crate::error::PrimError;
@@ -300,12 +300,7 @@ impl Registry {
 
     /// The nearest names, for "did you mean" on unknown primitives.
     pub fn suggest(&self, full: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .map(|e| (e.full(), edit_distance(full, e.full())))
-            .filter(|(_, d)| *d <= 3)
-            .min_by_key(|(_, d)| *d)
-            .map(|(n, _)| n)
+        crate::suggest::suggest(full, self.entries.iter().map(Entry::full))
     }
 
     /// Calls a primitive by name with JSON arguments. The same gate as the Luau path.
@@ -316,10 +311,7 @@ impl Registry {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, PrimError> {
         let entry = self.get(full).ok_or_else(|| {
-            let hint = self
-                .suggest(full)
-                .map(|s| format!(" (did you mean `{s}`?)"))
-                .unwrap_or_default();
+            let hint = crate::suggest::hint(self.suggest(full));
             PrimError::not_found(format!("no primitive `{full}`{hint}"))
         })?;
         match entry {
