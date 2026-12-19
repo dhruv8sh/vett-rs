@@ -14,13 +14,20 @@ pub use sync::{Action, MANAGED_FILE, Status, SyncError, SyncOptions, status, syn
 
 static LUA: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/lua");
 
+/// The package directories under `lua/`: those with an `init.luau` (an emptied directory
+/// left behind is not a package).
+pub(crate) fn packages() -> impl Iterator<Item = &'static include_dir::Dir<'static>> {
+    LUA.dirs()
+        .filter(|d| d.get_file(d.path().join("init.luau")).is_some())
+}
+
 /// Every first-party package.
 ///
 /// # Panics
 /// If a file under `lua/` is not UTF-8 or has a path that is not a module path; the
 /// `every_file_embeds` test keeps that from shipping.
 pub fn first_party() -> Vec<EmbeddedFiles> {
-    LUA.dirs()
+    packages()
         .map(|pkg| {
             let name = pkg.path().to_string_lossy().into_owned();
             let mut files = EmbeddedFiles::new(name.clone());
@@ -48,8 +55,7 @@ pub fn first_party() -> Vec<EmbeddedFiles> {
 
 /// Names of the first-party packages, sorted.
 pub fn names() -> Vec<String> {
-    let mut v: Vec<String> = LUA
-        .dirs()
+    let mut v: Vec<String> = packages()
         .map(|d| d.path().to_string_lossy().into_owned())
         .collect();
     v.sort();

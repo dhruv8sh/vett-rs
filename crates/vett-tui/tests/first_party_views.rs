@@ -1777,65 +1777,6 @@ async fn settings_gui() {
     .await;
 }
 
-// ---- cargo
-
-fn cargo_snapshot() -> ModelSnapshot {
-    let mut root = Row::new("/p/vett/Cargo.toml")
-        .cell("path", "/p/vett/Cargo.toml")
-        .cell("project", "vett")
-        .cell("relative", "Cargo.toml")
-        .cell("dir", ".")
-        .cell("workspace_root", true);
-    root.tag = Some(tag("root", "root", WireTone::Info));
-    let tui = Row::new("/p/vett/crates/tui/Cargo.toml")
-        .cell("path", "/p/vett/crates/tui/Cargo.toml")
-        .cell("project", "vett")
-        .cell("relative", "crates/tui/Cargo.toml")
-        .cell("dir", "crates/tui")
-        .cell("workspace_root", false);
-    snapshot(
-        "cargo",
-        cols(&[("project", "Project"), ("relative", "Manifest")]),
-        vec![root, tui],
-        &[("root", 1)],
-    )
-}
-
-#[tokio::test]
-async fn cargo_view() {
-    let snap = cargo_snapshot();
-    let mut v = open("cargo", "cargo", &snap).await;
-    let (_, s) = screen(&v).await;
-    has(
-        &s,
-        &["cargo (2)", "crates/tui/Cargo.toml", "Workspace roots 1"],
-    );
-    press(&mut v, "j").await;
-    press(&mut v, "enter").await;
-    let (_, s) = screen(&v).await;
-    has(&s, &["workspace root", "crates/tui"]);
-    let keys = every_key("cargo", "cargo", &snap).await;
-    assert_eq!(keys.len(), 4);
-    assert_eq!(
-        launch(&keys["e"]),
-        Launch::Editor {
-            path: "/p/vett/Cargo.toml".into()
-        }
-    );
-    assert_eq!(
-        launch(&keys["t"]),
-        Launch::Terminal {
-            path: "/p/vett".into()
-        }
-    );
-    assert!(matches!(&keys["y"][..], [Effect::Copy(p)] if p == "/p/vett/Cargo.toml"));
-}
-
-#[tokio::test]
-async fn cargo_gui() {
-    gui("cargo", "cargo", &cargo_snapshot(), &["enter", "j"]).await;
-}
-
 // ---- milestones
 
 fn milestones_snapshot() -> ModelSnapshot {
@@ -2384,7 +2325,6 @@ async fn every_key_has_a_short_name_and_a_help() {
     let tabs = [
         ("boards", "boards"),
         ("builds", "builds"),
-        ("cargo", "cargo"),
         ("graph", "graph"),
         ("milestone_items", "milestones"),
         ("milestones", "milestones"),

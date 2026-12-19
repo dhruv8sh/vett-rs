@@ -35,11 +35,10 @@ use vett_testkit::fakes::{
 
 const REPO: &str = "o/demo";
 
-/// Every tab the first-party packages declare (the `cargo` package's included).
+/// Every tab the first-party packages declare.
 const TABS: &[&str] = &[
     "boards",
     "builds",
-    "cargo",
     "dashboard",
     "graph",
     "milestone_items",
@@ -300,9 +299,6 @@ async fn world() -> World {
         ],
     );
     vcs.set_dirty(&wt);
-
-    // The cargo package's tab needs a manifest: an empty source fails (see `empty_sources`).
-    std::fs::write(project.path().join("Cargo.toml"), "[workspace]").unwrap();
 
     let sc = Scripting::start(&state).await;
     World {

@@ -20,7 +20,6 @@ use vett_view::{Launch, TabView, ViewHost};
 const TABS: &[(&str, &str)] = &[
     ("boards", "boards"),
     ("builds", "builds"),
-    ("cargo", "cargo"),
     ("dashboard", "dashboard"),
     ("graph", "graph"),
     ("milestone_items", "milestones"),

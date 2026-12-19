@@ -1,10 +1,8 @@
 --!strict
+-- A test fixture (formerly a first-party package): a model-only tab over `vett.fs.glob`.
 -- The Cargo manifests (`Cargo.toml`) of every registered project. Frontends narrow the rows
 -- to the focused projects through the `project` field.
 
-local common = require("./common")
-local ui = require("@ui")
-local gui = require("./gui")
 
 local function source(_ctx)
     local found = vett.fs.glob({ pattern = "**/Cargo.toml" })
@@ -52,12 +50,4 @@ return vett.package({
             refresh_every = "5m",
         },
     },
-    views = ui.views({
-        tab = "cargo",
-        render = common.render,
-        keys = common.keys,
-        toolbar = gui.toolbar,
-        tui = { detail = false },
-        gui = { detail = true },
-    }),
 })

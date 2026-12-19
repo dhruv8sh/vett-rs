@@ -1,5 +1,5 @@
 //! The daemon's Luau side end to end: first-party and user packages, commands, hooks, the
-//! cargo tab over a real directory, REST, and the tab-model socket.
+//! cargo tab (a fixture) over a real directory, REST, and the tab-model socket.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +70,16 @@ fn harness() -> H {
         &vett_packages::SyncOptions::default(),
     )
     .unwrap();
+    // The cargo tab is a test fixture over a real directory, not a first-party package.
+    let lua = Paths::from_home(home.path()).lua_dir();
+    std::fs::create_dir_all(lua.join("cargo")).unwrap();
+    std::fs::write(
+        lua.join("cargo/init.luau"),
+        include_str!("fixtures/cargo.luau"),
+    )
+    .unwrap();
+    std::fs::remove_file(lua.join(vett_lua::ROOT_FILE)).unwrap();
+    vett_lua::rooted(&lua);
     let state = AppState::new(ports, Paths::from_home(home.path()), Config::default()).unwrap();
     let app = vett_daemon::app(state.clone());
     H {
@@ -155,7 +165,11 @@ async fn first_party_packages_load_cleanly() {
     let d = sc.diagnostics();
     assert!(d.is_empty(), "{d:#?}");
     let cat = sc.loaded().models.catalogue();
-    assert!(cat.tabs.iter().any(|t| t.id.0 == "cargo"), "{cat:?}");
+    assert!(cat.tabs.iter().any(|t| t.id.0 == "prs"), "{cat:?}");
+    assert!(
+        cat.tabs.iter().any(|t| t.id.0 == "cargo"),
+        "the fixture loads too: {cat:?}"
+    );
     let (s, b) = call(&h.app, "GET", "/v1/scripts", None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(
@@ -163,7 +177,7 @@ async fn first_party_packages_load_cleanly() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["name"] == "cargo" && p["layer"] == "user")
+            .any(|p| p["name"] == "prs" && p["layer"] == "user")
     );
 }
 

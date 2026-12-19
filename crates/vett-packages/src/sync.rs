@@ -140,7 +140,7 @@ fn hash(bytes: &[u8]) -> String {
 /// Every embedded file as `<package>/<file>` → contents.
 fn shipped() -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<&include_dir::Dir<'static>> = crate::LUA.dirs().collect();
+    let mut stack: Vec<&include_dir::Dir<'static>> = crate::packages().collect();
     while let Some(d) = stack.pop() {
         stack.extend(d.dirs());
         for f in d.files() {
