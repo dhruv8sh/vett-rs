@@ -137,7 +137,7 @@ ones.
 | `col`, `row` | `children`, `sizes?` (`{fill=n}`, `{len=n}`, `{pct=n}` each), `gap?` | layout |
 | `block` | `child`, `title?`, `border?` (default true), `tone?` | panel |
 | `split` | `dir` (`"h"`/`"v"`), `ratio` (0..1), `a`, `b` | two panes |
-| `table` | `columns?` (keys; default the model's), `show_tags?`, `empty?` | the model's rows, cursor and selection |
+| `table` | `columns?` (keys; default the model's), `show_tags?`, `empty?`, `lines?` (rules between columns, default true), `align?` (`left`/`center`/`right`, default `center`) | the model's rows, cursor and selection |
 | `list` | `items` (`{text, tone?, badge?, id?}`), `cursor?` | |
 | `text` | `text`, `tone?`, `bold?`, `dim?`, `wrap?` | |
 | `spans` | `spans` (`{text, tone?, bold?, dim?}`) | one rich line |

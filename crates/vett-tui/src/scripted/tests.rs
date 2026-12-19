@@ -378,7 +378,9 @@ fn table_fields_are_optional() {
         TuiWidget::Table {
             columns: None,
             show_tags: None,
-            empty: None
+            empty: None,
+            lines: None,
+            align: None,
         }
     );
     assert_eq!(
@@ -386,7 +388,9 @@ fn table_fields_are_optional() {
         TuiWidget::Table {
             columns: Some(vec!["name".into()]),
             show_tags: Some(false),
-            empty: Some("none".into())
+            empty: Some("none".into()),
+            lines: None,
+            align: None,
         }
     );
 }
@@ -2314,4 +2318,74 @@ async fn the_bar_shows_short_names_and_the_overlay_the_full_help() {
     assert!(lines[1].contains("second lin…│"), "{lines:?}");
     assert!(!lines[2].contains("ellipsis at the end"), "{lines:?}");
     assert!(!s.contains("at the end"), "{s}");
+}
+
+/// Columns are separated by lines and their text is centred, unless the view says otherwise.
+#[tokio::test]
+async fn table_draws_column_lines_and_aligns_text() {
+    let mut model = snap("items", 1, vec![row("a", "p")]);
+    model.columns.push(col("project", "Project", ValueKind::String));
+    let v = instance(model).await;
+    let width = 42;
+    let (buf, _) = draw_tree(
+        &ok(r#"{ type = "table" }"#),
+        &v,
+        &FormUi::default(),
+        width,
+        4,
+    );
+    let head = line_text(&buf, 0);
+    let body = line_text(&buf, 1);
+    // One rule between the two columns, on the header and on rows, none before the first.
+    assert_eq!(head.matches('│').count(), 1, "{}", screen(&buf));
+    assert_eq!(body.matches('│').count(), 1, "{}", screen(&buf));
+    let rule = head.chars().position(|c| c == '│').unwrap();
+    assert_eq!(
+        body.chars().position(|c| c == '│'),
+        Some(rule),
+        "rules line up"
+    );
+    // Centred: the name sits in the middle of its column, not at its left edge.
+    let name_at = body.chars().position(|c| c == 'a').unwrap();
+    assert!(
+        name_at > 4 && name_at < rule - 1,
+        "centred `a` at {name_at}: {body}"
+    );
+    let (x, y) = find_text(&buf, "│").unwrap();
+    assert!(
+        buf[(x, y)].modifier.contains(Modifier::DIM),
+        "rules are dim"
+    );
+
+    let (buf, _) = draw_tree(
+        &ok(r#"{ type = "table", lines = false, align = "left" }"#),
+        &v,
+        &FormUi::default(),
+        width,
+        4,
+    );
+    let body = line_text(&buf, 1);
+    assert!(!body.contains('│'), "{body}");
+    assert_eq!(
+        body.chars().position(|c| c == 'a'),
+        Some(3),
+        "left: after the mark and the spacing"
+    );
+
+    let (buf, _) = draw_tree(
+        &ok(r#"{ type = "table", align = "right" }"#),
+        &v,
+        &FormUi::default(),
+        width,
+        4,
+    );
+    let body = line_text(&buf, 1);
+    let rule = body.chars().position(|c| c == '│').unwrap();
+    assert_eq!(
+        body.chars().position(|c| c == 'a'),
+        Some(rule - 2),
+        "right: against the column spacing before the rule"
+    );
+    let e = err(r#"{ type = "table", align = "middle" }"#);
+    assert!(e.contains("middle"), "{e}");
 }

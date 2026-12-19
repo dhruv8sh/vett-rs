@@ -16,8 +16,8 @@ use vett_view::{KeyHelp, ViewModel};
 
 use super::form::{FormUi, Target, field_value};
 use super::widget::{
-    Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode, TuiWidget,
-    selected_page,
+    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode,
+    TuiWidget, selected_page,
 };
 use crate::theme::{KEY, badge_style, tone_style};
 
@@ -123,9 +123,15 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             columns,
             show_tags,
             empty,
+            lines,
+            align,
         } => table(
             columns.as_deref(),
-            show_tags.unwrap_or(true),
+            TableLook {
+                tags: show_tags.unwrap_or(true),
+                lines: lines.unwrap_or(true),
+                align: align.unwrap_or_default(),
+            },
             empty.as_deref(),
             area,
             buf,
@@ -514,10 +520,29 @@ pub fn value_span(v: &Value, now: jiff::Timestamp) -> RSpan<'static> {
     }
 }
 
+/// How a table draws: tags, column lines, alignment.
+#[derive(Clone, Copy)]
+struct TableLook {
+    tags: bool,
+    lines: bool,
+    align: Align,
+}
+
+impl TableLook {
+    fn line(self, span: RSpan<'_>) -> Line<'_> {
+        let l = Line::from(span);
+        match self.align {
+            Align::Left => l,
+            Align::Center => l.centered(),
+            Align::Right => l.right_aligned(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, reason = "header, rows and tags in one place")]
 fn table(
     keys: Option<&[String]>,
-    show_tags: bool,
+    look: TableLook,
     empty: Option<&str>,
     area: Rect,
     buf: &mut Buffer,
@@ -565,14 +590,27 @@ fn table(
             .render(body, buf);
         return;
     }
-    let tags = show_tags && m.rows.iter().any(|r| r.tag.is_some());
+    let tags = look.tags && m.rows.iter().any(|r| r.tag.is_some());
+    // Columns: the selection mark, then each column, with a one-cell `│` column between
+    // columns when `lines` is on (ratatui tables have no column rules of their own).
+    let sep = || Cell::from(RSpan::styled("│", Style::new().add_modifier(Modifier::DIM)));
     let mut widths = vec![Constraint::Length(2)];
-    widths.extend(cols.iter().map(|c| match c.width {
-        Some(w) => Constraint::Length(w),
-        None => Constraint::Fill(1),
-    }));
+    for (i, c) in cols.iter().enumerate() {
+        if look.lines && i > 0 {
+            widths.push(Constraint::Length(1));
+        }
+        widths.push(match c.width {
+            Some(w) => Constraint::Length(w),
+            None => Constraint::Fill(1),
+        });
+    }
     let mut header: Vec<Cell> = vec![Cell::from("")];
-    header.extend(cols.iter().map(|c| Cell::from(c.title.clone())));
+    for (i, c) in cols.iter().enumerate() {
+        if look.lines && i > 0 {
+            header.push(sep());
+        }
+        header.push(Cell::from(look.line(RSpan::from(c.title.clone()))));
+    }
     if tags {
         let w = m
             .rows
@@ -596,13 +634,16 @@ fn table(
                 UNSELECTED
             };
             let mut cells = vec![Cell::from(RSpan::from(mark).green())];
-            cells.extend(cols.iter().map(|c| {
-                Cell::from(
-                    r.cells
-                        .get(&c.key)
-                        .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now)),
-                )
-            }));
+            for (i, c) in cols.iter().enumerate() {
+                if look.lines && i > 0 {
+                    cells.push(sep());
+                }
+                let v = r
+                    .cells
+                    .get(&c.key)
+                    .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
+                cells.push(Cell::from(look.line(v)));
+            }
             if tags {
                 cells.push(Cell::from(r.tag.as_ref().map_or_else(
                     || RSpan::from(""),

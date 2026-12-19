@@ -19,6 +19,16 @@ use serde_json::Value as Json;
 use vett_engine::LuauType;
 use vett_view::{DefaultView, FormField, FormFieldKind, ViewModel};
 
+/// How text sits in table cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum CellAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
 /// A colour intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, LuauType)]
 #[serde(rename_all = "snake_case")]
@@ -240,6 +250,12 @@ pub enum GuiWidget {
         show_tags: Option<bool>,
         /// Text when no row passes.
         empty: Option<String>,
+        /// Lines between columns (default true).
+        #[serde(default)]
+        lines: Option<bool>,
+        /// Cell text alignment (default centered).
+        #[serde(default)]
+        align: Option<CellAlign>,
     },
     List {
         #[serde(deserialize_with = "list")]
@@ -439,6 +455,8 @@ impl DefaultView for GuiWidget {
                     columns: None,
                     show_tags: None,
                     empty: None,
+                    lines: None,
+                    align: None,
                 })),
                 Node(Box::new(GuiWidget::Hints {})),
             ],

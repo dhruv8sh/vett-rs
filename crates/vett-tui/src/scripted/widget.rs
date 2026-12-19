@@ -220,6 +220,16 @@ fn yes() -> bool {
     true
 }
 
+/// How text sits in table cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
 /// A TUI widget. See the vocabulary table in the tab-model spec.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -271,6 +281,12 @@ pub enum TuiWidget {
         /// Shown when no row passes; default `"nothing here"`.
         #[serde(default)]
         empty: Option<String>,
+        /// Lines between columns; default true.
+        #[serde(default)]
+        lines: Option<bool>,
+        /// Cell text alignment; default centered.
+        #[serde(default)]
+        align: Option<Align>,
     },
     List {
         #[serde(deserialize_with = "list")]
@@ -493,6 +509,8 @@ impl DefaultView for TuiWidget {
                         columns: None,
                         show_tags: None,
                         empty: None,
+                        lines: None,
+                        align: None,
                     }
                     .into(),
                     TuiWidget::Hints {}.into(),

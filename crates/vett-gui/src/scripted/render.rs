@@ -116,10 +116,16 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             columns,
             show_tags,
             empty,
+            lines,
+            align,
         } => table(
             ui,
             columns.as_deref(),
-            show_tags.unwrap_or(true),
+            TableLook {
+                tags: show_tags.unwrap_or(true),
+                lines: lines.unwrap_or(true),
+                align: align.unwrap_or_default(),
+            },
             empty.as_deref(),
             cx,
         ),
@@ -828,10 +834,42 @@ pub fn help_job(help: &str) -> egui::text::LayoutJob {
     job
 }
 
+/// How a table draws: tags, column lines, alignment.
+#[derive(Clone, Copy)]
+struct TableLook {
+    tags: bool,
+    lines: bool,
+    align: super::widget::CellAlign,
+}
+
+impl TableLook {
+    fn layout(self) -> Layout {
+        use super::widget::CellAlign;
+        match self.align {
+            CellAlign::Left => Layout::left_to_right(Align::Center),
+            CellAlign::Center => Layout::centered_and_justified(egui::Direction::LeftToRight),
+            CellAlign::Right => Layout::right_to_left(Align::Center),
+        }
+    }
+
+    /// A rule at the left edge of every column but the first.
+    fn rule(self, ui: &Ui, column: usize) {
+        if self.lines && column > 0 {
+            let r = ui.max_rect();
+            let x = r.left() - ui.spacing().item_spacing.x / 2.0;
+            ui.painter().vline(
+                x,
+                r.y_range(),
+                ui.visuals().widgets.noninteractive.bg_stroke,
+            );
+        }
+    }
+}
+
 fn table(
     ui: &mut Ui,
     keys: Option<&[String]>,
-    show_tags: bool,
+    look: TableLook,
     empty: Option<&str>,
     cx: &mut Cx<'_>,
 ) {
@@ -844,7 +882,7 @@ fn table(
         return;
     }
     let cols = table_columns(data, keys);
-    let show_tags = show_tags && data.rows.iter().any(|r| r.tag.is_some());
+    let show_tags = look.tags && data.rows.iter().any(|r| r.tag.is_some());
     let mods = ui.input(|i| i.modifiers);
     let mut clicked = None;
     let mut open = None;
@@ -853,7 +891,7 @@ fn table(
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
+        .cell_layout(look.layout())
         .auto_shrink([false, false]);
     if show_tags {
         builder = builder.column(TableColumn::auto().at_least(60.0));
@@ -871,8 +909,9 @@ fn table(
                     ui.label(RichText::new("tag").small().color(theme::TEXT3));
                 });
             }
-            for (_, title) in &cols {
+            for (i, (_, title)) in cols.iter().enumerate() {
                 h.col(|ui| {
+                    look.rule(ui, i + usize::from(show_tags));
                     ui.label(RichText::new(title).small().strong().color(theme::TEXT3));
                 });
             }
@@ -890,8 +929,9 @@ fn table(
                         }
                     });
                 }
-                for (key, _) in &cols {
+                for (c, (key, _)) in cols.iter().enumerate() {
                     row.col(|ui| {
+                        look.rule(ui, c + usize::from(show_tags));
                         let (hit, url) =
                             table_cell(ui, r, key, data.selected.contains(&r.id), cx.now);
                         if hit {
@@ -1280,6 +1320,90 @@ mod tests {
         for s in ["Name", "Updated", "alpha", "beta", "stale-tag", "3h ago"] {
             assert!(has(&texts, s), "{s} not drawn in {texts:?}");
         }
+    }
+
+    /// Vertical line segments and where the cell `text` is drawn, after one settled frame.
+    fn rules_and_text(frame: &Frame, text: &str) -> (usize, Option<egui::Rect>, egui::Rect) {
+        let ctx = egui::Context::default();
+        let mut forms = FormBuffers::default();
+        forms.sync(frame);
+        let mut out = Vec::new();
+        let mut last = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Body::Tree(t) = &frame.body {
+                        let mut cx = Cx {
+                            frame,
+                            forms: &mut forms,
+                            out: &mut out,
+                            now: "2026-12-19T12:00:00Z".parse().unwrap(),
+                        };
+                        widget(ui, t, &mut cx);
+                    }
+                });
+            });
+            o.textures_delta.clear();
+            last = Some(o);
+        }
+        let o = last.unwrap();
+        let mut rules = 0;
+        let mut at = None;
+        let mut clip = screen();
+        for c in &o.shapes {
+            match &c.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.01 =>
+                {
+                    rules += 1;
+                }
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    at = Some(t.visual_bounding_rect());
+                    clip = c.clip_rect;
+                }
+                _ => {}
+            }
+        }
+        (rules, at, clip)
+    }
+
+    #[test]
+    fn tables_draw_column_lines_and_center_text() {
+        let mut f = table_frame();
+        f.body = Body::Tree(tree(&json!({ "type": "table", "show_tags": false })));
+        let (with_lines, at, cell) = rules_and_text(&f, "alpha");
+        let at = at.expect("alpha drawn");
+        let gap = (at.center().x - cell.center().x).abs();
+        assert!(gap < 2.0, "centred in its cell: text {at:?}, cell {cell:?}");
+
+        f.body = Body::Tree(tree(
+            &json!({ "type": "table", "show_tags": false, "lines": false, "align": "left" }),
+        ));
+        let (without, at, cell) = rules_and_text(&f, "alpha");
+        // Two columns: a rule on the header and on each of the 2 rows; egui's own resize
+        // handle is the only vertical line left without them.
+        assert_eq!(with_lines - without, 3, "{with_lines} vs {without}");
+        let at = at.expect("alpha drawn");
+        assert!(
+            at.left() - cell.left() < 6.0,
+            "left-aligned: text {at:?}, cell {cell:?}"
+        );
+    }
+
+    #[test]
+    fn table_align_and_lines_decode() {
+        assert!(matches!(
+            tree(&json!({ "type": "table", "align": "right", "lines": false })),
+            GuiWidget::Table {
+                align: Some(super::super::widget::CellAlign::Right),
+                lines: Some(false),
+                ..
+            }
+        ));
     }
 
     #[test]
