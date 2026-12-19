@@ -13,8 +13,10 @@ members = [
   "crates/vett-client",
   "crates/vett-core",
   "crates/vett-daemon",
+  "crates/vett-engine",
   "crates/vett-launch",
   "crates/vett-paths",
+  "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-testkit",
   "crates/vett-tui",
@@ -33,8 +35,10 @@ default-members = [
   "crates/vett-client",
   "crates/vett-core",
   "crates/vett-daemon",
+  "crates/vett-engine",
   "crates/vett-launch",
   "crates/vett-paths",
+  "crates/vett-primitive-macro",
   "crates/vett-proc",
   "crates/vett-testkit",
   "crates/vett-tui",
@@ -57,9 +61,11 @@ vett-build = { version = "0.4.1", path = "crates/adapters/vett-build" }
 vett-client = { version = "0.4.1", path = "crates/vett-client" }
 vett-core = { version = "0.4.1", path = "crates/vett-core" }
 vett-daemon = { version = "0.4.1", path = "crates/vett-daemon" }
+vett-engine = { version = "0.4.1", path = "crates/vett-engine" }
 vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
+vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
 vett-system = { version = "0.4.1", path = "crates/adapters/vett-system" }
@@ -68,6 +74,14 @@ vett-tui = { version = "0.4.1", path = "crates/vett-tui" }
 vett-vcs-git = { version = "0.4.1", path = "crates/adapters/vett-vcs-git" }
 
 anyhow = "1"
+bitflags = { version = "2.13", features = ["serde"] }
+mlua = { version = "0.12", features = ["luau", "vendored", "async", "send", "serialize"] }
+proc-macro2 = "1"
+proptest = "1.11"
+quote = "1"
+stackfuture = "0.3"
+syn = { version = "2", features = ["full", "extra-traits"] }
+trybuild = "1"
 async-trait = "0.1"
 axum = "0.8"
 bytes = "1"

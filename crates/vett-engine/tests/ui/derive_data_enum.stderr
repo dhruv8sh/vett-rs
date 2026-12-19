@@ -1,0 +1,5 @@
+error: LuauType supports only unit variants: use a struct for data
+ --> tests/ui/derive_data_enum.rs:5:5
+  |
+5 |     A(u32),
+  |     ^

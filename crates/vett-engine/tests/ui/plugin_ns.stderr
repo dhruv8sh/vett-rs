@@ -1,0 +1,13 @@
+error: namespace `plugin` is reserved for plugins
+ --> tests/ui/plugin_ns.rs:4:18
+  |
+4 | #[primitive(ns = "plugin", caps = none, effect = read)]
+  |                  ^^^^^^^^
+
+warning: unused imports: `Cx` and `PrimError`
+ --> tests/ui/plugin_ns.rs:1:30
+  |
+1 | use vett_engine::{primitive, Cx, PrimError};
+  |                              ^^  ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

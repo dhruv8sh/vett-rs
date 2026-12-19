@@ -1,0 +1,5 @@
+error: LuauType does not support #[serde(flatten)]
+ --> tests/ui/derive_flatten.rs:5:5
+  |
+5 |     #[serde(flatten)]
+  |     ^

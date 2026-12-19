@@ -1,0 +1,5 @@
+error: a `read` primitive has no preview: it already changes nothing
+ --> tests/ui/read_with_preview.rs:4:64
+  |
+4 | #[primitive(ns = "demo", caps = none, effect = read, preview = p)]
+  |                                                                ^

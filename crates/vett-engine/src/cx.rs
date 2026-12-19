@@ -1,0 +1,292 @@
+//! The call context: who is calling, what they may do, and how. Built per call from cheap,
+//! shared parts (`Arc`s and `Copy` values) so it lives on the stack.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::caps::Caps;
+use crate::error::PrimError;
+use crate::journal::Journal;
+use crate::services::Services;
+
+/// How deep hooks and functions may call each other before the call fails with `Budget`.
+pub const MAX_DEPTH: u8 = 4;
+
+/// Where the calling code comes from. Decides the capability ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    /// Shipped with vett.
+    FirstParty,
+    /// The person's own packages in `<config>/lua`.
+    UserGlobal,
+    /// A repository's `.vett/lua`. Untrusted until `vett trust`.
+    Project { root: Arc<Path> },
+    /// An out-of-process plugin.
+    Plugin { name: Arc<str> },
+}
+
+impl Source {
+    /// The most a package from this source may be granted before any trust grant.
+    pub fn default_ceiling(&self) -> Caps {
+        match self {
+            Source::FirstParty | Source::UserGlobal => Caps::all(),
+            Source::Project { .. } => {
+                Caps::FORGE_READ | Caps::VCS_READ | Caps::STORE_READ | Caps::FS_READ
+            }
+            Source::Plugin { .. } => Caps::empty(),
+        }
+    }
+}
+
+/// What started this chain of calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Initiator {
+    /// A person pressed a key, clicked or ran a command: they see and confirm effects.
+    Person,
+    /// A hook reacting to an event: nobody is watching.
+    Hook,
+    /// A script run without a person (scheduled, `vett run --yes`).
+    Unattended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Live,
+    /// Mutating primitives return a preview and change nothing.
+    DryRun,
+}
+
+/// The package making a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Caller {
+    pub package: Arc<str>,
+    pub source: Source,
+}
+
+impl Caller {
+    pub fn new(package: impl Into<Arc<str>>, source: Source) -> Self {
+        Caller {
+            package: package.into(),
+            source,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Cx {
+    services: Arc<Services>,
+    caller: Caller,
+    grant: Caps,
+    /// Destructive primitives this caller may run without a person (from its manifest).
+    confirm_free: Arc<[Arc<str>]>,
+    initiator: Initiator,
+    mode: Mode,
+    journal: Arc<Journal>,
+    timeout: Option<Duration>,
+    depth: u8,
+    trace: u64,
+}
+
+impl std::fmt::Debug for Cx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cx")
+            .field("caller", &self.caller)
+            .field("grant", &self.grant)
+            .field("initiator", &self.initiator)
+            .field("mode", &self.mode)
+            .field("depth", &self.depth)
+            .field("trace", &self.trace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cx {
+    /// A context for `caller`. The grant is clamped to the source's ceiling unless a trust
+    /// grant widens it through [`Cx::with_trusted_grant`].
+    pub fn new(
+        services: Arc<Services>,
+        journal: Arc<Journal>,
+        caller: Caller,
+        grant: Caps,
+    ) -> Self {
+        let grant = grant & caller.source.default_ceiling();
+        Cx {
+            services,
+            caller,
+            grant,
+            confirm_free: Arc::from([]),
+            initiator: Initiator::Person,
+            mode: Mode::Live,
+            journal,
+            timeout: Some(Duration::from_secs(30)),
+            depth: 0,
+            trace: 0,
+        }
+    }
+
+    /// Sets the grant for a project package whose trust grant allows `trusted` beyond the
+    /// default ceiling. The result never exceeds `declared ∩ (ceiling ∪ trusted)`.
+    #[must_use]
+    pub fn with_trusted_grant(mut self, declared: Caps, trusted: Caps) -> Self {
+        self.grant = declared & (self.caller.source.default_ceiling() | trusted);
+        self
+    }
+
+    #[must_use]
+    pub fn with_initiator(mut self, i: Initiator) -> Self {
+        self.initiator = i;
+        self
+    }
+    #[must_use]
+    pub fn with_mode(mut self, m: Mode) -> Self {
+        self.mode = m;
+        self
+    }
+    #[must_use]
+    pub fn with_timeout(mut self, t: Option<Duration>) -> Self {
+        self.timeout = t;
+        self
+    }
+    #[must_use]
+    pub fn with_confirm_free(mut self, names: Arc<[Arc<str>]>) -> Self {
+        self.confirm_free = names;
+        self
+    }
+    #[must_use]
+    pub fn with_trace(mut self, trace: u64) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    /// The context for a nested call (a hook calling a function calling a primitive).
+    pub fn nested(&self) -> Result<Cx, PrimError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(PrimError::new(
+                crate::ErrKind::Budget,
+                format!("call depth {MAX_DEPTH} exceeded (a hook or function calls itself?)"),
+            ));
+        }
+        let mut cx = self.clone();
+        cx.depth += 1;
+        Ok(cx)
+    }
+
+    pub fn service<T: std::any::Any + Send + Sync>(&self) -> Result<Arc<T>, PrimError> {
+        self.services.get::<T>()
+    }
+    pub fn services(&self) -> &Arc<Services> {
+        &self.services
+    }
+    pub fn caller(&self) -> &Caller {
+        &self.caller
+    }
+    pub fn grant(&self) -> Caps {
+        self.grant
+    }
+    pub fn initiator(&self) -> Initiator {
+        self.initiator
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn is_dry_run(&self) -> bool {
+        self.mode == Mode::DryRun
+    }
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+    pub fn trace(&self) -> u64 {
+        self.trace
+    }
+    pub fn is_confirm_free(&self, primitive: &str) -> bool {
+        self.confirm_free.iter().any(|n| &**n == primitive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx(source: Source, grant: Caps) -> Cx {
+        Cx::new(
+            Arc::new(Services::new()),
+            Arc::new(Journal::new(8)),
+            Caller::new("pkg", source),
+            grant,
+        )
+    }
+
+    #[test]
+    fn grant_is_clamped_to_source_ceiling() {
+        let root: Arc<Path> = Arc::from(Path::new("/r"));
+        let c = cx(Source::Project { root }, Caps::all());
+        assert_eq!(
+            c.grant(),
+            Source::Project {
+                root: Arc::from(Path::new("/r"))
+            }
+            .default_ceiling()
+        );
+        assert!(!c.grant().contains(Caps::EXEC));
+        assert_eq!(
+            cx(Source::Plugin { name: "p".into() }, Caps::all()).grant(),
+            Caps::empty()
+        );
+        assert_eq!(cx(Source::UserGlobal, Caps::EXEC).grant(), Caps::EXEC);
+    }
+
+    #[test]
+    fn trust_widens_only_what_was_declared() {
+        let root: Arc<Path> = Arc::from(Path::new("/r"));
+        let c = cx(Source::Project { root }, Caps::empty())
+            .with_trusted_grant(Caps::EXEC | Caps::FORGE_READ, Caps::EXEC | Caps::AGENT);
+        assert_eq!(c.grant(), Caps::EXEC | Caps::FORGE_READ);
+    }
+
+    #[test]
+    fn nesting_stops_at_max_depth() {
+        let mut c = cx(Source::FirstParty, Caps::all());
+        for _ in 0..MAX_DEPTH {
+            c = c.nested().unwrap();
+        }
+        assert_eq!(c.depth(), MAX_DEPTH);
+        assert_eq!(c.nested().unwrap_err().kind, crate::ErrKind::Budget);
+    }
+
+    #[test]
+    fn confirm_free_matches_exact_names() {
+        let c = cx(Source::FirstParty, Caps::all())
+            .with_confirm_free(Arc::from([Arc::<str>::from("worktree.remove")]));
+        assert!(c.is_confirm_free("worktree.remove"));
+        assert!(!c.is_confirm_free("worktree"));
+    }
+
+    #[test]
+    fn defaults_are_safe() {
+        let c = cx(Source::FirstParty, Caps::all());
+        assert_eq!(c.mode(), Mode::Live);
+        assert_eq!(c.initiator(), Initiator::Person);
+        assert_eq!(c.timeout(), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn stays_on_the_stack() {
+        assert!(
+            std::mem::size_of::<Cx>() <= 128,
+            "{}",
+            std::mem::size_of::<Cx>()
+        );
+    }
+}

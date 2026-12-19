@@ -1,0 +1,22 @@
+[package]
+name = "vett-primitive-macro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The #[primitive] and #[derive(LuauType)] macros for vett-engine"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true
