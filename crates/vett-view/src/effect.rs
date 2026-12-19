@@ -7,7 +7,8 @@ use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
 
 /// The effect keys a handler may return.
 pub const EFFECT_KEYS: &[&str] = &[
-    "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy", "open_url",
+    "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy",
+    "open_url", "form",
 ];
 
 /// One thing for the frontend to do. `state` is applied by the [`TabView`](crate::TabView)
@@ -61,10 +62,15 @@ impl Effect {
     }
 }
 
+/// A form id and the values to set.
+pub(crate) type FormSet = (String, Map<String, Json>);
+
 /// Parsed handler output.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Parsed {
     pub state: Option<Json>,
+    /// `form = { id, values }`: values to set, applied by the instance.
+    pub form: Option<FormSet>,
     pub effects: Vec<Effect>,
 }
 
@@ -84,6 +90,40 @@ fn kind(v: &Json) -> &'static str {
         Json::String(_) => "a string",
         Json::Array(_) => "a list",
         Json::Object(_) => "a table",
+    }
+}
+
+/// `form = { id, values }`.
+fn parse_form(v: Option<&Json>) -> Result<Option<FormSet>, String> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Object(f)) => {
+            for k in f.keys() {
+                if k != "id" && k != "values" {
+                    return Err(format!("unknown `form` key `{k}`; use `id` and `values`"));
+                }
+            }
+            let id = match f.get("id") {
+                Some(Json::String(id)) => id.clone(),
+                _ => return Err("`form.id` must be a string".into()),
+            };
+            let values = match f.get("values") {
+                None | Some(Json::Null) => Map::new(),
+                Some(Json::Array(a)) if a.is_empty() => Map::new(),
+                Some(Json::Object(v)) => v.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "`form.values` must be a table, got {}",
+                        kind(other)
+                    ));
+                }
+            };
+            Ok(Some((id, values)))
+        }
+        Some(other) => Err(format!(
+            "`form` must be a table {{ id, values }}, got {}",
+            kind(other)
+        )),
     }
 }
 
@@ -112,8 +152,10 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
     }
     let mut out = Parsed {
         state: m.get("state").filter(|s| !s.is_null()).cloned(),
+        form: None,
         effects: Vec::new(),
     };
+    out.form = parse_form(m.get("form"))?;
     if let Some(s) = &out.state
         && !matches!(s, Json::Object(_) | Json::Array(_))
     {
@@ -206,6 +248,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(out.state, Some(json!({ "n": 1 })));
+        assert_eq!(out.form, None);
         assert_eq!(
             out.effects,
             vec![
@@ -221,6 +264,34 @@ mod tests {
                 Effect::Copy("c".into()),
                 Effect::OpenUrl("https://x".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn form_effects_parse() {
+        let out = p(json!({ "form": { "id": "new", "values": { "title": "t" } } })).unwrap();
+        let (id, values) = out.form.unwrap();
+        assert_eq!(id, "new");
+        assert_eq!(values["title"], "t");
+        assert!(
+            p(json!({ "form": { "values": {} } }))
+                .unwrap_err()
+                .contains("form.id")
+        );
+        assert!(
+            p(json!({ "form": { "id": "f", "vals": {} } }))
+                .unwrap_err()
+                .contains("`vals`")
+        );
+        assert!(
+            p(json!({ "form": "x" }))
+                .unwrap_err()
+                .contains("`form` must be a table")
+        );
+        assert!(
+            p(json!({ "from": {} }))
+                .unwrap_err()
+                .contains("did you mean `form`?")
         );
     }
 

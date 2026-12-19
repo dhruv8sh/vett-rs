@@ -31,7 +31,13 @@
 //! # Effects
 //!
 //! A key handler returns any of `state`, `action` (+ `args`, `rows`, `dry_run`), `query`,
-//! `open_tab`, `notify`, `copy`, `open_url`. See [`Effect`].
+//! `open_tab`, `notify`, `copy`, `open_url`, `form = { id, values }`. See [`Effect`].
+//!
+//! # Forms
+//!
+//! A `form` widget's values live in Rust, per instance and form `id`, and survive deltas.
+//! Views read them as `state.forms[id]` (also `model.forms`). Shells call
+//! [`TabView::form_declare`], [`TabView::form_set`] and [`TabView::form_submit`].
 //!
 //! # Power
 //!
@@ -40,6 +46,7 @@
 
 mod effect;
 mod error;
+mod form;
 mod host;
 mod keymap;
 mod model;
@@ -48,6 +55,7 @@ mod view;
 
 pub use effect::{EFFECT_KEYS, Effect};
 pub use error::ViewError;
+pub use form::{FieldKind as FormFieldKind, FormError, FormField};
 pub use host::{ViewHost, ViewHostBuilder};
 pub use keymap::{Builtin, KeyMap};
 pub use model::{ViewModel, Window, row_json};

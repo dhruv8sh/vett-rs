@@ -14,6 +14,7 @@ use vett_query::Problem;
 
 use crate::effect::{self, Effect};
 use crate::error::ViewError;
+use crate::form::{FormError, FormField, Forms};
 use crate::host::ViewHost;
 use crate::keymap::{Builtin, KeyMap};
 use crate::model::{ViewModel, Window};
@@ -82,6 +83,7 @@ pub struct TabView<W> {
     height: Option<usize>,
     first: usize,
     state: Json,
+    forms: Forms,
     init_error: Option<ViewError>,
     resync: bool,
     _widget: PhantomData<fn() -> W>,
@@ -109,6 +111,7 @@ where
             height: None,
             first: 0,
             state: Json::Object(serde_json::Map::new()),
+            forms: Forms::default(),
             init_error: None,
             resync: false,
             _widget: PhantomData,
@@ -426,11 +429,55 @@ where
         }
     }
 
-    /// `(model, state)`; the state is also at `model.state`.
+    /// `(model, state)`; the state is also at `model.state`, and form values are at
+    /// `state.forms` and `model.forms`.
     fn lua_args(&self) -> Vec<Json> {
+        let forms = self.forms.to_json();
+        let mut state = self.state.clone();
+        if let Json::Object(m) = &mut state {
+            m.insert("forms".into(), forms.clone());
+        }
         let mut m = self.model().to_json();
-        m["state"] = self.state.clone();
-        vec![m, self.state.clone()]
+        m["state"] = state.clone();
+        m["forms"] = forms;
+        vec![m, state]
+    }
+
+    // ---- forms ----
+
+    /// Declares the fields of form `id` (from the `form` widget the shell renders), so
+    /// values are checked against each field's kind and `required` is enforced at submit.
+    /// Values already set are kept.
+    pub fn form_declare(&mut self, id: &str, fields: Vec<FormField>) {
+        self.forms.declare(id, fields);
+    }
+
+    /// Sets field `key` of form `id`; `null` clears it. Text, secret and select take a
+    /// string, check a bool, multi a list of strings (undeclared fields: any of those).
+    pub fn form_set(&mut self, id: &str, key: &str, value: Json) -> Result<(), FormError> {
+        self.forms.set(id, key, value)
+    }
+
+    /// The current values of form `id` (empty if none).
+    pub fn form_values(&self, id: &str) -> serde_json::Map<String, Json> {
+        self.forms.values(id)
+    }
+
+    /// Clears the values of form `id`.
+    pub fn form_clear(&mut self, id: &str) {
+        self.forms.clear(id);
+    }
+
+    /// The action a submit runs: the form's values merged under `args` (explicit args win),
+    /// on the default [action rows](TabView::action_rows). Refused when a required field is
+    /// empty. The values are kept; call [`TabView::form_clear`] once the action succeeds.
+    pub fn form_submit(&self, id: &str, action: &str, args: Json) -> Result<Effect, FormError> {
+        Ok(Effect::Action {
+            action: action.to_owned(),
+            rows: self.action_rows(),
+            args: self.forms.submit_args(id, args)?,
+            dry_run: false,
+        })
     }
 
     /// Renders the widget tree. Errors (raised, over budget, or an invalid tree) come back
@@ -482,8 +529,17 @@ where
                     message,
                 }
             })?;
+            if let Some((id, values)) = &parsed.form {
+                self.forms
+                    .set_all(id, values)
+                    .map_err(|e| ViewError::Effects {
+                        view: name.clone(),
+                        key: key.to_owned(),
+                        message: e.to_string(),
+                    })?;
+            }
             if let Some(s) = parsed.state {
-                self.state = s;
+                self.state = strip_forms(s);
             }
             for e in &parsed.effects {
                 if let Effect::Query(q) = e {
@@ -540,6 +596,14 @@ where
         }
         out
     }
+}
+
+/// Form values live in Rust; a `forms` key a view puts in its state is dropped.
+fn strip_forms(mut s: Json) -> Json {
+    if let Json::Object(m) = &mut s {
+        m.remove("forms");
+    }
+    s
 }
 
 /// Deserializes a widget tree, or says where it is wrong.
