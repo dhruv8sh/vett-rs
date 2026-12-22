@@ -9,6 +9,9 @@ use vett_sdk::{Host, Package};
 
 const TAB: &str = "worktrees";
 
+/// The package's `package.ron`, as vett installs it.
+pub const MANIFEST: &str = include_str!("../package.ron");
+
 pub struct Worktrees;
 
 fn known(tab: &str) -> Result<(), Error> {

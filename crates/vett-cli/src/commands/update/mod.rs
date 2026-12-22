@@ -245,6 +245,10 @@ async fn rollback(ctx: &Ctx, install: &Install, dir: &Path, yes: bool) -> CmdRes
     let _lock = lock(dir)?;
     let restored = swap::rollback(&exe, VERSION, &kept)
         .map_err(|e| ErrorBody::internal(format!("rolling back failed, nothing changed: {e}")))?;
+    let packages = swap::kept_packages(&kept);
+    if packages.is_dir() {
+        install_packages(&packages, &exe, &kept);
+    }
     say(
         ctx,
         &format!("vett {restored} is restored at {}", exe.display()),
@@ -513,12 +517,23 @@ async fn release_update(tag: &str, exe: &Path, dir: &Path) -> Result<(), ErrorBo
     let new = find_binary(&unpacked, 3)
         .ok_or_else(|| ErrorBody::internal(format!("{name} holds no `vett` binary")))?;
     verify_binary(&new, version).await?;
-    swap::install(&new, exe, VERSION, &Kept::in_dir(dir)).map_err(|e| {
+    let kept = Kept::in_dir(dir);
+    swap::install(&new, exe, VERSION, &kept).map_err(|e| {
         ErrorBody::internal(format!(
             "cannot replace {}: {e}; the installed vett was left as it was",
             exe.display()
         ))
-    })
+    })?;
+    install_packages(new.parent().unwrap_or(&unpacked), exe, &kept);
+    Ok(())
+}
+
+/// The package binaries that came with the new vett. vett itself is replaced already, so a
+/// failure only warns.
+fn install_packages(from: &Path, exe: &Path, kept: &Kept) {
+    if let Err(e) = swap::install_packages(from, exe, kept) {
+        eprintln!("vett: could not install the first-party packages beside it: {e}");
+    }
 }
 
 fn git(repo: &Path) -> Command {
@@ -597,6 +612,10 @@ async fn source_update(
         let staged =
             swap::stage(exe, VERSION, &kept).map_err(|e| io_error("cannot keep", exe, &e))?;
         let mut cargo = Command::new("cargo");
+        // cargo replaces the package binaries with vett's own.
+        if let Err(e) = swap::keep_packages(exe, &kept) {
+            eprintln!("vett: could not keep the replaced packages for --rollback: {e}");
+        }
         cargo
             .args(["install", "--locked", "--force", "--path"])
             .arg(worktree.path.join("crates/vett-cli"))
@@ -626,6 +645,7 @@ async fn source_update(
             exe.display()
         ))
     })?;
+    install_packages(new.parent().unwrap_or(dir), exe, &kept);
     Ok(exe.to_path_buf())
 }
 

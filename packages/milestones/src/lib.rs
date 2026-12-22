@@ -13,6 +13,9 @@ use vett_sdk::{Host, Package};
 const MILESTONES: &str = "milestones";
 const ITEMS: &str = "milestone_items";
 
+/// The package's `package.ron`, as vett installs it.
+pub const MANIFEST: &str = include_str!("../package.ron");
+
 pub struct Milestones;
 
 impl Package for Milestones {

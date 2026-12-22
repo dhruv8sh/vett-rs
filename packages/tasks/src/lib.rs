@@ -7,6 +7,9 @@ use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
+/// The package's `package.ron`, as vett installs it.
+pub const MANIFEST: &str = include_str!("../package.ron");
+
 pub struct Tasks;
 
 impl Package for Tasks {

@@ -9,6 +9,8 @@ categories.workspace = true
 keywords.workspace = true
 readme = "../../README.md"
 description = "Orchestrate agentic development and review"
+# Beside `vett`, src/bin holds the first-party packages, which ship with it.
+default-run = "vett"
 
 [[bin]]
 name = "vett"
@@ -22,6 +24,15 @@ vett-daemon.workspace = true
 vett-paths.workspace = true
 vett-tui.workspace = true
 vett-launch.workspace = true
+vett-sdk.workspace = true
+vett-pkg-builds.workspace = true
+vett-pkg-dashboard.workspace = true
+vett-pkg-milestones.workspace = true
+vett-pkg-prs.workspace = true
+vett-pkg-reviews.workspace = true
+vett-pkg-settings.workspace = true
+vett-pkg-tasks.workspace = true
+vett-pkg-worktrees.workspace = true
 vett-host.workspace = true
 clap.workspace = true
 comfy-table.workspace = true

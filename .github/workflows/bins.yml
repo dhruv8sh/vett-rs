@@ -77,13 +77,18 @@ jobs:
       - name: Static check
         if: matrix.musl
         run: |
-          file target/${{ matrix.target }}/dist/vett | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
+          for bin in target/${{ matrix.target }}/dist/vett target/${{ matrix.target }}/dist/vett-pkg-*[!d]; do
+            file "$bin" | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
+          done
       - name: Package
         shell: bash
         run: |
           name=vett-${GITHUB_SHA::7}-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/dist/vett README.md LICENSE "$name"/
+          for p in builds dashboard milestones prs reviews settings tasks worktrees; do
+            cp target/${{ matrix.target }}/dist/vett-pkg-$p "$name"/
+          done
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "NAME=$name" >> "$GITHUB_ENV"
