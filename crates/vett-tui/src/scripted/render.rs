@@ -373,46 +373,70 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
 /// A sidebar's width when the view gives none.
 pub const SIDEBAR_WIDTH: u16 = 24;
 
-/// The narrowest a table column without a width gets.
-const MIN_FILL: u16 = 10;
+/// What a table column wants: the width its view asks for, and the width of its widest text.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    asked: Option<u16>,
+    content: u16,
+}
 
-/// A column this narrow is not shrunk.
-const SMALL: u16 = 3;
-
-/// Where fixed columns would leave one without a width next to nothing, shrinks them all
-/// in proportion to make room for it.
-fn fit(widths: &mut [Constraint], total: u16) {
-    let fills = widths.iter().filter(|w| **w == Constraint::Fill(1)).count();
-    let fixed: u32 = widths
-        .iter()
-        .filter_map(|w| match w {
-            Constraint::Length(n) if *n > SMALL => Some(u32::from(*n)),
-            _ => None,
-        })
-        .sum();
-    // Everything that does not shrink: small columns, and a cell between columns.
-    let rigid: u32 = widths
-        .iter()
-        .map(|w| match w {
-            Constraint::Length(n) if *n <= SMALL => u32::from(*n) + 1,
-            _ => 1,
-        })
-        .sum();
-    let fills = u32::try_from(fills).unwrap_or(0) * u32::from(MIN_FILL);
-    let room = u32::from(total).saturating_sub(rigid + fills);
-    if fills == 0 || fixed <= room {
-        return;
-    }
-    for w in widths {
-        match w {
-            Constraint::Length(n) if *n > SMALL => {
-                let scaled = u32::from(*n) * room / fixed;
-                *n = u16::try_from(scaled).unwrap_or(*n).max(SMALL);
-            }
-            Constraint::Fill(_) => *w = Constraint::Min(MIN_FILL),
-            _ => {}
+/// The column widths for `room` cells (gaps between columns already taken off).
+///
+/// The asked widths are used, and the other columns share what is left equally, while that
+/// cuts none of their texts. Otherwise columns get no more than they show: the ones needing
+/// little keep all of it, and the long ones split the rest, so a narrow terminal cuts names
+/// and paths rather than every column.
+fn fit(wants: &[Want], room: u16) -> Vec<u16> {
+    let room = usize::from(room);
+    let fixed: usize = wants.iter().filter_map(|w| w.asked).map(usize::from).sum();
+    let fills = wants.iter().filter(|w| w.asked.is_none()).count();
+    if fills > 0 && fixed < room {
+        let share = (room - fixed) / fills;
+        if wants
+            .iter()
+            .all(|w| w.asked.is_some() || usize::from(w.content) <= share)
+        {
+            let mut rest = (room - fixed) % fills;
+            return wants
+                .iter()
+                .map(|w| {
+                    w.asked.unwrap_or_else(|| {
+                        let extra = usize::from(rest > 0);
+                        rest -= extra;
+                        u16::try_from(share + extra).unwrap_or(u16::MAX)
+                    })
+                })
+                .collect();
         }
     }
+    let need: Vec<usize> = wants
+        .iter()
+        .map(|w| usize::from(w.asked.map_or(w.content, |a| a.min(w.content))).max(1))
+        .collect();
+    let mut order: Vec<usize> = (0..need.len()).collect();
+    order.sort_by_key(|&i| need[i]);
+    let mut widths = vec![0; need.len()];
+    let mut left = room;
+    for (done, &i) in order.iter().enumerate() {
+        widths[i] = need[i].min(left / (need.len() - done));
+        left -= widths[i];
+    }
+    // Spare cells go to the columns that fill, else to the last.
+    if left > 0 && !widths.is_empty() {
+        let mut to: Vec<usize> = (0..widths.len())
+            .filter(|&i| wants[i].asked.is_none())
+            .collect();
+        if to.is_empty() {
+            to.push(widths.len() - 1);
+        }
+        for (k, &i) in to.iter().enumerate() {
+            widths[i] += left / to.len() + usize::from(k < left % to.len());
+        }
+    }
+    widths
+        .into_iter()
+        .map(|w| u16::try_from(w).unwrap_or(u16::MAX))
+        .collect()
 }
 
 /// The most rows a `scroll` lays its child out in.
@@ -746,35 +770,70 @@ fn table(
     }
     let tags = look.tags && m.rows.iter().any(|r| r.tag.is_some());
     // Columns: the selection mark, then each column, with a one-cell `│` column between
-    // columns when `lines` is on (ratatui tables have no column rules of their own).
+    // columns when `lines` is on (ratatui tables have no column rules of their own), then
+    // the rule tags.
     let sep = || Cell::from(RSpan::styled("│", Style::new().add_modifier(Modifier::DIM)));
+    let tag_width = m
+        .rows
+        .iter()
+        .filter_map(|r| r.tag.as_ref())
+        .map(|t| RSpan::from(t.label.as_str()).width() + 2)
+        .max()
+        .map(|w| u16::try_from(w).unwrap_or(u16::MAX));
+    let cell = |r: &vett_protocol::Row, c: &Column| -> RSpan<'static> {
+        let mut v = r
+            .cells
+            .get(&c.key)
+            .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
+        if let Some(s) = r.styles.get(&c.key) {
+            v = v.patch_style(cell_style(s));
+        }
+        v
+    };
+    let wants: Vec<Want> = cols
+        .iter()
+        .map(|c| Want {
+            asked: c.width,
+            content: m
+                .rows
+                .iter()
+                .map(|r| cell(r, c).width())
+                .chain([RSpan::from(c.title.as_str()).width()])
+                .max()
+                .map_or(0, |w| u16::try_from(w).unwrap_or(u16::MAX)),
+        })
+        .collect();
+    let between = if look.lines {
+        cols.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let tag_room = tag_width.filter(|_| tags).unwrap_or(0);
+    let gaps = cols.len() + between + usize::from(tag_room > 0);
+    let taken = 3 + u16::try_from(between + gaps).unwrap_or(u16::MAX);
+    let fitted = fit(&wants, area.width.saturating_sub(taken + tag_room));
+    let shown = |span: RSpan<'static>, width: u16| -> Line<'static> {
+        if span.width() <= usize::from(width) {
+            return look.line(span);
+        }
+        // A path's end says which it is; any other text's start does.
+        if span.content.starts_with(['/', '~']) {
+            return Line::from(RSpan::styled(tail(&span.content, width), span.style));
+        }
+        ellipsize(&Line::from(span), usize::from(width))
+    };
     let mut widths = vec![Constraint::Length(3)];
-    for (i, c) in cols.iter().enumerate() {
+    let mut header: Vec<Cell> = vec![Cell::from("")];
+    for (i, (c, w)) in cols.iter().zip(&fitted).enumerate() {
         if look.lines && i > 0 {
             widths.push(Constraint::Length(1));
-        }
-        widths.push(match c.width {
-            Some(w) => Constraint::Length(w),
-            None => Constraint::Fill(1),
-        });
-    }
-    fit(&mut widths, area.width);
-    let mut header: Vec<Cell> = vec![Cell::from("")];
-    for (i, c) in cols.iter().enumerate() {
-        if look.lines && i > 0 {
             header.push(sep());
         }
-        header.push(Cell::from(look.line(RSpan::from(c.title.clone()))));
+        widths.push(Constraint::Length(*w));
+        header.push(Cell::from(shown(RSpan::from(c.title.clone()), *w)));
     }
     if tags {
-        let w = m
-            .rows
-            .iter()
-            .filter_map(|r| r.tag.as_ref())
-            .map(|t| t.label.chars().count() + 2)
-            .max()
-            .unwrap_or(0);
-        widths.push(Constraint::Length(u16::try_from(w).unwrap_or(u16::MAX)));
+        widths.push(Constraint::Length(tag_room));
         header.push(Cell::from(""));
     }
     let cursor = m.cursor_in_rows();
@@ -785,18 +844,11 @@ fn table(
         .map(|(i, r)| {
             let mark = check_box(m.selected.contains(&r.id));
             let mut cells = vec![Cell::from(mark)];
-            for (i, c) in cols.iter().enumerate() {
+            for (i, (c, w)) in cols.iter().zip(&fitted).enumerate() {
                 if look.lines && i > 0 {
                     cells.push(sep());
                 }
-                let mut v = r
-                    .cells
-                    .get(&c.key)
-                    .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
-                if let Some(s) = r.styles.get(&c.key) {
-                    v = v.patch_style(cell_style(s));
-                }
-                cells.push(Cell::from(look.line(v)));
+                cells.push(Cell::from(shown(cell(r, c), *w)));
             }
             if tags {
                 cells.push(Cell::from(r.tag.as_ref().map_or_else(
@@ -1205,6 +1257,21 @@ fn cut(line: &Line<'static>, width: usize) -> Line<'static> {
         out.push(RSpan::from("…").dim());
     }
     Line::from(out)
+}
+
+/// `…` and as much of the end of `text` as fits in `width` cells.
+fn tail(text: &str, width: u16) -> String {
+    let mut room = usize::from(width).saturating_sub(1);
+    let mut kept: Vec<char> = Vec::new();
+    for c in text.chars().rev() {
+        let w = text_width(c.encode_utf8(&mut [0; 4]));
+        if w > room {
+            break;
+        }
+        room -= w;
+        kept.push(c);
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
 }
 
 /// A row of short widgets: each at its width, `gap` apart; what does not fit becomes `…`.

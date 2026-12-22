@@ -2385,6 +2385,42 @@ async fn table_always_shows_boxes() {
 }
 
 #[tokio::test]
+async fn a_narrow_table_keeps_short_cells_and_cuts_long_ones_at_the_end() {
+    let mut snapshot = snap(
+        "t",
+        1,
+        vec![
+            row("a", "alpha")
+                .cell("name", "fix-the-login-redirect-loop-after-expiry")
+                .cell("state", "planned")
+                .cell("path", "/home/someone/worktrees/widgets/speed-up-ci"),
+        ],
+    );
+    snapshot.columns = vec![
+        col("name", "task", ValueKind::String),
+        Column {
+            width: Some(11),
+            ..col("state", "state", ValueKind::String)
+        },
+        col("path", "worktree", ValueKind::String),
+    ];
+    let v = instance(snapshot).await;
+    let table = ok(r#"{ "type": "table" }"#);
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 50, 3).0);
+    assert!(text.contains("planned"), "{text}");
+    assert!(text.contains("fix-the"), "{text}");
+    // A path keeps its end.
+    assert!(
+        text.contains("speed-up-ci") || text.contains("up-ci"),
+        "{text}"
+    );
+    assert!(text.contains('…'), "{text}");
+    // Room for everything: nothing is cut.
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 140, 3).0);
+    assert!(!text.contains('…'), "{text}");
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {
