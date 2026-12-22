@@ -17,6 +17,7 @@ pub enum Tone {
     Warning,
     Danger,
     Muted,
+    Accent,
 }
 
 impl Tone {

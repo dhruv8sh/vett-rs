@@ -1,5 +1,6 @@
-//! What vett's first-party packages share: reading rows and the list model, view state,
-//! widget trees, effects, commands and tab specifications.
+//! The component library for vett packages: reading rows and the list model, view state,
+//! widget trees, the canvas, theme color roles, effects, commands and tab specifications.
+//! vett's own packages are built on it, and it is public API for anyone's.
 //!
 //! Widgets and effects are plain JSON in the shape the TUI and GUI renderers accept. Build
 //! them with these helpers and pass the finished value through [`prune`], which drops the
@@ -18,14 +19,17 @@
     reason = "widget builders take owned trees so call sites nest without borrows"
 )]
 
+mod canvas;
 mod cell;
 mod command;
 mod draft;
 mod spec;
 mod state;
+mod theme;
 mod view;
 mod widget;
 
+pub use canvas::{canvas, draw_circle, draw_line, draw_rect, draw_text};
 pub use cell::{empty, num, s, tone_of, truthy, uri, v};
 pub use command::{
     command, copy, label_edit, notify, open_tab, open_url, page_commands, pass, run_page_command,
@@ -34,6 +38,8 @@ pub use command::{
 pub use draft::{draft_result, draft_wizard, drafted};
 pub use spec::{column, declared_action, field, rule};
 pub use state::{ViewState, close, detail_open, open};
+pub use theme::Role;
+pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
 pub use view::{Model, on_row};
 pub use widget::{
     Page, TabPage, TableOpts, badge, block, button, card, col, counts, dashboard, field_spec, fill,

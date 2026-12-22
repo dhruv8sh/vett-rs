@@ -7,12 +7,12 @@ use ratatui::style::Style;
 use vett_view::{CanvasColor, CanvasOp};
 
 use super::widget::Tone;
-use crate::theme::{key_style, tone_style};
+use crate::theme::tone_style;
 
 fn style(color: Option<CanvasColor>) -> Style {
     match color {
         None => Style::new(),
-        Some(CanvasColor::Accent) => key_style(),
+        Some(CanvasColor::Accent) => tone_style(Some(Tone::Accent)),
         Some(c) => tone_style(Some(match c {
             CanvasColor::Info => Tone::Info,
             CanvasColor::Success => Tone::Success,

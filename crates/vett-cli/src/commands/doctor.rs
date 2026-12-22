@@ -179,7 +179,7 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         None
     };
 
-    let issues = collect_issues(
+    let mut issues = collect_issues(
         &build,
         &install,
         repo_head.as_deref(),
@@ -190,6 +190,17 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         &tools,
         gh_authenticated,
         interactive,
+    );
+    issues.extend(
+        vett_host::bindings::check_offline(&ctx.paths)
+            .into_iter()
+            .map(|message| DoctorIssue {
+                id: "packages.config".to_string(),
+                severity: Severity::Warning,
+                message,
+                fixable: false,
+                hint: Some("see docs/packages.md".into()),
+            }),
     );
     let ok = !issues.iter().any(|i| i.severity == Severity::Error);
 

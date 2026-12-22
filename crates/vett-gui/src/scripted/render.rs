@@ -26,6 +26,7 @@ pub fn tone_color(t: Tone) -> Color32 {
         Tone::Warning => theme::yellow(),
         Tone::Danger => theme::red(),
         Tone::Muted => theme::text3(),
+        Tone::Accent => theme::accent(),
     }
 }
 
@@ -41,7 +42,7 @@ fn ctone(t: Option<Tone>) -> c::Tone {
         Some(Tone::Success) => c::Tone::Success,
         Some(Tone::Warning) => c::Tone::Warning,
         Some(Tone::Danger) => c::Tone::Danger,
-        Some(Tone::Muted) | None => c::Tone::Neutral,
+        Some(Tone::Muted | Tone::Accent) | None => c::Tone::Neutral,
     }
 }
 

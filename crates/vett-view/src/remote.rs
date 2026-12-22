@@ -6,6 +6,8 @@
 //! or `loading…`) and the answer arrives later as a [`ViewEvent`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -419,7 +421,15 @@ impl RemoteView {
 
     /// The effects `request` produced. A `needs_confirmation` outcome asks the person
     /// (as an event) and produces none.
-    async fn answer(self: Arc<Self>, request: Request) -> Result<Json, PrimError> {
+    /// Boxed: confirming asks again from inside the answer.
+    fn answer(
+        self: Arc<Self>,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Json, PrimError>> + Send>> {
+        Box::pin(self.ask(request))
+    }
+
+    async fn ask(self: Arc<Self>, request: Request) -> Result<Json, PrimError> {
         let client = &self.inner.client;
         let outcome = match &request {
             Request::Act(r) => client.package_act(r).await,

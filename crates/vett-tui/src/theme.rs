@@ -35,6 +35,7 @@ pub fn tone_color(tone: crate::scripted::Tone) -> Color {
         Tone::Danger => custom("danger").unwrap_or(Color::Red),
         // Dimmed default text (see `tone_style`); never a fixed grey.
         Tone::Muted => custom("muted").unwrap_or(Color::Reset),
+        Tone::Accent => custom("accent").unwrap_or(Color::Cyan),
     }
 }
 

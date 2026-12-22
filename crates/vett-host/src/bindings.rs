@@ -734,6 +734,36 @@ impl Catalog {
     }
 }
 
+/// What is wrong in `keymaps.ron`, judged from the installed `package.ron`s alone, so it
+/// works without a daemon.
+pub fn check_offline(paths: &vett_paths::Paths) -> Vec<String> {
+    use crate::files::{self, Manifest, RootConfig};
+    let root = match RootConfig::load(paths) {
+        Ok(r) => r,
+        Err(e) => return vec![e.to_string()],
+    };
+    let mut catalog = Catalog::default();
+    let mut problems = Vec::new();
+    for entry in root.packages.iter().filter(|p| p.enabled) {
+        let dir = paths.packages_dir().join(&entry.name);
+        match Manifest::load(&dir, Some(&entry.name)) {
+            Ok(m) => catalog.add_listed(&entry.name, &m.actions),
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    match files::keymaps(&root.keymaps_path(paths)) {
+        Ok(file) => problems.extend(
+            catalog
+                .resolve(&file)
+                .problems
+                .into_iter()
+                .map(|p| format!("keymaps.ron: {p}")),
+        ),
+        Err(e) => problems.push(e.to_string()),
+    }
+    problems
+}
+
 fn action_context(source: &str, context: &str, view: &ViewContext) -> ActionContext {
     let model = &view.model;
     let strings = |v: &Value| {
