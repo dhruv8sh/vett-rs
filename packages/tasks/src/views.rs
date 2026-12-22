@@ -502,7 +502,7 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
             open(
                 view,
                 "new_task",
-                json!({ "title": args["title"], "project": project, "priority": "normal", "kind": "dev" }),
+                json!({ "name": args["title"], "project": project, "priority": "normal", "kind": "dev" }),
             )
         }
         "launch" => on_task(&|r| {

@@ -725,7 +725,7 @@ impl ScriptedApp {
                 }) = &p
                     && let Some(t) = self.tabs.get_mut(tab)
                 {
-                    t.view.form_clear(form);
+                    t.view.form_done(form);
                     t.ui.errors.remove(form);
                     t.ui.cursors.retain(|(f, _), _| f != form);
                 }
@@ -1810,7 +1810,8 @@ impl ScriptedApp {
         };
         match tab.shown() {
             Err(e) => frame.render_widget(
-                Paragraph::new(e.to_text().red())
+                Paragraph::new(e.to_text())
+                    .style(Style::new().red())
                     .wrap(Wrap { trim: false })
                     .block(Block::bordered().title(" view error ").red()),
                 area,

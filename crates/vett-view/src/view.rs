@@ -464,14 +464,20 @@ where
         self.forms.values(id)
     }
 
-    /// Clears the values of form `id`.
-    pub fn form_clear(&mut self, id: &str) {
+    /// Form `id`'s action succeeded: clears its values and closes it where it is a wizard,
+    /// shown while `state.mode` is its id.
+    pub fn form_done(&mut self, id: &str) {
         self.forms.clear(id);
+        if let Some(state) = self.state.as_object_mut()
+            && state.get("mode").and_then(Json::as_str) == Some(id)
+        {
+            state.remove("mode");
+        }
     }
 
     /// The action a submit runs: the form's values merged under `args` (explicit args win),
     /// on the default [action rows](TabView::action_rows). Refused when a required field is
-    /// empty. The values are kept; call [`TabView::form_clear`] once the action succeeds.
+    /// empty. The values are kept; call [`TabView::form_done`] once the action succeeds.
     pub fn form_submit(&self, id: &str, action: &str, args: Json) -> Result<Effect, FormError> {
         Ok(Effect::Action {
             action: action.to_owned(),

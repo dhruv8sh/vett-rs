@@ -42,7 +42,7 @@ pub struct FormUi {
     pub popup: Option<Popup>,
     /// The last refused value or submit, per form, shown under it.
     pub errors: BTreeMap<String, String>,
-    /// Forms seen before (focus moves into a form the first time it appears).
+    /// Forms shown now (focus moves into a form when it appears).
     pub seen: Vec<String>,
 }
 
@@ -82,6 +82,8 @@ impl FormUi {
     /// time.
     pub fn sync(&mut self, tree: &TuiWidget) {
         let all = focusables(tree);
+        // A form that was closed takes focus again when it is opened again.
+        self.seen.retain(|id| all.iter().any(|f| &f.form == id));
         if all.is_empty() {
             self.focus = None;
             self.popup = None;

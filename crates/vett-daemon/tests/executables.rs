@@ -323,3 +323,111 @@ async fn package_tabs_are_tab_models() {
     assert!(matches!(done, ActionOutcome::Done { .. }), "{done:?}");
     runtime.stop().await;
 }
+
+/// A method plugin: JSON-RPC framed by `Content-Length`, one echoing method.
+const PLUGIN: &str = r#"#!/bin/sh
+cr=$(printf '\r')
+reply() {
+  body="{\"jsonrpc\":\"2.0\",\"id\":$1,\"result\":$2}"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
+}
+while IFS= read -r header; do
+  n=${header#Content-Length: }; n=${n%"$cr"}
+  IFS= read -r _
+  body=$(dd bs=1 count="$n" 2>/dev/null)
+  id=${body#*\"id\":}; id=${id%%[,\}]*}
+  case $body in
+    *'"method":"initialize"'*) reply "$id" '{"name":"echo","version":"1","protocol":1,"methods":[{"name":"say","doc":"Says it.","effect":"read","caps":[]}]}' ;;
+    *'"method":"call"'*) reply "$id" '"said"' ;;
+    *'"method":"shutdown"'*) reply "$id" null ;;
+    *'"method":"exit"'*) exit 0 ;;
+  esac
+done
+"#;
+
+/// Waits for the daemon to report the package in `state`.
+async fn package_state(h: &H, state: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, b) = h.call("GET", "/v1/packages", Value::Null).await;
+        if b["packages"][0]["state"] == state {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never {state}: {b}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A method plugin from `package.ron`, a program the person allowed, arguments left out
+/// either way, and a changed binary that runs again only once approved again.
+#[tokio::test(flavor = "multi_thread")]
+async fn plugins_programs_and_a_changed_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let root = h.home.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap().display().to_string();
+    h.vcs.add_repo(&root, repo_info(&root, Some("o/demo")));
+    let (s, b) = h
+        .call("POST", "/v1/projects", json!({ "path": root }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let source = h.home.path().join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("run.sh"), SCRIPT).unwrap();
+    std::fs::write(source.join("plug.sh"), PLUGIN).unwrap();
+    std::fs::set_permissions(
+        source.join("plug.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("package.ron"),
+        r#"(name: "sh", version: "1", binary: "run.sh", permissions: ["store_read", "exec", "plugin"],
+            exec: ["echo"], plugins: [(name: "echo", command: ["./plug.sh"])])"#,
+    )
+    .unwrap();
+    vett_host::install::add(&h.paths(), &source, None, Vec::new(), false).unwrap();
+    let approve = || {
+        let (_, grant, hash) = vett_host::install::pending_approval(&h.paths(), "sh").unwrap();
+        vett_host::install::approve(&h.paths(), "sh", &hash, &grant).unwrap();
+    };
+    approve();
+    let runtime = h.start().await;
+    package_state(&h, "running").await;
+
+    let (s, b) = h.action("plugin.echo.say", json!({}), false, false).await;
+    assert_eq!((s, &b["result"]), (StatusCode::OK, &json!("said")), "{b}");
+    for args in [Value::Null, json!({})] {
+        let (s, b) = h.action("project.list", args.clone(), false, false).await;
+        assert_eq!(s, StatusCode::OK, "{args}: {b}");
+        assert_eq!(b["result"][0]["name"], "demo", "{args}: {b}");
+    }
+    let run = json!({ "argv": ["echo", "hi"], "project": "demo" });
+    let (s, b) = h.action("exec.run", run.clone(), false, false).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = if b["outcome"] == "needs_confirmation" {
+        h.action("exec.run", run, false, true).await
+    } else {
+        (s, b)
+    };
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["result"]["stdout"], "hi\n", "{b}");
+
+    let binary = h.paths().packages_dir().join("sh/run.sh");
+    let changed = std::fs::read_to_string(&binary).unwrap() + "# changed\n";
+    std::fs::write(&binary, changed).unwrap();
+    let (s, b) = h.call("POST", "/v1/packages/reload", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    package_state(&h, "needs_approval").await;
+    let (s, b) = h.action("project.list", json!({}), false, false).await;
+    assert_ne!(s, StatusCode::OK, "ran unapproved: {b}");
+    approve();
+    let (s, b) = h.call("POST", "/v1/packages/reload", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    package_state(&h, "running").await;
+    let (s, b) = h.action("project.list", json!({}), false, false).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    runtime.stop().await;
+}

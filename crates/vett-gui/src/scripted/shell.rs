@@ -588,7 +588,7 @@ impl Shell {
             ActionOutcome::Done { result: value } => {
                 if let Some(form) = &p.form {
                     if let Some(v) = self.views.get_mut(&p.tab) {
-                        v.form_clear(form);
+                        v.form_done(form);
                     }
                     self.form_errors.remove(form);
                 }
