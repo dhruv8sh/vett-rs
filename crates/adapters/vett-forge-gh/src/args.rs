@@ -209,7 +209,21 @@ pub fn list_reviews_args(repo: &RepoSlug, number: u64) -> Vec<String> {
         ),
         "--paginate".into(),
         "--jq".into(),
-        ".[] | {login: .user.login, commit_id, body, html_url}".into(),
+        ".[] | {id, login: .user.login, commit_id, body, state, html_url}".into(),
+    ]
+}
+
+/// The inline comments of one review, one compact JSON object per line.
+pub fn review_comments_args(repo: &RepoSlug, number: u64, review: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/pulls/{number}/reviews/{review}/comments?per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--jq".into(),
+        ".[] | {path, body}".into(),
     ]
 }
 

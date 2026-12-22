@@ -972,8 +972,7 @@ impl Forge for FakeForge {
         &self,
         repo: &RepoSlug,
         number: u64,
-        commit_id: &str,
-        body: &str,
+        review: &PostReview,
     ) -> Result<Option<String>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
@@ -983,7 +982,12 @@ impl Forge for FakeForge {
             .posted
             .iter()
             .position(|(r, n, p)| {
-                r == repo && *n == number && p.commit_id == commit_id && p.body == body
+                r == repo
+                    && *n == number
+                    && p.commit_id == review.commit_id
+                    && p.event == review.event
+                    && p.body == review.body
+                    && (!p.body.trim().is_empty() || p.comments == review.comments)
             })
             .map(|i| {
                 format!(

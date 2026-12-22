@@ -162,15 +162,15 @@ pub trait Forge: Send + Sync {
         review: &PostReview,
     ) -> Result<String, PortError>;
     /// The web URL of a review of pull request `number` already submitted by the current
-    /// user against `commit_id` with exactly `body`, if there is one. Checked before posting
+    /// user with the commit, verdict and body of `review` (and, without a body, its inline
+    /// comments), if there is one. Checked before posting
     /// so a post whose outcome was lost (the daemon died after GitHub accepted it) is not
     /// submitted a second time.
     async fn find_review(
         &self,
         repo: &RepoSlug,
         number: u64,
-        commit_id: &str,
-        body: &str,
+        review: &PostReview,
     ) -> Result<Option<String>, PortError>;
     /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
     /// when it does not exist, `Invalid` when it is a pull request.

@@ -409,12 +409,23 @@ impl Forge for GhForge {
         &self,
         repo: &RepoSlug,
         number: u64,
-        commit_id: &str,
-        body: &str,
+        review: &PostReview,
     ) -> Result<Option<String>, PortError> {
         let login = self.current_user().await?;
         let out = self.gh_read(args::list_reviews_args(repo, number)).await?;
-        parse::parse_found_review(&out, &login, commit_id, body)
+        // Without a body, verdict and commit match any such review made by hand; only the
+        // inline comments tell whether these were sent.
+        let compare = review.body.trim().is_empty() && !review.comments.is_empty();
+        for found in parse::parse_found_reviews(&out, &login, review)? {
+            if compare {
+                let args = args::review_comments_args(repo, number, found.id);
+                if !parse::parse_same_comments(&self.gh_read(args).await?, review)? {
+                    continue;
+                }
+            }
+            return Ok(Some(found.url));
+        }
+        Ok(None)
     }
 
     async fn issue(&self, repo: &RepoSlug, number: u64) -> Result<ForgeItem, PortError> {
