@@ -296,6 +296,9 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
         "delete" => run_action(view, "delete", &ended),
         "retry" => run_action(view, "retry", &["failed", "cancelled"]),
         "discard" => on_row(view, "run", |r| {
+            if !drafting {
+                return notify("enter opens the draft first");
+            }
             merge(
                 json!({ "action": "delete", "rows": [r["id"]] }),
                 close(view),

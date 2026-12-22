@@ -329,6 +329,11 @@ fn run_keys_and_the_draft_editor() {
         s.press(&mut host, "v")["notify"],
         "enter opens the draft first"
     );
+    // `d` alone must not delete a run from the list.
+    assert_eq!(
+        s.press(&mut host, "d"),
+        json!({ "notify": "enter opens the draft first" })
+    );
     assert_eq!(s.press(&mut host, "K")["open_tab"], REQUESTS);
 
     s.press(&mut host, "enter");
