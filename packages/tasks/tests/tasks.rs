@@ -372,3 +372,20 @@ fn a_drafted_pull_request_is_confirmed_before_it_is_opened() {
     s.apply(&effects);
     assert!(s.state.get("mode").is_none(), "{}", s.state);
 }
+
+#[test]
+fn v_goes_to_the_pull_request_of_a_task() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut h = host();
+        let mut s = Screen::open(&mut h, "tasks", surface);
+        s.focus("t1");
+        let none = s.press(&mut h, "V");
+        assert!(none.get("open_tab").is_none(), "{none}");
+        assert!(none["notify"].as_str().unwrap().contains("no pull request"));
+        s.focus("t2");
+        let jump = json!({ "tab": "prs", "query": "repo:o/vett number:12" });
+        assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
+        let tree = s.render(&mut h).to_string();
+        assert_eq!(tree.contains("Pull request\""), surface == Surface::Gui);
+    }
+}

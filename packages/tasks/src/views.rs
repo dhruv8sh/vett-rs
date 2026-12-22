@@ -6,7 +6,7 @@ use vett_sdk::protocol::{ActionContext, Command, Error, Param, ParamType, Surfac
 use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
     detail_open, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify, on_row,
-    open, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
+    open, open_tab_at, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
 };
 
 use crate::model::PRIORITIES;
@@ -21,7 +21,7 @@ const RULES: [(&str, &str, &str); 4] = [
 ];
 
 /// Key, command, short name, help.
-const ITEM_KEYS: [(&str, &str, &str, &str); 12] = [
+const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
     (
         "enter",
         "inspect",
@@ -63,6 +63,12 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 12] = [
         "copy_branch",
         "copy branch",
         "copy the task's branch name",
+    ),
+    (
+        "V",
+        "pr",
+        "go to PR",
+        "show the task's pull request on the Pull requests tab",
     ),
 ];
 
@@ -201,7 +207,7 @@ fn detail(view: &ViewContext) -> Value {
         sizes.push(len(1));
     } else if view.surface == Surface::Tui {
         children.push(text(
-            "l launch · L launch… · t terminal · c editor · p open PR · x delete · A abandon",
+            "l launch · L launch… · t terminal · c editor · p open PR · V go to PR · x delete · A abandon",
             Some("muted"),
         ));
         sizes.push(len(2));
@@ -368,6 +374,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
             json!({ "launch": { "kind": "editor", "path": path } }),
         ));
     }
+    if !is_empty(r, "pr") {
+        items.push(button("Pull request", pull_request(r)));
+    }
     items.push(runs("Raise", "raise"));
     items.push(runs("Lower", "lower"));
     items.push(runs("Abandon", "abandon"));
@@ -444,6 +453,18 @@ fn launch(r: &Value, values: &Value) -> Value {
         });
     }
     out
+}
+
+/// The Pull requests tab, showing the task's pull request.
+fn pull_request(r: &Value) -> Value {
+    if is_empty(r, "pr") {
+        return notify(format!(
+            "{} has no pull request: p opens one",
+            cell(r, "slug")
+        ));
+    }
+    let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "pr"));
+    open_tab_at("prs", &query)
 }
 
 /// `then(path)` if the highlighted task has a worktree.
@@ -551,6 +572,7 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
             }
         }),
         "copy_branch" => on_task(&|r| copy(&cell(r, "branch"))),
+        "pr" => on_task(&pull_request),
         other => {
             return Err(Error::new(
                 "unknown_method",
