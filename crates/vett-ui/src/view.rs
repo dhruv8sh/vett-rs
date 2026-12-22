@@ -1,7 +1,7 @@
 //! The list model a view call carries.
 
 use serde_json::Value;
-use vett_sdk::protocol::ViewContext;
+use vett_sdk::protocol::{Surface, ViewContext};
 
 use crate::command::notify;
 
@@ -103,6 +103,13 @@ pub fn empty_text(model: Model<'_>, none: &str) -> String {
     } else {
         none.to_owned()
     }
+}
+
+/// The columns of a table with a `detail` pane beside it: on a narrow terminal only
+/// `keys`, which say which row is which (the detail shows the rest). `None`: all of them.
+pub fn beside_detail(view: &ViewContext, detail: bool, keys: &[&str]) -> Option<Vec<String>> {
+    (detail && view.surface == Surface::Tui && view.size.width < 120.0)
+        .then(|| keys.iter().map(|k| (*k).to_owned()).collect())
 }
 
 /// `f(row)` for the highlighted row, or a notice that there is no `what`.

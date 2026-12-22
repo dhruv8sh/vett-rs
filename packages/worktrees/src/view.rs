@@ -263,6 +263,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         ),
         TableOpts {
             align: gui.then_some("left"),
+            columns: vett_ui::beside_detail(view, detail_open(view), &["project", "branch"]),
             ..TableOpts::default()
         },
     );

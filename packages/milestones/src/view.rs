@@ -475,6 +475,15 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         &vett_ui::empty_text(model, nothing_here),
         TableOpts {
             align: gui.then_some("left"),
+            columns: vett_ui::beside_detail(
+                view,
+                detail_shown(view),
+                if milestones {
+                    &["title", "open"]
+                } else {
+                    &["number", "title"]
+                },
+            ),
             ..TableOpts::default()
         },
     );
