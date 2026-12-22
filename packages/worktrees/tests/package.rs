@@ -162,7 +162,7 @@ fn terminal_view_and_keys() {
         json!({"launch": {"kind": "terminal", "path": FIX}})
     );
     assert_eq!(
-        screen.press(&mut host, "c"),
+        screen.press(&mut host, "e"),
         json!({"launch": {"kind": "editor", "path": FIX}})
     );
     assert_eq!(screen.press(&mut host, "i"), json!({"query": "is:idle"}));
@@ -182,7 +182,7 @@ fn terminal_view_and_keys() {
         json!({"kind": "agent", "path": "/w/old"})
     );
     screen.focus("/w/gone");
-    for key in ["t", "c", "l"] {
+    for key in ["t", "e", "c", "l"] {
         let notice = screen.press(&mut host, key);
         assert!(notice["notify"].as_str().unwrap().contains("missing"));
     }

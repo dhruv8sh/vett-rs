@@ -66,7 +66,7 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         (
             "editor",
-            "c",
+            "e",
             "editor",
             "open the project's root in the editor",
             true,
@@ -101,7 +101,14 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
     ]
     .into_iter()
-    .map(|(name, key, short, help, on_item)| command(TAB, name, key, short, help, on_item))
+    .map(|(name, key, short, help, on_item)| {
+        let mut command = command(TAB, name, key, short, help, on_item);
+        // The editor's earlier key.
+        if name == "editor" {
+            command.keys.push("c".into());
+        }
+        command
+    })
     .collect()
 }
 

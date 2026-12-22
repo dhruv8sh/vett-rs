@@ -43,7 +43,7 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         (
             "editor",
-            "c",
+            "e",
             "edit",
             "open the worktree in the editor",
             true,
@@ -92,7 +92,14 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
     ]
     .into_iter()
-    .map(|(name, key, short, help, on_item)| command(TAB, name, key, short, help, on_item))
+    .map(|(name, key, short, help, on_item)| {
+        let mut command = command(TAB, name, key, short, help, on_item);
+        // The editor's earlier key.
+        if name == "editor" {
+            command.keys.push("c".into());
+        }
+        command
+    })
     .collect()
 }
 
@@ -178,7 +185,7 @@ fn detail(surface: Surface, r: Option<&Value>) -> Value {
         let help = if truthy(&r["missing"]) {
             "x clean up"
         } else {
-            "t terminal · l launch · c editor · x remove · y copy path"
+            "t terminal · l launch · e editor · x remove · y copy path"
         };
         children.push(text(help, Some("muted")));
         sizes.push(len(1));

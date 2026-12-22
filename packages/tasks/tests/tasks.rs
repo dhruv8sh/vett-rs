@@ -228,7 +228,7 @@ fn terminal_view_keys_and_wizards() {
         json!({ "kind": "terminal", "path": "/w/fix-login" })
     );
     assert_eq!(
-        s.press(&mut h, "c")["launch"],
+        s.press(&mut h, "e")["launch"],
         json!({ "kind": "editor", "path": "/w/fix-login" })
     );
     assert_eq!(s.press(&mut h, "y")["copy"], "vett/fix-login");

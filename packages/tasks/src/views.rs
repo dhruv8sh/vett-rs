@@ -42,7 +42,7 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 12] = [
         "open a terminal in the task's worktree",
     ),
     (
-        "c",
+        "e",
         "edit",
         "edit",
         "open the task's worktree in the editor",
@@ -78,11 +78,14 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         cmd(TAB, "new", "n", "new", "create a new task", false),
     ];
-    out.extend(
-        ITEM_KEYS
-            .iter()
-            .map(|(key, name, short, help)| cmd(TAB, name, key, short, help, true)),
-    );
+    out.extend(ITEM_KEYS.iter().map(|(key, name, short, help)| {
+        let mut command = cmd(TAB, name, key, short, help, true);
+        // The editor's earlier key.
+        if *name == "edit" {
+            command.keys.push("c".into());
+        }
+        command
+    }));
     out.push(from_pr());
     out
 }
@@ -201,7 +204,7 @@ fn detail(view: &ViewContext) -> Value {
         sizes.push(len(1));
     } else if view.surface == Surface::Tui {
         children.push(text(
-            "l launch · L launch… · t terminal · c editor · p open PR · x delete · A abandon",
+            "l launch · L launch… · t terminal · e editor · p open PR · x delete · A abandon",
             Some("muted"),
         ));
         sizes.push(len(2));

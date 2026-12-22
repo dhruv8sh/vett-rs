@@ -192,7 +192,7 @@ fn terminal_view_and_keys() {
         json!({"launch": {"kind": "terminal", "path": "/src/vett"}})
     );
     assert_eq!(
-        screen.press(&mut host, "c"),
+        screen.press(&mut host, "e"),
         json!({"launch": {"kind": "editor", "path": "/src/vett"}})
     );
     assert_eq!(
