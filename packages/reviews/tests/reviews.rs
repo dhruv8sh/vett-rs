@@ -1,0 +1,502 @@
+//! The reviews package over real pipes: rows, actions, keys, and widget trees drawn by the
+//! real renderers.
+
+use serde_json::{Value, json};
+use vett_pkg_reviews::{REQUESTS, RUNS, Reviews};
+use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_sdk::protocol::{Error, Surface};
+
+fn comment(path: &str, line: u32, severity: &str, body: &str, included: bool) -> Value {
+    json!({ "path": path, "line": line, "side": "RIGHT", "severity": severity, "body": body,
+            "included": included })
+}
+
+fn run(id: &str, number: u64, state: &str) -> Value {
+    json!({
+        "id": id, "short_id": &id[..4], "project": "demo", "project_id": "p1", "repo": "o/demo",
+        "number": number, "title": "Fix flaky login", "author": "alice",
+        "url": format!("https://github.com/o/demo/pull/{number}"),
+        "effort": "high", "model": null, "state": state, "reason": null,
+        "queued_at": "2026-12-19T10:00:00Z", "started_at": "2026-12-19T10:01:00Z",
+        "finished_at": null, "posted_at": null, "draft": null, "cost_usd": 1.5,
+        "guide": { "path": "REVIEW.md" },
+    })
+}
+
+fn drafted() -> Value {
+    let mut r = run("r300aaaa", 5, "drafted");
+    r["draft"] = json!({
+        "verdict": "request_changes",
+        "summary": "Needs a test",
+        "comments": [
+            comment("a.rs", 3, "major", "x", true),
+            comment("b.rs", 9, "nit", "y", false),
+        ],
+    });
+    r
+}
+
+fn failed() -> Value {
+    let mut r = run("r301aaaa", 6, "failed");
+    r["reason"] = json!("agent crashed");
+    r
+}
+
+fn request(number: u64, run: Option<(&str, &str)>) -> Value {
+    json!({
+        "project": "demo", "project_id": "p1", "repo": "o/demo", "number": number,
+        "title": format!("Change {number}"), "author": "alice",
+        "url": format!("https://github.com/o/demo/pull/{number}"),
+        "base_ref": "main", "head_ref": format!("feat-{number}"), "head_sha": "abc",
+        "updated_at": "2026-12-18T12:00:00Z", "is_draft": false, "milestone": null,
+        "labels": ["bug"],
+        "review": run.map(|(id, state)| json!({ "id": id, "short_id": &id[..4], "state": state })),
+        "mergeable": if number == 5 { "conflicting" } else { "mergeable" },
+        "ci_status": { "state": if number == 5 { "failure" } else { "success" } },
+    })
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "the fake host's signature")]
+fn primitives(name: &str, args: &Value) -> Result<Value, Error> {
+    Ok(match name {
+        "review.requests" => json!({ "items": [
+            request(5, Some(("r300aaaa", "drafted"))),
+            request(6, Some(("r301aaaa", "failed"))),
+            request(7, None),
+            // Older than the list: fetched by itself.
+            request(8, Some(("r100aaaa", "posted"))),
+        ] }),
+        "review.list" => json!([drafted(), failed(), run("r302aaaa", 9, "running")]),
+        "review.get" => match args["key"].as_str() {
+            Some("r100aaaa") => {
+                let mut r = drafted();
+                r["state"] = json!("posted");
+                r
+            }
+            _ => drafted(),
+        },
+        _ => json!({ "ran": name }),
+    })
+}
+
+fn start() -> FakeHost {
+    FakeHost::start(Reviews, primitives)
+}
+
+fn has(screen: &str, wanted: &[&str]) {
+    for w in wanted {
+        assert!(screen.contains(w), "`{w}` not on screen:\n{screen}");
+    }
+}
+
+fn calls(host: &mut FakeHost) -> Vec<(String, Value)> {
+    host.take_calls()
+}
+
+#[test]
+fn manifest_and_declaration() {
+    let mut host = start();
+    check_package(
+        include_str!("../package.ron"),
+        "vett-pkg-reviews",
+        &mut host,
+    );
+}
+
+#[test]
+fn rows_carry_the_run_of_each_request() {
+    let mut host = start();
+    let rows = host.source(REQUESTS);
+    assert_eq!(rows[0]["id"], "o/demo#5");
+    assert_eq!(rows[0]["checks"], "conflict ✘ CI");
+    assert_eq!(rows[0]["review"], "r300 drafted");
+    assert_eq!(rows[0]["run_verdict"], "request_changes");
+    assert_eq!(
+        rows[0]["run_comments"],
+        json!([
+            "**will post** · a.rs:3 major: x",
+            "**skipped** · b.rs:9 nit: y"
+        ])
+    );
+    assert_eq!(rows[1]["run_reason"], "agent crashed");
+    assert!(rows[2].get("run").is_none());
+    assert_eq!(rows[2]["review"], "");
+    assert_eq!(rows[3]["run_comments"][0], "**posted** · a.rs:3 major: x");
+    let names: Vec<String> = calls(&mut host).into_iter().map(|c| c.0).collect();
+    assert_eq!(names, ["review.requests", "review.list", "review.get"]);
+
+    let runs = host.source(RUNS);
+    assert_eq!(runs[0]["comments"], 2);
+    assert_eq!(runs[0]["included"], json!(["a.rs:3 major: x"]));
+    assert_eq!(runs[0]["note"], "Fix flaky login");
+    assert_eq!(runs[0]["when"], "2026-12-19T10:01:00Z");
+    assert_eq!(runs[1]["note"], "agent crashed");
+    assert_eq!(runs[0]["priority"], "normal");
+}
+
+#[test]
+fn enter_shows_the_run_in_place_and_v_the_status() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Tui);
+    let text = s.text(&mut host);
+    has(&text, &["Reviews (4)", "o/demo#5", "CI failing 1"]);
+    assert!(!text.contains("PR status"), "closed at first:\n{text}");
+
+    s.press(&mut host, "enter");
+    let text = s.text(&mut host);
+    has(
+        &text,
+        &[
+            "Review r300 · o/demo#5",
+            "drafted",
+            "request_changes",
+            "Needs a test",
+            "draft comments (2)",
+            "will post",
+            "skipped",
+            "$1.50",
+        ],
+    );
+    s.press(&mut host, "v");
+    has(
+        &s.text(&mut host),
+        &["PR status: o/demo#5", "merge conflicts", "feat-5 → main"],
+    );
+    s.press(&mut host, "enter");
+    has(&s.text(&mut host), &["Review r300"]);
+    s.press(&mut host, "enter");
+    assert!(!s.text(&mut host).contains("Review r300 ·"));
+
+    // A failed run shows why; a PR without a run shows its status.
+    s.focus("o/demo#6");
+    s.press(&mut host, "enter");
+    has(&s.text(&mut host), &["agent crashed"]);
+    s.focus("o/demo#7");
+    has(&s.text(&mut host), &["PR status: o/demo#7"]);
+    s.press(&mut host, "enter");
+    assert!(!s.text(&mut host).contains("PR status"));
+    s.press(&mut host, "v");
+    has(&s.text(&mut host), &["PR status: o/demo#7"]);
+    s.press(&mut host, "esc");
+    assert_eq!(s.state["detail"], false);
+}
+
+#[test]
+fn p_posts_the_drafted_runs_or_says_why_not() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Tui);
+    let e = s.press(&mut host, "P");
+    assert_eq!(
+        (&e["action"], &e["rows"]),
+        (&json!("post"), &json!(["o/demo#5"]))
+    );
+
+    for (row, why) in [
+        ("o/demo#6", "failed: agent crashed"),
+        ("o/demo#7", "no review run"),
+        ("o/demo#8", "already posted"),
+    ] {
+        s.focus(row);
+        let e = s.press(&mut host, "P");
+        assert!(e.get("action").is_none(), "{e}");
+        assert!(e["notify"].as_str().unwrap().contains(why), "{e}");
+    }
+
+    s.select(&["o/demo#5", "o/demo#7"]);
+    let e = s.press(&mut host, "P");
+    assert_eq!(e["rows"], json!(["o/demo#5"]));
+    assert_eq!(e["notify"], "skipping 1 without a drafted review");
+    s.select(&["o/demo#6", "o/demo#7"]);
+    let e = s.press(&mut host, "P");
+    assert!(
+        e["notify"].as_str().unwrap().contains("none of the 2"),
+        "{e}"
+    );
+
+    calls(&mut host);
+    let rows = s.action_input(&["o/demo#5".into(), "o/demo#6".into()]);
+    host.action(REQUESTS, "post", rows, Value::Null).unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [(
+            "review.post".to_owned(),
+            json!({ "key": "r300aaaa", "expected_draft": drafted()["draft"] })
+        )]
+    );
+    let rows = s.action_input(&["o/demo#7".into()]);
+    assert!(host.action(REQUESTS, "post", rows, Value::Null).is_err());
+}
+
+#[test]
+fn request_wizards_submit_the_primitives() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Tui);
+    s.select(&["o/demo#5", "o/demo#6"]);
+    s.press(&mut host, "s");
+    has(&s.text(&mut host), &["Start 2 reviews", "effort", "agents"]);
+    let sub = s.submit(
+        &mut host,
+        "start",
+        json!({ "effort": "high", "agents": "2" }),
+    );
+    assert_eq!(sub.action, "start");
+    calls(&mut host);
+    let rows = s.action_input(&sub.rows);
+    host.action(REQUESTS, &sub.action, rows, sub.args).unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [(
+            "review.start".to_owned(),
+            json!({
+                "prs": [{ "project": "demo", "number": 5 }, { "project": "demo", "number": 6 }],
+                "effort": "high", "agents": 2, "force_over_cap": false,
+            })
+        )]
+    );
+
+    s.select(&[]);
+    s.press(&mut host, "esc");
+    s.press(&mut host, "m");
+    let sub = s.submit(&mut host, "milestone", json!({ "milestone": "" }));
+    let rows = s.action_input(&sub.rows);
+    host.action(REQUESTS, &sub.action, rows, sub.args).unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [(
+            "forge.set_milestone".to_owned(),
+            json!({ "repo": "o/demo", "number": 5, "kind": "pr" })
+        )]
+    );
+
+    s.press(&mut host, "esc");
+    s.press(&mut host, "L");
+    let sub = s.submit(
+        &mut host,
+        "labels",
+        json!({ "add": "p1, p2", "remove": "bug" }),
+    );
+    let rows = s.action_input(&sub.rows);
+    host.action(REQUESTS, &sub.action, rows, sub.args).unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [(
+            "forge.edit_labels".to_owned(),
+            json!({ "repo": "o/demo", "number": 5, "kind": "pr",
+                    "add": ["p1", "p2"], "remove": ["bug"] })
+        )]
+    );
+}
+
+#[test]
+fn other_request_keys() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Tui);
+    assert_eq!(
+        s.press(&mut host, "o")["open_url"],
+        "https://github.com/o/demo/pull/5"
+    );
+    assert_eq!(s.press(&mut host, "J")["open_tab"], RUNS);
+    assert_eq!(s.press(&mut host, "y")["copy"], "feat-5");
+    let mut none = Screen::with_rows(&host, REQUESTS, Surface::Tui, &[]);
+    assert_eq!(none.press(&mut host, "s")["notify"], "no request selected");
+    assert_eq!(none.press(&mut host, "P")["notify"], "no request selected");
+    has(&none.text(&mut host), &["no review requests"]);
+}
+
+#[test]
+fn run_keys_and_the_draft_editor() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, RUNS, Surface::Tui);
+    has(
+        &s.text(&mut host),
+        &[
+            "Review runs (3)",
+            "r300",
+            "drafted",
+            "Ready to post 1",
+            "Failed 1",
+        ],
+    );
+    let e = s.press(&mut host, "P");
+    assert_eq!(
+        (&e["action"], &e["rows"]),
+        (&json!("post"), &json!(["r300aaaa"]))
+    );
+    assert_eq!(s.press(&mut host, "D")["action"], "delete");
+    assert_eq!(s.press(&mut host, "x")["action"], "delete");
+    assert_eq!(s.press(&mut host, "c")["notify"], "review r300 is drafted");
+    assert_eq!(s.press(&mut host, "R")["notify"], "review r300 is drafted");
+    assert_eq!(
+        s.press(&mut host, "v")["notify"],
+        "enter opens the draft first"
+    );
+    assert_eq!(s.press(&mut host, "K")["open_tab"], REQUESTS);
+
+    s.press(&mut host, "enter");
+    assert_eq!(s.state["mode"], "draft");
+    has(
+        &s.text(&mut host),
+        &["Draft of r300", "verdict", "a.rs:3 major: x", "Save draft"],
+    );
+    s.press(&mut host, "v");
+    assert_eq!(s.forms["draft"]["verdict"], "approve");
+    let sub = s.submit(
+        &mut host,
+        "draft",
+        json!({ "summary": "", "include": ["b.rs:9 nit: y"] }),
+    );
+    assert_eq!((sub.action.as_str(), sub.rows.len()), ("edit_draft", 1));
+    calls(&mut host);
+    let rows = s.action_input(&sub.rows);
+    host.action(RUNS, &sub.action, rows, sub.args).unwrap();
+    let made = calls(&mut host);
+    assert_eq!(
+        made[0],
+        ("review.get".to_owned(), json!({ "key": "r300aaaa" }))
+    );
+    assert_eq!(made[1].0, "review.edit_draft");
+    assert_eq!(made[1].1["verdict"], "approve");
+    assert_eq!(made[1].1["summary"], "");
+    assert_eq!(made[1].1["comments"][0]["included"], false);
+    assert_eq!(made[1].1["comments"][1]["included"], true);
+
+    let e = s.press(&mut host, "d");
+    assert_eq!(e["action"], "delete");
+    assert!(s.state.get("mode").is_none());
+
+    s.focus("r301aaaa");
+    assert_eq!(s.press(&mut host, "R")["action"], "retry");
+    s.press(&mut host, "enter");
+    has(&s.text(&mut host), &["Review r301", "agent crashed"]);
+    s.focus("r302aaaa");
+    assert_eq!(s.press(&mut host, "c")["action"], "cancel");
+}
+
+#[test]
+fn run_actions_and_exports_call_the_primitives() {
+    let mut host = start();
+    let s = Screen::open(&mut host, RUNS, Surface::Tui);
+    calls(&mut host);
+    let rows = s.action_input(&["r300aaaa".into()]);
+    for (action, args) in [
+        ("post", json!({ "allow_stale": true })),
+        ("cancel", Value::Null),
+        ("delete", Value::Null),
+        ("retry", Value::Null),
+    ] {
+        host.action(RUNS, action, rows.clone(), args).unwrap();
+    }
+    assert_eq!(
+        calls(&mut host),
+        [
+            (
+                "review.post".to_owned(),
+                json!({ "key": "r300aaaa", "allow_stale": true, "expected_draft": drafted()["draft"] })
+            ),
+            ("review.cancel".to_owned(), json!({ "key": "r300aaaa" })),
+            ("review.delete".to_owned(), json!({ "key": "r300aaaa" })),
+            (
+                "review.start".to_owned(),
+                json!({ "prs": [{ "project": "demo", "number": 5 }], "effort": "high" })
+            ),
+        ]
+    );
+    host.invoke(
+        "start_reviews",
+        json!({ "pending": true, "project": "demo" }),
+    )
+    .unwrap();
+    host.invoke(
+        "set_review_guide",
+        json!({ "project": "demo", "never": true }),
+    )
+    .unwrap();
+    host.invoke("forget_review_guide", json!({ "project": "demo" }))
+        .unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [
+            (
+                "review.start".to_owned(),
+                json!({ "pending": true, "project": "demo" })
+            ),
+            (
+                "review.set_guide".to_owned(),
+                json!({ "project": "demo", "choice": { "mode": "never" } })
+            ),
+            (
+                "review.forget_guide".to_owned(),
+                json!({ "project": "demo" })
+            ),
+        ]
+    );
+}
+
+fn buttons(tree: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match tree {
+        Value::Object(m) => {
+            if tree["type"] == "button" {
+                out.push(tree["label"].as_str().unwrap().to_owned());
+            }
+            m.values().for_each(|c| out.extend(buttons(c)));
+        }
+        Value::Array(a) => a.iter().for_each(|c| out.extend(buttons(c))),
+        _ => {}
+    }
+    out
+}
+
+#[test]
+fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Gui);
+    let tree = s.render(&mut host);
+    let json = tree.to_string();
+    assert!(json.contains("Review r300 · o/demo#5"), "{json}");
+    assert_eq!(
+        buttons(&tree),
+        ["Runs", "Start review", "Post", "Milestone", "Labels"]
+    );
+    s.press(&mut host, "v");
+    assert!(
+        s.render(&mut host)
+            .to_string()
+            .contains("PR status: o/demo#5")
+    );
+    s.press(&mut host, "v");
+    assert!(!s.render(&mut host).to_string().contains("PR status"));
+
+    s.state = json!({});
+    s.focus("o/demo#7");
+    let tree = s.render(&mut host);
+    assert!(tree.to_string().contains("PR status: o/demo#7"));
+    assert!(!buttons(&tree).contains(&"Post".to_owned()));
+    for mode in ["start", "milestone", "labels"] {
+        s.state = json!({ "mode": mode });
+        s.render(&mut host);
+    }
+
+    let mut runs = Screen::open(&mut host, RUNS, Surface::Gui);
+    assert_eq!(
+        buttons(&runs.render(&mut host)),
+        ["Requests", "Edit draft", "Post", "Delete"]
+    );
+    runs.press(&mut host, "enter");
+    assert!(runs.render(&mut host).to_string().contains("Save draft"));
+    runs.press(&mut host, "esc");
+    runs.focus("r302aaaa");
+    assert_eq!(buttons(&runs.render(&mut host)), ["Requests", "Cancel"]);
+}
+
+/// A run that drafted after the row was drawn is not posted unseen.
+#[test]
+fn a_draft_that_was_not_shown_is_not_posted() {
+    let mut host = start();
+    let s = Screen::open(&mut host, RUNS, Surface::Tui);
+    calls(&mut host);
+    let rows = s.action_input(&["r302aaaa".into()]);
+    let e = host.action(RUNS, "post", rows, Value::Null).unwrap_err();
+    assert!(e.message.contains("no draft of it was shown"), "{e}");
+    assert_eq!(calls(&mut host), []);
+}

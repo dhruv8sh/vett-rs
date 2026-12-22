@@ -1,0 +1,18 @@
+[package]
+name = "vett-pkg-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Widgets, cells, view state and effects shared by vett's first-party packages"
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+vett-sdk.workspace = true
+
+[lints]
+workspace = true

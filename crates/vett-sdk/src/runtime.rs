@@ -20,6 +20,11 @@ pub trait Package: Send + Sync + 'static {
         Err(unknown(format!("tab `{tab}` has no source")))
     }
 
+    /// See [`Call::Summary`].
+    fn summary(&self, _host: &Host, _tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+
     fn action(
         &self,
         _host: &Host,
@@ -44,6 +49,16 @@ pub trait Package: Send + Sync + 'static {
         _view: ViewContext,
     ) -> Result<Value, Error> {
         Err(unknown(format!("no command `{command}`")))
+    }
+
+    /// See [`Call::ActionResult`].
+    fn action_result(
+        &self,
+        _host: &Host,
+        _view: ViewContext,
+        _result: Value,
+    ) -> Result<Value, Error> {
+        Ok(json!({}))
     }
 
     fn input(&self, _host: &Host, _view: ViewContext, _input: Input) -> Result<Value, Error> {
@@ -228,6 +243,8 @@ fn dispatch(package: &impl Package, host: &Host, call: Call) -> Result<Value, Er
             serde_json::to_value(d).map_err(|e| Error::failed(e.to_string()))
         }
         Call::Source { tab } => package.source(host, &tab).map(Value::Array),
+        Call::Summary { tab, rows } => package.summary(host, &tab, rows),
+        Call::ActionResult { view, result } => package.action_result(host, view, result),
         Call::Action {
             tab,
             action,

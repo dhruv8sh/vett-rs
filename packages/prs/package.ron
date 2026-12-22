@@ -1,0 +1,7 @@
+(
+    name: "prs",
+    version: "1.0.0",
+    binary: "vett-pkg-prs",
+    permissions: ["forge_read", "forge_write", "store_read", "store_write", "agent"],
+    exports: [],
+)

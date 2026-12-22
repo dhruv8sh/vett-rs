@@ -111,6 +111,12 @@ pub enum Call {
     Source {
         tab: String,
     },
+    /// Data beside a tab's rows (totals, queues), asked after [`Call::Source`] with the
+    /// rows it produced. Answered with any value, `null` for none.
+    Summary {
+        tab: String,
+        rows: Vec<Value>,
+    },
     Action {
         tab: String,
         action: String,
@@ -125,6 +131,12 @@ pub enum Call {
         command: String,
         args: Value,
         view: ViewContext,
+    },
+    /// How an action the view started ended: `{ action, ok, value?, error? }`. Answered
+    /// with an effects object (close a form, refresh, ...).
+    ActionResult {
+        view: ViewContext,
+        result: Value,
     },
     /// Input on a canvas widget, answered with an effects object.
     Input {

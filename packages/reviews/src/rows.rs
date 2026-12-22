@@ -1,0 +1,226 @@
+//! What each tab's source produces.
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use vett_pkg_ui::prune;
+use vett_sdk::Host;
+use vett_sdk::protocol::Error;
+
+/// How many runs are listed; an older run a request still names is fetched by itself.
+const RUN_LIMIT: u32 = 100;
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+/// A list, or nothing when it is empty.
+fn some(list: Vec<String>) -> Value {
+    if list.is_empty() {
+        Value::Null
+    } else {
+        list.into()
+    }
+}
+
+/// A draft comment as one line: `path:line severity: body`.
+pub(crate) fn comment_line(c: &Value) -> String {
+    format!(
+        "{}:{} {}: {}",
+        text(&c["path"]),
+        c["line"].as_u64().unwrap_or(0),
+        text(&c["severity"]),
+        text(&c["body"])
+    )
+}
+
+fn draft_comments(run: &Value) -> &[Value] {
+    run["draft"]["comments"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+fn checks(conflict: bool, ci: &str) -> String {
+    let mut parts = Vec::new();
+    if conflict {
+        parts.push("conflict");
+    }
+    match ci {
+        "failure" => parts.push("✘ CI"),
+        "pending" => parts.push("● CI"),
+        "success" => parts.push("✔ CI"),
+        _ => {}
+    }
+    if parts.is_empty() {
+        "–".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The run's draft comments, each marked with whether posting it includes it.
+fn marked_comments(run: &Value) -> Vec<String> {
+    let posted = run["state"] == "posted";
+    draft_comments(run)
+        .iter()
+        .map(|c| {
+            let mark = match (c["included"] != false, posted) {
+                (true, false) => "will post",
+                (false, false) => "skipped",
+                (true, true) => "posted",
+                (false, true) => "not posted",
+            };
+            format!("**{mark}** · {}", comment_line(c))
+        })
+        .collect()
+}
+
+/// The draft as it is stored, sent back on post so that a newer, unseen one is refused.
+fn draft_json(run: &Value) -> Value {
+    if run["draft"].is_object() {
+        run["draft"].to_string().into()
+    } else {
+        Value::Null
+    }
+}
+
+fn run_list(host: &Host) -> Result<Vec<Value>, Error> {
+    let list = host.primitive("review.list", json!({ "limit": RUN_LIMIT }))?;
+    Ok(list.as_array().cloned().unwrap_or_default())
+}
+
+/// The runs the requests name, by id.
+fn runs_of(host: &Host, requests: &[Value]) -> Result<HashMap<String, Value>, Error> {
+    let wanted: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r["review"]["id"].as_str())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut runs: HashMap<String, Value> = run_list(host)?
+        .into_iter()
+        .map(|r| (text(&r["id"]).to_owned(), r))
+        .collect();
+    for id in wanted {
+        if !runs.contains_key(id) {
+            // A run deleted since the request was listed only loses its detail.
+            match host.primitive("review.get", json!({ "key": id })) {
+                Ok(run) => {
+                    runs.insert(id.to_owned(), run);
+                }
+                Err(e) if e.code == "closed" => return Err(e),
+                Err(e) => eprintln!("review {id}: {e}"),
+            }
+        }
+    }
+    Ok(runs)
+}
+
+fn request_row(r: &Value, run: Option<&Value>) -> Value {
+    let pr = format!("{}#{}", text(&r["repo"]), r["number"]);
+    let ci = r["ci_status"]["state"].as_str().unwrap_or("none");
+    let conflict = r["mergeable"] == "conflicting";
+    let draft = r["is_draft"] == true;
+    let labels: Vec<String> = r["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str().map(str::to_owned))
+        .collect();
+    let review = &r["review"];
+    let run = run.unwrap_or(&Value::Null);
+    let state = run["state"].as_str().or_else(|| review["state"].as_str());
+    let short = review["short_id"].as_str();
+    prune(json!({
+        "id": pr,
+        "pr": pr,
+        "project": r["project"],
+        "repo": r["repo"],
+        "number": r["number"],
+        "title": r["title"],
+        "author": r["author"],
+        "stage": if draft { "draft" } else { "ready" },
+        "draft": if draft { "draft" } else { "" },
+        "branch": r["head_ref"],
+        "base": r["base_ref"],
+        "head_sha": r["head_sha"],
+        "milestone": r["milestone"],
+        "labels": some(labels),
+        "status": r["board_status"]["name"],
+        "ci": ci,
+        "conflict": conflict,
+        "checks": checks(conflict, ci),
+        "review_status": r["review_status"]["status"],
+        "run": state,
+        "run_id": short,
+        "run_key": review["id"],
+        "review": short.map_or_else(String::new, |s| format!("{s} {}", state.unwrap_or(""))),
+        "run_verdict": run["draft"]["verdict"],
+        "run_summary": run["draft"]["summary"],
+        "run_comments": some(marked_comments(run)),
+        "run_cost": run["cost_usd"],
+        "run_reason": run["reason"],
+        "draft_json": draft_json(run),
+        "updated": r["updated_at"],
+        "url": r["url"],
+    }))
+}
+
+pub(crate) fn requests(host: &Host) -> Result<Vec<Value>, Error> {
+    let list = host.primitive("review.requests", json!({ "limit": 500 }))?;
+    let items = list["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let runs = runs_of(host, items)?;
+    Ok(items
+        .iter()
+        .map(|r| {
+            let run = r["review"]["id"].as_str().and_then(|id| runs.get(id));
+            request_row(r, run)
+        })
+        .collect())
+}
+
+fn run_row(r: &Value) -> Value {
+    let comments = draft_comments(r);
+    let lines: Vec<String> = comments.iter().map(comment_line).collect();
+    let included: Vec<String> = comments
+        .iter()
+        .filter(|c| c["included"] != false)
+        .map(comment_line)
+        .collect();
+    let when = ["posted_at", "finished_at", "started_at", "queued_at"]
+        .iter()
+        .map(|k| &r[*k])
+        .find(|v| !v.is_null());
+    prune(json!({
+        "id": r["id"],
+        "short_id": r["short_id"],
+        "pr": format!("{}#{}", text(&r["repo"]), r["number"]),
+        "project": r["project"],
+        "repo": r["repo"],
+        "number": r["number"],
+        "title": r["title"],
+        "author": r["author"],
+        "state": r["state"],
+        "effort": r["effort"],
+        "model": r["model"],
+        "priority": r["priority"].as_str().unwrap_or("normal"),
+        "guide": r["guide"]["path"],
+        "verdict": r["draft"]["verdict"],
+        "summary": r["draft"]["summary"],
+        "draft_comments": some(lines),
+        "included": some(included),
+        "comments": comments.len(),
+        "cost": r["cost_usd"],
+        "reason": r["reason"],
+        "note": if r["reason"].is_null() { &r["title"] } else { &r["reason"] },
+        "queued": r["queued_at"],
+        "when": when,
+        "draft_json": draft_json(r),
+        "url": r["url"],
+    }))
+}
+
+pub(crate) fn runs(host: &Host) -> Result<Vec<Value>, Error> {
+    Ok(run_list(host)?.iter().map(run_row).collect())
+}

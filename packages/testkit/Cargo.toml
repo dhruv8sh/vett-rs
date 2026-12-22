@@ -1,0 +1,28 @@
+[package]
+name = "vett-pkg-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A fake host for package tests, checked against the real TUI and GUI renderers"
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+jiff.workspace = true
+ratatui.workspace = true
+ron.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vett-engine.workspace = true
+vett-gui.workspace = true
+vett-model.workspace = true
+vett-protocol.workspace = true
+vett-sdk.workspace = true
+vett-tui.workspace = true
+vett-view.workspace = true
+
+[lints]
+workspace = true

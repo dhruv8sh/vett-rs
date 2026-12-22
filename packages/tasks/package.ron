@@ -1,0 +1,7 @@
+(
+    name: "tasks",
+    version: "1.0.0",
+    binary: "vett-pkg-tasks",
+    permissions: ["store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent"],
+    exports: ["new_task", "suggest_base", "sync_tasks"],
+)

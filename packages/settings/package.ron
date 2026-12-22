@@ -1,0 +1,8 @@
+(
+    name: "settings",
+    version: "1.0.0",
+    binary: "vett-pkg-settings",
+    // `exec`: settings such as `apps.editor` name programs to run.
+    permissions: ["store_read", "store_write", "exec"],
+    exports: [],
+)

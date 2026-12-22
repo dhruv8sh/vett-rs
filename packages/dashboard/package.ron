@@ -1,0 +1,7 @@
+(
+    name: "dashboard",
+    version: "1.0.0",
+    binary: "vett-pkg-dashboard",
+    permissions: ["store_read", "store_write", "forge_read"],
+    exports: ["register_project", "remove_project"],
+)

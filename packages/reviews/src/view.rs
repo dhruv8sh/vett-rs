@@ -1,0 +1,461 @@
+//! Both tabs on both surfaces: a table, a detail pane, wizards, and on the desktop buttons.
+
+use serde_json::{Value, json};
+use vett_pkg_ui::{
+    Model, Page, TableOpts, ViewState, block, button, col, counts, detail_open, empty, field_spec,
+    fill, form, kv, len, link, markdown, nothing, num, page, pair, prune, s, table, text, title,
+    toolbar, truthy, v, with_toolbar,
+};
+use vett_sdk::protocol::{Surface, ViewContext};
+
+use crate::keys::postable;
+use crate::{REQUESTS, RUNS};
+
+const EFFORTS: [&str; 5] = ["", "low", "medium", "high", "max"];
+const PRIORITIES: [&str; 5] = ["", "urgent", "high", "normal", "low"];
+const VERDICTS: [&str; 2] = ["approve", "request_changes"];
+
+const REQUEST_RULES: [(&str, &str, &str); 4] = [
+    ("ci_failing", "CI failing", "danger"),
+    ("conflict", "Conflict", "danger"),
+    ("drafted", "Draft to post", "info"),
+    ("needs_review", "Needs review", "warning"),
+];
+
+const RUN_RULES: [(&str, &str, &str); 3] = [
+    ("failed", "Failed", "danger"),
+    ("drafted", "Ready to post", "info"),
+    ("running", "Running", "warning"),
+];
+
+fn run_tone(state: &str) -> Option<&'static str> {
+    match state {
+        "failed" => Some("danger"),
+        "drafted" => Some("info"),
+        "running" | "queued" => Some("warning"),
+        "posted" => Some("success"),
+        "cancelled" => Some("muted"),
+        _ => None,
+    }
+}
+
+fn ci_tone(ci: &str) -> Option<&'static str> {
+    match ci {
+        "failure" => Some("danger"),
+        "pending" => Some("warning"),
+        "success" => Some("success"),
+        _ => None,
+    }
+}
+
+fn verdict_tone(verdict: &str) -> &'static str {
+    if verdict == "request_changes" {
+        "warning"
+    } else {
+        "success"
+    }
+}
+
+fn bold(content: &str) -> Value {
+    json!({ "type": "text", "text": content, "bold": true })
+}
+
+fn cost(cell: &Value) -> String {
+    num(cell).map_or_else(String::new, |c| format!("${c:.2}"))
+}
+
+/// A column of parts, each with its size.
+fn stacked(parts: Vec<(Value, Value)>) -> Value {
+    let (children, sizes) = parts.into_iter().unzip();
+    col(children, sizes)
+}
+
+fn height(kv: &Value) -> Value {
+    let lines = kv["pairs"].as_array().map_or(0, Vec::len);
+    len(u16::try_from(lines).unwrap_or(u16::MAX))
+}
+
+// ---------------------------------------------------------------- requests
+
+fn status_detail(r: &Value, surface: Surface) -> Value {
+    let (ci, stage) = (s(&r["ci"]), s(&r["stage"]));
+    let conflict = truthy(&r["conflict"]);
+    let pairs = kv(vec![
+        pair("author", format!("@{}", s(&r["author"])), None),
+        pair(
+            "stage",
+            stage.clone(),
+            (stage == "draft").then_some("muted"),
+        ),
+        pair(
+            "branch",
+            format!("{} → {}", s(&r["branch"]), s(&r["base"])),
+            None,
+        ),
+        pair(
+            "conflicts",
+            if conflict { "merge conflicts" } else { "none" },
+            Some(if conflict { "danger" } else { "success" }),
+        ),
+        pair("CI", ci.clone(), ci_tone(&ci)),
+        pair("reviews", s(&r["review_status"]), None),
+        pair("board", s(&r["status"]), None),
+        pair("milestone", s(&r["milestone"]), None),
+        pair("labels", s(&r["labels"]), None),
+        pair("review run", s(&r["review"]), run_tone(&s(&r["run"]))),
+    ]);
+    let mut parts = vec![(bold(&s(&r["title"])), len(1)), (pairs, fill(1))];
+    if surface == Surface::Tui {
+        let keys = match s(&r["run"]).as_str() {
+            "" => "s start review · o open · m milestone · L labels",
+            "drafted" => "enter review run · P post · s start review · o open",
+            _ => "enter review run · s start review · o open · m milestone · L labels",
+        };
+        parts.push((text(keys, Some("muted")), len(1)));
+    }
+    block(
+        Some(&format!("PR status: {}", s(&r["pr"]))),
+        stacked(parts),
+        None,
+    )
+}
+
+/// The request's review run, in place.
+fn request_run_detail(r: &Value, surface: Surface) -> Value {
+    let state = s(&r["run"]);
+    let verdict = s(&r["run_verdict"]);
+    let pairs = kv(vec![
+        pair("state", state.clone(), run_tone(&state)),
+        pair("verdict", verdict.clone(), Some(verdict_tone(&verdict))),
+        pair("cost", cost(&r["run_cost"]), None),
+        pair("reason", s(&r["run_reason"]), Some("danger")),
+    ]);
+    let size = height(&pairs);
+    let mut parts = vec![(bold(&s(&r["title"])), len(1)), (pairs, size)];
+    if !empty(&r["run_summary"]) {
+        parts.push((
+            block(Some("summary"), markdown(s(&r["run_summary"])), None),
+            fill(1),
+        ));
+    }
+    let comments: Vec<String> = v(&r["run_comments"])
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| format!("- {}", s(c)))
+        .collect();
+    if !comments.is_empty() {
+        let heading = format!("draft comments ({})", comments.len());
+        parts.push((
+            block(Some(&heading), markdown(comments.join("\n")), None),
+            fill(2),
+        ));
+    }
+    if parts.len() == 2 {
+        let waiting = match state.as_str() {
+            "queued" => "waiting to start",
+            "running" => "the agent is reviewing",
+            _ => "no draft",
+        };
+        parts.push((nothing(waiting), fill(1)));
+    }
+    if surface == Surface::Tui {
+        let keys = if state == "drafted" {
+            "P post · v PR status · J runs · o open"
+        } else {
+            "v PR status · J runs · o open"
+        };
+        parts.push((text(keys, Some("muted")), len(1)));
+    }
+    let heading = format!("Review {} · {}", s(&r["run_id"]), s(&r["pr"]));
+    block(Some(&heading), stacked(parts), None)
+}
+
+fn request_detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(Some("PR status"), nothing("no request selected"), None);
+    };
+    let status = ViewState::of(view).bool("status") == Some(true);
+    if status || s(&r["run_id"]).is_empty() {
+        status_detail(r, view.surface)
+    } else {
+        request_run_detail(r, view.surface)
+    }
+}
+
+fn select(key: &str, label: &str, options: &[&str]) -> Value {
+    field_spec(key, label, "select", json!({ "options": options }))
+}
+
+fn input(key: &str, label: &str) -> Value {
+    field_spec(key, label, "text", json!({}))
+}
+
+fn start_form(model: Model<'_>) -> Value {
+    let n = model.action_rows().len();
+    let plural = if n == 1 { "" } else { "s" };
+    block(
+        Some(&format!("Start {n} review{plural}")),
+        form(
+            "start",
+            vec![
+                select("effort", "effort (empty: the project's default)", &EFFORTS),
+                input("model", "model"),
+                select("priority", "priority", &PRIORITIES),
+                input("profile", "profile"),
+                input("agents", "agents (split a large diff)"),
+                field_spec(
+                    "force_over_cap",
+                    "start even over the daily cost cap",
+                    "check",
+                    json!({ "value": false }),
+                ),
+            ],
+            "Start",
+            "start",
+            None,
+        ),
+        None,
+    )
+}
+
+fn milestone_form(r: &Value) -> Value {
+    block(
+        Some(&format!("Milestone of {}", s(&r["pr"]))),
+        form(
+            "milestone",
+            vec![field_spec(
+                "milestone",
+                "milestone (empty: none)",
+                "text",
+                json!({ "value": s(&r["milestone"]) }),
+            )],
+            "Set",
+            "milestone",
+            None,
+        ),
+        None,
+    )
+}
+
+fn labels_form(r: &Value) -> Value {
+    block(
+        Some(&format!(
+            "Labels of {} (now: {})",
+            s(&r["pr"]),
+            s(&r["labels"])
+        )),
+        form(
+            "labels",
+            vec![
+                input("add", "add (space separated)"),
+                input("remove", "remove (space separated)"),
+            ],
+            "Apply",
+            "labels",
+            None,
+        ),
+        None,
+    )
+}
+
+fn link_to(r: &Value) -> Option<Value> {
+    let url = s(&r["url"]);
+    (!url.is_empty()).then(|| link(s(&r["pr"]), url))
+}
+
+fn request_actions(view: &ViewContext) -> Option<Value> {
+    let r = Model::of(view).focused()?;
+    let state = ViewState::of(view);
+    let wizard = |label: &str, mode: &str| button(label, state.set(json!({ "mode": mode })));
+    let mut items = vec![wizard("Start review", "start")];
+    let drafted = postable(view);
+    if !drafted.is_empty() {
+        items.push(button("Post", json!({ "action": "post", "rows": drafted })));
+    }
+    items.push(wizard("Milestone", "milestone"));
+    items.push(wizard("Labels", "labels"));
+    items.extend(link_to(r));
+    toolbar(items)
+}
+
+fn table_of(view: &ViewContext, none: &str) -> Value {
+    let model = Model::of(view);
+    let opts = TableOpts {
+        align: (view.surface == Surface::Gui).then_some("left"),
+        ..TableOpts::default()
+    };
+    block(Some(&title(model, model.query())), table(none, opts), None)
+}
+
+/// The layout both tabs share, with the desktop's button to the other tab.
+fn layout(view: &ViewContext, mut page_of: Page, other: (&str, &str)) -> Value {
+    let model = Model::of(view);
+    let gui = view.surface == Surface::Gui;
+    if !gui {
+        page_of.actions = None;
+        page_of.item_hints = Some(model.focused().is_some());
+    }
+    let bar = gui.then(|| toolbar(vec![button(other.0, json!({ "open_tab": other.1 }))]));
+    prune(with_toolbar(bar.flatten(), page(page_of)))
+}
+
+pub(crate) fn requests(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    let focused = model.focused().unwrap_or(&Value::Null);
+    let wizard = match ViewState::of(view).mode() {
+        Some("start") => Some(start_form(model)),
+        Some("milestone") => Some(milestone_form(focused)),
+        Some("labels") => Some(labels_form(focused)),
+        _ => None,
+    };
+    layout(
+        view,
+        Page {
+            header: Some(counts(model, &REQUEST_RULES)),
+            main: table_of(view, "no review requests"),
+            actions: request_actions(view),
+            detail: detail_open(view).then(|| request_detail(view)),
+            wizard,
+            ..Page::default()
+        },
+        ("Runs", RUNS),
+    )
+}
+
+// ---------------------------------------------------------------- runs
+
+fn run_detail(r: Option<&Value>, surface: Surface) -> Value {
+    let Some(r) = r else {
+        return block(Some("Run"), nothing("no run selected"), None);
+    };
+    let (state, verdict) = (s(&r["state"]), s(&r["verdict"]));
+    let author = if empty(&r["author"]) {
+        String::new()
+    } else {
+        format!("@{}", s(&r["author"]))
+    };
+    let pairs = kv(vec![
+        pair("pr", s(&r["pr"]), None),
+        pair("author", author, None),
+        pair("state", state.clone(), run_tone(&state)),
+        pair("reason", s(&r["reason"]), Some("danger")),
+        pair("effort", s(&r["effort"]), None),
+        pair("model", s(&r["model"]), None),
+        pair("priority", s(&r["priority"]), None),
+        pair("guide", s(&r["guide"]), None),
+        pair("verdict", verdict.clone(), Some(verdict_tone(&verdict))),
+        pair("comments", s(&r["comments"]), None),
+        pair("cost", cost(&r["cost"]), None),
+    ]);
+    let mut parts = vec![(bold(&s(&r["title"])), len(1)), (pairs, fill(1))];
+    if !empty(&r["summary"]) {
+        parts.push((
+            block(Some("summary"), markdown(s(&r["summary"])), None),
+            len(6),
+        ));
+    }
+    if surface == Surface::Tui {
+        let keys = match state.as_str() {
+            "drafted" => "enter edit the draft · P post · o open · D delete",
+            "running" | "queued" => "c cancel · o open",
+            _ => "o open · R retry · D delete",
+        };
+        parts.push((text(keys, Some("muted")), len(1)));
+    }
+    block(
+        Some(&format!("Review {}", s(&r["short_id"]))),
+        stacked(parts),
+        None,
+    )
+}
+
+/// The draft editor: verdict, summary, and which comments are posted.
+fn draft_editor(r: &Value) -> Value {
+    let list = |cell: &Value| match v(cell) {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    let comments = list(&r["draft_comments"]);
+    let mut fields = vec![
+        field_spec(
+            "verdict",
+            "verdict",
+            "select",
+            json!({ "options": VERDICTS, "value": s(&r["verdict"]) }),
+        ),
+        field_spec(
+            "summary",
+            "summary",
+            "text",
+            json!({ "value": s(&r["summary"]) }),
+        ),
+    ];
+    let count = comments.len();
+    if count > 0 {
+        fields.push(field_spec(
+            "include",
+            "comments to post",
+            "multi",
+            json!({ "options": comments, "value": list(&r["included"]) }),
+        ));
+    }
+    block(
+        Some(&format!(
+            "Draft of {} · {} ({count} comments) · P post · d discard",
+            s(&r["short_id"]),
+            s(&r["pr"])
+        )),
+        form("draft", fields, "Save draft", "edit_draft", None),
+        Some("info"),
+    )
+}
+
+fn run_actions(view: &ViewContext) -> Option<Value> {
+    let r = Model::of(view).focused()?;
+    let state = s(&r["state"]);
+    let act =
+        |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
+    let mut items = Vec::new();
+    if state == "drafted" {
+        let mut edit = ViewState::of(view).set(json!({ "mode": "draft" }));
+        edit["form"] = json!({
+            "id": "draft",
+            "values": { "verdict": s(&r["verdict"]), "summary": s(&r["summary"]) },
+        });
+        items.push(button("Edit draft", edit));
+        items.push(act("Post", "post"));
+    }
+    if matches!(state.as_str(), "queued" | "running") {
+        items.push(act("Cancel", "cancel"));
+    }
+    if matches!(state.as_str(), "failed" | "cancelled") {
+        items.push(act("Retry", "retry"));
+    }
+    if !matches!(state.as_str(), "queued" | "running") {
+        items.push(act("Delete", "delete"));
+    }
+    items.extend(link_to(r));
+    toolbar(items)
+}
+
+pub(crate) fn runs(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    let focused = model.focused();
+    let wizard = match (ViewState::of(view).mode(), focused) {
+        (Some("draft"), Some(r)) => Some(draft_editor(r)),
+        _ => None,
+    };
+    layout(
+        view,
+        Page {
+            header: Some(counts(model, &RUN_RULES)),
+            main: table_of(view, "no review runs"),
+            actions: run_actions(view),
+            detail: detail_open(view).then(|| run_detail(focused, view.surface)),
+            wizard,
+            ..Page::default()
+        },
+        ("Requests", REQUESTS),
+    )
+}
