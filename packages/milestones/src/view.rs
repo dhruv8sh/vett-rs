@@ -54,11 +54,14 @@ pub(crate) fn others(model: Model<'_>, r: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The repositories of the rows, the highlighted row's first.
+/// The repositories of the rows, the highlighted row's first, then the other registered
+/// ones.
 fn repos(model: Model<'_>) -> Vec<String> {
     let mut out = Vec::new();
-    for r in model.focused().into_iter().chain(model.rows()) {
-        let repo = s(&r["repo"]);
+    let registered = model.extras()["repos"].as_array().into_iter().flatten();
+    let rows = model.focused().into_iter().chain(model.rows());
+    for repo in rows.map(|r| &r["repo"]).chain(registered) {
+        let repo = s(repo);
         if !repo.is_empty() && !out.contains(&repo) {
             out.push(repo);
         }
@@ -198,7 +201,13 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
             "New milestone",
             "new",
             vec![
-                select("repo", "repo", &repos(model), json!({ "required": true })),
+                select(
+                    "repo",
+                    "repo",
+                    &repos(model),
+                    // A select submits only a value it was given.
+                    json!({ "value": repos(model).first(), "required": true }),
+                ),
                 input("title", "title (empty: the next version)", json!({})),
                 select(
                     "bump",

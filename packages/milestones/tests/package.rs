@@ -517,3 +517,17 @@ fn a_drafted_issue_is_confirmed_before_it_is_opened() {
     assert!(v.state.get("mode").is_none(), "{}", v.state);
     assert!(v.state.get("draft").is_none(), "{}", v.state);
 }
+
+#[test]
+fn the_first_milestone_can_be_created_from_an_empty_tab() {
+    let mut host = FakeHost::start(Milestones, |name, _| {
+        Ok(match name {
+            "project.list" => json!([{ "name": "demo", "repo": "o/demo" }]),
+            _ => json!({ "items": [] }),
+        })
+    });
+    let mut s = Screen::open(&mut host, "milestones", Surface::Tui);
+    s.press(&mut host, "n");
+    let done = s.submit(&mut host, "new", json!({ "title": "v1.0" }));
+    assert_eq!(done.args["repo"], "o/demo");
+}

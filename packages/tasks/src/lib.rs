@@ -28,6 +28,10 @@ impl Package for Tasks {
         }
     }
 
+    fn summary(&self, host: &Host, _tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(model::summary(host))
+    }
+
     fn action(
         &self,
         host: &Host,

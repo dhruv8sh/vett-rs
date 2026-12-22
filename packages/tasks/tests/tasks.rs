@@ -372,3 +372,31 @@ fn a_drafted_pull_request_is_confirmed_before_it_is_opened() {
     s.apply(&effects);
     assert!(s.state.get("mode").is_none(), "{}", s.state);
 }
+
+#[test]
+fn a_first_task_can_be_created_from_an_empty_tab() {
+    let mut h = FakeHost::start(Tasks, |name, _| {
+        Ok(match name {
+            "project.list" => json!([{ "name": "vett" }]),
+            _ => json!([]),
+        })
+    });
+    let mut s = Screen::open(&mut h, "tasks", Surface::Tui);
+    s.press(&mut h, "n");
+    let done = s.submit(&mut h, "new_task", json!({ "name": "first" }));
+    assert_eq!(done.args["project"], "vett");
+}
+
+#[test]
+fn a_new_task_without_any_project_says_how_to_add_one() {
+    let mut h = FakeHost::start(Tasks, |_, _| Ok(json!([])));
+    let mut s = Screen::open(&mut h, "tasks", Surface::Tui);
+    let effect = s.press(&mut h, "n");
+    assert!(
+        effect["notify"]
+            .as_str()
+            .unwrap()
+            .contains("vett project add")
+    );
+    assert!(s.state.get("mode").is_none());
+}

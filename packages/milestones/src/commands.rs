@@ -185,7 +185,13 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
         "esc" => close(view),
         "open" => row(&|r| open_url(&s(&r["url"]))),
         "new" => {
-            let repo = Model::of(view).focused().map(|r| s(&r["repo"]));
+            let model = Model::of(view);
+            if model.extras()["repos"] == json!([]) {
+                return Some(notify(
+                    "no GitHub repository yet: add a project with one on the Project List tab",
+                ));
+            }
+            let repo = model.focused().map(|r| s(&r["repo"]));
             open(view, "new", json!({ "repo": repo, "bump": "minor" }))
         }
         "edit" => row(&|r| open(view, "edit", edit_values(r))),

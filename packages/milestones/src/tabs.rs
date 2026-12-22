@@ -136,6 +136,17 @@ fn project_names(host: &Host) -> Result<HashMap<String, String>, Error> {
         .collect())
 }
 
+/// What the views need besides the rows: the registered repositories, so the first
+/// milestone of one can be created.
+pub(crate) fn summary(host: &Host) -> Value {
+    let Ok(names) = project_names(host) else {
+        return Value::Null;
+    };
+    let mut repos: Vec<String> = names.into_keys().collect();
+    repos.sort();
+    json!({ "repos": repos })
+}
+
 fn all_milestones(host: &Host) -> Result<Vec<Value>, Error> {
     let mut list = host.primitive("milestone.list", json!({}))?;
     Ok(items_of(&mut list))
