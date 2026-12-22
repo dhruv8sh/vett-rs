@@ -2482,6 +2482,22 @@ async fn a_failed_refresh_shows_its_hint_and_claims_nothing_is_missing() {
 }
 
 #[tokio::test]
+async fn a_long_value_wraps_when_there_is_room_and_keeps_a_paths_end_when_not() {
+    let kv = r#"{ "type": "kv", "pairs": [
+        { "key": "path", "value": "/home/someone/worktrees/widgets/speed-up-ci" },
+        { "key": "state", "value": "clean" }] }"#;
+    let tall = screen(&draw_src(kv, 30, 4).await);
+    assert!(tall.contains("/home/someone/worktre"), "{tall}");
+    assert!(tall.contains("up-ci") && tall.contains("clean"), "{tall}");
+    let short = screen(&draw_src(kv, 30, 2).await);
+    assert!(short.contains("…"), "{short}");
+    assert!(
+        short.contains("speed-up-ci") && short.contains("clean"),
+        "{short}"
+    );
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {

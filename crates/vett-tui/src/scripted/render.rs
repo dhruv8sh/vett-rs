@@ -17,7 +17,7 @@ use vett_view::{KeyHelp, Scope, ViewModel};
 use super::form::{FormUi, Target, field_value};
 use super::mouse::{Click, Hit};
 use super::widget::{
-    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode,
+    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Pair, Side, Size, Tone, TreeNode,
     TuiWidget, selected_page,
 };
 use crate::theme::{badge_style, key_style, tone_style};
@@ -214,23 +214,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
         TuiWidget::Badge { text, tone } => {
             Line::from(RSpan::styled(format!(" {text} "), badge_style(*tone))).render(area, buf);
         }
-        TuiWidget::Kv { pairs } => {
-            let w = pairs
-                .iter()
-                .map(|p| p.key.chars().count())
-                .max()
-                .unwrap_or(0);
-            let lines: Vec<Line> = pairs
-                .iter()
-                .map(|p| {
-                    Line::from(vec![
-                        RSpan::from(format!("{:<w$}  ", p.key)).dim(),
-                        RSpan::styled(p.value.clone(), tone_style(p.tone)),
-                    ])
-                })
-                .collect();
-            Paragraph::new(lines).render(area, buf);
-        }
+        TuiWidget::Kv { pairs } => kv(pairs, area, buf),
         TuiWidget::Progress { value, label } => {
             let mut g = LineGauge::default()
                 .ratio(value.clamp(0.0, 1.0))
@@ -1269,6 +1253,49 @@ fn cut(line: &Line<'static>, width: usize) -> Line<'static> {
         out.push(RSpan::from("…").dim());
     }
     Line::from(out)
+}
+
+/// Keys and values, a pair a line. A value too long for its line continues under itself
+/// while there are rows to spare, else it is cut: a path keeps its end.
+fn kv(pairs: &[Pair], area: Rect, buf: &mut Buffer) {
+    let w = pairs
+        .iter()
+        .map(|p| p.key.chars().count())
+        .max()
+        .unwrap_or(0);
+    let room = usize::from(area.width).saturating_sub(w + 2).max(1);
+    let mut spare = usize::from(area.height).saturating_sub(pairs.len());
+    let mut lines: Vec<Line> = Vec::new();
+    for p in pairs {
+        let extra = text_width(&p.value).div_ceil(room).saturating_sub(1);
+        let parts = if extra == 0 {
+            vec![p.value.clone()]
+        } else if extra <= spare {
+            spare -= extra;
+            let mut parts = vec![String::new()];
+            for c in p.value.chars() {
+                let last = parts.last_mut().expect("never empty");
+                if text_width(last) + text_width(c.encode_utf8(&mut [0; 4])) > room {
+                    parts.push(c.to_string());
+                } else {
+                    last.push(c);
+                }
+            }
+            parts
+        } else if p.value.starts_with(['/', '~']) {
+            vec![tail(&p.value, u16::try_from(room).unwrap_or(u16::MAX))]
+        } else {
+            vec![ellipsize(&Line::from(p.value.clone()), room).to_string()]
+        };
+        for (i, part) in parts.into_iter().enumerate() {
+            let key = if i == 0 { p.key.as_str() } else { "" };
+            lines.push(Line::from(vec![
+                RSpan::from(format!("{key:<w$}  ")).dim(),
+                RSpan::styled(part, tone_style(p.tone)),
+            ]));
+        }
+    }
+    Paragraph::new(lines).render(area, buf);
 }
 
 /// `…` and as much of the end of `text` as fits in `width` cells.
