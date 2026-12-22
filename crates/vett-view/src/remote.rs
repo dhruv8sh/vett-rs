@@ -1,0 +1,666 @@
+//! Package views over the daemon's `/v1/packages` API: the [`ViewSource`] frontends use.
+//!
+//! Nothing here blocks a frontend for long. A call waits a short grace for the daemon (a
+//! local, healthy package answers well within it, so the screen changes at once and keys
+//! keep their order); past that the frontend goes on with what it has (the last drawing,
+//! or `loading…`) and the answer arrives later as a [`ViewEvent`].
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{Map, Value as Json, json};
+use tokio::sync::{mpsc, oneshot};
+use vett_api::{
+    Command, Input, PackageActionResultReq, PackageCommandReq, PackageDto, PackageEffectDto,
+    PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto, Size,
+    ViewContext,
+};
+use vett_client::Client;
+use vett_engine::{ErrKind, PrimError};
+use vett_protocol::{Surface, TabId};
+
+use crate::host::{View, ViewFuture, ViewInput, ViewSource};
+use crate::view::{KeyText, Scope};
+
+/// How long drawing waits for the daemon before showing what it has.
+pub const RENDER_GRACE: Duration = Duration::from_millis(60);
+/// How long a key or result waits before the frontend goes on without it.
+pub const COMMAND_GRACE: Duration = Duration::from_millis(250);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Something a frontend has to act on.
+#[derive(Debug)]
+pub enum ViewEvent {
+    /// A drawing arrived after the frontend went on without it.
+    Redraw(TabId),
+    /// A late answer: apply these effects to `tab`'s view. `key` is the key that asked.
+    Effects {
+        tab: TabId,
+        key: Option<String>,
+        out: Json,
+    },
+    /// The package wants to do something destructive: ask the person.
+    Confirm(Confirmation),
+    /// A late answer that failed.
+    Failed { tab: TabId, message: String },
+    /// The package says this tab's rows and drawing changed.
+    Invalidate(TabId),
+    /// Show `tab` and, when given, run its `command` there.
+    Open {
+        tab: TabId,
+        command: Option<String>,
+        args: Json,
+    },
+    /// Packages started, stopped or changed.
+    Changed,
+}
+
+/// What a package would do if the person agrees.
+pub struct Confirmation {
+    pub tab: TabId,
+    /// The package's command, or what else asked.
+    pub title: String,
+    pub effects: Vec<PackageEffectDto>,
+    confirm: Box<dyn FnOnce() + Send>,
+}
+
+impl std::fmt::Debug for Confirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Confirmation")
+            .field("tab", &self.tab)
+            .field("title", &self.title)
+            .field("effects", &self.effects)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Confirmation {
+    /// The effects in the shape of an action's preview.
+    pub fn preview(&self) -> Json {
+        json!({ "effects": self.effects })
+    }
+
+    /// Sends the same request again, confirmed. The answer arrives as a [`ViewEvent`].
+    pub fn confirm(self) {
+        (self.confirm)();
+    }
+}
+
+/// One frontend's connection to the packages. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Remote(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    client: Client,
+    surface: Surface,
+    events: mpsc::UnboundedSender<ViewEvent>,
+    size: Mutex<Size>,
+    /// Bumped to make every drawing, or one tab's, stale.
+    epochs: Mutex<(u64, HashMap<String, u64>)>,
+    /// What the views were last built from.
+    shape: Mutex<String>,
+}
+
+fn sdk_surface(s: &Surface) -> vett_api::Surface {
+    match s {
+        Surface::Gui => vett_api::Surface::Gui,
+        _ => vett_api::Surface::Tui,
+    }
+}
+
+/// What the views depend on: tabs and commands with their keys.
+fn shape(packages: &PackagesDto) -> String {
+    let parts: Vec<Json> = packages
+        .packages
+        .iter()
+        .map(|p| json!([p.name, p.tabs, p.commands]))
+        .collect();
+    Json::Array(parts).to_string()
+}
+
+impl Remote {
+    pub fn new(client: Client, surface: Surface) -> (Self, mpsc::UnboundedReceiver<ViewEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let size = match surface {
+            Surface::Gui => Size {
+                width: 1280.0,
+                height: 800.0,
+            },
+            _ => Size {
+                width: 80.0,
+                height: 24.0,
+            },
+        };
+        let inner = Inner {
+            client,
+            surface,
+            events,
+            size: Mutex::new(size),
+            epochs: Mutex::default(),
+            shape: Mutex::default(),
+        };
+        (Self(Arc::new(inner)), rx)
+    }
+
+    /// The area views draw in. Returns whether it changed (then draw again).
+    pub fn set_size(&self, width: f32, height: f32) -> bool {
+        let mut size = lock(&self.0.size);
+        let new = Size { width, height };
+        let changed = *size != new;
+        *size = new;
+        changed
+    }
+
+    /// Makes drawings stale: the next render asks the package again.
+    pub fn invalidate(&self, tab: Option<&TabId>) {
+        let mut epochs = lock(&self.0.epochs);
+        match tab {
+            Some(t) => *epochs.1.entry(t.0.clone()).or_default() += 1,
+            None => epochs.0 += 1,
+        }
+    }
+
+    /// The installed packages' views. Without a daemon that answers, none (default tables).
+    pub async fn source(&self) -> Arc<dyn ViewSource> {
+        let packages = self
+            .0
+            .client
+            .packages()
+            .await
+            .unwrap_or_else(|e| PackagesDto {
+                generation: 0,
+                packages: Vec::new(),
+                diagnostics: vec![e.to_string()],
+            });
+        *lock(&self.0.shape) = shape(&packages);
+        Arc::new(RemoteViews::new(&self.0, packages))
+    }
+
+    /// Whether the packages' tabs or keys differ from what [`Remote::source`] last saw.
+    pub async fn changed(&self) -> bool {
+        match self.0.client.packages().await {
+            Ok(p) => shape(&p) != *lock(&self.0.shape),
+            Err(_) => false,
+        }
+    }
+
+    /// Passes the daemon's notices on as events until the daemon stops or the frontend is
+    /// gone. Run it once per daemon connection.
+    pub async fn follow(self) {
+        let Ok(mut notices) = self.0.client.package_events().await else {
+            return;
+        };
+        // Whatever changed while nobody listened.
+        if self.0.events.send(ViewEvent::Changed).is_err() {
+            return;
+        }
+        while let Some(Ok(notice)) = notices.next().await {
+            let event = match notice {
+                PackageNotice::Invalidate { tab } => ViewEvent::Invalidate(TabId::from(tab)),
+                PackageNotice::Open {
+                    tab, command, args, ..
+                } => ViewEvent::Open {
+                    tab: TabId::from(tab),
+                    command,
+                    args,
+                },
+                PackageNotice::Changed { .. } => ViewEvent::Changed,
+            };
+            if self.0.events.send(event).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RemoteViews {
+    views: BTreeMap<String, Arc<RemoteView>>,
+    diagnostics: Vec<String>,
+}
+
+impl RemoteViews {
+    fn new(inner: &Arc<Inner>, packages: PackagesDto) -> Self {
+        let mut views = BTreeMap::new();
+        for p in &packages.packages {
+            if matches!(p.state, PackageState::Disabled) {
+                continue;
+            }
+            for tab in p.tabs.keys() {
+                views.insert(tab.clone(), Arc::new(RemoteView::new(inner, p, tab)));
+            }
+        }
+        Self {
+            views,
+            diagnostics: packages.diagnostics,
+        }
+    }
+}
+
+impl ViewSource for RemoteViews {
+    fn view(&self, tab: &TabId, _surface: &Surface) -> Option<Arc<dyn View>> {
+        self.views.get(&tab.0).map(|v| v.clone() as Arc<dyn View>)
+    }
+
+    fn diagnostics(&self) -> Vec<vett_protocol::Diagnostic> {
+        self.diagnostics
+            .iter()
+            .map(|message| vett_protocol::Diagnostic {
+                source: "packages".into(),
+                package: None,
+                file: None,
+                line: None,
+                message: message.clone(),
+                severity: vett_protocol::Severity::Error,
+            })
+            .collect()
+    }
+}
+
+/// A drawing and what it was drawn for.
+type Drawing = (String, Result<Json, PrimError>);
+
+#[derive(Debug, Default)]
+struct Render {
+    last: Option<Drawing>,
+    in_flight: bool,
+}
+
+#[derive(Debug)]
+struct RemoteView {
+    inner: Arc<Inner>,
+    name: String,
+    tab: String,
+    keys: BTreeMap<String, KeyText>,
+    /// Key to command.
+    commands: HashMap<String, String>,
+    /// Action to how many rows it takes (`none`, `one`, `many`, `any`).
+    arity: HashMap<String, String>,
+    render: Arc<Mutex<Render>>,
+    /// Commands still being answered.
+    busy: Arc<Mutex<HashSet<String>>>,
+}
+
+impl RemoteView {
+    fn new(inner: &Arc<Inner>, package: &PackageDto, tab: &str) -> Self {
+        let mut keys = BTreeMap::new();
+        let mut commands = HashMap::new();
+        for c in package.commands.iter().filter(|c| c.tab == tab) {
+            for key in &c.keys {
+                keys.insert(key.clone(), key_text(c));
+                commands.insert(key.clone(), c.name.clone());
+            }
+        }
+        let arity = package
+            .tabs
+            .get(tab)
+            .and_then(|spec| spec["actions"].as_object())
+            .map(|actions| {
+                actions
+                    .iter()
+                    .map(|(name, a)| (name.clone(), a["rows"].as_str().unwrap_or("one").into()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            inner: inner.clone(),
+            name: format!("{}/{tab}", package.name),
+            tab: tab.to_owned(),
+            keys,
+            commands,
+            arity,
+            render: Arc::default(),
+            busy: Arc::default(),
+        }
+    }
+
+    fn context(&self, input: &ViewInput<'_>) -> ViewContext {
+        let mut state = match input.state {
+            Json::Object(m) => m.clone(),
+            _ => Map::new(),
+        };
+        state.insert("forms".into(), input.forms.clone());
+        let state = Json::Object(state);
+        let mut model = input.model.to_json();
+        model["state"] = state.clone();
+        model["forms"] = input.forms.clone();
+        ViewContext {
+            tab: self.tab.clone(),
+            surface: sdk_surface(&self.inner.surface),
+            size: *lock(&self.inner.size),
+            model,
+            state,
+        }
+    }
+
+    fn epoch(&self) -> (u64, u64) {
+        let epochs = lock(&self.inner.epochs);
+        (epochs.0, epochs.1.get(&self.tab).copied().unwrap_or(0))
+    }
+
+    /// Rows for an action effect naming none, from the model as it was when asked, so a
+    /// late answer cannot act on whatever is highlighted by then.
+    fn fill_rows(&self, view: &ViewContext, mut out: Json) -> Json {
+        let Some(action) = out.get("action").and_then(Json::as_str) else {
+            return out;
+        };
+        if out.get("rows").is_some_and(|r| !r.is_null()) {
+            return out;
+        }
+        let arity = self.arity.get(action).map_or("one", String::as_str);
+        let rows = if arity == "none" {
+            Vec::new()
+        } else {
+            action_rows(&view.model)
+        };
+        out["rows"] = json!(rows);
+        out
+    }
+
+    /// Sends `request` and waits [`COMMAND_GRACE`] for the effects.
+    async fn effects(
+        self: Arc<Self>,
+        request: Request,
+        key: Option<String>,
+    ) -> Result<Json, PrimError> {
+        let marker = request.title();
+        if !lock(&self.busy).insert(marker.clone()) {
+            return Ok(json!({ "notify": format!("{marker}: still working") }));
+        }
+        let (tx, mut rx) = oneshot::channel();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let answer = me.clone().answer(request).await;
+            lock(&me.busy).remove(&marker);
+            if let Err(late) = tx.send(answer) {
+                me.deliver(key, late);
+            }
+        });
+        let answer = match tokio::time::timeout(COMMAND_GRACE, &mut rx).await {
+            Ok(Ok(a)) => Some(a),
+            Ok(Err(_)) => Some(Err(PrimError::internal("the request was dropped"))),
+            Err(_) => {
+                rx.close();
+                rx.try_recv().ok()
+            }
+        };
+        match answer {
+            Some(answer) => answer,
+            None => Ok(Json::Null),
+        }
+    }
+
+    /// Passes a late answer on to the frontend.
+    fn deliver(&self, key: Option<String>, answer: Result<Json, PrimError>) {
+        let tab = TabId::from(self.tab.clone());
+        let event = match answer {
+            Ok(Json::Null) => return,
+            Ok(out) => ViewEvent::Effects { tab, key, out },
+            Err(e) => ViewEvent::Failed {
+                tab,
+                message: e.message.to_string(),
+            },
+        };
+        let _ = self.inner.events.send(event);
+    }
+
+    /// The effects `request` produced. A `needs_confirmation` outcome asks the person
+    /// (as an event) and produces none.
+    async fn answer(self: Arc<Self>, request: Request) -> Result<Json, PrimError> {
+        let client = &self.inner.client;
+        let outcome = match &request {
+            Request::Command(r) => client.package_command(r).await,
+            Request::Input(r) => client.package_input(r).await,
+            Request::Result(r) => client.package_action_result(r).await,
+        };
+        match outcome.map_err(|e| client_error(&e))? {
+            PackageOutcomeDto::Done { result, .. } => Ok(self.fill_rows(request.view(), result)),
+            PackageOutcomeDto::NeedsConfirmation { effects } => {
+                let me = self.clone();
+                let title = request.title();
+                let confirm = Box::new(move || {
+                    let request = request.confirmed();
+                    tokio::spawn(async move {
+                        let answer = me.clone().answer(request).await;
+                        me.deliver(None, answer);
+                    });
+                });
+                let _ = self.inner.events.send(ViewEvent::Confirm(Confirmation {
+                    tab: TabId::from(self.tab.clone()),
+                    title,
+                    effects,
+                    confirm,
+                }));
+                Ok(Json::Null)
+            }
+        }
+    }
+}
+
+enum Request {
+    Command(PackageCommandReq),
+    Input(PackageInputReq),
+    Result(PackageActionResultReq),
+}
+
+impl Request {
+    fn view(&self) -> &ViewContext {
+        match self {
+            Request::Command(r) => &r.view,
+            Request::Input(r) => &r.view,
+            Request::Result(r) => &r.view,
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Request::Command(r) => r.command.clone(),
+            Request::Input(_) => "input".into(),
+            Request::Result(r) => format!(
+                "result of {}",
+                r.result["action"].as_str().unwrap_or("an action")
+            ),
+        }
+    }
+
+    fn confirmed(mut self) -> Self {
+        match &mut self {
+            Request::Command(r) => r.confirmed = true,
+            Request::Input(r) => r.confirmed = true,
+            Request::Result(r) => r.confirmed = true,
+        }
+        self
+    }
+}
+
+fn key_text(c: &Command) -> KeyText {
+    KeyText {
+        help: Some(c.help.clone()),
+        short: Some(c.short.clone()),
+        scope: if c.on_item {
+            Scope::Item
+        } else {
+            Scope::Package
+        },
+    }
+}
+
+/// The selection in display order, else the highlighted row.
+fn action_rows(model: &Json) -> Vec<String> {
+    let selected: Vec<&str> = model["selected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+        .collect();
+    if selected.is_empty() {
+        return model["focused"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
+    let mut out: Vec<String> = model["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str())
+        .filter(|id| selected.contains(id))
+        .map(str::to_owned)
+        .collect();
+    for id in selected {
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
+fn client_error(e: &vett_client::ClientError) -> PrimError {
+    let body = e.body();
+    let kind = match body.code {
+        vett_api::ErrorCode::NotFound => ErrKind::NotFound,
+        vett_api::ErrorCode::DaemonUnavailable | vett_api::ErrorCode::Unavailable => {
+            ErrKind::Unavailable
+        }
+        _ => ErrKind::External,
+    };
+    PrimError::new(kind, body.message)
+}
+
+impl View for RemoteView {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn keys(&self) -> &BTreeMap<String, KeyText> {
+        &self.keys
+    }
+
+    fn render<'a>(&'a self, input: ViewInput<'a>) -> ViewFuture<'a> {
+        let view = self.context(&input);
+        let key = format!(
+            "{:?}{}",
+            self.epoch(),
+            serde_json::to_string(&view).unwrap_or_default()
+        );
+        Box::pin(async move {
+            let (stale, rx) = {
+                let mut render = lock(&self.render);
+                match &render.last {
+                    Some((k, tree)) if *k == key => return tree.clone(),
+                    _ => {}
+                }
+                let stale = render.last.as_ref().map(|(_, tree)| tree.clone());
+                let rx = (!render.in_flight).then(|| {
+                    render.in_flight = true;
+                    let (tx, rx) = oneshot::channel();
+                    let client = self.inner.client.clone();
+                    let events = self.inner.events.clone();
+                    let cache = self.render.clone();
+                    let tab = TabId::from(self.tab.clone());
+                    tokio::spawn(async move {
+                        let tree = match client.package_render(&view).await {
+                            Ok(tree) => Ok(tree),
+                            // No view of its own: the default table.
+                            Err(e) if e.body().code == vett_api::ErrorCode::NotFound => {
+                                Ok(json!({ "type": "table" }))
+                            }
+                            Err(e) => Err(client_error(&e)),
+                        };
+                        {
+                            let mut cache = lock(&cache);
+                            cache.last = Some((key, tree.clone()));
+                            cache.in_flight = false;
+                        }
+                        if tx.send(tree).is_err() {
+                            let _ = events.send(ViewEvent::Redraw(tab));
+                        }
+                    });
+                    rx
+                });
+                (stale, rx)
+            };
+            let fresh = match rx {
+                Some(mut rx) => match tokio::time::timeout(RENDER_GRACE, &mut rx).await {
+                    Ok(tree) => tree.ok(),
+                    Err(_) => {
+                        rx.close();
+                        rx.try_recv().ok()
+                    }
+                },
+                None => None,
+            };
+            fresh
+                .or(stale)
+                .unwrap_or_else(|| Ok(json!({ "type": "empty", "text": "loading…" })))
+        })
+    }
+
+    fn key<'a>(&'a self, key: &'a str, input: ViewInput<'a>) -> ViewFuture<'a> {
+        let Some(command) = self.commands.get(key).cloned() else {
+            return Box::pin(std::future::ready(Ok(Json::Null)));
+        };
+        self.send_command(command, Json::Null, &input, Some(key.to_owned()))
+    }
+
+    fn command<'a>(&'a self, name: &'a str, args: Json, input: ViewInput<'a>) -> ViewFuture<'a> {
+        self.send_command(name.to_owned(), args, &input, None)
+    }
+
+    fn input<'a>(&'a self, event: &'a Input, input: ViewInput<'a>) -> ViewFuture<'a> {
+        let request = Request::Input(PackageInputReq {
+            view: self.context(&input),
+            input: event.clone(),
+            confirmed: false,
+        });
+        Box::pin(self.cloned().effects(request, None))
+    }
+
+    fn on_result<'a>(&'a self, input: ViewInput<'a>, result: &'a Json) -> ViewFuture<'a> {
+        let request = Request::Result(PackageActionResultReq {
+            view: self.context(&input),
+            result: result.clone(),
+            confirmed: false,
+        });
+        Box::pin(self.cloned().effects(request, None))
+    }
+}
+
+impl RemoteView {
+    /// A handle for a spawned request, sharing the drawing cache and busy commands.
+    fn cloned(&self) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            name: self.name.clone(),
+            tab: self.tab.clone(),
+            keys: BTreeMap::new(),
+            commands: HashMap::new(),
+            arity: self.arity.clone(),
+            render: self.render.clone(),
+            busy: self.busy.clone(),
+        })
+    }
+
+    fn send_command<'a>(
+        &self,
+        command: String,
+        args: Json,
+        input: &ViewInput<'_>,
+        key: Option<String>,
+    ) -> ViewFuture<'a> {
+        let request = Request::Command(PackageCommandReq {
+            command,
+            args,
+            view: self.context(input),
+            confirmed: false,
+        });
+        Box::pin(self.cloned().effects(request, key))
+    }
+}

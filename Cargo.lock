@@ -6180,6 +6180,7 @@ dependencies = [
 name = "vett-view"
 version = "0.4.1"
 dependencies = [
+ "futures",
  "jiff",
  "proptest",
  "serde",
@@ -6187,6 +6188,8 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
+ "vett-api",
+ "vett-client",
  "vett-engine",
  "vett-protocol",
  "vett-query",

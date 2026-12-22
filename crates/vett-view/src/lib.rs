@@ -23,6 +23,7 @@
 //! Views read them from [`ViewInput::forms`]. Shells call [`TabView::form_declare`],
 //! [`TabView::form_set`] and [`TabView::form_submit`].
 
+mod canvas;
 mod effect;
 mod error;
 mod form;
@@ -30,10 +31,16 @@ mod format;
 mod host;
 mod keymap;
 mod model;
+pub mod remote;
 mod tabkeys;
 pub mod testing;
+mod ui;
 mod view;
 
+pub use canvas::{
+    CanvasColor, CanvasOp, MAX_CANVAS_COORD, MAX_CANVAS_KEYS, MAX_CANVAS_OPS, MAX_CANVAS_TEXT,
+    canvas_keys, canvas_ops,
+};
 pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
 pub use form::{FieldKind as FormFieldKind, FormError, FormField};
@@ -41,5 +48,8 @@ pub use format::format_age;
 pub use host::{View, ViewFuture, ViewHost, ViewInput, ViewSource};
 pub use keymap::{Builtin, KeyMap};
 pub use model::{ViewModel, Window, row_json};
+pub use remote::{Confirmation, Remote, ViewEvent};
 pub use tabkeys::tab_chord;
+pub use ui::{Appearance, COLOR_NAMES, GlobalKeys, Theme, UiConfig};
+pub use vett_api::Input;
 pub use view::{DEFAULT_PAGE, DefaultView, KeyHelp, KeyText, Move, PROJECT_FIELD, Scope, TabView};

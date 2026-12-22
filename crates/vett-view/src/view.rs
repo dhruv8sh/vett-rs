@@ -527,22 +527,80 @@ where
                 )
                 .await
                 .map_err(|error| call_error(&*view, &format!("key `{key}`"), error))?;
-            let (mut effects, pass) = self.apply_effects(view.name(), key, &out)?;
-            if pass {
-                match self.keymap.lookup(key) {
-                    Some(b) => effects.extend(self.builtin(b)),
-                    // Nothing else here takes it: the frontend may (a digit switching tabs
-                    // while a view binds digits only in one mode).
-                    None if effects.is_empty() => return Ok(None),
-                    None => {}
-                }
-            }
-            return Ok(Some(effects));
+            return self.after_key(key, &out);
         }
         let Some(b) = self.keymap.lookup(key) else {
             return Ok(None);
         };
         Ok(Some(self.builtin(b)))
+    }
+
+    /// Applies the effects a view's key binding answered with, running the key's built-in
+    /// too when they say `pass`. Also for an answer that arrived late.
+    pub fn after_key(
+        &mut self,
+        key: &str,
+        out: &serde_json::Value,
+    ) -> Result<Option<Vec<Effect>>, ViewError> {
+        let name = self.view_name().unwrap_or("default").to_owned();
+        let (mut effects, pass) = self.apply_effects(&name, key, out)?;
+        if pass {
+            match self.keymap.lookup(key) {
+                Some(b) => effects.extend(self.builtin(b)),
+                // Nothing else here takes it: the frontend may (a digit switching tabs
+                // while a view binds digits only in one mode).
+                None if effects.is_empty() => return Ok(None),
+                None => {}
+            }
+        }
+        Ok(Some(effects))
+    }
+
+    /// Runs the view's command `command` (a package opened the tab for it).
+    pub async fn command(
+        &mut self,
+        command: &str,
+        args: serde_json::Value,
+    ) -> Result<Vec<Effect>, ViewError> {
+        let Some(view) = self.view.clone() else {
+            return Ok(Vec::new());
+        };
+        let forms = self.forms.to_json();
+        let out = view
+            .command(
+                command,
+                args,
+                ViewInput {
+                    model: self.model(),
+                    state: &self.state,
+                    forms: &forms,
+                },
+            )
+            .await
+            .map_err(|error| call_error(&*view, &format!("command `{command}`"), error))?;
+        self.apply_effects(view.name(), command, &out)
+            .map(|(e, _)| e)
+    }
+
+    /// Passes canvas input to the view.
+    pub async fn input(&mut self, event: &vett_api::Input) -> Result<Vec<Effect>, ViewError> {
+        let Some(view) = self.view.clone() else {
+            return Ok(Vec::new());
+        };
+        let forms = self.forms.to_json();
+        let out = view
+            .input(
+                event,
+                ViewInput {
+                    model: self.model(),
+                    state: &self.state,
+                    forms: &forms,
+                },
+            )
+            .await
+            .map_err(|error| call_error(&*view, "input", error))?;
+        self.apply_effects(view.name(), "input", &out)
+            .map(|(e, _)| e)
     }
 
     /// Applies an effects object (what a key handler returns, or a GUI button's `effect`):
