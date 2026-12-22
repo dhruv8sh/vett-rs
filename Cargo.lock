@@ -5959,6 +5959,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vett-sdk"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "vett-store-sqlite"
 version = "0.4.1"
 dependencies = [
