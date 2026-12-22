@@ -1,4 +1,4 @@
-//! The scripted shell: tabs are Luau views (`gui.luau`) over daemon models.
+//! The scripted shell: tabs are package views over daemon models.
 //!
 //! The shell owns the tab bar, the query field, project focus, toasts, the confirmation
 //! dialog and the effects (`copy`, `open_url`, `open_tab`, `refresh`, `launch`, and each
@@ -38,7 +38,7 @@ pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {
         options,
         Box::new(move |cc| {
             crate::theme::apply(&cc.egui_ctx);
-            let factory = session::host_factory(paths.clone(), client.clone());
+            let factory = session::host_factory();
             let bridge = session::spawn(
                 cc.egui_ctx.clone(),
                 paths.models_socket(),

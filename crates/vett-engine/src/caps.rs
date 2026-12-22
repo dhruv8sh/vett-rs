@@ -29,7 +29,7 @@ bitflags! {
         const AGENT       = 1 << 8;
         /// Start builds.
         const BUILD       = 1 << 9;
-        /// Run external programs through `vett.exec`.
+        /// Run external programs through `exec.run`.
         const EXEC        = 1 << 10;
         /// Start and call plugins.
         const PLUGIN      = 1 << 11;
@@ -38,7 +38,7 @@ bitflags! {
     }
 }
 
-/// Every named capability, in a stable order. Manifests and `vett trust --allow` use these names.
+/// Every named capability, in a stable order. Package manifests use these names.
 pub const CAP_NAMES: &[(&str, Caps)] = &[
     ("forge_read", Caps::FORGE_READ),
     ("forge_write", Caps::FORGE_WRITE),

@@ -6,10 +6,9 @@ use common::*;
 use vett_protocol::{ModelSnapshot, Row, Value};
 use vett_view::TabView;
 
-const FOCUS_VIEW: &str = r#"{ render = function(m)
-  local out = { { type = "text", text = table.concat(m.focus, ",") } }
-  for _, r in m.rows do table.insert(out, { type = "text", text = r.id }) end
-  return { type = "list", children = out } end }"#;
+fn focus_view() -> Fake {
+    Fake::new(|i| Ok(rows_list(Some(i.model.focus.join(",")), i)))
+}
 
 fn projects() -> ModelSnapshot {
     let mut s = snap(1, &[]);
@@ -26,18 +25,16 @@ fn projects() -> ModelSnapshot {
     s
 }
 
-async fn opened(with_project: bool) -> (tempfile::TempDir, TabView<Toy>) {
-    let d = tempfile::tempdir().unwrap();
-    view_pkg(d.path(), "tui", FOCUS_VIEW);
-    let h = host(d.path()).await;
+async fn opened(with_project: bool) -> TabView<Toy> {
+    let h = host(focus_view());
     let mut v: TabView<Toy> = h.open(info(with_project)).await;
     v.apply_snapshot(projects());
-    (d, v)
+    v
 }
 
 #[tokio::test]
 async fn empty_focus_shows_every_project() {
-    let (_d, v) = opened(true).await;
+    let v = opened(true).await;
     assert_eq!(
         ids(&v.render().await.unwrap()),
         ["", "a1", "b1", "a2", "none", "null"]
@@ -46,7 +43,7 @@ async fn empty_focus_shows_every_project() {
 
 #[tokio::test]
 async fn focus_matches_case_insensitively_and_keeps_projectless_rows() {
-    let (_d, mut v) = opened(true).await;
+    let mut v = opened(true).await;
     v.set_focus(vec!["ALPHA".into()]);
     assert_eq!(
         ids(&v.render().await.unwrap()),
@@ -60,7 +57,7 @@ async fn focus_matches_case_insensitively_and_keeps_projectless_rows() {
 
 #[tokio::test]
 async fn focus_combines_with_the_query() {
-    let (_d, mut v) = opened(true).await;
+    let mut v = opened(true).await;
     v.set_focus(vec!["alpha".into()]);
     v.set_query("state:closed");
     assert_eq!(ids(&v.render().await.unwrap()), ["alpha", "a2"]);
@@ -70,7 +67,7 @@ async fn focus_combines_with_the_query() {
 
 #[tokio::test]
 async fn focus_is_ignored_without_a_project_field() {
-    let (_d, mut v) = opened(false).await;
+    let mut v = opened(false).await;
     v.set_focus(vec!["gamma".into()]);
     assert_eq!(v.rows().len(), 5);
     assert_eq!(v.focus(), ["gamma"]);
@@ -80,7 +77,7 @@ async fn focus_is_ignored_without_a_project_field() {
 
 #[tokio::test]
 async fn focus_keeps_the_cursor_on_its_row() {
-    let (_d, mut v) = opened(true).await;
+    let mut v = opened(true).await;
     v.key("G").await.unwrap();
     v.key("k").await.unwrap();
     v.key("k").await.unwrap();
@@ -92,7 +89,7 @@ async fn focus_keeps_the_cursor_on_its_row() {
 
 #[tokio::test]
 async fn select_all_respects_focus() {
-    let (_d, mut v) = opened(true).await;
+    let mut v = opened(true).await;
     v.set_focus(vec!["beta".into()]);
     v.key("ctrl+a").await.unwrap();
     assert_eq!(v.selected().len(), 3);

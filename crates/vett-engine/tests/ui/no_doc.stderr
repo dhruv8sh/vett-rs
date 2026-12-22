@@ -1,4 +1,4 @@
-error: document the primitive: its doc comment becomes the Luau docs
+error: document the primitive: its doc comment is its description
  --> tests/ui/no_doc.rs:4:10
   |
 4 | async fn demo_x(_cx: &Cx) -> Result<(), PrimError> { Ok(()) }

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The type of a field, which decides how `key:value` and `key:>value` compare.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FieldKind {
     /// Case-insensitive equality; comparisons order as text.
@@ -35,7 +35,7 @@ pub enum FieldKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// One queryable field of a tab's rows.
 pub struct Field {
     /// The row cell this field reads, and its query key.
@@ -109,7 +109,7 @@ impl Field {
 }
 
 /// The fields of a model's rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     /// The fields, in display order.
     pub fields: Vec<Field>,

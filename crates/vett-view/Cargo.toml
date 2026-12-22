@@ -3,7 +3,7 @@ name = "vett-view"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Frontend tab views: Luau views over daemon models, with list behaviour in Rust"
+description = "Frontend tab views: package views over daemon models, with list behaviour in Rust"
 categories.workspace = true
 keywords.workspace = true
 readme = "../../README.md"
@@ -17,13 +17,11 @@ serde_json.workspace = true
 serde_path_to_error = "0.1.20"
 thiserror.workspace = true
 vett-engine.workspace = true
-vett-lua.workspace = true
 vett-protocol.workspace = true
 vett-query.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

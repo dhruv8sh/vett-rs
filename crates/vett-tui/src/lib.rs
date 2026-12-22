@@ -1,4 +1,4 @@
-//! `vett`'s terminal UI: a shell around tabs defined by Luau view packages.
+//! `vett`'s terminal UI: a shell around tabs drawn by package views.
 //!
 //! [`scripted::ScriptedApp`] is the shell as a state machine, [`scripted::render`] draws a
 //! view's widget tree, and [`run`] does all I/O (terminal, the daemon's model socket,

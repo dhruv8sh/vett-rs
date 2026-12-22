@@ -70,8 +70,8 @@ pub enum FormError {
     /// Required fields are empty at submit.
     #[error("form `{form}`: required field{} {} {} empty", if .keys.len() == 1 { "" } else { "s" }, .keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", "), if .keys.len() == 1 { "is" } else { "are" })]
     Required { form: String, keys: Vec<String> },
-    /// The submit `args` are neither a table nor nil, so field values cannot merge in.
-    #[error("form `{form}`: submit args must be a table to merge the field values into")]
+    /// The submit `args` are neither an object nor null, so field values cannot merge in.
+    #[error("form `{form}`: submit args must be an object to merge the field values into")]
     Args { form: String },
 }
 
@@ -81,12 +81,12 @@ fn is_string_list(v: &Json) -> bool {
 
 pub(crate) fn kind_name(v: &Json) -> &'static str {
     match v {
-        Json::Null => "nil",
+        Json::Null => "null",
         Json::Bool(_) => "a boolean",
         Json::Number(_) => "a number",
         Json::String(_) => "a string",
         Json::Array(_) => "a list",
-        Json::Object(_) => "a table",
+        Json::Object(_) => "an object",
     }
 }
 
@@ -203,7 +203,7 @@ impl Forms {
         Ok(Json::Object(out))
     }
 
-    /// `{ [id] = values }` for Luau.
+    /// `{ <id>: values }`, as views receive it.
     pub fn to_json(&self) -> Json {
         Json::Object(
             self.forms

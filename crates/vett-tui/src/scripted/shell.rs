@@ -1543,7 +1543,7 @@ impl ScriptedApp {
             } else if self.catalogue.is_none() || !self.bar().is_empty() {
                 "loading…"
             } else {
-                "no tabs: run `vett lua sync` to install vett's packages, or check init.luau (D shows problems)"
+                "no tabs: no packages are installed (D shows problems)"
             };
             frame.render_widget(Paragraph::new(text.dim()).centered(), area);
             return;

@@ -97,7 +97,6 @@ async fn handshake_registers_methods_as_primitives() {
     assert_eq!(put.caps(), Caps::PLUGIN | Caps::FS_WRITE);
     assert_eq!(put.effect(), Effect::Write);
     assert_eq!(put.doc(), "The put method.");
-    assert_eq!(put.args_type(), "any");
     assert_eq!(reg.get("plugin.fx.echo").unwrap().caps(), Caps::PLUGIN);
     assert_eq!(reg.len(), 12);
     let st = host.status("fx").unwrap();

@@ -194,10 +194,7 @@ fn invalid_terms_match_nothing_even_negated_siblings() {
 }
 
 #[test]
-fn schema_round_trips_through_luau_type_and_json() {
-    use vett_engine::LuauType as _;
-    let ty = Schema::luau_type();
-    assert!(ty.contains("fields"), "{ty}");
+fn schema_round_trips_through_json() {
     let s = schema();
     let back: Schema = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
     assert_eq!(back, s);

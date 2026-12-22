@@ -1,9 +1,11 @@
-//! The daemon's Luau side end to end: first-party and user packages, commands, hooks, the
-//! cargo tab (a fixture) over a real directory, REST, and the tab-model socket.
+//! The daemon's package side end to end: a package host behind
+//! [`vett_daemon::packages::PackageHost`], commands, hooks, REST, and the tab-model socket.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -11,13 +13,16 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
+use vett_api::ScriptPackageDto;
 use vett_core::event::{EventKind, NewEvent};
 use vett_daemon::agent::FixedAgents;
 use vett_daemon::config::Config;
-use vett_daemon::scripting::Scripting;
+use vett_daemon::packages::{HostContext, NoPackages, PackageHost, PackageRuntime, Packages};
 use vett_daemon::state::{AppState, Ports};
+use vett_engine::{CallOpts, Caller, Caps, Cx, ErrKind, PrimError, Source};
+use vett_model::{CodeFuture, TabCode, TabDecl};
 use vett_paths::Paths;
-use vett_protocol::{ServerMsg, TabId};
+use vett_protocol::{Diagnostic, ServerMsg, TabId};
 use vett_testkit::builders::repo_info;
 use vett_testkit::fakes::{
     FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeRemoteRunner,
@@ -26,6 +31,7 @@ use vett_testkit::fakes::{
 
 struct H {
     home: tempfile::TempDir,
+    host: Arc<FakeHost>,
     project: tempfile::TempDir,
     state: AppState,
     app: Router,
@@ -64,25 +70,10 @@ fn harness() -> H {
         }),
         releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
     };
-    vett_packages::sync(
-        &Paths::from_home(home.path()).lua_dir(),
-        "test",
-        &vett_packages::SyncOptions::default(),
-    )
-    .unwrap();
-    // The cargo tab is a test fixture over a real directory, not a first-party package.
-    let lua = Paths::from_home(home.path()).lua_dir();
-    std::fs::create_dir_all(lua.join("cargo")).unwrap();
-    std::fs::write(
-        lua.join("cargo/init.luau"),
-        include_str!("fixtures/cargo.luau"),
-    )
-    .unwrap();
-    std::fs::remove_file(lua.join(vett_lua::ROOT_FILE)).unwrap();
-    vett_lua::rooted(&lua);
     let state = AppState::new(ports, Paths::from_home(home.path()), Config::default()).unwrap();
     let app = vett_daemon::app(state.clone());
     H {
+        host: Arc::new(FakeHost::default()),
         home,
         project,
         state,
@@ -127,24 +118,114 @@ impl H {
         assert_eq!(s, StatusCode::OK, "{b}");
     }
 
-    fn user_pkg(&self, name: &str, src: &str) {
-        let dir = Paths::from_home(self.home.path()).lua_dir().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("init.luau"), src).unwrap();
-        // The root file lists every user package.
-        let lua = Paths::from_home(self.home.path()).lua_dir();
-        let mut names: Vec<String> = std::fs::read_dir(&lua)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        names.sort();
-        std::fs::write(
-            lua.join(vett_lua::ROOT_FILE),
-            vett_lua::RootConfig::default_source(&names),
+    async fn start(&self) -> Arc<PackageRuntime> {
+        PackageRuntime::start(&self.state, self.host.clone()).await
+    }
+}
+
+/// A host with one package: a `note` command, a hook on `task.created`, and a `cargo` tab
+/// with one row. `installed` is what the next load finds.
+#[derive(Default)]
+struct FakeHost {
+    installed: AtomicBool,
+}
+
+#[async_trait]
+impl PackageHost for FakeHost {
+    async fn load(&self, context: HostContext) -> Arc<dyn Packages> {
+        if !self.installed.load(Ordering::SeqCst) {
+            return Arc::new(NoPackages);
+        }
+        Arc::new(Notes(context))
+    }
+}
+
+struct Notes(HostContext);
+
+impl Notes {
+    async fn write(&self, path: &str, text: Value, opts: CallOpts) -> Result<Value, PrimError> {
+        let cx = Cx::new(
+            self.0.services.clone(),
+            self.0.journal.clone(),
+            Caller::new("notes", Source::UserGlobal),
+            Caps::all(),
         )
-        .unwrap();
+        .with_initiator(opts.initiator)
+        .with_mode(opts.mode)
+        .with_trace(opts.trace.unwrap_or_else(|| self.0.journal.new_trace()));
+        let args = json!({ "path": path, "text": text, "create": true });
+        self.0.registry.call(cx, "fs.write", args).await
+    }
+}
+
+struct Manifests;
+
+impl TabCode for Manifests {
+    fn source(&self, _opts: CallOpts) -> CodeFuture<'_> {
+        Box::pin(async { Ok(json!([{ "id": "Cargo.toml" }])) })
+    }
+
+    fn action<'a>(&'a self, _name: &'a str, _input: Value, _opts: CallOpts) -> CodeFuture<'a> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+}
+
+#[async_trait]
+impl Packages for Notes {
+    fn list(&self) -> Vec<ScriptPackageDto> {
+        vec![ScriptPackageDto {
+            name: "notes".into(),
+            version: "1.0.0".into(),
+            layer: "user".into(),
+            location: "notes".into(),
+            declared: Vec::new(),
+            granted: Vec::new(),
+            tabs: vec!["cargo".into()],
+            commands: vec!["note".into()],
+            views: Vec::new(),
+        }]
+    }
+
+    fn tabs(&self) -> Vec<TabDecl> {
+        vec![TabDecl {
+            name: "cargo".into(),
+            package: "notes".into(),
+            spec: json!({
+                "title": "Cargo",
+                "fields": [{ "key": "id", "kind": "text" }],
+                "columns": [{ "key": "id" }],
+                "refresh_on": ["project.*"],
+            }),
+            code: Arc::new(Manifests),
+        }]
+    }
+
+    fn tab_order(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+
+    async fn run_command(
+        &self,
+        name: &str,
+        args: Value,
+        opts: CallOpts,
+    ) -> Result<Value, PrimError> {
+        if name != "note" {
+            return Err(PrimError::new(ErrKind::NotFound, "no such command"));
+        }
+        self.write("note.txt", args["text"].clone(), opts).await
+    }
+
+    async fn on_event(&self, kind: &str, _payload: Value) {
+        if kind == "task.created" {
+            let _ = self
+                .write("hooked.txt", json!(kind), CallOpts::default())
+                .await;
+        }
     }
 }
 
@@ -159,73 +240,30 @@ async fn eventually<F: Fn() -> bool>(what: &str, f: F) {
 }
 
 #[tokio::test]
-async fn first_party_packages_load_cleanly() {
+async fn no_packages_means_no_tabs_and_no_commands() {
     let h = harness();
-    let sc = Scripting::start(&h.state).await;
-    let d = sc.diagnostics();
-    assert!(d.is_empty(), "{d:#?}");
-    let cat = sc.loaded().models.catalogue();
-    assert!(cat.tabs.iter().any(|t| t.id.0 == "prs"), "{cat:?}");
-    assert!(
-        cat.tabs.iter().any(|t| t.id.0 == "cargo"),
-        "the fixture loads too: {cat:?}"
-    );
+    let rt = PackageRuntime::start(&h.state, Arc::new(NoPackages)).await;
+    assert_eq!(rt.loaded().models.catalogue().tabs, []);
+    assert_eq!(rt.diagnostics(), []);
     let (s, b) = call(&h.app, "GET", "/v1/scripts", None).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(
-        b["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["name"] == "prs" && p["layer"] == "user")
-    );
+    assert_eq!(b["packages"], json!([]));
+    let (s, b) = call(
+        &h.app,
+        "POST",
+        "/v1/scripts/run",
+        Some(json!({"command": "note"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
 }
-
-#[tokio::test]
-async fn cargo_tab_lists_manifests_of_registered_projects() {
-    let h = harness();
-    std::fs::write(h.project.path().join("Cargo.toml"), "[workspace]").unwrap();
-    std::fs::create_dir_all(h.project.path().join("crates/a")).unwrap();
-    std::fs::write(h.project.path().join("crates/a/Cargo.toml"), "[package]").unwrap();
-    std::fs::create_dir_all(h.project.path().join("target/x")).unwrap();
-    std::fs::write(h.project.path().join("target/x/Cargo.toml"), "").unwrap();
-    h.register().await;
-    let sc = Scripting::start(&h.state).await;
-    let models = sc.loaded().models.clone();
-    models.refresh(&TabId("cargo".into())).await.unwrap();
-    let snap = models.snapshot(&TabId("cargo".into())).unwrap();
-    assert_eq!(snap.error, None);
-    let mut rel: Vec<String> = snap
-        .rows
-        .iter()
-        .map(|r| match &r.cells["relative"] {
-            vett_protocol::Value::String(s) => s.clone(),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    rel.sort();
-    assert_eq!(rel.len(), 2, "{rel:?} (target/ is skipped)");
-    assert_eq!(snap.rule_counts["root"], 1);
-}
-
-const NOTES: &str = r#"
-vett.hook.on("task.created", function(ev)
-    vett.fs.write({ path = "hooked.txt", text = ev.kind, create = true })
-end)
-return vett.package({
-    name = "notes", version = "1.0.0", caps = { "fs_write", "fs_read" },
-    commands = {
-        note = { run = function(args) return vett.fs.write({ path = "note.txt", text = args.text, create = true }) end },
-    },
-})
-"#;
 
 #[tokio::test]
 async fn commands_preview_then_run_and_are_journaled() {
     let h = harness();
     h.register().await;
-    h.user_pkg("notes", NOTES);
-    let _sc = Scripting::start(&h.state).await;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let _rt = h.start().await;
     let note = h.project.path().join("note.txt");
     let (s, b) = call(
         &h.app,
@@ -272,8 +310,8 @@ async fn commands_preview_then_run_and_are_journaled() {
 async fn daemon_events_run_hooks() {
     let h = harness();
     h.register().await;
-    h.user_pkg("notes", NOTES);
-    let _sc = Scripting::start(&h.state).await;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let _rt = h.start().await;
     h.state
         .events
         .emit(NewEvent {
@@ -289,28 +327,16 @@ async fn daemon_events_run_hooks() {
 }
 
 #[tokio::test]
-async fn reload_picks_up_new_packages_and_stubs_declare_primitives() {
+async fn reload_picks_up_new_packages() {
     let h = harness();
-    let sc = Scripting::start(&h.state).await;
-    let before = sc.loaded().generation;
-    h.user_pkg("notes", NOTES);
+    let rt = h.start().await;
+    let before = rt.loaded().generation;
+    h.host.installed.store(true, Ordering::SeqCst);
     let (s, b) = call(&h.app, "POST", "/v1/scripts/reload", None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["generation"], before + 1);
-    assert!(
-        b["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["name"] == "notes" && p["layer"] == "user")
-    );
-    let (s, stubs) = call(&h.app, "GET", "/v1/scripts/stubs", None).await;
-    assert_eq!(s, StatusCode::OK);
-    let stubs = stubs.as_str().unwrap();
-    assert!(
-        stubs.contains("declare vett") && stubs.contains("glob:"),
-        "{stubs}"
-    );
+    assert_eq!(b["packages"][0]["name"], "notes");
+    assert_ne!(rt.loaded().models.catalogue().tabs, []);
 }
 
 async fn line(r: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> ServerMsg {
@@ -325,7 +351,8 @@ async fn line(r: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> ServerMsg {
 #[tokio::test]
 async fn model_socket_speaks_the_protocol() {
     let h = harness();
-    let sc = Scripting::start(&h.state).await;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let sc = h.start().await;
     let sock = h.home.path().join("m.sock");
     let l = vett_daemon::models_server::bind(&sock).unwrap();
     tokio::spawn(vett_daemon::models_server::serve(
@@ -386,9 +413,9 @@ async fn model_socket_speaks_the_protocol() {
 #[tokio::test]
 async fn the_client_library_talks_to_the_server() {
     let h = harness();
-    std::fs::write(h.project.path().join("Cargo.toml"), "").unwrap();
+    h.host.installed.store(true, Ordering::SeqCst);
     h.register().await;
-    let sc = Scripting::start(&h.state).await;
+    let sc = h.start().await;
     let sock = h.home.path().join("c.sock");
     let l = vett_daemon::models_server::bind(&sock).unwrap();
     tokio::spawn(vett_daemon::models_server::serve(
@@ -431,9 +458,9 @@ async fn the_client_library_talks_to_the_server() {
 #[tokio::test]
 async fn only_watched_tabs_refresh() {
     let h = harness();
-    std::fs::write(h.project.path().join("Cargo.toml"), "").unwrap();
+    h.host.installed.store(true, Ordering::SeqCst);
     h.register().await;
-    let sc = Scripting::start(&h.state).await;
+    let sc = h.start().await;
     let cargo = TabId("cargo".into());
     sc.schedule(cargo.clone());
     h.state

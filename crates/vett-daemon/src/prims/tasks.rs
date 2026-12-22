@@ -8,7 +8,7 @@ use vett_api::{
     SetTaskStatusReq, SuggestBaseDto, SuggestBaseReq, TaskDto, TaskLaunchPlanDto, TaskLaunchReq,
     TaskLaunchedReq, TaskQuery, TaskSyncDto,
 };
-use vett_engine::{Cx, LuauType, PrimError, PrimitiveDef, primitive};
+use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
 use super::{Coverage, describe, state};
 use crate::extract::{ApiJson, ApiQuery};
@@ -52,7 +52,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
 ];
 
 /// A task by key (id, slug or branch), optionally within one project.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskKey {
     pub key: String,
     #[serde(flatten)]
@@ -60,7 +60,7 @@ pub struct TaskKey {
 }
 
 /// A task by key, with the call's body.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskKeyWith<B> {
     pub key: String,
     #[serde(flatten)]
@@ -70,7 +70,7 @@ pub struct TaskKeyWith<B> {
 }
 
 /// A task to delete, with the deletion's options.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDelete {
     pub key: String,
     #[serde(flatten)]
@@ -251,17 +251,6 @@ async fn task_launch_plan(
     Ok(out)
 }
 
-/// Test helper: `T`'s Luau type compiles.
-#[cfg(test)]
-pub(crate) fn luau_compiles<T: LuauType>() {
-    let t = T::luau_type();
-    let lua = vett_engine::__private::mlua::Lua::new();
-    let src = format!("type T = {t}\nlocal x: T? = nil\nreturn x");
-    lua.load(&src)
-        .into_function()
-        .unwrap_or_else(|e| panic!("not valid Luau: {t}\n{e}"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,14 +277,6 @@ mod tests {
             serde_json::to_value(&k).unwrap(),
             serde_json::json!({"key": "t"})
         );
-    }
-
-    #[test]
-    fn arg_types_are_luau() {
-        luau_compiles::<TaskKey>();
-        luau_compiles::<TaskDelete>();
-        luau_compiles::<TaskKeyWith<AbandonTaskReq>>();
-        luau_compiles::<TaskKeyWith<TaskLaunchReq>>();
     }
 
     #[test]

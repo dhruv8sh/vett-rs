@@ -119,26 +119,20 @@ fn id_of(v: &Json) -> Option<String> {
     }
 }
 
-/// Builds rows from the source's result: a list of tables.
+/// Builds rows from the source's result: a list of objects.
 pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
-    // Luau has one table type: an empty list arrives as an empty object.
-    let empty = Vec::new();
-    let items = match data {
-        Json::Array(items) => items,
-        Json::Object(m) if m.is_empty() => &empty,
-        _ => {
-            return Err(format!(
-                "`source` must return a list of rows, not {}",
-                type_name(data)
-            ));
-        }
+    let Json::Array(items) = data else {
+        return Err(format!(
+            "`source` must return a list of rows, not {}",
+            type_name(data)
+        ));
     };
     let mut out = Built::default();
     let mut seen = HashSet::with_capacity(items.len());
-    let (mut missing, mut dup, mut not_table) = (0usize, 0usize, 0usize);
+    let (mut missing, mut dup, mut not_object) = (0usize, 0usize, 0usize);
     for item in items.iter().take(MAX_ROWS) {
         let Json::Object(m) = item else {
-            not_table += 1;
+            not_object += 1;
             continue;
         };
         let Some(id) = m.get(key).and_then(id_of) else {
@@ -170,9 +164,9 @@ pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
             styles: styles(m.get("styles")),
         });
     }
-    if not_table > 0 {
+    if not_object > 0 {
         out.warnings
-            .push(format!("{not_table} rows are not tables and were dropped"));
+            .push(format!("{not_object} rows are not tables and were dropped"));
     }
     if missing > 0 {
         out.warnings.push(format!(
@@ -193,7 +187,7 @@ pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
     Ok(out)
 }
 
-/// A row as data for Luau (`map`, actions): its cells, plus `id`.
+/// A row as data for `map`, `summary` and actions: its cells, plus `id`.
 pub fn row_json(row: &Row) -> Json {
     let mut m = serde_json::Map::with_capacity(row.cells.len() + 1);
     for (k, v) in &row.cells {
@@ -228,7 +222,7 @@ fn type_name(v: &Json) -> &'static str {
         Json::Number(_) => "a number",
         Json::String(_) => "a string",
         Json::Array(_) => "a list",
-        Json::Object(_) => "a table",
+        Json::Object(_) => "an object",
     }
 }
 
@@ -318,14 +312,8 @@ mod tests {
         );
         assert_eq!(
             build(&json!({"id": 1}), "id", &schema()).unwrap_err(),
-            "`source` must return a list of rows, not a table"
+            "`source` must return a list of rows, not an object"
         );
-    }
-
-    #[test]
-    fn an_empty_table_is_an_empty_list() {
-        let b = build(&json!({}), "id", &schema()).unwrap();
-        assert_eq!((b.rows.len(), b.warnings.len()), (0, 0));
     }
 
     #[test]

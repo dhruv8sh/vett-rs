@@ -9,7 +9,7 @@ use vett_api::{
     BoardDto, CreateIssueReq, CreatePrReq, IssueCreatedDto, IssueDraftDto, IssueDraftReq,
     PrCreatedDto, PrDraftDto, PrDraftReq, ReleaseNotesDto, ReleaseNotesReq,
 };
-use vett_engine::{Cx, LuauType, PrimError, PrimitiveDef, primitive};
+use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
 use super::tasks::TaskKeyWith;
 use super::{Coverage, describe, state};
@@ -41,7 +41,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
 ];
 
 /// A project, by name, id, root path or `owner/repo`.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSelector {
     pub project: String,
 }
@@ -152,7 +152,5 @@ mod tests {
                 .unwrap();
         assert_eq!((a.key.as_str(), a.body.title.as_str()), ("t", "Fix"));
         assert!(a.body.draft && a.query.project.is_none());
-        super::super::tasks::luau_compiles::<TaskKeyWith<CreatePrReq>>();
-        super::super::tasks::luau_compiles::<ProjectSelector>();
     }
 }

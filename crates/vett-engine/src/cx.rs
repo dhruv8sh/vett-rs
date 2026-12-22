@@ -21,9 +21,9 @@ pub const MAX_DEPTH: u8 = 4;
 pub enum Source {
     /// Shipped with vett.
     FirstParty,
-    /// The person's own packages in `<config>/lua`.
+    /// The person's own packages.
     UserGlobal,
-    /// A repository's `.vett/lua`. Untrusted until `vett trust`.
+    /// A repository's own packages. Untrusted until the person grants them.
     Project { root: Arc<Path> },
     /// An out-of-process plugin.
     Plugin { name: Arc<str> },
@@ -62,6 +62,28 @@ pub enum Mode {
     DryRun,
 }
 
+/// How a call into package code runs: who started it, live or preview, and the journal
+/// chain it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallOpts {
+    pub initiator: Initiator,
+    pub mode: Mode,
+    /// The call chain's id (from [`Journal::new_trace`]) so its journal entries can be found;
+    /// `None` takes a fresh one.
+    pub trace: Option<u64>,
+}
+
+impl Default for CallOpts {
+    /// A person, live.
+    fn default() -> Self {
+        CallOpts {
+            initiator: Initiator::Person,
+            mode: Mode::Live,
+            trace: None,
+        }
+    }
+}
+
 /// The package making a call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Caller {
@@ -85,7 +107,7 @@ pub struct Cx {
     grant: Caps,
     /// Destructive primitives this caller may run without a person (from its manifest).
     confirm_free: Arc<[Arc<str>]>,
-    /// Programs `vett.exec` may run for a project caller (from its trust grant).
+    /// Programs `exec.run` may run for a project caller (from its grant).
     exec_allow: Arc<[Arc<str>]>,
     initiator: Initiator,
     mode: Mode,
@@ -230,9 +252,9 @@ impl Cx {
         self.confirm_free.iter().any(|n| &**n == primitive)
     }
 
-    /// Whether `program` may run through `vett.exec` for this caller. First-party and user
-    /// packages are limited only by the `EXEC` cap. Project packages run only what `vett trust`
-    /// listed: a bare name (`cargo`) matches by name, a path must be listed exactly.
+    /// Whether `program` may run through `exec.run` for this caller. First-party and user
+    /// packages are limited only by the `EXEC` cap. Project packages run only what their grant
+    /// lists: a bare name (`cargo`) matches by name, a path must be listed exactly.
     pub fn exec_allowed(&self, program: &str) -> bool {
         if !matches!(self.caller.source, Source::Project { .. }) {
             return true;

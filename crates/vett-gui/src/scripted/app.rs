@@ -721,41 +721,65 @@ impl eframe::App for ScriptedApp {
             ctx.request_repaint();
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG1).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 12 }))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG1)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 16,
+                        top: 4,
+                        bottom: 12,
+                    }),
+            )
             .show(ui, |ui| {
-            ui.set_opacity(fade);
-            ui.add_space((1.0 - fade) * 10.0);
-            match &self.frame.body {
-            Body::Loading => {
-                let c = ui.max_rect().center();
-                icons::spinner(ui.painter(), c - egui::vec2(0.0, 14.0), 14.0, theme::TEXT2, now);
-                ui.painter().text(c + egui::vec2(0.0, 18.0), egui::Align2::CENTER_TOP, "Loading", theme::ui_font(13.0), theme::TEXT3);
-                ctx.request_repaint();
-            }
-            Body::None => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("no tabs: run `vett lua sync` to install vett's packages, or check init.luau").color(theme::TEXT3));
-                });
-            }
-            Body::Error(e) => {
-                ui.label(RichText::new(e).monospace().color(theme::RED));
-            }
-            Body::Tree(t) => {
-                let t = t.clone();
-                let mut out = Vec::new();
-                let mut cx = Cx {
-                    frame: &self.frame,
-                    forms: &mut self.forms,
-                    out: &mut out,
-                    now: jiff::Timestamp::now(),
-                };
-                render::widget(ui, &t, &mut cx);
-                for c in out {
-                    self.send(c);
+                ui.set_opacity(fade);
+                ui.add_space((1.0 - fade) * 10.0);
+                match &self.frame.body {
+                    Body::Loading => {
+                        let c = ui.max_rect().center();
+                        icons::spinner(
+                            ui.painter(),
+                            c - egui::vec2(0.0, 14.0),
+                            14.0,
+                            theme::TEXT2,
+                            now,
+                        );
+                        ui.painter().text(
+                            c + egui::vec2(0.0, 18.0),
+                            egui::Align2::CENTER_TOP,
+                            "Loading",
+                            theme::ui_font(13.0),
+                            theme::TEXT3,
+                        );
+                        ctx.request_repaint();
+                    }
+                    Body::None => {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("no tabs: no packages are installed")
+                                    .color(theme::TEXT3),
+                            );
+                        });
+                    }
+                    Body::Error(e) => {
+                        ui.label(RichText::new(e).monospace().color(theme::RED));
+                    }
+                    Body::Tree(t) => {
+                        let t = t.clone();
+                        let mut out = Vec::new();
+                        let mut cx = Cx {
+                            frame: &self.frame,
+                            forms: &mut self.forms,
+                            out: &mut out,
+                            now: jiff::Timestamp::now(),
+                        };
+                        render::widget(ui, &t, &mut cx);
+                        for c in out {
+                            self.send(c);
+                        }
+                    }
                 }
-            }
-            }
-        });
+            });
         self.toasts(&ctx);
         self.confirm(&ctx);
     }
