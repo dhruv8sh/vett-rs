@@ -2615,9 +2615,15 @@ pub struct FakeRunner {
     fail_next: Mutex<Option<PortError>>,
     /// The logs `reap` was asked about, in order.
     reaped: Mutex<Vec<PathBuf>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeRunner {
+    /// Commands of the running builds that were asked to stop, in order.
+    pub fn cancelled(&self) -> Vec<String> {
+        self.cancelled.lock().unwrap().clone()
+    }
+
     /// The logs whose leftover builds `reap` was asked to stop, in order.
     pub fn reaped(&self) -> Vec<PathBuf> {
         self.reaped.lock().unwrap().clone()
@@ -2667,12 +2673,14 @@ impl BuildRunner for FakeRunner {
         self.running.lock().unwrap().push((command.to_string(), tx));
         let running = self.running.clone();
         let cancel_command = command.to_string();
+        let cancelled = self.cancelled.clone();
         Ok(StartedBuild {
             // Tests use distinct commands, so the command identifies the build.
             cancel: Box::new(move || {
                 let mut running = running.lock().unwrap();
                 if let Some(i) = running.iter().position(|(c, _)| *c == cancel_command) {
                     let (_, tx) = running.remove(i);
+                    cancelled.lock().unwrap().push(cancel_command.clone());
                     let _ = tx.send(BuildOutcome::Cancelled);
                 }
             }),
@@ -2691,9 +2699,17 @@ pub struct FakeRemoteRunner {
     pub inner: FakeRunner,
     stages: Mutex<Vec<vett_core::ports::RemoteStage>>,
     fetches: Mutex<Vec<(String, PathBuf, Vec<PathBuf>)>>,
+    held: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
 
 impl FakeRemoteRunner {
+    /// The next `start` is still staging until the returned sender is used (or dropped).
+    pub fn hold_next_start(&self) -> futures::channel::oneshot::Sender<()> {
+        let (release, held) = futures::channel::oneshot::channel();
+        *self.held.lock().unwrap() = Some(held);
+        release
+    }
+
     /// Stages of started builds, in start order.
     pub fn stages(&self) -> Vec<vett_core::ports::RemoteStage> {
         self.stages.lock().unwrap().clone()
@@ -2710,6 +2726,10 @@ impl vett_core::ports::RemoteBuildRunner for FakeRemoteRunner {
         &self,
         stage: &vett_core::ports::RemoteStage,
     ) -> Result<vett_core::ports::StartedRemoteBuild, PortError> {
+        let held = self.held.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         let build = self
             .inner
             .start(&stage.command, &stage.source_root, &stage.log)

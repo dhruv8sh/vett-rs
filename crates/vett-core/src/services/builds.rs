@@ -89,6 +89,27 @@ struct Slot {
     on: BuildTarget,
 }
 
+/// What one admission did.
+enum Admitted {
+    /// Nothing more may start now.
+    Nothing,
+    /// A build started or a queued one changed; look again.
+    Progress,
+    /// A remote build whose source must be copied first, without the lock.
+    Stage(Box<Staging>),
+}
+
+/// A remote build holding its slot while it is staged. Its row still says `queued`.
+struct Staging {
+    job: BuildJob,
+    /// `job` as it will be recorded once it runs.
+    started_job: BuildJob,
+    host: String,
+    stage: RemoteStage,
+    /// Set by the slot's stop handle.
+    stopped: Arc<AtomicBool>,
+}
+
 /// What `pick` chose.
 enum Pick {
     Start(BuildJob),
@@ -116,7 +137,7 @@ pub struct BuildService {
     log_dir: PathBuf,
     limits: BuildLimits,
     /// Running builds' stop handles. Held while submitting, admitting, cancelling and
-    /// finishing, so those never interleave.
+    /// finishing, so those never interleave; released while a remote build is staged.
     running: futures::lock::Mutex<HashMap<BuildJobId, Slot>>,
     remotes: HashMap<String, RemoteHost>,
     /// Queued remote builds' stages. Kept in memory only: queued builds do not survive a
@@ -269,13 +290,22 @@ impl BuildService {
     /// future must be spawned; it resolves once its build ended and the outcome was recorded.
     /// After `shutdown` nothing starts.
     pub async fn pump(self: &Arc<Self>) -> Pumped {
-        let mut running = self.running.lock().await;
         let mut started = Vec::new();
         let error = loop {
+            let mut running = self.running.lock().await;
             if self.is_closed() {
                 break None;
             }
-            match self.admit_one(&mut running, &mut started).await {
+            let admitted = match self.admit_one(&mut running, &mut started).await {
+                Ok(Admitted::Stage(staging)) => {
+                    // Copying the source takes as long as the network does.
+                    drop(running);
+                    self.start_remote(*staging, &mut started).await
+                }
+                Ok(admitted) => Ok(!matches!(admitted, Admitted::Nothing)),
+                Err(e) => Err(e),
+            };
+            match admitted {
                 Ok(true) => {}
                 Ok(false) => break None,
                 Err(e) => {
@@ -322,25 +352,26 @@ impl BuildService {
         None
     }
 
-    /// Starts the next admitted build. `Ok(false)` when nothing more may start now.
+    /// Starts the next admitted build, or reserves its slot when it must be staged first.
     async fn admit_one(
         self: &Arc<Self>,
         running: &mut HashMap<BuildJobId, Slot>,
         started: &mut Vec<BoxFuture<'static, CoreResult<()>>>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<Admitted> {
         let mut queued = self
             .store
             .list_builds(&[BuildState::Queued], QUEUE_WINDOW)
             .await?;
-        // A row whose `running` write failed may still say queued; never start it twice.
+        // A row being staged, or whose `running` write failed, still says queued; never
+        // start it twice.
         queued.retain(|j| !running.contains_key(&j.id));
         let mut job = match self.pick(&mut queued, running) {
-            None => return Ok(false),
+            None => return Ok(Admitted::Nothing),
             Some(Pick::UnknownHost(mut job)) => {
                 self.stages_lock().remove(&job.id);
                 let reason = format!("`{}` is not a configured remote", job.target);
                 self.record_failure(&mut job, reason).await?;
-                return Ok(true);
+                return Ok(Admitted::Progress);
             }
             Some(Pick::Start(job)) => job,
         };
@@ -349,10 +380,12 @@ impl BuildService {
         let mut started_job = job.clone();
         started_job.start(self.clock.now())?;
 
-        let StartedBuild { cancel, done } = match &on {
+        match &on {
             BuildTarget::Local => {
                 match self.runner.start(&job.command, &job.cwd, &job.log).await {
-                    Ok(build) => build,
+                    Ok(build) => {
+                        self.track(running, started, started_job, build).await?;
+                    }
                     Err(e) => {
                         // Best effort: the start error is what the caller needs to see.
                         let _ = self.record_failure(&mut job, e.message.clone()).await;
@@ -361,36 +394,119 @@ impl BuildService {
                 }
             }
             BuildTarget::Remote { host } => {
-                let stage = self.stages_lock().remove(&id);
-                let result = match &stage {
-                    Some(stage) => self.remotes[host].runner.start(stage).await,
-                    None => Err(PortError::internal(
-                        "its staging plan was lost; submit it again",
-                    )),
+                let Some(stage) = self.stages_lock().remove(&id) else {
+                    let reason = format!(
+                        "could not start on `{host}`: its staging plan was lost; submit it again"
+                    );
+                    self.record_failure(&mut job, reason).await?;
+                    return Ok(Admitted::Progress);
                 };
-                match result {
-                    Ok(StartedRemoteBuild { build, source }) => {
-                        started_job.remote_source = Some(source);
-                        build
-                    }
-                    // Nothing started on the host, so running it locally is safe. It happens
-                    // once: from now on the job runs (and queues) as a local build.
-                    Err(e) if self.remotes[host].fallback_local && stage.is_some() => {
-                        job.fallback = Some(format!(
-                            "could not start on `{host}` ({}); ran locally instead",
-                            e.message
-                        ));
-                        self.save(&job).await?;
-                        return Ok(true);
-                    }
-                    Err(e) => {
-                        let reason = format!("could not start on `{host}`: {}", e.message);
-                        self.record_failure(&mut job, reason).await?;
-                        return Ok(true);
-                    }
+                let host = host.clone();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let flag = stopped.clone();
+                let stop: Stop = Box::new(move || flag.store(true, Ordering::SeqCst));
+                running.insert(id, Slot { stop, on });
+                return Ok(Admitted::Stage(Box::new(Staging {
+                    job,
+                    started_job,
+                    host,
+                    stage,
+                    stopped,
+                })));
+            }
+        }
+        Ok(Admitted::Progress)
+    }
+
+    /// Stages and starts a remote build, holding its slot but not the lock, so the service
+    /// keeps serving meanwhile. `Ok(true)`: look for the next build.
+    async fn start_remote(
+        self: &Arc<Self>,
+        staging: Staging,
+        started: &mut Vec<BoxFuture<'static, CoreResult<()>>>,
+    ) -> CoreResult<bool> {
+        let Staging {
+            mut job,
+            mut started_job,
+            host,
+            stage,
+            stopped,
+        } = staging;
+        let id = job.id;
+        let result = self.remotes[&host].runner.start(&stage).await;
+
+        let mut running = self.running.lock().await;
+        // Cancelled, or the daemon began to stop, while the source was copied.
+        let state = self.get(id).await.map(|j| j.state);
+        let unwanted = stopped.load(Ordering::SeqCst)
+            || self.is_closed()
+            || !matches!(state, Ok(BuildState::Queued));
+        if unwanted {
+            if matches!(state, Ok(BuildState::Queued)) {
+                job.cancel(self.clock.now(), Some("daemon stopped".to_string()))?;
+                self.record(EventKind::BuildCancelled, &job).await?;
+            }
+            match result {
+                // The future must still be driven for the stop to reach the host; it frees
+                // the slot.
+                Ok(StartedRemoteBuild { build, .. }) => {
+                    let StartedBuild { cancel, done } = build;
+                    cancel();
+                    running.insert(
+                        id,
+                        Slot {
+                            stop: cancel,
+                            on: BuildTarget::Remote { host },
+                        },
+                    );
+                    started.push(self.watch(id, done));
+                }
+                Err(_) => {
+                    running.remove(&id);
                 }
             }
-        };
+            return Ok(true);
+        }
+        match result {
+            Ok(StartedRemoteBuild { build, source }) => {
+                started_job.remote_source = Some(source);
+                self.track(&mut running, started, started_job, build)
+                    .await?;
+            }
+            // Nothing started on the host, so running it locally is safe. It happens once:
+            // from now on the job runs (and queues) as a local build.
+            Err(e) if self.remotes[&host].fallback_local => {
+                running.remove(&id);
+                job.fallback = Some(format!(
+                    "could not start on `{host}` ({}); ran locally instead",
+                    e.message
+                ));
+                // Staged again should the row not be saved.
+                if let Err(e) = self.save(&job).await {
+                    self.stages_lock().insert(id, stage);
+                    return Err(e);
+                }
+            }
+            Err(e) => {
+                running.remove(&id);
+                let reason = format!("could not start on `{host}`: {}", e.message);
+                self.record_failure(&mut job, reason).await?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Tracks a build that runs now and records that it does.
+    async fn track(
+        self: &Arc<Self>,
+        running: &mut HashMap<BuildJobId, Slot>,
+        started: &mut Vec<BoxFuture<'static, CoreResult<()>>>,
+        mut started_job: BuildJob,
+        build: StartedBuild,
+    ) -> CoreResult<()> {
+        let StartedBuild { cancel, done } = build;
+        let id = started_job.id;
+        let on = started_job.ran_on();
         // From here the build runs: it is tracked and its future returned whatever happens.
         running.insert(id, Slot { stop: cancel, on });
         started.push(self.watch(id, done));
@@ -406,7 +522,7 @@ impl BuildService {
                 .await;
             return Err(e);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Waits for the build to end, then records the outcome.
@@ -648,7 +764,11 @@ impl BuildService {
             .map(|name| {
                 let here = |t: &BuildTarget| t.host() == Some(name.as_str());
                 let r = running.values().filter(|s| here(&s.on)).count();
-                let q = queued.iter().filter(|j| here(&j.ran_on())).count();
+                // One being staged holds its slot and counts as running.
+                let q = queued
+                    .iter()
+                    .filter(|j| here(&j.ran_on()) && !running.contains_key(&j.id))
+                    .count();
                 (name, r, q)
             })
             .collect())
