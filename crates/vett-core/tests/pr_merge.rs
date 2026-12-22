@@ -662,3 +662,19 @@ async fn stack_merges_three_bottom_up_retargeting_each() {
     assert_eq!(report.merged[1].retargeted.as_deref(), Some("main"));
     assert!(target(&report).settled);
 }
+
+#[tokio::test]
+async fn refuses_a_head_pushed_to_an_upper_pull_request_after_it_was_checked() {
+    for force in [false, true] {
+        let h = harness().await;
+        stack_of_two(&h);
+        h.forge.push_on_retarget(REPO, 7, "unchecked");
+        let opts = MergeOpts { force, ..stacked() };
+        let err = h.tasks.merge_pr(&repo(), 7, opts).await.unwrap_err();
+        assert!(matches!(err, CoreError::Refused { .. }), "{err:?}");
+        assert!(err.to_string().contains("new commits"), "{err}");
+        assert!(err.to_string().contains("merged so far: #5"), "{err}");
+        let order: Vec<u64> = h.forge.merges().iter().map(|m| m.1).collect();
+        assert_eq!(order, [5], "force: {force}");
+    }
+}

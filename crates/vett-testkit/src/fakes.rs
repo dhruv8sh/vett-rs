@@ -369,6 +369,8 @@ struct ForgeData {
     retargets: Vec<(RepoSlug, u64, String)>,
     /// How many `pr_merge_info` answers after a retarget say mergeability is unknown.
     unknown_after_retarget: u32,
+    /// The head a pull request has from its next `set_pr_base` on.
+    push_on_retarget: HashMap<(RepoSlug, u64), String>,
     /// Per pull request: unknown answers left, and the mergeability to restore after.
     recomputing: HashMap<(RepoSlug, u64), (u32, vett_core::forge::MergeState)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
@@ -489,6 +491,14 @@ impl FakeForge {
     /// request say mergeability is unknown, as GitHub's do while it recomputes.
     pub fn unknown_after_retarget(&self, answers: u32) {
         self.0.lock().unwrap().unknown_after_retarget = answers;
+    }
+    /// Someone pushes `head_sha` to `repo`#`number` while `set_pr_base` retargets it.
+    pub fn push_on_retarget(&self, repo: &str, number: u64, head_sha: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push_on_retarget
+            .insert((slug(repo), number), head_sha.to_string());
     }
     /// The `set_pr_base` calls so far: pull request and new base, in order.
     pub fn retargets(&self) -> Vec<(RepoSlug, u64, String)> {
@@ -1368,12 +1378,16 @@ impl Forge for FakeForge {
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
+        let pushed = data.push_on_retarget.remove(&(repo.clone(), number));
         let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("no pull request {repo}#{number}"),
             ));
         };
+        if let Some(sha) = pushed {
+            info.head_sha = sha;
+        }
         info.base_ref = base.to_string();
         let was = info.mergeable;
         let answers = data.unknown_after_retarget;
