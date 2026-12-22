@@ -1,0 +1,515 @@
+//! Both surfaces' views and keys. They differ in the hint lines (terminal) and in the
+//! toolbar and buttons (desktop).
+
+use serde_json::{Value, json};
+use vett_pkg_ui::{
+    Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
+    detail_open, field_spec, fill, form, kv, len, merge, nothing, notify, on_row, open, page, pair,
+    prune, s, table, text, title, toolbar, with_toolbar, words,
+};
+use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+
+use crate::model::PRIORITIES;
+
+const TAB: &str = "tasks";
+
+const RULES: [(&str, &str, &str); 4] = [
+    ("urgent", "Urgent", "danger"),
+    ("blocked", "Blocked", "warning"),
+    ("high", "High", "warning"),
+    ("stale", "Stale", "muted"),
+];
+
+/// Key, command, short name, help.
+const ITEM_KEYS: [(&str, &str, &str, &str); 12] = [
+    (
+        "enter",
+        "inspect",
+        "inspect",
+        "show or hide the task's details",
+    ),
+    ("l", "launch", "launch", "launch claude for the task"),
+    (
+        "L",
+        "launch_with",
+        "launch with",
+        "launch with options: prompt, mode, effort and files",
+    ),
+    (
+        "t",
+        "terminal",
+        "terminal",
+        "open a terminal in the task's worktree",
+    ),
+    (
+        "c",
+        "edit",
+        "edit",
+        "open the task's worktree in the editor",
+    ),
+    ("x", "delete", "delete", "delete the task (asks first)"),
+    ("A", "abandon", "abandon", "abandon the task"),
+    ("+", "raise", "raise", "raise the task's priority"),
+    ("-", "lower", "lower", "lower the task's priority"),
+    ("S", "status", "status", "set the task's status"),
+    (
+        "p",
+        "open_pr",
+        "open PR",
+        "open the task's pull request (the agent drafts it; asks first)",
+    ),
+    (
+        "y",
+        "copy_branch",
+        "copy branch",
+        "copy the task's branch name",
+    ),
+];
+
+pub(crate) fn commands() -> Vec<Command> {
+    let mut out = vec![
+        cmd(
+            TAB,
+            "close",
+            "esc",
+            "close",
+            "close the open form or detail pane",
+            false,
+        ),
+        cmd(TAB, "new", "n", "new", "create a new task", false),
+    ];
+    out.extend(
+        ITEM_KEYS
+            .iter()
+            .map(|(key, name, short, help)| cmd(TAB, name, key, short, help, true)),
+    );
+    out
+}
+
+fn cell(r: &Value, key: &str) -> String {
+    s(&r[key])
+}
+
+fn is_empty(r: &Value, key: &str) -> bool {
+    vett_pkg_ui::empty(&r[key])
+}
+
+/// The row's prompt (from the rule that tagged it), if any.
+fn prompt(r: &Value) -> Option<&str> {
+    r["prompt"].as_str()
+}
+
+fn status_tone(status: &str) -> Option<&'static str> {
+    match status {
+        "in_progress" | "claimed" => Some("info"),
+        "in_review" => Some("warning"),
+        "done" => Some("success"),
+        "blocked" => Some("danger"),
+        "abandoned" => Some("muted"),
+        _ => None,
+    }
+}
+
+fn priority_tone(priority: &str) -> Option<&'static str> {
+    match priority {
+        "urgent" => Some("danger"),
+        "high" => Some("warning"),
+        "low" => Some("muted"),
+        _ => None,
+    }
+}
+
+/// The projects a new task can go to: the focused ones, then every project in the rows.
+fn projects(model: Model<'_>) -> Vec<String> {
+    let focused = model.0["focus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned));
+    let mut out: Vec<String> = Vec::new();
+    for p in focused.chain(model.rows().iter().map(|r| cell(r, "project"))) {
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(Some("Task"), nothing("no task selected"), None);
+    };
+    let worktree = if is_empty(r, "worktree") {
+        "(none yet: created on launch)".into()
+    } else {
+        cell(r, "worktree")
+    };
+    let status = cell(r, "status");
+    let number = |key| {
+        if is_empty(r, key) {
+            String::new()
+        } else {
+            format!("#{}", cell(r, key))
+        }
+    };
+    let mut children = vec![kv(vec![
+        pair("project", cell(r, "project"), None),
+        pair(
+            "task",
+            format!("{} ({})", cell(r, "slug"), cell(r, "name")),
+            None,
+        ),
+        pair("status", status.clone(), status_tone(&status)),
+        pair(
+            "kind",
+            format!("{} · priority {}", cell(r, "kind"), cell(r, "priority")),
+            priority_tone(&cell(r, "priority")),
+        ),
+        pair(
+            "branch",
+            format!("{} (base {})", cell(r, "branch"), cell(r, "base")),
+            None,
+        ),
+        pair("worktree", worktree, None),
+        pair("pr", number("pr"), None),
+        pair("issue", number("issue"), None),
+        pair("owner", cell(r, "owner"), None),
+        pair("repo", cell(r, "repo"), None),
+    ])];
+    let mut sizes = vec![fill(1)];
+    if status == "abandoned" {
+        children.push(text("abandoned: x deletes it", Some("muted")));
+        sizes.push(len(1));
+    } else if view.surface == Surface::Tui {
+        children.push(text(
+            "l launch · L launch… · t terminal · c editor · p open PR · x delete · A abandon",
+            Some("muted"),
+        ));
+        sizes.push(len(2));
+    }
+    if let Some(p) = prompt(r) {
+        let body = merge(text(p, None), json!({ "wrap": true }));
+        children.push(block(Some("prompt"), body, None));
+        sizes.push(len(5));
+    }
+    block(
+        Some(&format!("Task: {}", cell(r, "slug"))),
+        col(children, sizes),
+        None,
+    )
+}
+
+/// The open wizard's form, if any.
+#[allow(clippy::too_many_lines, reason = "one arm per case")]
+fn wizard(view: &ViewContext) -> Option<Value> {
+    let model = Model::of(view);
+    let state = ViewState::of(view);
+    let mode = state.mode()?;
+    let select = |key: &str, label: &str, opts: Value| field_spec(key, label, "select", opts);
+    let input = |key: &str, label: &str, opts: Value| field_spec(key, label, "text", opts);
+    let check = |key: &str, label: &str, value: bool| {
+        field_spec(key, label, "check", json!({ "value": value }))
+    };
+    let none = || json!({});
+    if mode == "new_task" {
+        let fields = vec![
+            input("name", "name", json!({ "required": true })),
+            select(
+                "project",
+                "project",
+                json!({ "options": projects(model), "required": true }),
+            ),
+            select(
+                "kind",
+                "kind",
+                json!({ "options": ["dev", "review", "triage", "custom"] }),
+            ),
+            select(
+                "priority",
+                "priority",
+                json!({ "options": PRIORITIES, "value": "normal" }),
+            ),
+            input(
+                "base",
+                "base (empty: default branch, auto: the agent picks)",
+                none(),
+            ),
+            input("issue", "issue #", none()),
+        ];
+        let form = form("new_task", fields, "Create", "create", None);
+        return Some(block(Some("New task"), form, None));
+    }
+    let r = model.focused()?;
+    let slug = cell(r, "slug");
+    let boxed = |heading: String, fields, label, action, tone| {
+        block(
+            Some(&heading),
+            form(mode, fields, label, action, None),
+            tone,
+        )
+    };
+    Some(match mode {
+        "launch" => boxed(
+            format!("Launch {slug}"),
+            vec![
+                input("prompt", "prompt", json!({ "value": prompt(r) })),
+                select(
+                    "mode",
+                    "mode",
+                    json!({ "options": ["plan", "edit", "auto"], "value": "plan" }),
+                ),
+                select(
+                    "effort",
+                    "effort",
+                    json!({ "options": ["", "low", "medium", "high", "max"] }),
+                ),
+                input("model", "model", none()),
+                input("mentions", "files (@path, space separated)", none()),
+                input("terminal", "terminal", json!({ "value": "default" })),
+            ],
+            "Record launch",
+            "launch",
+            None,
+        ),
+        "delete" => boxed(
+            format!("Delete {slug}?"),
+            vec![
+                check("remove_worktree", "remove its worktree", true),
+                check("delete_branch", "delete its branch too", false),
+                check("force", "force (discard uncommitted work)", false),
+            ],
+            "Delete",
+            "delete",
+            Some("danger"),
+        ),
+        "status" => boxed(
+            format!("Status of {slug}"),
+            vec![select(
+                "status",
+                "status",
+                json!({
+                    "options": ["planned", "claimed", "in_progress", "in_review", "done", "blocked", "abandoned"],
+                    "value": cell(r, "status"),
+                }),
+            )],
+            "Set",
+            "status",
+            None,
+        ),
+        "open_pr" => boxed(
+            format!("Open a pull request for {slug}"),
+            vec![
+                input("title", "title (empty: the agent drafts it)", none()),
+                input("base", "base", json!({ "value": cell(r, "base") })),
+                check("draft", "draft", false),
+                input("milestone", "milestone", none()),
+            ],
+            "Open",
+            "open_pr",
+            None,
+        ),
+        _ => return None,
+    })
+}
+
+fn delete_wizard(view: &ViewContext) -> Value {
+    open(
+        view,
+        "delete",
+        json!({ "remove_worktree": true, "delete_branch": false, "force": false }),
+    )
+}
+
+/// What the highlighted task can do (desktop).
+fn actions(view: &ViewContext) -> Option<Value> {
+    let r = Model::of(view).focused()?;
+    let runs =
+        |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
+    let mut items = Vec::new();
+    if !is_empty(r, "worktree") {
+        let path = cell(r, "worktree");
+        items.push(button(
+            "Launch",
+            json!({
+                "action": "launch",
+                "rows": [r["id"]],
+                "args": { "terminal": "default" },
+                "launch": { "kind": "agent", "path": path, "task": cell(r, "slug"), "prompt": prompt(r) },
+            }),
+        ));
+        items.push(button(
+            "Terminal",
+            json!({ "launch": { "kind": "terminal", "path": path } }),
+        ));
+        items.push(button(
+            "Editor",
+            json!({ "launch": { "kind": "editor", "path": path } }),
+        ));
+    }
+    items.push(runs("Raise", "raise"));
+    items.push(runs("Lower", "lower"));
+    items.push(runs("Abandon", "abandon"));
+    items.push(button("Delete…", delete_wizard(view)));
+    toolbar(items)
+}
+
+pub(crate) fn render(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    let gui = view.surface == Surface::Gui;
+    let opts = TableOpts {
+        align: gui.then_some("left"),
+        ..TableOpts::default()
+    };
+    let body = page(Page {
+        header: Some(counts(model, &RULES)),
+        main: block(
+            Some(&title(model, model.query())),
+            table("no tasks: n creates one", opts),
+            None,
+        ),
+        detail: detail_open(view).then(|| detail(view)),
+        actions: gui.then(|| actions(view)).flatten(),
+        wizard: wizard(view),
+        item_hints: (!gui).then(|| model.focused().is_some()),
+        ..Page::default()
+    });
+    let top = gui
+        .then(|| {
+            let effect = json!({ "state": { "mode": "new_task", "detail": false } });
+            let new = merge(button("New task", effect), json!({ "variant": "primary" }));
+            toolbar(vec![new])
+        })
+        .flatten();
+    prune(with_toolbar(top, body))
+}
+
+// ---------------------------------------------------------------- keys
+
+/// What `l` opens: an agent session in the task's worktree, recorded as launched. `values`
+/// are the launch form's, while it is open.
+fn launch(r: &Value, values: &Value) -> Value {
+    let typed = |key: &str| values[key].as_str().filter(|s| !s.is_empty());
+    let mentions = words(values["mentions"].as_str().unwrap_or(""));
+    let terminal = typed("terminal").unwrap_or("default");
+    let (mode, effort, model) = (typed("mode"), typed("effort"), typed("model"));
+    let mut out = json!({
+        "action": "launch",
+        "rows": [r["id"]],
+        "args": {
+            "terminal": terminal,
+            "mode": mode,
+            "effort": effort,
+            "model": model,
+            "mentions": (!mentions.is_empty()).then_some(mentions),
+        },
+    });
+    if !is_empty(r, "worktree") {
+        out["launch"] = json!({
+            "kind": "agent",
+            "path": cell(r, "worktree"),
+            "task": cell(r, "slug"),
+            "prompt": typed("prompt").or_else(|| prompt(r)),
+            "mode": mode,
+            "effort": effort,
+            "model": model,
+        });
+    }
+    out
+}
+
+/// `then(path)` if the highlighted task has a worktree.
+fn in_worktree(view: &ViewContext, then: impl FnOnce(String) -> Value) -> Value {
+    on_row(view, "task", |r| {
+        if is_empty(r, "worktree") {
+            notify(format!(
+                "{} has no worktree yet: l launches it first",
+                cell(r, "slug")
+            ))
+        } else {
+            then(cell(r, "worktree"))
+        }
+    })
+}
+
+/// Runs model action `action` on the action rows.
+fn action_key(view: &ViewContext, action: &str) -> Value {
+    let model = Model::of(view);
+    if model.focused().is_none() && model.selected().is_empty() {
+        return notify("nothing selected");
+    }
+    json!({ "action": action })
+}
+
+pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
+    let state = ViewState::of(view);
+    let on_task = |f: &dyn Fn(&Value) -> Value| on_row(view, "task", f);
+    Ok(prune(match name {
+        "inspect" => state.set(json!({ "detail": !detail_open(view) })),
+        "close" => close(view),
+        "new" => {
+            let model = Model::of(view);
+            let project = model.0["focus"][0]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| model.focused().map(|r| cell(r, "project")))
+                .unwrap_or_default();
+            open(
+                view,
+                "new_task",
+                json!({ "project": project, "priority": "normal", "kind": "dev" }),
+            )
+        }
+        "launch" => on_task(&|r| {
+            let launching = state.mode() == Some("launch");
+            let values = if launching {
+                state.form("launch").clone()
+            } else {
+                Value::Null
+            };
+            let mut out = launch(r, &values);
+            if launching {
+                out["state"] = close(view)["state"].clone();
+            }
+            out
+        }),
+        "launch_with" => on_task(&|r| {
+            let values =
+                json!({ "prompt": prompt(r).unwrap_or(""), "mode": "plan", "terminal": "default" });
+            open(view, "launch", values)
+        }),
+        "terminal" => in_worktree(
+            view,
+            |path| json!({ "launch": { "kind": "terminal", "path": path } }),
+        ),
+        "edit" => in_worktree(
+            view,
+            |path| json!({ "launch": { "kind": "editor", "path": path } }),
+        ),
+        "delete" => on_task(&|_| delete_wizard(view)),
+        "abandon" => on_task(&|r| json!({ "action": "abandon", "rows": [r["id"]] })),
+        "raise" | "lower" => action_key(view, name),
+        "status" => on_task(&|r| open(view, "status", json!({ "status": cell(r, "status") }))),
+        "open_pr" => on_task(&|r| {
+            if is_empty(r, "pr") {
+                open(
+                    view,
+                    "open_pr",
+                    json!({ "base": cell(r, "base"), "draft": false }),
+                )
+            } else {
+                notify(format!(
+                    "{} already has PR #{}",
+                    cell(r, "slug"),
+                    cell(r, "pr")
+                ))
+            }
+        }),
+        "copy_branch" => on_task(&|r| copy(&cell(r, "branch"))),
+        other => {
+            return Err(Error::new(
+                "unknown_method",
+                format!("no command `{other}`"),
+            ));
+        }
+    }))
+}

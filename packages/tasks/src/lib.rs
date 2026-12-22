@@ -1,13 +1,57 @@
-//! The `tasks` package.
+//! The `tasks` package: tasks of every registered project, most urgent first.
 
-use serde_json::Value;
-use vett_sdk::Package;
-use vett_sdk::protocol::{Declaration, Error};
+mod model;
+mod views;
+
+use serde_json::{Map, Value};
+use vett_sdk::protocol::{Declaration, Error, ViewContext};
+use vett_sdk::{Host, Package};
 
 pub struct Tasks;
 
 impl Package for Tasks {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
-        Ok(Declaration::default())
+        Ok(Declaration {
+            tabs: Map::from_iter([("tasks".to_owned(), model::tab())]),
+            commands: views::commands(),
+            ..Declaration::default()
+        })
+    }
+
+    fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
+        match tab {
+            "tasks" => model::source(host),
+            _ => Err(Error::new("unknown_method", format!("no tab `{tab}`"))),
+        }
+    }
+
+    fn action(
+        &self,
+        host: &Host,
+        _tab: &str,
+        action: &str,
+        rows: Vec<Value>,
+        args: Value,
+        _dry_run: bool,
+    ) -> Result<Value, Error> {
+        model::action(host, action, &rows, &args)
+    }
+
+    fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
+        Ok(views::render(&view))
+    }
+
+    fn command(
+        &self,
+        _host: &Host,
+        command: &str,
+        _args: Value,
+        view: ViewContext,
+    ) -> Result<Value, Error> {
+        views::command(command, &view)
+    }
+
+    fn invoke(&self, host: &Host, function: &str, args: Value) -> Result<Value, Error> {
+        model::invoke(host, function, &args)
     }
 }

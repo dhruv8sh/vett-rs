@@ -1,13 +1,53 @@
-//! The `prs` package.
+//! The `prs` package: open pull requests across registered projects, yours first.
 
-use serde_json::Value;
-use vett_sdk::Package;
-use vett_sdk::protocol::{Declaration, Error};
+mod model;
+mod views;
+
+use serde_json::{Map, Value};
+use vett_sdk::protocol::{Declaration, Error, ViewContext};
+use vett_sdk::{Host, Package};
 
 pub struct Prs;
 
 impl Package for Prs {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
-        Ok(Declaration::default())
+        Ok(Declaration {
+            tabs: Map::from_iter([("prs".to_owned(), model::tab())]),
+            commands: views::commands(),
+            ..Declaration::default()
+        })
+    }
+
+    fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
+        match tab {
+            "prs" => model::source(host),
+            _ => Err(Error::new("unknown_method", format!("no tab `{tab}`"))),
+        }
+    }
+
+    fn action(
+        &self,
+        host: &Host,
+        _tab: &str,
+        action: &str,
+        rows: Vec<Value>,
+        args: Value,
+        _dry_run: bool,
+    ) -> Result<Value, Error> {
+        model::action(host, action, &rows, &args)
+    }
+
+    fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
+        Ok(views::render(&view))
+    }
+
+    fn command(
+        &self,
+        _host: &Host,
+        command: &str,
+        _args: Value,
+        view: ViewContext,
+    ) -> Result<Value, Error> {
+        views::command(command, &view)
     }
 }
