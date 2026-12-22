@@ -1,0 +1,7 @@
+(
+    name: "reviews",
+    version: "1.0.0",
+    binary: "vett-pkg-reviews",
+    permissions: ["forge_read", "forge_write", "store_read", "store_write", "agent"],
+    exports: ["start_reviews", "set_review_guide", "forget_review_guide"],
+)

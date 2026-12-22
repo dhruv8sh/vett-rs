@@ -13,6 +13,11 @@
 //! - An item command acts on the highlighted row (or the selected ones) and is drawn with the
 //!   item; a package command is drawn with the tab.
 
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "widget builders take owned trees so call sites nest without borrows"
+)]
+
 mod cell;
 mod command;
 mod spec;
