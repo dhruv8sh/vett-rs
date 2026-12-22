@@ -28,7 +28,7 @@ impl Default for GlobalKeys {
         GlobalKeys {
             next_tab: keys(&["tab", "]"]),
             prev_tab: keys(&["shift+tab", "["]),
-            focus_projects: keys(&["P"]),
+            focus_projects: keys(&["P", "F"]),
             diagnostics: keys(&["D"]),
             help: keys(&["?"]),
             quit: keys(&["q", "ctrl+c"]),

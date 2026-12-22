@@ -401,7 +401,7 @@ pub(crate) const BUILTINS: &[(&str, &[&str])] = &[
 pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
     ("next_tab", &["tab", "]"]),
     ("prev_tab", &["shift+tab", "["]),
-    ("focus_projects", &["P"]),
+    ("focus_projects", &["P", "F"]),
     ("diagnostics", &["D"]),
     ("help", &["?"]),
     ("quit", &["q", "ctrl+c"]),

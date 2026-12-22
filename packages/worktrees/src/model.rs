@@ -56,7 +56,7 @@ pub(crate) fn tab() -> Value {
         ],
         "actions": {
             "remove": declared_action("Remove", "x", "many", false),
-            "prune": declared_action("Prune idle", "P", "any", false),
+            "prune": declared_action("Prune idle", "X", "any", false),
             "prune_suggested": declared_action("Remove suggested", "S", "any", false),
         },
         "refresh_on": ["worktree.*", "task.*"],

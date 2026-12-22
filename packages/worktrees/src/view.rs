@@ -64,7 +64,7 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         (
             "prune",
-            "P",
+            "X",
             "prune",
             "remove idle non-task and finished-task worktrees (asks first)",
             false,

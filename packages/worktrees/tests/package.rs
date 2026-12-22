@@ -213,7 +213,7 @@ fn wizards() {
     has(&screen.text(&mut host), &["Clean up /w/gone?"]);
     screen.press(&mut host, "esc");
 
-    screen.press(&mut host, "P");
+    screen.press(&mut host, "X");
     has(&screen.text(&mut host), &["Remove idle non-task"]);
     let sent = screen.submit(&mut host, "prune", json!({}));
     assert_eq!(
@@ -256,7 +256,7 @@ fn desktop_view() {
             .to_string()
             .contains("Worktree: vett")
     );
-    for key in ["enter", "x", "esc", "P", "esc", "S", "i", "esc"] {
+    for key in ["enter", "x", "esc", "X", "esc", "S", "i", "esc"] {
         screen.press(&mut host, key);
         screen.render(&mut host);
     }

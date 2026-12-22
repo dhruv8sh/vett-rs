@@ -1727,7 +1727,7 @@ impl ScriptedApp {
     /// The shell's keys with their help, as bound.
     fn global_keys(&self) -> Vec<(String, &'static str)> {
         let g = &self.ui.global;
-        let first = |k: &[String]| k.first().cloned().unwrap_or_default();
+        let first = |k: &[String]| self.reachable(k);
         let mut out = vec![
             (
                 [first(&g.next_tab), first(&g.prev_tab)].join("/"),
@@ -1749,6 +1749,12 @@ impl ScriptedApp {
         ];
         out.retain(|(k, _)| !k.is_empty());
         out
+    }
+
+    /// The first of `keys` the active view leaves to the shell, else the first.
+    fn reachable(&self, keys: &[String]) -> String {
+        let free = keys.iter().find(|k| !self.taken(k));
+        free.or_else(|| keys.first()).cloned().unwrap_or_default()
     }
 
     /// Whether the active view binds `key` itself, so the shell's key of that name is not
@@ -1788,7 +1794,8 @@ impl ScriptedApp {
         }
         if !self.focus.is_empty() {
             let s = Span::from(format!(" focus: {}", self.focus.join(", "))).cyan();
-            hit(&s, Click::Shell("P".into()));
+            let key = self.ui.global.focus_projects.first().cloned();
+            hit(&s, Click::Shell(key.unwrap_or_default()));
             spans.push(s);
         }
         if !self.connected {
@@ -1872,7 +1879,7 @@ impl ScriptedApp {
         }
         let mut spans = vec![];
         let g = &self.ui.global;
-        let first = |k: &[String]| k.first().cloned().unwrap_or_default();
+        let first = |k: &[String]| self.reachable(k);
         for (k, h) in [
             (first(&g.next_tab), "next tab"),
             ("ctrl+1-9".to_owned(), "tab"),
