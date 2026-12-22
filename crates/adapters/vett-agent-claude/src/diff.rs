@@ -50,6 +50,9 @@ pub fn diff_args(base: &str, head: &str, attr_source: bool) -> Vec<String> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            // GitHub's hunks, whatever `diff.context` says: comments outside them are refused.
+            "--unified=3",
+            "--inter-hunk-context=0",
             "--src-prefix=a/",
             "--dst-prefix=b/",
         ]

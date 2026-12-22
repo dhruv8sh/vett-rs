@@ -1098,3 +1098,11 @@ fn no_usage_or_no_json_is_none() {
     let u = parse_usage(r#"{"total_cost_usd":1.5}"#).unwrap();
     assert_eq!((u.cost_micros, u.input_tokens), (1_500_000, None));
 }
+
+#[test]
+fn diff_args_pin_the_context_that_comments_are_anchored_in() {
+    // GitHub accepts comments only within three lines of a change.
+    let a = diff_args("B", "H", false);
+    assert!(a.iter().any(|x| x == "--unified=3"), "{a:?}");
+    assert!(a.iter().any(|x| x == "--inter-hunk-context=0"), "{a:?}");
+}
