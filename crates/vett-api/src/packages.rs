@@ -113,6 +113,16 @@ pub struct PackageInputReq {
     pub confirmed: bool,
 }
 
+/// `POST /v1/packages/action_result`: how an action a view started ended
+/// (`{ action, ok, value?, error? }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageActionResultReq {
+    pub view: ViewContext,
+    pub result: Value,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 /// `POST /v1/packages/action`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackageActionReq {

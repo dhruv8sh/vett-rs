@@ -12,7 +12,7 @@ use tokio::sync::{OnceCell, broadcast};
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto, ScriptPackageDto};
 use vett_engine::{CallOpts, Caller as EngineCaller, Cx, ErrKind, Mode, PrimError, Source};
 use vett_host::{Backend, Caller, Context, Error, Host, Options, ProjectRef};
-use vett_model::{CodeFuture, TabCode, TabDecl};
+use vett_model::{CodeFuture, HookFuture, TabCode, TabDecl};
 use vett_paths::Paths;
 use vett_plugin::PluginSpec;
 use vett_protocol::{Diagnostic, Severity, TabId};
@@ -311,32 +311,17 @@ fn call_context(host: &HostContext, opts: CallOpts) -> Context {
 impl Generation {
     /// The registered project `id`.
     async fn project(&self, id: &str) -> ProjectRef {
-        let state = self.context.services.get::<WeakState>().ok();
-        let found = match state.and_then(|s| s.upgrade()) {
-            Some(state) => match state.projects.list().await {
-                Ok(projects) => projects.into_iter().find(|p| p.id.to_string() == id),
-                Err(e) => {
-                    tracing::warn!(%e, "cannot list projects for a package event");
-                    None
-                }
-            },
-            None => None,
-        };
+        let found = known_projects(&self.context)
+            .await
+            .into_iter()
+            .find(|p| p.id == id);
         // An unknown project still scopes: only packages for every project hear of it.
-        found.map_or_else(
-            || ProjectRef {
-                id: id.to_owned(),
-                name: id.to_owned(),
-                root: PathBuf::new(),
-                repo: None,
-            },
-            |p| ProjectRef {
-                id: p.id.to_string(),
-                name: p.name,
-                root: p.root,
-                repo: p.repo.map(|r| r.to_string()),
-            },
-        )
+        found.unwrap_or_else(|| ProjectRef {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            root: PathBuf::new(),
+            repo: None,
+        })
     }
 }
 
@@ -355,6 +340,57 @@ fn diagnostic(package: Option<&str>, message: String, severity: Severity) -> Dia
     }
 }
 
+/// The registered projects, as `vett-host` matches `projects` lists against them.
+async fn known_projects(context: &HostContext) -> Vec<ProjectRef> {
+    let Some(state) = context
+        .services
+        .get::<WeakState>()
+        .ok()
+        .and_then(|s| s.upgrade())
+    else {
+        return Vec::new();
+    };
+    match state.projects.list().await {
+        Ok(projects) => projects.into_iter().map(project_ref).collect(),
+        Err(e) => {
+            tracing::warn!(%e, "cannot list projects for a package");
+            Vec::new()
+        }
+    }
+}
+
+fn project_ref(p: vett_core::project::Project) -> ProjectRef {
+    ProjectRef {
+        id: p.id.to_string(),
+        name: p.name,
+        root: p.root,
+        repo: p.repo.map(|r| r.to_string()),
+    }
+}
+
+/// `rows` of `tab`, limited to the projects its package is for.
+async fn scoped(host: &Host, context: &HostContext, tab: &str, rows: Value) -> Value {
+    let wanted = host.projects_of(tab);
+    match rows {
+        Value::Array(rows) if !wanted.is_empty() => Value::Array(vett_host::scope_rows(
+            rows,
+            &wanted,
+            &known_projects(context).await,
+        )),
+        other => other,
+    }
+}
+
+impl ExecutableHost {
+    /// `rows` a package produced for `tab`, limited to the projects its package is for.
+    pub(crate) async fn scoped_rows(&self, tab: &str, rows: Value) -> Value {
+        match (self.host(), self.daemon.context()) {
+            (Some(host), Some(context)) => scoped(&host, &context, tab, rows).await,
+            _ => rows,
+        }
+    }
+}
+
 struct Tab {
     host: Host,
     context: Arc<HostContext>,
@@ -364,9 +400,25 @@ struct Tab {
 impl TabCode for Tab {
     fn source(&self, opts: CallOpts) -> CodeFuture<'_> {
         Box::pin(async move {
-            self.host
+            let rows = self
+                .host
                 .source(&self.id, call_context(&self.context, opts))
                 .await
+                .map_err(prim_error)?;
+            Ok(scoped(&self.host, &self.context, &self.id, rows).await)
+        })
+    }
+
+    fn summary(&self, rows: Value, opts: CallOpts) -> HookFuture<'_> {
+        Box::pin(async move {
+            let rows = match rows {
+                Value::Array(rows) => rows,
+                _ => Vec::new(),
+            };
+            self.host
+                .summary(&self.id, rows, call_context(&self.context, opts))
+                .await
+                .map(Some)
                 .map_err(prim_error)
         })
     }

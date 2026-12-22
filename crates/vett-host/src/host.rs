@@ -397,6 +397,47 @@ impl Host {
         self.0.request(&p, call, context, None).await
     }
 
+    /// The data beside a tab's `rows`; `null` for a package without any.
+    pub async fn summary(
+        &self,
+        tab: &str,
+        rows: Vec<Value>,
+        context: Context,
+    ) -> Result<Value, Error> {
+        let p = self.0.owner(tab)?;
+        let call = Call::Summary {
+            tab: tab.into(),
+            rows,
+        };
+        match self.0.request(&p, call, context, None).await {
+            Err(e) if e.code == "unknown_method" => Ok(Value::Null),
+            other => other,
+        }
+    }
+
+    /// How an action the view started ended: answered with an effects object.
+    pub async fn action_result(
+        &self,
+        view: ViewContext,
+        result: Value,
+        context: Context,
+    ) -> Result<Value, Error> {
+        let p = self.0.owner(&view.tab)?;
+        let call = Call::ActionResult { view, result };
+        match self.0.request(&p, call, context, None).await {
+            Err(e) if e.code == "unknown_method" => Ok(Value::Null),
+            other => other,
+        }
+    }
+
+    /// The `projects` list of the package whose tab this is; empty means every project.
+    pub fn projects_of(&self, tab: &str) -> Vec<String> {
+        self.0
+            .owner(tab)
+            .map(|p| p.entry.projects.clone())
+            .unwrap_or_default()
+    }
+
     /// A tab's widget tree.
     pub async fn render(&self, view: ViewContext, context: Context) -> Result<Value, Error> {
         let p = self.0.owner(&view.tab)?;

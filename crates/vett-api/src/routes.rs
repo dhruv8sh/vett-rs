@@ -368,6 +368,8 @@ pub const PACKAGES_RENDER: &str = "/v1/packages/render";
 pub const PACKAGES_COMMAND: &str = "/v1/packages/command";
 /// Input on a canvas (`POST` [`crate::PackageInputReq`]).
 pub const PACKAGES_INPUT: &str = "/v1/packages/input";
+/// Tells a view how an action it started ended.
+pub const PACKAGES_ACTION_RESULT: &str = "/v1/packages/action_result";
 /// An action on rows (`POST` [`crate::PackageActionReq`]).
 pub const PACKAGES_ACTION: &str = "/v1/packages/action";
 /// Server-sent [`crate::PackageNotice`]s.

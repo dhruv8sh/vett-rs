@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use serde_json::Value;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use vett_api::{
-    ErrorBody, ErrorCode, PackageActionReq, PackageCommandReq, PackageEffectDto, PackageInputReq,
-    PackageNotice, PackageOutcomeDto, PackageSourceReq, PackagesDto, UiDto, routes,
+    ErrorBody, ErrorCode, PackageActionReq, PackageActionResultReq, PackageCommandReq,
+    PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageSourceReq,
+    PackagesDto, UiDto, routes,
 };
 use vett_engine::ErrKind;
 use vett_host::files::{Keymaps, RootConfig, theme};
@@ -38,8 +39,13 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::PACKAGES_COMMAND, post(command))
         .route(routes::PACKAGES_INPUT, post(input))
         .route(routes::PACKAGES_ACTION, post(action))
+        .route(routes::PACKAGES_ACTION_RESULT, post(action_result))
         .route(routes::PACKAGES_EVENTS, get(events))
         .route(routes::UI, get(ui))
+        // A view's model carries its rows, which may well pass axum's 2 MB.
+        .layer(DefaultBodyLimit::max(
+            usize::try_from(vett_sdk::protocol::MAX_MESSAGE).unwrap_or(usize::MAX),
+        ))
 }
 
 fn executables(s: &AppState) -> Result<Arc<ExecutableHost>, ApiError> {
@@ -135,7 +141,8 @@ async fn source(
 ) -> Result<Json<Value>, ApiError> {
     let host = host(&s)?;
     let rows = host.source(&req.tab, Context::hook()).await;
-    rows.map(Json).map_err(api_error)
+    let rows = rows.map_err(api_error)?;
+    Ok(Json(executables(&s)?.scoped_rows(&req.tab, rows).await))
 }
 
 async fn render(
@@ -166,6 +173,18 @@ async fn input(
     let host = host(&s)?;
     let context = Context::person().with_confirmed(req.confirmed);
     let result = host.input(req.view, req.input, context.clone()).await;
+    outcome(&s, &context, req.confirmed, result)
+}
+
+async fn action_result(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<PackageActionResultReq>,
+) -> Result<Json<PackageOutcomeDto>, ApiError> {
+    let host = host(&s)?;
+    let context = Context::person().with_confirmed(req.confirmed);
+    let result = host
+        .action_result(req.view, req.result, context.clone())
+        .await;
     outcome(&s, &context, req.confirmed, result)
 }
 

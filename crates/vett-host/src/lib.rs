@@ -17,7 +17,7 @@ mod ron_edit;
 mod supervisor;
 pub mod trust;
 
-pub use context::{Context, ProjectRef};
+pub use context::{Context, ProjectRef, scope_rows};
 pub use host::{Backend, Caller, Host, Options};
 pub use supervisor::Timings;
 /// The protocol's error type, which every request returns.

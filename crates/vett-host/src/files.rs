@@ -378,8 +378,8 @@ const BUILTINS: &[(&str, &[&str])] = &[
 
 /// The shell's own keys.
 const GLOBAL: &[(&str, &[&str])] = &[
-    ("next_tab", &["tab"]),
-    ("prev_tab", &["shift+tab"]),
+    ("next_tab", &["tab", "]"]),
+    ("prev_tab", &["shift+tab", "["]),
     ("focus_projects", &["P"]),
     ("diagnostics", &["D"]),
     ("help", &["?"]),
