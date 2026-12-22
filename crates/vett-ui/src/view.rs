@@ -95,10 +95,35 @@ impl<'a> Model<'a> {
     }
 }
 
+/// A table's empty text: `none` (which says what to do next) when the tab has no rows, but
+/// that nothing matches when it has rows the query or the focused projects hide.
+pub fn empty_text(model: Model<'_>, none: &str) -> String {
+    if model.total() > 0 {
+        "nothing matches the query or the focused projects".to_owned()
+    } else {
+        none.to_owned()
+    }
+}
+
 /// `f(row)` for the highlighted row, or a notice that there is no `what`.
 pub fn on_row(view: &ViewContext, what: &str, f: impl FnOnce(&Value) -> Value) -> Value {
     match Model::of(view).focused() {
         Some(row) => f(row),
         None => notify(format!("no {what} selected")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_filtered_out_table_does_not_claim_to_be_empty() {
+        let none = json!({ "total": 0 });
+        let hidden = json!({ "total": 3 });
+        assert_eq!(empty_text(Model(&none), "n creates one"), "n creates one");
+        assert!(empty_text(Model(&hidden), "n creates one").starts_with("nothing matches"));
     }
 }

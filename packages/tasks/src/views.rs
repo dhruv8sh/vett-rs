@@ -396,7 +396,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         header: Some(counts(model, &RULES)),
         main: block(
             Some(&title(model, model.query())),
-            table("no tasks: n creates one", opts),
+            table(&vett_ui::empty_text(model, "no tasks: n creates one"), opts),
             None,
         ),
         detail: detail_open(view).then(|| detail(view)),

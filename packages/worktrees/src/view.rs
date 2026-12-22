@@ -257,7 +257,10 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         extra.push(format!("{removable} removable"));
     }
     let table = ui::table(
-        "no worktrees",
+        &vett_ui::empty_text(
+            model,
+            "no worktrees: register a project on the Project List tab",
+        ),
         TableOpts {
             align: gui.then_some("left"),
             ..TableOpts::default()

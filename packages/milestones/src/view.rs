@@ -472,7 +472,7 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         (&ITEM_RULES, "no open milestone items")
     };
     let rows = table(
-        nothing_here,
+        &vett_ui::empty_text(model, nothing_here),
         TableOpts {
             align: gui.then_some("left"),
             ..TableOpts::default()

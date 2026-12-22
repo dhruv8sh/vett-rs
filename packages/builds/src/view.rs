@@ -233,7 +233,10 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let model = ui::Model::of(view);
     let gui = view.surface == Surface::Gui;
     let table = ui::table(
-        "no builds",
+        &ui::empty_text(
+            model,
+            "no builds yet: `vett build run -- <command>` queues one",
+        ),
         ui::TableOpts {
             align: gui.then_some("left"),
             ..ui::TableOpts::default()
