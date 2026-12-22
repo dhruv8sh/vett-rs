@@ -1394,3 +1394,18 @@ async fn detached_worktree_runs_no_hooks_of_the_checked_out_revision() {
     assert!(wt.join(".githooks/post-checkout").exists());
     assert!(!marker.exists(), "a tracked hook of the checkout ran");
 }
+
+#[tokio::test]
+async fn counts_the_commits_only_a_detached_checkout_has() {
+    let (tmp, root) = repo();
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt");
+    let vcs = GitVcs::new("git");
+    let head = git_out(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    vcs.add_detached_worktree(&root, &wt, &head).await.unwrap();
+    assert_eq!(vcs.unreferenced_commits(&root, &head).await.unwrap(), 0);
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+    let own = git_out(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(vcs.unreferenced_commits(&root, &own).await.unwrap(), 1);
+    git(&root, &["update-ref", "refs/vett/pr/1/head", &own]);
+    assert_eq!(vcs.unreferenced_commits(&root, &own).await.unwrap(), 0);
+}

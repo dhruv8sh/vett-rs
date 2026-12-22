@@ -1727,6 +1727,7 @@ pub struct FakeVcs {
     past: Mutex<HashMap<(PathBuf, String), u64>>,
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
     branch_heads: Mutex<HashMap<(PathBuf, String), String>>,
+    unreferenced: Mutex<HashMap<String, u64>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     worktree_bases: Mutex<Vec<String>>,
@@ -1892,6 +1893,13 @@ impl FakeVcs {
     }
     /// Adds local branch `branch` with `unpushed` commits no remote has and `ahead` commits
     /// beyond the default branch (both 0 for a branch added with `add_branch`).
+    /// `rev` has `commits` commits that no ref reaches.
+    pub fn set_unreferenced(&self, rev: &str, commits: u64) {
+        self.unreferenced
+            .lock()
+            .unwrap()
+            .insert(rev.to_string(), commits);
+    }
     /// The commit at the tip of `branch` (`head` when not set).
     pub fn set_branch_head(&self, root: &str, branch: &str, head: &str) {
         self.branch_heads
@@ -1998,6 +2006,16 @@ impl Vcs for FakeVcs {
 
     async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
         Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
+    }
+
+    async fn unreferenced_commits(&self, _root: &Path, rev: &str) -> Result<u64, PortError> {
+        Ok(self
+            .unreferenced
+            .lock()
+            .unwrap()
+            .get(rev)
+            .copied()
+            .unwrap_or(0))
     }
 
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {

@@ -454,6 +454,27 @@ impl Vcs for GitVcs {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    async fn unreferenced_commits(&self, root: &Path, rev: &str) -> Result<u64, PortError> {
+        if rev.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("revision `{rev}` cannot start with `-`"),
+            ));
+        }
+        self.count(
+            root,
+            &[
+                rev,
+                "--not",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--glob=refs/vett/*",
+            ],
+        )
+        .await
+    }
+
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
         if !rev.starts_with("refs/vett/") {
             return Err(PortError::new(

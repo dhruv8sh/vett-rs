@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::Timestamp;
 use crate::agent::AgentProcess;
-use crate::error::{CoreResult, PortError};
+use crate::error::{CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::forge::{CachedPr, ItemState};
 use crate::ids::ProjectId;
@@ -577,6 +577,28 @@ impl WorktreeService {
             report.skipped.push((path, "local changes".to_string()));
             return;
         }
+        // Not overridden by `force`, which is about uncommitted changes.
+        if row.entry.detached {
+            match self
+                .vcs
+                .unreferenced_commits(&scan.roots[i], &row.entry.head)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    report
+                        .skipped
+                        .push((path, format!("{n} commit(s) on no branch")));
+                    return;
+                }
+                Err(_) => {
+                    report
+                        .skipped
+                        .push((path, "cannot check for commits on no branch".to_string()));
+                    return;
+                }
+            }
+        }
         if opts.dry_run {
             report.removed.push(path.clone());
             report.items.push(PrunedWorktree {
@@ -613,7 +635,7 @@ impl WorktreeService {
                     && branch != &scan.default_branches[i]
                     && !branch_checked_out_elsewhere(scan, i, branch)
                 {
-                    match self.vcs.delete_branch(&scan.roots[i], branch).await {
+                    match self.delete_if_elsewhere(scan, i, row, branch).await {
                         Ok(()) => report.branches_deleted.push(branch.clone()),
                         Err(e) => report.failed.push((path, e)),
                     }
@@ -621,6 +643,39 @@ impl WorktreeService {
             }
             Err(e) => report.failed.push((path, e)),
         }
+    }
+
+    /// Deletes `row`'s `branch` only if none of its commits would be lost with it: the
+    /// default branch or a remote has them all, or its work was merged.
+    async fn delete_if_elsewhere(
+        &self,
+        scan: &Scan,
+        i: usize,
+        row: &WorktreeRow,
+        branch: &str,
+    ) -> Result<(), PortError> {
+        let root = &scan.roots[i];
+        let merged = row
+            .git_status
+            .as_ref()
+            .is_some_and(|g| g.merged_into_default);
+        if !merged {
+            let branches = self
+                .vcs
+                .local_branches(root, &scan.default_branches[i])
+                .await?;
+            if let Some(b) = branches.iter().find(|b| b.name == branch)
+                && b.ahead > 0
+                && b.unpushed > 0
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("branch {branch} kept: {} unpushed commit(s)", b.unpushed),
+                )
+                .with_hint("`git branch -D` deletes it with its commits"));
+            }
+        }
+        self.vcs.delete_branch(root, branch).await
     }
 
     /// Removes suggested (`Removable`) worktrees for projects where `worktree.auto_remove_merged`

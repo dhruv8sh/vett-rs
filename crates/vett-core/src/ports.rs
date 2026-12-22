@@ -397,6 +397,10 @@ pub trait Vcs: Send + Sync {
     /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
     /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
+    /// Commits reachable from `rev` that no branch, tag, remote-tracking branch or
+    /// `refs/vett/` ref of the repository at `root` reaches: what removing a detached
+    /// checkout of `rev` would orphan.
+    async fn unreferenced_commits(&self, root: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without
