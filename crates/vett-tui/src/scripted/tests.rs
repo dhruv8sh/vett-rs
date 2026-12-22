@@ -2731,3 +2731,29 @@ async fn a_confirmation_is_answered_by_its_buttons_only() {
     let out = click(&mut h.app, "y run").await;
     assert!(matches!(sent(&out)[..], [ClientMsg::Confirm(_)]), "{out:?}");
 }
+
+#[test]
+fn a_preview_reads_as_lines_without_empty_or_repeated_parts() {
+    let preview = json!({
+        "effects": [{
+            "primitive": "task.abandon",
+            "effect": "destructive",
+            "preview": { "args": { "key": "k1", "force": false, "note": null }, "would_call": "task.abandon" },
+        }],
+        "result": "",
+    });
+    let text: Vec<String> = super::shell::preview_lines(&preview)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "This will:",
+            "• task.abandon (destructive)",
+            "    args:",
+            "      force: false",
+            "      key: k1",
+        ]
+    );
+}

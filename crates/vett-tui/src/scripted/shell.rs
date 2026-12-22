@@ -20,8 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde_json::{Map, Value as Json};
 use vett_protocol::{
-    ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, ServerMsg,
-    Severity, Surface, TabId, TabInfo,
+    ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, Row, RowId,
+    ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
     Confirmation, Effect, FormField, Input, Move, Scope, TabView, UiConfig, ViewError, ViewEvent,
@@ -88,6 +88,8 @@ pub enum Mode {
         tab: TabId,
         action: String,
         form: Option<String>,
+        /// What the action was run on, by name; empty when it names no row.
+        subject: String,
         preview: Json,
         token: ConfirmToken,
     },
@@ -115,6 +117,7 @@ struct Pending {
     tab: TabId,
     action: String,
     form: Option<String>,
+    subject: String,
 }
 
 /// One open tab instance.
@@ -738,6 +741,7 @@ impl ScriptedApp {
             ActionOutcome::NeedsConfirmation { preview, token } => match p {
                 Some(p) => {
                     self.mode = Mode::Confirm {
+                        subject: p.subject,
                         tab: p.tab,
                         action: p.action,
                         form: p.form,
@@ -792,7 +796,16 @@ impl ScriptedApp {
                 self.mode = Mode::Normal;
                 if matches!(name.as_str(), "y" | "Y") {
                     let id = self.request_id();
-                    self.pending.insert(id, Pending { tab, action, form });
+                    let subject = String::new();
+                    self.pending.insert(
+                        id,
+                        Pending {
+                            tab,
+                            action,
+                            form,
+                            subject,
+                        },
+                    );
                     return vec![Out::Send(ClientMsg::Confirm(Confirm { id, token }))];
                 }
                 self.say(NoticeKind::Info, format!("{action}: cancelled"));
@@ -1242,12 +1255,18 @@ impl ScriptedApp {
     fn send_action(&mut self, tab: &TabId, e: &Effect, form: Option<String>) -> Option<Out> {
         let id = self.request_id();
         let req = e.to_request(id, tab)?;
+        let subject = self
+            .tabs
+            .get(tab)
+            .map(|t| subject(&t.view.model().rows, &req.rows))
+            .unwrap_or_default();
         self.pending.insert(
             id,
             Pending {
                 tab: tab.clone(),
                 action: req.action.clone(),
                 form,
+                subject,
             },
         );
         Some(Out::Send(ClientMsg::Action(req)))
@@ -1574,13 +1593,20 @@ impl ScriptedApp {
         }
         match &self.mode {
             Mode::Confirm {
-                action, preview, ..
+                action,
+                subject,
+                preview,
+                ..
             } => {
                 // Only `y`, `N` or a key answers.
                 drawn.hit(area, Click::Nothing);
                 dialog(
                     frame,
-                    &format!(" Confirm {action} "),
+                    &if subject.is_empty() {
+                        format!(" Confirm {action} ")
+                    } else {
+                        format!(" Confirm {action}: {subject} ")
+                    },
                     preview_lines(preview),
                     Line::from(vec![
                         Span::styled("y", key_style()),
@@ -2033,7 +2059,14 @@ pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
                 }
                 lines.push(Line::from(head));
                 if let Some(p) = e.get("preview").filter(|p| !p.is_null()) {
-                    for l in describe(p) {
+                    let mut p = p.clone();
+                    // The line above says which call it is.
+                    if p.get("would_call").and_then(Json::as_str) == Some(prim)
+                        && let Some(m) = p.as_object_mut()
+                    {
+                        m.remove("would_call");
+                    }
+                    for l in describe(&p) {
                         lines.push(Line::from(format!("    {l}")).dim());
                     }
                 }
@@ -2043,28 +2076,62 @@ pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
             lines.push(Line::from("No recorded effects.".dim()));
         }
     }
-    if let Some(r) = preview.get("result").filter(|r| !r.is_null()) {
+    let result = preview.get("result").map(describe).unwrap_or_default();
+    if !result.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from("Result:".bold()));
-        for l in describe(r) {
+        for l in result {
             lines.push(Line::from(format!("    {l}")));
         }
     }
     lines
 }
 
-/// A JSON value as `key: value` lines.
+/// A JSON value as `key: value` lines, nested ones indented; what says nothing (`null`,
+/// empty text, lists and objects) is left out.
 fn describe(v: &Json) -> Vec<String> {
+    let empty = |v: &Json| match v {
+        Json::Null => true,
+        Json::String(s) => s.is_empty(),
+        Json::Array(a) => a.is_empty(),
+        Json::Object(m) => m.is_empty(),
+        _ => false,
+    };
     match v {
+        v if empty(v) => Vec::new(),
         Json::Object(m) => m
             .iter()
-            .map(|(k, v)| match v {
-                Json::String(s) => format!("{k}: {s}"),
-                other => format!("{k}: {other}"),
+            .filter(|(_, v)| !empty(v))
+            .flat_map(|(k, v)| match v {
+                Json::String(s) => vec![format!("{k}: {s}")],
+                Json::Object(_) => std::iter::once(format!("{k}:"))
+                    .chain(describe(v).into_iter().map(|l| format!("  {l}")))
+                    .collect(),
+                other => vec![format!("{k}: {other}")],
             })
             .collect(),
         Json::String(s) => vec![s.clone()],
         other => vec![other.to_string()],
+    }
+}
+
+/// What the rows with `ids` are called: the one's name, or how many there are.
+fn subject(rows: &[&Row], ids: &[RowId]) -> String {
+    match ids {
+        [] => String::new(),
+        [id] => rows
+            .iter()
+            .find(|r| &r.id == id)
+            .and_then(|r| {
+                ["slug", "title", "name", "command", "path", "project"]
+                    .iter()
+                    .find_map(|k| match r.cells.get(*k) {
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_default(),
+        many => format!("{} rows", many.len()),
     }
 }
 
