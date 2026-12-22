@@ -5,6 +5,7 @@ mod dto;
 mod error;
 mod issue_graph;
 mod milestones;
+mod packages;
 pub mod posting;
 pub mod routes;
 mod scripts;
@@ -15,6 +16,7 @@ pub use dto::*;
 pub use error::*;
 pub use issue_graph::*;
 pub use milestones::*;
+pub use packages::*;
 pub use scripts::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -22,6 +22,7 @@ vett-daemon.workspace = true
 vett-paths.workspace = true
 vett-tui.workspace = true
 vett-launch.workspace = true
+vett-host.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 dialoguer.workspace = true

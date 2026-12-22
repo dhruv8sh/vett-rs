@@ -13,10 +13,12 @@ pub async fn identity(State(s): State<AppState>) -> Result<Json<IdentityDto>, Ap
         .read()
         .map_err(|_| ApiError::internal("config lock poisoned"))?
         .clone();
-    config.user.login = Some(login.clone());
-    config
-        .save(&s.paths.config_file())
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    if config.user.login.as_deref() != Some(&login) {
+        config.user.login = Some(login.clone());
+        crate::config::file(&s.paths)
+            .and_then(|path| config.save(&path))
+            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    }
     *s.config
         .write()
         .map_err(|_| ApiError::internal("config lock poisoned"))? = config;

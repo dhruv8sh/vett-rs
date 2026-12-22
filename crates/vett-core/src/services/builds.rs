@@ -202,7 +202,7 @@ impl BuildService {
             return Err(CoreError::Invalid {
                 message: format!("no remote named `{host}` is configured"),
                 hint: Some(if known.is_empty() {
-                    "add a `[remote.NAME]` table to the daemon's config.toml".to_string()
+                    "add a `remote` entry to the daemon's config.ron".to_string()
                 } else {
                     format!("configured remotes: {}", known.join(", "))
                 }),
@@ -739,7 +739,7 @@ impl BuildService {
                     "remote `{host}` of build {} is not configured any more",
                     job.id
                 ),
-                "add it back to the daemon's config.toml",
+                "add it back to the daemon's config.ron",
             ));
         };
         if !destination.is_absolute() {

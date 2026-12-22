@@ -50,6 +50,13 @@ pub trait PackageHost: Send + Sync {
 
     /// Loads the installed packages: one generation.
     async fn load(&self, context: HostContext) -> Arc<dyn Packages>;
+
+    /// Called once, after the first generation loaded: a host that notices changes by
+    /// itself asks `runtime` to reload from here.
+    fn attach(self: Arc<Self>, _state: &AppState, _runtime: &Arc<PackageRuntime>) {}
+
+    /// Stops whatever the host runs (daemon shutdown).
+    async fn stop(&self) {}
 }
 
 /// One loaded generation of packages. Problems loading them are diagnostics, not errors:
@@ -179,6 +186,7 @@ impl PackageRuntime {
             tracing::error!("the package runtime started twice");
         }
         s.arm_timers();
+        s.host.clone().attach(state, &s);
         tokio::spawn(s.clone().bridge_events(state.bus.subscribe()));
         tokio::spawn(s.clone().bridge_plugins());
         s
@@ -396,11 +404,12 @@ impl PackageRuntime {
         }
     }
 
-    /// Stops plugins (daemon shutdown).
+    /// Stops the packages and plugins (daemon shutdown).
     pub async fn stop(&self) {
         for t in lock(&self.timers).drain(..) {
             t.abort();
         }
+        self.host.stop().await;
         self.plugins.stop_all().await;
     }
 }

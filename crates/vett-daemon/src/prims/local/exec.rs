@@ -104,7 +104,7 @@ pub fn check_allowed(cx: &Cx, program: &str) -> Result<(), PrimError> {
     } else {
         Err(PrimError::new(
             ErrKind::Denied,
-            format!("`{program}` is not in this project's exec allowlist"),
+            format!("`{program}` is not in this caller's exec allowlist"),
         ))
     }
 }

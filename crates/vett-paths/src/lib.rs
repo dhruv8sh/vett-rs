@@ -104,6 +104,22 @@ impl Paths {
         self.runtime_dir.join("startup-error.json")
     }
 
+    /// What loads and where the other config files are.
+    pub fn root_config_file(&self) -> PathBuf {
+        self.config_dir.join("vett.ron")
+    }
+
+    /// Installed packages: `<config>/packages/<name>/`.
+    pub fn packages_dir(&self) -> PathBuf {
+        self.config_dir.join("packages")
+    }
+
+    /// Which package binaries the person approved (`vett package trust`).
+    pub fn package_trust_file(&self) -> PathBuf {
+        self.data_dir.join("package-trust.json")
+    }
+
+    /// The pre-RON config file, migrated to `config.ron` once.
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

@@ -5677,6 +5677,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "vett-sdk",
 ]
 
 [[package]]
@@ -5748,6 +5749,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "proptest",
+ "ron",
  "rustix 1.1.6",
  "semver",
  "serde",
@@ -5767,10 +5769,12 @@ dependencies = [
  "vett-core",
  "vett-engine",
  "vett-forge-gh",
+ "vett-host",
  "vett-model",
  "vett-paths",
  "vett-plugin",
  "vett-protocol",
+ "vett-sdk",
  "vett-store-sqlite",
  "vett-system",
  "vett-testkit",
@@ -5826,6 +5830,26 @@ dependencies = [
  "vett-paths",
  "vett-protocol",
  "vett-view",
+]
+
+[[package]]
+name = "vett-host"
+version = "0.4.1"
+dependencies = [
+ "async-trait",
+ "ron",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "vett-api",
+ "vett-engine",
+ "vett-paths",
+ "vett-sdk",
 ]
 
 [[package]]
@@ -5951,6 +5975,7 @@ dependencies = [
  "vett-client",
  "vett-core",
  "vett-daemon",
+ "vett-host",
  "vett-launch",
  "vett-paths",
  "vett-testkit",

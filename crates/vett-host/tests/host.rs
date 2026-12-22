@@ -1,0 +1,560 @@
+//! The host end to end, with real processes built on `vett-sdk`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use vett_api::{PackageDto, PackageNotice, PackageState};
+use vett_engine::Initiator;
+use vett_host::{Backend, Caller, Context, Error, Host, Options, ProjectRef, Timings, install};
+use vett_paths::Paths;
+use vett_sdk::protocol::{Input, Surface, ViewContext};
+
+const FIXTURE: &str = env!("CARGO_BIN_EXE_vett-host-fixture");
+
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    package: String,
+    name: String,
+    initiator: Initiator,
+    dry_run: bool,
+    depth: u8,
+}
+
+#[derive(Default)]
+struct Fake {
+    seen: Mutex<Vec<Seen>>,
+    notices: Mutex<Vec<PackageNotice>>,
+}
+
+#[async_trait::async_trait]
+impl Backend for Fake {
+    async fn primitive(
+        &self,
+        caller: &Caller,
+        context: &Context,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, Error> {
+        self.seen.lock().unwrap().push(Seen {
+            package: caller.package.clone(),
+            name: name.to_owned(),
+            initiator: context.initiator(),
+            dry_run: context.dry_run(),
+            depth: context.depth(),
+        });
+        Ok(json!({ "ran": name, "args": args }))
+    }
+
+    fn notice(&self, notice: PackageNotice) {
+        self.notices.lock().unwrap().push(notice);
+    }
+}
+
+struct H {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    backend: Arc<Fake>,
+}
+
+fn timings() -> Timings {
+    Timings {
+        init: Duration::from_secs(10),
+        request: Duration::from_secs(10),
+        ui: Duration::from_secs(10),
+        shutdown: Duration::from_secs(2),
+        backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+        max_failures: 3,
+        stable: Duration::from_secs(60),
+        watch: Duration::from_millis(100),
+        ready: Duration::from_secs(10),
+    }
+}
+
+impl H {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        Self {
+            _dir: dir,
+            paths,
+            backend: Arc::default(),
+        }
+    }
+
+    /// Writes the source of package `name` and installs it from there.
+    fn add(&self, name: &str, permissions: &[&str], projects: &[&str]) -> PathBuf {
+        let source = self.paths.data_dir.join("src").join(name);
+        fs::create_dir_all(&source).unwrap();
+        let manifest = format!(
+            "(name: {name:?}, version: \"1\", binary: \"bin\", permissions: {permissions:?}, \
+             exports: [\"echo\", \"pid\", \"events\", \"sleep\", \"crash\", \"panic\", \
+             \"garbage\", \"primitive\", \"call\", \"recurse\", \"open\", \"invalidate\", \
+             \"later\"])"
+        );
+        fs::write(source.join("package.ron"), manifest).unwrap();
+        fs::copy(FIXTURE, source.join("bin")).unwrap();
+        let projects = projects.iter().map(|p| (*p).to_owned()).collect();
+        install::add(&self.paths, &source, None, projects, false).unwrap();
+        self.paths.packages_dir().join(name)
+    }
+
+    fn approve(&self, name: &str) {
+        let (_, grant, hash) = install::pending_approval(&self.paths, name).unwrap();
+        install::approve(&self.paths, name, &hash, &grant).unwrap();
+    }
+
+    fn package(&self, name: &str, permissions: &[&str]) -> PathBuf {
+        let dir = self.add(name, permissions, &[]);
+        self.approve(name);
+        dir
+    }
+
+    async fn start(&self, timings: Timings) -> Host {
+        let options = Options {
+            paths: self.paths.clone(),
+            timings,
+        };
+        let host = Host::start(options, self.backend.clone()).await;
+        host.settle(Duration::from_secs(10)).await;
+        host
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.backend.seen.lock().unwrap().clone()
+    }
+
+    fn notices(&self) -> Vec<PackageNotice> {
+        self.backend.notices.lock().unwrap().clone()
+    }
+}
+
+fn status(host: &Host, name: &str) -> PackageDto {
+    host.status()
+        .packages
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn call(host: &Host, function: &str, args: Value) -> Result<Value, Error> {
+    host.invoke(function, args, Context::person()).await
+}
+
+fn view(tab: &str) -> ViewContext {
+    ViewContext {
+        tab: tab.into(),
+        surface: Surface::Tui,
+        size: vett_sdk::protocol::Size {
+            width: 80.0,
+            height: 24.0,
+        },
+        model: Value::Null,
+        state: Value::Null,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_tabs_views_commands_and_functions() {
+    let h = H::new();
+    let dir = h.add("a", &["ui"], &[]);
+    fs::write(dir.join("config.ron"), "(greeting: \"hi\")").unwrap();
+    let host = h.start(timings()).await;
+    let p = status(&host, "a");
+    assert_eq!(p.state, PackageState::NeedsApproval, "{p:?}");
+    let refused = call(&host, "a.pid", Value::Null).await.unwrap_err();
+    assert_eq!(refused.code, "unavailable");
+    assert!(
+        refused.message.contains("vett package trust a"),
+        "{refused}"
+    );
+
+    // Approval is picked up by watching the trust file.
+    h.approve("a");
+    until("approval", || {
+        status(&host, "a").state == PackageState::Running
+    })
+    .await;
+    let p = status(&host, "a");
+    assert!(p.tabs.contains_key("a-tab"), "{p:?}");
+    assert_eq!(p.commands[0].keys, ["x"]);
+    let keys = h.paths.config_dir.join("keymaps.ron");
+    vett_host::files::scaffold(&h.paths).unwrap();
+    host.reload().await;
+    until("the recorded keys", || {
+        h.backend.notices.lock().unwrap().len() > 1
+    })
+    .await;
+    fs::write(&keys, "(packages: {\"a\": {\"a-tab.go\": [\"z\"]}})").unwrap();
+    assert_eq!(status(&host, "a").commands[0].keys, ["z"]);
+
+    let rows = host.source("a-tab", Context::hook()).await.unwrap();
+    assert_eq!(rows[0]["from"], "a");
+    let tree = host.render(view("a-tab"), Context::hook()).await.unwrap();
+    assert_eq!(tree["value"], "a-tab");
+    let out = host
+        .command("go".into(), Value::Null, view("a-tab"), Context::person())
+        .await
+        .unwrap();
+    assert_eq!(out["ran"], true);
+    let input = Input::Key { key: "j".into() };
+    let out = host
+        .input(view("a-tab"), input, Context::person())
+        .await
+        .unwrap();
+    assert_eq!(out["input"]["key"], "j");
+    let out = call(&host, "a.echo", json!(1)).await.unwrap();
+    assert_eq!(out, json!({ "args": 1, "config": { "greeting": "hi" } }));
+    assert_eq!(
+        call(&host, "a.hidden", Value::Null).await.unwrap_err().code,
+        "unknown_method"
+    );
+    assert_eq!(
+        host.source("nope", Context::hook()).await.unwrap_err().code,
+        "not_found"
+    );
+    let log = h.paths.log_dir().join("packages/a.log");
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .contains("fixture a starting")
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_carry_their_context_to_primitives_and_calls() {
+    let h = H::new();
+    h.package("a", &["plugin", "ui"]);
+    h.package("b", &[]);
+    let host = h.start(timings()).await;
+
+    let rows = vec![json!({ "n": 1 })];
+    let context = Context::person().with_dry_run(true);
+    let out = host
+        .action("a-tab".into(), "x.y".into(), rows, Value::Null, context)
+        .await
+        .unwrap();
+    assert_eq!(out["args"]["dry_run"], true);
+    // A call into another package keeps the initiator and counts the depth.
+    let args = json!({ "function": "b.primitive", "args": { "name": "p.q" } });
+    host.invoke("a.call", args, Context::person().with_confirmed(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.seen(),
+        [
+            Seen {
+                package: "a".into(),
+                name: "x.y".into(),
+                initiator: Initiator::Unattended,
+                dry_run: true,
+                depth: 0,
+            },
+            Seen {
+                package: "b".into(),
+                name: "p.q".into(),
+                initiator: Initiator::Person,
+                dry_run: false,
+                depth: 1,
+            },
+        ]
+    );
+    // `b` may not call other packages or open tabs.
+    let args = json!({ "function": "a.pid", "args": null });
+    assert_eq!(
+        call(&host, "b.call", args).await.unwrap_err().code,
+        "denied"
+    );
+    let tab = json!({ "tab": "a-tab" });
+    assert_eq!(
+        call(&host, "b.open", tab.clone()).await.unwrap_err().code,
+        "denied"
+    );
+    call(&host, "a.open", tab).await.unwrap();
+    assert!(h.notices().contains(&PackageNotice::Open {
+        tab: "a-tab".into(),
+        command: Some("go".into()),
+        args: Value::Null,
+        package: "a".into(),
+    }));
+    // Only the owner may invalidate a tab.
+    call(&host, "a.invalidate", json!("a-tab")).await.unwrap();
+    assert!(h.notices().contains(&PackageNotice::Invalidate {
+        tab: "a-tab".into()
+    }));
+    assert_eq!(
+        call(&host, "b.invalidate", json!("a-tab"))
+            .await
+            .unwrap_err()
+            .code,
+        "denied"
+    );
+    // A cycle stops at the depth limit instead of running away.
+    let cycle = call(&host, "a.recurse", Value::Null).await.unwrap_err();
+    assert_eq!(cycle.code, "budget", "{cycle}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_ended_cannot_be_used_again() {
+    let h = H::new();
+    let dir = h.package("a", &[]);
+    let host = h.start(timings()).await;
+    call(&host, "a.later", Value::Null).await.unwrap();
+    let late = dir.join("late");
+    until("the late call", || {
+        fs::read_to_string(&late).is_ok_and(|s| !s.is_empty())
+    })
+    .await;
+    assert_eq!(fs::read_to_string(late).unwrap(), "denied");
+    assert_eq!(h.seen(), []);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crashes_panics_and_garbage_are_contained_and_restarted() {
+    let h = H::new();
+    h.package("a", &[]);
+    h.package("b", &[]);
+    let host = h.start(timings()).await;
+    let other = call(&host, "b.pid", Value::Null).await.unwrap();
+
+    assert_eq!(
+        call(&host, "a.panic", Value::Null).await.unwrap_err().code,
+        "panic"
+    );
+    for bad in ["a.crash", "a.garbage"] {
+        let before = call(&host, "a.pid", Value::Null).await.unwrap();
+        let e = call(&host, bad, Value::Null).await.unwrap_err();
+        assert_eq!(e.code, "closed", "{bad}: {e}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match call(&host, "a.pid", Value::Null).await {
+                Ok(pid) if pid != before => break,
+                _ => assert!(Instant::now() < deadline, "not restarted after {bad}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(call(&host, "b.pid", Value::Null).await.unwrap(), other);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gives_up_on_a_package_that_keeps_failing() {
+    let h = H::new();
+    let dir = h.package("a", &[]);
+    fs::write(dir.join("config.ron"), "(fail_init: true)").unwrap();
+    let host = h.start(timings()).await;
+    until("giving up", || {
+        status(&host, "a").state == PackageState::Failed
+    })
+    .await;
+    let error = status(&host, "a").error.unwrap();
+    assert!(error.contains("told to fail"), "{error}");
+    // A reload tries it again.
+    host.reload().await;
+    assert_ne!(status(&host, "a").state, PackageState::Failed);
+    until("giving up again", || {
+        status(&host, "a").state == PackageState::Failed
+    })
+    .await;
+    // Fixing its config brings it back.
+    fs::write(dir.join("config.ron"), "()").unwrap();
+    until("recovery", || {
+        status(&host, "a").state == PackageState::Running
+    })
+    .await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wedged_package_times_out_and_is_replaced() {
+    let h = H::new();
+    h.package("a", &[]);
+    let host = h
+        .start(Timings {
+            request: Duration::from_millis(300),
+            ..timings()
+        })
+        .await;
+    let before = call(&host, "a.pid", Value::Null).await.unwrap();
+    for _ in 0..3 {
+        let e = call(&host, "a.sleep", json!(60_000)).await.unwrap_err();
+        assert_eq!(e.code, "timeout", "{e}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match call(&host, "a.pid", Value::Null).await {
+            Ok(pid) if pid != before => break,
+            _ => assert!(Instant::now() < deadline, "not restarted"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_binary_needs_approval_again() {
+    let h = H::new();
+    let dir = h.package("a", &[]);
+    let host = h.start(timings()).await;
+    assert_eq!(status(&host, "a").state, PackageState::Running);
+    let mut bytes = fs::read(dir.join("bin")).unwrap();
+    bytes.push(0);
+    fs::write(dir.join("new"), bytes).unwrap();
+    fs::set_permissions(
+        dir.join("new"),
+        fs::metadata(dir.join("bin")).unwrap().permissions(),
+    )
+    .unwrap();
+    fs::rename(dir.join("new"), dir.join("bin")).unwrap();
+    until("the change", || {
+        status(&host, "a").state == PackageState::NeedsApproval
+    })
+    .await;
+    assert!(status(&host, "a").error.unwrap().contains("changed"));
+    assert!(call(&host, "a.pid", Value::Null).await.is_err());
+    h.approve("a");
+    until("approval", || {
+        status(&host, "a").state == PackageState::Running
+    })
+    .await;
+    // Asking for more permissions needs approval too.
+    let manifest = fs::read_to_string(dir.join("package.ron")).unwrap();
+    fs::write(
+        dir.join("package.ron"),
+        manifest.replace("permissions: []", "permissions: [\"exec\"]"),
+    )
+    .unwrap();
+    until("the new permission", || {
+        status(&host, "a").state == PackageState::NeedsApproval
+    })
+    .await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_reach_subscribers_in_scope() {
+    let h = H::new();
+    h.add("a", &[], &["o/r"]);
+    h.approve("a");
+    let host = h.start(timings()).await;
+    let project = |repo: &str| ProjectRef {
+        id: "1".into(),
+        name: "p".into(),
+        root: "/p".into(),
+        repo: Some(repo.into()),
+    };
+    host.emit("build.queued", &json!(0), None);
+    host.emit("task.updated", &json!(1), Some(&project("other/x")));
+    host.emit(
+        "task.updated",
+        &json!({"primitive": true}),
+        Some(&project("O/R")),
+    );
+    host.emit("task.created", &json!(3), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let got = call(&host, "a.events", Value::Null).await.unwrap();
+        if got.as_array().unwrap().len() == 2 {
+            assert_eq!(got[0]["payload"], json!({"primitive": true}));
+            assert_eq!(got[1]["kind"], "task.created");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{got}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.seen()[0].initiator, Initiator::Hook);
+    let scoped = Context::person().with_project(Some(project("other/x")));
+    let e = host.invoke("a.pid", Value::Null, scoped).await.unwrap_err();
+    assert_eq!(e.code, "out_of_scope");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_follows_vett_ron_and_shutdown_stops_processes() {
+    let h = H::new();
+    h.package("a", &[]);
+    let host = h.start(timings()).await;
+    let pid = call(&host, "a.pid", Value::Null)
+        .await
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    h.package("b", &[]);
+    host.reload().await;
+    host.settle(Duration::from_secs(10)).await;
+    assert_eq!(status(&host, "b").state, PackageState::Running);
+    assert_eq!(call(&host, "a.pid", Value::Null).await.unwrap(), json!(pid));
+    // A broken vett.ron keeps what runs and says why.
+    let root = h.paths.root_config_file();
+    let good = fs::read_to_string(&root).unwrap();
+    fs::write(&root, "(nonsense").unwrap();
+    host.reload().await;
+    assert_eq!(host.status().packages.len(), 2);
+    assert!(host.status().diagnostics[0].contains("vett.ron"));
+    fs::write(&root, good).unwrap();
+    install::remove(&h.paths, "b", true).unwrap();
+    host.reload().await;
+    assert_eq!(host.status().packages.len(), 1);
+    host.shutdown().await;
+    assert!(!PathBuf::from(format!("/proc/{pid}/exe")).exists() || cfg!(not(target_os = "linux")));
+}
+
+#[test]
+fn programs_and_method_plugins_are_part_of_the_approval() {
+    let h = H::new();
+    let dir = h.add("a", &["exec", "plugin"], &[]);
+    let source = h.paths.data_dir.join("src/a/package.ron");
+    let manifest = fs::read_to_string(source).unwrap();
+    let with = |more: &str| {
+        let text = format!("{}, {more})", manifest.strip_suffix(')').unwrap());
+        fs::write(dir.join("package.ron"), text).unwrap();
+    };
+    let ready = || install::method_plugins(&h.paths).unwrap();
+
+    fs::write(dir.join("jira"), "one").unwrap();
+    with("exec: [\"git\"], plugins: [(name: \"jira\", command: [\"./jira\", \"serve\"])]");
+    assert!(ready().is_empty(), "not approved yet");
+    let (_, grant, hash) = install::pending_approval(&h.paths, "a").unwrap();
+    assert!(grant.exec.contains("git"));
+    assert!(
+        grant
+            .plugins
+            .iter()
+            .any(|p| p.contains("./jira serve") && p.contains("sha256"))
+    );
+    install::approve(&h.paths, "a", &hash, &grant).unwrap();
+    assert_eq!(ready()[0].plugin.name, "jira");
+
+    // A shipped plugin program that changes needs approval again, as does a new program.
+    fs::write(dir.join("jira"), "two").unwrap();
+    assert!(ready().is_empty());
+    fs::write(dir.join("jira"), "one").unwrap();
+    assert_eq!(ready().len(), 1);
+    with("exec: [\"git\", \"rm\"]");
+    let state = install::list(&h.paths).unwrap().packages[0].state;
+    assert_eq!(state, PackageState::NeedsApproval);
+
+    // Listing programs or plugins needs the matching permission.
+    fs::write(
+        dir.join("package.ron"),
+        "(name: \"a\", version: \"1\", binary: \"bin\", exec: [\"git\"])",
+    )
+    .unwrap();
+    let state = install::list(&h.paths).unwrap().packages[0].state;
+    assert_eq!(state, PackageState::Broken);
+}

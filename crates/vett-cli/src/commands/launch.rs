@@ -73,7 +73,7 @@ pub async fn start(
     project: Option<String>,
     opts: LaunchArgs,
 ) -> Result<Option<serde_json::Value>, ErrorBody> {
-    let config = Config::load(&ctx.paths.config_file())
+    let config = Config::load_user(&ctx.paths)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&task.project_id)).await;
     let launcher_id = resolve_launcher_id(&opts, settings.as_ref())?;

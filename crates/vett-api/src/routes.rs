@@ -355,3 +355,22 @@ pub fn review_cancel(key: &str) -> String {
 pub fn review_log(key: &str) -> String {
     format!("{}/log", review(key))
 }
+
+/// Installed packages and their state (`GET`, [`crate::PackagesDto`]).
+pub const PACKAGES: &str = "/v1/packages";
+/// Reads `vett.ron`, manifests and approvals again (`POST`).
+pub const PACKAGES_RELOAD: &str = "/v1/packages/reload";
+/// A tab's rows (`POST` [`crate::PackageSourceReq`]).
+pub const PACKAGES_SOURCE: &str = "/v1/packages/source";
+/// A tab's widget tree (`POST` `ViewContext`).
+pub const PACKAGES_RENDER: &str = "/v1/packages/render";
+/// A command bound to a key (`POST` [`crate::PackageCommandReq`]).
+pub const PACKAGES_COMMAND: &str = "/v1/packages/command";
+/// Input on a canvas (`POST` [`crate::PackageInputReq`]).
+pub const PACKAGES_INPUT: &str = "/v1/packages/input";
+/// An action on rows (`POST` [`crate::PackageActionReq`]).
+pub const PACKAGES_ACTION: &str = "/v1/packages/action";
+/// Server-sent [`crate::PackageNotice`]s.
+pub const PACKAGES_EVENTS: &str = "/v1/packages/events";
+/// Key bindings and theme (`GET`, [`crate::UiDto`]).
+pub const UI: &str = "/v1/ui";

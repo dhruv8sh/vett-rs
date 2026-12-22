@@ -8,6 +8,7 @@ mod disk;
 mod error;
 mod extract;
 
+pub mod executables;
 pub mod listener;
 pub mod lock;
 pub mod models_server;

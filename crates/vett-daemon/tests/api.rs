@@ -476,7 +476,7 @@ async fn identity_is_saved_to_config() {
     let (status, body) = call(&h.app, "POST", "/v1/setup/identity", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["login"], "octocat");
-    let saved = Config::load(&h.state.paths.config_file()).unwrap();
+    let saved = Config::load_user(&h.state.paths).unwrap();
     assert_eq!(saved.user.login.as_deref(), Some("octocat"));
 }
 

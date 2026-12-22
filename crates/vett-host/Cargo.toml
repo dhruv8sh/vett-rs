@@ -1,0 +1,32 @@
+[package]
+name = "vett-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs vett package executables and reads vett's RON config files"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vett-api.workspace = true
+vett-engine.workspace = true
+vett-paths.workspace = true
+vett-sdk.workspace = true
+async-trait.workspace = true
+ron.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -270,25 +270,28 @@ commands or post anything, and every inline comment sits on a line of the diff.
 
 ## Remote builds
 
-Declare build machines in `config.toml` (see [Files](#files)). vett copies the project or task
+Declare build machines in `config.ron` (see [Files](#files)). vett copies the project or task
 tree there with rsync, runs the command over SSH, and streams its output into the usual build
 log. SSH must already work without prompting (keys or an agent); the remote needs `rsync` and
 `setsid`.
 
-```toml
-[builds]
-default_remote = "buildbox"          # optional: builds inside a project run here by default
-
-[remote.buildbox]
-host = "builder@buildbox"            # or an alias from ~/.ssh/config
-root = "/var/tmp/vett-builds"
-max_concurrent = 4
-use_mise = false
-fallback_local = false               # run locally if the host can't be reached
-excludes = ["target/", "node_modules/"]
-
-[projects."owner/repo".builds]
-default_remote = "buildbox"          # per-repository override
+```ron
+(
+    builds: (default_remote: "buildbox"),    // optional: builds inside a project run here
+    remote: {
+        "buildbox": (
+            host: "builder@buildbox",        // or an alias from ~/.ssh/config
+            root: "/var/tmp/vett-builds",
+            max_concurrent: 4,
+            use_mise: false,
+            fallback_local: false,           // run locally if the host can't be reached
+            excludes: ["target/", "node_modules/"],
+        ),
+    },
+    projects: {
+        "owner/repo": (builds: (default_remote: "buildbox")),   // per-repository override
+    },
+)
 ```
 
 ```sh
@@ -307,11 +310,14 @@ works on github.com works here; vett applies the view's sort.
 Reading a project needs the `read:project` scope: run `gh auth refresh -s project`.
 
 The priority column reads a single-select field named `Priority` by default. Point it at another
-field per repository in `config.toml` (see [Files](#files)):
+field per repository in `config.ron` (see [Files](#files)):
 
-```toml
-[projects."owner/name"]
-priority_field = "Priority"          # the project field shown in the prio column
+```ron
+(
+    projects: {
+        "owner/name": (priority_field: "Priority"),   // the project field shown in the prio column
+    },
+)
 ```
 
 ## Worktree map
@@ -441,8 +447,12 @@ failed `gh` call as "unknown", never as "nothing open" or "done".
 | What | Linux | macOS |
 |---|---|---|
 | Database, logs, review and task worktrees | `~/.local/share/vett` | `~/Library/Application Support/vett` |
-| `config.toml` (daemon-only settings) | `~/.config/vett` | `~/Library/Application Support/vett` |
+| `vett.ron`, `config.ron`, `keymaps.ron`, `theme.ron`, `packages/` | `~/.config/vett` | `~/Library/Application Support/vett` |
 | Daemon socket and pid file | `$XDG_RUNTIME_DIR/vett` | `$TMPDIR/vett-<uid>` |
+
+An older `config.toml` is converted to `config.ron` when the daemon starts, and kept as
+`config.toml.bak`. Packages are programs that add tabs and functions; they are **not
+sandboxed**. See [docs/packages.md](docs/packages.md).
 
 Set `VETT_HOME` to keep everything under one directory, or `VETT_RUNTIME_DIR` to move the
 socket.

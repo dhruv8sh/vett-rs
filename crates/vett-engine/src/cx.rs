@@ -107,8 +107,10 @@ pub struct Cx {
     grant: Caps,
     /// Destructive primitives this caller may run without a person (from its manifest).
     confirm_free: Arc<[Arc<str>]>,
-    /// Programs `exec.run` may run for a project caller (from its grant).
+    /// Programs `exec.run` may run for a limited caller (from its grant).
     exec_allow: Arc<[Arc<str>]>,
+    /// Whether `exec_allow` binds this caller whatever its source.
+    exec_limited: bool,
     initiator: Initiator,
     mode: Mode,
     journal: Arc<Journal>,
@@ -146,6 +148,7 @@ impl Cx {
             grant,
             confirm_free: Arc::from([]),
             exec_allow: Arc::from([]),
+            exec_limited: false,
             initiator: Initiator::Person,
             mode: Mode::Live,
             journal,
@@ -186,6 +189,15 @@ impl Cx {
     #[must_use]
     pub fn with_exec_allow(mut self, programs: Arc<[Arc<str>]>) -> Self {
         self.exec_allow = programs;
+        self
+    }
+
+    /// Limits `exec.run` to `programs` whatever the source, for callers whose grant names
+    /// the programs (package executables).
+    #[must_use]
+    pub fn with_exec_limit(mut self, programs: Arc<[Arc<str>]>) -> Self {
+        self.exec_allow = programs;
+        self.exec_limited = true;
         self
     }
 
@@ -253,10 +265,10 @@ impl Cx {
     }
 
     /// Whether `program` may run through `exec.run` for this caller. First-party and user
-    /// packages are limited only by the `EXEC` cap. Project packages run only what their grant
-    /// lists: a bare name (`cargo`) matches by name, a path must be listed exactly.
+    /// callers are limited only by the `EXEC` cap, unless [`Cx::with_exec_limit`] was used.
+    /// Those, and project packages, run only what their grant lists: a bare name (`cargo`) matches by name, a path must be listed exactly.
     pub fn exec_allowed(&self, program: &str) -> bool {
-        if !matches!(self.caller.source, Source::Project { .. }) {
+        if !self.exec_limited && !matches!(self.caller.source, Source::Project { .. }) {
             return true;
         }
         self.exec_allow.iter().any(|a| &**a == program)
@@ -318,6 +330,15 @@ mod tests {
         }
         assert_eq!(c.depth(), MAX_DEPTH);
         assert_eq!(c.nested().unwrap_err().kind, crate::ErrKind::Budget);
+    }
+
+    #[test]
+    fn an_exec_limit_binds_any_source() {
+        let c = cx(Source::UserGlobal, Caps::EXEC)
+            .with_exec_limit(Arc::from([Arc::<str>::from("git")]));
+        assert!(c.exec_allowed("git"));
+        assert!(!c.exec_allowed("rm"));
+        assert!(!c.nested().unwrap().exec_allowed("rm"));
     }
 
     #[test]

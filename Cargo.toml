@@ -14,6 +14,7 @@ members = [
   "crates/vett-core",
   "crates/vett-daemon",
   "crates/vett-engine",
+  "crates/vett-host",
   "crates/vett-launch",
   "crates/vett-model",
   "crates/vett-paths",
@@ -42,6 +43,7 @@ default-members = [
   "crates/vett-core",
   "crates/vett-daemon",
   "crates/vett-engine",
+  "crates/vett-host",
   "crates/vett-launch",
   "crates/vett-model",
   "crates/vett-paths",
@@ -75,6 +77,7 @@ vett-core = { version = "0.4.1", path = "crates/vett-core" }
 vett-daemon = { version = "0.4.1", path = "crates/vett-daemon" }
 vett-engine = { version = "0.4.1", path = "crates/vett-engine" }
 vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
+vett-host = { version = "0.4.1", path = "crates/vett-host" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
@@ -83,6 +86,7 @@ vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
 vett-model = { version = "0.4.1", path = "crates/vett-model" }
 vett-query = { version = "0.4.1", path = "crates/vett-query" }
+vett-sdk = { version = "0.4.1", path = "crates/vett-sdk" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
 vett-system = { version = "0.4.1", path = "crates/adapters/vett-system" }
 vett-testkit = { path = "crates/vett-testkit" }
@@ -115,6 +119,7 @@ jiff = { version = "1.1.0", features = ["serde"] }
 percent-encoding = "2"
 ratatui = "0.30"
 rusqlite = { version = "0.43", features = ["bundled"] }
+ron = "0.12"
 rustix = { version = "1", features = ["process"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

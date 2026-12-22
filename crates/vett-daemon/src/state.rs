@@ -116,6 +116,8 @@ pub struct Inner {
     pub notifier: Arc<dyn vett_core::ports::Notifier>,
     /// The packages and tab models, once started (`crate::packages`).
     pub packages: std::sync::OnceLock<Arc<crate::packages::PackageRuntime>>,
+    /// The package executables, when they are the package host (`crate::executables`).
+    pub executables: std::sync::OnceLock<Arc<crate::executables::ExecutableHost>>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
     last_seq: Arc<AtomicU64>,
@@ -512,6 +514,7 @@ impl AppState {
             agent: ports.agent,
             notifier: ports.notifier.clone(),
             packages: std::sync::OnceLock::new(),
+            executables: std::sync::OnceLock::new(),
             events,
             bus,
             last_seq,

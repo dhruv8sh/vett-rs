@@ -30,7 +30,7 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     ctx.client.get::<StatusDto>(routes::STATUS).await?;
     // Views open terminals and agent sessions from here; a broken config file only
     // disables that config.
-    let config = vett_daemon::config::Config::load(&ctx.paths.config_file()).unwrap_or_default();
+    let config = vett_daemon::config::Config::load_user(&ctx.paths).unwrap_or_default();
     let options = vett_tui::Options {
         terminal: config.terminal.command,
         claude: config.agents.claude,
