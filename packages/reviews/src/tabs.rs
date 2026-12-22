@@ -59,6 +59,8 @@ fn requests() -> Value {
             unsorted("run_verdict"),
             unsorted("run_summary"),
             field("run_comments", "tags", json!({ "sortable": false })),
+            field("draft_comments", "tags", json!({ "sortable": false })),
+            field("included", "tags", json!({ "sortable": false })),
             field("run_cost", "number", json!({})),
             unsorted("run_reason"),
             unsorted("draft_json"),
@@ -84,6 +86,8 @@ fn requests() -> Value {
         "actions": {
             "start": declared_action("Start reviews", "s", "many", true),
             "post": declared_action("Post", "P", "many", false),
+            // The draft editor's save, for the run named by `args.for`.
+            "edit_draft": declared_action("Save draft", "w", "any", false),
             "milestone": declared_action("Set milestone", "m", "many", false),
             "labels": declared_action("Edit labels", "L", "many", false),
         },

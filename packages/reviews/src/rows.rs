@@ -117,6 +117,17 @@ fn runs_of(host: &Host, requests: &[Value]) -> Result<HashMap<String, Value>, Er
     Ok(runs)
 }
 
+/// The run's draft comments as lines, and the ones posting includes.
+fn comment_lines(run: &Value) -> (Vec<String>, Vec<String>) {
+    let comments = draft_comments(run);
+    let included = comments
+        .iter()
+        .filter(|c| c["included"] != false)
+        .map(comment_line)
+        .collect();
+    (comments.iter().map(comment_line).collect(), included)
+}
+
 fn request_row(r: &Value, run: Option<&Value>) -> Value {
     let pr = format!("{}#{}", text(&r["repo"]), r["number"]);
     let ci = r["ci_status"]["state"].as_str().unwrap_or("none");
@@ -132,6 +143,7 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
     let run = run.unwrap_or(&Value::Null);
     let state = run["state"].as_str().or_else(|| review["state"].as_str());
     let short = review["short_id"].as_str();
+    let (lines, included) = comment_lines(run);
     prune(json!({
         "id": pr,
         "pr": pr,
@@ -159,6 +171,8 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
         "run_verdict": run["draft"]["verdict"],
         "run_summary": run["draft"]["summary"],
         "run_comments": some(marked_comments(run)),
+        "draft_comments": some(lines),
+        "included": some(included),
         "run_cost": run["cost_usd"],
         "run_reason": run["reason"],
         "draft_json": draft_json(run),
@@ -182,12 +196,7 @@ pub(crate) fn requests(host: &Host) -> Result<Vec<Value>, Error> {
 
 fn run_row(r: &Value) -> Value {
     let comments = draft_comments(r);
-    let lines: Vec<String> = comments.iter().map(comment_line).collect();
-    let included: Vec<String> = comments
-        .iter()
-        .filter(|c| c["included"] != false)
-        .map(comment_line)
-        .collect();
+    let (lines, included) = comment_lines(r);
     let when = ["posted_at", "finished_at", "started_at", "queued_at"]
         .iter()
         .map(|k| &r[*k])

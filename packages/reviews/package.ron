@@ -16,6 +16,8 @@
         (id: "row:labels"),
         (id: "page:runs"),
         (id: "row:copy_branch"),
+        (id: "row:edit"),
+        (id: "page:edit_draft"),
         (id: "run:edit"),
         (id: "runs:close"),
         (id: "run:post"),
