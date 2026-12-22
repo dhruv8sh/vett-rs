@@ -373,6 +373,48 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
 /// A sidebar's width when the view gives none.
 pub const SIDEBAR_WIDTH: u16 = 24;
 
+/// The narrowest a table column without a width gets.
+const MIN_FILL: u16 = 10;
+
+/// A column this narrow is not shrunk.
+const SMALL: u16 = 3;
+
+/// Where fixed columns would leave one without a width next to nothing, shrinks them all
+/// in proportion to make room for it.
+fn fit(widths: &mut [Constraint], total: u16) {
+    let fills = widths.iter().filter(|w| **w == Constraint::Fill(1)).count();
+    let fixed: u32 = widths
+        .iter()
+        .filter_map(|w| match w {
+            Constraint::Length(n) if *n > SMALL => Some(u32::from(*n)),
+            _ => None,
+        })
+        .sum();
+    // Everything that does not shrink: small columns, and a cell between columns.
+    let rigid: u32 = widths
+        .iter()
+        .map(|w| match w {
+            Constraint::Length(n) if *n <= SMALL => u32::from(*n) + 1,
+            _ => 1,
+        })
+        .sum();
+    let fills = u32::try_from(fills).unwrap_or(0) * u32::from(MIN_FILL);
+    let room = u32::from(total).saturating_sub(rigid + fills);
+    if fills == 0 || fixed <= room {
+        return;
+    }
+    for w in widths {
+        match w {
+            Constraint::Length(n) if *n > SMALL => {
+                let scaled = u32::from(*n) * room / fixed;
+                *n = u16::try_from(scaled).unwrap_or(*n).max(SMALL);
+            }
+            Constraint::Fill(_) => *w = Constraint::Min(MIN_FILL),
+            _ => {}
+        }
+    }
+}
+
 /// The most rows a `scroll` lays its child out in.
 const SCROLL_ROWS: u16 = 1024;
 
@@ -716,6 +758,7 @@ fn table(
             None => Constraint::Fill(1),
         });
     }
+    fit(&mut widths, area.width);
     let mut header: Vec<Cell> = vec![Cell::from("")];
     for (i, c) in cols.iter().enumerate() {
         if look.lines && i > 0 {
