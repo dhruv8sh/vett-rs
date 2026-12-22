@@ -44,7 +44,7 @@ pub(crate) fn tab() -> Value {
     json!({
         "title": "Project List",
         "icon": "home",
-        "shortcut": "d",
+        "shortcut": "o",
         "position": 10,
         "key": "id",
         "fields": fields,
