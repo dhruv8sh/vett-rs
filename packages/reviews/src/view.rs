@@ -98,6 +98,7 @@ fn status_detail(r: &Value, surface: Surface) -> Value {
             Some(if conflict { "danger" } else { "success" }),
         ),
         pair("CI", ci.clone(), ci_tone(&ci)),
+        pair("failing", s(&r["failed"]), Some("danger")),
         pair("reviews", s(&r["review_status"]), None),
         pair("board", s(&r["status"]), None),
         pair("milestone", s(&r["milestone"]), None),
@@ -110,6 +111,11 @@ fn status_detail(r: &Value, surface: Surface) -> Value {
             "" => "s start review · o open · m milestone · L labels",
             "drafted" => "enter review run · e edit draft · P post · o open",
             _ => "enter review run · s start review · o open · m milestone · L labels",
+        };
+        let keys = if empty(&r["failed_url"]) {
+            keys.to_owned()
+        } else {
+            format!("f failing check · {keys}")
         };
         parts.push((text(keys, Some("muted")), len(1)));
     }
@@ -278,6 +284,10 @@ fn request_actions(view: &ViewContext) -> Option<Value> {
     }
     items.push(wizard("Milestone", "milestone"));
     items.push(wizard("Labels", "labels"));
+    let failing = s(&r["failed_url"]);
+    if !failing.is_empty() {
+        items.push(link("Failing check", failing));
+    }
     items.extend(link_to(r));
     toolbar(items)
 }

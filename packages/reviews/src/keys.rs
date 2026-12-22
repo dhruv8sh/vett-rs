@@ -67,6 +67,13 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         r("open", "o", "open", "open the PR in the browser", true),
         r(
+            "failing_check",
+            "f",
+            "failing check",
+            "open the first failing CI check in the browser",
+            true,
+        ),
+        r(
             "edit",
             "e",
             "edit draft",
@@ -274,6 +281,14 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
         }),
         "post" => post_requests(view),
         "open" => on_row(view, "request", open_link),
+        "failing_check" => on_row(view, "request", |r| {
+            let url = s(&r["failed_url"]);
+            if url.is_empty() {
+                notify(format!("{}: no failing check with a link", s(&r["pr"])))
+            } else {
+                open_url(&url)
+            }
+        }),
         "edit" => on_row(view, "request", |r| edit_request_draft(view, r)),
         "milestone" => on_row(view, "request", |r| {
             open(

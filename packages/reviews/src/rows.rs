@@ -117,6 +117,24 @@ fn runs_of(host: &Host, requests: &[Value]) -> Result<HashMap<String, Value>, Er
     Ok(runs)
 }
 
+/// The failing checks, one `name: detail` line each, and the first one's link.
+fn failed_checks(ci: &Value) -> (Option<String>, Value) {
+    let failed = ci["failed"].as_array().map_or(&[][..], Vec::as_slice);
+    let lines: Vec<String> = failed
+        .iter()
+        .map(|c| match text(&c["detail"]) {
+            "" => text(&c["name"]).to_owned(),
+            detail => format!("{}: {detail}", text(&c["name"])),
+        })
+        .collect();
+    let url = failed
+        .iter()
+        .map(|c| c["url"].clone())
+        .find(|u| !u.is_null())
+        .unwrap_or(Value::Null);
+    ((!lines.is_empty()).then(|| lines.join("\n")), url)
+}
+
 /// The run's draft comments as lines, and the ones posting includes.
 fn comment_lines(run: &Value) -> (Vec<String>, Vec<String>) {
     let comments = draft_comments(run);
@@ -144,6 +162,7 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
     let state = run["state"].as_str().or_else(|| review["state"].as_str());
     let short = review["short_id"].as_str();
     let (lines, included) = comment_lines(run);
+    let (failed, failed_url) = failed_checks(&r["ci_status"]);
     prune(json!({
         "id": pr,
         "pr": pr,
@@ -163,6 +182,8 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
         "ci": ci,
         "conflict": conflict,
         "checks": checks(conflict, ci),
+        "failed": failed,
+        "failed_url": failed_url,
         "review_status": r["review_status"]["status"],
         "run": state,
         "run_id": short,

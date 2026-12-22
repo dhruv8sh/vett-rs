@@ -52,7 +52,14 @@ fn request(number: u64, run: Option<(&str, &str)>) -> Value {
         "labels": ["bug"],
         "review": run.map(|(id, state)| json!({ "id": id, "short_id": &id[..4], "state": state })),
         "mergeable": if number == 5 { "conflicting" } else { "mergeable" },
-        "ci_status": { "state": if number == 5 { "failure" } else { "success" } },
+        "ci_status": if number == 5 {
+            json!({ "state": "failure", "failed": [
+                { "name": "lint", "detail": "" },
+                { "name": "test", "detail": "2 failed", "url": "https://ci/2" },
+            ] })
+        } else {
+            json!({ "state": "success" })
+        },
     })
 }
 
@@ -340,6 +347,22 @@ fn e_edits_the_draft_of_a_request_in_place() {
         assert_eq!(made[1].1["summary"], "Looks fine");
         assert_eq!(made[1].1["comments"][0]["included"], false);
         assert_eq!(made[1].1["comments"][1]["included"], true);
+    }
+}
+
+#[test]
+fn the_status_pane_names_failing_checks_and_f_opens_one() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut host = start();
+        let mut s = Screen::open(&mut host, REQUESTS, surface);
+        s.press(&mut host, "v");
+        let tree = s.render(&mut host).to_string();
+        has(&tree, &["lint", "test: 2 failed"]);
+        assert_eq!(tree.contains("Failing check"), surface == Surface::Gui);
+        assert_eq!(s.press(&mut host, "f")["open_url"], "https://ci/2");
+        s.focus("o/demo#6");
+        let e = s.press(&mut host, "f");
+        assert!(e["notify"].as_str().unwrap().contains("no failing"), "{e}");
     }
 }
 

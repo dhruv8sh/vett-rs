@@ -51,6 +51,8 @@ fn requests() -> Value {
             field("ci", "enum", json!({ "values": ["success", "failure", "pending", "none"] })),
             field("conflict", "bool", json!({})),
             unsorted("checks"),
+            unsorted("failed"),
+            unsorted("failed_url"),
             text("review_status"),
             field("run", "enum", json!({ "values": RUN_STATES })),
             text("run_id"),

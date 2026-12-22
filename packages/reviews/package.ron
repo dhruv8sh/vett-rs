@@ -17,6 +17,7 @@
         (id: "page:runs"),
         (id: "row:copy_branch"),
         (id: "row:edit"),
+        (id: "row:failing_check"),
         (id: "page:edit_draft"),
         (id: "run:edit"),
         (id: "runs:close"),
