@@ -1734,7 +1734,7 @@ impl ScriptedApp {
         let title = self.active_tab().map(|t| t.view.info().title.clone());
         // What this tab adds comes first: a short terminal cuts the end off, and the keys
         // that work everywhere are the ones already known.
-        let mut sections: Vec<(Option<String>, Vec<(String, String)>)> = [
+        let mut sections: Vec<HelpSection> = [
             (Scope::Package, title),
             (Scope::Item, Some("Highlighted item".to_owned())),
         ]
@@ -2006,6 +2006,9 @@ impl ScriptedApp {
         );
     }
 }
+
+/// A heading of the help screen and its `(key, help)` pairs.
+type HelpSection = (Option<String>, Vec<(String, String)>);
 
 /// The bar's labels in `room` cells, so that every tab stays on screen: in full, then
 /// without the shortcuts, then with the inactive titles cut ever shorter, down to their
