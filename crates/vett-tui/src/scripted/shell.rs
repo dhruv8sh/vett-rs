@@ -1681,11 +1681,19 @@ impl ScriptedApp {
                 }
             }
             Mode::Help => {
+                let lines = self.help_lines(dialog_width(frame.area()).saturating_sub(2));
+                // The border, a blank line and the footer take four rows.
+                let fits = lines.len() + 4 <= usize::from(frame.area().height);
+                let footer = if fits {
+                    "any key closes"
+                } else {
+                    "a taller terminal shows the rest · any key closes"
+                };
                 dialog(
                     frame,
                     " Keys ",
-                    self.help_lines(dialog_width(frame.area()).saturating_sub(2)),
-                    Line::from("any key closes".dim()),
+                    lines,
+                    Line::from(footer.dim()),
                     Style::new().cyan(),
                     &mut drawn,
                 );
@@ -1696,9 +1704,9 @@ impl ScriptedApp {
         drawn
     }
 
-    /// The help screen, `width` cells wide: the keys that work everywhere, then the active
-    /// package's, then those of its highlighted item, each
-    /// with its full `help` in at most two lines (cut with `…`).
+    /// The help screen, `width` cells wide: the active package's keys, then those of its
+    /// highlighted item, then the ones that work everywhere, each with its full `help` in at
+    /// most two lines (cut with `…`).
     pub fn help_lines(&self, width: u16) -> Vec<Line<'static>> {
         const KEY_W: usize = 13;
         let room = usize::from(width).saturating_sub(KEY_W + 2).max(8);
@@ -1718,33 +1726,59 @@ impl ScriptedApp {
                 )));
             }
         };
-        lines.push(Line::from("Everywhere".bold()));
         let keys = self
             .active_tab()
             .map(|t| t.view.key_help())
             .unwrap_or_default();
         let global = self.global_keys();
-        for (k, h) in &global {
-            if !self.taken(k) {
-                row(&mut lines, k, h);
-            }
-        }
         let title = self.active_tab().map(|t| t.view.info().title.clone());
-        for (scope, name) in [
-            (Scope::Global, None),
+        // What this tab adds comes first: a short terminal cuts the end off, and the keys
+        // that work everywhere are the ones already known.
+        let mut sections: Vec<(Option<String>, Vec<(String, String)>)> = [
             (Scope::Package, title),
             (Scope::Item, Some("Highlighted item".to_owned())),
-        ] {
-            let mut of = keys.iter().filter(|k| k.scope == scope).peekable();
-            if let (Some(name), Some(_)) = (name, of.peek()) {
+        ]
+        .into_iter()
+        .map(|(scope, name)| {
+            let of = keys.iter().filter(|k| k.scope == scope);
+            (name, of.map(|k| (k.key.clone(), k.help.clone())).collect())
+        })
+        .collect();
+        let shell = global
+            .iter()
+            .filter(|(k, _)| !self.taken(k))
+            .map(|(k, h)| (k.clone(), (*h).to_owned()));
+        // `/` is in the shell's list already.
+        let built_in = keys
+            .iter()
+            .filter(|k| k.scope == Scope::Global && !global.iter().any(|(g, _)| *g == k.key))
+            .map(|k| (k.key.clone(), k.help.clone()));
+        sections.push((
+            Some("Everywhere".to_owned()),
+            shell.chain(built_in).collect(),
+        ));
+        for (name, of) in sections {
+            if of.is_empty() {
+                continue;
+            }
+            if !lines.is_empty() {
                 lines.push(Line::default());
+            }
+            if let Some(name) = name {
                 lines.push(Line::from(name.bold()));
             }
-            for k in of {
-                // `/` is in the shell's list already.
-                if scope != Scope::Global || !global.iter().any(|(g, _)| *g == k.key) {
-                    row(&mut lines, &k.key, &k.help);
+            // Keys doing the same thing share a line.
+            let mut shared: Vec<(String, String)> = Vec::new();
+            for (k, h) in of {
+                match shared.iter_mut().find(|(ks, s)| {
+                    !h.is_empty() && *s == h && ks.chars().count() + k.chars().count() < KEY_W - 1
+                }) {
+                    Some((ks, _)) => *ks = format!("{ks}, {k}"),
+                    None => shared.push((k, h)),
                 }
+            }
+            for (k, h) in &shared {
+                row(&mut lines, k, h);
             }
         }
         lines
@@ -2077,7 +2111,12 @@ pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
             lines.push(Line::from("No recorded effects.".dim()));
         }
     }
-    let result = preview.get("result").map(describe).unwrap_or_default();
+    // A dry run's answer only repeats the effects above.
+    let result = preview
+        .get("result")
+        .filter(|r| r.get("dry_run") != Some(&Json::Bool(true)))
+        .map(describe)
+        .unwrap_or_default();
     if !result.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from("Result:".bold()));

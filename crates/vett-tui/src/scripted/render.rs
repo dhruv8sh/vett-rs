@@ -1021,20 +1021,24 @@ fn inline(s: &str) -> Vec<RSpan<'static>> {
     out
 }
 
-/// `key short` groups for a hint bar; neighbours with the same short name share it
-/// (`k/up up`).
+/// `key short` groups for a hint bar; neighbours with the same short name, and keys doing
+/// exactly the same thing, share it (`k/up up`).
 fn hint_groups(keys: &[KeyHelp]) -> Vec<(String, &str)> {
-    let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
+    let mut groups: Vec<(Vec<&str>, &str, &str)> = Vec::new();
     for k in keys {
         let short = k.short_name();
-        match groups.last_mut() {
-            Some((ks, s)) if *s == short && !short.is_empty() => ks.push(&k.key),
-            _ => groups.push((vec![&k.key], short)),
+        let same = groups
+            .iter()
+            .position(|(_, _, help)| !help.is_empty() && *help == k.help);
+        match (same, groups.last_mut()) {
+            (Some(i), _) => groups[i].0.push(&k.key),
+            (None, Some((ks, s, _))) if *s == short && !short.is_empty() => ks.push(&k.key),
+            _ => groups.push((vec![&k.key], short, &k.help)),
         }
     }
     groups
         .into_iter()
-        .map(|(ks, s)| (ks.join("/"), s))
+        .map(|(ks, s, _)| (ks.join("/"), s))
         .collect()
 }
 
