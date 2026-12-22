@@ -1300,6 +1300,31 @@ fn short_row(children: &[Node], gap: u16, area: Rect, buf: &mut Buffer) {
     }
 }
 
+/// The cells a form keeps for its values beside the labels.
+const VALUE_ROOM: usize = 26;
+
+/// How a form is filled in, under it; `inside`: a field or the button has the keys.
+fn form_help(fields: &[FormFieldSpec], inside: bool) -> Line<'static> {
+    if !inside {
+        return Line::from("tab: fill in the form".dim());
+    }
+    let has = |kind: FieldKind| fields.iter().any(|f| f.kind == kind);
+    let mut keys = vec![("tab", "next")];
+    if has(FieldKind::Select) {
+        keys.push(("←/→", "choose"));
+    }
+    if has(FieldKind::Check) || has(FieldKind::Multi) {
+        keys.push(("space", "tick"));
+    }
+    keys.extend([("enter", "on the button submits"), ("esc", "leave")]);
+    let mut spans = Vec::new();
+    for (key, what) in keys {
+        spans.push(RSpan::styled(key, key_style()));
+        spans.push(RSpan::from(format!(" {what}  ")).dim());
+    }
+    Line::from(spans)
+}
+
 #[allow(clippy::too_many_lines, reason = "one arm per field kind")]
 fn form(
     id: &str,
@@ -1312,9 +1337,14 @@ fn form(
 ) {
     let empty = Map::new();
     let values = cx.values.get(id).unwrap_or(&empty);
+    let label_width = |f: &FormFieldSpec| f.label.chars().count() + usize::from(f.required);
+    // Longer labels go on their own line, so that they do not push the values off a
+    // narrow form.
+    let longest = usize::from(area.width).saturating_sub(VALUE_ROOM).max(12);
     let w = fields
         .iter()
-        .map(|f| f.label.chars().count() + usize::from(f.required))
+        .map(label_width)
+        .filter(|w| *w <= longest)
         .max()
         .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
@@ -1335,7 +1365,16 @@ fn form(
             label = label.bold().patch_style(crate::theme::key_style());
         }
         let v = field_value(values, f);
-        let mut line = vec![label];
+        let mut line = if label_width(f) > w {
+            out.hit(
+                super::mouse::line(area, lines.len()),
+                target(Target::Field(i)),
+            );
+            lines.push(Line::from(label));
+            vec![RSpan::from(format!("{:w$}  ", ""))]
+        } else {
+            vec![label]
+        };
         out.hit(
             super::mouse::line(area, lines.len()),
             target(Target::Field(i)),
@@ -1424,6 +1463,7 @@ fn form(
     if let Some(e) = cx.ui.errors.get(id) {
         lines.push(Line::from(e.clone().red()));
     }
+    lines.push(form_help(fields, cx.ui.focused(cx.root).is_some()));
     Paragraph::new(lines).render(area, buf);
     if let (Some((y, f)), Some(p)) = (popup_at, &cx.ui.popup) {
         let width = f

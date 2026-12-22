@@ -2454,6 +2454,20 @@ async fn every_tab_stays_on_a_narrow_bar() {
 }
 
 #[tokio::test]
+async fn a_long_form_label_leaves_the_values_on_screen() {
+    let form = ok(r#"{ "type": "form", "id": "f", "fields": [
+            { "key": "kind", "label": "kind", "kind": "select", "options": ["normal"] },
+            { "key": "base", "label": "base (empty: default branch, auto: the agent picks)", "kind": "text", "value": "main" }
+        ], "submit": { "label": "Create", "action": "create" } }"#);
+    let v = instance(snap("t", 1, vec![])).await;
+    let text = screen(&draw_tree(&form, &v, &FormUi::default(), 56, 8).0);
+    assert!(text.contains("‹ normal ›"), "{text}");
+    assert!(text.contains("auto: the agent picks)"), "{text}");
+    assert!(text.contains("main"), "{text}");
+    assert!(text.contains("tab: fill in the form"), "{text}");
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {
