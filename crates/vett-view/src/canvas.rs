@@ -28,9 +28,35 @@ pub enum CanvasColor {
     Accent,
 }
 
+/// Styled text in a [`CanvasOp::Cells`] row. Colors are ratatui's names (`red`, `#rrggbb`,
+/// an index), so what a package drew into a buffer arrives as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools, reason = "independent text attributes")]
+pub struct CellRun {
+    pub text: String,
+    #[serde(default)]
+    pub fg: Option<String>,
+    #[serde(default)]
+    pub bg: Option<String>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underlined: bool,
+    #[serde(default)]
+    pub reversed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CanvasOp {
+    /// Runs of styled text, one after another from the cell `x`, `y`. On the desktop these
+    /// are cells of a fixed-width grid, not points.
+    Cells { x: f32, y: f32, runs: Vec<CellRun> },
     /// `text` starting at `x`, `y` (its top left).
     Text {
         x: f32,
@@ -76,6 +102,7 @@ pub enum CanvasOp {
 impl CanvasOp {
     fn check(&self) -> Result<(), String> {
         let numbers: &[f32] = match self {
+            CanvasOp::Cells { x, y, .. } => &[*x, *y],
             CanvasOp::Text { x, y, size, .. } => &[*x, *y, size.unwrap_or(1.0)],
             CanvasOp::Rect { x, y, w, h, .. } => &[*x, *y, *w, *h],
             CanvasOp::Line { x1, y1, x2, y2, .. } => &[*x1, *y1, *x2, *y2],
@@ -87,16 +114,27 @@ impl CanvasOp {
         {
             return Err(format!("a number beyond ±{MAX_CANVAS_COORD}"));
         }
-        if let CanvasOp::Text { text, .. } = self {
-            if text.chars().count() > MAX_CANVAS_TEXT {
-                return Err(format!("text longer than {MAX_CANVAS_TEXT} characters"));
-            }
-            if text.chars().any(char::is_control) {
-                return Err("text with control characters".into());
-            }
+        match self {
+            CanvasOp::Text { text, .. } => check_text(std::iter::once(text.as_str())),
+            CanvasOp::Cells { runs, .. } => check_text(runs.iter().map(|r| r.text.as_str())),
+            _ => Ok(()),
         }
-        Ok(())
     }
+}
+
+/// The text of one operation, all its runs together.
+fn check_text<'a>(parts: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut total = 0;
+    for text in parts {
+        total += text.chars().count();
+        if total > MAX_CANVAS_TEXT {
+            return Err(format!("text longer than {MAX_CANVAS_TEXT} characters"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("text with control characters".into());
+        }
+    }
+    Ok(())
 }
 
 /// Deserializes and checks a canvas's `ops`.
@@ -150,6 +188,7 @@ mod tests {
             json!({ "ops": [{ "op": "circle", "x": 0, "y": 0, "r": 1e9 }] }),
             json!({ "ops": [{ "op": "text", "x": 0, "y": 0, "text": "\u{1b}[2J" }] }),
             json!({ "ops": [{ "op": "nope" }] }),
+            json!({ "ops": [{ "op": "cells", "x": 0, "y": 0, "runs": [{ "text": "\u{1b}" }] }] }),
         ] {
             assert!(serde_json::from_value::<C>(bad).is_err());
         }

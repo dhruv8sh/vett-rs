@@ -6101,6 +6101,7 @@ dependencies = [
 name = "vett-sdk"
 version = "0.4.1"
 dependencies = [
+ "ratatui",
  "serde",
  "serde_json",
 ]

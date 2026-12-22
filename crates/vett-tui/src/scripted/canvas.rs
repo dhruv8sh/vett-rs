@@ -3,8 +3,8 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
-use vett_view::{CanvasColor, CanvasOp};
+use ratatui::style::{Color, Modifier, Style};
+use vett_view::{CanvasColor, CanvasOp, CellRun};
 
 use super::widget::Tone;
 use crate::theme::tone_style;
@@ -21,6 +21,40 @@ fn style(color: Option<CanvasColor>) -> Style {
             _ => Tone::Muted,
         })),
     }
+}
+
+/// A package's color. The basic named ones follow the theme's roles, so a drawing made
+/// with `Color::Red` looks like the rest of vett.
+fn cell_color(name: &str) -> Option<Color> {
+    let color: Color = name.parse().ok()?;
+    let tone = match color {
+        Color::Red => Tone::Danger,
+        Color::Green => Tone::Success,
+        Color::Yellow => Tone::Warning,
+        Color::Blue => Tone::Info,
+        Color::Cyan => Tone::Accent,
+        Color::DarkGray => Tone::Muted,
+        _ => return Some(color),
+    };
+    Some(tone_style(Some(tone)).fg.unwrap_or(color))
+}
+
+fn run_style(run: &CellRun) -> Style {
+    let mut style = Style::new();
+    style.fg = run.fg.as_deref().and_then(cell_color);
+    style.bg = run.bg.as_deref().and_then(cell_color);
+    for (on, modifier) in [
+        (run.bold, Modifier::BOLD),
+        (run.dim, Modifier::DIM),
+        (run.italic, Modifier::ITALIC),
+        (run.underlined, Modifier::UNDERLINED),
+        (run.reversed, Modifier::REVERSED),
+    ] {
+        if on {
+            style = style.add_modifier(modifier);
+        }
+    }
+    style
 }
 
 /// A coordinate in whole cells (they are checked to be within ±100 000).
@@ -146,6 +180,23 @@ pub fn draw(ops: &[CanvasOp], area: Rect, buf: &mut Buffer) {
     let mut cells = Cells { area, buf };
     for op in ops {
         match op {
+            CanvasOp::Cells { x, y, runs } => {
+                // A buffer's rows start inside the canvas; anything else is dropped.
+                let (Ok(x), Ok(y)) = (u16::try_from(cell(*x)), u16::try_from(cell(*y))) else {
+                    continue;
+                };
+                if x >= area.width || y >= area.height {
+                    continue;
+                }
+                let mut at = area.x + x;
+                for run in runs {
+                    let room = usize::from(area.right().saturating_sub(at));
+                    (at, _) =
+                        cells
+                            .buf
+                            .set_stringn(at, area.y + y, &run.text, room, run_style(run));
+                }
+            }
             CanvasOp::Text {
                 x,
                 y,

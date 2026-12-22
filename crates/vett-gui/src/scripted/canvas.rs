@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontId, PointerButton, Sense, Stroke, StrokeKind,
     Ui, pos2, vec2,
 };
-use vett_view::{CanvasColor, CanvasOp, Input};
+use vett_view::{CanvasColor, CanvasOp, CellRun, Input};
 
 use super::shell::Command;
 use crate::theme;
@@ -24,9 +24,57 @@ fn color(c: Option<CanvasColor>) -> Color32 {
     }
 }
 
+/// The size of one cell of a [`CanvasOp::Cells`] grid, in points.
+const CELL: (f32, f32) = (8.0, 16.0);
+
+/// A package's cell color as the theme's, where ratatui's name stands for a role.
+fn cell_color(name: &str) -> Option<Color32> {
+    let lower = name.to_ascii_lowercase().replace([' ', '_', '-'], "");
+    Some(match lower.as_str() {
+        "red" | "lightred" => theme::red(),
+        "green" | "lightgreen" => theme::green(),
+        "yellow" | "lightyellow" => theme::yellow(),
+        "blue" | "lightblue" => theme::blue(),
+        "cyan" | "lightcyan" | "magenta" | "lightmagenta" => theme::accent(),
+        "darkgray" | "gray" => theme::text3(),
+        "white" => theme::text(),
+        // Black, reset and palette indexes have no desktop meaning.
+        _ => Color32::from_hex(name).ok()?,
+    })
+}
+
+fn cells(painter: &egui::Painter, at: egui::Pos2, runs: &[CellRun]) {
+    let mut column = 0.0;
+    for run in runs {
+        let mut fg = run
+            .fg
+            .as_deref()
+            .and_then(cell_color)
+            .unwrap_or_else(theme::text);
+        let mut bg = run.bg.as_deref().and_then(cell_color);
+        if run.reversed {
+            (fg, bg) = (bg.unwrap_or_else(theme::bg0), Some(fg));
+        }
+        if run.dim {
+            fg = fg.gamma_multiply(0.6);
+        }
+        for c in run.text.chars() {
+            let cell = egui::Rect::from_min_size(at + vec2(column * CELL.0, 0.0), CELL.into());
+            if let Some(bg) = bg {
+                painter.rect_filled(cell, CornerRadius::ZERO, bg);
+            }
+            if c != ' ' {
+                painter.text(cell.min, Align2::LEFT_TOP, c, FontId::monospace(13.0), fg);
+            }
+            column += 1.0;
+        }
+    }
+}
+
 fn shape(painter: &egui::Painter, origin: egui::Pos2, op: &CanvasOp) {
     let at = |x: f32, y: f32| origin + vec2(x, y);
     match op {
+        CanvasOp::Cells { x, y, runs } => cells(painter, at(x * CELL.0, y * CELL.1), runs),
         CanvasOp::Text {
             x,
             y,

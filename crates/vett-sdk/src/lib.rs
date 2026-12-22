@@ -7,5 +7,10 @@
 
 pub mod protocol;
 mod runtime;
+#[cfg(feature = "ratatui")]
+pub mod tui;
+
+#[cfg(feature = "ratatui")]
+pub use ratatui;
 
 pub use runtime::{Host, Package, run, serve};

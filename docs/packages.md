@@ -312,6 +312,15 @@ the widget. The listed keys, clicks and scrolling arrive as `input`. A canvas ho
 2048 operations, texts of 1024 characters without control characters, 64 keys and numbers
 within ±100 000; more is a render error.
 
+### Drawing with ratatui
+
+With the `ratatui` feature of `vett-sdk`, `render` can return `vett_sdk::tui::draw(&view,
+keys, |area, buf| ...)` and draw the whole tab with any ratatui widget, using the re-exported
+`vett_sdk::ratatui`. The package never touches the terminal: the finished cells travel to the
+frontend as canvas `cells` operations. The desktop app shows them on a fixed-width grid. The
+tab's cursor and rows still come from vett (`view.model`); clicks and scrolling arrive as
+`input`.
+
 ## The daemon API for frontends
 
 All on the daemon's Unix socket. The types are in `vett-api` (`packages.rs`), the client

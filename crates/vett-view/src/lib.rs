@@ -38,8 +38,8 @@ mod ui;
 mod view;
 
 pub use canvas::{
-    CanvasColor, CanvasOp, MAX_CANVAS_COORD, MAX_CANVAS_KEYS, MAX_CANVAS_OPS, MAX_CANVAS_TEXT,
-    canvas_keys, canvas_ops,
+    CanvasColor, CanvasOp, CellRun, MAX_CANVAS_COORD, MAX_CANVAS_KEYS, MAX_CANVAS_OPS,
+    MAX_CANVAS_TEXT, canvas_keys, canvas_ops,
 };
 pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
