@@ -925,6 +925,12 @@ impl ScriptedApp {
             self.mode = Mode::Help;
         } else if is(&global.diagnostics) {
             self.show_diagnostics = !self.show_diagnostics;
+        } else if is(&global.refresh)
+            && self.connected
+            && let Some(tab) = self.active.clone()
+        {
+            self.say(NoticeKind::Info, "refreshing");
+            return vec![Out::Send(ClientMsg::Refresh { tab })];
         }
         Vec::new()
     }
@@ -1744,6 +1750,7 @@ impl ScriptedApp {
             ),
             (first(&g.focus_projects), "focus projects"),
             (first(&g.diagnostics), "package diagnostics"),
+            (first(&g.refresh), "reload the tab"),
             (first(&g.help), "this help"),
             (g.quit.join(", "), "quit"),
         ];

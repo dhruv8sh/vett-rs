@@ -15,6 +15,7 @@ pub struct GlobalKeys {
     pub prev_tab: Vec<String>,
     pub focus_projects: Vec<String>,
     pub diagnostics: Vec<String>,
+    pub refresh: Vec<String>,
     pub help: Vec<String>,
     pub quit: Vec<String>,
 }
@@ -30,6 +31,7 @@ impl Default for GlobalKeys {
             prev_tab: keys(&["shift+tab", "["]),
             focus_projects: keys(&["P", "F"]),
             diagnostics: keys(&["D"]),
+            refresh: keys(&["r", "f5"]),
             help: keys(&["?"]),
             quit: keys(&["q", "ctrl+c"]),
         }
@@ -142,6 +144,7 @@ impl UiConfig {
                 "prev_tab" => &mut global.prev_tab,
                 "focus_projects" => &mut global.focus_projects,
                 "diagnostics" => &mut global.diagnostics,
+                "refresh" => &mut global.refresh,
                 "help" => &mut global.help,
                 "quit" => &mut global.quit,
                 other => {

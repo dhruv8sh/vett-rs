@@ -778,6 +778,12 @@ impl Shell {
             self.effects.push(UiEffect::ToggleDiagnostics);
             return;
         }
+        if is(&global.refresh) {
+            if let Some(tab) = self.active.clone() {
+                self.outbox.push(ClientMsg::Refresh { tab });
+            }
+            return;
+        }
         let (next, prev) = (is(&global.next_tab), is(&global.prev_tab));
         let tabs = self.bar();
         if tabs.is_empty() || !(next || prev) {

@@ -2634,3 +2634,16 @@ async fn a_confirmation_is_answered_by_its_buttons_only() {
     let out = click(&mut h.app, "y run").await;
     assert!(matches!(sent(&out)[..], [ClientMsg::Confirm(_)]), "{out:?}");
 }
+
+#[tokio::test]
+async fn r_and_f5_reload_the_tab() {
+    let mut h = connected().await;
+    for k in [key('r'), KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)] {
+        assert_eq!(
+            h.app.key(k).await,
+            [Out::Send(ClientMsg::Refresh {
+                tab: "items".into()
+            })]
+        );
+    }
+}

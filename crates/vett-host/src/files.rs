@@ -403,6 +403,7 @@ pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
     ("prev_tab", &["shift+tab", "["]),
     ("focus_projects", &["P", "F"]),
     ("diagnostics", &["D"]),
+    ("refresh", &["r", "f5"]),
     ("help", &["?"]),
     ("quit", &["q", "ctrl+c"]),
 ];

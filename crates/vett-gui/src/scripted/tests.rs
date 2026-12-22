@@ -1544,3 +1544,16 @@ async fn the_body_is_loading_until_the_catalogue_says_there_are_no_tabs() {
     .await;
     assert_eq!(s.frame().await.body, Body::None);
 }
+
+#[tokio::test]
+async fn r_reloads_the_tab() {
+    let mut s = shell().await;
+    s.take_outbox();
+    s.command(Command::Key("r".into())).await;
+    assert_eq!(
+        s.take_outbox(),
+        [ClientMsg::Refresh {
+            tab: "items".into()
+        }]
+    );
+}
