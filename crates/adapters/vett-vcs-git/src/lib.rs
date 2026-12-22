@@ -1129,13 +1129,19 @@ impl Vcs for GitVcs {
         }
         // The checkout is untrusted: symlinks become plain files holding their target, so
         // nothing written or read through the tree can reach outside it. LFS objects are not
-        // needed for a review, and smudging would read the PR's `.lfsconfig`.
+        // needed for a review, and smudging would read the PR's `.lfsconfig`. No hook runs:
+        // a relative `core.hooksPath` resolves inside the new tree, to hooks the PR wrote,
+        // and a relative `core.fsmonitor` likewise.
         let out = self
             .git_env(
                 root,
                 &[
                     "-c",
                     "core.symlinks=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
                     "worktree",
                     "add",
                     "-q",

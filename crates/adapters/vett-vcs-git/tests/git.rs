@@ -1367,3 +1367,30 @@ async fn a_fetched_branch_starts_a_worktree_that_pushes_back_to_it() {
         assert_eq!(err.kind, PortErrorKind::Invalid, "{bad:?}");
     }
 }
+
+#[tokio::test]
+async fn detached_worktree_runs_no_hooks_of_the_checked_out_revision() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, root) = repo();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let marker = base.join("hook-ran");
+    // A relative `core.hooksPath` (husky and the like) is resolved inside the new worktree,
+    // so the hooks that run are the ones tracked by the revision being checked out.
+    std::fs::create_dir(root.join(".githooks")).unwrap();
+    let hook = root.join(".githooks/post-checkout");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "hooks"]);
+    let head = git_out(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&root, &["config", "core.hooksPath", ".githooks"]);
+
+    let wt = base.join("wt");
+    GitVcs::new("git")
+        .add_detached_worktree(&root, &wt, &head)
+        .await
+        .unwrap();
+    assert!(wt.join(".githooks/post-checkout").exists());
+    assert!(!marker.exists(), "a tracked hook of the checkout ran");
+}
