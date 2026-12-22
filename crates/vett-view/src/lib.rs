@@ -40,6 +40,6 @@ pub use form::{FieldKind as FormFieldKind, FormError, FormField};
 pub use format::format_age;
 pub use host::{View, ViewFuture, ViewHost, ViewInput, ViewSource};
 pub use keymap::{Builtin, KeyMap};
-pub use model::{ViewModel, Window};
+pub use model::{ViewModel, Window, row_json};
 pub use tabkeys::tab_chord;
 pub use view::{DEFAULT_PAGE, DefaultView, KeyHelp, KeyText, Move, PROJECT_FIELD, Scope, TabView};
