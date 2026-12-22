@@ -609,7 +609,7 @@ impl BuildService {
                 .filter(|j| !running.contains_key(&j.id))
                 .collect();
             if leftover.is_empty() {
-                return Ok(recovered);
+                break;
             }
             for mut job in leftover {
                 if job.state == BuildState::Running {
@@ -627,6 +627,21 @@ impl BuildService {
                 recovered.cancelled.push(job.id);
             }
         }
+        // A build recorded as ended may still run on its host, when the kill never got
+        // there: its runner kept the record. Without one, `reap` does nothing.
+        for job in self
+            .store
+            .list_builds(&[BuildState::Cancelled, BuildState::Failed], RESOLVE_WINDOW)
+            .await?
+        {
+            if let BuildTarget::Remote { host } = job.ran_on()
+                && let Some(remote) = self.remotes.get(&host)
+                && !recovered.cancelled.contains(&job.id)
+            {
+                recovered.stopped += remote.runner.reap(&job.log).await.unwrap_or(0);
+            }
+        }
+        Ok(recovered)
     }
 
     /// Closes the queue: later `submit`s are refused as unavailable and `pump` starts nothing.

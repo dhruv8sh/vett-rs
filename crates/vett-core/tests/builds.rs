@@ -1205,3 +1205,22 @@ async fn a_build_cancelled_or_shut_down_while_staging_is_stopped_once_started() 
         assert_eq!(r.h.builds.running_count().await, 0);
     }
 }
+
+#[tokio::test]
+async fn recover_retries_a_kill_that_never_reached_its_host() {
+    let r = remote_harness(1, &[("big", 1, false)]);
+    let job =
+        r.h.builds
+            .submit(remote("make r", "big", BuildPriority::Interactive))
+            .await
+            .unwrap();
+    let mut started = pump(&r.h).await;
+    r.h.builds
+        .cancel_running("daemon stopped".into())
+        .await
+        .unwrap();
+    started.remove(0).await.unwrap();
+
+    r.h.builds.recover().await.unwrap();
+    assert_eq!(r.host("big").inner.reaped(), vec![job.log]);
+}

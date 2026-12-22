@@ -295,7 +295,9 @@ impl SshRemoteRunner {
     /// (best effort); the staged source stays for `fetch`.
     ///
     /// While it runs, two records next to `log` let a daemon that replaces a dead one stop it
-    /// (`reap`): the remote pid file's path, and the local ssh's process group.
+    /// (`reap`): the remote pid file's path, and the local ssh's process group. The first is
+    /// forgotten only once the build ended or the host took the kill: a daemon that exits
+    /// while it runs, or cannot reach the host, leaves it for the next one.
     fn watch(
         &self,
         mut child: tokio::process::Child,
@@ -306,10 +308,8 @@ impl SshRemoteRunner {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
-        let records = (
-            RemoteRecord::new(log, pid_file),
-            vett_proc::group::Record::of(log, local_group),
-        );
+        let remote_record = RemoteRecord::new(log, pid_file);
+        let local_record = vett_proc::group::Record::of(log, local_group);
         // No `--`: dash's `kill` (Debian's and Ubuntu's `sh`) reads every argument after the
         // signal as a pid, so `--` is an "Illegal number" and nothing is signalled. A leading
         // `-` after the signal is a process group in every shell.
@@ -327,6 +327,8 @@ impl SshRemoteRunner {
         let cancelled = Arc::new(Notify::new());
         let trigger = cancelled.clone();
         let done = async move {
+            // Whether nothing can be left running on the host.
+            let mut stopped = true;
             let outcome = tokio::select! {
                 status = child.wait() => match status {
                     Ok(s) => match (s.code(), s.signal()) {
@@ -337,9 +339,9 @@ impl SshRemoteRunner {
                     Err(e) => BuildOutcome::Error(e.to_string()),
                 },
                 () = cancelled.notified() => {
-                    let _ = term.output().await;
+                    stopped = term.output().await.is_ok_and(|o| o.success());
                     if tokio::time::timeout(grace, child.wait()).await.is_err() {
-                        let _ = hard.output().await;
+                        stopped |= hard.output().await.is_ok_and(|o| o.success());
                         if tokio::time::timeout(grace, child.wait()).await.is_err() {
                             signal_group(local_group, Signal::KILL);
                             let _ = child.wait().await;
@@ -348,12 +350,20 @@ impl SshRemoteRunner {
                     BuildOutcome::Cancelled
                 }
             };
-            match cleanup.output().await {
-                Ok(o) if o.success() => {}
-                Ok(o) => tracing::warn!(remote = %name, "cleanup failed: {}", o.stderr.trim()),
-                Err(e) => tracing::warn!(remote = %name, "cleanup failed: {e}"),
+            if stopped {
+                match cleanup.output().await {
+                    Ok(o) if o.success() => {}
+                    Ok(o) => tracing::warn!(remote = %name, "cleanup failed: {}", o.stderr.trim()),
+                    Err(e) => tracing::warn!(remote = %name, "cleanup failed: {e}"),
+                }
+                if let Some(record) = remote_record {
+                    record.forget();
+                }
+            } else {
+                // The pid file stays too: `reap` needs it.
+                tracing::warn!(remote = %name, "could not stop the build: it may still run");
             }
-            drop(records);
+            drop(local_record);
             outcome
         }
         .boxed();
@@ -391,7 +401,8 @@ fn remote_record_path(log: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Names a running build's remote pid file; dropping it (the build ended) forgets it.
+/// Names a running build's remote pid file until it is known to have ended. Dropping it
+/// keeps it: a daemon that stops waiting for a build has not stopped it.
 struct RemoteRecord(PathBuf);
 
 impl RemoteRecord {
@@ -404,10 +415,8 @@ impl RemoteRecord {
         std::fs::write(&path, pid_file).ok()?;
         Some(Self(path))
     }
-}
 
-impl Drop for RemoteRecord {
-    fn drop(&mut self) {
+    fn forget(self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -415,7 +424,8 @@ impl Drop for RemoteRecord {
 #[async_trait]
 impl RemoteBuildRunner for SshRemoteRunner {
     /// Stops the remote group a dead daemon's build left running, as a cancel does: TERM,
-    /// then KILL once the grace period passes, then removes the pid file. Forgets the record.
+    /// then KILL once the grace period passes, then removes the pid file. Forgets the record,
+    /// unless the host could not be reached: the next daemon then tries again.
     async fn reap(&self, log: &Path) -> Result<usize, PortError> {
         let record = remote_record_path(log);
         let pid_file = match std::fs::read_to_string(&record) {
@@ -448,8 +458,6 @@ impl RemoteBuildRunner for SshRemoteRunner {
             .output()
             .await?;
         if !out.success() {
-            // The row is cancelled either way: nothing will ask again.
-            let _ = std::fs::remove_file(&record);
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 failure(
