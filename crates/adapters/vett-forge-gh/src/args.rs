@@ -7,7 +7,7 @@ use vett_core::forge::{
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
-pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
+pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,isCrossRepository,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
 pub const ISSUE_FIELDS: &str =
     "number,title,author,assignees,state,labels,milestone,url,updatedAt,parent,blockedBy";
 

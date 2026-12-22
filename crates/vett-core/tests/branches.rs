@@ -131,6 +131,9 @@ async fn deletes_safe_branches_with_their_reason() {
         .add_pr(branch_pr(10, ItemState::Merged, "vett/merged"));
     h.forge
         .add_pr(branch_pr(11, ItemState::Closed, "vett/closed"));
+    // Their pull requests have every commit of them, so deleting loses nothing.
+    h.forge.set_pr_head("acme/widget", 10, "head");
+    h.forge.set_pr_head("acme/widget", 11, "head");
 
     let r = h.prune(BranchPruneOpts::default()).await;
     assert!(r.skipped.is_empty() && r.failed.is_empty(), "{r:?}");
@@ -333,6 +336,7 @@ async fn linked_tasks_move_to_done_or_abandoned() {
     h.vcs.set_branch_stats(ROOT, &finished.branch, 0, 0);
     h.forge
         .add_pr(branch_pr(20, ItemState::Merged, &merged.branch));
+    h.forge.set_pr_head("acme/widget", 20, "head");
 
     let r = h.prune(BranchPruneOpts::default()).await;
     assert_eq!(r.deleted.len(), 3, "{r:?}");
@@ -361,4 +365,76 @@ async fn linked_tasks_move_to_done_or_abandoned() {
             .pr_number,
         Some(20)
     );
+}
+
+#[tokio::test]
+async fn commits_the_finished_pull_request_never_got_are_kept() {
+    for state in [ItemState::Merged, ItemState::Closed] {
+        let h = harness().await;
+        h.vcs.set_branch_stats(ROOT, "vett/more", 1, 3);
+        h.vcs.set_branch_head(ROOT, "vett/more", "local-work");
+        h.vcs.set_branch_stats(ROOT, "vett/same", 2, 2);
+        h.vcs.set_branch_head(ROOT, "vett/same", "pr-head");
+        h.forge.add_pr(branch_pr(30, state, "vett/more"));
+        h.forge.set_pr_head("acme/widget", 30, "older-pr-head");
+        h.forge.add_pr(branch_pr(31, state, "vett/same"));
+        h.forge.set_pr_head("acme/widget", 31, "pr-head");
+
+        let r = h.prune(BranchPruneOpts::default()).await;
+        assert_eq!(deleted(&r).len(), 1, "{r:?}");
+        assert_eq!(deleted(&r)[0].0, "vett/same");
+        let word = if state == ItemState::Merged {
+            "merged"
+        } else {
+            "closed"
+        };
+        let why = format!("1 unpushed commit(s) (PR #30 {word})");
+        assert_eq!(skipped(&r), vec![("vett/more", why.as_str(), true)]);
+        assert!(h.has("vett/more"));
+    }
+}
+
+#[tokio::test]
+async fn a_forks_pull_request_says_nothing_about_a_branch_of_the_same_name() {
+    let h = harness().await;
+    h.vcs.set_branch_stats(ROOT, "vett/patch", 2, 2);
+    let mut fork = branch_pr(40, ItemState::Merged, "vett/patch");
+    fork.cross_repository = true;
+    h.forge.add_pr(fork);
+
+    let r = h.prune(BranchPruneOpts::default()).await;
+    assert_eq!(
+        skipped(&r),
+        vec![("vett/patch", "2 unpushed commit(s), no pull request", true)]
+    );
+    assert!(h.has("vett/patch"));
+}
+
+#[tokio::test]
+async fn force_keeps_a_worktree_with_local_changes() {
+    let h = harness().await;
+    let path = "/data/worktrees/widget/idle";
+    h.vcs.set_branch_stats(ROOT, "vett/idle", 0, 0);
+    h.vcs.set_worktrees(
+        ROOT,
+        vec![
+            worktree(ROOT, Some("main")),
+            worktree(path, Some("vett/idle")),
+        ],
+    );
+    h.vcs.set_dirty(path);
+    for dry_run in [true, false] {
+        let r = h
+            .prune(BranchPruneOpts {
+                force: true,
+                dry_run,
+                ..Default::default()
+            })
+            .await;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        let why = format!("local changes in {path}");
+        assert_eq!(skipped(&r), vec![("vett/idle", why.as_str(), false)]);
+    }
+    assert!(h.has("vett/idle"));
+    assert_eq!(h.vcs.worktree_paths(ROOT).len(), 2);
 }

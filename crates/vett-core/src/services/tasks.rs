@@ -764,7 +764,13 @@ impl TaskService {
                 .map(|p| CachedPr {
                     project: project.id,
                     number: p.number,
-                    head_ref: p.head_ref.clone(),
+                    // A fork's branch is none of ours: cached without a name, so only
+                    // its number finds it.
+                    head_ref: if p.cross_repository {
+                        String::new()
+                    } else {
+                        p.head_ref.clone()
+                    },
                     state: p.state,
                     updated_at: p.updated_at,
                 })
@@ -993,7 +999,8 @@ fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
     {
         return Some(pr);
     }
-    prs.iter().find(|p| p.head_ref == task.branch)
+    prs.iter()
+        .find(|p| !p.cross_repository && p.head_ref == task.branch)
 }
 
 fn expand_tilde(raw: &str) -> CoreResult<PathBuf> {

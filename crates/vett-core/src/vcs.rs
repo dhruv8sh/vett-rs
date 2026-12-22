@@ -17,6 +17,8 @@ pub struct RepoInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBranch {
     pub name: String,
+    /// The commit at its tip.
+    pub head: String,
     /// Commits on it that no remote-tracking branch has (as last fetched).
     pub unpushed: u64,
     /// Commits on it that the default branch does not have.

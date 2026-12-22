@@ -1726,6 +1726,7 @@ pub struct FakeVcs {
     unpushed: Mutex<HashMap<PathBuf, u64>>,
     past: Mutex<HashMap<(PathBuf, String), u64>>,
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
+    branch_heads: Mutex<HashMap<(PathBuf, String), String>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     worktree_bases: Mutex<Vec<String>>,
@@ -1891,6 +1892,13 @@ impl FakeVcs {
     }
     /// Adds local branch `branch` with `unpushed` commits no remote has and `ahead` commits
     /// beyond the default branch (both 0 for a branch added with `add_branch`).
+    /// The commit at the tip of `branch` (`head` when not set).
+    pub fn set_branch_head(&self, root: &str, branch: &str, head: &str) {
+        self.branch_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), head.to_string());
+    }
     pub fn set_branch_stats(&self, root: &str, branch: &str, unpushed: u64, ahead: u64) {
         self.add_branch(root, branch);
         self.branch_stats
@@ -2133,8 +2141,16 @@ impl Vcs for FakeVcs {
                     .get(&(root.to_path_buf(), name.clone()))
                     .copied()
                     .unwrap_or((0, 0));
+                let head = self
+                    .branch_heads
+                    .lock()
+                    .unwrap()
+                    .get(&(root.to_path_buf(), name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| "head".to_string());
                 LocalBranch {
                     name,
+                    head,
                     unpushed,
                     ahead,
                 }

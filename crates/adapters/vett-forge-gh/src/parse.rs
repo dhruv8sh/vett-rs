@@ -206,6 +206,8 @@ struct GhPr {
     url: String,
     head_ref_name: String,
     #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
     base_ref_name: String,
     #[serde(default)]
     milestone: Option<GhMilestoneRef>,
@@ -331,6 +333,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             is_draft: p.is_draft,
             url: p.url,
             head_ref: p.head_ref_name,
+            cross_repository: p.is_cross_repository,
             base_ref: p.base_ref_name,
             milestone: milestone_title(p.milestone),
             labels: label_names(p.labels),
@@ -2299,6 +2302,14 @@ pub fn parse_rate_limit(
 struct RestRef {
     #[serde(rename = "ref")]
     name: String,
+    /// The repository the branch is in; `null` once a fork is deleted.
+    #[serde(default)]
+    repo: Option<RestRepo>,
+}
+
+#[derive(Deserialize)]
+struct RestRepo {
+    full_name: String,
 }
 
 #[derive(Deserialize)]
@@ -2347,6 +2358,10 @@ pub fn parse_rest_pulls(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>,
                 state,
                 is_draft: p.draft,
                 url: p.html_url,
+                cross_repository: p
+                    .head
+                    .repo
+                    .is_none_or(|r| !r.full_name.eq_ignore_ascii_case(&repo.to_string())),
                 head_ref: p.head.name,
                 base_ref: p.base.name,
                 milestone: milestone_title(p.milestone),

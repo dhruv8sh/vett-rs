@@ -656,7 +656,11 @@ impl Vcs for GitVcs {
         let out = self
             .git(
                 root,
-                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname:short)",
+                    "refs/heads/",
+                ],
             )
             .await?;
         if !out.success() {
@@ -676,12 +680,13 @@ impl Vcs for GitVcs {
             format!("refs/heads/{default}")
         };
         let mut branches = Vec::new();
-        for name in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for (head, name) in out.stdout.lines().filter_map(|l| l.trim().split_once(' ')) {
             let tip = format!("refs/heads/{name}");
             let unpushed = self.count(root, &[&tip, "--not", "--remotes"]).await?;
             let ahead = self.count(root, &[&tip, "--not", &base]).await?;
             branches.push(LocalBranch {
                 name: name.to_string(),
+                head: head.to_string(),
                 unpushed,
                 ahead,
             });
