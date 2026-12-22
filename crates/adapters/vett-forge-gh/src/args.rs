@@ -610,7 +610,9 @@ pub fn item_labels_args(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<Str
     ]
 }
 
-/// The open pull request whose head is `head`.
+/// The open pull requests whose head branch is named `head`. `gh` matches the name alone,
+/// forks included, so the parser drops the cross-repository ones; the limit leaves room for
+/// forks using the same name.
 pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
     vec![
         "pr".into(),
@@ -621,9 +623,9 @@ pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
         "--state".into(),
         "open".into(),
         "--json".into(),
-        "number,url".into(),
+        "number,url,isCrossRepository".into(),
         "--limit".into(),
-        "1".into(),
+        "100".into(),
     ]
 }
 

@@ -1445,15 +1445,21 @@ fn first_line(text: &str) -> String {
 struct GhCreatedRef {
     number: u64,
     url: String,
+    #[serde(default, rename = "isCrossRepository")]
+    cross_repository: bool,
 }
 
-/// Output of [`crate::args::pr_for_head_args`]: the open pull request, if any.
+/// Output of [`crate::args::pr_for_head_args`]: the open pull request whose head is that
+/// branch of this repository, if any. A fork's branch of the same name is not it.
 pub fn parse_pr_for_head(json: &str) -> Result<Option<Created>, PortError> {
     let found: Vec<GhCreatedRef> = decode(json)?;
-    Ok(found.into_iter().next().map(|p| Created {
-        number: p.number,
-        url: p.url,
-    }))
+    Ok(found
+        .into_iter()
+        .find(|p| !p.cross_repository)
+        .map(|p| Created {
+            number: p.number,
+            url: p.url,
+        }))
 }
 
 /// The last `https://github.com/.../pull/N` (or `/issues/N`) URL `gh pr|issue create`
