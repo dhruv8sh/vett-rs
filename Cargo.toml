@@ -29,6 +29,16 @@ members = [
   "crates/vett-tui",
   "crates/vett-view",
   "crates/vett-gui",
+  "packages/builds",
+  "packages/dashboard",
+  "packages/milestones",
+  "packages/prs",
+  "packages/reviews",
+  "packages/settings",
+  "packages/tasks",
+  "packages/testkit",
+  "packages/ui",
+  "packages/worktrees",
 ]
 # vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
 default-members = [
@@ -58,6 +68,15 @@ default-members = [
   "crates/vett-testkit",
   "crates/vett-tui",
   "crates/vett-view",
+  "packages/builds",
+  "packages/dashboard",
+  "packages/milestones",
+  "packages/prs",
+  "packages/reviews",
+  "packages/settings",
+  "packages/tasks",
+  "packages/ui",
+  "packages/worktrees",
 ]
 
 [workspace.package]
@@ -81,6 +100,10 @@ vett-engine = { version = "0.4.1", path = "crates/vett-engine" }
 vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
 vett-lua = { version = "0.4.1", path = "crates/vett-lua" }
+vett-gui = { version = "0.4.1", path = "crates/vett-gui" }
+vett-pkg-testkit = { path = "packages/testkit" }
+vett-pkg-ui = { version = "0.4.1", path = "packages/ui" }
+vett-sdk = { version = "0.4.1", path = "crates/vett-sdk" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
 vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }
@@ -143,6 +166,7 @@ which = "8.0.7"
 
 assert_cmd = "2"
 tempfile = "3"
+ron = "0.12"
 
 [workspace.lints.clippy]
 missing_errors_doc = "allow"
