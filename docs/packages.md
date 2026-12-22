@@ -78,17 +78,55 @@ kept as `config.ron.bak`.
 
 ### keymaps.ron
 
+One map, from where a key is pressed to the keys there:
+
+```ron
+{
+    "global": {
+        "j": "vett:list:down",
+        "ctrl-t": "tasks:page:new",
+        "q": "vett:shell:quit",
+    },
+    "reviews:row": {
+        "enter": "reviews:row:show_run",
+        // Another package's action, with parameters from the highlighted row.
+        "T": (action: "tasks:row:new_from_pr", params: {"title": "Follow up {row.pr}"}),
+        "x": "none",                      // unbinds `x` here
+    },
+}
+```
+
+A group is `global` or `package:context`; a value is a [reference](#actions) (bare, or
+`(action: …, params: {…})`), or `"none"`. `ctrl-t` and `ctrl+t` are the same key.
+
+Where several groups bind one key, the narrowest wins: `detail`, then `row` (while a row is
+highlighted), then `page`, then `global`. A package's key therefore overrides a shell key on
+its tab (the project list's `D` removes a project instead of showing diagnostics).
+
+The file is created with vett's own keys, and each package's groups are added the first time
+it runs, unless the file already mentions that package (its defaults apply all the same). vett never changes a line that is there. An action you do not mention keeps its
+default keys; an action you list in its group has only the keys you gave it there.
+
+References that cannot work (unknown package or action, an unknown, missing or mistyped
+parameter, an unknown placeholder, a key bound twice) are left out and reported: in the
+diagnostics of the TUI and desktop app, in `GET /v1/packages`, and by `vett doctor`.
+
+The desktop app applies the list keys (`vett:list:*`), `next_tab`, `prev_tab` and
+`diagnostics`, and every package binding. It has no `quit`, `help` or `focus_projects` key.
+
+### theme.ron
+
 ```ron
 (
-    builtins: {"down": ["j", "down"]},
-    global: {"quit": ["q", "ctrl+c"]},
-    packages: {"reviews": {"prs.approve": ["a"]}},
+    appearance: "system",        // or "light", "dark" (desktop)
+    colors: {"accent": "#5f87ff", "danger": "#ff5555"},
 )
 ```
 
-It is created with every default. A package's section is added the first time it runs. vett
-never changes a binding that is there; anything left out (such as a command a package gained
-later) has its default, and an empty list disables it.
+Colour roles, used by package views in both frontends: `accent`, `info`, `success`,
+`warning`, `danger`, `muted`. The desktop app also takes its own surfaces: `bg`, `surface`,
+`card`, `raised`, `line`, `text`, `text_dim`, `text_faint`, `link`. Without an override the
+TUI uses your terminal's palette.
 
 ### packages/<name>/package.ron
 
@@ -99,6 +137,7 @@ later) has its default, and an empty list disables it.
     binary: "vett-reviews",       // relative to this directory
     permissions: ["forge_read", "forge_write", "ui"],
     exports: ["open_review"],     // callable as reviews.open_review
+    actions: [(id: "row:approve"), (id: "page:refresh")],   // see Actions
     exec: ["git"],                // programs vett may run for it (needs "exec")
     plugins: [(name: "jira", command: ["bin/jira-plugin"], env: ["JIRA_TOKEN"])],
     timeout_secs: 120,            // optional
@@ -119,6 +158,63 @@ later) has its default, and an empty list disables it.
 
 `config.ron` beside it is passed to the package at start, as JSON.
 
+## Actions
+
+Everything a key can run has a name, `package:context:action`. The context says what the
+action applies to: `row` (the highlighted or selected rows) or `page` (the tab) by default,
+or a name the package chose (the reviews runs tab uses `run` and `runs`, the milestones
+items tab `item` and `items`). The package's commands and its tab's model actions are all
+actions.
+
+`package.ron` lists them, so they are known without running the program. vett compares the
+list with what the binary declares and reports any difference. Only listed actions are
+**exported**, that is, usable from another package's tab.
+
+```ron
+actions: [
+    (id: "row:inspect"),
+    (id: "row:new_from_pr", params: [
+        (name: "title", type: string, required: true),
+        (name: "project", type: string),
+    ], accepts: ["reviews:row", "prs:row"]),
+],
+```
+
+`params` are passed to the command as its arguments. A parameter has a `name`, a `type`
+(`string`, `number`, `integer`, `boolean`, `strings`), `required` and optionally `default`.
+`accepts` says which other places a row action understands: `"prs:row"`, `"*:row"`,
+`"prs:*"` or `"*"`.
+
+A binding's parameters are literals or text with placeholders:
+
+| Placeholder | Value |
+|---|---|
+| `{row.FIELD}` | that field of the highlighted row |
+| `{selection}`, `{selection.FIELD}` | the selected rows' ids, or that field of each |
+| `{tab}`, `{page}` | the tab the key was pressed on |
+| `{project}` | the highlighted row's project, else the one focused project |
+| `{query}` | the tab's query |
+
+`{{` and `}}` are literal braces. A string that is exactly one placeholder keeps the value's
+type. Substitution is one pass over data: nothing is evaluated, and what a row contains is
+never read for further placeholders. A placeholder with nothing to stand for is an error
+shown to the person, never an empty string. Types are checked when the file is loaded (for
+literals) and again when the key is pressed.
+
+### One package using another's action
+
+Running another package's action (bound by the person, or with `Call::Open`) switches to its
+tab and runs it there. From a key, its arguments also carry `from`, a typed `ActionContext` (the package,
+tab, context, highlighted row, selection, query and focused projects); the target must
+`accept` that context, or the person is told why not. The target runs under its own
+permissions, and its confirmations show the resolved parameters. Model actions (without a
+command) run only on their own tab.
+
+A package asking for this itself is held to more, so that it cannot gain permissions through
+the package it calls: it needs `ui`, the action must be exported, the parameters as declared,
+and the caller's permissions must include all of the target's. An exported function called
+with `Call::Call` runs with no more than what every caller on the way has.
+
 ## Commands
 
 ```text
@@ -131,6 +227,19 @@ vett package reload
 
 The daemon also notices changes to `vett.ron`, approvals, manifests, package configs and
 binaries by itself.
+
+## vett's own packages
+
+The tabs vett ships (`dashboard`, `prs`, `reviews`, `builds`, `tasks`, `milestones`,
+`worktrees`, `settings`) are packages like any other, built as `vett-pkg-<name>` beside
+`vett`. The daemon installs them into `packages/` when it starts, lists them in `vett.ron`
+and approves them, only while the binary and `package.ron` are exactly what it shipped.
+`vett update` carries them along.
+
+What you change stays yours: a package you removed or disabled is not brought back, a
+revoked approval stays revoked, a binary or manifest you replaced is left alone (and needs
+your approval), a package of yours with the same name is never overwritten, and `config.ron`
+is never written. Set `VETT_NO_FIRST_PARTY=1` to have none of this.
 
 ## Writing a package
 
@@ -158,20 +267,50 @@ Rules the daemon applies:
 - A tab a package declares is a tab model like any other: the TUI and desktop app get its
   rows, deltas, actions and confirmation over the tab-model socket. `source` is called as a
   dry run nobody watches; an action is dry-run first and runs live after any confirmation.
-  `invalidate` refreshes it. Tab rows are not scoped by project.
+  `invalidate` refreshes it. A package limited to `projects` shows only those projects' rows
+  (rows with a `project` or `repo`).
+- After an action a view started, the package gets `action_result` and may answer with
+  effects (open a wizard on a draft, notify, close). `summary` follows `source` and reaches
+  the view as `model.extras`.
 - Exported functions are commands: `vett run package.function`, or `POST /v1/scripts/run`.
 - Daemon events reach the packages that subscribe to them, except `project.registered` and
   `project.removed`, which reload the packages instead.
 
 ### Views
 
-`vett-view` draws tabs through a `ViewSource`. No frontend has a daemon-backed one yet, so
-package tabs use each surface's default view and `render`, `command` and `input` below have
-no caller. A `ViewSource` over this API needs three things `vett-view` does not give a view
-today: the drawing area (`ViewContext.size`), a place to ask the person to confirm a
-`needs_confirmation` outcome, and the keys from `GET /v1/packages`. The mapping is
-`View::keys` from the tab's commands, `View::render` to `render` (with `ViewInput::model` and
-`state`) and `View::key` to `command`, whose result is the effects object.
+The TUI and the desktop app draw a package's tab with its `render`, send keys as `command`
+and canvas input as `input`, all through the daemon. Drawing never waits for the package: the
+last tree (or `loading…`) is shown until the answer arrives, and a package that does not
+answer shows its error in the tab. The view context carries the rows, cursor, selection,
+query, focused projects, form values, extras and the drawing area's size.
+
+A form whose id equals `state.mode` is a wizard: it is cleared and closed once its action
+succeeds, and takes the keys when it appears.
+
+## The component library
+
+`vett-ui` (`crates/vett-ui`) is what vett's own packages are built from, and is public API for
+yours: widgets (tables, forms, lists, layout, badges, overlays), view state and wizards,
+effects (notify, open a tab or URL, copy), draft-then-confirm, tab specifications and
+declared actions, and the canvas. Widgets take colour **roles** (`Role::Danger`), never
+colours. See the crate's documentation.
+
+### Canvas
+
+For what no widget can show:
+
+```rust
+canvas(
+    vec![draw_rect(0.0, 0.0, 20.0, 4.0, Some(Role::Muted), false),
+         draw_text(2.0, 1.0, "load", Some(Role::Accent))],
+    &["+", "-"],
+)
+```
+
+Coordinates are cells in the terminal and points on the desktop, and drawing is clipped to
+the widget. The listed keys, clicks and scrolling arrive as `input`. A canvas holds at most
+2048 operations, texts of 1024 characters without control characters, 64 keys and numbers
+within ±100 000; more is a render error.
 
 ## The daemon API for frontends
 
@@ -181,11 +320,13 @@ so any number of frontends can share one process.
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/packages` | | `PackagesDto`: state, tabs, commands with effective keys |
+| `GET /v1/packages` | | `PackagesDto`: state, tabs, commands, the bindings in effect per tab, diagnostics |
 | `POST /v1/packages/reload` | | `PackagesDto` |
 | `POST /v1/packages/source` | `{tab}` | array of row objects |
 | `POST /v1/packages/render` | `ViewContext` | widget tree |
 | `POST /v1/packages/command` | `{command, args, view, confirmed}` | outcome |
+| `POST /v1/packages/act` | `{action, context, params, view, confirmed}` | outcome: a bound key was pressed |
+| `POST /v1/packages/action_result` | `{view, result, confirmed}` | outcome |
 | `POST /v1/packages/input` | `{view, input, confirmed}` | outcome |
 | `POST /v1/packages/action` | `{tab, action, rows, args, dry_run, confirmed}` | outcome |
 | `GET /v1/packages/events` | | SSE of `PackageNotice` |
@@ -193,7 +334,7 @@ so any number of frontends can share one process.
 
 An outcome is either `{"outcome":"done","result":...,"effects":[...]}`, where `result` is
 what the package answered, or `{"outcome":"needs_confirmation","effects":[...]}`: show the
-previews and, if the person agrees, send the same request with `confirmed: true`. The
+previews (and `params`, the resolved parameters of a bound action) and, if the person agrees, send the same request with `confirmed: true`. The
 request then runs again from the start, so a package should make destructive calls before
 other changes. Confirmation covers the whole request: the previews are those of the calls
 refused before it stopped, and a confirmed request may make further destructive calls. A
