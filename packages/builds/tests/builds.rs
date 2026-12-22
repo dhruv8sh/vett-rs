@@ -247,7 +247,10 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     s.focus("b03-run");
     buttons.clear();
     labels(&s.render(&mut h), &mut buttons);
-    assert_eq!(buttons, ["Cancel", "Run again", "Terminal", "Copy command"]);
+    assert_eq!(
+        buttons,
+        ["Cancel", "Run again", "Terminal", "Copy command", "Task"]
+    );
 
     s.press(&mut h, "c");
     assert!(s.render(&mut h).to_string().contains("Cancel build b03?"));
@@ -256,4 +259,21 @@ fn desktop_view_has_buttons_and_an_open_pane() {
         !s.render(&mut h).to_string().contains("Build b03"),
         "esc closes the pane"
     );
+}
+
+#[test]
+fn v_goes_to_the_task_of_a_build() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut h = host();
+        let mut s = Screen::open(&mut h, "builds", surface);
+        let none = s.press(&mut h, "V");
+        assert!(none["notify"].as_str().unwrap().contains("no task"));
+        s.focus("b03-run");
+        assert_eq!(
+            s.press(&mut h, "V")["open_tab"],
+            json!({ "tab": "tasks", "query": "id:fix" })
+        );
+        let tree = s.render(&mut h).to_string();
+        assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);
+    }
 }

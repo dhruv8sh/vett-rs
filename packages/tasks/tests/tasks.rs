@@ -389,3 +389,11 @@ fn v_goes_to_the_pull_request_of_a_task() {
         assert_eq!(tree.contains("Pull request\""), surface == Surface::Gui);
     }
 }
+
+/// A build's row jumps here with `id:…`, so `id` must be a field the query knows.
+#[test]
+fn tasks_can_be_queried_by_id() {
+    let h = host();
+    let fields = h.declaration().tabs["tasks"]["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f["key"] == "id"));
+}
