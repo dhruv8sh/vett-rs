@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use vett_sdk::protocol::{ActionContext, Command, Error, Param, ParamType, Surface, ViewContext};
 use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
-    detail_open, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify, on_row,
-    open, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
+    detail_open, dismiss, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify,
+    on_row, open, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
 };
 
 use crate::model::PRIORITIES;
@@ -474,7 +474,7 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
     let on_task = |f: &dyn Fn(&Value) -> Value| on_row(view, "task", f);
     Ok(prune(match name {
         "inspect" => state.set(json!({ "detail": !detail_open(view) })),
-        "close" => close(view),
+        "close" => dismiss(view, detail_open(view)),
         "new" => {
             let model = Model::of(view);
             let project = model.0["focus"][0]

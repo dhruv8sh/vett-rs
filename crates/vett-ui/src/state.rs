@@ -94,7 +94,32 @@ pub fn open(view: &ViewContext, id: &str, values: Value) -> Value {
     })
 }
 
+/// `esc`: closes the wizard or the detail pane (`detail`: whether it shows). With neither,
+/// the key passes on, so the built-in clears the selection.
+pub fn dismiss(view: &ViewContext, detail: bool) -> Value {
+    if detail || ViewState::of(view).mode().is_some() {
+        close(view)
+    } else {
+        crate::pass()
+    }
+}
+
 /// Closes any wizard and the detail pane.
 pub fn close(view: &ViewContext) -> Value {
     json!({ "state": ViewState::of(view).with(json!({ "detail": false }), &["mode", "ctx"]) })
+}
+
+#[cfg(test)]
+mod dismiss_tests {
+    use super::*;
+
+    #[test]
+    fn esc_passes_on_only_when_there_is_nothing_to_close() {
+        let mut view: ViewContext =
+            serde_json::from_value(json!({ "tab": "t", "surface": "tui", "size": { "width": 80, "height": 24 }, "model": {}, "state": {} })).expect("a view");
+        assert_eq!(dismiss(&view, false), crate::pass());
+        assert_eq!(dismiss(&view, true)["state"]["detail"], false);
+        view.state = json!({ "mode": "new" });
+        assert_eq!(dismiss(&view, false)["state"]["mode"], Value::Null);
+    }
 }

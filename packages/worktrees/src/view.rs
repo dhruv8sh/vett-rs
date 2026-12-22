@@ -360,7 +360,7 @@ fn launch_agent(view: &ViewContext, r: &Value) -> Value {
 pub(crate) fn run_command(name: &str, view: &ViewContext) -> Result<Value, Error> {
     let effects = match name {
         "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
-        "close" => ui::close(view),
+        "close" => ui::dismiss(view, detail_open(view)),
         "terminal" | "editor" => present(
             view,
             |r| json!({ "launch": { "kind": name, "path": s(&r["path"]) } }),

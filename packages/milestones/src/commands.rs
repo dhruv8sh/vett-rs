@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, ViewContext};
-use vett_ui::{Model, ViewState, close, command, notify, on_row, open, open_tab, open_url, s};
+use vett_ui::{Model, ViewState, command, dismiss, notify, on_row, open, open_tab, open_url, s};
 
 use crate::view::{day, detail_shown, others};
 use crate::{ITEMS, MILESTONES};
@@ -182,7 +182,7 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
             )
         }),
         "details" => toggle_detail(view),
-        "esc" => close(view),
+        "esc" => dismiss(view, detail_shown(view)),
         "open" => row(&|r| open_url(&s(&r["url"]))),
         "new" => {
             let repo = Model::of(view).focused().map(|r| s(&r["repo"]));
@@ -228,7 +228,7 @@ fn item(view: &ViewContext, name: &str) -> Option<Value> {
     };
     Some(match name {
         "inspect" => toggle_detail(view),
-        "esc" => close(view),
+        "esc" => dismiss(view, detail_shown(view)),
         "open" => row(&|r| open_url(&s(&r["url"]))),
         "task" => issue("task", &task_values),
         "milestone" => row(&|r| {

@@ -37,7 +37,7 @@ pub use command::{
 };
 pub use draft::{draft_result, draft_wizard, drafted};
 pub use spec::{column, declared_action, field, rule};
-pub use state::{ViewState, close, detail_open, open};
+pub use state::{ViewState, close, detail_open, dismiss, open};
 pub use theme::Role;
 pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
 pub use view::{Model, on_row};

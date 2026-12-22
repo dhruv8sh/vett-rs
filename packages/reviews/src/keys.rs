@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, ViewContext};
 use vett_ui::{
-    Model, ViewState, close, command, copy, detail_open, merge, notify, on_row, open, open_tab,
-    open_url, s,
+    Model, ViewState, close, command, copy, detail_open, dismiss, merge, notify, on_row, open,
+    open_tab, open_url, pass, s,
 };
 
 use crate::{REQUESTS, RUNS};
@@ -230,10 +230,11 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
     Some(match name {
         "inspect" => inspect(view, false),
         "status" => inspect(view, true),
-        "close" => merge(
+        "close" if detail_open(view) || ViewState::of(view).mode().is_some() => merge(
             close(view),
             json!({ "state": ViewState::of(view).with(json!({ "detail": false }), &["mode", "status"]) }),
         ),
+        "close" => pass(),
         "start" => on_row(view, "request", |_| {
             open(view, "start", json!({ "force_over_cap": false }))
         }),
@@ -290,7 +291,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
             }
             state.set(json!({ "detail": !detail_open(view) }))
         }),
-        "close" => close(view),
+        "close" => dismiss(view, detail_open(view)),
         "post" => run_action(view, "post", &["drafted"]),
         "cancel" => run_action(view, "cancel", &["queued", "running"]),
         "delete" => run_action(view, "delete", &ended),

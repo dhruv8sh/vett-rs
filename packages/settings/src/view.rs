@@ -335,7 +335,7 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
             |r| json!({ "action": "reset", "rows": [r["id"]] }),
         ),
         "scope" => next_scope(view),
-        "close" => ui::close(view),
+        "close" => ui::dismiss(view, ui::detail_open(view)),
         _ => {
             return Err(Error::new("unknown_method", format!("no command `{name}`")));
         }

@@ -4,10 +4,10 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TabPage, TableOpts, ViewState, block, button, close, command as cmd, copy, counts,
-    detail_open, field_spec, form, kv, len, link, merge, nothing, notify, on_row, open, open_url,
-    page, page_commands, paged, pair, prune, run_page_command, s, table, text, title, toolbar, v,
-    with_toolbar,
+    Model, Page, TabPage, TableOpts, ViewState, block, button, command as cmd, copy, counts,
+    detail_open, dismiss, field_spec, form, kv, len, link, merge, nothing, notify, on_row, open,
+    open_url, page, page_commands, paged, pair, prune, run_page_command, s, table, text, title,
+    toolbar, v, with_toolbar,
 };
 
 const TAB: &str = "prs";
@@ -588,7 +588,7 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
     let on_pr = |f: &dyn Fn(&Value) -> Value| on_row(view, "pull request", f);
     Ok(prune(match name {
         "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
-        "close" => close(view),
+        "close" => dismiss(view, detail_open(view)),
         "toggle_mine" => json!({ "query": toggled_mine(Model::of(view).query()) }),
         "open" => on_pr(&|r| open_url(&cell(r, "url"))),
         "failing_check" => guarded(view, "failing", |r| open_url(&cell(r, "failed_url"))),

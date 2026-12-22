@@ -254,7 +254,7 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
     let model = ui::Model::of(view);
     let out = match name {
         "inspect" => ui::ViewState::of(view).set(json!({ "detail": !ui::detail_open(view) })),
-        "close" => ui::close(view),
+        "close" => ui::dismiss(view, ui::detail_open(view)),
         "cancel" => ui::on_row(view, "build", |r| {
             if active(r) {
                 ui::open(view, "cancel", json!({}))
