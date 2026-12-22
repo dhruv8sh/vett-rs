@@ -1,4 +1,4 @@
-//! What a key handler asks for. Handlers return a table of effects; it is parsed strictly
+//! What a key handler asks for. Handlers return a JSON object of effects; it is parsed strictly
 //! so a typo is an error with a suggestion, not a silent no-op.
 
 use serde_json::{Map, Value as Json};
@@ -148,12 +148,12 @@ fn text(m: &Map<String, Json>, k: &str) -> Result<Option<String>, String> {
 
 fn kind(v: &Json) -> &'static str {
     match v {
-        Json::Null => "nil",
+        Json::Null => "null",
         Json::Bool(_) => "a boolean",
         Json::Number(_) => "a number",
         Json::String(_) => "a string",
         Json::Array(_) => "a list",
-        Json::Object(_) => "a table",
+        Json::Object(_) => "an object",
     }
 }
 
@@ -173,11 +173,10 @@ fn parse_form(v: Option<&Json>) -> Result<Option<FormSet>, String> {
             };
             let values = match f.get("values") {
                 None | Some(Json::Null) => Map::new(),
-                Some(Json::Array(a)) if a.is_empty() => Map::new(),
                 Some(Json::Object(v)) => v.clone(),
                 Some(other) => {
                     return Err(format!(
-                        "`form.values` must be a table, got {}",
+                        "`form.values` must be an object, got {}",
                         kind(other)
                     ));
                 }
@@ -185,7 +184,7 @@ fn parse_form(v: Option<&Json>) -> Result<Option<FormSet>, String> {
             Ok(Some((id, values)))
         }
         Some(other) => Err(format!(
-            "`form` must be a table {{ id, values }}, got {}",
+            "`form` must be an object {{ id, values }}, got {}",
             kind(other)
         )),
     }
@@ -197,7 +196,7 @@ fn parse_launch(v: Option<&Json>) -> Result<Option<Launch>, String> {
     };
     let l: Launch = serde_json::from_value(v.clone()).map_err(|e| {
         format!(
-            "`launch` must be {{ kind = \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}"
+            "`launch` must be {{ kind: \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}"
         )
     })?;
     let (Launch::Terminal { path } | Launch::Editor { path } | Launch::Agent { path, .. }) = &l;
@@ -211,12 +210,10 @@ fn parse_launch(v: Option<&Json>) -> Result<Option<Launch>, String> {
 pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Result<Parsed, String> {
     let m = match v {
         Json::Null => return Ok(Parsed::default()),
-        // An empty Luau table crosses as an empty list.
-        Json::Array(a) if a.is_empty() => return Ok(Parsed::default()),
         Json::Object(m) => m,
         other => {
             return Err(format!(
-                "a key handler must return a table of effects (or nil), got {}",
+                "a key handler must return an object of effects (or null), got {}",
                 kind(other)
             ));
         }
@@ -238,9 +235,9 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
     };
     out.form = parse_form(m.get("form"))?;
     if let Some(s) = &out.state
-        && !matches!(s, Json::Object(_) | Json::Array(_))
+        && !s.is_object()
     {
-        return Err(format!("`state` must be a table, got {}", kind(s)));
+        return Err(format!("`state` must be an object, got {}", kind(s)));
     }
     let action = text(m, "action")?;
     if action.is_none() {
@@ -388,9 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn nil_and_empty_mean_nothing() {
+    fn null_and_empty_mean_nothing() {
         assert_eq!(p(json!(null)).unwrap(), Parsed::default());
-        assert_eq!(p(json!([])).unwrap(), Parsed::default());
         assert_eq!(p(json!({})).unwrap(), Parsed::default());
     }
 
@@ -441,7 +437,7 @@ mod tests {
         assert!(
             p(json!({ "form": "x" }))
                 .unwrap_err()
-                .contains("`form` must be a table")
+                .contains("`form` must be an object")
         );
         assert!(
             p(json!({ "from": {} }))
@@ -477,7 +473,7 @@ mod tests {
 
     #[test]
     fn bad_shapes_are_errors() {
-        assert!(p(json!("x")).unwrap_err().contains("table of effects"));
+        assert!(p(json!("x")).unwrap_err().contains("object of effects"));
         assert!(
             p(json!({ "notify": 3 }))
                 .unwrap_err()
@@ -501,7 +497,7 @@ mod tests {
         assert!(
             p(json!({ "state": 1 }))
                 .unwrap_err()
-                .contains("`state` must be a table")
+                .contains("`state` must be an object")
         );
     }
 

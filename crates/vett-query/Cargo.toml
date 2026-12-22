@@ -13,7 +13,7 @@ rust-version.workspace = true
 [dependencies]
 jiff.workspace = true
 serde.workspace = true
-vett-engine = { workspace = true, default-features = false }
+vett-engine.workspace = true
 vett-protocol.workspace = true
 
 [dev-dependencies]

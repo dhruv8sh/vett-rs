@@ -1,26 +1,21 @@
 //! The GUI's widget set: the spec's core vocabulary plus `button` and `link`.
 //!
-//! A `gui.luau` view returns a tree of these tables, tagged by `type`. Decoding is strict
+//! A GUI view returns a tree of these objects, tagged by `type`. Decoding is strict
 //! (`deny_unknown_fields`), so a typo is an error at its path rather than a silent no-op.
 //!
 //! Field decisions beyond the spec's table:
-//! - indices (`list.cursor`, `tree.cursor`) are 1-based, as everywhere in Luau;
+//! - indices (`list.cursor`, `tree.cursor`) are 1-based;
 //! - `sizes` entries are `{ fill = n }` (share of the rest), `{ len = n }` (points) or
 //!   `{ pct = n }` (percent of the space);
 //! - `gap` is in points;
 //! - a `tree` node's `id` and a `list` item's `id` are for the view's own use.
 
-use std::borrow::Cow;
-use std::fmt;
-
-use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
-use vett_engine::LuauType;
 use vett_view::{DefaultView, FormField, FormFieldKind, ViewModel};
 
 /// How text sits in table cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CellAlign {
     Left,
@@ -30,7 +25,7 @@ pub enum CellAlign {
 }
 
 /// A button's emphasis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonVariant {
     Primary,
@@ -40,7 +35,7 @@ pub enum ButtonVariant {
 }
 
 /// A colour intent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {
     Info,
@@ -64,7 +59,7 @@ impl Tone {
 }
 
 /// One child's share of a `row` or `col`.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Size {
     /// A share of what the fixed sizes leave.
@@ -76,26 +71,19 @@ pub enum Size {
 }
 
 /// A `split`'s direction: `h` puts `a` left of `b`, `v` puts `a` above `b`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dir {
     H,
     V,
 }
 
-/// A child widget. Its Luau type is the alias `GuiWidget`, which keeps the recursive type
-/// finite (see [`luau_decl`]).
+/// A child widget.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(transparent)]
 pub struct Node(pub Box<GuiWidget>);
 
-impl LuauType for Node {
-    fn luau_type() -> Cow<'static, str> {
-        Cow::Borrowed("GuiWidget")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListItem {
     pub text: String,
@@ -107,7 +95,7 @@ pub struct ListItem {
     pub effect: Option<Json>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Span {
     pub text: String,
@@ -116,7 +104,7 @@ pub struct Span {
     pub dim: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KvPair {
     pub key: String,
@@ -124,18 +112,12 @@ pub struct KvPair {
     pub tone: Option<Tone>,
 }
 
-/// A tree node's children. Its Luau type is the alias `GuiTreeNode`.
+/// A tree node's children.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(transparent)]
 pub struct TreeChildren(pub Vec<TreeNode>);
 
-impl LuauType for TreeChildren {
-    fn luau_type() -> Cow<'static, str> {
-        Cow::Borrowed("{ GuiTreeNode }")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeNode {
     pub text: String,
@@ -145,7 +127,7 @@ pub struct TreeNode {
 }
 
 /// A form field's kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
@@ -155,14 +137,14 @@ pub enum FieldKind {
     Multi,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
     pub key: String,
     pub label: String,
     pub kind: FieldKind,
     /// Choices for `select` and `multi`.
-    #[serde(default, deserialize_with = "opt_list")]
+    #[serde(default)]
     pub options: Option<Vec<String>>,
     /// The initial value, used while the form has none for this field.
     pub value: Option<Json>,
@@ -186,7 +168,7 @@ impl Field {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submit {
     pub label: String,
@@ -196,7 +178,7 @@ pub struct Submit {
 }
 
 /// One page of a `tabs` widget.
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     pub title: String,
@@ -207,14 +189,14 @@ pub struct Page {
 
 /// What clicking a `tabs` title does: sets `state[state_key]` to the page's 1-based index,
 /// through the view's `run_effects` (as a button's `{ state = ... }` would).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabSelect {
     pub state_key: String,
 }
 
 /// Which side a `sidebar`'s panel is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     #[default]
@@ -222,21 +204,19 @@ pub enum Side {
     Right,
 }
 
-/// Every widget a `gui.luau` view can return.
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+/// Every widget a GUI view can return.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuiWidget {
     Col {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
-        #[serde(default, deserialize_with = "opt_list")]
+        #[serde(default)]
         sizes: Option<Vec<Size>>,
         gap: Option<f32>,
     },
     Row {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
-        #[serde(default, deserialize_with = "opt_list")]
+        #[serde(default)]
         sizes: Option<Vec<Size>>,
         gap: Option<f32>,
     },
@@ -257,7 +237,7 @@ pub enum GuiWidget {
     /// The model's rows, cursor and selection.
     Table {
         /// Column keys; default the model's columns.
-        #[serde(default, deserialize_with = "opt_list")]
+        #[serde(default)]
         columns: Option<Vec<String>>,
         /// Show the rule tag column (default true).
         show_tags: Option<bool>,
@@ -274,7 +254,6 @@ pub enum GuiWidget {
         tint: Option<bool>,
     },
     List {
-        #[serde(deserialize_with = "list")]
         items: Vec<ListItem>,
         /// 1-based.
         #[serde(default, deserialize_with = "de_index")]
@@ -288,7 +267,6 @@ pub enum GuiWidget {
         wrap: Option<bool>,
     },
     Spans {
-        #[serde(deserialize_with = "list")]
         spans: Vec<Span>,
     },
     Markdown {
@@ -299,7 +277,6 @@ pub enum GuiWidget {
         tone: Option<Tone>,
     },
     Kv {
-        #[serde(deserialize_with = "list")]
         pairs: Vec<KvPair>,
     },
     Progress {
@@ -308,7 +285,6 @@ pub enum GuiWidget {
         label: Option<String>,
     },
     Tree {
-        #[serde(deserialize_with = "list")]
         nodes: Vec<TreeNode>,
         /// 1-based, counting visible nodes depth first.
         #[serde(default, deserialize_with = "de_index")]
@@ -316,7 +292,6 @@ pub enum GuiWidget {
     },
     Form {
         id: String,
-        #[serde(deserialize_with = "list")]
         fields: Vec<Field>,
         submit: Submit,
     },
@@ -341,7 +316,6 @@ pub enum GuiWidget {
     },
     /// Children left to right, top to bottom, in `columns` equal-width cells.
     Grid {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
         #[serde(deserialize_with = "de_count")]
         columns: usize,
@@ -352,7 +326,6 @@ pub enum GuiWidget {
     },
     /// Page titles and the selected page; the view's state says which page shows.
     Tabs {
-        #[serde(deserialize_with = "list")]
         pages: Vec<Page>,
         /// 1-based.
         #[serde(deserialize_with = "de_count")]
@@ -399,47 +372,6 @@ pub enum GuiWidget {
     },
 }
 
-/// A list that also accepts an empty table, which may cross from Luau as `{}`.
-fn list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct V<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
-        type Value = Vec<T>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a list")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Vec<T>, A::Error> {
-            let mut out = Vec::new();
-            while let Some(v) = s.next_element()? {
-                out.push(v);
-            }
-            Ok(out)
-        }
-        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Vec<T>, A::Error> {
-            if m.next_key::<de::IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("expected a list, got a table with keys"));
-            }
-            Ok(Vec::new())
-        }
-    }
-    d.deserialize_any(V(std::marker::PhantomData))
-}
-
-/// [`list`], optional.
-fn opt_list<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(bound = "T: Deserialize<'de>")]
-    struct W<T>(#[serde(deserialize_with = "list")] Vec<T>);
-    Ok(Option::<W<T>>::deserialize(d)?.map(|w| w.0))
-}
-
 /// A required [`de_index`]: a whole number from 1.
 fn de_count<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
     de_index(d)?.ok_or_else(|| serde::de::Error::custom("expected a whole number from 1"))
@@ -450,7 +382,7 @@ pub fn selected_page(pages: &[Page], selected: usize) -> Option<&Page> {
     pages.get(selected.max(1) - 1).or_else(|| pages.last())
 }
 
-/// Luau numbers cross as floats; an index accepts any whole number `>= 1`.
+/// An index accepts any whole number `>= 1`.
 fn de_index<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
     let Some(n) = Option::<f64>::deserialize(d)? else {
         return Ok(None);
@@ -486,17 +418,6 @@ impl DefaultView for GuiWidget {
             gap: None,
         }
     }
-}
-
-/// The Luau declarations of the widget set: `type GuiTreeNode = ...` and
-/// `type GuiWidget = ...`.
-#[cfg_attr(not(test), allow(dead_code, reason = "for stubs and tests"))]
-pub fn luau_decl() -> String {
-    format!(
-        "type GuiTreeNode = {}\ntype GuiWidget = {}\n",
-        TreeNode::luau_type(),
-        GuiWidget::luau_type()
-    )
 }
 
 impl GuiWidget {
@@ -567,27 +488,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn empty_tables_decode_as_empty_lists() {
-        let w: GuiWidget = serde_json::from_value(json!({
-            "type": "form", "id": "f",
-            "fields": [{ "key": "r", "label": "R", "kind": "select", "options": {} }],
-            "submit": { "label": "Go", "action": "a" }
-        }))
-        .unwrap();
-        let GuiWidget::Form { fields, .. } = w else {
-            panic!()
-        };
-        assert_eq!(fields[0].options, Some(Vec::new()));
-        let w: GuiWidget =
-            serde_json::from_value(json!({ "type": "col", "children": {} })).unwrap();
-        assert!(matches!(w, GuiWidget::Col { children, .. } if children.is_empty()));
-        let e =
-            serde_json::from_value::<GuiWidget>(json!({ "type": "col", "children": { "a": 1 } }))
-                .unwrap_err();
-        assert!(e.to_string().contains("table with keys"), "{e}");
-    }
-
     fn de(v: &Json) -> Result<GuiWidget, String> {
         serde_json::from_value(v.clone()).map_err(|e| e.to_string())
     }
@@ -621,12 +521,12 @@ mod tests {
             json!({ "type": "button", "label": "Open", "effect": { "open_tab": "prs" } }),
             json!({ "type": "link", "text": "docs", "url": "https://x" }),
             json!({ "type": "grid", "columns": 3.0, "gap": 8, "row_height": 90, "children": [{ "type": "spacer" }] }),
-            json!({ "type": "grid", "columns": 2, "children": {} }),
+            json!({ "type": "grid", "columns": 2, "children": [] }),
             json!({ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [
                 { "title": "A", "child": { "type": "hints" } },
                 { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "hints" } },
             ] }),
-            json!({ "type": "tabs", "selected": 1, "pages": {} }),
+            json!({ "type": "tabs", "selected": 1, "pages": [] }),
             json!({ "type": "scroll", "offset": 2, "max_height": 200, "child": { "type": "markdown", "text": "x" } }),
             json!({ "type": "card", "title": "Open", "value": "3", "subtitle": "of 4", "tone": "info", "child": { "type": "progress", "value": 0.5 } }),
             json!({ "type": "card", "title": "x" }),
@@ -694,7 +594,7 @@ mod tests {
             ),
             (
                 json!({ "type": "grid", "columns": 2, "children": { "a": 1 } }),
-                "table with keys",
+                "expected a sequence",
             ),
             (
                 json!({ "type": "tabs", "selected": 0, "pages": [] }),
@@ -762,34 +662,5 @@ mod tests {
         .unwrap();
         let ids: Vec<&str> = w.forms().iter().map(|f| f.0).collect();
         assert_eq!(ids, ["one", "two"]);
-    }
-
-    #[test]
-    fn luau_types_compile() {
-        let decl = luau_decl();
-        let src = format!(
-            "{decl}\nlocal w: GuiWidget = {{ type = \"text\", text = \"x\" }}\nlocal t: GuiTreeNode = {{ text = \"a\" }}\nlocal p: GuiWidget = {{ type = \"tabs\", selected = 1, select = {{ state_key = \"page\" }}, pages = {{ {{ title = \"a\", child = {{ type = \"spacer\" }} }} }} }}\nreturn w, t, p"
-        );
-        let lua = mlua::Lua::new();
-        lua.load(&src)
-            .into_function()
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
-        for name in [
-            "\"button\"",
-            "\"link\"",
-            "\"hints\"",
-            "\"form\"",
-            "muted",
-            "\"grid\"",
-            "\"tabs\"",
-            "\"scroll\"",
-            "\"card\"",
-            "\"sidebar\"",
-            "\"overlay\"",
-            "\"spacer\"",
-            "state_key",
-        ] {
-            assert!(decl.contains(name), "{name} missing from {decl}");
-        }
     }
 }

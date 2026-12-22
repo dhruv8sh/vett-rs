@@ -50,8 +50,6 @@
 //!     "doc": "Creates an issue.",
 //!     "effect": "external",
 //!     "caps": ["forge_write"],
-//!     "args_type": "{ title: string }",
-//!     "ret_type": "{ key: string }",
 //!     "preview": true
 //!   }]
 //! }
@@ -59,14 +57,13 @@
 //!
 //! - `protocol` is optional; if present it must be `1`.
 //! - `name`: `[a-z][a-z0-9_]*`, unique within the plugin.
-//! - `doc`: non-empty; the first line is the summary scripts and stubs show.
+//! - `doc`: non-empty; the first line is the summary people see.
 //! - `effect`: `read`, `write`, `external` or `destructive`. Anything but `read` mutates and
 //!   **must** set `preview: true`: the plugin promises to answer a call with
 //!   `"preview": true` by describing what it would do, without doing it.
 //! - `caps`: capability names (`forge_read`, `fs_write`, `exec`, ... or the groups `read`,
 //!   `write`). They must lie within what the package that declared the plugin was granted.
 //!   Every plugin method also requires the `plugin` capability from its caller.
-//! - `args_type`, `ret_type`: Luau type expressions for stubs; `any` when omitted.
 //!
 //! A result that breaks any rule rejects the whole plugin with an error naming the rule.
 //!
@@ -141,16 +138,8 @@ pub struct MethodDecl {
     pub effect: Effect,
     #[serde(default)]
     pub caps: Vec<String>,
-    #[serde(default = "any_type")]
-    pub args_type: String,
-    #[serde(default = "any_type")]
-    pub ret_type: String,
     #[serde(default)]
     pub preview: bool,
-}
-
-fn any_type() -> String {
-    "any".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -176,8 +165,6 @@ pub struct Method {
     pub effect: Effect,
     /// The caps the plugin declared (`Caps::PLUGIN` is added when registering).
     pub caps: Caps,
-    pub args_type: String,
-    pub ret_type: String,
     pub preview: bool,
 }
 
@@ -210,8 +197,6 @@ pub enum HandshakeError {
         excess: Caps,
         granted: Caps,
     },
-    #[error("method `{method}` has an empty {which} type")]
-    EmptyType { method: String, which: &'static str },
 }
 
 /// `[a-z][a-z0-9_]*`: plugin and method names.
@@ -264,21 +249,11 @@ pub fn validate(
                 granted: max_caps,
             });
         }
-        for (which, t) in [("argument", &m.args_type), ("return", &m.ret_type)] {
-            if t.trim().is_empty() {
-                return Err(HandshakeError::EmptyType {
-                    method: m.name.clone(),
-                    which,
-                });
-            }
-        }
         methods.push(Method {
             name: m.name.clone(),
             doc: m.doc.clone(),
             effect: m.effect,
             caps,
-            args_type: m.args_type.clone(),
-            ret_type: m.ret_type.clone(),
             preview: m.preview,
         });
     }
@@ -332,13 +307,9 @@ mod tests {
     fn accepts_a_good_result_with_defaults() {
         let m = check(&[
             method(&json!({})),
-            method(
-                &json!({"name":"put","effect":"write","preview":true,"caps":["fs_write"],
-                "args_type":"{ path: string }","ret_type":"boolean"}),
-            ),
+            method(&json!({"name":"put","effect":"write","preview":true,"caps":["fs_write"]})),
         ])
         .unwrap();
-        assert_eq!(m[0].args_type, "any");
         assert_eq!(m[0].caps, Caps::empty());
         assert_eq!(m[1].caps, Caps::FS_WRITE);
         assert_eq!(m[1].effect, Effect::Write);
@@ -378,13 +349,6 @@ mod tests {
                 granted: Caps::PLUGIN | Caps::FS_READ | Caps::FS_WRITE
             }
         );
-        assert!(matches!(
-            check(&[method(&json!({"ret_type":""}))]).unwrap_err(),
-            H::EmptyType {
-                which: "return",
-                ..
-            }
-        ));
         assert!(matches!(
             check(&[method(&json!({"effect":"explode"}))]).unwrap_err(),
             H::Malformed(_)

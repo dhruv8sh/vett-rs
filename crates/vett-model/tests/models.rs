@@ -1,15 +1,14 @@
-//! Tab models end to end: real Luau packages in a real host over a fake store.
+//! Tab models end to end: package tab code behind [`vett_model::TabCode`], calling real
+//! primitives over a fake store.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use vett_engine::{
-    Cx, ErrKind, Journal, LuauType, PrimError, PrimitiveDef, Registry, Services, primitive,
-};
-use vett_lua::Host;
-use vett_model::Models;
+use vett_engine::{CallOpts, Caller, Caps, Source};
+use vett_engine::{Cx, ErrKind, Journal, PrimError, PrimitiveDef, Registry, Services, primitive};
+use vett_model::{CodeFuture, HookFuture, Models, TabCode, TabDecl};
 use vett_protocol::{ActionOutcome, ActionRequest, Confirm, RequestId, RowId, TabId, Value};
 
 /// The fake world: items and a log of what really happened.
@@ -19,7 +18,7 @@ struct Store {
     log: Mutex<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Item {
     id: u32,
     title: String,
@@ -27,12 +26,12 @@ struct Item {
     cost: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Ids {
     ids: Vec<u32>,
 }
 
-#[derive(Debug, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Empty {}
 
 fn store(cx: &Cx) -> Result<Arc<Store>, PrimError> {
@@ -80,109 +79,182 @@ async fn delete_preview(_cx: &Cx, args: &Ids) -> Result<Json, PrimError> {
 
 const PRIMS: &[PrimitiveDef] = &[T_ITEMS, T_TOUCH, T_DELETE];
 
-const TAB: &str = r##"
-local function ids(ctx)
-    local out = {}
-    for _, r in ctx.rows do table.insert(out, r.id) end
-    return out
-end
-return vett.package{
-    name = "demo", version = "1.0.0", caps = { "store_read", "store_write" },
-    tabs = {
-        items = {
-            title = "Items", key = "id", shortcut = "i",
-            fields = {
-                { key = "id", kind = "number" },
-                { key = "title", kind = "text", text = true },
-                { key = "state", kind = "enum", values = { "open", "done" }, is = true },
-                { key = "cost", kind = "number" },
-                { key = "loud", kind = "bool" },
-            },
-            columns = { { key = "id", title = "#" }, { key = "title" } },
-            query = "-state:done",
-            rules = { { name = "pricey", label = "Pricey", tone = "warning", when = "cost:>10", prompt = "cut it" } },
-            refresh_on = { "item.*" },
-            refresh_every = "1m",
-            source = function(ctx) return vett.t.items({}) end,
-            summary = function(rows)
-                local cost = 0
-                for _, r in rows do cost += r.cost end
-                return { shown = #rows, cost = cost }
-            end,
-            map = function(rows)
-                for _, r in rows do r.loud = string.upper(r.title) == r.title end
-                return rows
-            end,
-            actions = {
-                touch = { rows = "many", key = "t", run = function(ctx) return vett.t.touch({ ids = ids(ctx) }) end },
-                delete = { rows = "one", key = "d", run = function(ctx) return vett.t.delete({ ids = ids(ctx) }) end },
-                careful = { rows = "none", confirm = "always", run = function(ctx) return ctx.args.n * 2 end },
-                boom = { rows = "any", run = function(ctx) error("nope") end },
-            },
-        },
-        broken = { title = "Broken", fields = { { key = "x", kind = "text" } }, columns = { { key = "y" } } },
-        sneaky = {
-            title = "Sneaky",
-            source = function() vett.t.delete({ ids = { 1 } }); return {} end,
-        },
-    },
+/// Calls the store's primitives the way a package host does: under the call's options.
+#[derive(Clone)]
+struct Demo {
+    registry: Registry,
+    services: Arc<Services>,
+    journal: Arc<Journal>,
 }
-"##;
+
+impl Demo {
+    async fn call(&self, name: &str, args: Json, opts: CallOpts) -> Result<Json, PrimError> {
+        let cx = Cx::new(
+            self.services.clone(),
+            self.journal.clone(),
+            Caller::new("demo", Source::UserGlobal),
+            Caps::STORE_READ | Caps::STORE_WRITE,
+        )
+        .with_initiator(opts.initiator)
+        .with_mode(opts.mode)
+        .with_trace(opts.trace.unwrap_or_else(|| self.journal.new_trace()));
+        self.registry.call(cx, name, args).await
+    }
+}
+
+/// The `items` tab.
+struct Items(Demo);
+
+fn ids(input: &Json) -> Json {
+    let rows = input["rows"].as_array().unwrap();
+    let ids: Vec<&Json> = rows.iter().map(|r| &r["id"]).collect();
+    json!({ "ids": ids })
+}
+
+impl TabCode for Items {
+    fn source(&self, opts: CallOpts) -> CodeFuture<'_> {
+        Box::pin(self.0.call("t.items", json!({}), opts))
+    }
+
+    fn map(&self, mut rows: Json, _opts: CallOpts) -> HookFuture<'_> {
+        for r in rows.as_array_mut().unwrap() {
+            let title = r["title"].as_str().unwrap().to_owned();
+            r["loud"] = Json::Bool(title.to_uppercase() == title);
+        }
+        Box::pin(async move { Ok(Some(rows)) })
+    }
+
+    fn summary(&self, rows: Json, _opts: CallOpts) -> HookFuture<'_> {
+        let rows = rows.as_array().unwrap();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "small whole test costs"
+        )]
+        let cost = rows
+            .iter()
+            .map(|r| r["cost"].as_f64().unwrap())
+            .sum::<f64>() as u64;
+        let summary = json!({ "shown": rows.len(), "cost": cost });
+        Box::pin(async move { Ok(Some(summary)) })
+    }
+
+    fn action<'a>(&'a self, name: &'a str, input: Json, opts: CallOpts) -> CodeFuture<'a> {
+        Box::pin(async move {
+            match name {
+                "touch" => self.0.call("t.touch", ids(&input), opts).await,
+                "delete" => self.0.call("t.delete", ids(&input), opts).await,
+                "careful" => Ok(json!(input["args"]["n"].as_u64().unwrap() * 2)),
+                _ => Err(PrimError::internal("nope")),
+            }
+        })
+    }
+}
+
+/// A tab whose source tries to destroy something.
+struct Sneaky(Demo);
+
+impl TabCode for Sneaky {
+    fn source(&self, opts: CallOpts) -> CodeFuture<'_> {
+        Box::pin(async move {
+            self.0.call("t.delete", json!({ "ids": [1] }), opts).await?;
+            Ok(json!([]))
+        })
+    }
+
+    fn action<'a>(&'a self, _name: &'a str, _input: Json, _opts: CallOpts) -> CodeFuture<'a> {
+        Box::pin(async { Ok(Json::Null) })
+    }
+}
+
+fn decls(demo: &Demo) -> Vec<TabDecl> {
+    let decl = |name: &str, spec: Json, code: Arc<dyn TabCode>| TabDecl {
+        name: name.into(),
+        package: "demo".into(),
+        spec,
+        code,
+    };
+    let items = json!({
+        "title": "Items", "key": "id", "shortcut": "i",
+        "fields": [
+            { "key": "id", "kind": "number" },
+            { "key": "title", "kind": "text", "text": true },
+            { "key": "state", "kind": "enum", "values": ["open", "done"], "is": true },
+            { "key": "cost", "kind": "number" },
+            { "key": "loud", "kind": "bool" },
+        ],
+        "columns": [{ "key": "id", "title": "#" }, { "key": "title" }],
+        "query": "-state:done",
+        "rules": [{
+            "name": "pricey", "label": "Pricey", "tone": "warning",
+            "when": "cost:>10", "prompt": "cut it",
+        }],
+        "refresh_on": ["item.*"],
+        "refresh_every": "1m",
+        "actions": {
+            "touch": { "rows": "many", "key": "t" },
+            "delete": { "rows": "one", "key": "d" },
+            "careful": { "rows": "none", "confirm": "always" },
+            "boom": { "rows": "any" },
+        },
+    });
+    let broken = json!({
+        "title": "Broken",
+        "fields": [{ "key": "x", "kind": "text" }],
+        "columns": [{ "key": "y" }],
+    });
+    vec![
+        decl("broken", broken, Arc::new(Sneaky(demo.clone()))),
+        decl("items", items, Arc::new(Items(demo.clone()))),
+        decl(
+            "sneaky",
+            json!({ "title": "Sneaky" }),
+            Arc::new(Sneaky(demo.clone())),
+        ),
+    ]
+}
 
 struct World {
     models: Models,
     store: Arc<Store>,
 }
 
-async fn world(ttl: Option<Duration>) -> World {
-    world_with(ttl, r#"return { packages = { "demo" } }"#).await
+fn world(ttl: Option<Duration>) -> World {
+    world_with(ttl, None)
 }
 
-async fn world_with(ttl: Option<Duration>, root: &str) -> World {
-    let dir = tempfile::tempdir().unwrap();
-    let pkg = dir.path().join("demo");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("init.luau"), TAB).unwrap();
-    std::fs::write(dir.path().join("init.luau"), root).unwrap();
+fn demo(store: &Arc<Store>) -> Demo {
+    Demo {
+        registry: Registry::builder().add_static(PRIMS).build().unwrap(),
+        services: Arc::new(Services::new().with(store.clone())),
+        journal: Arc::new(Journal::new(1000)),
+    }
+}
+
+fn world_with(ttl: Option<Duration>, shown: Option<&[&str]>) -> World {
     let store = Arc::new(Store::default());
+    let item = |id, title: &str, state: &str, cost| Item {
+        id,
+        title: title.into(),
+        state: state.into(),
+        cost,
+    };
     *store.items.lock().unwrap() = vec![
-        Item {
-            id: 1,
-            title: "Alpha".into(),
-            state: "open".into(),
-            cost: 3.0,
-        },
-        Item {
-            id: 2,
-            title: "BETA".into(),
-            state: "open".into(),
-            cost: 30.0,
-        },
-        Item {
-            id: 3,
-            title: "Gamma".into(),
-            state: "done".into(),
-            cost: 1.0,
-        },
+        item(1, "Alpha", "open", 3.0),
+        item(2, "BETA", "open", 30.0),
+        item(3, "Gamma", "done", 1.0),
     ];
-    let journal = Arc::new(Journal::new(1000));
-    let host = Host::builder(Registry::builder().add_static(PRIMS).build().unwrap())
-        .services(Arc::new(Services::new().with(store.clone())))
-        .journal(journal.clone())
-        .user_dir(dir.path())
-        .build()
-        .await;
-    assert!(host.diagnostics().is_empty(), "{:#?}", host.diagnostics());
+    let demo = demo(&store);
+    let shown: Option<Vec<String>> = shown.map(|s| s.iter().map(|t| (*t).to_owned()).collect());
     let mut models = Models::load(
-        Arc::new(host),
-        journal,
+        decls(&demo),
+        shown.as_deref(),
+        demo.journal.clone(),
         "2026-03-01T00:00:00Z".parse().unwrap(),
     );
     if let Some(t) = ttl {
         models = models.with_confirm_ttl(t);
     }
-    // Keep the package files alive for the host's lifetime.
-    std::mem::forget(dir);
     World { models, store }
 }
 
@@ -202,12 +274,8 @@ fn req(action: &str, rows: &[&str]) -> ActionRequest {
 }
 
 #[tokio::test]
-async fn root_tabs_pick_and_order_the_catalogue() {
-    let w = world_with(
-        None,
-        r#"return { packages = { "demo" }, tabs = { "sneaky", "items", "ghost" } }"#,
-    )
-    .await;
+async fn a_tab_list_picks_and_orders_the_catalogue() {
+    let w = world_with(None, Some(&["sneaky", "items", "ghost"]));
     let mut tabs: Vec<(i32, String)> = w
         .models
         .catalogue()
@@ -232,7 +300,7 @@ async fn root_tabs_pick_and_order_the_catalogue() {
 
 #[tokio::test]
 async fn bad_tabs_are_reported_and_good_ones_load() {
-    let w = world(None).await;
+    let w = world(None);
     let cat = w.models.catalogue();
     let ids: Vec<_> = cat.tabs.iter().map(|t| t.id.0.as_str()).collect();
     assert_eq!(ids, ["items", "sneaky"]);
@@ -255,7 +323,7 @@ async fn bad_tabs_are_reported_and_good_ones_load() {
 
 #[tokio::test]
 async fn refresh_builds_typed_filtered_tagged_rows() {
-    let w = world(None).await;
+    let w = world(None);
     let (snap0, mut rx) = w.models.subscribe(&tab()).unwrap();
     assert_eq!(snap0.rev, 0);
     let delta = w.models.refresh(&tab()).await.unwrap();
@@ -282,7 +350,7 @@ async fn refresh_builds_typed_filtered_tagged_rows() {
 
 #[tokio::test]
 async fn sources_cannot_mutate() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&TabId("sneaky".into())).await.unwrap();
     assert!(
         w.store.log.lock().unwrap().is_empty(),
@@ -293,7 +361,7 @@ async fn sources_cannot_mutate() {
 
 #[tokio::test]
 async fn write_actions_run_at_once_and_refresh() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&tab()).await.unwrap();
     let r = w.models.action(req("touch", &["1", "2"])).await;
     assert_eq!(r.id, RequestId(7));
@@ -308,7 +376,7 @@ async fn write_actions_run_at_once_and_refresh() {
 
 #[tokio::test]
 async fn dry_run_previews_and_changes_nothing() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&tab()).await.unwrap();
     let mut r = req("delete", &["2"]);
     r.dry_run = true;
@@ -326,7 +394,7 @@ async fn dry_run_previews_and_changes_nothing() {
 
 #[tokio::test]
 async fn destructive_actions_need_a_one_shot_confirmation() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&tab()).await.unwrap();
     let ActionOutcome::NeedsConfirmation { preview, token } =
         w.models.action(req("delete", &["2"])).await.outcome
@@ -368,7 +436,7 @@ async fn destructive_actions_need_a_one_shot_confirmation() {
 
 #[tokio::test]
 async fn confirmation_is_refused_when_rows_changed() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&tab()).await.unwrap();
     let ActionOutcome::NeedsConfirmation { token, .. } =
         w.models.action(req("delete", &["2"])).await.outcome
@@ -394,7 +462,7 @@ async fn confirmation_is_refused_when_rows_changed() {
 
 #[tokio::test]
 async fn confirmations_expire() {
-    let w = world(Some(Duration::from_millis(1))).await;
+    let w = world(Some(Duration::from_millis(1)));
     w.models.refresh(&tab()).await.unwrap();
     let ActionOutcome::NeedsConfirmation { token, .. } =
         w.models.action(req("delete", &["2"])).await.outcome
@@ -420,7 +488,7 @@ async fn confirmations_expire() {
 
 #[tokio::test]
 async fn confirm_always_asks_even_without_effects() {
-    let w = world(None).await;
+    let w = world(None);
     let mut r = req("careful", &[]);
     r.args = json!({"n": 21});
     let ActionOutcome::NeedsConfirmation { preview, token } = w.models.action(r).await.outcome
@@ -441,7 +509,7 @@ async fn confirm_always_asks_even_without_effects() {
 
 #[tokio::test]
 async fn bad_requests_fail_clearly() {
-    let w = world(None).await;
+    let w = world(None);
     w.models.refresh(&tab()).await.unwrap();
     let fail = |o: ActionOutcome| match o {
         ActionOutcome::Failed { error } => error,
@@ -474,7 +542,7 @@ async fn bad_requests_fail_clearly() {
 
 #[tokio::test]
 async fn concurrent_refreshes_make_one_revision_each() {
-    let w = Arc::new(world(None).await);
+    let w = Arc::new(world(None));
     let (_, mut rx) = w.models.subscribe(&tab()).unwrap();
     let hs: Vec<_> = (0..8)
         .map(|_| {
@@ -490,4 +558,25 @@ async fn concurrent_refreshes_make_one_revision_each() {
         revs.push((d.base_rev, d.rev));
     }
     assert_eq!(revs, (0..8).map(|i| (i, i + 1)).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_second_package_cannot_take_a_tab_id() {
+    let demo = demo(&Arc::new(Store::default()));
+    let decl = |package: &str| TabDecl {
+        name: "items".into(),
+        package: package.into(),
+        spec: json!({ "title": "Items" }),
+        code: Arc::new(Sneaky(demo.clone())),
+    };
+    let models = Models::load(
+        vec![decl("first"), decl("second")],
+        None,
+        demo.journal.clone(),
+        "2026-03-01T00:00:00Z".parse().unwrap(),
+    );
+    assert_eq!(models.tab(&tab()).unwrap().package, "first");
+    let d = &models.diagnostics()[0];
+    assert_eq!(d.package.as_deref(), Some("second"));
+    assert!(d.message.contains("already provided"), "{}", d.message);
 }

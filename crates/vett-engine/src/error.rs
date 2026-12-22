@@ -1,5 +1,5 @@
 //! The one error type every primitive returns. Small (fits in a few words), typed, and
-//! readable by scripts: Luau sees `kind`, `message`, `retryable`, and the extras below.
+//! readable by packages, which see `kind`, `message`, `retryable`, and the extras below.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -205,12 +205,12 @@ mod tests {
 
     #[test]
     fn denied_names_missing_caps() {
-        let e = PrimError::denied("vett.exec", Caps::EXEC);
+        let e = PrimError::denied("exec.run", Caps::EXEC);
         assert_eq!(e.kind, ErrKind::Denied);
         assert_eq!(e.missing, Caps::EXEC);
         assert_eq!(
             e.to_string(),
-            "denied: `vett.exec` needs capability exec, which this caller was not granted"
+            "denied: `exec.run` needs capability exec, which this caller was not granted"
         );
     }
 

@@ -875,8 +875,6 @@ impl PluginHost {
                 doc: m.doc.clone(),
                 caps: m.caps | Caps::PLUGIN,
                 effect: m.effect,
-                args_type: m.args_type.clone(),
-                ret_type: m.ret_type.clone(),
                 handler: Arc::clone(&handler),
             })
             .collect();

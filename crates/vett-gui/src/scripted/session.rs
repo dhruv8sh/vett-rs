@@ -2,15 +2,13 @@
 //! in on an unbounded channel, frames and effects go out on a std channel, and every send
 //! asks egui to repaint. Reconnects with exponential backoff.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vett_client::Client;
 use vett_client::models::{ModelSender, connect};
-use vett_lua::TrustStore;
-use vett_paths::Paths;
 use vett_protocol::{ClientInfo, ClientMsg, Surface};
 use vett_view::ViewHost;
 
@@ -40,28 +38,11 @@ pub struct Bridge {
     pub updates: std::sync::mpsc::Receiver<ToUi>,
 }
 
-/// The host factory for a real session: first-party packages, the user's `lua/` and the
-/// trusted packages of every registered project.
-pub fn host_factory(paths: Paths, client: Client) -> HostFactory {
-    let paths = Arc::new(paths);
-    let client = Arc::new(client);
-    Arc::new(move || {
-        let paths = paths.clone();
-        let client = client.clone();
-        Box::pin(async move {
-            let mut b = ViewHost::builder(Surface::Gui).user_dir(&paths.lua_dir());
-            if let Ok(trust) = TrustStore::load(paths.trust_file())
-                && let Ok(projects) = client
-                    .get::<Vec<vett_api::ProjectDto>>(vett_api::routes::PROJECTS)
-                    .await
-            {
-                for p in projects {
-                    b = b.project(Path::new(&p.root), &trust);
-                }
-            }
-            b.build().await
-        })
-    })
+/// The host factory for a real session, called again whenever the daemon reloads its
+/// packages. A package host supplies its views here
+/// ([`ViewHost::with_source`]); without one every tab is the default table.
+pub fn host_factory() -> HostFactory {
+    Arc::new(|| Box::pin(async { ViewHost::new(Surface::Gui) }))
 }
 
 /// Starts the session thread.

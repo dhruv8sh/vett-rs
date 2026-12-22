@@ -1,6 +1,6 @@
 //! Running tab models: refreshes, snapshots and deltas, actions and confirmation.
 //!
-//! Safety rules this module enforces, whatever a package writes:
+//! Safety rules this module enforces, whatever a package does:
 //!
 //! - `source` and `map` run in dry-run mode: reads are live, every mutating call only
 //!   previews. Loading a tab can never change anything.
@@ -11,19 +11,19 @@
 //! - Refreshes of one tab never overlap; each produces exactly one revision.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use tokio::sync::broadcast;
-use vett_engine::{Effect, ErrKind, Initiator, Journal, Mode, PrimError};
-use vett_lua::{CallOpts, ExportKind, Host};
+use vett_engine::{CallOpts, Effect, ErrKind, Initiator, Journal, Mode, PrimError};
 use vett_protocol::{
     ActionOutcome, ActionRequest, ActionResponse, Catalogue, Confirm, ConfirmToken, Diagnostic,
     ModelDelta, ModelError, ModelSnapshot, Row, RowId, Severity, TabId,
 };
 
+use crate::code::{TabCode, TabDecl};
 use crate::rows;
 use crate::spec::{Arity, ConfirmPolicy, Tab, TabSpec};
 
@@ -51,10 +51,7 @@ struct Slot {
     refreshing: tokio::sync::Mutex<()>,
     snap: RwLock<ModelSnapshot>,
     tx: broadcast::Sender<ModelDelta>,
-    /// Cleared when the tab turns out to have no `map` function.
-    has_map: AtomicBool,
-    /// Cleared when the tab turns out to have no `summary` function.
-    has_summary: AtomicBool,
+    code: Arc<dyn TabCode>,
 }
 
 struct Pending {
@@ -65,9 +62,8 @@ struct Pending {
     expires: Instant,
 }
 
-/// The tab models of one host.
+/// The tab models of one set of loaded packages.
 pub struct Models {
-    host: Arc<Host>,
     journal: Arc<Journal>,
     slots: BTreeMap<TabId, Arc<Slot>>,
     diagnostics: Vec<Diagnostic>,
@@ -76,10 +72,10 @@ pub struct Models {
     ttl: Duration,
 }
 
-fn diag(package: &str, message: String, severity: Severity) -> Diagnostic {
+fn diag(package: Option<&str>, message: String, severity: Severity) -> Diagnostic {
     Diagnostic {
         source: "model".into(),
-        package: Some(package.to_owned()),
+        package: package.map(str::to_owned),
         file: None,
         line: None,
         message,
@@ -100,54 +96,62 @@ fn not_found(what: String) -> PrimError {
 }
 
 impl Models {
-    /// Reads and validates every tab the host's packages export. A tab with problems is left
-    /// out and its problems are in [`Models::diagnostics`]; the others load.
-    pub fn load(host: Arc<Host>, journal: Arc<Journal>, now: jiff::Timestamp) -> Models {
+    /// Validates every declared tab. A tab with problems is left out and its problems are
+    /// in [`Models::diagnostics`]; the others load. With `shown`, only the tabs it lists
+    /// (and their sub-tabs) load, in its order.
+    pub fn load(
+        decls: Vec<TabDecl>,
+        shown: Option<&[String]>,
+        journal: Arc<Journal>,
+        now: jiff::Timestamp,
+    ) -> Models {
         let mut slots = BTreeMap::new();
         let mut diagnostics = Vec::new();
-        // The root file's `tabs`: only these show, in this order.
-        let shown: Option<Vec<String>> = host.root_tabs().map(<[String]>::to_vec);
-        if let Some(shown) = &shown {
-            let exports = host.exports(ExportKind::Tab);
+        if let Some(shown) = shown {
             for name in shown {
-                if !exports.iter().any(|e| &e.name == name) {
+                if !decls.iter().any(|d| &d.name == name) {
                     diagnostics.push(diag(
-                        vett_lua::ROOT_DIAG,
-                        format!("`tabs` lists `{name}`, but no loaded package provides it"),
+                        None,
+                        format!("the tab list names `{name}`, but no loaded package provides it"),
                         Severity::Warning,
                     ));
                 }
             }
         }
         // Each tab's parent, for sub-tabs, which show when their parent does.
-        let parents: BTreeMap<String, String> = host
-            .exports(ExportKind::Tab)
+        let parents: BTreeMap<String, String> = decls
             .iter()
-            .filter_map(|e| {
-                let v = host.export_json(ExportKind::Tab, &e.name).ok()?;
-                Some((e.name.clone(), v.get("parent")?.as_str()?.to_owned()))
+            .filter_map(|d| {
+                let parent = d.spec.get("parent")?.as_str()?;
+                Some((d.name.clone(), parent.to_owned()))
             })
             .collect();
-        for export in host.exports(ExportKind::Tab) {
-            let position = match &shown {
+        for decl in decls {
+            let position = match shown {
                 None => None,
                 Some(list) => {
-                    let slot = parents.get(&export.name).unwrap_or(&export.name);
+                    let slot = parents.get(&decl.name).unwrap_or(&decl.name);
                     match list.iter().position(|t| t == slot) {
                         Some(i) => Some(i32::try_from(i).unwrap_or(i32::MAX)),
                         None => continue,
                     }
                 }
             };
-            let compiled = host
-                .export_json(ExportKind::Tab, &export.name)
-                .map_err(|e| vec![e.message.to_string()])
-                .and_then(|v| serde_json::from_value::<TabSpec>(v).map_err(|e| vec![e.to_string()]))
-                .and_then(|spec| Tab::compile(&export.name, &export.package, spec, now));
+            let compiled = serde_json::from_value::<TabSpec>(decl.spec)
+                .map_err(|e| vec![e.to_string()])
+                .and_then(|spec| Tab::compile(&decl.name, &decl.package, spec, now));
             match compiled {
                 Ok(mut tab) => {
                     if let Some(p) = position {
                         tab.spec.position = p;
+                    }
+                    if slots.contains_key(&tab.id) {
+                        diagnostics.push(diag(
+                            Some(&decl.package),
+                            format!("tab `{}` is already provided by another package", decl.name),
+                            Severity::Error,
+                        ));
+                        continue;
                     }
                     let (tx, _) = broadcast::channel(CHANNEL);
                     let snap = ModelSnapshot {
@@ -161,15 +165,14 @@ impl Models {
                             refreshing: tokio::sync::Mutex::new(()),
                             snap: RwLock::new(snap),
                             tx,
-                            has_map: AtomicBool::new(true),
-                            has_summary: AtomicBool::new(true),
+                            code: decl.code,
                         }),
                     );
                 }
                 Err(errs) => diagnostics.extend(errs.into_iter().map(|m| {
                     diag(
-                        &export.package,
-                        format!("tab `{}`: {m}", export.name),
+                        Some(&decl.package),
+                        format!("tab `{}`: {m}", decl.name),
                         Severity::Error,
                     )
                 })),
@@ -185,7 +188,7 @@ impl Models {
                     .is_some_and(|s| s.tab.spec.parent.is_none());
                 if !ok {
                     diagnostics.push(diag(
-                        &slots[&id].tab.package,
+                        Some(&slots[&id].tab.package),
                         format!("tab `{id}`: parent `{p}` is not a loaded top-level tab; showing it on its own"),
                         Severity::Warning,
                     ));
@@ -196,7 +199,6 @@ impl Models {
             }
         }
         Models {
-            host,
             journal,
             slots,
             diagnostics,
@@ -284,62 +286,28 @@ impl Models {
 
     /// The tab's optional `summary(rows)`: data beside the rows (totals, queues), run like
     /// `source` (dry run). `null` without one.
-    async fn summarize(&self, slot: &Slot, rows: &[Row]) -> Result<Json, PrimError> {
-        if !slot.has_summary.load(Ordering::Relaxed) {
-            return Ok(Json::Null);
-        }
+    async fn summarize(slot: &Slot, rows: &[Row]) -> Result<Json, PrimError> {
         let input = Json::Array(rows.iter().map(rows::row_json).collect());
-        match self
-            .host
-            .call_export(ExportKind::Tab, &slot.tab.id.0, "summary", input, dry(None))
-            .await
-        {
-            Ok(v) => Ok(v),
-            Err(e) if e.kind == ErrKind::NotFound && e.message.contains("is nil") => {
-                slot.has_summary.store(false, Ordering::Relaxed);
-                Ok(Json::Null)
-            }
-            Err(e) => Err(e),
-        }
+        let summary = slot.code.summary(input, dry(None)).await?;
+        Ok(summary.unwrap_or(Json::Null))
     }
 
-    async fn fetch(&self, slot: &Slot) -> Result<rows::Built, PrimError> {
+    async fn fetch(slot: &Slot) -> Result<rows::Built, PrimError> {
         let tab = &slot.tab;
-        let data = self
-            .host
-            .call_export(
-                ExportKind::Tab,
-                &tab.id.0,
-                "source",
-                json!({ "tab": tab.id.0 }),
-                dry(None),
-            )
-            .await?;
+        let data = slot.code.source(dry(None)).await?;
         let mut built =
             rows::build(&data, &tab.spec.key, &tab.schema).map_err(PrimError::invalid_args)?;
-        if slot.has_map.load(Ordering::Relaxed) {
-            let input = Json::Array(built.rows.iter().map(rows::row_json).collect());
-            match self
-                .host
-                .call_export(ExportKind::Tab, &tab.id.0, "map", input, dry(None))
-                .await
-            {
-                Ok(mapped) => {
-                    let again = rows::build(&mapped, &tab.spec.key, &tab.schema)
-                        .map_err(|e| PrimError::invalid_args(e.replace("`source`", "`map`")))?;
-                    built.rows = again.rows;
-                    built.warnings.extend(
-                        again
-                            .warnings
-                            .into_iter()
-                            .map(|w| format!("after `map`: {w}")),
-                    );
-                }
-                Err(e) if e.kind == ErrKind::NotFound && e.message.contains("is nil") => {
-                    slot.has_map.store(false, Ordering::Relaxed);
-                }
-                Err(e) => return Err(e),
-            }
+        let input = Json::Array(built.rows.iter().map(rows::row_json).collect());
+        if let Some(mapped) = slot.code.map(input, dry(None)).await? {
+            let again = rows::build(&mapped, &tab.spec.key, &tab.schema)
+                .map_err(|e| PrimError::invalid_args(e.replace("`source`", "`map`")))?;
+            built.rows = again.rows;
+            built.warnings.extend(
+                again
+                    .warnings
+                    .into_iter()
+                    .map(|w| format!("after `map`: {w}")),
+            );
         }
         Ok(built)
     }
@@ -349,7 +317,7 @@ impl Models {
     pub async fn refresh(&self, id: &TabId) -> Result<ModelDelta, PrimError> {
         let slot = self.slot(id)?.clone();
         let _one_at_a_time = slot.refreshing.lock().await;
-        let fetched = self.fetch(&slot).await;
+        let fetched = Self::fetch(&slot).await;
         let old = read(&slot.snap).clone();
         let mut next = ModelSnapshot {
             rev: old.rev + 1,
@@ -384,7 +352,7 @@ impl Models {
                     message: built.warnings.join("; "),
                     kind: Some(ErrKind::InvalidArgs),
                 });
-                match self.summarize(&slot, &next.rows).await {
+                match Self::summarize(&slot, &next.rows).await {
                     Ok(extras) => next.extras = extras,
                     // The rows stand; the summary's failure is the tab's error.
                     Err(e) => {
@@ -440,7 +408,6 @@ impl Models {
     }
 
     async fn run(
-        &self,
         slot: &Slot,
         action: &str,
         rows: &[Row],
@@ -453,15 +420,7 @@ impl Models {
             "args": args,
             "dry_run": opts.mode == Mode::DryRun,
         });
-        self.host
-            .call_export(
-                ExportKind::Tab,
-                &slot.tab.id.0,
-                &format!("actions.{action}.run"),
-                ctx,
-                opts,
-            )
-            .await
+        slot.code.action(action, ctx, opts).await
     }
 
     /// Runs an action a person asked for: a preview when `dry_run`, a confirmation request
@@ -491,13 +450,13 @@ impl Models {
             ))
         })?;
         let rows = Self::selection(&slot, spec.rows, &req.rows)?;
-        let trace = self.host.new_trace();
+        let trace = self.journal.new_trace();
         let opts = CallOpts {
             initiator: Initiator::Person,
             mode: Mode::DryRun,
             trace: Some(trace),
         };
-        let result = self.run(&slot, &req.action, &rows, &req.args, opts).await?;
+        let result = Self::run(&slot, &req.action, &rows, &req.args, opts).await?;
         let effects = self.journal.for_trace(trace);
         let preview = json!({
             "result": result,
@@ -552,7 +511,7 @@ impl Models {
             mode: Mode::Live,
             trace: None,
         };
-        let result = self.run(slot, action, rows, args, opts).await?;
+        let result = Self::run(slot, action, rows, args, opts).await?;
         // The action likely changed what the tab shows. Its result stands even if this fails.
         if let Err(e) = self.refresh(&slot.tab.id).await {
             tracing::warn!(tab = %slot.tab.id, error = %e.message, "refresh after action failed");

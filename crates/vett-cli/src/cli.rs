@@ -121,23 +121,10 @@ pub enum Command {
     Tui,
     /// Open the desktop UI (`vett-gui`, installed beside vett or on PATH)
     Gui(GuiArgs),
-    /// Review a project's `.vett/` Luau packages and trust them with capabilities
-    #[command(after_help = TRUST_HELP)]
-    Trust(TrustArgs),
-    /// Run a Luau package command in the daemon
+    /// Run a package command in the daemon
     #[command(after_help = RUN_HELP)]
     Run(RunArgs),
-    /// Check, list, reload and test Luau packages
-    Lua {
-        #[command(subcommand)]
-        command: LuaCommand,
-    },
-    /// The scripting API: type declarations for every primitive
-    Api {
-        #[command(subcommand)]
-        command: ApiCommand,
-    },
-    /// Show the journal of mutating calls and previews that scripts made
+    /// Show the journal of mutating calls and previews that packages made
     Journal(JournalArgs),
     /// Print a shell completion script, e.g. `vett completions fish | source`
     #[command(after_help = COMPLETIONS_HELP)]
@@ -1864,23 +1851,6 @@ pub struct IssueCreateArgs {
     pub author: AuthorArgs,
 }
 
-pub const TRUST_HELP: &str = "\
-Project packages live in <repo>/.vett/lua/<package>/init.luau. They load only after you trust
-the project, and only while .vett/ is byte-for-byte what you trusted: any change withdraws
-trust until you run `vett trust` again. Untrusted code is never given primitives: showing a
-project only reads what its packages declare.
-
-Capabilities: forge_read, forge_write, vcs_read, vcs_write, store_read, store_write, fs_read,
-fs_write, agent, build, exec, plugin, ui; groups: read, write, all. Trusted projects always
-get read-only access; --grant adds to it.
-
-Examples:
-  vett trust                                  show this repo's packages and trust status
-  vett trust --grant exec,fs_write --allow-exec make
-  vett trust --grant none --yes               trust read-only, without asking
-  vett trust --revoke
-  vett trust --list";
-
 pub const RUN_HELP: &str = "\
 Without --dry-run, the daemon previews the command first. If it would make destructive
 changes, they are shown and you are asked to confirm (on a terminal; elsewhere the command
@@ -1892,29 +1862,8 @@ when the package lists them under `confirm_free`, and fail otherwise.
 --args-json.";
 
 #[derive(Debug, Args)]
-pub struct TrustArgs {
-    /// The project (default: the repository of the current directory)
-    pub path: Option<PathBuf>,
-    /// Trust the tree as it is now, granting these capabilities (comma-separated; `none` for read-only)
-    #[arg(long, value_name = "CAPS", conflicts_with_all = ["revoke", "list"])]
-    pub grant: Option<String>,
-    /// Trust the tree, and let `vett.exec` run this program (repeatable)
-    #[arg(long = "allow-exec", value_name = "PROGRAM", conflicts_with_all = ["revoke", "list"])]
-    pub allow_exec: Vec<String>,
-    /// Forget the project's trust: its packages stop loading
-    #[arg(long, conflicts_with = "list")]
-    pub revoke: bool,
-    /// List every trusted project
-    #[arg(long, conflicts_with = "path")]
-    pub list: bool,
-    /// Trust without asking (the summary is still printed)
-    #[arg(long, short = 'y')]
-    pub yes: bool,
-}
-
-#[derive(Debug, Args)]
 pub struct RunArgs {
-    /// The command, as `vett lua list` shows it
+    /// The command, as its package names it
     pub command: String,
     /// An argument as key=value (repeatable; values are typed, see below)
     #[arg(long, value_name = "KEY=VALUE")]
@@ -1928,71 +1877,6 @@ pub struct RunArgs {
     /// Run unattended, without confirming: destructive calls need the package's `confirm_free`
     #[arg(long, short = 'y')]
     pub yes: bool,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LuaCommand {
-    /// Check packages: local package directories, or (without paths) what the daemon loaded
-    ///
-    /// Exits with status 1 when there are errors.
-    Check {
-        /// Package directories, or directories of packages
-        paths: Vec<PathBuf>,
-    },
-    /// Loaded packages: layer, granted capabilities, tabs, commands and views
-    List,
-    /// Reload every package in the daemon (and read trust again)
-    Reload,
-    /// Write vett's first-party packages into your package directory (<config>/lua)
-    ///
-    /// Files you have not edited are replaced by this vett's versions; your edits are kept
-    /// and listed. Writes the root file (init.luau, which packages load and which tabs
-    /// show) only if there is none. Run `vett lua reload` afterwards for a running daemon.
-    Sync {
-        /// Show what would change; write nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// Replace these packages' files even where you edited them
-        #[arg(long, value_name = "PACKAGE", num_args = 1..)]
-        force: Vec<String>,
-    },
-    /// Run `*_test.luau` files with the `vett.test` harness and fake primitives
-    ///
-    /// No daemon is used: every primitive is a fake the test sets with
-    /// `vett.test.fake(name, fn_or_value)`. Exits with status 1 when a case fails.
-    #[command(after_help = LUA_TEST_HELP)]
-    Test {
-        /// Package directories, or directories of packages (default: this repo's .vett/lua, else .)
-        paths: Vec<PathBuf>,
-    },
-}
-
-pub const LUA_TEST_HELP: &str = "\
-In a test file, vett.test has:
-  case(name, fn)                 a test case; cases run in order
-  fake(primitive, fn_or_value)   what a primitive returns (top level: every case; in a case: that case)
-  calls(primitive)               the arguments of each live call in this case
-  eq(got, want[, msg])           deep equality, failing with a diff; ok(v[, msg])
-  call(fn, args[, opts])         call a package function (`pkg.name`)
-  run(command, args[, opts])     run a command; opts: { dry_run = true, unattended = true }
-  call_export(kind, name, path, args[, opts]), export(kind, name), emit(kind, payload)
-  journal(), logs()              mutating calls and previews in this case; vett.log lines
-
-Example (tools/list_test.luau):
-  vett.test.fake(\"pr.list\", function(args) return { items = {} } end)
-  vett.test.case(\"empty\", function()
-    vett.test.eq(vett.test.run(\"open_prs\", {}), { count = 0 })
-    vett.test.eq(#vett.test.calls(\"pr.list\"), 1)
-  end)";
-
-#[derive(Debug, Subcommand)]
-pub enum ApiCommand {
-    /// Write the Luau declarations (`vett.d.luau`) of every primitive
-    Stubs {
-        /// Write to this file (default: stdout)
-        #[arg(long, short = 'o', value_name = "FILE")]
-        output: Option<PathBuf>,
-    },
 }
 
 #[derive(Debug, Args)]

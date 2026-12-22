@@ -1,25 +1,23 @@
 //! A tab model as a package declares it, and its validation.
 //!
-//! ```luau
-//! tabs = {
-//!     prs = {
-//!         title = "Pull requests", icon = "pr", shortcut = "p", position = 20,
-//!         key = "number",                          -- the cell that identifies a row
-//!         fields = {                               -- typed, queryable cells
-//!             { key = "number", kind = "number" },
-//!             { key = "title", kind = "text", text = true },
-//!             { key = "state", kind = "enum", values = { "open", "closed" }, is = true },
-//!         },
-//!         columns = { { key = "number", title = "#", width = 6 }, { key = "title" } },
-//!         query = "is:open",                       -- always applied, in the daemon
-//!         rules = { { name = "stale", label = "Stale", tone = "warning", when = "updated:<14d" } },
-//!         source = function(ctx) return vett.pr.list({}).items end,
-//!         map = function(rows) return rows end,    -- optional, once per refresh
-//!         actions = { merge = { label = "Merge", key = "m", rows = "one", run = function(ctx) ... end } },
-//!         refresh_on = { "pr.*" }, refresh_every = "5m",
-//!     },
+//! ```json
+//! {
+//!     "title": "Pull requests", "icon": "pr", "shortcut": "p", "position": 20,
+//!     "key": "number",
+//!     "fields": [
+//!         { "key": "number", "kind": "number" },
+//!         { "key": "title", "kind": "text", "text": true },
+//!         { "key": "state", "kind": "enum", "values": ["open", "closed"], "is": true }
+//!     ],
+//!     "columns": [{ "key": "number", "title": "#", "width": 6 }, { "key": "title" }],
+//!     "query": "is:open",
+//!     "rules": [{ "name": "stale", "label": "Stale", "tone": "warning", "when": "updated:<14d" }],
+//!     "actions": { "merge": { "label": "Merge", "key": "m", "rows": "one" } },
+//!     "refresh_on": ["pr.*"], "refresh_every": "5m"
 //! }
 //! ```
+//!
+//! `key` is the cell that identifies a row and `query` the base query, always applied.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;

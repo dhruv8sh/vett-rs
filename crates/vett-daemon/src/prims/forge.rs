@@ -47,7 +47,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
     ("forge::prs", Coverage::Primitive("pr.list")),
     (
         "forge::prs_stream",
-        Coverage::No("streams reach scripts as protocol events"),
+        Coverage::No("streams reach packages as protocol events"),
     ),
     ("forge::issues", Coverage::Primitive("issue.list")),
     ("forge::milestones", Coverage::Primitive("milestone.list")),
@@ -88,9 +88,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
 ];
 
 /// An issue or pull request `number` of `repo` (`owner/name`), with the request's fields.
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, vett_engine::LuauType,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ItemArgs<B> {
     /// `owner/name`.
     pub repo: String,
@@ -367,8 +365,6 @@ async fn issue_plan(cx: &Cx, args: IssueGraphParams) -> Result<IssuePlanDto, Pri
 
 #[cfg(test)]
 mod tests {
-    use vett_engine::LuauType;
-
     use super::*;
 
     #[test]
@@ -387,18 +383,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
             serde_json::json!({"repo": "o/n", "number": 7, "draft": true})
-        );
-    }
-
-    #[test]
-    fn item_args_luau_type_names_every_field() {
-        let t = ItemArgs::<CommentReq>::luau_type();
-        for f in ["repo", "number", "body"] {
-            assert!(t.contains(f), "{f} missing from {t}");
-        }
-        assert!(
-            t.starts_with('{') && t.ends_with('}'),
-            "not a table type: {t}"
         );
     }
 

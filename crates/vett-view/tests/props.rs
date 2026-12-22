@@ -65,7 +65,7 @@ proptest! {
     #[test]
     fn random_sequences_keep_the_cursor_in_bounds(steps in prop::collection::vec(step(), 0..60)) {
         let rt = runtime();
-        let h = rt.block_on(ViewHost::builder(Surface::Tui).build());
+        let h = ViewHost::new(Surface::Tui);
         let mut v: TabView<Toy> = rt.block_on(h.open(info(true)));
         let mut s = snap(1, &["r1", "r2", "r3"]);
         for (i, r) in s.rows.iter_mut().enumerate() {

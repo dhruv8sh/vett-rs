@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use vett_engine::{ErrKind, LuauType, PrimError};
+use vett_engine::{ErrKind, PrimError};
 
 use super::confine::{Roots, io_error};
 
@@ -17,7 +17,7 @@ pub const MAX_READ: u64 = 8 * 1024 * 1024;
 pub const MAX_LIST: usize = 10_000;
 
 /// A file's contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDto {
     /// The canonical path.
     pub path: String,
@@ -75,7 +75,7 @@ fn as_text(buf: Vec<u8>, truncated: bool) -> Option<String> {
 }
 
 /// One directory entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryDto {
     pub name: String,
     /// `file`, `dir` or `symlink` (not followed); `other` for sockets, fifos, devices.
@@ -85,7 +85,7 @@ pub struct EntryDto {
 }
 
 /// A directory listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListingDto {
     pub path: String,
     /// Sorted by name.
@@ -134,7 +134,7 @@ pub fn list(roots: &Roots, path: &str) -> Result<ListingDto, PrimError> {
 }
 
 /// What `fs.write` would do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WritePreviewDto {
     pub path: String,
     pub exists: bool,
@@ -143,7 +143,7 @@ pub struct WritePreviewDto {
 }
 
 /// What `fs.write` did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrittenDto {
     pub path: String,
     pub bytes: u64,
