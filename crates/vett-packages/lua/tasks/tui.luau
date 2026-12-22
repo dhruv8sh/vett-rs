@@ -1,5 +1,5 @@
 --!strict
--- The tasks views' shared logic: layout, detail pane, wizards and keys. `tui.luau` and
+-- The tasks terminal views: layout, detail pane, wizards and keys.
 -- `gui.luau` call `render(model, state, surface)` and `keys(surface)`.
 
 local ui = require("@ui")
@@ -166,11 +166,11 @@ function M.render(model, state, surface: string): any
     )
     local wizard = M.wizard(model, state)
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, RULES),
         main = main,
         detail = if state.detail then M.detail(model.focused) else nil,
         wizard = wizard,
-        wizard_height = if surface == "gui" then 16 else 10,
     })
 end
 
@@ -216,6 +216,7 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
+            scope = "item",
             short = "inspect",
             help = "show or hide the task's details",
             run = function(_model, state)
@@ -233,6 +234,7 @@ function M.keys(_surface: string): any
             end,
         },
         l = {
+            scope = "item",
             short = "launch",
             help = "launch claude for the task",
             run = ui.on_row("task", function(_model, state, r)
@@ -245,6 +247,7 @@ function M.keys(_surface: string): any
             end),
         },
         L = {
+            scope = "item",
             short = "launch with",
             help = "launch with options: prompt, mode, effort and files",
             run = ui.on_row("task", function(_model, state, r)
@@ -252,6 +255,7 @@ function M.keys(_surface: string): any
             end),
         },
         t = {
+            scope = "item",
             short = "terminal",
             help = "open a terminal in the task's worktree",
             run = ui.on_row("task", function(_model, _state, r)
@@ -261,6 +265,7 @@ function M.keys(_surface: string): any
             end),
         },
         c = {
+            scope = "item",
             short = "edit",
             help = "open the task's worktree in the editor",
             run = ui.on_row("task", function(_model, _state, r)
@@ -270,6 +275,7 @@ function M.keys(_surface: string): any
             end),
         },
         x = {
+            scope = "item",
             short = "delete",
             help = "delete the task (asks first)",
             run = ui.on_row("task", function(_model, state, _r)
@@ -277,6 +283,7 @@ function M.keys(_surface: string): any
             end),
         },
         A = {
+            scope = "item",
             short = "abandon",
             help = "abandon the task",
             run = ui.on_row("task", function(_model, _state, r)
@@ -286,6 +293,7 @@ function M.keys(_surface: string): any
         ["+"] = ui.action_key("raise the task's priority", "raise", nil, "raise"),
         ["-"] = ui.action_key("lower the task's priority", "lower", nil, "lower"),
         S = {
+            scope = "item",
             short = "status",
             help = "set the task's status",
             run = ui.on_row("task", function(_model, state, r)
@@ -293,6 +301,7 @@ function M.keys(_surface: string): any
             end),
         },
         p = {
+            scope = "item",
             short = "open PR",
             help = "open the task's pull request (the agent drafts it; asks first)",
             run = ui.on_row("task", function(_model, state, r)
@@ -303,6 +312,7 @@ function M.keys(_surface: string): any
             end),
         },
         y = {
+            scope = "item",
             short = "copy branch",
             help = "copy the task's branch name",
             run = ui.on_row("task", function(_model, _state, r)

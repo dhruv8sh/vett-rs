@@ -387,10 +387,22 @@ async fn every_tab_loads_and_refreshes_cleanly() {
 async fn prs_show_mine_with_ci_conflicts_and_staleness() {
     let w = world().await;
     let s = w.snap("prs").await;
+    assert_eq!(ids(&s), ["o/demo#1", "o/demo#2", "o/demo#3"]);
     assert_eq!(
-        ids(&s),
-        ["o/demo#1", "o/demo#2"],
+        row(&s, "o/demo#3").cells["mine"],
+        Value::Bool(false),
         "someone else's #3 is not mine"
+    );
+    let info = w
+        .models()
+        .catalogue()
+        .tabs
+        .into_iter()
+        .find(|t| t.id.0 == "prs")
+        .unwrap();
+    assert_eq!(
+        info.initial_query, "is:mine sort:urgency-desc",
+        "yours by default, and the user can clear it"
     );
     let one = row(&s, "o/demo#1");
     assert_eq!(text(one, "project"), w.name);
@@ -412,12 +424,10 @@ async fn prs_show_mine_with_ci_conflicts_and_staleness() {
         (1, 1)
     );
     let cols: Vec<&str> = s.columns.iter().map(|c| c.title.as_str()).collect();
-    assert_eq!(
-        cols,
-        [
-            "repo", "#", "title", "", "status", "checks", "reviews", "branch", "updated"
-        ]
-    );
+    assert_eq!(cols, ["pr", "title", "by", "needs", "updated"]);
+    assert_eq!(text(one, "needs"), "conflict ✘ CI");
+    assert_eq!(num(one, "urgency"), 4.0);
+    assert_eq!(one.cells["mine"], Value::Bool(true));
 }
 
 #[tokio::test]
@@ -580,6 +590,27 @@ fn cases(w: &World) -> Vec<Case> {
     let mut v = vec![
         case("prs", "review", &[pr1], json!({}), &["review.start"]),
         case("prs", "merge", &[pr1], json!({}), &["pr.merge"]),
+        case(
+            "prs",
+            "comment",
+            &[pr1],
+            json!({"body": "hi"}),
+            &["forge.comment"],
+        ),
+        case(
+            "prs",
+            "assign",
+            &[pr1, pr2],
+            json!({"add": "alice bob"}),
+            &["forge.add_assignees", "forge.add_assignees"],
+        ),
+        case(
+            "prs",
+            "status",
+            &[pr1],
+            json!({"status": "Done"}),
+            &["forge.set_status"],
+        ),
         case("prs", "draft", &[pr2], json!({}), &["pr.set_draft"]),
         case(
             "prs",

@@ -72,12 +72,12 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = BG2;
     v.widgets.inactive.bg_fill = BG3;
     // Visible outlines on idle controls (checkboxes, dropdowns, text boxes).
-    v.widgets.inactive.bg_stroke = Stroke::new(1.2, TEXT3);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE_HI);
     v.widgets.noninteractive.weak_bg_fill = BG2;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.hovered.weak_bg_fill = BG3;
     v.widgets.hovered.bg_fill = BG3;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.2, TEXT2);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT3);
     v.widgets.active.weak_bg_fill = BG3;
     v.widgets.active.bg_stroke = Stroke::new(1.0, LINE_HI);
     v.widgets.open.weak_bg_fill = BG3;
@@ -105,7 +105,7 @@ pub fn apply(ctx: &egui::Context) {
         .into();
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
-        s.spacing.interact_size.y = 26.0;
+        s.spacing.interact_size.y = 30.0;
         s.spacing.icon_width = 16.0;
         s.spacing.icon_width_inner = 9.0;
         s.spacing.menu_margin = Margin::same(6);

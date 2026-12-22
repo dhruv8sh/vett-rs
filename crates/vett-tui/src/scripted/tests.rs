@@ -98,6 +98,7 @@ fn info(id: &str, position: i32) -> TabInfo {
             Field::new("name", SchemaKind::Text).text(),
             Field::new("project", SchemaKind::Text),
         ]),
+        initial_query: String::new(),
     }
 }
 
@@ -392,6 +393,7 @@ fn table_fields_are_optional() {
             empty: None,
             lines: None,
             align: None,
+            tint: None,
         }
     );
     assert_eq!(
@@ -402,6 +404,7 @@ fn table_fields_are_optional() {
             empty: Some("none".into()),
             lines: None,
             align: None,
+            tint: None,
         }
     );
 }
@@ -455,7 +458,10 @@ fn content_widgets_decode() {
         ok(r#"{ type = "tree", cursor = 1, nodes = { { text = "root", children = { { text = "leaf", tone = "info", id = "l" } } } } }"#),
         TuiWidget::Tree { nodes, cursor: Some(1) } if nodes[0].children.len() == 1
     ));
-    assert_eq!(ok(r#"{ type = "hints" }"#), TuiWidget::Hints {});
+    assert_eq!(
+        ok(r#"{ type = "hints" }"#),
+        TuiWidget::Hints { scope: None }
+    );
     assert!(matches!(
         ok(r#"{ type = "empty", text = "nothing" }"#),
         TuiWidget::Empty { .. }
@@ -1046,8 +1052,8 @@ async fn table_draws_cursor_selection_and_tags() {
     assert_eq!(y, 2);
     assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
     // c is selected.
-    assert!(line_text(&buf, 3).starts_with("☑"), "{}", screen(&buf));
-    assert!(line_text(&buf, 1).starts_with("☐"), "{}", screen(&buf));
+    assert!(line_text(&buf, 3).starts_with("[x]"), "{}", screen(&buf));
+    assert!(line_text(&buf, 1).starts_with("[ ]"), "{}", screen(&buf));
     // The tag, in its tone.
     let (x, y) = find_text(&buf, "hot").unwrap();
     assert_eq!(y, 2);
@@ -1178,7 +1184,13 @@ async fn blocks_lists_trees_and_text_render() {
 #[tokio::test]
 async fn hints_show_view_and_builtin_keys() {
     let v = instance(snap("items", 1, vec![])).await;
-    let (buf, _) = draw_tree(&TuiWidget::Hints {}, &v, &FormUi::default(), 200, 1);
+    let (buf, _) = draw_tree(
+        &TuiWidget::Hints { scope: None },
+        &v,
+        &FormUi::default(),
+        200,
+        1,
+    );
     let line = line_text(&buf, 0);
     // Built-in (global) keys are always collapsed behind `?`.
     assert_eq!(line.trim_end(), "… ? more", "{line}");
@@ -1186,7 +1198,7 @@ async fn hints_show_view_and_builtin_keys() {
         short: None,
         key: "d".into(),
         help: "delete".into(),
-        from_view: true,
+        scope: vett_view::Scope::Package,
     }]);
     assert_eq!(l.to_string(), "d delete");
 }
@@ -1215,8 +1227,8 @@ async fn forms_render_masked_and_focused() {
     assert!(s.contains("Token   ••"), "{s}");
     assert!(!s.contains("pw"));
     assert!(s.contains("‹ bug ›"), "{s}");
-    assert!(s.contains("Draft   ☑"), "{s}");
-    assert!(s.contains("☐ a") && s.contains("☑ b"), "{s}");
+    assert!(s.contains("Draft   [x]"), "{s}");
+    assert!(s.contains("[ ] a") && s.contains("[x] b"), "{s}");
     assert!(s.contains("[ Create ]"), "{s}");
     // The text cursor sits after the text on the focused field.
     let (x, y) = find_text(&buf, "hello").unwrap();
@@ -2108,7 +2120,7 @@ fn kh(key: &str, help: &str) -> KeyHelp {
         key: key.into(),
         help: help.into(),
         short: None,
-        from_view: true,
+        scope: vett_view::Scope::Package,
     }
 }
 
@@ -2277,14 +2289,14 @@ fn the_bar_shows_short_names_falling_back_to_the_first_word() {
             key: "n".into(),
             help: "new task in the selected project".into(),
             short: Some("new".into()),
-            from_view: true,
+            scope: vett_view::Scope::Package,
         },
         kh("t", "terminal in the project"),
         KeyHelp {
             key: "j".into(),
             help: "down".into(),
             short: Some(vett_view::Builtin::Down.short().into()),
-            from_view: false,
+            scope: vett_view::Scope::Global,
         },
     ];
     assert_eq!(
@@ -2373,7 +2385,7 @@ async fn table_draws_column_lines_and_aligns_text() {
     assert!(!body.contains('│'), "{body}");
     assert_eq!(
         body.chars().position(|c| c == 'a'),
-        Some(3),
+        Some(4),
         "left: after the mark and the spacing"
     );
 
@@ -2444,13 +2456,13 @@ async fn the_bar_shows_view_keys_and_collapses_the_global_ones() {
             short: Some("new".into()),
             key: "n".into(),
             help: "new thing".into(),
-            from_view: true,
+            scope: vett_view::Scope::Package,
         },
         KeyHelp {
             short: Some("down".into()),
             key: "j".into(),
             help: "move down".into(),
-            from_view: false,
+            scope: vett_view::Scope::Global,
         },
     ];
     let line = render::hints_fit(&keys, 80).to_string();
@@ -2460,10 +2472,10 @@ async fn the_bar_shows_view_keys_and_collapses_the_global_ones() {
 }
 
 #[tokio::test]
-async fn table_shows_no_boxes_until_something_is_selected() {
+async fn table_always_shows_boxes() {
     let v = instance(snap("t", 1, vec![row("a", "alpha")])).await;
     let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 30, 3);
-    assert!(!screen(&buf).contains('☐'), "{}", screen(&buf));
+    assert!(screen(&buf).contains("[ ]"), "{}", screen(&buf));
 }
 
 #[tokio::test]
@@ -2503,4 +2515,220 @@ async fn bare_digits_are_the_views_and_alt_switches_tabs_too() {
         .key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))
         .await;
     assert_eq!(h.app.active(), Some(&TabId::from("other")));
+}
+
+// ------------------------------------------------------------------ mouse
+
+use super::mouse::{self, Click};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+/// Draws the app and sends it `kind` at the first `text` on screen, `dx` cells into it.
+async fn mouse_at(
+    app: &mut ScriptedApp,
+    kind: MouseEventKind,
+    text: &str,
+    dx: u16,
+    modifiers: KeyModifiers,
+) -> Vec<Out> {
+    let (buf, drawn) = app_screen(app, 100, 24);
+    let (x, y) =
+        find_text(&buf, text).unwrap_or_else(|| panic!("no `{text}` in\n{}", screen(&buf)));
+    let ev = MouseEvent {
+        kind,
+        column: x + dx,
+        row: y,
+        modifiers,
+    };
+    app.mouse(ev, &drawn.hits).await
+}
+
+async fn click(app: &mut ScriptedApp, text: &str) -> Vec<Out> {
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse_at(app, left, text, 0, KeyModifiers::NONE).await
+}
+
+fn cursor(app: &ScriptedApp) -> Option<usize> {
+    app.active_tab().unwrap().view.cursor()
+}
+
+#[tokio::test]
+async fn clicks_highlight_tick_and_extend_rows() {
+    let mut h = connected().await;
+    click(&mut h.app, "b ").await;
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let (_, drawn) = app_screen(&h.app, 100, 24);
+    let rows: Vec<_> = drawn
+        .hits
+        .iter()
+        .filter(|x| matches!(x.click, Click::Row(_)))
+        .map(|x| x.area)
+        .collect();
+    assert_eq!(rows.len(), 3);
+    let at = |i: usize, dx: u16, modifiers| MouseEvent {
+        kind: left,
+        column: rows[i].x + dx,
+        row: rows[i].y,
+        modifiers,
+    };
+    h.app
+        .mouse(at(2, 10, KeyModifiers::NONE), &drawn.hits)
+        .await;
+    assert_eq!(cursor(&h.app), Some(2));
+    let selected = |h: &Harness| h.app.active_tab().unwrap().view.selected().len();
+    assert_eq!(selected(&h), 0, "a plain click selects nothing");
+    h.app.mouse(at(0, 1, KeyModifiers::NONE), &drawn.hits).await;
+    assert_eq!(
+        (cursor(&h.app), selected(&h)),
+        (Some(0), 1),
+        "the box ticks"
+    );
+    h.app
+        .mouse(at(0, 10, KeyModifiers::CONTROL), &drawn.hits)
+        .await;
+    assert_eq!(selected(&h), 0, "ctrl toggles");
+    h.app
+        .mouse(at(2, 10, KeyModifiers::SHIFT), &drawn.hits)
+        .await;
+    assert_eq!(
+        (cursor(&h.app), selected(&h)),
+        (Some(2), 3),
+        "shift extends"
+    );
+}
+
+#[tokio::test]
+async fn a_scrolled_tables_rows_are_the_ones_on_screen() {
+    let mut h = connected().await;
+    let rows = (0..40).map(|i| row(&format!("r{i:02}"), "alpha")).collect();
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 2, rows)))
+        .await;
+    h.app.set_table_height(Some(5)).await;
+    h.app.key(key('G')).await;
+    assert_eq!(cursor(&h.app), Some(39));
+    click(&mut h.app, "r36").await;
+    assert_eq!(cursor(&h.app), Some(36));
+}
+
+#[tokio::test]
+async fn hints_tabs_and_the_status_line_are_clickable() {
+    let mut h = connected().await;
+    let out = click(&mut h.app, "y copy").await;
+    assert_eq!(out, [Out::Copy("a".into())]);
+    // The word, not just the key.
+    let left = MouseEventKind::Down(MouseButton::Left);
+    h.app
+        .tick(std::time::Instant::now() + super::shell::NOTICE_TTL * 2);
+    mouse_at(&mut h.app, left, "? help", 4, KeyModifiers::NONE).await;
+    assert_eq!(h.app.mode(), &Mode::Help);
+    click(&mut h.app, "Keys").await;
+    assert_eq!(h.app.mode(), &Mode::Normal);
+    click(&mut h.app, "2 ").await;
+    assert_ne!(h.app.active(), Some(&TabId::from("items")));
+}
+
+#[tokio::test]
+async fn forms_work_with_the_mouse() {
+    let mut h = harness().await;
+    h.app
+        .connect(catalogue(1, vec![info("new", 0)]), Vec::new())
+        .await;
+    h.app
+        .server(ServerMsg::Snapshot(snap("new", 1, vec![])))
+        .await;
+    let left = MouseEventKind::Down(MouseButton::Left);
+    for c in "abcd".chars() {
+        h.app.key(key(c)).await;
+    }
+    // Between `b` and `c`.
+    mouse_at(&mut h.app, left, "abcd", 2, KeyModifiers::NONE).await;
+    h.app.key(key('X')).await;
+    click(&mut h.app, "Draft").await;
+    click(&mut h.app, "[ ] b").await;
+    click(&mut h.app, "‹ bug").await;
+    click(&mut h.app, "feat").await;
+    let values = h.app.active_tab().unwrap().view.form_values("new");
+    assert_eq!(values["title"], "abXcd");
+    assert_eq!(values["draft"], json!(true));
+    assert_eq!(values["labels"], json!(["b"]));
+    assert_eq!(values["kind"], "feat");
+    let out = click(&mut h.app, "[ Create ]").await;
+    assert!(matches!(sent(&out)[..], [ClientMsg::Action(_)]), "{out:?}");
+}
+
+#[tokio::test]
+async fn pages_lists_and_overlays_take_clicks_where_they_are_drawn() {
+    let v = instance(snap("t", 1, vec![])).await;
+    let hits = |src: &str| draw_tree(&ok(src), &v, &FormUi::default(), 40, 10).1.hits;
+    let h = hits(
+        r#"{ type = "tabs", selected = 1, select = { state_key = "page" }, pages = {
+            { title = "One", child = { type = "text", text = "1" } }, { title = "Two", child = { type = "text", text = "2" } } } }"#,
+    );
+    assert!(
+        matches!(mouse::at(&h, 2, 0), Some(Click::Page { index: 1, .. })),
+        "{h:?}"
+    );
+    assert!(
+        matches!(mouse::at(&h, 9, 0), Some(Click::Page { index: 2, .. })),
+        "{h:?}"
+    );
+    assert_eq!(mouse::at(&h, 2, 1), None);
+
+    // In a scroll: offset by what is scrolled away, and clipped to the area.
+    let h = hits(
+        r#"{ type = "block", child = { type = "scroll", offset = 1, max_height = 2, child = { type = "list", items = {
+            { text = "a", effect = { notify = "a" } }, { text = "b", effect = { notify = "b" } },
+            { text = "c", effect = { notify = "c" } }, { text = "d", effect = { notify = "d" } } } } } }"#,
+    );
+    assert_eq!(
+        mouse::at(&h, 2, 1),
+        Some(&Click::Effect(json!({ "notify": "b" })))
+    );
+    assert_eq!(
+        mouse::at(&h, 2, 2),
+        Some(&Click::Effect(json!({ "notify": "c" })))
+    );
+    assert_eq!(mouse::at(&h, 2, 3), None);
+
+    // An overlay covers what is under it; beside it closes.
+    let h = hits(
+        r#"{ type = "overlay", width = 50, height = 50, top = { type = "text", text = "top" },
+            child = { type = "list", items = { { text = "a", effect = { notify = "a" } } } } }"#,
+    );
+    assert_eq!(mouse::at(&h, 0, 0), Some(&Click::Key("esc".into())));
+    assert_eq!(mouse::at(&h, 20, 5), Some(&Click::Nothing));
+}
+
+#[tokio::test]
+async fn a_confirmation_is_answered_by_its_buttons_only() {
+    let mut h = connected().await;
+    let out = h.app.key(key('d')).await;
+    let ClientMsg::Action(req) = sent(&out)[0] else {
+        panic!("{out:?}")
+    };
+    h.app
+        .server(ServerMsg::ActionResponse(ActionResponse {
+            id: req.id,
+            outcome: ActionOutcome::NeedsConfirmation {
+                preview: json!({}),
+                token: ConfirmToken("t".into()),
+            },
+        }))
+        .await;
+    assert!(matches!(h.app.mode(), Mode::Confirm { .. }));
+    nothing(
+        &mouse_at(
+            &mut h.app,
+            MouseEventKind::ScrollDown,
+            "Confirm",
+            0,
+            KeyModifiers::NONE,
+        )
+        .await,
+    );
+    nothing(&click(&mut h.app, "Confirm").await);
+    nothing(&click(&mut h.app, "1 Items").await);
+    assert!(matches!(h.app.mode(), Mode::Confirm { .. }), "still open");
+    let out = click(&mut h.app, "y run").await;
+    assert!(matches!(sent(&out)[..], [ClientMsg::Confirm(_)]), "{out:?}");
 }

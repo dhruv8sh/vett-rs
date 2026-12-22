@@ -38,6 +38,7 @@ fn row(id: &str, cells: &[(&str, Value)]) -> Row {
             .collect::<BTreeMap<_, _>>(),
         tag: None,
         prompt: None,
+        styles: BTreeMap::default(),
     }
 }
 

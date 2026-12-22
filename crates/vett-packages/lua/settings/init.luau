@@ -1,8 +1,8 @@
 --!strict
--- Settings: the model is in `model.luau`, the views from `@ui` over `common.luau`.
+-- Settings: the model is in `model.luau`, the views from `@ui` over `tui.luau` and `gui.luau`.
 
 local model = require("./model")
-local common = require("./common")
+local tui = require("./tui")
 local ui = require("@ui")
 local gui = require("./gui")
 
@@ -15,10 +15,7 @@ return vett.package({
     tabs = model.tabs,
     views = ui.views({
         tab = "settings",
-        render = common.render,
-        keys = common.keys,
-        toolbar = gui.toolbar,
-        tui = { section = 0, scope = "global" },
-        gui = { section = 0, scope = "global", detail = true },
+        tui = { render = tui.render, keys = tui.keys, state = { section = 0, scope = "global" } },
+        gui = { render = gui.render, keys = gui.keys, toolbar = gui.toolbar, state = { section = 0, scope = "global", detail = true } },
     }),
 })

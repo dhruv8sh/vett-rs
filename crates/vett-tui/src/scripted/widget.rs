@@ -89,6 +89,9 @@ pub struct ListItem {
     pub badge: Option<String>,
     #[serde(default)]
     pub id: Option<String>,
+    /// Runs when the item is clicked, as a key's effects do.
+    #[serde(default)]
+    pub effect: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
@@ -287,6 +290,9 @@ pub enum TuiWidget {
         /// Cell text alignment; default centered.
         #[serde(default)]
         align: Option<Align>,
+        /// Colour each row's text by its rule tag's tone; default true.
+        #[serde(default)]
+        tint: Option<bool>,
     },
     List {
         #[serde(deserialize_with = "list")]
@@ -342,8 +348,10 @@ pub enum TuiWidget {
         fields: Vec<FormFieldSpec>,
         submit: Submit,
     },
-    /// The key help of the view's keys and the built-ins.
-    Hints {},
+    /// The key hints, of one `scope` or of all.
+    Hints {
+        scope: Option<vett_view::Scope>,
+    },
     Empty {
         text: String,
     },
@@ -366,7 +374,7 @@ pub enum TuiWidget {
         /// 1-based.
         #[serde(deserialize_with = "positive")]
         selected: u16,
-        /// For the GUI's clickable titles; the TUI ignores it.
+        /// Makes the titles clickable.
         #[serde(default)]
         select: Option<TabSelect>,
     },
@@ -511,9 +519,10 @@ impl DefaultView for TuiWidget {
                         empty: None,
                         lines: None,
                         align: None,
+                        tint: None,
                     }
                     .into(),
-                    TuiWidget::Hints {}.into(),
+                    TuiWidget::Hints { scope: None }.into(),
                 ],
                 sizes: Some(vec![Size::Fill(1), Size::Len(1)]),
                 gap: None,

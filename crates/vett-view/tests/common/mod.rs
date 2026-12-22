@@ -92,6 +92,7 @@ pub fn info(with_project: bool) -> TabInfo {
         position: 0,
         parent: None,
         schema: schema(with_project),
+        initial_query: String::new(),
     }
 }
 

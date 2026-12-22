@@ -1,5 +1,5 @@
 --!strict
--- The worktrees views' shared logic: layout, detail pane, wizards and keys.
+-- The worktrees terminal views: layout, detail pane, wizards and keys.
 
 local ui = require("@ui")
 
@@ -128,11 +128,11 @@ function M.render(model, state, surface: string): any
         table.insert(extra, string.format("%d removable", removable))
     end
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, RULES),
         main = ui.block(ui.title(model, table.concat(extra, " · ")), ui.tbl(nil, "no worktrees")),
         detail = if state.detail then M.detail(model.focused) else nil,
         wizard = M.wizard(model, state),
-        wizard_height = if surface == "gui" then 12 else 7,
     })
 end
 
@@ -148,6 +148,7 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
+            scope = "item",
             short = "inspect",
             help = "show or hide the worktree's details",
             run = function(_model, state)
@@ -156,6 +157,7 @@ function M.keys(_surface: string): any
         },
         esc = ui.esc_key(),
         t = {
+            scope = "item",
             short = "terminal",
             help = "open a terminal in the worktree",
             run = present(function(_m, _s, r)
@@ -163,6 +165,7 @@ function M.keys(_surface: string): any
             end),
         },
         c = {
+            scope = "item",
             short = "edit",
             help = "open the worktree in the editor",
             run = present(function(_m, _s, r)
@@ -170,6 +173,7 @@ function M.keys(_surface: string): any
             end),
         },
         l = {
+            scope = "item",
             short = "agent",
             help = "launch an agent in the worktree (asks if one already runs)",
             run = present(function(_m, state, r)
@@ -188,6 +192,7 @@ function M.keys(_surface: string): any
             end),
         },
         x = {
+            scope = "item",
             short = "remove",
             help = "remove the worktree (asks first; branches kept)",
             run = ui.on_row("worktree", function(_m, state, _r)
@@ -216,6 +221,7 @@ function M.keys(_surface: string): any
             end,
         },
         y = {
+            scope = "item",
             short = "copy path",
             help = "copy the worktree's path",
             run = ui.on_row("worktree", function(_m, _s, r)

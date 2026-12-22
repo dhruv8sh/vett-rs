@@ -4,11 +4,14 @@
 //! `duration` field's number of milliseconds a duration. `{label, uri}` tables become links
 //! and `{text, tone}` tables badges. A row's id is its `key` cell; rows without one, or
 //! repeating one, are dropped and reported, because deltas address rows by id.
+//!
+//! A row's `styles` table is not a cell: it maps column keys to cell styles, each a tone
+//! name (`"danger"`) or `{tone?, bold?, dim?, italic?}`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value as Json;
-use vett_protocol::{FieldKind, Row, RowId, Schema, Tone, Value};
+use vett_protocol::{CellStyle, FieldKind, Row, RowId, Schema, Tone, Value};
 
 /// Rows a refresh may hold. More are cut and reported: a view cannot use them, and the
 /// snapshot must stay small enough to send.
@@ -23,6 +26,34 @@ pub struct Built {
 
 fn tone(s: &str) -> Tone {
     serde_json::from_value(Json::String(s.to_owned())).unwrap_or_default()
+}
+
+/// A cell style from a script: a tone name, or `{tone?, bold?, dim?, italic?}`.
+pub fn style(v: &Json) -> Option<CellStyle> {
+    let flag =
+        |m: &serde_json::Map<String, Json>, k: &str| m.get(k).and_then(Json::as_bool) == Some(true);
+    match v {
+        Json::String(s) => Some(CellStyle {
+            tone: Some(tone(s)),
+            ..CellStyle::default()
+        }),
+        Json::Object(m) => Some(CellStyle {
+            tone: m.get("tone").and_then(Json::as_str).map(tone),
+            bold: flag(m, "bold"),
+            dim: flag(m, "dim"),
+            italic: flag(m, "italic"),
+        }),
+        _ => None,
+    }
+}
+
+fn styles(v: Option<&Json>) -> BTreeMap<String, CellStyle> {
+    let Some(Json::Object(m)) = v else {
+        return BTreeMap::new();
+    };
+    m.iter()
+        .filter_map(|(k, v)| style(v).map(|s| (k.clone(), s)))
+        .collect()
 }
 
 /// A JSON value as a cell of the given field kind (`None` when the cell has no field).
@@ -120,6 +151,7 @@ pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
         }
         let cells: BTreeMap<String, Value> = m
             .iter()
+            .filter(|(k, _)| k.as_str() != "styles")
             .map(|(k, v)| {
                 (
                     k.clone(),
@@ -135,6 +167,7 @@ pub fn build(data: &Json, key: &str, schema: &Schema) -> Result<Built, String> {
             cells,
             tag: None,
             prompt: None,
+            styles: styles(m.get("styles")),
         });
     }
     if not_table > 0 {
@@ -249,6 +282,21 @@ mod tests {
         assert_eq!(r.cells["f"], Value::Float(1.5));
         assert!(matches!(r.cells["m"], Value::Map(_)));
         assert_eq!(b.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rows_styles_are_cell_styles_not_a_cell() {
+        let b = build(
+            &json!([{"n": 1, "styles": {"t": "danger", "u": {"bold": true, "tone": "info"}, "v": 3}}]),
+            "n",
+            &schema(),
+        )
+        .unwrap();
+        let r = &b.rows[0];
+        assert!(!r.cells.contains_key("styles"));
+        assert_eq!(r.styles["t"].tone, Some(Tone::Danger));
+        assert!(r.styles["u"].bold && r.styles["u"].tone == Some(Tone::Info));
+        assert!(!r.styles.contains_key("v"), "a number is not a style");
     }
 
     #[test]

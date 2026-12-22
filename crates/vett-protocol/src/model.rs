@@ -45,6 +45,46 @@ macro_rules! string_id {
 string_id!(TabId);
 string_id!(RowId);
 
+/// How one cell is drawn: a colour intent and text modifiers. Frontends map the tone to
+/// their palette (a terminal's named colours, the GUI's theme). Unset parts take the
+/// row's look (its rule tag's tone).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellStyle {
+    /// Colour intent; unset takes the row's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// Bold text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    /// Dimmed text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dim: bool,
+    /// Italic text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if signature"
+)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl CellStyle {
+    /// `self` laid over `under`: a tone set here wins, modifiers add up.
+    #[must_use]
+    pub fn over(&self, under: &CellStyle) -> CellStyle {
+        CellStyle {
+            tone: self.tone.or(under.tone),
+            bold: self.bold || under.bold,
+            dim: self.dim || under.dim,
+            italic: self.italic || under.italic,
+        }
+    }
+}
+
 /// The tag the first matching model rule gave a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleTag {
@@ -71,6 +111,9 @@ pub struct Row {
     /// A prompt the matching rule prefilled, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Per-cell styles by column key: the source's own, over the columns' declared ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub styles: BTreeMap<String, CellStyle>,
 }
 
 impl Row {
@@ -81,6 +124,7 @@ impl Row {
             cells: BTreeMap::new(),
             tag: None,
             prompt: None,
+            styles: BTreeMap::new(),
         }
     }
 

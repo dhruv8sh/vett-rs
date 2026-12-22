@@ -375,6 +375,7 @@ impl Models {
                         });
                         row.prompt.clone_from(&rule.prompt);
                     }
+                    tab.style_cells(row);
                 }
                 next.total = kept.len() as u64;
                 next.rows = kept;

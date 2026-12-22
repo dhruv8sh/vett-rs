@@ -1,4 +1,4 @@
-//! The window: tab bar, query field, project focus, toasts, the confirmation dialog, the
+//! The window: a vertical tab rail, query field, project focus, toasts, the confirmation dialog, the
 //! diagnostics panel and the active tab's view.
 
 use std::time::Duration;
@@ -9,9 +9,13 @@ use super::keys;
 use super::render::{self, Cx, FormBuffers};
 use super::session::{Bridge, ToUi};
 use super::shell::{Body, Command, Frame, Level, Status, UiEffect};
+use crate::components as c;
+use crate::icons::{self, Icon};
 use crate::theme;
 
 const TOAST_SECS: u64 = 6;
+/// Where a toast's text wraps, in points.
+const TOAST_WIDTH: f32 = 340.0;
 
 pub struct ScriptedApp {
     bridge: Bridge,
@@ -20,6 +24,21 @@ pub struct ScriptedApp {
     focus_query: bool,
     forms: FormBuffers,
     show_diagnostics: bool,
+    /// The rail shows icons only.
+    nav_collapsed: bool,
+    /// When the active tab last changed (egui time), for the body's fade-in.
+    switched_at: f64,
+}
+
+const NAV_WIDE: f32 = 208.0;
+const NAV_NARROW: f32 = 60.0;
+const NAV_ROW: f32 = 38.0;
+const FADE_SECS: f32 = 0.22;
+
+/// Ease out (cubic): fast start, soft landing.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 impl ScriptedApp {
@@ -31,6 +50,8 @@ impl ScriptedApp {
             focus_query: false,
             forms: FormBuffers::default(),
             show_diagnostics: false,
+            nav_collapsed: false,
+            switched_at: 0.0,
         }
     }
 
@@ -42,8 +63,11 @@ impl ScriptedApp {
         while let Ok(u) = self.bridge.updates.try_recv() {
             match u {
                 ToUi::Frame(f) => {
-                    let query_changed =
-                        f.query != self.frame.query || f.active != self.frame.active;
+                    let switched = f.active != self.frame.active;
+                    let query_changed = f.query != self.frame.query || switched;
+                    if switched {
+                        self.switched_at = ctx.input(|i| i.time);
+                    }
                     self.frame = *f;
                     if query_changed {
                         self.query.clone_from(&self.frame.query);
@@ -76,41 +100,270 @@ impl ScriptedApp {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui) {
+    /// The tab rail: icon and title per tab, a selection pill that slides between rows, hover
+    /// highlights that fade, and a collapse toggle (the width animates).
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn nav(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tabs = self.frame.tabs.clone();
+        let wide = 1.0
+            - ctx.animate_bool_with_time_and_easing(
+                egui::Id::unique("nav-collapse"),
+                self.nav_collapsed,
+                0.2,
+                ease_out,
+            );
+        ui.add_space(14.0);
+        // Brand.
         ui.horizontal(|ui| {
-            let tabs = self.frame.tabs.clone();
-            for (id, title) in tabs {
-                let on = self.frame.slot.as_ref() == Some(&id);
-                if ui
-                    .selectable_label(on, RichText::new(&title).strong())
-                    .clicked()
-                {
-                    self.send(Command::SelectTab(id));
+            ui.add_space(14.0);
+            let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 8.0, theme::ACCENT);
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                "v",
+                egui::FontId::new(17.0, theme::bold()),
+                theme::BG0,
+            );
+            if wide > 0.4 {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("vett")
+                        .font(egui::FontId::new(18.0, theme::bold()))
+                        .color(theme::TEXT.gamma_multiply(wide)),
+                );
+            }
+        });
+        ui.add_space(18.0);
+        let top = ui.cursor().top();
+        let left = ui.max_rect().left() + 8.0;
+        let width = ui.available_width() - 16.0;
+        let active = tabs
+            .iter()
+            .position(|(id, _)| self.frame.slot.as_ref() == Some(id));
+        // The pill: its y glides to the active row.
+        if let Some(i) = active {
+            let y = ctx.animate_value_with_time(
+                egui::Id::unique("nav-pill"),
+                top + i as f32 * (NAV_ROW + 4.0),
+                0.18,
+            );
+            let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(width, NAV_ROW));
+            ui.painter().rect_filled(pill, 10.0, theme::BG3);
+        }
+        for (i, (id, title)) in tabs.iter().enumerate() {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(left, top + i as f32 * (NAV_ROW + 4.0)),
+                egui::vec2(width, NAV_ROW),
+            );
+            let resp = ui
+                .interact(rect, egui::Id::unique(("nav", &id.0)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = if wide < 0.5 {
+                resp.on_hover_text(title)
+            } else {
+                resp
+            };
+            let on = active == Some(i);
+            let hover = ctx.animate_bool_with_time(resp.id, resp.hovered() && !on, 0.12);
+            if hover > 0.0 {
+                ui.painter()
+                    .rect_filled(rect, 10.0, theme::BG2.gamma_multiply(hover));
+            }
+            let color = if on {
+                theme::TEXT
+            } else {
+                c::mix(theme::TEXT3, theme::TEXT2, hover)
+            };
+            let icon_x = rect.left() + 13.0 + (1.0 - wide) * ((width - 18.0) / 2.0 - 13.0 + 2.0);
+            let icon = egui::Rect::from_center_size(
+                egui::pos2(icon_x + 9.0, rect.center().y),
+                egui::vec2(18.0, 18.0),
+            );
+            icons::paint(ui.painter(), icon, Icon::for_tab(&id.0), color);
+            if wide > 0.05 {
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.text(
+                    egui::pos2(icon.right() + 12.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    theme::ui_font(14.0),
+                    color.gamma_multiply(wide),
+                );
+            }
+            if resp.clicked() {
+                self.send(Command::SelectTab(id.clone()));
+            }
+        }
+        // Footer: diagnostics and collapse.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(12.0);
+            let n = self.frame.diagnostics.len();
+            let rows = [
+                (
+                    if self.nav_collapsed {
+                        Icon::Expand
+                    } else {
+                        Icon::Collapse
+                    },
+                    if self.nav_collapsed {
+                        "Expand"
+                    } else {
+                        "Collapse"
+                    }
+                    .to_owned(),
+                    false,
+                    0,
+                ),
+                (
+                    Icon::Bug,
+                    "Diagnostics".to_owned(),
+                    self.show_diagnostics,
+                    1,
+                ),
+            ];
+            for (icon, label, on, which) in rows {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 34.0),
+                    egui::Sense::click(),
+                );
+                let rect = rect.shrink2(egui::vec2(8.0, 0.0));
+                let hover = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                let fill = if on {
+                    theme::BG3
+                } else {
+                    theme::BG2.gamma_multiply(hover)
+                };
+                ui.painter().rect_filled(rect, 9.0, fill);
+                let color = c::mix(
+                    theme::TEXT3,
+                    theme::TEXT,
+                    hover.max(f32::from(u8::from(on))),
+                );
+                let icon_x =
+                    rect.left() + 13.0 + (1.0 - wide) * ((width - 18.0) / 2.0 - 13.0 + 2.0);
+                let ir = egui::Rect::from_center_size(
+                    egui::pos2(icon_x + 8.0, rect.center().y),
+                    egui::vec2(16.0, 16.0),
+                );
+                icons::paint(ui.painter(), ir, icon, color);
+                if which == 1 && n > 0 {
+                    let c = ir.right_top() + egui::vec2(1.0, 1.0);
+                    ui.painter().circle_filled(c, 4.0, theme::YELLOW);
                 }
+                if wide > 0.05 {
+                    let t = if which == 1 && n > 0 {
+                        format!("{label} ({n})")
+                    } else {
+                        label
+                    };
+                    ui.painter().with_clip_rect(rect).text(
+                        egui::pos2(ir.right() + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        t,
+                        theme::ui_font(13.0),
+                        color.gamma_multiply(wide),
+                    );
+                }
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    if which == 0 {
+                        self.nav_collapsed = !self.nav_collapsed;
+                    } else {
+                        self.show_diagnostics = !self.show_diagnostics;
+                    }
+                }
+                ui.add_space(2.0);
+            }
+        });
+    }
+
+    /// The header: search field, project focus and the connection state.
+    fn header(&mut self, ui: &mut Ui) {
+        ui.add_space(14.0);
+        let title = self
+            .frame
+            .tabs
+            .iter()
+            .find(|(id, _)| self.frame.slot.as_ref() == Some(id))
+            .map(|(id, t)| (Icon::for_tab(&id.0), t.clone()));
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            if let Some((icon, t)) = &title {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                icons::paint(ui.painter(), r, *icon, theme::TEXT2);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t)
+                        .font(egui::FontId::new(19.0, theme::bold()))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(16.0);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let n = self.frame.diagnostics.len();
-                let label = if n == 0 {
-                    "diagnostics".to_owned()
-                } else {
-                    format!("diagnostics ({n})")
-                };
-                ui.toggle_value(&mut self.show_diagnostics, label);
+                self.status(ui);
+                ui.add_space(4.0);
+                let keys = ui.add(c::IconButton::new(Icon::Keyboard, "Keys"));
+                egui::Popup::menu(&keys)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| render::key_list(ui, &self.frame));
+                ui.add_space(4.0);
                 self.focus_picker(ui);
-                match &self.frame.status {
-                    Status::Connected => {
-                        ui.label(RichText::new("connected").color(theme::GREEN).small());
-                    }
-                    Status::Connecting { attempt, error } => {
-                        let t = match error {
-                            Some(e) => format!("reconnecting ({attempt}): {e}"),
-                            None => "connecting".into(),
-                        };
-                        ui.label(RichText::new(t).color(theme::YELLOW).small());
-                    }
-                }
+                ui.add_space(8.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(420.0_f32.min(ui.available_width()));
+                    self.query_bar(ui);
+                });
             });
         });
+        for p in &self.frame.problems {
+            ui.add_space(6.0);
+            c::alert(ui, c::Tone::Warning, p);
+        }
+        ui.add_space(12.0);
+    }
+
+    /// A pill: a dot (it pulses while connecting) and the state.
+    fn status(&self, ui: &mut Ui) {
+        let (color, text, pulse) = match &self.frame.status {
+            Status::Connected => (theme::GREEN, "Connected".to_owned(), false),
+            Status::Connecting { attempt, error } => (
+                theme::YELLOW,
+                match error {
+                    Some(_) => format!("Reconnecting ({attempt})"),
+                    None => "Connecting".into(),
+                },
+                true,
+            ),
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, theme::ui_font(12.5), theme::TEXT2);
+        let size = egui::vec2(galley.size().x + 34.0, 30.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if let Status::Connecting { error: Some(e), .. } = &self.frame.status {
+            resp.on_hover_text(e);
+        }
+        ui.painter().rect_filled(rect, 15.0, theme::BG2);
+        let c = egui::pos2(rect.left() + 15.0, rect.center().y);
+        if pulse {
+            let t = ui.input(|i| i.time);
+            #[allow(clippy::cast_possible_truncation, reason = "a phase in 0..1")]
+            let phase = (t * 1.4).fract() as f32;
+            ui.painter().circle_filled(
+                c,
+                4.0 + phase * 6.0,
+                color.gamma_multiply(0.45 * (1.0 - phase)),
+            );
+            ui.ctx().request_repaint();
+        }
+        ui.painter().circle_filled(c, 4.0, color);
+        ui.painter().galley(
+            egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            theme::TEXT2,
+        );
     }
 
     fn focus_picker(&self, ui: &mut Ui) {
@@ -120,53 +373,97 @@ impl ScriptedApp {
         } else {
             focus.join(", ")
         };
-        egui::ComboBox::from_id_salt("scripted-focus")
-            .selected_text(text)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(focus.is_empty(), "all projects")
-                    .clicked()
-                {
-                    self.send(Command::SetFocus(Vec::new()));
-                }
-                for p in &self.frame.projects {
-                    let on = focus.contains(p);
-                    if ui.selectable_label(on, p).clicked() {
-                        let mut next: Vec<String> =
-                            focus.iter().filter(|f| *f != p).cloned().collect();
-                        if !on {
-                            next.push(p.clone());
-                        }
-                        self.send(Command::SetFocus(next));
+        c::select("scripted-focus", &text, 120.0).show_ui(ui, |ui| {
+            if ui
+                .selectable_label(focus.is_empty(), "all projects")
+                .clicked()
+            {
+                self.send(Command::SetFocus(Vec::new()));
+            }
+            for p in &self.frame.projects {
+                let on = focus.contains(p);
+                if ui.selectable_label(on, p).clicked() {
+                    let mut next: Vec<String> = focus.iter().filter(|f| *f != p).cloned().collect();
+                    if !on {
+                        next.push(p.clone());
                     }
+                    self.send(Command::SetFocus(next));
                 }
-            });
-    }
-
-    fn query_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("/").monospace().color(theme::TEXT3));
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("filter, e.g. state:open sort:-updated")
-                    .desired_width(f32::INFINITY),
-            );
-            if self.focus_query {
-                r.request_focus();
-                self.focus_query = false;
-            }
-            if r.changed() {
-                self.send(Command::SetQuery(self.query.clone()));
-            }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                r.surrender_focus();
             }
         });
-        for p in &self.frame.problems {
-            ui.label(RichText::new(p).small().color(theme::YELLOW));
+    }
+
+    /// The filter field, with a search icon; `/` focuses it.
+    fn query_bar(&mut self, ui: &mut Ui) {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::hover());
+        let focused =
+            ui.ctx().memory(egui::Memory::focused) == Some(egui::Id::unique("scripted-query"));
+        let glow = ui
+            .ctx()
+            .animate_bool_with_time(egui::Id::unique("query-glow"), focused, 0.15);
+        ui.painter().rect_filled(rect, 10.0, theme::BG2);
+        ui.painter().rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(1.0, c::mix(theme::LINE, theme::TEXT3, glow)),
+            egui::StrokeKind::Inside,
+        );
+        let icon = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            egui::vec2(15.0, 15.0),
+        );
+        icons::paint(
+            ui.painter(),
+            icon,
+            Icon::Search,
+            c::mix(theme::TEXT3, theme::TEXT, glow),
+        );
+        let inner = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 34.0, rect.top()),
+            egui::pos2(rect.right() - 36.0, rect.bottom()),
+        );
+        let inner = c::text_line(ui, inner);
+        let r = ui.put(
+            inner,
+            egui::TextEdit::singleline(&mut self.query)
+                .id(egui::Id::unique("scripted-query"))
+                .frame(egui::Frame::NONE)
+                .hint_text("Filter…  state:open sort:-updated")
+                .desired_width(f32::INFINITY),
+        );
+        if !focused && self.query.is_empty() {
+            let k = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 18.0, rect.center().y),
+                egui::vec2(20.0, 20.0),
+            );
+            ui.painter().rect_stroke(
+                k,
+                5.0,
+                egui::Stroke::new(1.0, theme::LINE_HI),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                k.center(),
+                egui::Align2::CENTER_CENTER,
+                "/",
+                theme::ui_font(12.0),
+                theme::TEXT3,
+            );
+        }
+        if self.focus_query {
+            r.request_focus();
+            self.focus_query = false;
+        }
+        if r.changed() {
+            self.send(Command::SetQuery(self.query.clone()));
+        }
+        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            r.surrender_focus();
         }
     }
 
+    /// Toasts slide in from the right and fade out; a coloured icon gives the level.
     fn toasts(&self, ctx: &egui::Context) {
         let live: Vec<_> = self
             .frame
@@ -177,29 +474,131 @@ impl ScriptedApp {
         if live.is_empty() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(16));
         egui::Area::new(egui::Id::unique("scripted-toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-20.0, -20.0])
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                for t in live {
-                    let c = match t.level {
-                        Level::Info => theme::BLUE,
-                        Level::Success => theme::GREEN,
-                        Level::Error => theme::RED,
-                    };
-                    let r = egui::Frame::new()
-                        .fill(theme::BG3)
-                        .stroke(egui::Stroke::new(1.0, c))
-                        .corner_radius(8)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_max_width(420.0);
-                            ui.label(RichText::new(&t.text).color(theme::TEXT));
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    for t in live {
+                        let age = t.at.elapsed().as_secs_f32();
+                        let enter = ease_out(age / 0.25);
+                        let leave = ((Duration::from_secs(TOAST_SECS).as_secs_f32() - age) / 0.4)
+                            .clamp(0.0, 1.0);
+                        let alpha = enter.min(leave);
+                        let (c, mark) = match t.level {
+                            Level::Info => (theme::BLUE, "i"),
+                            Level::Success => (theme::GREEN, "✓"),
+                            Level::Error => (theme::RED, "!"),
+                        };
+                        ui.scope(|ui| {
+                            ui.set_opacity(alpha);
+                            let r = egui::Frame::new()
+                                .fill(theme::BG3)
+                                .stroke(egui::Stroke::new(1.0, theme::LINE_HI))
+                                .corner_radius(12)
+                                .shadow(egui::Shadow {
+                                    offset: [0, 6],
+                                    blur: 20,
+                                    spread: 0,
+                                    color: egui::Color32::from_black_alpha(120),
+                                })
+                                .inner_margin(egui::Margin {
+                                    left: 14,
+                                    right: 14,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .outer_margin(egui::Margin {
+                                    left: 0,
+                                    #[allow(clippy::cast_possible_truncation, reason = "-60..=0")]
+                                    right: ((enter - 1.0) * 60.0) as i8,
+                                    top: 0,
+                                    bottom: 6,
+                                })
+                                .show(ui, |ui| {
+                                    let g = ui.painter().layout(
+                                        t.text.clone(),
+                                        theme::ui_font(13.5),
+                                        theme::TEXT,
+                                        TOAST_WIDTH,
+                                    );
+                                    let size = egui::vec2(30.0 + g.size().x, g.size().y.max(20.0));
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    let b = egui::pos2(rect.left() + 10.0, rect.top() + 10.0);
+                                    ui.painter().circle_filled(b, 10.0, c.gamma_multiply(0.22));
+                                    ui.painter().text(
+                                        b,
+                                        egui::Align2::CENTER_CENTER,
+                                        mark,
+                                        egui::FontId::new(12.0, theme::bold()),
+                                        c,
+                                    );
+                                    let y = if g.rows.len() > 1 {
+                                        rect.top()
+                                    } else {
+                                        rect.center().y - g.size().y / 2.0
+                                    };
+                                    ui.painter().galley(
+                                        egui::pos2(rect.left() + 30.0, y),
+                                        g,
+                                        theme::TEXT,
+                                    );
+                                });
+                            if r.response.interact(egui::Sense::click()).clicked() {
+                                self.send(Command::DismissToast(t.id));
+                            }
                         });
-                    if r.response.interact(egui::Sense::click()).clicked() {
-                        self.send(Command::DismissToast(t.id));
                     }
-                }
+                });
+            });
+    }
+
+    /// The diagnostics drawer at the bottom.
+    fn diagnostics(&mut self, ui: &mut Ui) {
+        if !self.show_diagnostics {
+            return;
+        }
+        egui::Panel::bottom("scripted-diagnostics")
+            .resizable(true)
+            .default_size(180.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG0)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    c::section_title(ui, "Diagnostics", None);
+                    ui.add(c::Badge::new(
+                        &self.frame.diagnostics.len().to_string(),
+                        c::Tone::Neutral,
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(c::IconButton::new(Icon::Close, "Close")).clicked() {
+                            self.show_diagnostics = false;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.frame.diagnostics.is_empty() {
+                            c::empty_state(
+                                ui,
+                                Icon::Check,
+                                "no diagnostics",
+                                Some("Packages loaded cleanly."),
+                                false,
+                            );
+                        }
+                        for d in &self.frame.diagnostics {
+                            ui.label(RichText::new(d).monospace().small().color(theme::TEXT2));
+                            ui.add_space(2.0);
+                        }
+                    });
             });
     }
 
@@ -207,36 +606,70 @@ impl ScriptedApp {
         let Some(c) = &self.frame.confirm else {
             return;
         };
-        egui::Modal::new(egui::Id::unique("scripted-confirm")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading(format!("Run `{}`?", c.action));
-            ui.label(RichText::new(format!("on {}", c.tab)).color(theme::TEXT3));
-            ui.separator();
-            if c.effects.is_empty() {
-                ui.label("No recorded effects.");
-            } else {
-                ui.label(RichText::new("Effects").strong());
-                for e in &c.effects {
-                    ui.label(format!("• {e}"));
-                }
-            }
-            egui::CollapsingHeader::new("Preview").show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&c.preview).monospace().small());
+        egui::Modal::new(egui::Id::unique("scripted-confirm"))
+            .frame(c::surface(None).inner_margin(egui::Margin::same(22)))
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(r.center(), 18.0, c::Tone::Warning.soft());
+                    icons::paint(ui.painter(), r.shrink(10.0), Icon::Play, theme::YELLOW);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("Run `{}`?", c.action))
+                                .font(egui::FontId::new(16.0, theme::bold())),
+                        );
+                        ui.label(RichText::new(format!("on {}", c.tab)).color(theme::TEXT3));
                     });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Run (y)").clicked() {
-                    self.send(Command::Confirm(true));
+                });
+                ui.add_space(14.0);
+                if c.effects.is_empty() {
+                    ui.label(RichText::new("No recorded effects.").color(theme::TEXT2));
+                } else {
+                    c::section_title(ui, "Effects", None);
+                    ui.add_space(4.0);
+                    for e in &c.effects {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), r, Icon::Check, theme::TEXT3);
+                            ui.label(RichText::new(e).color(theme::TEXT2));
+                        });
+                    }
                 }
-                if ui.button("Cancel (n)").clicked() {
-                    self.send(Command::Confirm(false));
-                }
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new(RichText::new("Preview").color(theme::TEXT2)).show(
+                    ui,
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(theme::BG1)
+                            .corner_radius(theme::R_WIDGET)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(260.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(&c.preview).monospace().small());
+                                    });
+                            });
+                    },
+                );
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(c::Button::primary("Run").icon(Icon::Play)).clicked() {
+                        self.send(Command::Confirm(true));
+                    }
+                    ui.add(c::Kbd("y", false));
+                    ui.add_space(8.0);
+                    if ui.add(c::Button::new("Cancel")).clicked() {
+                        self.send(Command::Confirm(false));
+                    }
+                    ui.add(c::Kbd("n", false));
+                });
             });
-        });
     }
 }
 
@@ -257,30 +690,47 @@ impl eframe::App for ScriptedApp {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.keys(&ctx);
-        egui::Panel::top("scripted-header").show(ui, |ui| {
-            self.header(ui);
-            self.query_bar(ui);
-        });
-        if self.show_diagnostics {
-            egui::Panel::bottom("scripted-diagnostics")
-                .resizable(true)
-                .default_size(160.0)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if self.frame.diagnostics.is_empty() {
-                            ui.label(RichText::new("no diagnostics").color(theme::TEXT3));
-                        }
-                        for d in &self.frame.diagnostics {
-                            ui.label(RichText::new(d).monospace().small());
-                        }
-                    });
-                });
+        let narrow = ctx.animate_bool_with_time_and_easing(
+            egui::Id::unique("nav-collapse"),
+            self.nav_collapsed,
+            0.2,
+            ease_out,
+        );
+        egui::Panel::left("scripted-nav")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(NAV_WIDE + (NAV_NARROW - NAV_WIDE) * narrow)
+            .frame(egui::Frame::new().fill(theme::BG0))
+            .show(ui, |ui| self.nav(ui));
+        egui::Panel::top("scripted-header")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG1)
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| self.header(ui));
+        self.diagnostics(ui);
+        let now = ctx.input(|i| i.time);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "seconds since a tab switch"
+        )]
+        let fade = ease_out(((now - self.switched_at) as f32) / FADE_SECS);
+        if fade < 1.0 {
+            ctx.request_repaint();
         }
-        egui::CentralPanel::default().show(ui, |ui| match &self.frame.body {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG1).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 12 }))
+            .show(ui, |ui| {
+            ui.set_opacity(fade);
+            ui.add_space((1.0 - fade) * 10.0);
+            match &self.frame.body {
             Body::Loading => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("loading…").color(theme::TEXT3));
-                });
+                let c = ui.max_rect().center();
+                icons::spinner(ui.painter(), c - egui::vec2(0.0, 14.0), 14.0, theme::TEXT2, now);
+                ui.painter().text(c + egui::vec2(0.0, 18.0), egui::Align2::CENTER_TOP, "Loading", theme::ui_font(13.0), theme::TEXT3);
+                ctx.request_repaint();
             }
             Body::None => {
                 ui.centered_and_justified(|ui| {
@@ -303,6 +753,7 @@ impl eframe::App for ScriptedApp {
                 for c in out {
                     self.send(c);
                 }
+            }
             }
         });
         self.toasts(&ctx);

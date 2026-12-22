@@ -1,5 +1,5 @@
 --!strict
--- The builds views' shared logic: layout, detail pane, wizards and keys.
+-- The builds terminal views: layout, detail pane, wizards and keys.
 
 local ui = require("@ui")
 
@@ -106,17 +106,18 @@ end
 
 function M.render(model, state, surface: string): any
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, RULES),
         main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no builds")),
         detail = if state.detail then M.detail(model.focused) else nil,
         wizard = M.wizard(model, state),
-        wizard_height = if surface == "gui" then 12 else 7,
     })
 end
 
 function M.keys(_surface: string): any
     return {
         enter = {
+            scope = "item",
             short = "inspect",
             help = "show or hide the build's details and actions",
             run = function(_m, state)
@@ -125,6 +126,7 @@ function M.keys(_surface: string): any
         },
         esc = ui.esc_key(),
         c = {
+            scope = "item",
             short = "cancel",
             help = "cancel the build (asks first)",
             run = ui.on_row("build", function(_m, state, r)
@@ -136,6 +138,7 @@ function M.keys(_surface: string): any
         },
         R = ui.action_key("run the build again (asks first)", "rerun", nil, "rerun"),
         f = {
+            scope = "item",
             short = "fetch",
             help = "fetch files from a remote build",
             run = ui.on_row("build", function(_m, state, r)
@@ -148,6 +151,7 @@ function M.keys(_surface: string): any
             end),
         },
         t = {
+            scope = "item",
             short = "terminal",
             help = "open a terminal in the build's directory (local builds)",
             run = ui.on_row("build", function(_m, _s, r)
@@ -158,6 +162,7 @@ function M.keys(_surface: string): any
             end),
         },
         y = {
+            scope = "item",
             short = "copy",
             help = "copy the build's command",
             run = ui.on_row("build", function(_m, _s, r)

@@ -93,6 +93,7 @@ fn info(tab: &str, package: &str, surface: Surface) -> TabInfo {
         position: 0,
         parent: None,
         schema: Schema::new(vec![]),
+        initial_query: String::new(),
     }
 }
 
@@ -297,7 +298,7 @@ async fn every_key(
     let keys: Vec<String> = v
         .key_help()
         .into_iter()
-        .filter(|k| k.from_view)
+        .filter(|k| k.scope != vett_view::Scope::Global)
         .map(|k| k.key)
         .collect();
     assert!(!keys.is_empty(), "{tab} binds keys");
@@ -342,7 +343,7 @@ fn gui_fields(t: &str) -> Option<&'static [&'static str]> {
         "col" | "row" => &["children", "sizes", "gap"],
         "block" => &["child", "title", "border", "tone"],
         "split" => &["dir", "ratio", "a", "b"],
-        "table" => &["columns", "show_tags", "empty"],
+        "table" => &["columns", "show_tags", "empty", "lines", "align", "tint"],
         "list" => &["items", "cursor"],
         "text" => &["text", "tone", "bold", "dim", "wrap"],
         "spans" => &["spans"],
@@ -351,9 +352,9 @@ fn gui_fields(t: &str) -> Option<&'static [&'static str]> {
         "progress" => &["value", "label"],
         "tree" => &["nodes", "cursor"],
         "form" => &["id", "fields", "submit"],
-        "hints" => &[],
+        "hints" => &["scope"],
         "markdown" | "empty" => &["text"],
-        "button" => &["label", "effect"],
+        "button" => &["label", "effect", "variant"],
         "link" => &["text", "url"],
         "grid" => &["children", "columns", "gap", "row_height"],
         "tabs" => &["pages", "selected", "select"],
@@ -1050,7 +1051,19 @@ async fn prs_view() {
 
 #[tokio::test]
 async fn prs_wizards() {
-    let snap = prs_snapshot();
+    // A conflicting PR cannot be merged: `M` says why and opens no form.
+    let mut v = open("prs", "prs", &prs_snapshot()).await;
+    press(&mut v, "M").await;
+    assert_eq!(
+        state(&v, "mode"),
+        Json::Null,
+        "merge is blocked on a conflict"
+    );
+
+    let mut snap = prs_snapshot();
+    snap.rows[0]
+        .cells
+        .insert("conflict".into(), vett_protocol::Value::Bool(false));
     let cases = [
         (
             "s",
@@ -2112,13 +2125,72 @@ async fn every_key_has_a_short_name_and_a_help() {
                 k.key
             );
             assert!(
-                k.help.split_whitespace().count() >= 2 || !k.from_view,
+                k.help.split_whitespace().count() >= 2 || !k.from_view(),
                 "{tab} `{}`: help `{}` is not a full description",
                 k.key,
                 k.help
             );
         }
     }
+}
+
+/// With no row highlighted an item key has nothing to act on and says so; a package key
+/// never does. So every key is declared at the level it really acts on.
+#[tokio::test]
+async fn keys_are_declared_at_the_level_they_act_on() {
+    for (tab, package) in [
+        ("builds", "builds"),
+        ("dashboard", "dashboard"),
+        ("milestone_items", "milestones"),
+        ("milestones", "milestones"),
+        ("prs", "prs"),
+        ("review_runs", "reviews"),
+        ("reviews", "reviews"),
+        ("settings", "settings"),
+        ("tasks", "tasks"),
+        ("worktrees", "worktrees"),
+    ] {
+        let empty = ModelSnapshot::empty(tab);
+        let scopes: BTreeMap<String, vett_view::Scope> = open(tab, package, &empty)
+            .await
+            .key_help()
+            .into_iter()
+            .map(|k| (k.key, k.scope))
+            .collect();
+        assert!(
+            scopes.values().any(|s| *s == vett_view::Scope::Item),
+            "{tab} has item keys"
+        );
+        for (key, effects) in every_key(tab, package, &empty).await {
+            let needs_row = effects.iter().any(|e| {
+                matches!(e, Effect::Notify(t) if t.starts_with("no ") && t.ends_with(" selected") || t == "nothing selected")
+            });
+            if needs_row {
+                assert_eq!(scopes[&key], vett_view::Scope::Item, "{tab} `{key}`");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn item_hints_have_their_own_line_and_only_with_a_row() {
+    let (_, text) = screen(&open("tasks", "tasks", &tasks_snapshot()).await).await;
+    let line = |start: &str| text.lines().find(|l| l.trim_start().starts_with(start));
+    let item = line("Item ").expect("the item line");
+    assert!(
+        item.contains("l launch") && !item.contains("n new"),
+        "{item}"
+    );
+    let package = line("tasks ").expect("the package line");
+    assert!(
+        package.contains("n new") && !package.contains("launch"),
+        "{package}"
+    );
+    let (_, text) = screen(&open("tasks", "tasks", &ModelSnapshot::empty("tasks")).await).await;
+    assert!(
+        !text.lines().any(|l| l.trim_start().starts_with("Item ")),
+        "{text}"
+    );
 }
 
 #[tokio::test]

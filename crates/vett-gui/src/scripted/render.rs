@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Ui, Vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
 use serde_json::Value as Json;
 
@@ -13,7 +13,10 @@ use super::widget::{
     Dir, Field, FieldKind, GuiWidget, Node, Page, Side, Size, Submit, TabSelect, Tone, TreeNode,
     selected_page,
 };
+use crate::components::{self as c, Button, Kbd};
+use crate::icons::Icon;
 use crate::theme;
+use vett_view::Scope;
 
 /// The colour of a tone.
 pub fn tone_color(t: Tone) -> Color32 {
@@ -23,6 +26,22 @@ pub fn tone_color(t: Tone) -> Color32 {
         Tone::Warning => theme::YELLOW,
         Tone::Danger => theme::RED,
         Tone::Muted => theme::TEXT3,
+    }
+}
+
+/// A protocol tone's colour; neutral (a package's `muted`) is the muted text colour.
+fn wire_color(t: vett_protocol::Tone) -> Color32 {
+    Tone::from_protocol(t).map_or(theme::TEXT3, tone_color)
+}
+
+/// A widget tone as a component tone.
+fn ctone(t: Option<Tone>) -> c::Tone {
+    match t {
+        Some(Tone::Info) => c::Tone::Info,
+        Some(Tone::Success) => c::Tone::Success,
+        Some(Tone::Warning) => c::Tone::Warning,
+        Some(Tone::Danger) => c::Tone::Danger,
+        Some(Tone::Muted) | None => c::Tone::Neutral,
     }
 }
 
@@ -118,6 +137,7 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             empty,
             lines,
             align,
+            tint,
         } => table(
             ui,
             columns.as_deref(),
@@ -125,11 +145,12 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
                 tags: show_tags.unwrap_or(true),
                 lines: lines.unwrap_or(true),
                 align: align.unwrap_or_default(),
+                tint: tint.unwrap_or(true),
             },
             empty.as_deref(),
             cx,
         ),
-        GuiWidget::List { items, cursor } => list(ui, items, *cursor),
+        GuiWidget::List { items, cursor } => list(ui, items, *cursor, cx.out),
         GuiWidget::Text {
             text,
             tone,
@@ -149,24 +170,20 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Badge { text, tone } => {
             badge(ui, text, *tone);
         }
-        GuiWidget::Kv { pairs } => {
-            egui::Grid::new(ui.next_auto_id())
-                .num_columns(2)
-                .spacing([16.0, 4.0])
-                .show(ui, |ui| {
-                    for p in pairs {
-                        ui.label(RichText::new(&p.key).color(theme::TEXT3));
-                        ui.label(RichText::new(&p.value).color(opt_color(p.tone)));
-                        ui.end_row();
-                    }
-                });
-        }
+        GuiWidget::Kv { pairs } => c::key_values(
+            ui,
+            ui.next_auto_id(),
+            pairs.iter().map(|p| {
+                (
+                    p.key.clone(),
+                    p.value.clone(),
+                    p.tone.map(|t| ctone(Some(t))),
+                )
+            }),
+            cx.now,
+        ),
         GuiWidget::Progress { value, label } => {
-            let mut bar = egui::ProgressBar::new(value.clamp(0.0, 1.0));
-            if let Some(l) = label {
-                bar = bar.text(l.as_str());
-            }
-            ui.add(bar);
+            c::progress(ui, *value, label.as_deref(), c::Tone::Neutral);
         }
         GuiWidget::Tree { nodes, cursor } => {
             let mut n = 0;
@@ -175,20 +192,21 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             }
         }
         GuiWidget::Form { id, fields, submit } => form(ui, id, fields, submit, cx),
-        GuiWidget::Hints {} => hints(ui, cx.frame),
+        GuiWidget::Hints { scope } => hints(ui, cx.frame, *scope),
         GuiWidget::Empty { text } => {
-            ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
-                let text = if cx.frame.table.loading {
-                    "loading…"
-                } else {
-                    text.as_str()
-                };
-                ui.label(RichText::new(text).color(theme::TEXT3));
-            });
+            let loading = cx.frame.table.loading;
+            let title = if loading { "loading…" } else { text.as_str() };
+            c::empty_state(ui, Icon::Folder, title, None, loading);
         }
-        GuiWidget::Button { label, effect } => {
-            if ui.button(label).clicked() {
+        GuiWidget::Button {
+            label,
+            effect,
+            variant,
+        } => {
+            let b = Button::new(label)
+                .icon_opt(c::icon_for_label(label))
+                .variant(button_variant(label, *variant));
+            if ui.add(b).clicked() {
                 cx.out.push(Command::Button(effect.clone()));
             }
         }
@@ -221,15 +239,18 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             subtitle,
             tone,
             child,
-        } => card(
-            ui,
-            title,
-            value.as_deref(),
-            subtitle.as_deref(),
-            *tone,
-            child.as_ref(),
-            cx,
-        ),
+        } => {
+            card(
+                ui,
+                title,
+                value.as_deref(),
+                subtitle.as_deref(),
+                *tone,
+                child.as_ref(),
+                0.0,
+                cx,
+            );
+        }
         GuiWidget::Sidebar {
             side,
             main,
@@ -242,7 +263,7 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             } else {
                 ([main.clone(), side.clone()], [Size::Fill(1.0), w])
             };
-            stack(ui, true, &children, Some(&sizes), Some(6.0), true, cx);
+            stack(ui, true, &children, Some(&sizes), None, true, cx);
         }
         GuiWidget::Overlay {
             child,
@@ -269,6 +290,17 @@ pub const SIDEBAR_WIDTH: f32 = 200.0;
 /// A spacer's size when the view gives none, in points.
 const SPACER: f32 = 8.0;
 
+/// The space between widgets inside a pane (a stack's gap is only between its children).
+const DEFAULT_SPACING: Vec2 = Vec2::new(8.0, 6.0);
+
+/// The least height of a column's `fill` child.
+const FILL_MIN_HEIGHT: f32 = 120.0;
+
+/// Below this width a side-by-side split stacks instead: two panes would both be too narrow.
+const SPLIT_MIN_WIDTH: f32 = 760.0;
+/// ... unless the window is also too short for two panes above each other.
+const STACK_MIN_HEIGHT: f32 = 480.0;
+
 fn grid(
     ui: &mut Ui,
     children: &[Node],
@@ -284,6 +316,10 @@ fn grid(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = gap;
         for line in children.chunks(cols) {
+            // Cards in a line are as tall as the tallest was last frame.
+            let id = ui.next_auto_id().with("card-line");
+            let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let mut tallest: f32 = 0.0;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for c in line {
@@ -292,42 +328,62 @@ fn grid(
                         if let Some(h) = row_height {
                             ui.set_min_height(h);
                         }
-                        widget(ui, &c.0, cx);
+                        if let GuiWidget::Card {
+                            title,
+                            value,
+                            subtitle,
+                            tone,
+                            child,
+                        } = &*c.0
+                        {
+                            let h = card(
+                                ui,
+                                title,
+                                value.as_deref(),
+                                subtitle.as_deref(),
+                                *tone,
+                                child.as_ref(),
+                                known,
+                                cx,
+                            );
+                            tallest = tallest.max(h);
+                        } else {
+                            widget(ui, &c.0, cx);
+                        }
                     });
                 }
             });
+            if (tallest - known).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, tallest));
+                ui.ctx().request_discard("a line of cards changed height");
+            }
         }
     });
 }
 
 fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>, cx: &mut Cx<'_>) {
     let shown = selected_page(pages, selected);
-    ui.horizontal(|ui| {
-        for (i, p) in pages.iter().enumerate() {
-            let on = shown.is_some_and(|s| std::ptr::eq(s, p));
-            let mut t = RichText::new(&p.title).color(if on {
-                p.tone.map_or(theme::TEXT, tone_color)
-            } else {
-                theme::TEXT2
-            });
-            if on {
-                t = t.strong();
-            }
-            let r = ui.add(egui::Button::selectable(on, t));
-            if let Some(b) = &p.badge {
-                badge(ui, b, p.tone);
-            }
-            if let Some(sel) = select
-                && r.clicked()
-            {
-                cx.out.push(Command::SelectPage {
-                    state_key: sel.state_key.clone(),
-                    index: i + 1,
-                });
-            }
-        }
-    });
-    ui.separator();
+    let items: Vec<_> = pages
+        .iter()
+        .map(|p| {
+            (
+                p.title.clone(),
+                p.badge.clone(),
+                p.tone.map(|t| ctone(Some(t))),
+            )
+        })
+        .collect();
+    let on = shown.and_then(|s| pages.iter().position(|p| std::ptr::eq(s, p)));
+    let id = ui.next_auto_id();
+    if let Some(i) = c::segmented(ui, id, &items, on)
+        && let Some(sel) = select
+    {
+        cx.out.push(Command::SelectPage {
+            state_key: sel.state_key.clone(),
+            index: i + 1,
+        });
+    }
+    ui.add_space(c::space::MD);
     if let Some(p) = shown {
         widget(ui, &p.child.0, cx);
     }
@@ -341,28 +397,20 @@ fn card(
     subtitle: Option<&str>,
     tone: Option<Tone>,
     child: Option<&Node>,
+    min_height: f32,
     cx: &mut Cx<'_>,
-) {
-    let c = tone.map_or(theme::LINE_HI, tone_color);
-    egui::Frame::new()
-        .fill(theme::BG2)
-        .stroke(Stroke::new(1.0, c))
-        .corner_radius(CornerRadius::same(theme::R_WIDGET))
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).small().color(theme::TEXT3));
-            if let Some(v) = value {
-                ui.label(RichText::new(v).size(22.0).strong().color(opt_color(tone)));
-            }
-            if let Some(s) = subtitle {
-                ui.label(RichText::new(s).small().color(theme::TEXT2));
-            }
-            if let Some(ch) = child {
-                widget(ui, &ch.0, cx);
-            }
-        });
+) -> f32 {
+    let t = tone.map(|t| ctone(Some(t)));
+    c::stat(ui, title, value, subtitle, t, min_height, |ui| {
+        if let Some(ch) = child {
+            ui.add_space(c::space::SM);
+            widget(ui, &ch.0, cx);
+        }
+    })
 }
+
+/// The widest a dialog with a form gets, in points.
+const FORM_WIDTH: f32 = 560.0;
 
 /// `pct_w`% by `pct_h`% of `area`, centred.
 pub fn centred(area: egui::Rect, pct_w: f32, pct_h: f32) -> egui::Rect {
@@ -385,32 +433,55 @@ fn overlay(
 ) {
     let area = ui.available_rect_before_wrap();
     widget(ui, child, cx);
-    ui.painter()
-        .rect_filled(area, 0.0, Color32::from_black_alpha(110));
-    let r = centred(area, pct_w, pct_h);
-    egui::Area::new(ui.next_auto_id().with("overlay"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(r.min)
+    let mut r = centred(area, pct_w, pct_h);
+    if !top.forms().is_empty() {
+        r = egui::Rect::from_center_size(
+            r.center(),
+            Vec2::new(
+                r.width().min(FORM_WIDTH),
+                ui.ctx().content_rect().height() * 0.9,
+            ),
+        );
+    }
+    // A titled block is the dialog itself, not a card inside it.
+    let (title, body) = match top {
+        GuiWidget::Block {
+            child,
+            title: Some(t),
+            ..
+        } if title.is_none() => (Some(t.as_str()), &*child.0),
+        _ => (title, top),
+    };
+    let modal = egui::Modal::new(ui.next_auto_id().with("overlay"))
+        .backdrop_color(Color32::from_black_alpha(130))
+        .frame(c::dialog())
         .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(theme::BG2)
-                .stroke(Stroke::new(1.0, theme::LINE_HI))
-                .corner_radius(CornerRadius::same(theme::R_WIDGET))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    let inner = r.size() - Vec2::splat(24.0);
-                    ui.set_min_size(inner);
-                    ui.set_max_size(inner);
-                    if let Some(t) = title {
-                        ui.label(RichText::new(t).strong().color(theme::TEXT));
-                        ui.add_space(4.0);
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("overlay-body")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| widget(ui, top, cx));
+            let inner = r.size() - Vec2::splat(2.0 * c::DIALOG_PAD);
+            ui.set_width(inner.x);
+            ui.set_max_height(inner.y);
+            let mut close = false;
+            ui.horizontal(|ui| {
+                if let Some(t) = title {
+                    c::dialog_title(ui, t);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui
+                        .add(c::IconButton::new(Icon::Close, "Close (esc)"))
+                        .clicked();
                 });
+            });
+            ui.add_space(c::space::MD);
+            egui::ScrollArea::vertical()
+                .id_salt("overlay-body")
+                .max_height(inner.y - 42.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| widget(ui, body, cx));
+            close
         });
+    // The view closes it, as for the key.
+    if modal.inner || modal.backdrop_response.clicked() {
+        cx.out.push(Command::Key("esc".into()));
+    }
 }
 
 fn block(
@@ -421,23 +492,8 @@ fn block(
     tone: Option<Tone>,
     cx: &mut Cx<'_>,
 ) {
-    let stroke = if border {
-        Stroke::new(1.0, tone.map_or(theme::LINE_HI, tone_color))
-    } else {
-        Stroke::NONE
-    };
-    egui::Frame::new()
-        .fill(theme::BG2)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(theme::R_WIDGET))
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            if let Some(t) = title {
-                ui.label(RichText::new(t).strong().color(opt_color(tone)));
-                ui.add_space(4.0);
-            }
-            widget(ui, child, cx);
-        });
+    let t = tone.map(|t| ctone(Some(t)));
+    c::panel(ui, title, t, border, |ui| widget(ui, child, cx));
 }
 
 fn rich(text: &str, tone: Option<Tone>, bold: Option<bool>, dim: Option<bool>) -> RichText {
@@ -446,7 +502,7 @@ fn rich(text: &str, tone: Option<Tone>, bold: Option<bool>, dim: Option<bool>) -
         t = t.strong();
     }
     if dim.unwrap_or(false) {
-        t = t.weak();
+        t = t.color(tone.map_or(theme::TEXT3, |t| tone_color(t).gamma_multiply(0.7)));
     }
     t
 }
@@ -467,31 +523,57 @@ fn text_widget(
     });
 }
 
-fn list(ui: &mut Ui, items: &[super::widget::ListItem], cursor: Option<usize>) {
+fn list(
+    ui: &mut Ui,
+    items: &[super::widget::ListItem],
+    cursor: Option<usize>,
+    out: &mut Vec<Command>,
+) {
     for (i, it) in items.iter().enumerate() {
         let on = cursor == Some(i + 1);
-        let r = ui.horizontal(|ui| {
-            let text = RichText::new(&it.text).color(opt_color(it.tone));
-            let _ = ui.selectable_label(on, text);
-            if let Some(b) = &it.badge {
-                badge(ui, b, it.tone);
+        let sense = if it.effect.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), sense);
+        if let Some(e) = &it.effect {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                out.push(Command::Button(e.clone()));
             }
-        });
+        }
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), c::MOTION);
+        let fill = if on {
+            theme::BG3
+        } else {
+            theme::BG3.gamma_multiply(hover * 0.6)
+        };
+        ui.painter().rect_filled(rect, theme::R_WIDGET, fill);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(12.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        // Not selectable: the text must not take the row's click.
+        child.add(
+            egui::Label::new(RichText::new(&it.text).color(opt_color(it.tone))).selectable(false),
+        );
+        if let Some(b) = &it.badge {
+            child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                badge(ui, b, it.tone);
+            });
+        }
         if on {
-            r.response.scroll_to_me(None);
+            resp.scroll_to_me(None);
         }
     }
 }
 
 fn badge(ui: &mut Ui, text: &str, tone: Option<Tone>) -> egui::Response {
-    let c = tone.map_or(theme::TEXT2, tone_color);
-    egui::Frame::new()
-        .fill(c.gamma_multiply(0.18))
-        .stroke(Stroke::new(1.0, c.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| ui.label(RichText::new(text).small().color(c)))
-        .response
+    ui.add(c::Badge::new(text, ctone(tone)))
 }
 
 /// Points for each child along an axis of `total` points.
@@ -536,7 +618,7 @@ fn stack(
     fill: bool,
     cx: &mut Cx<'_>,
 ) {
-    let gap = gap.unwrap_or(6.0);
+    let gap = gap.unwrap_or(10.0);
     let avail = ui.available_size();
     if horizontal && sizes.is_none() && is_toolbar(children) {
         toolbar(ui, children, gap, cx);
@@ -574,8 +656,12 @@ fn stack(
             })
             .collect()
     });
+    if !horizontal {
+        column(ui, children, &sizes.unwrap_or_default(), gap, cx);
+        return;
+    }
     let lens = lengths(sizes.as_deref(), children.len(), total, gap);
-    if horizontal && !fill {
+    if !fill {
         // A sized row: fixed widths, as tall as its tallest child.
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -588,33 +674,86 @@ fn stack(
         });
         return;
     }
-    let layout = if horizontal {
-        Layout::left_to_right(Align::Min)
-    } else {
-        Layout::top_down(Align::Min)
-    };
-    ui.with_layout(layout, |ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
         for (c, len) in children.iter().zip(lens) {
-            let size = if horizontal {
-                Vec2::new(len, avail.y)
-            } else {
-                Vec2::new(avail.x, len)
-            };
-            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
-                ui.set_min_size(size);
-                ui.set_max_size(size);
-                egui::ScrollArea::vertical()
-                    .id_salt(ui.next_auto_id())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| widget(ui, &c.0, cx));
-            });
+            pane(ui, Vec2::new(len, avail.y), &c.0, cx);
         }
     });
 }
 
+/// A child in exactly `size`, scrolling when it is taller.
+fn pane(ui: &mut Ui, size: Vec2, w: &GuiWidget, cx: &mut Cx<'_>) {
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing = DEFAULT_SPACING;
+        ui.set_min_size(size);
+        ui.set_max_size(size);
+        egui::ScrollArea::vertical()
+            .id_salt(ui.next_auto_id())
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| widget(ui, w, cx));
+    });
+}
+
+/// A sized column. Packages give lengths in rows of a terminal as often as in points, so a
+/// `len` is a minimum: the child is as tall as its content. `fill` children share the rest,
+/// from the heights the others took last frame (a first frame is drawn again at once).
+fn column(ui: &mut Ui, children: &[Node], sizes: &[Size], gap: f32, cx: &mut Cx<'_>) {
+    let avail = ui.available_size();
+    let id = ui.next_auto_id().with("column");
+    let known: Option<Vec<f32>> = ui.data(|d| d.get_temp(id));
+    let known = known.filter(|k| k.len() == children.len());
+    let grown: Vec<Size> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match (s, &known) {
+            (Size::Len(l), Some(k)) => Size::Len(l.max(k[i])),
+            _ => *s,
+        })
+        .collect();
+    let lens = lengths(Some(&grown), children.len(), avail.y, gap);
+    let mut taken = vec![0.0; children.len()];
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        for (i, c) in children.iter().enumerate() {
+            if let Size::Len(min) = sizes[i] {
+                let r = ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = DEFAULT_SPACING;
+                    ui.set_width(avail.x);
+                    widget(ui, &c.0, cx);
+                });
+                taken[i] = r.response.rect.height();
+                if taken[i] < min {
+                    ui.add_space((min - taken[i] - gap).max(0.0));
+                }
+            } else {
+                // Never squeezed to nothing: the pane around this column scrolls instead.
+                let h = if matches!(sizes[i], Size::Fill(_)) {
+                    lens[i].max(FILL_MIN_HEIGHT)
+                } else {
+                    lens[i]
+                };
+                pane(ui, Vec2::new(avail.x, h), &c.0, cx);
+            }
+        }
+    });
+    let settled = known.is_some_and(|k| k.iter().zip(&taken).all(|(a, b)| (a - b).abs() < 0.5));
+    if !settled {
+        ui.data_mut(|d| d.insert_temp(id, taken));
+        ui.ctx()
+            .request_discard("a column's fixed children changed height");
+    }
+}
+
 fn split(ui: &mut Ui, dir: Dir, ratio: f32, a: &GuiWidget, b: &GuiWidget, cx: &mut Cx<'_>) {
     let r = ratio.clamp(0.0, 1.0);
+    let room = ui.available_size();
+    let dir = if room.x < SPLIT_MIN_WIDTH && room.y > STACK_MIN_HEIGHT {
+        Dir::V
+    } else {
+        dir
+    };
     let sizes = [Size::Fill(r), Size::Fill(1.0 - r)];
     let children = [Node(Box::new(a.clone())), Node(Box::new(b.clone()))];
     stack(
@@ -654,53 +793,7 @@ fn tree_node(ui: &mut Ui, n: &TreeNode, depth: usize, cursor: Option<usize>, cou
 /// A check box: a rounded square, filled green with a tick when on, outlined when off; the
 /// label is part of what can be clicked.
 fn check_box(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
-    const SIDE: f32 = 16.0;
-    let galley = (!label.is_empty()).then(|| {
-        egui::WidgetText::from(RichText::new(label).color(theme::TEXT)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Body,
-        )
-    });
-    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x + 6.0);
-    let height = SIDE.max(galley.as_ref().map_or(0.0, |g| g.size().y));
-    let (rect, mut resp) =
-        ui.allocate_exact_size(egui::vec2(SIDE + text_w, height), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let box_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + SIDE / 2.0, rect.center().y),
-        egui::vec2(SIDE, SIDE),
-    );
-    let p = ui.painter();
-    let hover = resp.hovered();
-    if *on {
-        p.rect_filled(box_rect, 4.0, theme::GREEN);
-        let a = box_rect.left_top();
-        let tick = [
-            a + egui::vec2(3.5, 8.5),
-            a + egui::vec2(6.8, 11.8),
-            a + egui::vec2(12.5, 4.5),
-        ];
-        p.line_segment([tick[0], tick[1]], egui::Stroke::new(2.0, theme::BG0));
-        p.line_segment([tick[1], tick[2]], egui::Stroke::new(2.0, theme::BG0));
-    } else {
-        p.rect_filled(box_rect, 4.0, if hover { theme::BG3 } else { theme::BG2 });
-        p.rect_stroke(
-            box_rect,
-            4.0,
-            egui::Stroke::new(1.5, if hover { theme::TEXT2 } else { theme::LINE_HI }),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if let Some(g) = galley {
-        let pos = egui::pos2(box_rect.right() + 6.0, rect.center().y - g.size().y / 2.0);
-        p.galley(pos, g, theme::TEXT);
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(c::Checkbox::new(on, label))
 }
 
 fn markdown(ui: &mut Ui, text: &str) {
@@ -712,25 +805,48 @@ fn markdown(ui: &mut Ui, text: &str) {
     }
 }
 
-/// The key bar: the view's keys; the built-in (global) keys are always collapsed into the
-/// menu, which lists every key.
-pub fn hints(ui: &mut Ui, frame: &Frame) {
-    let items: Vec<Action<'_>> = frame
-        .keys
-        .iter()
-        .filter(|k| k.from_view)
-        .map(Action::Hint)
-        .collect();
-    let has_global = items.len() < frame.keys.len();
-    collapsing(ui, &items, 8.0, &mut Vec::new(), &frame.keys, has_global);
+/// The key bar: the package's keys, then the highlighted item's, each behind its name when
+/// both are there. What does not fit collapses into a menu that lists every key. The global
+/// keys are the window's: its header lists them.
+pub fn hints(ui: &mut Ui, frame: &Frame, only: Option<Scope>) {
+    let of = |s: Scope| -> Vec<&vett_view::KeyHelp> {
+        let shown = only.is_none_or(|o| o == s);
+        let keys = frame.keys.iter().filter(|k| shown && k.scope == s);
+        keys.collect()
+    };
+    let (package, item) = (of(Scope::Package), of(Scope::Item));
+    let named = !package.is_empty() && !item.is_empty();
+    let mut items = Vec::new();
+    for (s, keys) in [(Scope::Package, package), (Scope::Item, item)] {
+        if named {
+            items.push(Action::Name(scope_name(frame, s)));
+        }
+        items.extend(keys.into_iter().map(Action::Hint));
+    }
+    collapsing(ui, &items, 8.0, &mut Vec::new(), Some(frame));
+}
+
+/// What a scope is called on screen: the tab's title for its package.
+fn scope_name(frame: &Frame, s: Scope) -> &str {
+    match s {
+        Scope::Global => "Everywhere",
+        Scope::Item => "Highlighted item",
+        Scope::Package => frame
+            .tabs
+            .iter()
+            .find(|(id, _)| frame.active.as_ref() == Some(id))
+            .map_or("This tab", |(_, t)| t.as_str()),
+    }
 }
 
 /// One item of a row that collapses: a toolbar's button or link, or a key hint.
 #[derive(Debug, Clone, Copy)]
 enum Action<'a> {
-    Button(&'a str, &'a Json),
+    Button(&'a str, &'a Json, Option<super::widget::ButtonVariant>),
     Link(&'a str, &'a str),
     Hint(&'a vett_view::KeyHelp),
+    /// The name of the hints after it.
+    Name(&'a str),
 }
 
 /// The label of the menu that holds what does not fit.
@@ -753,12 +869,16 @@ fn toolbar(ui: &mut Ui, children: &[Node], gap: f32, cx: &mut Cx<'_>) {
     let items: Vec<Action<'_>> = children
         .iter()
         .filter_map(|c| match &*c.0 {
-            GuiWidget::Button { label, effect } => Some(Action::Button(label, effect)),
+            GuiWidget::Button {
+                label,
+                effect,
+                variant,
+            } => Some(Action::Button(label, effect, *variant)),
             GuiWidget::Link { text, url } => Some(Action::Link(text, url)),
             _ => None,
         })
         .collect();
-    collapsing(ui, &items, gap, cx.out, &[], false);
+    collapsing(ui, &items, gap, cx.out, None);
 }
 
 fn galley_width(ui: &Ui, t: RichText, style: egui::TextStyle) -> f32 {
@@ -768,48 +888,46 @@ fn galley_width(ui: &Ui, t: RichText, style: egui::TextStyle) -> f32 {
         .x
 }
 
-fn hint_key(k: &vett_view::KeyHelp) -> RichText {
-    RichText::new(&k.key).monospace().color(if k.from_view {
-        theme::ACCENT
-    } else {
-        theme::TEXT2
-    })
-}
-
 /// The width `a` takes in a row.
 fn measure(ui: &Ui, a: Action<'_>) -> f32 {
-    let sp = ui.spacing();
     match a {
-        Action::Button(l, _) => {
-            galley_width(ui, RichText::new(l), egui::TextStyle::Button) + 2.0 * sp.button_padding.x
-        }
+        Action::Button(l, _, v) => action_button(l, v).width(ui),
         Action::Link(t, _) => galley_width(ui, RichText::new(t), egui::TextStyle::Body),
         Action::Hint(k) => {
-            galley_width(ui, hint_key(k), egui::TextStyle::Monospace)
-                + sp.item_spacing.x
+            (galley_width(
+                ui,
+                RichText::new(&k.key).monospace(),
+                egui::TextStyle::Monospace,
+            ) + 10.0)
+                .max(20.0)
+                + 6.0
                 + galley_width(ui, RichText::new(k.short_name()), egui::TextStyle::Body)
                 + 8.0
         }
+        Action::Name(t) => galley_width(ui, name_text(t), egui::TextStyle::Body) + 4.0,
     }
+}
+
+fn name_text(t: &str) -> RichText {
+    RichText::new(t).size(12.0).strong().color(theme::TEXT2)
 }
 
 /// `items` left to right, measured: those that do not fit move into a trailing [`MORE`]
 /// menu, where buttons run the same effects. For hints the menu lists every key of
-/// `all_keys` with its full help.
+/// `keys_of` with its full help.
 fn collapsing(
     ui: &mut Ui,
     items: &[Action<'_>],
     gap: f32,
     out: &mut Vec<Command>,
-    all_keys: &[vett_view::KeyHelp],
-    always_more: bool,
+    keys_of: Option<&Frame>,
 ) {
     let avail = ui.available_width();
     let widths: Vec<f32> = items.iter().map(|a| measure(ui, *a) + gap).collect();
     let more_w = galley_width(ui, RichText::new(MORE), egui::TextStyle::Button)
         + 2.0 * ui.spacing().button_padding.x;
     let total: f32 = widths.iter().sum();
-    let shown = if total <= avail && !always_more {
+    let shown = if total <= avail {
         items.len()
     } else {
         let mut used = 0.0;
@@ -821,29 +939,60 @@ fn collapsing(
             })
             .count()
     };
+    // A name is never left without a hint after it.
+    let drawn = match items[..shown].last() {
+        Some(Action::Name(_)) => shown - 1,
+        _ => shown,
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for a in &items[..shown] {
+        for a in &items[..drawn] {
             draw_action(ui, *a, out, false);
         }
-        if shown < items.len() || always_more {
+        if shown < items.len() {
             ui.menu_button(MORE, |ui| {
-                if all_keys.is_empty() {
+                if let Some(f) = keys_of {
+                    key_list(ui, f);
+                } else {
                     for a in &items[shown..] {
                         draw_action(ui, *a, out, true);
                     }
-                } else {
-                    key_list(ui, all_keys);
                 }
             });
         }
     });
 }
 
+/// A toolbar button: small, with the icon and variant its label suggests.
+fn action_button(label: &str, v: Option<super::widget::ButtonVariant>) -> Button<'_> {
+    Button::new(label)
+        .small()
+        .icon_opt(c::icon_for_label(label))
+        .variant(button_variant(label, v))
+}
+
+/// The variant a view asked for, else the one the label suggests.
+fn button_variant(label: &str, v: Option<super::widget::ButtonVariant>) -> c::Variant {
+    use super::widget::ButtonVariant as B;
+    match v {
+        Some(B::Primary) => c::Variant::Primary,
+        Some(B::Secondary) => c::Variant::Secondary,
+        Some(B::Ghost) => c::Variant::Ghost,
+        Some(B::Danger) => c::Variant::Danger,
+        None => c::variant_for_label(label),
+    }
+}
+
 fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool) {
     match a {
-        Action::Button(label, effect) => {
-            if ui.button(label).clicked() {
+        Action::Button(label, effect, v) => {
+            let b = action_button(label, v);
+            let b = if in_menu {
+                b.variant(c::Variant::Ghost).full_width()
+            } else {
+                b
+            };
+            if ui.add(b).clicked() {
                 out.push(Command::Button(effect.clone()));
                 if in_menu {
                     ui.close();
@@ -853,9 +1002,14 @@ fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool
         Action::Link(text, url) => {
             ui.hyperlink_to(RichText::new(text).color(theme::LINK), url);
         }
+        Action::Name(t) => {
+            ui.add_space(4.0);
+            ui.label(name_text(t));
+        }
         Action::Hint(k) => {
             ui.horizontal(|ui| {
-                ui.label(hint_key(k));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(Kbd(&k.key, k.from_view()));
                 ui.label(RichText::new(k.short_name()).color(theme::TEXT3))
                     .on_hover_text(&k.help);
             });
@@ -863,21 +1017,55 @@ fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool
     }
 }
 
-/// Every key with its full help, each in at most [`HELP_ROWS`] rows.
-pub fn key_list(ui: &mut Ui, keys: &[vett_view::KeyHelp]) {
-    egui::Grid::new("key-list")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
+/// Every key with its full help, each in at most [`HELP_ROWS`] rows, under what it acts on.
+pub fn key_list(ui: &mut Ui, frame: &Frame) {
+    egui::ScrollArea::vertical()
+        .max_height(ui.ctx().content_rect().height() * 0.7)
         .show(ui, |ui| {
-            for k in keys {
-                ui.label(hint_key(k));
-                ui.scope(|ui| {
-                    ui.set_max_width(HELP_WIDTH);
-                    ui.add(egui::Label::new(help_job(&k.help)).wrap());
-                });
-                ui.end_row();
+            for s in [Scope::Item, Scope::Package, Scope::Global] {
+                let keys: Vec<_> = frame.keys.iter().filter(|k| k.scope == s).collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                ui.add_space(6.0);
+                ui.label(name_text(scope_name(frame, s)));
+                ui.add_space(4.0);
+                egui::Grid::new(("key-list", s))
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for k in keys {
+                            ui.add(Kbd(&k.key, k.from_view()));
+                            ui.scope(|ui| {
+                                ui.set_max_width(HELP_WIDTH);
+                                ui.add(egui::Label::new(help_job(&k.help)).wrap());
+                            });
+                            ui.end_row();
+                        }
+                    });
             }
         });
+}
+
+/// A row's right-click menu: what the highlighted item can do. The key picked, if any.
+fn item_menu(ui: &mut Ui, keys: &[vett_view::KeyHelp]) -> Option<String> {
+    let mut picked = None;
+    let mut seen = Vec::new();
+    for k in keys.iter().filter(|k| k.scope == Scope::Item) {
+        // Two keys for one action are one entry.
+        if seen.contains(&k.short_name()) {
+            continue;
+        }
+        seen.push(k.short_name());
+        let b = egui::Button::new(k.short_name())
+            .shortcut_text(&k.key)
+            .min_size(Vec2::new(180.0, 28.0));
+        if ui.add(b).on_hover_text(&k.help).clicked() {
+            picked = Some(k.key.clone());
+            ui.close();
+        }
+    }
+    picked
 }
 
 /// `help` wrapped to [`HELP_WIDTH`] in at most [`HELP_ROWS`] rows, cut with `…`.
@@ -905,6 +1093,8 @@ struct TableLook {
     tags: bool,
     lines: bool,
     align: super::widget::CellAlign,
+    /// Rows take their tag's tone.
+    tint: bool,
 }
 
 impl TableLook {
@@ -922,15 +1112,20 @@ impl TableLook {
         if self.lines && column > 0 {
             let r = ui.max_rect();
             let x = r.left() - ui.spacing().item_spacing.x / 2.0;
-            ui.painter().vline(
+            // Just outside the cell, which clips to itself.
+            let clip = ui
+                .clip_rect()
+                .expand2(Vec2::new(ui.spacing().item_spacing.x, 0.0));
+            ui.painter().with_clip_rect(clip).vline(
                 x,
                 r.y_range(),
-                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::Stroke::new(1.0, theme::BG3),
             );
         }
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one table builder")]
 fn table(
     ui: &mut Ui,
     keys: Option<&[String]>,
@@ -940,7 +1135,8 @@ fn table(
 ) {
     let data = &cx.frame.table;
     if let Some(e) = &data.error {
-        ui.label(RichText::new(format!("refresh failed: {e}")).color(theme::RED));
+        c::alert(ui, c::Tone::Danger, &format!("refresh failed: {e}"));
+        ui.add_space(c::space::SM);
     }
     if data.rows.is_empty() {
         let text = if data.loading {
@@ -948,46 +1144,82 @@ fn table(
         } else {
             empty.unwrap_or("nothing to show")
         };
-        ui.label(RichText::new(text).color(theme::TEXT3));
+        c::empty_state(ui, Icon::Folder, text, None, data.loading);
         return;
     }
     let cols = table_columns(data, keys);
     let show_tags = look.tags && data.rows.iter().any(|r| r.tag.is_some());
     let mods = ui.input(|i| i.modifiers);
     let mut clicked = None;
+    let mut picked = None;
     let mut open = None;
+    let keys_of = &cx.frame.keys;
+    let has_menu = keys_of.iter().any(|k| k.scope == Scope::Item);
+    // Rows touch, so column lines are unbroken; `rule` draws them, not the resize handles.
+    ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+    let sp = ui.spacing().item_spacing.x;
+    let tag_w = if show_tags { TAG_WIDTH + sp } else { 0.0 };
+    #[allow(clippy::cast_precision_loss, reason = "column counts are small")]
+    let gaps = sp * cols.len().saturating_sub(1) as f32;
+    // Dragged widths hold until the window's width changes noticeably.
+    let room = (ui.available_width() / 40.0).floor() * 40.0;
+    let wanted: Vec<Option<f32>> = cols
+        .iter()
+        .map(|(key, _)| {
+            let c = data.columns.iter().find(|c| &c.key == key)?;
+            c.width.map(|w| f32::from(w) * CHAR_WIDTH + 10.0)
+        })
+        .collect();
+    let widths = column_widths(&wanted, room - tag_w - gaps);
     let mut builder = TableBuilder::new(ui)
-        .id_salt("scripted-table")
-        .striped(true)
+        .id_salt(("scripted-table", &cx.frame.active, &cols, room.to_bits()))
+        .striped(false)
         .resizable(true)
         .sense(Sense::click())
         .cell_layout(look.layout())
         .auto_shrink([false, false]);
     if show_tags {
-        builder = builder.column(TableColumn::auto().at_least(60.0));
+        builder = builder.column(TableColumn::initial(TAG_WIDTH).at_least(60.0).clip(true));
     }
-    for _ in &cols {
-        builder = builder.column(TableColumn::remainder().at_least(60.0).clip(true));
+    for (i, w) in widths.iter().enumerate() {
+        // The last column takes the slack, so rows reach the edge.
+        let col = if i + 1 == widths.len() {
+            TableColumn::remainder()
+        } else {
+            TableColumn::initial(*w)
+        };
+        builder = builder.column(col.at_least(32.0).clip(true));
     }
     if let Some(c) = data.cursor {
         builder = builder.scroll_to_row(c, None);
     }
     builder
-        .header(24.0, |mut h| {
+        .header(30.0, |mut h| {
             if show_tags {
                 h.col(|ui| {
-                    ui.label(RichText::new("tag").small().color(theme::TEXT3));
+                    ui.label(
+                        RichText::new("tag")
+                            .size(10.5)
+                            .extra_letter_spacing(0.6)
+                            .color(theme::TEXT3),
+                    );
                 });
             }
             for (i, (_, title)) in cols.iter().enumerate() {
                 h.col(|ui| {
                     look.rule(ui, i + usize::from(show_tags));
-                    ui.label(RichText::new(title).small().strong().color(theme::TEXT3));
+                    ui.label(
+                        RichText::new(title)
+                            .size(10.5)
+                            .extra_letter_spacing(0.6)
+                            .color(theme::TEXT3),
+                    );
                 });
             }
         })
         .body(|body| {
-            body.rows(24.0, data.rows.len(), |mut row| {
+            body.rows(34.0, data.rows.len(), |mut row| {
                 let i = row.index();
                 let r = &data.rows[i];
                 let on = data.cursor == Some(i) || data.selected.contains(&r.id);
@@ -1002,31 +1234,72 @@ fn table(
                 for (c, (key, _)) in cols.iter().enumerate() {
                     row.col(|ui| {
                         look.rule(ui, c + usize::from(show_tags));
-                        let (hit, url) =
-                            table_cell(ui, r, key, data.selected.contains(&r.id), cx.now);
-                        if hit {
-                            clicked = Some(i);
+                        if look.tint
+                            && let Some(t) = &r.tag
+                        {
+                            ui.visuals_mut().override_text_color = Some(wire_color(t.tone));
                         }
+                        let url = table_cell(ui, r, key, data.selected.contains(&r.id), cx.now);
                         if url.is_some() {
                             open = url;
                         }
                     });
                 }
-                if row.response().clicked() {
-                    clicked = Some(i);
+                let resp = row.response();
+                if resp.clicked() {
+                    clicked = Some((i, mods));
+                }
+                if has_menu {
+                    // The menu acts on this row, or on the selection it is part of.
+                    if resp.secondary_clicked() && !data.selected.contains(&r.id) {
+                        clicked = Some((i, egui::Modifiers::NONE));
+                    }
+                    resp.context_menu(|ui| {
+                        if let Some(k) = item_menu(ui, keys_of) {
+                            picked = Some(k);
+                        }
+                    });
                 }
             });
         });
-    if let Some(row) = clicked {
+    if let Some((row, mods)) = clicked {
         cx.out.push(Command::Click {
             row,
             ctrl: mods.ctrl || mods.command,
             shift: mods.shift,
         });
     }
+    if let Some(k) = picked {
+        cx.out.push(Command::Key(k));
+    }
     if let Some(u) = open {
         ui.ctx().open_url(egui::OpenUrl::new_tab(u));
     }
+}
+
+/// Points per character of a column's declared width, and the tag column's width.
+const CHAR_WIDTH: f32 = 7.5;
+const TAG_WIDTH: f32 = 110.0;
+
+/// Widths for columns in `room` points: a declared width is kept while the columns without
+/// one get at least [`FLEX_MIN`] each; those share what is left.
+fn column_widths(wanted: &[Option<f32>], room: f32) -> Vec<f32> {
+    const FLEX_MIN: f32 = 140.0;
+    #[allow(clippy::cast_precision_loss, reason = "column counts are small")]
+    let flex = wanted.iter().filter(|w| w.is_none()).count() as f32;
+    let fixed: f32 = wanted.iter().flatten().sum();
+    let scale = if fixed <= 0.0 {
+        1.0
+    } else if flex > 0.0 {
+        ((room - flex * FLEX_MIN) / fixed).clamp(0.4, 1.0)
+    } else {
+        (room / fixed).max(0.4)
+    };
+    let share = ((room - fixed * scale) / flex.max(1.0)).max(60.0);
+    wanted
+        .iter()
+        .map(|w| w.map_or(share, |w| w * scale))
+        .collect()
 }
 
 /// `(key, title)` of each shown column.
@@ -1051,14 +1324,14 @@ fn table_columns(data: &super::shell::TableData, keys: Option<&[String]>) -> Vec
     }
 }
 
-/// Draws one cell: whether it was clicked (as a row), and a link it opened.
+/// Draws one cell: the link it opened, if any. Clicks elsewhere are the row's.
 fn table_cell(
     ui: &mut Ui,
     row: &vett_protocol::Row,
     key: &str,
     selected: bool,
     now: jiff::Timestamp,
-) -> (bool, Option<String>) {
+) -> Option<String> {
     let c = row
         .cells
         .get(key)
@@ -1075,35 +1348,47 @@ fn table_cell(
         l
     } else {
         let mut label = RichText::new(&c.text);
+        if let Some(s) = row.styles.get(key) {
+            if let Some(t) = s.tone {
+                label = label.color(wire_color(t));
+            }
+            if s.bold {
+                label = label.strong();
+            }
+            if s.dim {
+                label = label.weak();
+            }
+            if s.italic {
+                label = label.italics();
+            }
+        }
         if selected {
             label = label.color(theme::ACCENT);
         }
-        ui.add(
-            egui::Label::new(label)
-                .selectable(false)
-                .sense(Sense::click()),
-        )
+        ui.add(egui::Label::new(label).selectable(false))
     };
-    let hit = resp.clicked() && c.url.is_none();
     if let Some(h) = &c.hover {
         let _ = resp.on_hover_text(h);
     }
-    (hit, open)
+    open
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per field kind")]
 fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_>) {
     let values = cx.frame.forms.get(id).cloned().unwrap_or_default();
-    egui::Grid::new(("form", id))
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
+    ui.push_id(("form", id), |ui| {
+        ui.set_max_width(520.0_f32.min(ui.available_width()));
+        {
             for f in fields {
                 let label = if f.required.unwrap_or(false) {
                     format!("{} *", f.label)
                 } else {
                     f.label.clone()
                 };
-                ui.label(label);
+                if f.kind != FieldKind::Check {
+                    ui.label(RichText::new(&label).size(12.5).color(theme::TEXT2));
+                    ui.add_space(2.0);
+                }
                 let k = (id.to_owned(), f.key.clone());
                 let set = |cx: &mut Cx<'_>, v: Json| {
                     cx.forms.typed(id, &f.key, v.clone());
@@ -1116,10 +1401,8 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                 match f.kind {
                     FieldKind::Text | FieldKind::Secret => {
                         let buf = cx.forms.text.entry(k).or_default();
-                        let edit = egui::TextEdit::singleline(buf)
-                            .password(f.kind == FieldKind::Secret)
-                            .desired_width(280.0);
-                        if ui.add(edit).changed() {
+                        let w = ui.available_width();
+                        if c::text_field(ui, buf, "", f.kind == FieldKind::Secret, w).changed() {
                             let v = Json::String(buf.clone());
                             set(cx, v);
                         }
@@ -1131,22 +1414,21 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                             .unwrap_or("")
                             .to_owned();
                         let mut pick = None;
-                        egui::ComboBox::from_id_salt(("form-select", id, &f.key))
-                            .selected_text(&cur)
-                            .show_ui(ui, |ui| {
-                                for o in f.options.iter().flatten() {
-                                    if ui.selectable_label(*o == cur, o).clicked() {
-                                        pick = Some(o.clone());
-                                    }
+                        let w = ui.available_width();
+                        c::select(("form-select", id, &f.key), &cur, w).show_ui(ui, |ui| {
+                            for o in f.options.iter().flatten() {
+                                if ui.selectable_label(*o == cur, o).clicked() {
+                                    pick = Some(o.clone());
                                 }
-                            });
+                            }
+                        });
                         if let Some(p) = pick {
                             set(cx, Json::String(p));
                         }
                     }
                     FieldKind::Check => {
                         let mut b = values.get(&f.key).and_then(Json::as_bool).unwrap_or(false);
-                        if check_box(ui, &mut b, "").changed() {
+                        if check_box(ui, &mut b, &label).changed() {
                             set(cx, Json::Bool(b));
                         }
                     }
@@ -1179,13 +1461,18 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                         }
                     }
                 }
-                ui.end_row();
+                ui.add_space(c::space::MD);
             }
-        });
+        }
+    });
     if let Some(e) = cx.frame.form_errors.get(id) {
-        ui.label(RichText::new(e).color(theme::RED));
+        c::alert(ui, c::Tone::Danger, e);
+        ui.add_space(c::space::SM);
     }
-    if ui.button(&submit.label).clicked() {
+    if ui
+        .add(Button::primary(&submit.label).icon(Icon::Check))
+        .clicked()
+    {
         cx.out.push(Command::FormSubmit {
             form: id.to_owned(),
             action: submit.action.clone(),
@@ -1304,7 +1591,7 @@ mod tests {
                 key: "j".into(),
                 help: "down".into(),
                 short: None,
-                from_view: true,
+                scope: vett_view::Scope::Package,
             }],
             ..f
         };
@@ -1699,6 +1986,24 @@ mod tests {
             b.text[&("new".into(), "title".into())],
             "",
             "cleared by the shell"
+        );
+    }
+
+    #[test]
+    fn column_widths_fill_the_room_and_favour_flexible_columns() {
+        // Declared widths are kept when there is room; the open column takes the rest.
+        assert_eq!(
+            column_widths(&[Some(100.0), None, Some(50.0)], 600.0),
+            [100.0, 450.0, 50.0]
+        );
+        // Tight: declared widths shrink so the open column stays readable.
+        let w = column_widths(&[Some(200.0), None, Some(200.0)], 400.0);
+        assert!((w[1] - 140.0).abs() < 0.1, "{w:?}");
+        assert!((w.iter().sum::<f32>() - 400.0).abs() < 0.1, "{w:?}");
+        // No open column: they stretch together.
+        assert_eq!(
+            column_widths(&[Some(50.0), Some(50.0)], 300.0),
+            [150.0, 150.0]
         );
     }
 

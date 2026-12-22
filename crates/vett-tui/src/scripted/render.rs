@@ -12,9 +12,10 @@ use ratatui::widgets::{
 };
 use serde_json::{Map, Value as Json};
 use vett_protocol::{Column, Value, ValueKind};
-use vett_view::{KeyHelp, ViewModel};
+use vett_view::{KeyHelp, Scope, ViewModel};
 
 use super::form::{FormUi, Target, field_value};
+use super::mouse::{Click, Hit};
 use super::widget::{
     Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode,
     TuiWidget, selected_page,
@@ -34,10 +35,20 @@ pub struct Ctx<'a> {
 }
 
 /// What drawing learnt.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Drawn {
     /// Rows of the first table's body, for the view's window height.
     pub table_height: Option<u16>,
+    /// What can be clicked, in drawing order: the last one at a point is on top.
+    pub hits: Vec<Hit>,
+}
+
+impl Drawn {
+    pub fn hit(&mut self, area: Rect, click: Click) {
+        if !area.is_empty() {
+            self.hits.push(Hit { area, click });
+        }
+    }
 }
 
 /// `text`, or "loading…" while the tab's data has not arrived: an empty state is only
@@ -47,18 +58,16 @@ fn loading_or<'t>(cx: &Ctx<'_>, text: &'t str) -> &'t str {
 }
 
 const LOADING: &str = "loading…";
-const SELECTED: &str = "☑ ";
-const UNSELECTED: &str = "☐ ";
-const NO_SELECTION: &str = "  ";
-const CHECKED: &str = "☑";
-const UNCHECKED: &str = "☐";
+// ASCII boxes: every terminal font has them, unlike `☑`/`☐`.
+const CHECKED: &str = "[x]";
+const UNCHECKED: &str = "[ ]";
 
-/// A check box: a green ticked box, or a dim empty one.
+/// A check box: a green `[x]`, or a plain `[ ]` (never dimmed, so it stays visible).
 fn check_box(on: bool) -> RSpan<'static> {
     if on {
         RSpan::from(CHECKED).green().bold()
     } else {
-        RSpan::from(UNCHECKED).dim()
+        RSpan::from(UNCHECKED)
     }
 }
 const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -144,12 +153,14 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             empty,
             lines,
             align,
+            tint,
         } => table(
             columns.as_deref(),
             TableLook {
                 tags: show_tags.unwrap_or(true),
                 lines: lines.unwrap_or(true),
                 align: align.unwrap_or_default(),
+                tint: tint.unwrap_or(true),
             },
             empty.as_deref(),
             area,
@@ -157,7 +168,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             cx,
             out,
         ),
-        TuiWidget::List { items, cursor } => list(items, *cursor, area, buf),
+        TuiWidget::List { items, cursor } => list(items, *cursor, area, buf, out),
         TuiWidget::Text {
             text,
             tone,
@@ -221,7 +232,8 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
         TuiWidget::Progress { value, label } => {
             let mut g = LineGauge::default()
                 .ratio(value.clamp(0.0, 1.0))
-                .filled_style(Style::new().green());
+                .filled_style(Style::new().green().on_green())
+                .unfilled_style(Style::new().black());
             g = g.label(
                 label
                     .clone()
@@ -236,8 +248,14 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             let items: Vec<RItem> = lines.into_iter().map(RItem::new).collect();
             scrolled_list(items, cursor.and_then(|c| c.checked_sub(1)), area, buf);
         }
-        TuiWidget::Form { id, fields, submit } => form(id, fields, &submit.label, area, buf, cx),
-        TuiWidget::Hints {} => hints_fit(cx.keys, area.width).render(area, buf),
+        TuiWidget::Form { id, fields, submit } => {
+            form(id, fields, &submit.label, area, buf, cx, out);
+        }
+        TuiWidget::Hints { scope } => {
+            let line = hints_scoped(cx.keys, *scope, cx.model.title, area.width);
+            super::mouse::keys(&line, area, Click::Key, &mut out.hits);
+            line.render(area, buf);
+        }
         TuiWidget::Empty { text } => Paragraph::new(loading_or(cx, text).to_owned().dim())
             .centered()
             .render(area, buf),
@@ -248,8 +266,13 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             row_height,
         } => grid(children, *columns, *gap, *row_height, area, buf, cx, out),
         TuiWidget::Tabs {
-            pages, selected, ..
-        } => tabs(pages, *selected, area, buf, cx, out),
+            pages,
+            selected,
+            select,
+        } => {
+            let key = select.as_ref().map(|s| s.state_key.as_str());
+            tabs(pages, *selected, key, area, buf, cx, out);
+        }
         TuiWidget::Scroll {
             child,
             offset,
@@ -325,6 +348,9 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             }
             let inner = b.inner(r);
             b.render(r, buf);
+            // Beside the panel: close it.
+            out.hit(area, Click::Key("esc".into()));
+            out.hit(r, Click::Nothing);
             render(&top.0, inner, buf, cx, out);
         }
         // Space is all it is; `col`/`row` read its `size`.
@@ -382,17 +408,24 @@ fn grid(
 fn tabs(
     pages: &[Page],
     selected: u16,
+    state_key: Option<&str>,
     area: Rect,
     buf: &mut Buffer,
     cx: &Ctx<'_>,
     out: &mut Drawn,
 ) {
     let shown = selected_page(pages, selected);
+    let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let mut spans = Vec::new();
+    let end = |spans: &[RSpan<'_>]| {
+        let w: usize = spans.iter().map(RSpan::width).sum();
+        bar.x.saturating_add(u16::try_from(w).unwrap_or(u16::MAX))
+    };
     for (i, p) in pages.iter().enumerate() {
         if i > 0 {
             spans.push(RSpan::from(" │ ").dim());
         }
+        let from = end(&spans);
         let on = shown.is_some_and(|s| std::ptr::eq(s, p));
         let st = if on {
             tone_style(p.tone).bold().add_modifier(Modifier::REVERSED)
@@ -403,8 +436,17 @@ fn tabs(
         if let Some(b) = &p.badge {
             spans.push(RSpan::styled(format!(" {b} "), badge_style(p.tone)));
         }
+        if let Some(k) = state_key {
+            let title = Rect::new(from, bar.y, end(&spans) - from, 1);
+            out.hit(
+                title.intersection(bar),
+                Click::Page {
+                    state_key: k.to_owned(),
+                    index: i + 1,
+                },
+            );
+        }
     }
-    let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     Line::from(spans).render(bar, buf);
     if let Some(p) = shown {
         render(&p.child.0, body, buf, cx, out);
@@ -422,6 +464,7 @@ fn scroll(
     let width = area.width.saturating_sub(1).max(1);
     let mut tmp = Buffer::empty(Rect::new(0, 0, width, SCROLL_ROWS));
     let table = out.table_height;
+    let before = out.hits.len();
     render(child, tmp.area, &mut tmp, cx, out);
     if table.is_none() && out.table_height.is_some() {
         out.table_height = Some(area.height.saturating_sub(1).max(1));
@@ -436,6 +479,19 @@ fn scroll(
         for x in 0..width.min(area.width) {
             buf[(area.x + x, area.y + y)] = tmp[(x, y + offset)].clone();
         }
+    }
+    // The child was drawn elsewhere: move its clicks to where its rows ended up.
+    for mut h in out.hits.split_off(before) {
+        let top = h.area.y.max(offset);
+        let bottom = h.area.bottom().min(offset.saturating_add(area.height));
+        h.area = Rect::new(
+            area.x + h.area.x,
+            area.y + top - offset,
+            h.area.width,
+            bottom.saturating_sub(top),
+        )
+        .intersection(area);
+        out.hit(h.area, h.click);
     }
     if content > area.height {
         let mut state = ScrollbarState::new(usize::from(content - area.height))
@@ -539,12 +595,37 @@ pub fn value_span(v: &Value, now: jiff::Timestamp) -> RSpan<'static> {
     }
 }
 
+/// A protocol tone in terminal colours; neutral (a package's `muted`) dims.
+fn wire_tone(t: vett_protocol::Tone) -> Style {
+    match Tone::from_wire(t) {
+        Some(t) => tone_style(Some(t)),
+        None => Style::new().add_modifier(Modifier::DIM),
+    }
+}
+
+/// A cell's own style, laid over its row's.
+fn cell_style(s: &vett_protocol::CellStyle) -> Style {
+    let mut st = s.tone.map_or_else(Style::new, wire_tone);
+    if s.bold {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    if s.dim {
+        st = st.add_modifier(Modifier::DIM);
+    }
+    if s.italic {
+        st = st.add_modifier(Modifier::ITALIC);
+    }
+    st
+}
+
 /// How a table draws: tags, column lines, alignment.
 #[derive(Clone, Copy)]
 struct TableLook {
     tags: bool,
     lines: bool,
     align: Align,
+    /// Rows take their tag's tone (terminal colours, foreground only).
+    tint: bool,
 }
 
 impl TableLook {
@@ -613,7 +694,7 @@ fn table(
     // Columns: the selection mark, then each column, with a one-cell `│` column between
     // columns when `lines` is on (ratatui tables have no column rules of their own).
     let sep = || Cell::from(RSpan::styled("│", Style::new().add_modifier(Modifier::DIM)));
-    let mut widths = vec![Constraint::Length(2)];
+    let mut widths = vec![Constraint::Length(3)];
     for (i, c) in cols.iter().enumerate() {
         if look.lines && i > 0 {
             widths.push(Constraint::Length(1));
@@ -647,23 +728,19 @@ fn table(
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            // Boxes show only while something is selected.
-            let mark = if m.selected.contains(&r.id) {
-                RSpan::from(SELECTED).green().bold()
-            } else if m.selected.is_empty() {
-                RSpan::from(NO_SELECTION)
-            } else {
-                RSpan::from(UNSELECTED).dim()
-            };
+            let mark = check_box(m.selected.contains(&r.id));
             let mut cells = vec![Cell::from(mark)];
             for (i, c) in cols.iter().enumerate() {
                 if look.lines && i > 0 {
                     cells.push(sep());
                 }
-                let v = r
+                let mut v = r
                     .cells
                     .get(&c.key)
                     .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
+                if let Some(s) = r.styles.get(&c.key) {
+                    v = v.patch_style(cell_style(s));
+                }
                 cells.push(Cell::from(look.line(v)));
             }
             if tags {
@@ -677,7 +754,12 @@ fn table(
                     },
                 )));
             }
-            let row = RRow::new(cells);
+            let mut row = RRow::new(cells);
+            if look.tint
+                && let Some(t) = &r.tag
+            {
+                row = row.style(wire_tone(t.tone));
+            }
             if Some(i) == cursor {
                 row.style(CURSOR)
             } else {
@@ -685,13 +767,32 @@ fn table(
             }
         })
         .collect();
+    let first = m.window.as_ref().map_or(0, |w| w.first);
+    for i in 0..rows.len() {
+        // Below the header.
+        let r = super::mouse::line(area, i + 1);
+        out.hit(r, Click::Row(first + i));
+        out.hit(
+            Rect {
+                width: r.width.min(3),
+                ..r
+            },
+            Click::Check(first + i),
+        );
+    }
     Table::new(rows, widths)
         .header(RRow::new(header).style(Style::new().bold()))
         .column_spacing(1)
         .render(area, buf);
 }
 
-fn list(items: &[ListItem], cursor: Option<usize>, area: Rect, buf: &mut Buffer) {
+fn list(items: &[ListItem], cursor: Option<usize>, area: Rect, buf: &mut Buffer, out: &mut Drawn) {
+    let cursor = cursor.and_then(|c| c.checked_sub(1));
+    for (y, it) in items.iter().skip(list_skip(cursor, area)).enumerate() {
+        if let Some(e) = &it.effect {
+            out.hit(super::mouse::line(area, y), Click::Effect(e.clone()));
+        }
+    }
     let items: Vec<RItem> = items
         .iter()
         .map(|it| {
@@ -703,12 +804,16 @@ fn list(items: &[ListItem], cursor: Option<usize>, area: Rect, buf: &mut Buffer)
             RItem::new(Line::from(spans))
         })
         .collect();
-    scrolled_list(items, cursor.and_then(|c| c.checked_sub(1)), area, buf);
+    scrolled_list(items, cursor, area, buf);
+}
+
+/// The first item a list in `area` shows, so that the cursor is in view.
+fn list_skip(cursor: Option<usize>, area: Rect) -> usize {
+    cursor.map_or(0, |c| (c + 1).saturating_sub(usize::from(area.height)))
 }
 
 fn scrolled_list(items: Vec<RItem<'_>>, cursor: Option<usize>, area: Rect, buf: &mut Buffer) {
-    let h = usize::from(area.height);
-    let skip = cursor.map_or(0, |c| (c + 1).saturating_sub(h));
+    let skip = list_skip(cursor, area);
     let items: Vec<RItem> = items
         .into_iter()
         .enumerate()
@@ -902,7 +1007,7 @@ pub const MORE: &str = "… ? more";
 pub fn hints_fit(keys: &[KeyHelp], width: u16) -> Line<'static> {
     let width = usize::from(width);
     // The built-in (global) keys are always collapsed behind `?`; the bar shows the view's.
-    let view_keys: Vec<KeyHelp> = keys.iter().filter(|k| k.from_view).cloned().collect();
+    let view_keys: Vec<KeyHelp> = keys.iter().filter(|k| k.from_view()).cloned().collect();
     let has_global = view_keys.len() < keys.len();
     let short: Vec<(String, String)> = hint_groups(&view_keys)
         .into_iter()
@@ -928,6 +1033,39 @@ pub fn hints_fit(keys: &[KeyHelp], width: u16) -> Line<'static> {
     } else if width > 0 {
         spans = vec![RSpan::from("…").dim()];
     }
+    Line::from(spans)
+}
+
+/// The hints of one `scope` behind its name: `Item  enter inspect`, or the tab's title for
+/// the package's. The global keys collapse into the package line's [`MORE`]. All of them,
+/// unnamed, without a scope.
+pub fn hints_scoped(
+    keys: &[KeyHelp],
+    scope: Option<Scope>,
+    title: &str,
+    width: u16,
+) -> Line<'static> {
+    const ITEM: &str = "Item";
+    let Some(scope) = scope else {
+        return hints_fit(keys, width);
+    };
+    let keep = |k: &&KeyHelp| match scope {
+        Scope::Package => k.scope != Scope::Item,
+        s => k.scope == s,
+    };
+    let keys: Vec<KeyHelp> = keys.iter().filter(keep).cloned().collect();
+    let name = if scope == Scope::Item { ITEM } else { title };
+    // The two lines' keys start in the same column.
+    let w = text_width(title).max(text_width(ITEM));
+    let pad = " ".repeat(w - text_width(name) + 2);
+    let used = u16::try_from(w + 2).unwrap_or(u16::MAX);
+    let room = width.saturating_sub(used);
+    // Too narrow for the name and a hint: the hints alone.
+    if usize::from(room) < text_width(MORE) {
+        return hints_fit(&keys, width);
+    }
+    let mut spans = vec![RSpan::from(format!("{name}{pad}")).bold()];
+    spans.extend(hints_fit(&keys, room).spans);
     Line::from(spans)
 }
 
@@ -1048,6 +1186,7 @@ fn form(
     area: Rect,
     buf: &mut Buffer,
     cx: &Ctx<'_>,
+    out: &mut Drawn,
 ) {
     let empty = Map::new();
     let values = cx.values.get(id).unwrap_or(&empty);
@@ -1058,6 +1197,14 @@ fn form(
         .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
     let mut popup_at: Option<(u16, &FormFieldSpec)> = None;
+    let text_x = area
+        .x
+        .saturating_add(u16::try_from(w + 2).unwrap_or(u16::MAX));
+    let target = |target| Click::Form {
+        form: id.to_owned(),
+        target,
+        text_x,
+    };
     for (i, f) in fields.iter().enumerate() {
         let focused = cx.ui.is_focused(cx.root, id, Target::Field(i));
         let label = format!("{}{}", f.label, if f.required { "*" } else { "" });
@@ -1067,6 +1214,10 @@ fn form(
         }
         let v = field_value(values, f);
         let mut line = vec![label];
+        out.hit(
+            super::mouse::line(area, lines.len()),
+            target(Target::Field(i)),
+        );
         match f.kind {
             FieldKind::Text | FieldKind::Secret => {
                 let text = v.as_str().unwrap_or_default();
@@ -1118,6 +1269,14 @@ fn form(
                     if focused && j == oc {
                         l = l.style(CURSOR);
                     }
+                    out.hit(
+                        super::mouse::line(area, lines.len()),
+                        Click::Option {
+                            form: id.to_owned(),
+                            field: i,
+                            option: j,
+                        },
+                    );
                     lines.push(l);
                 }
                 continue;
@@ -1130,6 +1289,15 @@ fn form(
     if cx.ui.is_focused(cx.root, id, Target::Submit) {
         button = button.style(CURSOR.bold());
     }
+    let r = super::mouse::line(area, lines.len());
+    let width = u16::try_from(button.width()).unwrap_or(u16::MAX);
+    out.hit(
+        Rect {
+            width: r.width.min(width),
+            ..r
+        },
+        target(Target::Submit),
+    );
     lines.push(Line::from(button));
     if let Some(e) = cx.ui.errors.get(id) {
         lines.push(Line::from(e.clone().red()));
@@ -1155,6 +1323,10 @@ fn form(
         let items: Vec<RItem> = f.options.iter().map(|o| RItem::new(o.clone())).collect();
         let inner = Block::bordered().inner(r);
         Block::bordered().render(r, buf);
+        out.hit(r, Click::Nothing);
+        for (y, i) in (list_skip(Some(p.cursor), inner)..items.len()).enumerate() {
+            out.hit(super::mouse::line(inner, y), Click::Pick(i));
+        }
         scrolled_list(items, Some(p.cursor), inner, buf);
     }
 }

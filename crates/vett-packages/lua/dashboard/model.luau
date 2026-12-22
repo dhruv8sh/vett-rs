@@ -187,7 +187,7 @@ end
 
 M.tabs = {
     dashboard = {
-        title = "Dashboard",
+        title = "Project List",
         icon = "home",
         shortcut = "d",
         position = 10,
@@ -214,7 +214,7 @@ M.tabs = {
             { key = "cost_week", kind = "number" },
         },
         columns = {
-            { key = "project", title = "project", width = 18 },
+            { key = "project", title = "project" },
             { key = "health", title = "state", width = 9 },
             { key = "tasks", title = "tasks", width = 5 },
             { key = "in_progress", title = "doing", width = 5 },
@@ -222,8 +222,8 @@ M.tabs = {
             { key = "builds", title = "builds", width = 6 },
             { key = "reviews_running", title = "reviews", width = 7 },
             { key = "drafts", title = "drafts", width = 6 },
-            { key = "cost_today", title = "today $", width = 8 },
-            { key = "last_activity", title = "active", width = 8 },
+            { key = "cost_today", title = "$-burned", width = 8 },
+            { key = "last_activity", title = "Busy?", width = 4 },
         },
         rules = {
             { name = "attention", label = "Needs attention", tone = "danger", when = "is:attention" },

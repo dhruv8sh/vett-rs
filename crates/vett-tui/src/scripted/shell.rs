@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
@@ -23,12 +23,15 @@ use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, ServerMsg,
     Severity, Surface, TabId, TabInfo,
 };
-use vett_view::{Effect, FormField, TabView, ViewError, ViewHost};
+use vett_view::{Effect, FormField, Move, Scope, TabView, ViewError, ViewHost};
 
-use super::form::{FormUi, Popup, Target, field_value, form_fields, insert_char, remove_char};
+use super::form::{
+    FormUi, Popup, Target, field_value, focusables, form_fields, insert_char, remove_char,
+};
 use super::keys::key_name;
+use super::mouse::{self, Click, Hit};
 use super::render::{self, Ctx, Drawn};
-use super::widget::{FieldKind, TuiWidget};
+use super::widget::{FieldKind, FormFieldSpec, TuiWidget};
 use crate::theme::KEY;
 
 /// Builds the view host (again after a reload, so changed packages take effect).
@@ -64,6 +67,9 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
 
 /// How long a success or information message stays.
 pub const NOTICE_TTL: Duration = Duration::from_secs(3);
+/// Two clicks on a row within this are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// How long an error stays.
 pub const ERROR_TTL: Duration = Duration::from_secs(10);
 
@@ -157,6 +163,8 @@ pub struct ScriptedApp {
     connected: bool,
     height: Option<usize>,
     prefix: Option<String>,
+    /// The last clicked row and when, to tell a double click.
+    clicked: Option<(usize, Instant)>,
     quit: bool,
     now: jiff::Timestamp,
 }
@@ -183,6 +191,7 @@ impl ScriptedApp {
             connected: false,
             height: None,
             prefix: None,
+            clicked: None,
             quit: false,
             now: jiff::Timestamp::now(),
         }
@@ -761,6 +770,222 @@ impl ScriptedApp {
         }
     }
 
+    // ---- mouse ----
+
+    /// A mouse event, over what the last draw said can be clicked.
+    pub async fn mouse(&mut self, ev: MouseEvent, hits: &[Hit]) -> Vec<Out> {
+        let on = mouse::at(hits, ev.column, ev.row);
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, on).await,
+            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, on).await,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let on = on.cloned().unwrap_or(Click::Nothing);
+                self.click(on, ev).await
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The wheel moves like the arrow keys: over the table always its cursor, even while a
+    /// form has focus.
+    async fn wheel(&mut self, code: KeyCode, on: Option<&Click>) -> Vec<Out> {
+        match (&self.mode, on) {
+            // Any key answers or closes these; scrolling must not.
+            (Mode::Confirm { .. } | Mode::Preview { .. } | Mode::Help, _) => Vec::new(),
+            (Mode::Normal, Some(Click::Row(_) | Click::Check(_))) => {
+                let name = if code == KeyCode::Up { "up" } else { "down" };
+                self.plain_key(name).await
+            }
+            _ => self.key(KeyEvent::new(code, KeyModifiers::NONE)).await,
+        }
+    }
+
+    async fn click(&mut self, click: Click, ev: MouseEvent) -> Vec<Out> {
+        let last = self.clicked.take();
+        if matches!(self.mode, Mode::Query { .. }) {
+            // Clicking elsewhere keeps the query, as `enter` does.
+            self.mode = Mode::Normal;
+        }
+        // An open select list closes on a click outside it.
+        if !matches!(click, Click::Pick(_) | Click::Tab(_) | Click::Dialog(_))
+            && let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a))
+            && tab.ui.popup.take().is_some()
+        {
+            return Vec::new();
+        }
+        match click {
+            Click::Nothing => {}
+            Click::Tab(id) => return self.switch(&id).await,
+            Click::Key(k) => return self.plain_key(&k).await,
+            Click::Shell(k) => return self.shell_key(&k).await,
+            Click::Dialog(k) => {
+                let code = match k.as_str() {
+                    "enter" => KeyCode::Enter,
+                    "esc" => KeyCode::Esc,
+                    "space" => KeyCode::Char(' '),
+                    k => KeyCode::Char(k.chars().next().unwrap_or(' ')),
+                };
+                return self.key(KeyEvent::new(code, KeyModifiers::NONE)).await;
+            }
+            Click::Project(i) => {
+                if let Mode::Focus { items, cursor } = &mut self.mode
+                    && let Some(item) = items.get_mut(i)
+                {
+                    item.1 = !item.1;
+                    *cursor = i;
+                }
+            }
+            Click::Query => {
+                if let Some(t) = self.active_tab() {
+                    self.mode = Mode::Query {
+                        prev: t.view.query().to_owned(),
+                    };
+                }
+            }
+            Click::Row(i) => {
+                let now = Instant::now();
+                let plain = ev.modifiers.is_empty();
+                let double = last.is_some_and(|(r, t)| r == i && now - t < DOUBLE_CLICK);
+                if plain && double {
+                    return self.plain_key("enter").await;
+                }
+                if plain {
+                    self.clicked = Some((i, now));
+                }
+                self.click_row(i, ev.modifiers).await;
+            }
+            Click::Check(i) => self.click_row(i, KeyModifiers::CONTROL).await,
+            Click::Effect(e) => return self.run_table("list", &e).await,
+            Click::Page { state_key, index } => {
+                let Some(tab) = self.active_tab() else {
+                    return Vec::new();
+                };
+                let mut state = match tab.view.state() {
+                    Json::Object(m) => m.clone(),
+                    _ => Map::new(),
+                };
+                state.insert(state_key, Json::from(index));
+                let table = serde_json::json!({ "state": state });
+                return self.run_table("tabs", &table).await;
+            }
+            Click::Form {
+                form,
+                target,
+                text_x,
+            } => return self.click_form(&form, target, ev.column, text_x).await,
+            Click::Option {
+                form,
+                field,
+                option,
+            } => {
+                let target = Target::Field(field);
+                if let Some((tab, Some(f))) = self.focus_form(&form, target) {
+                    tab.ui.options.insert((form, f.key), option);
+                    return self.form_press(KeyCode::Char(' '), "space").await;
+                }
+            }
+            Click::Pick(i) => {
+                if let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a))
+                    && let Some(p) = &mut tab.ui.popup
+                {
+                    p.cursor = i;
+                    return self.form_press(KeyCode::Enter, "enter").await;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Highlights row `i`; with ctrl it is toggled, with shift every row up to it selected.
+    async fn click_row(&mut self, i: usize, mods: KeyModifiers) {
+        let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a)) else {
+            return;
+        };
+        tab.ui.focus = None;
+        let v = &mut tab.view;
+        if mods.contains(KeyModifiers::SHIFT) {
+            let from = v.cursor().unwrap_or(0);
+            for r in from.min(i)..=from.max(i) {
+                v.move_cursor(Move::To(r));
+                let id = v.focused().map(|r| r.id.clone());
+                if id.is_some_and(|id| !v.selected().contains(&id)) {
+                    v.toggle_selection();
+                }
+            }
+        }
+        v.move_cursor(Move::To(i));
+        if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::SHIFT) {
+            v.toggle_selection();
+        }
+        self.refresh().await;
+    }
+
+    /// Runs an effect table of the active view.
+    async fn run_table(&mut self, source: &str, table: &Json) -> Vec<Out> {
+        let Some(id) = self.active.clone() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return Vec::new();
+        };
+        match tab.view.run_effects(source, table) {
+            Ok(effects) => {
+                let out = self.effects(&id, effects).await;
+                self.refresh().await;
+                out
+            }
+            Err(e) => {
+                tab.key_error = Some(e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Gives focus to `target` of `form`: the tab, and the field if it is one.
+    fn focus_form(
+        &mut self,
+        form: &str,
+        target: Target,
+    ) -> Option<(&mut Tab, Option<FormFieldSpec>)> {
+        let tab = self.tabs.get_mut(self.active.as_ref()?)?;
+        let tree = tab.tree.as_ref().ok()?;
+        let at = focusables(tree)
+            .iter()
+            .position(|f| f.form == form && f.target == target)?;
+        let field = match target {
+            Target::Field(i) => Some(form_fields(tree, form)?.get(i)?.clone()),
+            Target::Submit => None,
+        };
+        tab.ui.focus = Some(at);
+        Some((tab, field))
+    }
+
+    async fn form_press(&mut self, code: KeyCode, name: &str) -> Vec<Out> {
+        let ev = KeyEvent::new(code, KeyModifiers::NONE);
+        self.form_key(ev, name).await.unwrap_or_default()
+    }
+
+    async fn click_form(&mut self, form: &str, target: Target, x: u16, text_x: u16) -> Vec<Out> {
+        let Some((tab, field)) = self.focus_form(form, target) else {
+            return Vec::new();
+        };
+        match field {
+            Some(f) if matches!(f.kind, FieldKind::Text | FieldKind::Secret) => {
+                if x >= text_x {
+                    let v = field_value(&tab.view.form_values(form), &f);
+                    let text = v.as_str().unwrap_or_default();
+                    let secret = f.kind == FieldKind::Secret;
+                    let at = char_at(text, usize::from(x - text_x), secret);
+                    tab.ui.set_cursor(form, &f.key, at);
+                }
+                Vec::new()
+            }
+            Some(f) if f.kind == FieldKind::Multi => Vec::new(),
+            // Opens the select, ticks the box or submits.
+            _ => self.form_press(KeyCode::Enter, "enter").await,
+        }
+    }
+
     /// Runs a view's effects.
     async fn effects(&mut self, tab: &TabId, effects: Vec<Effect>) -> Vec<Out> {
         let mut out = Vec::new();
@@ -1108,6 +1333,7 @@ impl ScriptedApp {
     // ---- drawing ----
 
     /// Draws the whole screen.
+    #[allow(clippy::too_many_lines, reason = "one arm per dialog")]
     pub fn draw(&self, frame: &mut Frame<'_>) -> Drawn {
         let area = frame.area();
         let query = self.query_line();
@@ -1118,38 +1344,51 @@ impl ScriptedApp {
             Constraint::Length(1),
         ])
         .areas(area);
-        frame.render_widget(self.bar_line(), bar);
         let mut drawn = Drawn::default();
+        frame.render_widget(self.bar_line(bar, &mut drawn), bar);
         self.draw_body(frame, body, &mut drawn);
         if let Some(q) = query {
             frame.render_widget(q, qline);
+            drawn.hit(qline, Click::Query);
         }
-        frame.render_widget(self.status_line(), status);
+        let line = self.status_line();
+        mouse::keys(&line, status, Click::Shell, &mut drawn.hits);
+        frame.render_widget(line, status);
         if self.show_diagnostics {
+            drawn.hit(body, Click::Shell("D".into()));
             self.draw_diagnostics(frame, body);
         }
         match &self.mode {
             Mode::Confirm {
                 action, preview, ..
-            } => dialog(
-                frame,
-                &format!(" Confirm {action} "),
-                preview_lines(preview),
-                Line::from(vec![
-                    Span::styled("y", KEY),
-                    Span::from(" run   "),
-                    Span::styled("N", KEY),
-                    Span::from(" cancel"),
-                ]),
-                Style::new().yellow(),
-            ),
-            Mode::Preview { action, preview } => dialog(
-                frame,
-                &format!(" Dry run: {action} "),
-                preview_lines(preview),
-                Line::from("any key closes".dim()),
-                Style::new().cyan(),
-            ),
+            } => {
+                // Only `y`, `N` or a key answers.
+                drawn.hit(area, Click::Nothing);
+                dialog(
+                    frame,
+                    &format!(" Confirm {action} "),
+                    preview_lines(preview),
+                    Line::from(vec![
+                        Span::styled("y", KEY),
+                        Span::from(" run   "),
+                        Span::styled("N", KEY),
+                        Span::from(" cancel"),
+                    ]),
+                    Style::new().yellow(),
+                    &mut drawn,
+                );
+            }
+            Mode::Preview { action, preview } => {
+                dialog(
+                    frame,
+                    &format!(" Dry run: {action} "),
+                    preview_lines(preview),
+                    Line::from("any key closes".dim()),
+                    Style::new().cyan(),
+                    &mut drawn,
+                );
+                drawn.hit(area, Click::Dialog("esc".into()));
+            }
             Mode::Focus { items, cursor } => {
                 let mut lines: Vec<Line> = items
                     .iter()
@@ -1162,7 +1401,9 @@ impl ScriptedApp {
                 if lines.is_empty() {
                     lines.push(Line::from("no registered projects".dim()));
                 }
-                dialog(
+                let n = items.len();
+                drawn.hit(area, Click::Dialog("esc".into()));
+                let body = dialog(
                     frame,
                     " Focus projects ",
                     lines,
@@ -1177,21 +1418,30 @@ impl ScriptedApp {
                         Span::from(" cancel"),
                     ]),
                     Style::new().cyan(),
+                    &mut drawn,
                 );
+                for i in 0..n {
+                    drawn.hit(mouse::line(body, i), Click::Project(i));
+                }
             }
-            Mode::Help => dialog(
-                frame,
-                " Keys ",
-                self.help_lines(dialog_width(frame.area()).saturating_sub(2)),
-                Line::from("any key closes".dim()),
-                Style::new().cyan(),
-            ),
+            Mode::Help => {
+                dialog(
+                    frame,
+                    " Keys ",
+                    self.help_lines(dialog_width(frame.area()).saturating_sub(2)),
+                    Line::from("any key closes".dim()),
+                    Style::new().cyan(),
+                    &mut drawn,
+                );
+                drawn.hit(area, Click::Dialog("esc".into()));
+            }
             Mode::Normal | Mode::Query { .. } => {}
         }
         drawn
     }
 
-    /// The help screen, `width` cells wide: the shell's keys, then the active view's, each
+    /// The help screen, `width` cells wide: the keys that work everywhere, then the active
+    /// package's, then those of its highlighted item, each
     /// with its full `help` in at most two lines (cut with `…`).
     pub fn help_lines(&self, width: u16) -> Vec<Line<'static>> {
         const KEY_W: usize = 13;
@@ -1210,21 +1460,56 @@ impl ScriptedApp {
             }
         };
         lines.push(Line::from("Everywhere".bold()));
+        let keys = self
+            .active_tab()
+            .map(|t| t.view.key_help())
+            .unwrap_or_default();
         for (k, h) in GLOBAL_KEYS {
-            row(&mut lines, k, h);
+            if !self.taken(k) {
+                row(&mut lines, k, h);
+            }
         }
-        if let Some(t) = self.active_tab() {
-            lines.push(Line::default());
-            lines.push(Line::from(t.view.info().title.clone().bold()));
-            for k in t.view.key_help() {
-                row(&mut lines, &k.key, &k.help);
+        let title = self.active_tab().map(|t| t.view.info().title.clone());
+        for (scope, name) in [
+            (Scope::Global, None),
+            (Scope::Package, title),
+            (Scope::Item, Some("Highlighted item".to_owned())),
+        ] {
+            let mut of = keys.iter().filter(|k| k.scope == scope).peekable();
+            if let (Some(name), Some(_)) = (name, of.peek()) {
+                lines.push(Line::default());
+                lines.push(Line::from(name.bold()));
+            }
+            for k in of {
+                // `/` is in the shell's list already.
+                if scope != Scope::Global || !GLOBAL_KEYS.iter().any(|(g, _)| *g == k.key) {
+                    row(&mut lines, &k.key, &k.help);
+                }
             }
         }
         lines
     }
 
-    fn bar_line(&self) -> Line<'static> {
-        let mut spans = Vec::new();
+    /// Whether the active view binds `key` itself, so the shell's key of that name is not
+    /// reachable there.
+    fn taken(&self, key: &str) -> bool {
+        self.active_tab().is_some_and(|t| {
+            t.view
+                .key_help()
+                .iter()
+                .any(|k| k.from_view() && k.key == key)
+        })
+    }
+
+    fn bar_line(&self, area: Rect, drawn: &mut Drawn) -> Line<'static> {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut x = area.x;
+        let mut hit = |s: &Span, click| {
+            let w = u16::try_from(s.width()).unwrap_or(u16::MAX);
+            drawn.hit(Rect::new(x, area.y, w, 1).intersection(area), click);
+            // The tab and the space after it.
+            x = x.saturating_add(w).saturating_add(1);
+        };
         for (i, t) in self.bar().iter().enumerate() {
             let label = match &t.shortcut {
                 Some(s) if !s.contains(' ') => format!(" {} {} (^{s}) ", i + 1, t.title),
@@ -1232,6 +1517,7 @@ impl ScriptedApp {
                 None => format!(" {} {} ", i + 1, t.title),
             };
             let s = Span::from(label);
+            hit(&s, Click::Tab(t.id.clone()));
             spans.push(if Some(&t.id) == self.active_slot().as_ref() {
                 s.bold().reversed()
             } else {
@@ -1240,7 +1526,9 @@ impl ScriptedApp {
             spans.push(Span::from(" "));
         }
         if !self.focus.is_empty() {
-            spans.push(Span::from(format!(" focus: {}", self.focus.join(", "))).cyan());
+            let s = Span::from(format!(" focus: {}", self.focus.join(", "))).cyan();
+            hit(&s, Click::Shell("P".into()));
+            spans.push(s);
         }
         if !self.connected {
             spans.push(Span::from(" ● offline").red());
@@ -1329,6 +1617,9 @@ impl ScriptedApp {
             ("?", "help"),
             ("q", "quit"),
         ] {
+            if self.taken(k) {
+                continue;
+            }
             spans.push(Span::styled(k, KEY));
             spans.push(Span::from(format!(" {h}  ")).dim());
         }
@@ -1339,12 +1630,7 @@ impl ScriptedApp {
     }
 
     fn draw_diagnostics(&self, frame: &mut Frame<'_>, body: Rect) {
-        let h = (body.height / 2).max(3).min(body.height);
-        let area = Rect {
-            y: body.y + body.height - h,
-            height: h,
-            ..body
-        };
+        let area = super::render::centred(body, 80, 80);
         let mut lines: Vec<Line> = self
             .diagnostics
             .iter()
@@ -1383,7 +1669,7 @@ impl ScriptedApp {
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(" Diagnostics (D closes) ").yellow()),
+                .block(Block::bordered().title(" Diagnostics (D closes) ")),
             area,
         );
     }
@@ -1466,25 +1752,49 @@ fn dialog_width(a: Rect) -> u16 {
 fn dialog(
     frame: &mut Frame<'_>,
     title: &str,
-    mut lines: Vec<Line<'static>>,
+    lines: Vec<Line<'static>>,
     footer: Line<'static>,
     style: Style,
-) {
+    drawn: &mut Drawn,
+) -> Rect {
     let a = frame.area();
     let w = dialog_width(a);
-    lines.push(Line::default());
-    lines.push(footer);
-    let h = u16::try_from(lines.len() + 2)
+    // The text, a blank line, the footer and the border.
+    let h = u16::try_from(lines.len() + 4)
         .unwrap_or(u16::MAX)
         .min(a.height);
     let r = Rect::new(a.x + (a.width - w) / 2, a.y + (a.height - h) / 2, w, h);
     frame.render_widget(Clear, r);
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::bordered()
-                .title(title.to_owned())
-                .border_style(style),
-        ),
-        r,
-    );
+    let block = Block::bordered()
+        .title(title.to_owned())
+        .border_style(style);
+    let [body, _, foot] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(block.inner(r));
+    frame.render_widget(block, r);
+    drawn.hit(r, Click::Nothing);
+    mouse::keys(&footer, foot, Click::Dialog, &mut drawn.hits);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    frame.render_widget(footer, foot);
+    body
+}
+
+/// The char of `text` drawn at cell `x` (its end when past it); `secret` text shows one dot
+/// per char.
+fn char_at(text: &str, x: usize, secret: bool) -> usize {
+    let mut used = 0;
+    for (i, c) in text.chars().enumerate() {
+        used += if secret {
+            1
+        } else {
+            Span::from(c.to_string()).width()
+        };
+        if x < used {
+            return i;
+        }
+    }
+    text.chars().count()
 }

@@ -2,7 +2,7 @@
 -- Builds: the model is in `model.luau`.
 
 local model = require("./model")
-local common = require("./common")
+local tui = require("./tui")
 local ui = require("@ui")
 local gui = require("./gui")
 
@@ -14,11 +14,8 @@ return vett.package({
     tabs = model.tabs,
     views = ui.views({
         tab = "builds",
-        render = common.render,
-        keys = common.keys,
-        toolbar = gui.toolbar,
-        tui = { detail = false },
-        gui = { detail = true },
+        tui = { render = tui.render, keys = tui.keys, state = { detail = false } },
+        gui = { render = gui.render, keys = gui.keys, state = { detail = true } },
     }),
     commands = model.commands,
 })

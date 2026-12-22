@@ -44,6 +44,10 @@
 //! Each key has two names: `short` (one or two words) for the hint bar, and `help` (a full
 //! description) for the help screen and the GUI's key list. Without `short`, the hint bar
 //! shows the first word of `help`. Built-in keys have short names too (`down`, `select`).
+//! A key's `scope` says what it acts on, and frontends place it by that: `"item"` (the
+//! highlighted row) or `"package"` (the tab as a whole; the default). The shell's own and
+//! the built-in list keys are global and not declared. The TUI gives each level its own
+//! hint line and help section; the GUI also lists item keys in a row's right-click menu.
 //! Hint bars never overflow: what does not fit ends in `… ? more` (TUI; `?` lists every
 //! key) or moves into a `⋯` menu (GUI); a help longer than two lines there is cut with `…`.
 //!

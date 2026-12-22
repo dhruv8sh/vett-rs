@@ -84,6 +84,7 @@ fn tab(id: &str, position: i32) -> TabInfo {
             Field::new("name", FieldKind::Text).text(),
             Field::new("project", FieldKind::Text),
         ]),
+        initial_query: String::new(),
     }
 }
 
@@ -1223,7 +1224,7 @@ mod layouts {
         );
         let (t, _) = draw(&w, &[]);
         let (s, m) = (at(&t, "SIDE").left(), at(&t, "MAIN").left());
-        assert!((m - s - 156.0).abs() < 2.0, "{s} {m}");
+        assert!((m - s - 160.0).abs() < 2.0, "{s} {m}");
         let w = decode(
             &json!({ "type": "sidebar", "position": "right", "side": text("SIDE"), "main": text("MAIN") }),
         );
@@ -1365,10 +1366,14 @@ mod overflow {
 
         /// Clicks the text `t` (drawn in `d`), then draws two settling frames.
         fn click(&mut self, d: &Drawn, t: &str) -> Drawn {
+            self.press(d, t, PointerButton::Primary)
+        }
+
+        fn press(&mut self, d: &Drawn, t: &str, button: PointerButton) -> Drawn {
             let p = find(d, t).1.center();
             let press = |pressed| Event::PointerButton {
                 pos: p,
-                button: PointerButton::Primary,
+                button,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
@@ -1430,12 +1435,69 @@ mod overflow {
         assert_eq!(h.out, [Command::Button(json!({ "notify": "New issue" }))]);
     }
 
+    #[test]
+    fn a_list_row_with_an_effect_runs_it_when_clicked() {
+        let list = json!({ "type": "list", "cursor": 1, "items": [
+            { "text": "plain" }, { "text": "go", "effect": { "notify": "went" } },
+        ] });
+        let mut h = Headless::new(&list, Vec::new(), 400.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        let d = h.click(&d, "plain");
+        assert_eq!(h.out, []);
+        h.click(&d, "go");
+        assert_eq!(h.out, [Command::Button(json!({ "notify": "went" }))]);
+    }
+
+    #[test]
+    fn a_rows_menu_lists_the_item_keys_only_and_presses_the_one_picked() {
+        let item = |k: &str, short: &str| KeyHelp {
+            scope: vett_view::Scope::Item,
+            ..key(k, Some(short), "help")
+        };
+        let keys = vec![
+            item("l", "launch"),
+            item("enter", "inspect"),
+            item("v", "inspect"),
+            key("n", Some("new"), "help"),
+        ];
+        let mut h = Headless::new(&json!({ "type": "table" }), keys, 500.0);
+        h.frame.table.columns = vec![
+            serde_json::from_value(json!({ "key": "title", "title": "Title", "kind": "string" }))
+                .unwrap(),
+        ];
+        h.frame.table.rows = vec![
+            vett_protocol::Row::new("a").cell("title", "first"),
+            vett_protocol::Row::new("b").cell("title", "second"),
+        ];
+        h.frame.table.cursor = Some(0);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        let d = h.step(Vec::new());
+        // On the text itself: it must not take the row's click.
+        let d = h.press(&d, "second", PointerButton::Secondary);
+        assert_eq!(
+            h.out,
+            [Command::Click {
+                row: 1,
+                ctrl: false,
+                shift: false
+            }]
+        );
+        assert!(drawn(&d, "launch") && !drawn(&d, "new"), "{d:?}");
+        assert_eq!(d.iter().filter(|(t, ..)| t == "inspect").count(), 1);
+        h.out.clear();
+        h.click(&d, "launch");
+        assert_eq!(h.out, [Command::Key("l".into())]);
+    }
+
     fn key(k: &str, short: Option<&str>, help: &str) -> KeyHelp {
         KeyHelp {
             key: k.into(),
             help: help.into(),
             short: short.map(str::to_owned),
-            from_view: true,
+            scope: vett_view::Scope::Package,
         }
     }
 

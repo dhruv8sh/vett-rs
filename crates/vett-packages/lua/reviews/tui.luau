@@ -1,5 +1,5 @@
 --!strict
--- The reviews views' shared logic: `reviews` (requests) and `review_runs` (agent runs and
+-- The reviews terminal views: layout, detail pane, wizards and keys.
 -- their drafts). `tui.luau` and `gui.luau` call `requests_render/keys` and
 -- `runs_render/keys`.
 
@@ -132,11 +132,11 @@ function M.requests_render(model, state, _surface: string): any
         wizard = labels_form(model.focused)
     end
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, REQUEST_RULES),
         main = ui.block(ui.title(model, model.query), ui.tbl(nil, "no review requests")),
         detail = if state.detail then M.request_detail(model.focused) else nil,
         wizard = wizard,
-        wizard_height = if state.mode == "start" then 10 else 5,
     })
 end
 
@@ -146,18 +146,20 @@ end
 
 function M.requests_keys(_surface: string): any
     return {
-        enter = { short = "inspect", help = "show or hide the PR's status", run = inspect },
-        v = { short = "inspect", help = "show or hide the PR's status: conflicts, CI checks and reviews", run = inspect },
+        enter = { scope = "item", short = "inspect", help = "show or hide the PR's status", run = inspect },
+        v = { scope = "item", short = "inspect", help = "show or hide the PR's status: conflicts, CI checks and reviews", run = inspect },
         esc = ui.esc_key(),
         s = {
+            scope = "item",
             short = "review",
             help = "start reviews of the selected (or highlighted) requests",
             run = ui.on_row("request", function(_model, state, _r)
                 return ui.open(state, "start", { force_over_cap = false })
             end),
         },
-        o = { short = "open", help = "open the PR in the browser", run = open_url("request") },
+        o = { scope = "item", short = "open", help = "open the PR in the browser", run = open_url("request") },
         m = {
+            scope = "item",
             short = "milestone",
             help = "set the PR's milestone",
             run = ui.on_row("request", function(_model, state, r)
@@ -165,6 +167,7 @@ function M.requests_keys(_surface: string): any
             end),
         },
         L = {
+            scope = "item",
             short = "labels",
             help = "add or remove the PR's labels",
             run = ui.on_row("request", function(_model, state, _r)
@@ -179,6 +182,7 @@ function M.requests_keys(_surface: string): any
             end,
         },
         y = {
+            scope = "item",
             short = "copy branch",
             help = "copy the PR's branch name",
             run = ui.on_row("request", function(_model, _state, r)
@@ -255,16 +259,17 @@ function M.runs_render(model, state, _surface: string): any
         wizard = M.draft_editor(r)
     end
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, RUN_RULES),
         main = ui.block(ui.title(model, model.query), ui.tbl(nil, "no review runs")),
         detail = if state.detail then M.run_detail(r) else nil,
         wizard = wizard,
-        wizard_height = 14,
     })
 end
 
 local function run_action(help: string, action: string, states: { string }?, short: string?): any
     return {
+        scope = "item",
         short = short,
         help = help,
         run = ui.on_row("run", function(model, _state, r)
@@ -285,6 +290,7 @@ end
 function M.runs_keys(_surface: string): any
     return {
         enter = {
+            scope = "item",
             short = "edit",
             help = "edit the draft of a drafted run, or inspect a run",
             run = ui.on_row("run", function(_model, state, r)
@@ -305,6 +311,7 @@ function M.runs_keys(_surface: string): any
         x = run_action("delete the run from the list", "delete", { "drafted", "posted", "failed", "cancelled" }, "delete"),
         R = run_action("retry the failed or cancelled run (asks first)", "retry", { "failed", "cancelled" }, "retry"),
         d = {
+            scope = "item",
             short = "discard",
             help = "in the draft editor: discard the draft and delete the run",
             run = ui.on_row("run", function(_model, state, r)
@@ -314,6 +321,7 @@ function M.runs_keys(_surface: string): any
             end),
         },
         v = {
+            scope = "item",
             short = "verdict",
             help = "in the draft editor: switch to the next verdict",
             run = ui.on_row("run", function(_model, state, r)
@@ -325,7 +333,7 @@ function M.runs_keys(_surface: string): any
                 return { form = { id = "draft", values = { verdict = next } } }
             end),
         },
-        o = { short = "open", help = "open the PR in the browser", run = open_url("run") },
+        o = { scope = "item", short = "open", help = "open the PR in the browser", run = open_url("run") },
         K = {
             short = "requests",
             help = "go to the review requests",

@@ -29,6 +29,16 @@ pub enum CellAlign {
     Right,
 }
 
+/// A button's emphasis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, LuauType)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
 /// A colour intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, LuauType)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +102,9 @@ pub struct ListItem {
     pub tone: Option<Tone>,
     pub badge: Option<String>,
     pub id: Option<String>,
+    /// Runs when the row is clicked, as a button's `effect`.
+    #[serde(default)]
+    pub effect: Option<Json>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
@@ -256,6 +269,9 @@ pub enum GuiWidget {
         /// Cell text alignment (default centered).
         #[serde(default)]
         align: Option<CellAlign>,
+        /// Colour each row's text by its rule tag's tone (default true).
+        #[serde(default)]
+        tint: Option<bool>,
     },
     List {
         #[serde(deserialize_with = "list")]
@@ -304,8 +320,10 @@ pub enum GuiWidget {
         fields: Vec<Field>,
         submit: Submit,
     },
-    /// The key help of the view's keys and the built-ins.
-    Hints {},
+    /// The key hints, of one `scope` or of all.
+    Hints {
+        scope: Option<vett_view::Scope>,
+    },
     Empty {
         text: String,
     },
@@ -313,6 +331,9 @@ pub enum GuiWidget {
     Button {
         label: String,
         effect: Json,
+        /// `primary`, `secondary` (default), `ghost` or `danger`; default from the label.
+        #[serde(default)]
+        variant: Option<ButtonVariant>,
     },
     Link {
         text: String,
@@ -457,8 +478,9 @@ impl DefaultView for GuiWidget {
                     empty: None,
                     lines: None,
                     align: None,
+                    tint: None,
                 })),
-                Node(Box::new(GuiWidget::Hints {})),
+                Node(Box::new(GuiWidget::Hints { scope: None })),
             ],
             sizes: Some(vec![Size::Fill(1.0), Size::Len(28.0)]),
             gap: None,

@@ -10,6 +10,7 @@
 pub mod form;
 pub mod keys;
 pub mod launch;
+pub mod mouse;
 pub mod render;
 pub mod shell;
 pub mod widget;
@@ -21,9 +22,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
-};
+use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::{FutureExt, StreamExt};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
@@ -125,16 +124,6 @@ impl Signals {
     }
 }
 
-/// The mouse wheel scrolls like the arrow keys; other mouse events do nothing.
-fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
-    let code = match kind {
-        MouseEventKind::ScrollUp => KeyCode::Up,
-        MouseEventKind::ScrollDown => KeyCode::Down,
-        _ => return None,
-    };
-    Some(KeyEvent::new(code, KeyModifiers::NONE))
-}
-
 /// A text setting from the daemon; `None` when unset or the daemon cannot say.
 async fn setting(client: &Client, key: &str) -> Option<String> {
     let settings = client.settings(None).await.ok()?;
@@ -198,17 +187,12 @@ async fn event_loop(
         let mut learned = render::Drawn::default();
         guard.terminal.draw(|f| learned = app.draw(f))?;
         if app.set_table_height(learned.table_height).await {
-            guard.terminal.draw(|f| {
-                let _ = app.draw(f);
-            })?;
+            guard.terminal.draw(|f| learned = app.draw(f))?;
         }
         let outs = tokio::select! {
             input = keys.next() => match input {
                 Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => app.key(k).await,
-                Some(Ok(Event::Mouse(m))) => match wheel_key(m.kind) {
-                    Some(k) => app.key(k).await,
-                    None => Vec::new(),
-                },
+                Some(Ok(Event::Mouse(m))) => app.mouse(m, &learned.hits).await,
                 // A resize (and the like) just redraws: the loop draws every turn.
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),

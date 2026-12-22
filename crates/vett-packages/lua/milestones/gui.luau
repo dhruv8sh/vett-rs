@@ -1,5 +1,5 @@
 --!strict
--- The milestones views' shared logic: the `milestones` tab (milestones, their wizards) and
+-- The milestones desktop views: layout, detail pane, wizards, keys and toolbar.
 -- the `milestone_items` tab (issues and pull requests of the open milestones, item edits).
 
 local ui = require("@ui")
@@ -102,8 +102,6 @@ function M.milestone_detail(r): any
         table.insert(children, ui.block("description", ui.md(ui.s(r.description))))
         table.insert(sizes, ui.len(6))
     end
-    table.insert(children, ui.text("enter items · e edit · R roll · x close · I new issue · o open", "muted"))
-    table.insert(sizes, ui.len(1))
     return ui.block(ui.s(r.repo) .. " · " .. ui.s(r.title), ui.col(children, sizes))
 end
 
@@ -166,16 +164,17 @@ end
 function M.milestones(model, state, surface: string): any
     return ui.page({
         header = ui.counts(model, MILESTONE_RULES),
-        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no milestones: n creates one")),
+        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no milestones: n creates one", nil, { align = "left" })),
+        actions = M.milestone_actions(model, state),
         detail = if state.detail then M.milestone_detail(model.focused) else nil,
         wizard = M.milestone_wizard(model, state),
-        wizard_height = if surface == "gui" then 16 else 10,
     })
 end
 
 function M.milestone_keys(): any
     return {
         enter = {
+            scope = "item",
             short = "items",
             help = "list the milestone's items",
             run = ui.on_row("milestone", function(_model, _state, r)
@@ -186,6 +185,7 @@ function M.milestone_keys(): any
             end),
         },
         i = {
+            scope = "item",
             short = "details",
             help = "show or hide the milestone's details",
             run = function(_model, state)
@@ -194,6 +194,7 @@ function M.milestone_keys(): any
         },
         esc = ui.esc_key(),
         o = {
+            scope = "item",
             short = "open",
             help = "open the milestone in the browser",
             run = ui.on_row("milestone", function(_model, _state, r)
@@ -209,6 +210,7 @@ function M.milestone_keys(): any
             end,
         },
         e = {
+            scope = "item",
             short = "edit",
             help = "edit the milestone's title, due date and description",
             run = ui.on_row("milestone", function(_model, state, r)
@@ -221,6 +223,7 @@ function M.milestone_keys(): any
             end),
         },
         R = {
+            scope = "item",
             short = "roll",
             help = "roll the open items into another milestone",
             run = ui.on_row("milestone", function(model, state, r)
@@ -234,6 +237,7 @@ function M.milestone_keys(): any
             end),
         },
         x = {
+            scope = "item",
             short = "close",
             help = "close the milestone (rolling or leaving its open items)",
             run = ui.on_row("milestone", function(_model, state, r)
@@ -244,6 +248,7 @@ function M.milestone_keys(): any
             end),
         },
         O = {
+            scope = "item",
             short = "reopen",
             help = "reopen the milestone",
             run = ui.on_row("milestone", function(_model, _state, r)
@@ -254,6 +259,7 @@ function M.milestone_keys(): any
             end),
         },
         I = {
+            scope = "item",
             short = "issue",
             help = "create a new issue in the milestone (the agent drafts it)",
             run = ui.on_row("milestone", function(_model, state, _r)
@@ -295,8 +301,7 @@ function M.item_detail(r): any
                 { "PRs", ui.s(r.prs) },
                 { "URL", ui.s(r.url) },
             }),
-            ui.text("l task · m milestone · L labels · P parent · B blocker · o open", "muted"),
-        }, { ui.fill(), ui.len(1) })
+        }, { ui.fill() })
     )
 end
 
@@ -336,10 +341,10 @@ end
 function M.items(model, state, surface: string): any
     return ui.page({
         header = ui.counts(model, ITEM_RULES),
-        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no open milestone items")),
+        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no open milestone items", nil, { align = "left" })),
+        actions = M.item_actions(model, state),
         detail = if state.detail then M.item_detail(model.focused) else nil,
         wizard = M.item_wizard(model, state),
-        wizard_height = if surface == "gui" then 14 else 8,
     })
 end
 
@@ -355,6 +360,7 @@ end
 function M.item_keys(): any
     return {
         enter = {
+            scope = "item",
             short = "inspect",
             help = "show or hide the item's details",
             run = function(_model, state)
@@ -363,6 +369,7 @@ function M.item_keys(): any
         },
         esc = ui.esc_key(),
         o = {
+            scope = "item",
             short = "open",
             help = "open the item in the browser",
             run = ui.on_row("item", function(_model, _state, r)
@@ -370,6 +377,7 @@ function M.item_keys(): any
             end),
         },
         l = {
+            scope = "item",
             short = "task",
             help = "start a task for the issue",
             run = item_form("task", function(r)
@@ -377,6 +385,7 @@ function M.item_keys(): any
             end, true),
         },
         m = {
+            scope = "item",
             short = "milestone",
             help = "set the item's milestone (asks first)",
             run = item_form("milestone", function(r)
@@ -384,6 +393,7 @@ function M.item_keys(): any
             end),
         },
         L = {
+            scope = "item",
             short = "labels",
             help = "add or remove the item's labels",
             run = item_form("labels", function(_r)
@@ -391,6 +401,7 @@ function M.item_keys(): any
             end),
         },
         P = {
+            scope = "item",
             short = "parent",
             help = "set the item's sub-issue parent",
             run = item_form("parent", function(r)
@@ -398,6 +409,7 @@ function M.item_keys(): any
             end, true),
         },
         B = {
+            scope = "item",
             short = "blockers",
             help = "add or remove the item's blockers",
             run = item_form("blocker", function(_r)
@@ -414,32 +426,62 @@ function M.item_keys(): any
     }
 end
 
--- GUI toolbars.
-function M.milestone_toolbar(model): any
+-- The tabs' own actions, above the page.
+function M.milestone_toolbar(_model, state): any
+    return ui.toolbar({
+        { type = "button", variant = "primary", label = "New milestone", effect = ui.open(state, "new", { bump = "minor" }) },
+    })
+end
+
+-- What the highlighted milestone can do.
+function M.milestone_actions(model, state): any
     local r = model.focused
-    local b: { any } = { { type = "button", label = "New milestone", effect = { state = { mode = "new" }, form = { id = "new", values = { bump = "minor" } } } } }
-    if r then
-        table.insert(b, { type = "button", label = "Items", effect = { open_tab = "milestone_items" } })
-        table.insert(b, { type = "button", label = "Edit", effect = { state = { mode = "edit" } } })
-        table.insert(b, { type = "button", label = "Close", effect = { state = { mode = "close" } } })
-        table.insert(b, { type = "button", label = "New issue", effect = { state = { mode = "issue" } } })
-        if not ui.empty(r.url) then
-            table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
-        end
+    if r == nil then
+        return nil
+    end
+    local b: { any } = {
+        { type = "button", label = "Items", effect = { open_tab = "milestone_items" } },
+        { type = "button", label = "Edit", effect = ui.open(state, "edit", {
+            title = ui.s(r.title),
+            due_on = day(r.due),
+            description = ui.s(r.description),
+            clear_due = false,
+        }) },
+        { type = "button", label = "New issue", effect = ui.open(state, "issue", {}) },
+    }
+    if ui.s(r.state) == "closed" then
+        table.insert(b, { type = "button", label = "Reopen", effect = { action = "reopen", rows = { r.id } } })
+    else
+        table.insert(b, { type = "button", label = "Close", effect = ui.open(state, "close", { roll_to = "", force = false }) })
+    end
+    if not ui.empty(r.url) then
+        table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
     end
     return ui.toolbar(b)
 end
 
-function M.item_toolbar(model): any
+function M.item_toolbar(_model): any
+    return ui.toolbar({ { type = "button", label = "Milestones", effect = { open_tab = "milestones" } } })
+end
+
+-- What the highlighted issue or pull request can do.
+function M.item_actions(model, state): any
     local r = model.focused
-    local b: { any } = { { type = "button", label = "Milestones", effect = { open_tab = "milestones" } } }
-    if r then
-        table.insert(b, { type = "button", label = "Task", effect = { state = { mode = "task" } } })
-        table.insert(b, { type = "button", label = "Milestone", effect = { state = { mode = "milestone" } } })
-        table.insert(b, { type = "button", label = "Labels", effect = { state = { mode = "labels" } } })
-        if not ui.empty(r.url) then
-            table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
-        end
+    if r == nil then
+        return nil
+    end
+    local b: { any } = {}
+    if ui.s(r.kind) ~= "pr" then
+        table.insert(b, { type = "button", variant = "primary", label = "Task", effect = ui.open(state, "task", {
+            name = string.format("issue %s %s", ui.s(r.number), ui.s(r.title)),
+            base = "auto",
+            priority = "normal",
+        }) })
+    end
+    table.insert(b, { type = "button", label = "Milestone", effect = ui.open(state, "milestone", { milestone = ui.s(r.milestone) }) })
+    table.insert(b, { type = "button", label = "Labels", effect = ui.open(state, "labels", {}) })
+    if not ui.empty(r.url) then
+        table.insert(b, { type = "link", text = "Open on GitHub", url = ui.s(r.url) })
     end
     return ui.toolbar(b)
 end

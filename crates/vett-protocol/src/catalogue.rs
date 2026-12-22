@@ -35,6 +35,10 @@ pub struct TabInfo {
     /// The fields of the tab's rows, for filtering with `vett-query` on the client.
     #[serde(default, skip_serializing_if = "Schema::is_empty")]
     pub schema: Schema,
+    /// The query a new tab instance starts with; the user may edit or clear it. Unlike
+    /// the tab's base query (applied on the daemon), it is only a starting point.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub initial_query: String,
 }
 
 impl TabInfo {
@@ -94,6 +98,7 @@ mod sub_tab_tests {
             position: 0,
             parent: parent.map(TabId::from),
             schema: Schema::default(),
+            initial_query: String::new(),
         }
     }
 

@@ -1,6 +1,7 @@
 --!strict
--- Your open pull requests across registered projects: CI, conflicts and what needs your
--- action. Review requests are the `reviews` package's.
+-- Open pull requests across registered projects: CI, conflicts and what needs your
+-- action. Yours by default (`is:mine`); clear the query to see everyone's. Review
+-- requests are the `reviews` package's.
 
 local M = {}
 
@@ -53,37 +54,107 @@ local function needs_action(review: any, unresolved: number?): string
     return table.concat(parts, ", ")
 end
 
+-- How soon the PR needs you: 4 broken (conflict, failing CI), 3 changes requested,
+-- 2 unresolved threads, 1 CI running, 0 nothing. The default sort.
+local function urgency(conflict: boolean, ci: string, review: string?, unresolved: number): number
+    if conflict or ci == "failure" then
+        return 4
+    elseif review == "changes_requested" then
+        return 3
+    elseif unresolved > 0 then
+        return 2
+    elseif ci == "pending" then
+        return 1
+    end
+    return 0
+end
+
+-- One column for everything that needs action: checks, then reviews; `✔ approved` when
+-- green and approved, `–` when nothing is known.
+local function needs_text(conflict: boolean, ci: string, pr: any): string
+    local checks = checks_text(conflict, ci)
+    local reviews = needs_action(pr.review_status, pr.unresolved_threads)
+    local review = if pr.review_status then pr.review_status.status else nil
+    if reviews == "" and review == "approved" then
+        reviews = "✔ approved"
+    end
+    if reviews == "" then
+        return checks
+    elseif checks == "–" then
+        return reviews
+    end
+    return checks .. " · " .. reviews
+end
+
+-- The failing checks, one per line: `name: detail`.
+local function failed_text(ci: any): (string?, string?)
+    if ci == nil or ci.failed == nil or #ci.failed == 0 then
+        return nil, nil
+    end
+    local lines, url = {}, nil
+    for _, c in ci.failed do
+        table.insert(lines, if c.detail ~= "" then c.name .. ": " .. c.detail else c.name)
+        url = url or c.url
+    end
+    return table.concat(lines, "\n"), url
+end
+
+local function row(pr: any, names: { [string]: string }, mine: boolean): any
+    local ci = if pr.ci_status and pr.ci_status.state then pr.ci_status.state else "none"
+    local conflict = pr.mergeable == "conflicting"
+    local review = if pr.review_status then pr.review_status.status else nil
+    local unresolved = pr.unresolved_threads or 0
+    local failed, failed_url = failed_text(pr.ci_status)
+    local counts = pr.ci_status
+    return {
+        id = pr.repo .. "#" .. pr.number,
+        project = names[pr.repo],
+        repo = pr.repo,
+        number = pr.number,
+        title = pr.title,
+        author = pr.author,
+        mine = mine,
+        state = pr.state,
+        stage = if pr.draft then "draft" else "ready",
+        branch = pr.head_ref,
+        base = pr.base_ref,
+        milestone = pr.milestone,
+        labels = tags(pr.labels),
+        status = if pr.board_status then pr.board_status.name else nil,
+        ci = ci,
+        ci_total = if counts then counts.total else 0,
+        ci_pending = if counts then counts.pending else 0,
+        failed = failed,
+        failed_url = failed_url,
+        conflict = conflict,
+        checks = checks_text(conflict, ci),
+        review = review,
+        changes_by = tags(if pr.review_status then pr.review_status.changes_requested_by else nil),
+        unresolved = unresolved,
+        reviews = needs_action(pr.review_status, pr.unresolved_threads),
+        needs = needs_text(conflict, ci, pr),
+        urgency = urgency(conflict, ci, review, unresolved),
+        updated = pr.updated_at,
+        url = pr.url,
+    }
+end
+
+-- Yours first (only they carry unresolved threads), then everyone else's open PRs in
+-- the registered projects.
 local function source(_ctx)
     local names = project_names()
-    local list = vett.pr.list({ scope = "all", state = "open", mine = true, limit = 500 })
-    local rows = {}
-    for _, pr in list.items do
-        local ci = if pr.ci_status and pr.ci_status.state then pr.ci_status.state else "none"
-        local conflict = pr.mergeable == "conflicting"
-        table.insert(rows, {
-            id = pr.repo .. "#" .. pr.number,
-            project = names[pr.repo],
-            repo = pr.repo,
-            number = pr.number,
-            title = pr.title,
-            author = pr.author,
-            state = pr.state,
-            stage = if pr.draft then "draft" else "ready",
-            branch = pr.head_ref,
-            base = pr.base_ref,
-            milestone = pr.milestone,
-            labels = tags(pr.labels),
-            status = if pr.board_status then pr.board_status.name else nil,
-            ci = ci,
-            conflict = conflict,
-            checks = checks_text(conflict, ci),
-            review = if pr.review_status then pr.review_status.status else nil,
-            changes_by = tags(if pr.review_status then pr.review_status.changes_requested_by else nil),
-            unresolved = pr.unresolved_threads or 0,
-            reviews = needs_action(pr.review_status, pr.unresolved_threads),
-            updated = pr.updated_at,
-            url = pr.url,
-        })
+    local rows, seen = {}, {}
+    local mine = vett.pr.list({ scope = "all", state = "open", mine = true, limit = 500 })
+    for _, pr in mine.items do
+        local r = row(pr, names, true)
+        seen[r.id] = true
+        table.insert(rows, r)
+    end
+    local all = vett.pr.list({ scope = "all", state = "open", limit = 500 })
+    for _, pr in all.items do
+        if not seen[pr.repo .. "#" .. pr.number] then
+            table.insert(rows, row(pr, names, false))
+        end
     end
     return rows
 end
@@ -145,11 +216,13 @@ M.tabs = {
         position = 20,
         key = "id",
         fields = {
+            { key = "id", kind = "text", text = true },
             { key = "project", kind = "text", text = true },
             { key = "repo", kind = "text", text = true },
             { key = "number", kind = "number" },
             { key = "title", kind = "text", text = true },
             { key = "author", kind = "text", aliases = { "by" } },
+            { key = "mine", kind = "bool" },
             { key = "state", kind = "enum", values = { "open", "closed", "merged" } },
             { key = "stage", kind = "enum", values = { "draft", "ready" }, is = true },
             { key = "branch", kind = "text", text = true },
@@ -158,26 +231,45 @@ M.tabs = {
             { key = "labels", kind = "tags", aliases = { "label" } },
             { key = "status", kind = "text" },
             { key = "ci", kind = "enum", values = { "success", "failure", "pending", "none" } },
+            { key = "ci_total", kind = "number" },
+            { key = "ci_pending", kind = "number" },
+            { key = "failed", kind = "text", text = true, sortable = false },
+            { key = "failed_url", kind = "text", sortable = false },
             { key = "conflict", kind = "bool" },
             { key = "checks", kind = "text", sortable = false },
             { key = "review", kind = "text" },
             { key = "changes_by", kind = "tags" },
             { key = "unresolved", kind = "number" },
             { key = "reviews", kind = "text", sortable = false },
+            { key = "needs", kind = "text", sortable = false },
+            { key = "urgency", kind = "number" },
             { key = "updated", kind = "time" },
             { key = "url", kind = "text", sortable = false },
         },
         columns = {
-            { key = "repo", title = "repo" },
-            { key = "number", title = "#", width = 6 },
+            { key = "id", title = "pr", width = 24 },
             { key = "title", title = "title" },
-            { key = "stage", title = "", width = 5 },
-            { key = "status", title = "status", width = 12 },
-            { key = "checks", title = "checks", width = 13 },
-            { key = "reviews", title = "reviews", width = 17 },
-            { key = "branch", title = "branch" },
-            { key = "updated", title = "updated", width = 8 },
+            { key = "author", title = "by", width = 12 },
+            {
+                key = "needs",
+                title = "needs",
+                width = 28,
+                styles = {
+                    { when = "ci:failure OR is:conflict", tone = "danger", bold = true },
+                    { when = "review:changes_requested", tone = "warning", bold = true },
+                    { when = "unresolved:>0", tone = "info" },
+                    { when = "ci:pending", tone = "warning" },
+                    { when = "review:approved ci:success", tone = "success" },
+                },
+            },
+            {
+                key = "updated",
+                title = "updated",
+                width = 8,
+                styles = { { when = "updated:<14d", tone = "muted" } },
+            },
         },
+        initial_query = "is:mine sort:urgency-desc",
         rules = {
             { name = "ci_failing", label = "CI failing", tone = "danger", when = "ci:failure" },
             { name = "conflict", label = "Conflict", tone = "danger", when = "is:conflict" },
@@ -192,6 +284,37 @@ M.tabs = {
         },
         source = source,
         actions = {
+            assign = {
+                label = "Assign",
+                key = "A",
+                rows = "many",
+                run = function(ctx)
+                    local add = words(given(ctx.args).add) or {}
+                    return each(ctx, function(r)
+                        return vett.forge.add_assignees({ repo = r.repo, number = r.number, add = add })
+                    end)
+                end,
+            },
+            status = {
+                label = "Board status",
+                key = "B",
+                rows = "many",
+                run = function(ctx)
+                    local a = given(ctx.args)
+                    return each(ctx, function(r)
+                        return vett.forge.set_status({ repo = r.repo, number = r.number, kind = "pr", status = a.status })
+                    end)
+                end,
+            },
+            comment = {
+                label = "Comment",
+                key = "c",
+                rows = "one",
+                run = function(ctx)
+                    local a, r = given(ctx.args), ctx.rows[1]
+                    return vett.forge.comment({ repo = r.repo, number = r.number, body = a.body })
+                end,
+            },
             review = {
                 label = "Start review",
                 key = "s",

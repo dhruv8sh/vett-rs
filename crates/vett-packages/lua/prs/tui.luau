@@ -1,5 +1,5 @@
 --!strict
--- The pull-requests views' shared logic: layout, detail pane, wizards and keys.
+-- The prs terminal views: layout, detail pane, wizards and keys.
 
 local ui = require("@ui")
 
@@ -12,6 +12,12 @@ local RULES = {
     { "unresolved", "Unresolved threads", "info" },
     { "stale", "Stale", "muted" },
 }
+
+-- Showing only yours, the author column says nothing.
+-- Text left-aligned.
+local TABLE = { align = "left" }
+
+local MINE_COLUMNS = { "id", "title", "needs", "updated" }
 
 local EFFORTS = { "medium", "low", "high", "max" }
 local PRIORITIES = { "normal", "high", "low" }
@@ -30,6 +36,64 @@ end
 
 function M.ref(r): string
     return ui.s(r.repo) .. "#" .. ui.s(r.number)
+end
+
+-- Why `action` does not apply to the row, or nil when it does. Keys say the reason
+-- instead of acting; the toolbar and the detail's key line leave the action out.
+function M.blocked(r, action: string): string?
+    if action == "merge" then
+        if ui.s(r.stage) == "draft" then
+            return "a draft cannot be merged: mark it ready first (d)"
+        elseif ui.v(r.conflict) == true then
+            return "it conflicts with " .. ui.s(r.base) .. ": rebase or merge the base first"
+        end
+    elseif action == "failing" then
+        if ui.empty(r.failed_url) then
+            return "no failing check with a link"
+        end
+    elseif action == "status" then
+        if ui.empty(r.status) then
+            return "it is not on a project board"
+        end
+    end
+    return nil
+end
+
+-- A key that runs `f` on the focused row unless `action` is blocked for it.
+local function guarded(action: string, f: (any, any, any) -> any)
+    return ui.on_row("pull request", function(model, state, r)
+        local why = M.blocked(r, action)
+        if why then
+            return { notify = M.ref(r) .. ": " .. why }
+        end
+        return f(model, state, r)
+    end)
+end
+
+-- The detail's key line: only what applies to `r`.
+local HINTS = {
+    { "o", "open", nil },
+    { "f", "failing check", "failing" },
+    { "c", "comment", nil },
+    { "s", "review", nil },
+    { "l", "task", nil },
+    { "M", "merge", "merge" },
+    { "d", "draft/ready", nil },
+    { "A", "assign", nil },
+    { "B", "board status", "status" },
+    { "m", "milestone", nil },
+    { "L", "labels", nil },
+    { "I", "issue", nil },
+}
+
+local function hints(r): string
+    local out = {}
+    for _, h in HINTS do
+        if h[3] == nil or M.blocked(r, h[3]) == nil then
+            table.insert(out, h[1] .. " " .. h[2])
+        end
+    end
+    return table.concat(out, " · ")
 end
 
 -- The detail pane's pages, in order (`state.page` is 1-based).
@@ -51,7 +115,8 @@ function M.detail(r, state, surface: string?): any
                     { "branch", ui.s(r.branch) .. " → " .. ui.s(r.base) },
                     { "stage", ui.s(r.stage), if ui.s(r.stage) == "draft" then "muted" else nil },
                     { "status", if ui.empty(r.status) then "- (not on a board)" else ui.s(r.status) },
-                    { "author", ui.s(r.author) },
+                    { "author", ui.s(r.author) .. (if ui.v(r.mine) == true then " (you)" else "") },
+                    { "needs", ui.s(r.needs), checks_tone(r) },
                     { "url", ui.s(r.url) },
                 })
             end,
@@ -63,6 +128,8 @@ function M.detail(r, state, surface: string?): any
             build = function()
                 return ui.kv({
                     { "checks", ui.s(r.checks), checks_tone(r) },
+                    { "runs", ui.s(r.ci_total) .. " total, " .. ui.s(r.ci_pending) .. " running" },
+                    { "failing", if ui.empty(r.failed) then "none" else ui.s(r.failed), if ui.empty(r.failed) then nil else "danger" },
                     { "conflicts", if ui.v(r.conflict) == true then "conflicting: rebase or merge the base" else "none", if ui.v(r.conflict) == true then "danger" else nil },
                     { "review", review, if review == "changes_requested" then "warning" elseif review == "approved" then "success" else nil },
                     { "changes by", ui.s(r.changes_by), "warning" },
@@ -85,7 +152,7 @@ function M.detail(r, state, surface: string?): any
         "PR " .. M.ref(r),
         ui.col({
             ui.paged(pages, "page", state or {}),
-            ui.text(keys .. "o open · s review · l task · M merge · d draft/ready · m milestone · L labels · I issue", "muted"),
+            ui.text(keys .. hints(r), "muted"),
         }, { ui.fill(), ui.len(2) })
     )
 end
@@ -120,6 +187,19 @@ function M.wizard(model, state): any
         return ui.block("Labels of " .. M.ref(r) .. " (now: " .. (if ui.empty(r.labels) then "none" else ui.s(r.labels)) .. ")", ui.form("labels", {
             ui.field("edit", "+add -remove", "text", { required = true }),
         }, "Apply", "labels"))
+    elseif mode == "assign" then
+        local n = #ui.rows(model)
+        return ui.block(if n > 1 then string.format("Assign %d pull requests", n) else "Assign " .. M.ref(r), ui.form("assign", {
+            ui.field("add", "logins (space separated)", "text", { required = true }),
+        }, "Assign", "assign"))
+    elseif mode == "status" then
+        return ui.block("Board status of " .. M.ref(r) .. " (now: " .. ui.s(r.status) .. ")", ui.form("status", {
+            ui.field("status", "status (a column of the board)", "text", { required = true, value = ui.s(r.status) }),
+        }, "Set", "status"))
+    elseif mode == "comment" then
+        return ui.block("Comment on " .. M.ref(r), ui.form("comment", {
+            ui.field("body", "comment (markdown)", "text", { required = true }),
+        }, "Post", "comment"))
     elseif mode == "issue" then
         return ui.block("New issue in " .. ui.s(r.repo), ui.form("issue", {
             ui.field("title", "title", "text", { required = true }),
@@ -133,11 +213,13 @@ end
 
 function M.render(model, state, surface: string): any
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, RULES),
-        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), ui.tbl(nil, "no open pull requests of yours")),
+        main = ui.block(ui.title(model, if model.query ~= "" then model.query else nil), (if string.find(model.query or "", "is:mine", 1, true)
+            then ui.tbl(MINE_COLUMNS, "no open pull requests of yours (a: everyone's)", nil, TABLE)
+            else ui.tbl(nil, "no open pull requests", nil, TABLE))),
         detail = if state.detail then M.detail(model.focused, state, surface) else nil,
         wizard = M.wizard(model, state),
-        wizard_height = if surface == "gui" then 16 else 9,
     })
 end
 
@@ -149,6 +231,7 @@ end
 
 function M.keys(surface: string): any
     local inspect = {
+        scope = "item",
         short = "inspect",
         help = "show or hide the PR's details: overview, checks and labels",
         run = function(_model, state)
@@ -160,32 +243,73 @@ function M.keys(surface: string): any
         v = inspect,
         esc = ui.esc_key(),
         o = {
+            scope = "item",
             short = "open",
             help = "open the PR in the browser",
             run = ui.on_row("pull request", function(_m, _s, r)
                 return { open_url = ui.s(r.url) }
             end),
         },
+        f = {
+            scope = "item",
+            short = "failing check",
+            help = "open the first failing CI check in the browser",
+            run = guarded("failing", function(_m, _s, r)
+                return { open_url = ui.s(r.failed_url) }
+            end),
+        },
+        a = {
+            short = "mine/all",
+            help = "show only your PRs, or everyone's open PRs in your projects",
+            run = function(model, _state)
+                local q = model.query or ""
+                if string.find(q, "is:mine", 1, true) then
+                    q = string.gsub(string.gsub(q, "is:mine", ""), "^%s+", "")
+                else
+                    q = "is:mine " .. q
+                end
+                return { query = (string.gsub(q, "%s+$", "")) }
+            end,
+        },
+        c = { scope = "item", short = "comment", help = "post a comment on the PR", run = opener("comment", function(_r) return {} end) },
         y = {
+            scope = "item",
             short = "copy url",
             help = "copy the PR's URL to the clipboard",
             run = ui.on_row("pull request", function(_m, _s, r)
                 return { copy = ui.s(r.url) }
             end),
         },
-        s = { short = "review", help = "start an agent review of the selected PRs", run = opener("review", function(_r) return { effort = "medium", priority = "normal" } end) },
+        s = { scope = "item", short = "review", help = "start an agent review of the selected PRs", run = opener("review", function(_r) return { effort = "medium", priority = "normal" } end) },
         l = {
+            scope = "item",
             short = "task",
             help = "create a task on the PR's branch, to launch from Tasks",
             run = ui.on_row("pull request", function(_m, _s, r)
                 return { action = "task", rows = { r.id }, notify = "creating a task for " .. M.ref(r) .. "; launch it from Tasks" }
             end),
         },
-        M = { short = "merge", help = "merge the PR (asks first)", run = opener("merge", function(_r) return { method = "squash" } end) },
+        M = {
+            scope = "item",
+            short = "merge",
+            help = "merge the PR (asks first); not for drafts or conflicting PRs",
+            run = guarded("merge", function(_m, state, _r)
+                return ui.open(state, "merge", { method = "squash" })
+            end),
+        },
+        A = { scope = "item", short = "assign", help = "add assignees to the selected PRs", run = opener("assign", function(_r) return {} end) },
+        B = {
+            scope = "item",
+            short = "board status",
+            help = "move the PR on its project board",
+            run = guarded("status", function(_m, state, r)
+                return ui.open(state, "status", { status = ui.s(r.status) })
+            end),
+        },
         d = ui.action_key("mark the PR as draft, or as ready for review", "draft", nil, "draft"),
-        m = { short = "milestone", help = "set the PR's milestone", run = opener("milestone", function(r) return { milestone = ui.s(r.milestone) } end) },
-        L = { short = "labels", help = "add or remove the PR's labels", run = opener("labels", function(_r) return {} end) },
-        I = { short = "issue", help = "open a new issue in the PR's repository", run = opener("issue", function(r) return { milestone = ui.s(r.milestone) } end) },
+        m = { scope = "item", short = "milestone", help = "set the PR's milestone", run = opener("milestone", function(r) return { milestone = ui.s(r.milestone) } end) },
+        L = { scope = "item", short = "labels", help = "add or remove the PR's labels", run = opener("labels", function(_r) return {} end) },
+        I = { scope = "item", short = "issue", help = "open a new issue in the PR's repository", run = opener("issue", function(r) return { milestone = ui.s(r.milestone) } end) },
     }
     -- The TUI pages the detail with keys; the GUI's page titles are clickable.
     if surface == "tui" then

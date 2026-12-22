@@ -202,8 +202,8 @@ async fn views_override_builtin_keys() {
     assert_eq!(v.cursor(), Some(1));
     let help = v.key_help();
     let j = help.iter().find(|h| h.key == "j").unwrap();
-    assert!(j.from_view && j.help == "custom down");
-    assert!(help.iter().any(|h| h.key == "down" && !h.from_view));
+    assert!(j.from_view() && j.help == "custom down");
+    assert!(help.iter().any(|h| h.key == "down" && !h.from_view()));
     assert!(help.iter().any(|h| h.key == "d" && h.help == "delete"));
 }
 
@@ -440,7 +440,7 @@ async fn a_surface_without_a_view_gets_the_default_table() {
     // Built-in keys still work.
     v.key("j").await.unwrap();
     assert_eq!(v.cursor(), Some(1));
-    assert!(v.key_help().iter().all(|k| !k.from_view));
+    assert!(v.key_help().iter().all(|k| !k.from_view()));
 }
 
 #[tokio::test]

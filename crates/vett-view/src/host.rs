@@ -11,7 +11,7 @@ use vett_engine::{LuauType, Services};
 use vett_lua::{EmbeddedFiles, ExportKind, Host, HostBuilder, Limits, TrustStore};
 use vett_protocol::{Surface, TabInfo};
 
-use crate::view::{Binding, DefaultView, TabView};
+use crate::view::{Binding, DefaultView, Scope, TabView};
 
 /// Builds a [`ViewHost`]. Package sources work exactly as for the daemon's
 /// [`HostBuilder`] (which this wraps): trust, overrides and diagnostics included.
@@ -127,8 +127,8 @@ impl ViewHost {
     }
 }
 
-/// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help` and
-/// `short`).
+/// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help`,
+/// `short` and `scope`: `"item"`, else the package).
 fn view_keys(v: &Json) -> BTreeMap<String, crate::view::KeyText> {
     let Some(Json::Object(keys)) = v.get("keys") else {
         return BTreeMap::new();
@@ -142,6 +142,10 @@ fn view_keys(v: &Json) -> BTreeMap<String, crate::view::KeyText> {
                 crate::view::KeyText {
                     help: text("help"),
                     short: text("short"),
+                    scope: match e.get("scope").and_then(Json::as_str) {
+                        Some("item") => Scope::Item,
+                        _ => Scope::Package,
+                    },
                 },
             )
         })
@@ -156,11 +160,13 @@ mod tests {
     #[test]
     fn keys_keep_help() {
         let k = view_keys(
-            &json!({ "keys": { "d": { "help": "delete the row", "short": "delete" }, "x": [], ".": {} } }),
+            &json!({ "keys": { "d": { "help": "delete the row", "short": "delete", "scope": "item" }, "x": [], ".": {} } }),
         );
         assert_eq!(k.len(), 3);
         assert_eq!(k["d"].help.as_deref(), Some("delete the row"));
         assert_eq!(k["d"].short.as_deref(), Some("delete"));
+        assert_eq!(k["d"].scope, Scope::Item);
+        assert_eq!(k["x"].scope, Scope::Package);
         assert_eq!(k["x"].help, None);
         assert_eq!(k["x"].short, None);
         assert!(view_keys(&json!({})).is_empty());

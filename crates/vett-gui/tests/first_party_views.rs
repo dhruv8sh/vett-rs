@@ -107,6 +107,7 @@ fn info(tab: &str, package: &str) -> TabInfo {
         position: 0,
         parent: None,
         schema: Schema::new(vec![]),
+        initial_query: String::new(),
     }
 }
 
@@ -140,7 +141,7 @@ async fn render(v: &TabView<GuiWidget>, what: &str) -> GuiWidget {
 /// Every button in the tree, inside any container: `(label, effect)`.
 fn buttons(w: &GuiWidget, out: &mut Vec<(String, Json)>) {
     w.walk(&mut |w| {
-        if let GuiWidget::Button { label, effect } = w {
+        if let GuiWidget::Button { label, effect, .. } = w {
             out.push((label.clone(), effect.clone()));
         }
     });
@@ -166,7 +167,7 @@ async fn every_gui_view_renders_and_its_keys_and_buttons_run() {
         let keys: Vec<String> = v
             .key_help()
             .into_iter()
-            .filter(|k| k.from_view)
+            .filter(|k| k.scope != vett_view::Scope::Global)
             .map(|k| k.key)
             .collect();
         for k in &keys {
@@ -285,7 +286,7 @@ async fn every_gui_view_runs_in_the_shell() {
             .unwrap()
             .key_help()
             .into_iter()
-            .filter(|k| k.from_view)
+            .filter(|k| k.scope != vett_view::Scope::Global)
             .map(|k| k.key)
             .collect();
         for k in &keys {
@@ -340,7 +341,7 @@ async fn prs_detail_pages_switch_by_clicking_their_titles() {
     assert_eq!((selected, key.as_deref()), (1, Some("page")));
     // The GUI binds no page keys: its titles are clickable.
     let keys = s.view("prs").unwrap().key_help();
-    assert!(!keys.iter().any(|k| k.from_view && k.key == "2"));
+    assert!(!keys.iter().any(|k| k.from_view() && k.key == "2"));
     s.command(Command::SelectPage {
         state_key: "page".into(),
         index: 3,

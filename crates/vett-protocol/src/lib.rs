@@ -42,7 +42,7 @@ pub use catalogue::{Catalogue, TabInfo};
 pub use delta::{DeltaError, ModelDelta, RowOp, diff};
 pub use diagnostic::{Diagnostic, Severity};
 pub use message::{ClientMsg, ErrorCode, ProtocolError, ServerMsg};
-pub use model::{ModelError, ModelSnapshot, Row, RowId, RuleTag, TabId};
+pub use model::{CellStyle, ModelError, ModelSnapshot, Row, RowId, RuleTag, TabId};
 pub use schema::{Field, FieldKind, Schema, is_key};
 pub use value::{Column, Tone, Value, ValueKind};
 pub use version::{

@@ -1,5 +1,5 @@
 --!strict
--- The settings views' shared logic: sections beside the settings of one scope, an editor
+-- The settings terminal views: layout, detail pane, wizards and keys.
 -- per value kind, and keys.
 
 local ui = require("@ui")
@@ -138,9 +138,12 @@ end
 function M.render(model, state, surface: string): any
     local section = state.section or 0
     local scope = state.scope or "global"
-    local items = { { text = "All", id = "" } }
-    for _, s in M.SECTIONS do
-        table.insert(items, { text = s[2], id = s[1] })
+    local function go(i: number): any
+        return { state = ui.set(state, { section = i }), query = M.query(i, scope) }
+    end
+    local items: { any } = { { text = "All", id = "", effect = go(0) } }
+    for i, s in M.SECTIONS do
+        table.insert(items, { text = s[2], id = s[1], effect = go(i) })
     end
     local sections = ui.block(scope_label(scope), ui.list(items, section + 1))
     local s = M.SECTIONS[section]
@@ -154,11 +157,11 @@ function M.render(model, state, surface: string): any
         { width = if surface == "gui" then 180 else 20 }
     )
     return ui.page({
+        item_hints = model.focused ~= nil,
         header = ui.counts(model, { { "changed", "Changed", "info" } }),
         main = main,
         detail = if state.detail then M.detail(model.focused) else nil,
         wizard = M.wizard(model, state),
-        wizard_height = if surface == "gui" then 10 else 5,
     })
 end
 
@@ -180,6 +183,7 @@ function M.keys(_surface: string): any
         l = { short = "next", help = "show the next section", run = goto_section(1) },
         right = { short = "next", help = "show the next section", run = goto_section(1) },
         enter = {
+            scope = "item",
             short = "edit",
             help = "edit the setting: a toggle flips, a choice opens a picker, text and files an input",
             run = ui.on_row("setting", function(_model, state, r)
@@ -191,6 +195,7 @@ function M.keys(_surface: string): any
             end),
         },
         i = {
+            scope = "item",
             short = "about",
             help = "show what the setting does",
             run = function(_model, state)
@@ -198,6 +203,7 @@ function M.keys(_surface: string): any
             end,
         },
         x = {
+            scope = "item",
             short = "reset",
             help = "reset the setting to its inherited value (project → global → system)",
             run = ui.on_row("setting", function(_model, _state, r)

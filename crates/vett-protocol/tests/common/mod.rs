@@ -113,6 +113,7 @@ pub fn row_with_id(id: RowId) -> impl Strategy<Value = Row> {
             cells,
             tag,
             prompt,
+            styles: BTreeMap::default(),
         })
 }
 
@@ -301,6 +302,7 @@ pub fn tab_info() -> impl Strategy<Value = TabInfo> {
                 position,
                 parent: None,
                 schema: vett_protocol::Schema::default(),
+                initial_query: String::new(),
             },
         )
 }

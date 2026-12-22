@@ -136,6 +136,7 @@ fn surfaces_parse_and_filter() {
         position: pos,
         parent: None,
         schema: vett_protocol::Schema::default(),
+        initial_query: String::new(),
     };
     let c = Catalogue {
         rev: 1,

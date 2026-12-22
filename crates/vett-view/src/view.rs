@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use vett_engine::LuauType;
 use vett_lua::{CallOpts, ExportKind};
@@ -55,11 +56,14 @@ pub(crate) enum Binding {
     Default,
 }
 
-/// A view key's texts: `help` (the full description) and `short` (its name in a hint bar).
+/// A view key's texts (`help`, the full description, and `short`, its name in a hint bar)
+/// and what it acts on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyText {
     pub help: Option<String>,
     pub short: Option<String>,
+    /// `item` or `package`; never `global`, which is the shell's.
+    pub scope: Scope,
 }
 
 /// A key a view or the built-ins bind, for help screens.
@@ -70,11 +74,41 @@ pub struct KeyHelp {
     pub help: String,
     /// One or two words for hint bars; `None`: see [`KeyHelp::short_name`].
     pub short: Option<String>,
-    /// Bound by the view (overriding any built-in on the same key).
-    pub from_view: bool,
+    pub scope: Scope,
+}
+
+/// What an action acts on; frontends place it by this.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    LuauType,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// The highlighted row (or the selected ones).
+    Item,
+    /// The package's tab as a whole: create, filter, go elsewhere.
+    #[default]
+    Package,
+    /// The same in every package: the built-in list keys and the shell's own.
+    Global,
 }
 
 impl KeyHelp {
+    /// Bound by the view (overriding any built-in on the same key).
+    pub fn from_view(&self) -> bool {
+        self.scope != Scope::Global
+    }
+
     /// The name a hint bar shows: `short`, else the first word of `help`.
     pub fn short_name(&self) -> &str {
         match &self.short {
@@ -115,6 +149,7 @@ where
 {
     pub(crate) fn new(host: ViewHost, binding: Binding, info: TabInfo) -> Self {
         let snapshot = ModelSnapshot::empty(info.id.clone());
+        let query = info.initial_query.clone();
         let mut v = TabView {
             host,
             binding,
@@ -125,7 +160,7 @@ where
             cursor: None,
             cursor_id: None,
             selected: BTreeSet::new(),
-            query: String::new(),
+            query,
             problems: Vec::new(),
             focus: Vec::new(),
             height: None,
@@ -659,7 +694,7 @@ where
                     key: k.clone(),
                     help: t.help.clone().unwrap_or_default(),
                     short: t.short.clone(),
-                    from_view: true,
+                    scope: t.scope,
                 });
             }
         }
@@ -670,7 +705,7 @@ where
                         key: k.clone(),
                         help: b.help().to_owned(),
                         short: Some(b.short().to_owned()),
-                        from_view: false,
+                        scope: Scope::Global,
                     });
                 }
             }

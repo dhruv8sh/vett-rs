@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use serde::Deserialize;
-use vett_protocol::{Column, Field, FieldKind, Schema, Surface, TabId, TabInfo, Tone, ValueKind};
+use vett_protocol::{
+    CellStyle, Column, Field, FieldKind, Row, Schema, Surface, TabId, TabInfo, Tone, ValueKind,
+};
 use vett_query::Plan;
 
 /// The shortest `refresh_every`: polling faster only burns API budgets.
@@ -52,8 +54,12 @@ pub struct TabSpec {
     pub fields: Vec<Field>,
     #[serde(default)]
     pub columns: Vec<ColumnSpec>,
+    /// The base query: always applied, the user's query narrows within it.
     #[serde(default)]
     pub query: String,
+    /// Where the user's own query starts (see `TabInfo::initial_query`).
+    #[serde(default)]
+    pub initial_query: String,
     #[serde(default)]
     pub rules: Vec<RuleSpec>,
     #[serde(default)]
@@ -80,6 +86,33 @@ pub struct ColumnSpec {
     pub title: Option<String>,
     #[serde(default)]
     pub width: Option<u16>,
+    /// The column's cell styles: the first whose `when` matches the row applies.
+    #[serde(default)]
+    pub styles: Vec<CellStyleSpec>,
+}
+
+/// A conditional cell style, e.g. `{ when = "ci:failure", tone = "danger", bold = true }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellStyleSpec {
+    /// A query over the row; empty always matches.
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub tone: Option<Tone>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
+    #[serde(default)]
+    pub italic: bool,
+}
+
+/// A compiled [`CellStyleSpec`].
+#[derive(Debug, Clone)]
+pub struct CellRule {
+    pub plan: Plan,
+    pub style: CellStyle,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,7 +185,22 @@ pub struct Tab {
     pub columns: Vec<Column>,
     pub base: Plan,
     pub rules: Vec<Rule>,
+    /// Declared cell styles by column key, in order.
+    pub cell_rules: Vec<(String, Vec<CellRule>)>,
     pub refresh_every: Option<Duration>,
+}
+
+impl Tab {
+    /// Gives `row` its cells' styles: the source's own over the first matching declared
+    /// style of each column.
+    pub fn style_cells(&self, row: &mut Row) {
+        for (key, rules) in &self.cell_rules {
+            if let Some(r) = rules.iter().find(|r| r.plan.matches(row)) {
+                let own = row.styles.remove(key).unwrap_or_default();
+                row.styles.insert(key.clone(), own.over(&r.style));
+            }
+        }
+    }
 }
 
 fn value_kind(k: &FieldKind) -> ValueKind {
@@ -231,6 +279,40 @@ fn columns(spec: &TabSpec, schema: &Schema, errs: &mut Vec<String>) -> Vec<Colum
     columns
 }
 
+/// The columns' declared cell styles, compiled.
+fn cell_rules(
+    spec: &TabSpec,
+    schema: &Schema,
+    now: jiff::Timestamp,
+    errs: &mut Vec<String>,
+) -> Vec<(String, Vec<CellRule>)> {
+    let mut cell_rules = Vec::new();
+    for c in &spec.columns {
+        let mut list = Vec::with_capacity(c.styles.len());
+        for s in &c.styles {
+            let plan = vett_query::compile(schema, &s.when, now);
+            errs.extend(
+                plan.problems()
+                    .iter()
+                    .map(|p| format!("column `{}` style `{}`: {}", c.key, s.when, p.message)),
+            );
+            list.push(CellRule {
+                plan,
+                style: CellStyle {
+                    tone: s.tone,
+                    bold: s.bold,
+                    dim: s.dim,
+                    italic: s.italic,
+                },
+            });
+        }
+        if !list.is_empty() {
+            cell_rules.push((c.key.clone(), list));
+        }
+    }
+    cell_rules
+}
+
 fn check_actions_and_triggers(spec: &TabSpec, errs: &mut Vec<String>) {
     let mut keys = HashSet::new();
     for (name, a) in &spec.actions {
@@ -279,6 +361,12 @@ impl Tab {
                 .iter()
                 .map(|p| format!("`query`: {}", p.message)),
         );
+        errs.extend(
+            vett_query::compile(&schema, &spec.initial_query, now)
+                .problems()
+                .iter()
+                .map(|p| format!("`initial_query`: {}", p.message)),
+        );
         let mut rules = Vec::with_capacity(spec.rules.len());
         let mut names = HashSet::new();
         for r in &spec.rules {
@@ -299,6 +387,7 @@ impl Tab {
                 plan,
             });
         }
+        let cell_rules = cell_rules(&spec, &schema, now, &mut errs);
         check_actions_and_triggers(&spec, &mut errs);
         let refresh_every = match spec
             .refresh_every
@@ -332,6 +421,7 @@ impl Tab {
             columns,
             base,
             rules,
+            cell_rules,
             refresh_every,
         })
     }
@@ -353,6 +443,7 @@ impl Tab {
             position: self.spec.position,
             parent: self.spec.parent.as_deref().map(TabId::from),
             schema: self.schema.clone(),
+            initial_query: self.spec.initial_query.clone(),
         }
     }
 
@@ -406,6 +497,64 @@ mod tests {
         let info = t.info();
         assert_eq!(info.surfaces, [Surface::Tui, Surface::Gui]);
         assert_eq!(info.schema.fields.len(), 3);
+    }
+
+    #[test]
+    fn cells_take_the_first_matching_column_style_under_the_source_own() {
+        let mut v = good();
+        v["columns"] = json!([
+            {"key": "number"},
+            {"key": "title", "styles": [
+                {"when": "number:>100", "tone": "danger", "bold": true},
+                {"when": "", "dim": true}
+            ]}
+        ]);
+        let t = Tab::compile("prs", "core", spec(v), now()).unwrap();
+        let row = |n: i64, own: Option<CellStyle>| {
+            let mut r = Row::new(n.to_string()).cell("number", vett_protocol::Value::Int(n));
+            if let Some(s) = own {
+                r.styles.insert("title".into(), s);
+            }
+            t.style_cells(&mut r);
+            r.styles.get("title").cloned()
+        };
+        let danger = CellStyle {
+            tone: Some(Tone::Danger),
+            bold: true,
+            ..CellStyle::default()
+        };
+        assert_eq!(row(200, None), Some(danger));
+        assert_eq!(
+            row(5, None),
+            Some(CellStyle {
+                dim: true,
+                ..CellStyle::default()
+            })
+        );
+        let own = CellStyle {
+            tone: Some(Tone::Info),
+            italic: true,
+            ..CellStyle::default()
+        };
+        assert_eq!(
+            row(200, Some(own)),
+            Some(CellStyle {
+                tone: Some(Tone::Info),
+                bold: true,
+                italic: true,
+                ..CellStyle::default()
+            }),
+            "the source's tone wins, modifiers add up"
+        );
+        let mut v = good();
+        v["columns"] = json!([{"key": "title", "styles": [{"when": "nope:1", "tone": "danger"}]}]);
+        let all = Tab::compile("prs", "core", spec(v), now())
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            all.contains("column `title` style `nope:1`: unknown key `nope`"),
+            "{all}"
+        );
     }
 
     #[test]

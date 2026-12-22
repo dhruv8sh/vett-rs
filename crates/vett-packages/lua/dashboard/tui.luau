@@ -1,5 +1,5 @@
 --!strict
--- The dashboard views' shared logic: stat cards over everything, the projects table, a
+-- The dashboard terminal views: layout, detail pane, wizards and keys.
 -- side panel (activity, queue, cost), the project detail and forms as modals, and keys.
 
 local ui = require("@ui")
@@ -256,7 +256,11 @@ function M.render(model, state, surface: string, toolbar: any?): any
     end
     table.insert(children, body)
     table.insert(sizes, ui.fill(1))
-    table.insert(children, ui.hints())
+    if model.focused then
+        table.insert(children, ui.hints("item"))
+        table.insert(sizes, ui.len(1))
+    end
+    table.insert(children, ui.hints("package"))
     table.insert(sizes, ui.len(1))
     return ui.col(children, sizes)
 end
@@ -295,6 +299,7 @@ end
 function M.keys(_surface: string): any
     return {
         enter = {
+            scope = "item",
             short = "details",
             help = "show the project's details and recent events",
             run = function(model, state)
@@ -315,6 +320,7 @@ function M.keys(_surface: string): any
             end,
         },
         n = {
+            scope = "item",
             short = "new task",
             help = "create a task in the highlighted project",
             run = ui.on_row("project", function(_m, state, _r)
@@ -329,6 +335,7 @@ function M.keys(_surface: string): any
             end,
         },
         D = {
+            scope = "item",
             short = "remove",
             help = "remove the highlighted project from vett (asks first; nothing is deleted on disk)",
             run = ui.on_row("project", function(_m, _s, r)
@@ -336,15 +343,16 @@ function M.keys(_surface: string): any
             end),
         },
         S = {
+            scope = "item",
             short = "sync",
             help = "move the project's tasks along as their pull requests open, merge or close",
             run = ui.on_row("project", function(_m, _s, r)
                 return { action = "sync", rows = { r.id } }
             end),
         },
-        t = { short = "terminal", help = "open a terminal in the project's root", run = at_root("terminal") },
-        c = { short = "editor", help = "open the project's root in the editor", run = at_root("editor") },
-        o = { short = "repo", help = "open the project's GitHub repository in the browser", run = open_repo },
+        t = { scope = "item", short = "terminal", help = "open a terminal in the project's root", run = at_root("terminal") },
+        c = { scope = "item", short = "editor", help = "open the project's root in the editor", run = at_root("editor") },
+        o = { scope = "item", short = "repo", help = "open the project's GitHub repository in the browser", run = open_repo },
         r = {
             short = "refresh",
             help = "reload every number now instead of waiting for the next update",

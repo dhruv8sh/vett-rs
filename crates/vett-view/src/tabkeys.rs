@@ -37,6 +37,7 @@ mod tests {
             position: 0,
             parent: None,
             schema: Schema::default(),
+            initial_query: String::new(),
         }
     }
 

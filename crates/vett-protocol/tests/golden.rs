@@ -149,6 +149,7 @@ fn welcome_and_catalogue() {
                 position: 10,
                 parent: None,
                 schema: vett_protocol::Schema::default(),
+                initial_query: String::new(),
             }],
         }),
         &json!({"type": "catalogue", "rev": 2, "tabs": [{
@@ -196,6 +197,7 @@ fn snapshot_with_every_value_kind() {
             tone: Tone::Warning,
         }),
         prompt: Some("Rebase it".into()),
+        styles: BTreeMap::default(),
     };
     let snap = ModelSnapshot {
         tab: "prs".into(),

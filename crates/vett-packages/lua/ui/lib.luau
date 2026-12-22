@@ -180,16 +180,20 @@ function M.split(dir: string, ratio: number, a: any, b: any): any
     return { type = "split", dir = dir, ratio = ratio, a = a, b = b }
 end
 
-function M.tbl(columns: { string }?, empty: string?, show_tags: boolean?): any
-    return { type = "table", columns = columns, empty = empty, show_tags = show_tags }
+-- `opts`: `tint = false` stops colouring rows by their rule tag's tone (on by default);
+-- `align` sets cell alignment.
+function M.tbl(columns: { string }?, empty: string?, show_tags: boolean?, opts: any?): any
+    local o = opts or {}
+    return { type = "table", columns = columns, empty = empty, show_tags = show_tags, tint = o.tint, align = o.align }
 end
 
 function M.list(items: { any }, cursor: number?): any
     return { type = "list", items = items, cursor = cursor }
 end
 
-function M.hints(): any
-    return { type = "hints" }
+-- The key hints: of one `scope` ("package" or "item"), or of both.
+function M.hints(scope: string?): any
+    return { type = "hints", scope = scope }
 end
 
 function M.md(text: string): any
@@ -304,13 +308,16 @@ function M.spacer(size: number?): any
 end
 
 -- A row of buttons and links: what does not fit collapses into a "⋯" menu. Nil entries
--- are skipped.
-function M.toolbar(buttons: { any }): any
+-- are skipped; nil when nothing is left.
+function M.toolbar(buttons: { any }): any?
     local out = {}
     for _, b in buttons do
         if b ~= nil then
             table.insert(out, b)
         end
+    end
+    if #out == 0 then
+        return nil
     end
     return M.row(out)
 end
@@ -383,8 +390,32 @@ function M.modal(base: any, top: any, title: string?): any
     return M.overlay(base, top, { title = title })
 end
 
+-- `pane` with the highlighted item's `actions` (a `M.toolbar`, or nil for none) inside it:
+-- under its title, or at its foot with `foot`.
+function M.with_actions(pane: any, actions: any?, foot: boolean?): any
+    if actions == nil then
+        return pane
+    end
+    local boxed = pane.type == "block"
+    local inner = if boxed then pane.child else pane
+    local col = if foot
+        then M.col({ inner, actions }, { M.fill(), M.len(1) })
+        else M.col({ actions, inner }, { M.len(1), M.fill() })
+    if boxed then
+        return M.set(pane, { child = col })
+    end
+    return col
+end
+
 -- The standard tab layout: an optional header line, the main pane (with an optional detail
--- pane beside it, ratio `ratio`), an optional wizard pane below, and the key hints.
+-- pane beside it, ratio `ratio`) and the key hints; an open wizard is a popup over it all,
+-- `wizard_size` percent of each side (default 80).
+--
+-- Actions belong to one of three levels, each with its own place. Global ones (the shell's)
+-- are never in a page. The package's are `toolbar` in `M.views` (GUI) and the last hint
+-- line (TUI). The highlighted item's are `actions` (GUI: buttons in the detail pane, or at
+-- the foot of the main pane while that is closed) and `item_hints = true` (TUI: their own
+-- hint line). A key says which it is with `scope = "item"`; the default is the package.
 function M.page(opts: any): any
     local children, sizes = {}, {}
     if opts.header then
@@ -393,19 +424,26 @@ function M.page(opts: any): any
     end
     local main = opts.main
     if opts.detail then
-        main = M.split(opts.dir or "h", opts.ratio or 0.6, main, opts.detail)
+        main = M.split(opts.dir or "h", opts.ratio or 0.6, main, M.with_actions(opts.detail, opts.actions))
+    else
+        main = M.with_actions(main, opts.actions, true)
     end
     table.insert(children, main)
     table.insert(sizes, M.fill(1))
-    if opts.wizard then
-        table.insert(children, opts.wizard)
-        table.insert(sizes, M.len(opts.wizard_height or 12))
-    end
     if opts.hints ~= false then
-        table.insert(children, M.hints())
+        if opts.item_hints then
+            table.insert(children, M.hints("item"))
+            table.insert(sizes, M.len(1))
+        end
+        table.insert(children, M.hints(if opts.item_hints ~= nil then "package" else nil))
         table.insert(sizes, M.len(1))
     end
-    return M.col(children, sizes)
+    local page = M.col(children, sizes)
+    if opts.wizard then
+        local size = opts.wizard_size or 80
+        return M.overlay(page, opts.wizard, { width = size, height = size })
+    end
+    return page
 end
 
 -- ---------------------------------------------------------------- keys
@@ -437,10 +475,11 @@ function M.on_row(what: string, f: (any, any, any) -> any): (any, any) -> any
     end
 end
 
--- A key that runs model action `action` on the action rows; `short` names it in the hint
--- bar.
+-- An item key that runs model action `action` on the action rows; `short` names it in the
+-- hint bar.
 function M.action_key(help: string, action: string, args: any?, short: string?): any
     return {
+        scope = "item",
         help = help,
         short = short,
         run = function(model, _state)
@@ -494,29 +533,36 @@ end
 --   render    function(model, state, surface, toolbar?) returning the body
 --   keys      the keys table, or function(surface) returning it
 --   tui, gui  each surface's initial view state
---   toolbar   optional function(model, state) for the desktop toolbar; it goes above the
+--   toolbar   optional function(model, state) for the package's own actions; it goes above the
 --             body unless `toolbar_in_body`, where it is passed to `render` instead
 --   on_result optional, as in a view
 function M.views(o: any): any
     local out = {}
     for _, surface in { "tui", "gui" } do
-        local initial = o[surface] or {}
-        local keys = if type(o.keys) == "function" then o.keys(surface) else o.keys
-        local bar = if surface == "gui" then o.toolbar else nil
+        local cfg = o[surface] or {}
+        -- Per-surface form: `{ render, keys, toolbar, on_result, state }`; the older form
+        -- shares `o.render`/`o.keys` and gives the initial state directly.
+        local split = cfg.render ~= nil
+        local initial = if split then cfg.state or {} else cfg
+        local draw = if split then cfg.render else o.render
+        local k = if split then cfg.keys else o.keys
+        local keys = if type(k) == "function" then k(surface) else k
+        local bar = if surface == "gui" then (if split then cfg.toolbar else o.toolbar) else nil
         out[o.tab .. "." .. surface] = {
             init = function(_tab)
                 return M.set(initial)
             end,
             render = function(model, state)
-                if bar == nil then
-                    return o.render(model, state, surface)
+                local top = if bar then bar(model, state) else nil
+                if top == nil then
+                    return draw(model, state, surface)
                 elseif o.toolbar_in_body then
-                    return o.render(model, state, surface, bar(model, state))
+                    return draw(model, state, surface, top)
                 end
-                return M.col({ bar(model, state), o.render(model, state, surface) }, { M.len(36), M.fill() })
+                return M.col({ top, draw(model, state, surface) }, { M.len(36), M.fill() })
             end,
             keys = keys,
-            on_result = o.on_result,
+            on_result = if split and cfg.on_result ~= nil then cfg.on_result else o.on_result,
         }
     end
     return out
