@@ -5677,7 +5677,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "vett-engine",
 ]
 
 [[package]]
@@ -5849,7 +5848,6 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -6046,7 +6044,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "vett-engine",
