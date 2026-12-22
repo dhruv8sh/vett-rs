@@ -2385,6 +2385,119 @@ async fn table_always_shows_boxes() {
 }
 
 #[tokio::test]
+async fn a_narrow_table_keeps_short_cells_and_cuts_long_ones_at_the_end() {
+    let mut snapshot = snap(
+        "t",
+        1,
+        vec![
+            row("a", "alpha")
+                .cell("name", "fix-the-login-redirect-loop-after-expiry")
+                .cell("state", "planned")
+                .cell("path", "/home/someone/worktrees/widgets/speed-up-ci"),
+        ],
+    );
+    snapshot.columns = vec![
+        col("name", "task", ValueKind::String),
+        Column {
+            width: Some(11),
+            ..col("state", "state", ValueKind::String)
+        },
+        col("path", "worktree", ValueKind::String),
+    ];
+    let v = instance(snapshot).await;
+    let table = ok(r#"{ "type": "table" }"#);
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 50, 3).0);
+    assert!(text.contains("planned"), "{text}");
+    assert!(text.contains("fix-the"), "{text}");
+    // A path keeps its end.
+    assert!(
+        text.contains("speed-up-ci") || text.contains("up-ci"),
+        "{text}"
+    );
+    assert!(text.contains('…'), "{text}");
+    // Room for everything: nothing is cut.
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 140, 3).0);
+    assert!(!text.contains('…'), "{text}");
+}
+
+#[tokio::test]
+async fn every_tab_stays_on_a_narrow_bar() {
+    let mut h = harness().await;
+    let names = [
+        "dashboard",
+        "pulls",
+        "reviews",
+        "builds",
+        "tasks",
+        "milestones",
+        "worktrees",
+        "settings",
+    ];
+    let tabs = names
+        .iter()
+        .zip(0..)
+        .map(|(n, i)| info(n, i))
+        .collect::<Vec<_>>();
+    h.app.connect(catalogue(1, tabs), Vec::new()).await;
+    h.app.switch(&TabId::from("settings")).await;
+    for width in [80, 100] {
+        let (buf, _) = app_screen(&h.app, width, 6);
+        let bar = line_text(&buf, 0);
+        assert!(bar.contains("8 Settings"), "{width}: {bar}");
+        assert!(
+            (1..=8).all(|n| bar.contains(&format!(" {n} "))),
+            "{width}: {bar}"
+        );
+    }
+    let (buf, _) = app_screen(&h.app, 200, 6);
+    assert!(line_text(&buf, 0).contains("Milestones"));
+}
+
+#[tokio::test]
+async fn a_long_form_label_leaves_the_values_on_screen() {
+    let form = ok(r#"{ "type": "form", "id": "f", "fields": [
+            { "key": "kind", "label": "kind", "kind": "select", "options": ["normal"] },
+            { "key": "base", "label": "base (empty: default branch, auto: the agent picks)", "kind": "text", "value": "main" }
+        ], "submit": { "label": "Create", "action": "create" } }"#);
+    let v = instance(snap("t", 1, vec![])).await;
+    let text = screen(&draw_tree(&form, &v, &FormUi::default(), 56, 8).0);
+    assert!(text.contains("‹ normal ›"), "{text}");
+    assert!(text.contains("auto: the agent picks)"), "{text}");
+    assert!(text.contains("main"), "{text}");
+    assert!(text.contains("tab: fill in the form"), "{text}");
+}
+
+#[tokio::test]
+async fn a_failed_refresh_shows_its_hint_and_claims_nothing_is_missing() {
+    let mut snapshot = snap("t", 1, vec![]);
+    snapshot.error = Some(vett_protocol::ModelError {
+        message: "GitHub CLI is not authenticated (hint: run `gh auth login`)".into(),
+        kind: None,
+    });
+    let v = instance(snapshot).await;
+    let table = ok(r#"{ "type": "table", "empty": "no review requests" }"#);
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 40, 8).0);
+    assert!(text.contains("gh auth login"), "{text}");
+    assert!(!text.contains("no review requests"), "{text}");
+}
+
+#[tokio::test]
+async fn a_long_value_wraps_when_there_is_room_and_keeps_a_paths_end_when_not() {
+    let kv = r#"{ "type": "kv", "pairs": [
+        { "key": "path", "value": "/home/someone/worktrees/widgets/speed-up-ci" },
+        { "key": "state", "value": "clean" }] }"#;
+    let tall = screen(&draw_src(kv, 30, 4).await);
+    assert!(tall.contains("/home/someone/worktre"), "{tall}");
+    assert!(tall.contains("up-ci") && tall.contains("clean"), "{tall}");
+    let short = screen(&draw_src(kv, 30, 2).await);
+    assert!(short.contains("…"), "{short}");
+    assert!(
+        short.contains("speed-up-ci") && short.contains("clean"),
+        "{short}"
+    );
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {
@@ -2646,4 +2759,30 @@ async fn r_and_f5_reload_the_tab() {
             })]
         );
     }
+}
+
+#[test]
+fn a_preview_reads_as_lines_without_empty_or_repeated_parts() {
+    let preview = json!({
+        "effects": [{
+            "primitive": "task.abandon",
+            "effect": "destructive",
+            "preview": { "args": { "key": "k1", "force": false, "note": null }, "would_call": "task.abandon" },
+        }],
+        "result": "",
+    });
+    let text: Vec<String> = super::shell::preview_lines(&preview)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "This will:",
+            "• task.abandon (destructive)",
+            "    args:",
+            "      force: false",
+            "      key: k1",
+        ]
+    );
 }

@@ -358,3 +358,24 @@ fn welcomes_without_projects() {
         assert_eq!(screen.press(&mut host, "enter"), json!({"pass": true}));
     }
 }
+
+#[test]
+fn a_narrow_terminal_stacks_the_side_panel_and_keeps_the_key_columns() {
+    let mut host = host();
+    let screen = open(&mut host, Surface::Tui);
+    let mut at = |width: f32| {
+        let mut view = screen.view();
+        view.size.width = width;
+        host.render(view).to_string()
+    };
+    let narrow = at(80.0);
+    assert!(narrow.contains(r#""dir":"v""#), "{narrow}");
+    assert!(!narrow.contains("drafts\",\"cost_today"), "{narrow}");
+    assert!(
+        narrow.contains("reviews_running\",\"cost_today"),
+        "{narrow}"
+    );
+    let wide = at(160.0);
+    assert!(wide.contains(r#""dir":"h""#), "{wide}");
+    assert!(!wide.contains("reviews_running\",\"cost_today"), "{wide}");
+}

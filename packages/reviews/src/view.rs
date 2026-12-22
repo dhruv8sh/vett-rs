@@ -292,13 +292,15 @@ fn request_actions(view: &ViewContext) -> Option<Value> {
     toolbar(items)
 }
 
-fn table_of(view: &ViewContext, none: &str) -> Value {
+fn table_of(view: &ViewContext, none: &str, beside: &[&str]) -> Value {
     let model = Model::of(view);
     let opts = TableOpts {
         align: (view.surface == Surface::Gui).then_some("left"),
+        columns: vett_ui::beside_detail(view, detail_open(view), beside),
         ..TableOpts::default()
     };
-    block(Some(&title(model, model.query())), table(none, opts), None)
+    let none = vett_ui::empty_text(model, none);
+    block(Some(&title(model, model.query())), table(&none, opts), None)
 }
 
 /// The layout both tabs share, with the desktop's button to the other tab.
@@ -330,7 +332,11 @@ pub(crate) fn requests(view: &ViewContext) -> Value {
         view,
         Page {
             header: Some(counts(model, &REQUEST_RULES)),
-            main: table_of(view, "no review requests"),
+            main: table_of(
+                view,
+                "no review requests: J shows your review runs",
+                &["pr", "title"],
+            ),
             actions: request_actions(view),
             detail: detail_open(view).then(|| request_detail(view)),
             wizard,
@@ -482,7 +488,11 @@ pub(crate) fn runs(view: &ViewContext) -> Value {
         view,
         Page {
             header: Some(counts(model, &RUN_RULES)),
-            main: table_of(view, "no review runs"),
+            main: table_of(
+                view,
+                "no review runs: s on a request starts one",
+                &["pr", "state"],
+            ),
             actions: run_actions(view),
             detail: detail_open(view).then(|| run_detail(focused, view.surface)),
             wizard,

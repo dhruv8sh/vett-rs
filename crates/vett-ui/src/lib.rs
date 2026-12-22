@@ -40,7 +40,7 @@ pub use spec::{column, declared_action, field, rule};
 pub use state::{ViewState, close, detail_open, dismiss, open};
 pub use theme::Role;
 pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
-pub use view::{Model, on_row};
+pub use view::{Model, beside_detail, empty_text, on_row};
 pub use widget::{
     Page, TabPage, TableOpts, badge, block, button, card, col, counts, dashboard, field_spec, fill,
     form, grid, hints, kv, len, link, list, markdown, master_detail, nothing, overlay, page, paged,

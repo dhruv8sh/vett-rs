@@ -148,7 +148,8 @@ fn priority_tone(priority: &str) -> Option<&'static str> {
     }
 }
 
-/// The projects a new task can go to: the focused ones, then every project in the rows.
+/// The projects a new task can go to: the focused ones, then every project in the rows,
+/// then the other registered ones.
 fn projects(model: Model<'_>) -> Vec<String> {
     let focused = model.0["focus"]
         .as_array()
@@ -156,7 +157,13 @@ fn projects(model: Model<'_>) -> Vec<String> {
         .flatten()
         .filter_map(|p| p.as_str().map(str::to_owned));
     let mut out: Vec<String> = Vec::new();
-    for p in focused.chain(model.rows().iter().map(|r| cell(r, "project"))) {
+    let registered = model.extras()["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned));
+    let rows = model.rows().iter().map(|r| cell(r, "project"));
+    for p in focused.chain(rows).chain(registered) {
         if !p.is_empty() && !out.contains(&p) {
             out.push(p);
         }
@@ -244,12 +251,15 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     };
     let none = || json!({});
     if mode == "new_task" {
+        let projects = projects(model);
+        // A select submits only a value it was given.
+        let first = projects.first().cloned();
         let fields = vec![
             input("name", "name", json!({ "required": true })),
             select(
                 "project",
                 "project",
-                json!({ "options": projects(model), "required": true }),
+                json!({ "options": projects, "value": first, "required": true }),
             ),
             select(
                 "kind",
@@ -393,13 +403,14 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let gui = view.surface == Surface::Gui;
     let opts = TableOpts {
         align: gui.then_some("left"),
+        columns: vett_ui::beside_detail(view, detail_open(view), &["slug", "status"]),
         ..TableOpts::default()
     };
     let body = page(Page {
         header: Some(counts(model, &RULES)),
         main: block(
             Some(&title(model, model.query())),
-            table("no tasks: n creates one", opts),
+            table(&vett_ui::empty_text(model, "no tasks: n creates one"), opts),
             None,
         ),
         detail: detail_open(view).then(|| detail(view)),
@@ -502,11 +513,16 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
         "close" => dismiss(view, detail_open(view)),
         "new" => {
             let model = Model::of(view);
+            // Unset, the form starts on the first project.
             let project = model.0["focus"][0]
                 .as_str()
                 .map(str::to_owned)
-                .or_else(|| model.focused().map(|r| cell(r, "project")))
-                .unwrap_or_default();
+                .or_else(|| model.focused().map(|r| cell(r, "project")));
+            if model.extras()["projects"] == json!([]) {
+                return Ok(notify(
+                    "no projects yet: add one on the Project List tab, or `vett project add <path>`",
+                ));
+            }
             open(
                 view,
                 "new_task",

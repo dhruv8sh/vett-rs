@@ -12,6 +12,19 @@ use crate::TAB;
 
 const PAGES: i64 = 3;
 const BAR_WIDTH: usize = 20;
+/// The terminal width under which the side panel goes below the projects.
+const STACK_UNDER: f32 = 110.0;
+/// The table width under which only [`KEY_COLUMNS`] show.
+const ALL_COLUMNS_FROM: f32 = 90.0;
+/// The columns a narrow table keeps; the rest are in the project's details.
+const KEY_COLUMNS: [&str; 6] = [
+    "project",
+    "health",
+    "tasks",
+    "blocked",
+    "reviews_running",
+    "cost_today",
+];
 
 pub(crate) fn commands() -> Vec<Command> {
     [
@@ -485,10 +498,14 @@ fn body(view: &ViewContext, state: &ViewState) -> Value {
     if model.total() == 0 && model.query().is_empty() {
         return block(Some("Dashboard"), welcome(state), None);
     }
+    let stacked = !gui && view.size.width < STACK_UNDER;
+    let table_width = view.size.width * if stacked { 1.0 } else { 0.6 };
     let table = ui::table(
         "no project matches the query",
         TableOpts {
             align: gui.then_some("left"),
+            columns: (!gui && table_width < ALL_COLUMNS_FROM)
+                .then(|| KEY_COLUMNS.map(String::from).to_vec()),
             ..TableOpts::default()
         },
     );
@@ -497,7 +514,7 @@ fn body(view: &ViewContext, state: &ViewState) -> Value {
         main = ui::with_actions(main, actions(view), true);
     }
     let split = ui::split(
-        "h",
+        if stacked { "v" } else { "h" },
         if gui { 0.64 } else { 0.6 },
         main,
         block(None, side(model, state, view.surface), None),

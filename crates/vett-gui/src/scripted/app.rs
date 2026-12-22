@@ -825,10 +825,7 @@ impl eframe::App for ScriptedApp {
                     }
                     Body::None => {
                         ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("no tabs: no packages are installed")
-                                    .color(theme::text3()),
-                            );
+                            ui.label(RichText::new(vett_view::NO_PACKAGES).color(theme::text3()));
                         });
                     }
                     Body::Error(e) => {

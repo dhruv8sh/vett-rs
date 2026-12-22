@@ -17,7 +17,7 @@ use vett_view::{KeyHelp, Scope, ViewModel};
 use super::form::{FormUi, Target, field_value};
 use super::mouse::{Click, Hit};
 use super::widget::{
-    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode,
+    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Pair, Side, Size, Tone, TreeNode,
     TuiWidget, selected_page,
 };
 use crate::theme::{badge_style, key_style, tone_style};
@@ -214,23 +214,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
         TuiWidget::Badge { text, tone } => {
             Line::from(RSpan::styled(format!(" {text} "), badge_style(*tone))).render(area, buf);
         }
-        TuiWidget::Kv { pairs } => {
-            let w = pairs
-                .iter()
-                .map(|p| p.key.chars().count())
-                .max()
-                .unwrap_or(0);
-            let lines: Vec<Line> = pairs
-                .iter()
-                .map(|p| {
-                    Line::from(vec![
-                        RSpan::from(format!("{:<w$}  ", p.key)).dim(),
-                        RSpan::styled(p.value.clone(), tone_style(p.tone)),
-                    ])
-                })
-                .collect();
-            Paragraph::new(lines).render(area, buf);
-        }
+        TuiWidget::Kv { pairs } => kv(pairs, area, buf),
         TuiWidget::Progress { value, label } => {
             let mut g = LineGauge::default()
                 .ratio(value.clamp(0.0, 1.0))
@@ -373,46 +357,70 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
 /// A sidebar's width when the view gives none.
 pub const SIDEBAR_WIDTH: u16 = 24;
 
-/// The narrowest a table column without a width gets.
-const MIN_FILL: u16 = 10;
+/// What a table column wants: the width its view asks for, and the width of its widest text.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    asked: Option<u16>,
+    content: u16,
+}
 
-/// A column this narrow is not shrunk.
-const SMALL: u16 = 3;
-
-/// Where fixed columns would leave one without a width next to nothing, shrinks them all
-/// in proportion to make room for it.
-fn fit(widths: &mut [Constraint], total: u16) {
-    let fills = widths.iter().filter(|w| **w == Constraint::Fill(1)).count();
-    let fixed: u32 = widths
-        .iter()
-        .filter_map(|w| match w {
-            Constraint::Length(n) if *n > SMALL => Some(u32::from(*n)),
-            _ => None,
-        })
-        .sum();
-    // Everything that does not shrink: small columns, and a cell between columns.
-    let rigid: u32 = widths
-        .iter()
-        .map(|w| match w {
-            Constraint::Length(n) if *n <= SMALL => u32::from(*n) + 1,
-            _ => 1,
-        })
-        .sum();
-    let fills = u32::try_from(fills).unwrap_or(0) * u32::from(MIN_FILL);
-    let room = u32::from(total).saturating_sub(rigid + fills);
-    if fills == 0 || fixed <= room {
-        return;
-    }
-    for w in widths {
-        match w {
-            Constraint::Length(n) if *n > SMALL => {
-                let scaled = u32::from(*n) * room / fixed;
-                *n = u16::try_from(scaled).unwrap_or(*n).max(SMALL);
-            }
-            Constraint::Fill(_) => *w = Constraint::Min(MIN_FILL),
-            _ => {}
+/// The column widths for `room` cells (gaps between columns already taken off).
+///
+/// The asked widths are used, and the other columns share what is left equally, while that
+/// cuts none of their texts. Otherwise columns get no more than they show: the ones needing
+/// little keep all of it, and the long ones split the rest, so a narrow terminal cuts names
+/// and paths rather than every column.
+fn fit(wants: &[Want], room: u16) -> Vec<u16> {
+    let room = usize::from(room);
+    let fixed: usize = wants.iter().filter_map(|w| w.asked).map(usize::from).sum();
+    let fills = wants.iter().filter(|w| w.asked.is_none()).count();
+    if fills > 0 && fixed < room {
+        let share = (room - fixed) / fills;
+        if wants
+            .iter()
+            .all(|w| w.asked.is_some() || usize::from(w.content) <= share)
+        {
+            let mut rest = (room - fixed) % fills;
+            return wants
+                .iter()
+                .map(|w| {
+                    w.asked.unwrap_or_else(|| {
+                        let extra = usize::from(rest > 0);
+                        rest -= extra;
+                        u16::try_from(share + extra).unwrap_or(u16::MAX)
+                    })
+                })
+                .collect();
         }
     }
+    let need: Vec<usize> = wants
+        .iter()
+        .map(|w| usize::from(w.asked.map_or(w.content, |a| a.min(w.content))).max(1))
+        .collect();
+    let mut order: Vec<usize> = (0..need.len()).collect();
+    order.sort_by_key(|&i| need[i]);
+    let mut widths = vec![0; need.len()];
+    let mut left = room;
+    for (done, &i) in order.iter().enumerate() {
+        widths[i] = need[i].min(left / (need.len() - done));
+        left -= widths[i];
+    }
+    // Spare cells go to the columns that fill, else to the last.
+    if left > 0 && !widths.is_empty() {
+        let mut to: Vec<usize> = (0..widths.len())
+            .filter(|&i| wants[i].asked.is_none())
+            .collect();
+        if to.is_empty() {
+            to.push(widths.len() - 1);
+        }
+        for (k, &i) in to.iter().enumerate() {
+            widths[i] += left / to.len() + usize::from(k < left % to.len());
+        }
+    }
+    widths
+        .into_iter()
+        .map(|w| u16::try_from(w).unwrap_or(u16::MAX))
+        .collect()
 }
 
 /// The most rows a `scroll` lays its child out in.
@@ -706,12 +714,16 @@ fn table(
     let m = cx.model;
     let mut area = area;
     if let Some(e) = m.error {
-        Line::from(format!("error: {}", e.message).red()).render(area, buf);
-        area = Rect {
-            y: area.y + 1,
-            height: area.height.saturating_sub(1),
-            ..area
-        };
+        let message = format!("error: {}", e.message);
+        // Wrapped, so that the way out of it (the hint at its end) can be read. Words do not
+        // break evenly: one spare line for that.
+        let full = text_width(&message).div_ceil(usize::from(area.width.max(1)));
+        let lines = u16::try_from(full + usize::from(full > 1)).unwrap_or(u16::MAX);
+        let text = Paragraph::new(message.red()).wrap(Wrap { trim: true });
+        let [at, rest] =
+            Layout::vertical([Constraint::Length(lines.min(4)), Constraint::Fill(1)]).areas(area);
+        text.render(at, buf);
+        area = rest;
     }
     let cols: Vec<Column> = match keys {
         None => m.columns.to_vec(),
@@ -736,6 +748,10 @@ fn table(
         out.table_height = Some(area.height.saturating_sub(1).max(1));
     }
     if m.rows.is_empty() {
+        // After a failed refresh the rows are unknown, not none.
+        if m.error.is_some() {
+            return;
+        }
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let _ = head;
@@ -746,35 +762,70 @@ fn table(
     }
     let tags = look.tags && m.rows.iter().any(|r| r.tag.is_some());
     // Columns: the selection mark, then each column, with a one-cell `│` column between
-    // columns when `lines` is on (ratatui tables have no column rules of their own).
+    // columns when `lines` is on (ratatui tables have no column rules of their own), then
+    // the rule tags.
     let sep = || Cell::from(RSpan::styled("│", Style::new().add_modifier(Modifier::DIM)));
+    let tag_width = m
+        .rows
+        .iter()
+        .filter_map(|r| r.tag.as_ref())
+        .map(|t| RSpan::from(t.label.as_str()).width() + 2)
+        .max()
+        .map(|w| u16::try_from(w).unwrap_or(u16::MAX));
+    let cell = |r: &vett_protocol::Row, c: &Column| -> RSpan<'static> {
+        let mut v = r
+            .cells
+            .get(&c.key)
+            .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
+        if let Some(s) = r.styles.get(&c.key) {
+            v = v.patch_style(cell_style(s));
+        }
+        v
+    };
+    let wants: Vec<Want> = cols
+        .iter()
+        .map(|c| Want {
+            asked: c.width,
+            content: m
+                .rows
+                .iter()
+                .map(|r| cell(r, c).width())
+                .chain([RSpan::from(c.title.as_str()).width()])
+                .max()
+                .map_or(0, |w| u16::try_from(w).unwrap_or(u16::MAX)),
+        })
+        .collect();
+    let between = if look.lines {
+        cols.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let tag_room = tag_width.filter(|_| tags).unwrap_or(0);
+    let gaps = cols.len() + between + usize::from(tag_room > 0);
+    let taken = 3 + u16::try_from(between + gaps).unwrap_or(u16::MAX);
+    let fitted = fit(&wants, area.width.saturating_sub(taken + tag_room));
+    let shown = |span: RSpan<'static>, width: u16| -> Line<'static> {
+        if span.width() <= usize::from(width) {
+            return look.line(span);
+        }
+        // A path's end says which it is; any other text's start does.
+        if span.content.starts_with(['/', '~']) {
+            return Line::from(RSpan::styled(tail(&span.content, width), span.style));
+        }
+        ellipsize(&Line::from(span), usize::from(width))
+    };
     let mut widths = vec![Constraint::Length(3)];
-    for (i, c) in cols.iter().enumerate() {
+    let mut header: Vec<Cell> = vec![Cell::from("")];
+    for (i, (c, w)) in cols.iter().zip(&fitted).enumerate() {
         if look.lines && i > 0 {
             widths.push(Constraint::Length(1));
-        }
-        widths.push(match c.width {
-            Some(w) => Constraint::Length(w),
-            None => Constraint::Fill(1),
-        });
-    }
-    fit(&mut widths, area.width);
-    let mut header: Vec<Cell> = vec![Cell::from("")];
-    for (i, c) in cols.iter().enumerate() {
-        if look.lines && i > 0 {
             header.push(sep());
         }
-        header.push(Cell::from(look.line(RSpan::from(c.title.clone()))));
+        widths.push(Constraint::Length(*w));
+        header.push(Cell::from(shown(RSpan::from(c.title.clone()), *w)));
     }
     if tags {
-        let w = m
-            .rows
-            .iter()
-            .filter_map(|r| r.tag.as_ref())
-            .map(|t| t.label.chars().count() + 2)
-            .max()
-            .unwrap_or(0);
-        widths.push(Constraint::Length(u16::try_from(w).unwrap_or(u16::MAX)));
+        widths.push(Constraint::Length(tag_room));
         header.push(Cell::from(""));
     }
     let cursor = m.cursor_in_rows();
@@ -785,18 +836,11 @@ fn table(
         .map(|(i, r)| {
             let mark = check_box(m.selected.contains(&r.id));
             let mut cells = vec![Cell::from(mark)];
-            for (i, c) in cols.iter().enumerate() {
+            for (i, (c, w)) in cols.iter().zip(&fitted).enumerate() {
                 if look.lines && i > 0 {
                     cells.push(sep());
                 }
-                let mut v = r
-                    .cells
-                    .get(&c.key)
-                    .map_or_else(|| RSpan::from(""), |v| value_span(v, cx.now));
-                if let Some(s) = r.styles.get(&c.key) {
-                    v = v.patch_style(cell_style(s));
-                }
-                cells.push(Cell::from(look.line(v)));
+                cells.push(Cell::from(shown(cell(r, c), *w)));
             }
             if tags {
                 cells.push(Cell::from(r.tag.as_ref().map_or_else(
@@ -961,20 +1005,24 @@ fn inline(s: &str) -> Vec<RSpan<'static>> {
     out
 }
 
-/// `key short` groups for a hint bar; neighbours with the same short name share it
-/// (`k/up up`).
+/// `key short` groups for a hint bar; neighbours with the same short name, and keys doing
+/// exactly the same thing, share it (`k/up up`).
 fn hint_groups(keys: &[KeyHelp]) -> Vec<(String, &str)> {
-    let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
+    let mut groups: Vec<(Vec<&str>, &str, &str)> = Vec::new();
     for k in keys {
         let short = k.short_name();
-        match groups.last_mut() {
-            Some((ks, s)) if *s == short && !short.is_empty() => ks.push(&k.key),
-            _ => groups.push((vec![&k.key], short)),
+        let same = groups
+            .iter()
+            .position(|(_, _, help)| !help.is_empty() && *help == k.help);
+        match (same, groups.last_mut()) {
+            (Some(i), _) => groups[i].0.push(&k.key),
+            (None, Some((ks, s, _))) if *s == short && !short.is_empty() => ks.push(&k.key),
+            _ => groups.push((vec![&k.key], short, &k.help)),
         }
     }
     groups
         .into_iter()
-        .map(|(ks, s)| (ks.join("/"), s))
+        .map(|(ks, s, _)| (ks.join("/"), s))
         .collect()
 }
 
@@ -1207,6 +1255,64 @@ fn cut(line: &Line<'static>, width: usize) -> Line<'static> {
     Line::from(out)
 }
 
+/// Keys and values, a pair a line. A value too long for its line continues under itself
+/// while there are rows to spare, else it is cut: a path keeps its end.
+fn kv(pairs: &[Pair], area: Rect, buf: &mut Buffer) {
+    let w = pairs
+        .iter()
+        .map(|p| p.key.chars().count())
+        .max()
+        .unwrap_or(0);
+    let room = usize::from(area.width).saturating_sub(w + 2).max(1);
+    let mut spare = usize::from(area.height).saturating_sub(pairs.len());
+    let mut lines: Vec<Line> = Vec::new();
+    for p in pairs {
+        let extra = text_width(&p.value).div_ceil(room).saturating_sub(1);
+        let parts = if extra == 0 {
+            vec![p.value.clone()]
+        } else if extra <= spare {
+            spare -= extra;
+            let mut parts = vec![String::new()];
+            for c in p.value.chars() {
+                let last = parts.last_mut().expect("never empty");
+                if text_width(last) + text_width(c.encode_utf8(&mut [0; 4])) > room {
+                    parts.push(c.to_string());
+                } else {
+                    last.push(c);
+                }
+            }
+            parts
+        } else if p.value.starts_with(['/', '~']) {
+            vec![tail(&p.value, u16::try_from(room).unwrap_or(u16::MAX))]
+        } else {
+            vec![ellipsize(&Line::from(p.value.clone()), room).to_string()]
+        };
+        for (i, part) in parts.into_iter().enumerate() {
+            let key = if i == 0 { p.key.as_str() } else { "" };
+            lines.push(Line::from(vec![
+                RSpan::from(format!("{key:<w$}  ")).dim(),
+                RSpan::styled(part, tone_style(p.tone)),
+            ]));
+        }
+    }
+    Paragraph::new(lines).render(area, buf);
+}
+
+/// `…` and as much of the end of `text` as fits in `width` cells.
+fn tail(text: &str, width: u16) -> String {
+    let mut room = usize::from(width).saturating_sub(1);
+    let mut kept: Vec<char> = Vec::new();
+    for c in text.chars().rev() {
+        let w = text_width(c.encode_utf8(&mut [0; 4]));
+        if w > room {
+            break;
+        }
+        room -= w;
+        kept.push(c);
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
+}
+
 /// A row of short widgets: each at its width, `gap` apart; what does not fit becomes `…`.
 fn short_row(children: &[Node], gap: u16, area: Rect, buf: &mut Buffer) {
     let lines: Vec<Line<'static>> = children.iter().map(|c| short_line(&c.0)).collect();
@@ -1233,6 +1339,31 @@ fn short_row(children: &[Node], gap: u16, area: Rect, buf: &mut Buffer) {
     }
 }
 
+/// The cells a form keeps for its values beside the labels.
+const VALUE_ROOM: usize = 26;
+
+/// How a form is filled in, under it; `inside`: a field or the button has the keys.
+fn form_help(fields: &[FormFieldSpec], inside: bool) -> Line<'static> {
+    if !inside {
+        return Line::from("tab: fill in the form".dim());
+    }
+    let has = |kind: FieldKind| fields.iter().any(|f| f.kind == kind);
+    let mut keys = vec![("tab", "next")];
+    if has(FieldKind::Select) {
+        keys.push(("←/→", "choose"));
+    }
+    if has(FieldKind::Check) || has(FieldKind::Multi) {
+        keys.push(("space", "tick"));
+    }
+    keys.extend([("enter", "on the button submits"), ("esc", "leave")]);
+    let mut spans = Vec::new();
+    for (key, what) in keys {
+        spans.push(RSpan::styled(key, key_style()));
+        spans.push(RSpan::from(format!(" {what}  ")).dim());
+    }
+    Line::from(spans)
+}
+
 #[allow(clippy::too_many_lines, reason = "one arm per field kind")]
 fn form(
     id: &str,
@@ -1245,9 +1376,14 @@ fn form(
 ) {
     let empty = Map::new();
     let values = cx.values.get(id).unwrap_or(&empty);
+    let label_width = |f: &FormFieldSpec| f.label.chars().count() + usize::from(f.required);
+    // Longer labels go on their own line, so that they do not push the values off a
+    // narrow form.
+    let longest = usize::from(area.width).saturating_sub(VALUE_ROOM).max(12);
     let w = fields
         .iter()
-        .map(|f| f.label.chars().count() + usize::from(f.required))
+        .map(label_width)
+        .filter(|w| *w <= longest)
         .max()
         .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
@@ -1268,7 +1404,16 @@ fn form(
             label = label.bold().patch_style(crate::theme::key_style());
         }
         let v = field_value(values, f);
-        let mut line = vec![label];
+        let mut line = if label_width(f) > w {
+            out.hit(
+                super::mouse::line(area, lines.len()),
+                target(Target::Field(i)),
+            );
+            lines.push(Line::from(label));
+            vec![RSpan::from(format!("{:w$}  ", ""))]
+        } else {
+            vec![label]
+        };
         out.hit(
             super::mouse::line(area, lines.len()),
             target(Target::Field(i)),
@@ -1357,6 +1502,7 @@ fn form(
     if let Some(e) = cx.ui.errors.get(id) {
         lines.push(Line::from(e.clone().red()));
     }
+    lines.push(form_help(fields, cx.ui.focused(cx.root).is_some()));
     Paragraph::new(lines).render(area, buf);
     if let (Some((y, f)), Some(p)) = (popup_at, &cx.ui.popup) {
         let width = f

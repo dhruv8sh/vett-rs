@@ -1,7 +1,7 @@
 //! The list model a view call carries.
 
 use serde_json::Value;
-use vett_sdk::protocol::ViewContext;
+use vett_sdk::protocol::{Surface, ViewContext};
 
 use crate::command::notify;
 
@@ -84,10 +84,32 @@ impl<'a> Model<'a> {
         self.0["loading"].as_bool().unwrap_or(false)
     }
 
+    /// The last refresh failed: missing rows do not mean there are none.
+    pub fn failed(self) -> bool {
+        !self.0["error"].is_null()
+    }
+
     /// The tab's summary data (`null` without one).
     pub fn extras(self) -> &'a Value {
         &self.0["extras"]
     }
+}
+
+/// A table's empty text: `none` (which says what to do next) when the tab has no rows, but
+/// that nothing matches when it has rows the query or the focused projects hide.
+pub fn empty_text(model: Model<'_>, none: &str) -> String {
+    if model.total() > 0 {
+        "nothing matches the query or the focused projects".to_owned()
+    } else {
+        none.to_owned()
+    }
+}
+
+/// The columns of a table with a `detail` pane beside it: on a narrow terminal only
+/// `keys`, which say which row is which (the detail shows the rest). `None`: all of them.
+pub fn beside_detail(view: &ViewContext, detail: bool, keys: &[&str]) -> Option<Vec<String>> {
+    (detail && view.surface == Surface::Tui && view.size.width < 120.0)
+        .then(|| keys.iter().map(|k| (*k).to_owned()).collect())
 }
 
 /// `f(row)` for the highlighted row, or a notice that there is no `what`.
@@ -95,5 +117,20 @@ pub fn on_row(view: &ViewContext, what: &str, f: impl FnOnce(&Value) -> Value) -
     match Model::of(view).focused() {
         Some(row) => f(row),
         None => notify(format!("no {what} selected")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_filtered_out_table_does_not_claim_to_be_empty() {
+        let none = json!({ "total": 0 });
+        let hidden = json!({ "total": 3 });
+        assert_eq!(empty_text(Model(&none), "n creates one"), "n creates one");
+        assert!(empty_text(Model(&hidden), "n creates one").starts_with("nothing matches"));
     }
 }

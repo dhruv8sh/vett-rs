@@ -35,6 +35,13 @@ impl Package for Milestones {
         }
     }
 
+    fn summary(&self, host: &Host, tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(match tab {
+            MILESTONES => tabs::summary(host),
+            _ => Value::Null,
+        })
+    }
+
     fn action(
         &self,
         host: &Host,

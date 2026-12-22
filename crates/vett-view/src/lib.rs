@@ -50,6 +50,6 @@ pub use keymap::{Builtin, KeyMap};
 pub use model::{ViewModel, Window, row_json};
 pub use remote::{Confirmation, Remote, ViewEvent};
 pub use tabkeys::tab_chord;
-pub use ui::{Appearance, COLOR_NAMES, GlobalKeys, Theme, UiConfig};
+pub use ui::{Appearance, COLOR_NAMES, GlobalKeys, NO_PACKAGES, Theme, UiConfig};
 pub use vett_api::Input;
 pub use view::{DEFAULT_PAGE, DefaultView, KeyHelp, KeyText, Move, PROJECT_FIELD, Scope, TabView};

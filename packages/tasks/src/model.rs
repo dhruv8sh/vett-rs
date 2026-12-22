@@ -137,6 +137,23 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
     Ok(rows)
 }
 
+/// What the views need besides the rows: the registered projects, so a task can be
+/// created for one that has none yet.
+pub(crate) fn summary(host: &Host) -> Value {
+    let Ok(projects) = host.primitive("project.list", json!({})) else {
+        return Value::Null;
+    };
+    let Some(projects) = projects.as_array() else {
+        return Value::Null;
+    };
+    let names: Vec<&Value> = projects
+        .iter()
+        .map(|p| &p["name"])
+        .filter(|n| n.is_string())
+        .collect();
+    json!({ "projects": names })
+}
+
 /// Form values arrive as text: `""` means not given.
 fn given(args: &Value) -> Value {
     let mut out = args.as_object().cloned().unwrap_or_default();

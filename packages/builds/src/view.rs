@@ -122,6 +122,14 @@ fn task_of(r: &Value) -> Value {
     ui::open_tab_at("tasks", &format!("id:{}", ui::s(&r["task"])))
 }
 
+/// An RFC 3339 time to the second: `2026-12-22 19:54:16 UTC`.
+fn clock(at: &str) -> String {
+    match (at.get(..10), at.get(11..19)) {
+        (Some(day), Some(time)) if at.ends_with('Z') => format!("{day} {time} UTC"),
+        _ => at.to_owned(),
+    }
+}
+
 fn detail(r: Option<&Value>, surface: Surface) -> Value {
     let Some(r) = r else {
         return ui::block(Some("Build"), ui::nothing("no build selected"), None);
@@ -146,9 +154,9 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
             plain("cwd", "cwd"),
             plain("priority", "priority"),
             plain("by", "requested_by"),
-            plain("queued", "queued"),
-            plain("started", "started"),
-            plain("finished", "finished"),
+            ui::pair("queued", clock(&s("queued")), None),
+            ui::pair("started", clock(&s("started")), None),
+            ui::pair("finished", clock(&s("finished")), None),
             ui::pair("took", duration(ui::num(&r["took"])), None),
             ui::pair("note", s("note"), Some(note_tone)),
         ]),
@@ -257,9 +265,13 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let model = ui::Model::of(view);
     let gui = view.surface == Surface::Gui;
     let table = ui::table(
-        "no builds",
+        &ui::empty_text(
+            model,
+            "no builds yet: `vett build run -- <command>` queues one",
+        ),
         ui::TableOpts {
             align: gui.then_some("left"),
+            columns: ui::beside_detail(view, ui::detail_open(view), &["state", "command"]),
             ..ui::TableOpts::default()
         },
     );

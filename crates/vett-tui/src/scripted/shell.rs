@@ -20,8 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde_json::{Map, Value as Json};
 use vett_protocol::{
-    ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, ServerMsg,
-    Severity, Surface, TabId, TabInfo,
+    ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, Row, RowId,
+    ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
     Confirmation, Effect, FormField, Input, Move, Scope, TabView, UiConfig, ViewError, ViewEvent,
@@ -88,6 +88,8 @@ pub enum Mode {
         tab: TabId,
         action: String,
         form: Option<String>,
+        /// What the action was run on, by name; empty when it names no row.
+        subject: String,
         preview: Json,
         token: ConfirmToken,
     },
@@ -115,6 +117,7 @@ struct Pending {
     tab: TabId,
     action: String,
     form: Option<String>,
+    subject: String,
 }
 
 /// One open tab instance.
@@ -738,6 +741,7 @@ impl ScriptedApp {
             ActionOutcome::NeedsConfirmation { preview, token } => match p {
                 Some(p) => {
                     self.mode = Mode::Confirm {
+                        subject: p.subject,
                         tab: p.tab,
                         action: p.action,
                         form: p.form,
@@ -792,7 +796,16 @@ impl ScriptedApp {
                 self.mode = Mode::Normal;
                 if matches!(name.as_str(), "y" | "Y") {
                     let id = self.request_id();
-                    self.pending.insert(id, Pending { tab, action, form });
+                    let subject = String::new();
+                    self.pending.insert(
+                        id,
+                        Pending {
+                            tab,
+                            action,
+                            form,
+                            subject,
+                        },
+                    );
                     return vec![Out::Send(ClientMsg::Confirm(Confirm { id, token }))];
                 }
                 self.say(NoticeKind::Info, format!("{action}: cancelled"));
@@ -1248,12 +1261,18 @@ impl ScriptedApp {
     fn send_action(&mut self, tab: &TabId, e: &Effect, form: Option<String>) -> Option<Out> {
         let id = self.request_id();
         let req = e.to_request(id, tab)?;
+        let subject = self
+            .tabs
+            .get(tab)
+            .map(|t| subject(&t.view.model().rows, &req.rows))
+            .unwrap_or_default();
         self.pending.insert(
             id,
             Pending {
                 tab: tab.clone(),
                 action: req.action.clone(),
                 form,
+                subject,
             },
         );
         Some(Out::Send(ClientMsg::Action(req)))
@@ -1580,13 +1599,20 @@ impl ScriptedApp {
         }
         match &self.mode {
             Mode::Confirm {
-                action, preview, ..
+                action,
+                subject,
+                preview,
+                ..
             } => {
                 // Only `y`, `N` or a key answers.
                 drawn.hit(area, Click::Nothing);
                 dialog(
                     frame,
-                    &format!(" Confirm {action} "),
+                    &if subject.is_empty() {
+                        format!(" Confirm {action} ")
+                    } else {
+                        format!(" Confirm {action}: {subject} ")
+                    },
                     preview_lines(preview),
                     Line::from(vec![
                         Span::styled("y", key_style()),
@@ -1661,11 +1687,19 @@ impl ScriptedApp {
                 }
             }
             Mode::Help => {
+                let lines = self.help_lines(dialog_width(frame.area()).saturating_sub(2));
+                // The border, a blank line and the footer take four rows.
+                let fits = lines.len() + 4 <= usize::from(frame.area().height);
+                let footer = if fits {
+                    "any key closes"
+                } else {
+                    "a taller terminal shows the rest · any key closes"
+                };
                 dialog(
                     frame,
                     " Keys ",
-                    self.help_lines(dialog_width(frame.area()).saturating_sub(2)),
-                    Line::from("any key closes".dim()),
+                    lines,
+                    Line::from(footer.dim()),
                     Style::new().cyan(),
                     &mut drawn,
                 );
@@ -1676,9 +1710,9 @@ impl ScriptedApp {
         drawn
     }
 
-    /// The help screen, `width` cells wide: the keys that work everywhere, then the active
-    /// package's, then those of its highlighted item, each
-    /// with its full `help` in at most two lines (cut with `…`).
+    /// The help screen, `width` cells wide: the active package's keys, then those of its
+    /// highlighted item, then the ones that work everywhere, each with its full `help` in at
+    /// most two lines (cut with `…`).
     pub fn help_lines(&self, width: u16) -> Vec<Line<'static>> {
         const KEY_W: usize = 13;
         let room = usize::from(width).saturating_sub(KEY_W + 2).max(8);
@@ -1698,33 +1732,59 @@ impl ScriptedApp {
                 )));
             }
         };
-        lines.push(Line::from("Everywhere".bold()));
         let keys = self
             .active_tab()
             .map(|t| t.view.key_help())
             .unwrap_or_default();
         let global = self.global_keys();
-        for (k, h) in &global {
-            if !self.taken(k) {
-                row(&mut lines, k, h);
-            }
-        }
         let title = self.active_tab().map(|t| t.view.info().title.clone());
-        for (scope, name) in [
-            (Scope::Global, None),
+        // What this tab adds comes first: a short terminal cuts the end off, and the keys
+        // that work everywhere are the ones already known.
+        let mut sections: Vec<HelpSection> = [
             (Scope::Package, title),
             (Scope::Item, Some("Highlighted item".to_owned())),
-        ] {
-            let mut of = keys.iter().filter(|k| k.scope == scope).peekable();
-            if let (Some(name), Some(_)) = (name, of.peek()) {
+        ]
+        .into_iter()
+        .map(|(scope, name)| {
+            let of = keys.iter().filter(|k| k.scope == scope);
+            (name, of.map(|k| (k.key.clone(), k.help.clone())).collect())
+        })
+        .collect();
+        let shell = global
+            .iter()
+            .filter(|(k, _)| !self.taken(k))
+            .map(|(k, h)| (k.clone(), (*h).to_owned()));
+        // `/` is in the shell's list already.
+        let built_in = keys
+            .iter()
+            .filter(|k| k.scope == Scope::Global && !global.iter().any(|(g, _)| *g == k.key))
+            .map(|k| (k.key.clone(), k.help.clone()));
+        sections.push((
+            Some("Everywhere".to_owned()),
+            shell.chain(built_in).collect(),
+        ));
+        for (name, of) in sections {
+            if of.is_empty() {
+                continue;
+            }
+            if !lines.is_empty() {
                 lines.push(Line::default());
+            }
+            if let Some(name) = name {
                 lines.push(Line::from(name.bold()));
             }
-            for k in of {
-                // `/` is in the shell's list already.
-                if scope != Scope::Global || !global.iter().any(|(g, _)| *g == k.key) {
-                    row(&mut lines, &k.key, &k.help);
+            // Keys doing the same thing share a line.
+            let mut shared: Vec<(String, String)> = Vec::new();
+            for (k, h) in of {
+                match shared.iter_mut().find(|(ks, s)| {
+                    !h.is_empty() && *s == h && ks.chars().count() + k.chars().count() < KEY_W - 1
+                }) {
+                    Some((ks, _)) => *ks = format!("{ks}, {k}"),
+                    None => shared.push((k, h)),
                 }
+            }
+            for (k, h) in &shared {
+                row(&mut lines, k, h);
             }
         }
         lines
@@ -1784,12 +1844,19 @@ impl ScriptedApp {
             // The tab and the space after it.
             x = x.saturating_add(w).saturating_add(1);
         };
-        for (i, t) in self.bar().iter().enumerate() {
-            let label = match &t.shortcut {
-                Some(s) if !s.contains(' ') => format!(" {} {} (^{s}) ", i + 1, t.title),
-                Some(s) => format!(" {} {} ({s}) ", i + 1, t.title),
-                None => format!(" {} {} ", i + 1, t.title),
-            };
+        let mut after: usize = 0;
+        if !self.focus.is_empty() {
+            after += Span::from(format!(" focus: {}", self.focus.join(", "))).width();
+        }
+        if !self.connected {
+            after += Span::from(" ● offline").width();
+        }
+        let bar = self.bar();
+        let active = self.active_slot();
+        let at = bar.iter().position(|t| Some(&t.id) == active.as_ref());
+        // The status after the tabs keeps its room, up to half the line.
+        let room = usize::from(area.width).saturating_sub(after.min(usize::from(area.width) / 2));
+        for (t, label) in bar.iter().zip(tab_labels(&bar, at, room)) {
             let s = Span::from(label);
             hit(&s, Click::Tab(t.id.clone()));
             spans.push(if Some(&t.id) == self.active_slot().as_ref() {
@@ -1818,9 +1885,10 @@ impl ScriptedApp {
             } else if self.catalogue.is_none() || !self.bar().is_empty() {
                 "loading…"
             } else {
-                "no tabs: no packages are installed (D shows problems)"
+                vett_view::NO_PACKAGES
             };
-            frame.render_widget(Paragraph::new(text.dim()).centered(), area);
+            let text = Paragraph::new(text.dim()).wrap(Wrap { trim: true });
+            frame.render_widget(text.centered(), area);
             return;
         };
         match tab.shown() {
@@ -1953,6 +2021,62 @@ impl ScriptedApp {
     }
 }
 
+/// A heading of the help screen and its `(key, help)` pairs.
+type HelpSection = (Option<String>, Vec<(String, String)>);
+
+/// The bar's labels in `room` cells, so that every tab stays on screen: in full, then
+/// without the shortcuts, then with the inactive titles cut ever shorter, down to their
+/// numbers. The `active` tab keeps its title.
+fn tab_labels(tabs: &[&TabInfo], active: Option<usize>, room: usize) -> Vec<String> {
+    let full = |shortcuts: bool| -> Vec<String> {
+        tabs.iter()
+            .enumerate()
+            .map(|(i, t)| match &t.shortcut {
+                Some(s) if shortcuts && !s.contains(' ') => {
+                    format!(" {} {} (^{s}) ", i + 1, t.title)
+                }
+                Some(s) if shortcuts => format!(" {} {} ({s}) ", i + 1, t.title),
+                _ => format!(" {} {} ", i + 1, t.title),
+            })
+            .collect()
+    };
+    let fits = |labels: &[String]| {
+        let cells: usize = labels
+            .iter()
+            .map(|l| Span::from(l.as_str()).width() + 1)
+            .sum();
+        cells.saturating_sub(1) <= room
+    };
+    for shortcuts in [true, false] {
+        let labels = full(shortcuts);
+        if fits(&labels) {
+            return labels;
+        }
+    }
+    let longest = tabs.iter().map(|t| t.title.chars().count()).max();
+    let cut = |keep: usize| -> Vec<String> {
+        tabs.iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let n = i + 1;
+                if Some(i) == active || t.title.chars().count() <= keep {
+                    format!(" {n} {} ", t.title)
+                } else if keep == 0 {
+                    format!(" {n} ")
+                } else {
+                    let head: String = t.title.chars().take(keep).collect();
+                    format!(" {n} {}… ", head.trim_end())
+                }
+            })
+            .collect()
+    };
+    (1..longest.unwrap_or(0))
+        .rev()
+        .map(cut)
+        .find(|l| fits(l))
+        .unwrap_or_else(|| cut(0))
+}
+
 /// Sets a form value; a refused value is shown under the form.
 fn set(tab: &mut Tab, form: &str, key: &str, v: Json) {
     match tab.view.form_set(form, key, v) {
@@ -1987,7 +2111,14 @@ pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
                 }
                 lines.push(Line::from(head));
                 if let Some(p) = e.get("preview").filter(|p| !p.is_null()) {
-                    for l in describe(p) {
+                    let mut p = p.clone();
+                    // The line above says which call it is.
+                    if p.get("would_call").and_then(Json::as_str) == Some(prim)
+                        && let Some(m) = p.as_object_mut()
+                    {
+                        m.remove("would_call");
+                    }
+                    for l in describe(&p) {
                         lines.push(Line::from(format!("    {l}")).dim());
                     }
                 }
@@ -1997,28 +2128,67 @@ pub fn preview_lines(preview: &Json) -> Vec<Line<'static>> {
             lines.push(Line::from("No recorded effects.".dim()));
         }
     }
-    if let Some(r) = preview.get("result").filter(|r| !r.is_null()) {
+    // A dry run's answer only repeats the effects above.
+    let result = preview
+        .get("result")
+        .filter(|r| r.get("dry_run") != Some(&Json::Bool(true)))
+        .map(describe)
+        .unwrap_or_default();
+    if !result.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from("Result:".bold()));
-        for l in describe(r) {
+        for l in result {
             lines.push(Line::from(format!("    {l}")));
         }
     }
     lines
 }
 
-/// A JSON value as `key: value` lines.
+/// A JSON value as `key: value` lines, nested ones indented; what says nothing (`null`,
+/// empty text, lists and objects) is left out.
 fn describe(v: &Json) -> Vec<String> {
+    let empty = |v: &Json| match v {
+        Json::Null => true,
+        Json::String(s) => s.is_empty(),
+        Json::Array(a) => a.is_empty(),
+        Json::Object(m) => m.is_empty(),
+        _ => false,
+    };
     match v {
+        v if empty(v) => Vec::new(),
         Json::Object(m) => m
             .iter()
-            .map(|(k, v)| match v {
-                Json::String(s) => format!("{k}: {s}"),
-                other => format!("{k}: {other}"),
+            .filter(|(_, v)| !empty(v))
+            .flat_map(|(k, v)| match v {
+                Json::String(s) => vec![format!("{k}: {s}")],
+                Json::Object(_) => std::iter::once(format!("{k}:"))
+                    .chain(describe(v).into_iter().map(|l| format!("  {l}")))
+                    .collect(),
+                other => vec![format!("{k}: {other}")],
             })
             .collect(),
         Json::String(s) => vec![s.clone()],
         other => vec![other.to_string()],
+    }
+}
+
+/// What the rows with `ids` are called: the one's name, or how many there are.
+fn subject(rows: &[&Row], ids: &[RowId]) -> String {
+    match ids {
+        [] => String::new(),
+        [id] => rows
+            .iter()
+            .find(|r| &r.id == id)
+            .and_then(|r| {
+                ["slug", "title", "name", "command", "path", "project"]
+                    .iter()
+                    .find_map(|k| match r.cells.get(*k) {
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_default(),
+        many => format!("{} rows", many.len()),
     }
 }
 
