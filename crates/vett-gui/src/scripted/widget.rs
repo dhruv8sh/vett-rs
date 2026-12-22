@@ -370,6 +370,14 @@ pub enum GuiWidget {
     Spacer {
         size: Option<f32>,
     },
+    /// Direct drawing, in points; see [`vett_view::CanvasOp`].
+    Canvas {
+        #[serde(deserialize_with = "vett_view::canvas_ops")]
+        ops: Vec<vett_view::CanvasOp>,
+        /// Keys that go to the view as input while the canvas shows.
+        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        keys: Vec<String>,
+    },
 }
 
 /// A required [`de_index`]: a whole number from 1.
@@ -427,6 +435,17 @@ impl GuiWidget {
         self.walk(&mut |w| {
             if let GuiWidget::Form { id, fields, .. } = w {
                 out.push((id.as_str(), fields.as_slice()));
+            }
+        });
+        out
+    }
+
+    /// The keys the drawn canvases take.
+    pub fn captured_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let GuiWidget::Canvas { keys, .. } = w {
+                out.extend(keys.iter().cloned());
             }
         });
         out

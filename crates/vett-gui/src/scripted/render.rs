@@ -21,17 +21,17 @@ use vett_view::Scope;
 /// The colour of a tone.
 pub fn tone_color(t: Tone) -> Color32 {
     match t {
-        Tone::Info => theme::BLUE,
-        Tone::Success => theme::GREEN,
-        Tone::Warning => theme::YELLOW,
-        Tone::Danger => theme::RED,
-        Tone::Muted => theme::TEXT3,
+        Tone::Info => theme::blue(),
+        Tone::Success => theme::green(),
+        Tone::Warning => theme::yellow(),
+        Tone::Danger => theme::red(),
+        Tone::Muted => theme::text3(),
     }
 }
 
 /// A protocol tone's colour; neutral (a package's `muted`) is the muted text colour.
 fn wire_color(t: vett_protocol::Tone) -> Color32 {
-    Tone::from_protocol(t).map_or(theme::TEXT3, tone_color)
+    Tone::from_protocol(t).map_or(theme::text3(), tone_color)
 }
 
 /// A widget tone as a component tone.
@@ -46,7 +46,7 @@ fn ctone(t: Option<Tone>) -> c::Tone {
 }
 
 fn opt_color(t: Option<Tone>) -> Color32 {
-    t.map_or(theme::TEXT, tone_color)
+    t.map_or(theme::text(), tone_color)
 }
 
 /// What the user typed into forms, ahead of the shell's copy.
@@ -211,7 +211,7 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             }
         }
         GuiWidget::Link { text, url } => {
-            ui.hyperlink_to(RichText::new(text).color(theme::LINK), url);
+            ui.hyperlink_to(RichText::new(text).color(theme::link()), url);
         }
         GuiWidget::Grid {
             children,
@@ -281,6 +281,7 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             cx,
         ),
         GuiWidget::Spacer { size } => ui.add_space(size.unwrap_or(SPACER)),
+        GuiWidget::Canvas { ops, .. } => super::canvas::draw(ui, ops, cx.out),
     }
 }
 
@@ -502,7 +503,7 @@ fn rich(text: &str, tone: Option<Tone>, bold: Option<bool>, dim: Option<bool>) -
         t = t.strong();
     }
     if dim.unwrap_or(false) {
-        t = t.color(tone.map_or(theme::TEXT3, |t| tone_color(t).gamma_multiply(0.7)));
+        t = t.color(tone.map_or(theme::text3(), |t| tone_color(t).gamma_multiply(0.7)));
     }
     t
 }
@@ -547,9 +548,9 @@ fn list(
             .ctx()
             .animate_bool_with_time(resp.id.with("h"), resp.hovered(), c::MOTION);
         let fill = if on {
-            theme::BG3
+            theme::bg3()
         } else {
-            theme::BG3.gamma_multiply(hover * 0.6)
+            theme::bg3().gamma_multiply(hover * 0.6)
         };
         ui.painter().rect_filled(rect, theme::R_WIDGET, fill);
         let mut child = ui.new_child(
@@ -909,7 +910,7 @@ fn measure(ui: &Ui, a: Action<'_>) -> f32 {
 }
 
 fn name_text(t: &str) -> RichText {
-    RichText::new(t).size(12.0).strong().color(theme::TEXT2)
+    RichText::new(t).size(12.0).strong().color(theme::text2())
 }
 
 /// `items` left to right, measured: those that do not fit move into a trailing [`MORE`]
@@ -1000,7 +1001,7 @@ fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool
             }
         }
         Action::Link(text, url) => {
-            ui.hyperlink_to(RichText::new(text).color(theme::LINK), url);
+            ui.hyperlink_to(RichText::new(text).color(theme::link()), url);
         }
         Action::Name(t) => {
             ui.add_space(4.0);
@@ -1010,7 +1011,7 @@ fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add(Kbd(&k.key, k.from_view()));
-                ui.label(RichText::new(k.short_name()).color(theme::TEXT3))
+                ui.label(RichText::new(k.short_name()).color(theme::text3()))
                     .on_hover_text(&k.help);
             });
         }
@@ -1074,7 +1075,7 @@ pub fn help_job(help: &str) -> egui::text::LayoutJob {
         help.to_owned(),
         egui::TextFormat {
             font_id: egui::FontId::proportional(13.0),
-            color: theme::TEXT2,
+            color: theme::text2(),
             ..Default::default()
         },
     );
@@ -1119,7 +1120,7 @@ impl TableLook {
             ui.painter().with_clip_rect(clip).vline(
                 x,
                 r.y_range(),
-                egui::Stroke::new(1.0, theme::BG3),
+                egui::Stroke::new(1.0, theme::bg3()),
             );
         }
     }
@@ -1202,7 +1203,7 @@ fn table(
                         RichText::new("tag")
                             .size(10.5)
                             .extra_letter_spacing(0.6)
-                            .color(theme::TEXT3),
+                            .color(theme::text3()),
                     );
                 });
             }
@@ -1213,7 +1214,7 @@ fn table(
                         RichText::new(title)
                             .size(10.5)
                             .extra_letter_spacing(0.6)
-                            .color(theme::TEXT3),
+                            .color(theme::text3()),
                     );
                 });
             }
@@ -1341,7 +1342,7 @@ fn table_cell(
     let resp = if c.badge {
         badge(ui, &c.text, c.tone)
     } else if let Some(url) = &c.url {
-        let l = ui.link(RichText::new(&c.text).color(theme::LINK));
+        let l = ui.link(RichText::new(&c.text).color(theme::link()));
         if l.clicked() {
             open = Some(url.clone());
         }
@@ -1363,7 +1364,7 @@ fn table_cell(
             }
         }
         if selected {
-            label = label.color(theme::ACCENT);
+            label = label.color(theme::accent());
         }
         ui.add(egui::Label::new(label).selectable(false))
     };
@@ -1386,7 +1387,7 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                     f.label.clone()
                 };
                 if f.kind != FieldKind::Check {
-                    ui.label(RichText::new(&label).size(12.5).color(theme::TEXT2));
+                    ui.label(RichText::new(&label).size(12.5).color(theme::text2()));
                     ui.add_space(2.0);
                 }
                 let k = (id.to_owned(), f.key.clone());

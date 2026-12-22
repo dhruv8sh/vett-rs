@@ -28,6 +28,8 @@ pub struct ScriptedApp {
     nav_collapsed: bool,
     /// When the active tab last changed (egui time), for the body's fade-in.
     switched_at: f64,
+    /// The view area last reported.
+    body_size: egui::Vec2,
 }
 
 const NAV_WIDE: f32 = 208.0;
@@ -52,6 +54,7 @@ impl ScriptedApp {
             show_diagnostics: false,
             nav_collapsed: false,
             switched_at: 0.0,
+            body_size: egui::Vec2::ZERO,
         }
     }
 
@@ -85,6 +88,10 @@ impl ScriptedApp {
                     }
                 }
                 ToUi::Effect(UiEffect::FocusQuery) => self.focus_query = true,
+                ToUi::Effect(UiEffect::ToggleDiagnostics) => {
+                    self.show_diagnostics = !self.show_diagnostics;
+                }
+                ToUi::Effect(UiEffect::Theme(t)) => theme::configure(ctx, &t),
             }
         }
     }
@@ -118,20 +125,20 @@ impl ScriptedApp {
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 8.0, theme::ACCENT);
+            ui.painter().rect_filled(r, 8.0, theme::accent());
             ui.painter().text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
                 "v",
                 egui::FontId::new(17.0, theme::bold()),
-                theme::BG0,
+                theme::bg0(),
             );
             if wide > 0.4 {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("vett")
                         .font(egui::FontId::new(18.0, theme::bold()))
-                        .color(theme::TEXT.gamma_multiply(wide)),
+                        .color(theme::text().gamma_multiply(wide)),
                 );
             }
         });
@@ -150,7 +157,7 @@ impl ScriptedApp {
                 0.18,
             );
             let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(width, NAV_ROW));
-            ui.painter().rect_filled(pill, 10.0, theme::BG3);
+            ui.painter().rect_filled(pill, 10.0, theme::bg3());
         }
         for (i, (id, title)) in tabs.iter().enumerate() {
             let rect = egui::Rect::from_min_size(
@@ -169,12 +176,12 @@ impl ScriptedApp {
             let hover = ctx.animate_bool_with_time(resp.id, resp.hovered() && !on, 0.12);
             if hover > 0.0 {
                 ui.painter()
-                    .rect_filled(rect, 10.0, theme::BG2.gamma_multiply(hover));
+                    .rect_filled(rect, 10.0, theme::bg2().gamma_multiply(hover));
             }
             let color = if on {
-                theme::TEXT
+                theme::text()
             } else {
-                c::mix(theme::TEXT3, theme::TEXT2, hover)
+                c::mix(theme::text3(), theme::text2(), hover)
             };
             let icon_x = rect.left() + 13.0 + (1.0 - wide) * ((width - 18.0) / 2.0 - 13.0 + 2.0);
             let icon = egui::Rect::from_center_size(
@@ -231,14 +238,14 @@ impl ScriptedApp {
                 let rect = rect.shrink2(egui::vec2(8.0, 0.0));
                 let hover = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                 let fill = if on {
-                    theme::BG3
+                    theme::bg3()
                 } else {
-                    theme::BG2.gamma_multiply(hover)
+                    theme::bg2().gamma_multiply(hover)
                 };
                 ui.painter().rect_filled(rect, 9.0, fill);
                 let color = c::mix(
-                    theme::TEXT3,
-                    theme::TEXT,
+                    theme::text3(),
+                    theme::text(),
                     hover.max(f32::from(u8::from(on))),
                 );
                 let icon_x =
@@ -250,7 +257,7 @@ impl ScriptedApp {
                 icons::paint(ui.painter(), ir, icon, color);
                 if which == 1 && n > 0 {
                     let c = ir.right_top() + egui::vec2(1.0, 1.0);
-                    ui.painter().circle_filled(c, 4.0, theme::YELLOW);
+                    ui.painter().circle_filled(c, 4.0, theme::yellow());
                 }
                 if wide > 0.05 {
                     let t = if which == 1 && n > 0 {
@@ -292,12 +299,12 @@ impl ScriptedApp {
             ui.set_min_height(32.0);
             if let Some((icon, t)) = &title {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                icons::paint(ui.painter(), r, *icon, theme::TEXT2);
+                icons::paint(ui.painter(), r, *icon, theme::text2());
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(t)
                         .font(egui::FontId::new(19.0, theme::bold()))
-                        .color(theme::TEXT),
+                        .color(theme::text()),
                 );
                 ui.add_space(16.0);
             }
@@ -327,9 +334,9 @@ impl ScriptedApp {
     /// A pill: a dot (it pulses while connecting) and the state.
     fn status(&self, ui: &mut Ui) {
         let (color, text, pulse) = match &self.frame.status {
-            Status::Connected => (theme::GREEN, "Connected".to_owned(), false),
+            Status::Connected => (theme::green(), "Connected".to_owned(), false),
             Status::Connecting { attempt, error } => (
-                theme::YELLOW,
+                theme::yellow(),
                 match error {
                     Some(_) => format!("Reconnecting ({attempt})"),
                     None => "Connecting".into(),
@@ -339,13 +346,13 @@ impl ScriptedApp {
         };
         let galley = ui
             .painter()
-            .layout_no_wrap(text, theme::ui_font(12.5), theme::TEXT2);
+            .layout_no_wrap(text, theme::ui_font(12.5), theme::text2());
         let size = egui::vec2(galley.size().x + 34.0, 30.0);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
         if let Status::Connecting { error: Some(e), .. } = &self.frame.status {
             resp.on_hover_text(e);
         }
-        ui.painter().rect_filled(rect, 15.0, theme::BG2);
+        ui.painter().rect_filled(rect, 15.0, theme::bg2());
         let c = egui::pos2(rect.left() + 15.0, rect.center().y);
         if pulse {
             let t = ui.input(|i| i.time);
@@ -362,7 +369,7 @@ impl ScriptedApp {
         ui.painter().galley(
             egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
             galley,
-            theme::TEXT2,
+            theme::text2(),
         );
     }
 
@@ -402,11 +409,11 @@ impl ScriptedApp {
         let glow = ui
             .ctx()
             .animate_bool_with_time(egui::Id::unique("query-glow"), focused, 0.15);
-        ui.painter().rect_filled(rect, 10.0, theme::BG2);
+        ui.painter().rect_filled(rect, 10.0, theme::bg2());
         ui.painter().rect_stroke(
             rect,
             10.0,
-            egui::Stroke::new(1.0, c::mix(theme::LINE, theme::TEXT3, glow)),
+            egui::Stroke::new(1.0, c::mix(theme::line(), theme::text3(), glow)),
             egui::StrokeKind::Inside,
         );
         let icon = egui::Rect::from_center_size(
@@ -417,7 +424,7 @@ impl ScriptedApp {
             ui.painter(),
             icon,
             Icon::Search,
-            c::mix(theme::TEXT3, theme::TEXT, glow),
+            c::mix(theme::text3(), theme::text(), glow),
         );
         let inner = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 34.0, rect.top()),
@@ -440,7 +447,7 @@ impl ScriptedApp {
             ui.painter().rect_stroke(
                 k,
                 5.0,
-                egui::Stroke::new(1.0, theme::LINE_HI),
+                egui::Stroke::new(1.0, theme::line_hi()),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -448,7 +455,7 @@ impl ScriptedApp {
                 egui::Align2::CENTER_CENTER,
                 "/",
                 theme::ui_font(12.0),
-                theme::TEXT3,
+                theme::text3(),
             );
         }
         if self.focus_query {
@@ -487,15 +494,15 @@ impl ScriptedApp {
                             .clamp(0.0, 1.0);
                         let alpha = enter.min(leave);
                         let (c, mark) = match t.level {
-                            Level::Info => (theme::BLUE, "i"),
-                            Level::Success => (theme::GREEN, "✓"),
-                            Level::Error => (theme::RED, "!"),
+                            Level::Info => (theme::blue(), "i"),
+                            Level::Success => (theme::green(), "✓"),
+                            Level::Error => (theme::red(), "!"),
                         };
                         ui.scope(|ui| {
                             ui.set_opacity(alpha);
                             let r = egui::Frame::new()
-                                .fill(theme::BG3)
-                                .stroke(egui::Stroke::new(1.0, theme::LINE_HI))
+                                .fill(theme::bg3())
+                                .stroke(egui::Stroke::new(1.0, theme::line_hi()))
                                 .corner_radius(12)
                                 .shadow(egui::Shadow {
                                     offset: [0, 6],
@@ -520,7 +527,7 @@ impl ScriptedApp {
                                     let g = ui.painter().layout(
                                         t.text.clone(),
                                         theme::ui_font(13.5),
-                                        theme::TEXT,
+                                        theme::text(),
                                         TOAST_WIDTH,
                                     );
                                     let size = egui::vec2(30.0 + g.size().x, g.size().y.max(20.0));
@@ -543,7 +550,7 @@ impl ScriptedApp {
                                     ui.painter().galley(
                                         egui::pos2(rect.left() + 30.0, y),
                                         g,
-                                        theme::TEXT,
+                                        theme::text(),
                                     );
                                 });
                             if r.response.interact(egui::Sense::click()).clicked() {
@@ -565,7 +572,7 @@ impl ScriptedApp {
             .default_size(180.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG0)
+                    .fill(theme::bg0())
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ui, |ui| {
@@ -595,7 +602,7 @@ impl ScriptedApp {
                             );
                         }
                         for d in &self.frame.diagnostics {
-                            ui.label(RichText::new(d).monospace().small().color(theme::TEXT2));
+                            ui.label(RichText::new(d).monospace().small().color(theme::text2()));
                             ui.add_space(2.0);
                         }
                     });
@@ -615,19 +622,19 @@ impl ScriptedApp {
                         ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
                     ui.painter()
                         .circle_filled(r.center(), 18.0, c::Tone::Warning.soft());
-                    icons::paint(ui.painter(), r.shrink(10.0), Icon::Play, theme::YELLOW);
+                    icons::paint(ui.painter(), r.shrink(10.0), Icon::Play, theme::yellow());
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(format!("Run `{}`?", c.action))
                                 .font(egui::FontId::new(16.0, theme::bold())),
                         );
-                        ui.label(RichText::new(format!("on {}", c.tab)).color(theme::TEXT3));
+                        ui.label(RichText::new(format!("on {}", c.tab)).color(theme::text3()));
                     });
                 });
                 ui.add_space(14.0);
                 if c.effects.is_empty() {
-                    ui.label(RichText::new("No recorded effects.").color(theme::TEXT2));
+                    ui.label(RichText::new("No recorded effects.").color(theme::text2()));
                 } else {
                     c::section_title(ui, "Effects", None);
                     ui.add_space(4.0);
@@ -635,17 +642,17 @@ impl ScriptedApp {
                         ui.horizontal(|ui| {
                             let (r, _) = ui
                                 .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                            icons::paint(ui.painter(), r, Icon::Check, theme::TEXT3);
-                            ui.label(RichText::new(e).color(theme::TEXT2));
+                            icons::paint(ui.painter(), r, Icon::Check, theme::text3());
+                            ui.label(RichText::new(e).color(theme::text2()));
                         });
                     }
                 }
                 ui.add_space(8.0);
-                egui::CollapsingHeader::new(RichText::new("Preview").color(theme::TEXT2)).show(
+                egui::CollapsingHeader::new(RichText::new("Preview").color(theme::text2())).show(
                     ui,
                     |ui| {
                         egui::Frame::new()
-                            .fill(theme::BG1)
+                            .fill(theme::bg1())
                             .corner_radius(theme::R_WIDGET)
                             .inner_margin(10.0)
                             .show(ui, |ui| {
@@ -700,13 +707,13 @@ impl eframe::App for ScriptedApp {
             .resizable(false)
             .show_separator_line(false)
             .exact_size(NAV_WIDE + (NAV_NARROW - NAV_WIDE) * narrow)
-            .frame(egui::Frame::new().fill(theme::BG0))
+            .frame(egui::Frame::new().fill(theme::bg0()))
             .show(ui, |ui| self.nav(ui));
         egui::Panel::top("scripted-header")
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG1)
+                    .fill(theme::bg1())
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.header(ui));
@@ -723,7 +730,7 @@ impl eframe::App for ScriptedApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG1)
+                    .fill(theme::bg1())
                     .inner_margin(egui::Margin {
                         left: 16,
                         right: 16,
@@ -734,6 +741,14 @@ impl eframe::App for ScriptedApp {
             .show(ui, |ui| {
                 ui.set_opacity(fade);
                 ui.add_space((1.0 - fade) * 10.0);
+                let size = ui.available_size().round();
+                if fade >= 1.0 && size != self.body_size {
+                    self.body_size = size;
+                    self.send(Command::Resize {
+                        width: size.x,
+                        height: size.y,
+                    });
+                }
                 match &self.frame.body {
                     Body::Loading => {
                         let c = ui.max_rect().center();
@@ -741,7 +756,7 @@ impl eframe::App for ScriptedApp {
                             ui.painter(),
                             c - egui::vec2(0.0, 14.0),
                             14.0,
-                            theme::TEXT2,
+                            theme::text2(),
                             now,
                         );
                         ui.painter().text(
@@ -749,7 +764,7 @@ impl eframe::App for ScriptedApp {
                             egui::Align2::CENTER_TOP,
                             "Loading",
                             theme::ui_font(13.0),
-                            theme::TEXT3,
+                            theme::text3(),
                         );
                         ctx.request_repaint();
                     }
@@ -757,12 +772,12 @@ impl eframe::App for ScriptedApp {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new("no tabs: no packages are installed")
-                                    .color(theme::TEXT3),
+                                    .color(theme::text3()),
                             );
                         });
                     }
                     Body::Error(e) => {
-                        ui.label(RichText::new(e).monospace().color(theme::RED));
+                        ui.label(RichText::new(e).monospace().color(theme::red()));
                     }
                     Body::Tree(t) => {
                         let t = t.clone();

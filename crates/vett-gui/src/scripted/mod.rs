@@ -8,6 +8,7 @@
 //! The only GUI: `vett-gui` (and `vett gui`) starts it.
 
 pub mod app;
+pub mod canvas;
 pub mod format;
 pub mod keys;
 pub mod launch;
@@ -21,6 +22,7 @@ mod tests;
 
 use eframe::egui;
 use vett_paths::Paths;
+use vett_protocol::Surface;
 
 /// Runs the scripted shell's window.
 pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {
@@ -38,12 +40,14 @@ pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {
         options,
         Box::new(move |cc| {
             crate::theme::apply(&cc.egui_ctx);
-            let factory = session::host_factory();
+            let (remote, events) = vett_view::Remote::new(client.clone(), Surface::Gui);
+            let factory = session::host_factory(remote.clone());
             let bridge = session::spawn(
                 cc.egui_ctx.clone(),
                 paths.models_socket(),
                 factory,
                 Some(client),
+                Some((remote, events)),
             );
             Ok(Box::new(app::ScriptedApp::new(bridge)))
         }),

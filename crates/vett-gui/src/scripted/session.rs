@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vett_client::Client;
 use vett_client::models::{ModelSender, connect};
 use vett_protocol::{ClientInfo, ClientMsg, Surface};
-use vett_view::ViewHost;
+use vett_view::{Remote, UiConfig, ViewEvent, ViewHost};
 
 use super::shell::{Command, Frame, HostFactory, Shell, UiEffect};
 
@@ -39,10 +39,29 @@ pub struct Bridge {
 }
 
 /// The host factory for a real session, called again whenever the daemon reloads its
-/// packages. A package host supplies its views here
-/// ([`ViewHost::with_source`]); without one every tab is the default table.
-pub fn host_factory() -> HostFactory {
-    Arc::new(|| Box::pin(async { ViewHost::new(Surface::Gui) }))
+/// packages: views drawn by the installed packages, over the daemon.
+pub fn host_factory(remote: Remote) -> HostFactory {
+    Arc::new(move || {
+        let remote = remote.clone();
+        Box::pin(async move { ViewHost::with_source(Surface::Gui, remote.source().await) })
+    })
+}
+
+/// The package views' connection and what it reports.
+pub type Packages = (Remote, UnboundedReceiver<ViewEvent>);
+
+/// Reads the person's key bindings and theme and applies them.
+async fn apply_ui(shell: &mut Shell, client: Option<&Client>) {
+    let Some(client) = client else {
+        return;
+    };
+    shell.set_ui(match client.ui().await {
+        Ok(dto) => UiConfig::from_dto(&dto),
+        Err(e) => UiConfig {
+            problems: vec![e.body().message],
+            ..UiConfig::default()
+        },
+    });
 }
 
 /// Starts the session thread.
@@ -51,6 +70,7 @@ pub fn spawn(
     socket: PathBuf,
     factory: HostFactory,
     client: Option<Client>,
+    packages: Option<Packages>,
 ) -> Bridge {
     let (commands, rx) = unbounded_channel();
     let (tx, updates) = std::sync::mpsc::channel();
@@ -75,7 +95,14 @@ pub fn spawn(
                     return;
                 }
             };
-            rt.block_on(run(Out { tx, waker }, rx, socket, factory, client));
+            rt.block_on(run(
+                Out { tx, waker },
+                rx,
+                socket,
+                factory,
+                client,
+                packages,
+            ));
         })
         .ok();
     Bridge { commands, updates }
@@ -138,9 +165,19 @@ async fn run<W: Waker>(
     socket: PathBuf,
     factory: HostFactory,
     client: Option<Client>,
+    packages: Option<Packages>,
 ) {
     let launcher = Arc::new(super::launch::SystemLauncher::new(client.clone()));
     let mut shell = Shell::new(factory, launcher);
+    // Without package views the channel is closed from the start and never selected.
+    let (remote, mut events) = match packages {
+        Some((remote, events)) => (Some(remote), events),
+        None => (None, unbounded_channel().1),
+    };
+    if let Some(r) = &remote {
+        shell.set_remote(r.clone());
+    }
+    let mut follower: Option<tokio::task::JoinHandle<()>> = None;
     let mut backoff = BACKOFF_MIN;
     let mut attempt = 0u32;
     let info = ClientInfo {
@@ -155,6 +192,12 @@ async fn run<W: Waker>(
                 attempt = 0;
                 if let Some(p) = projects(client.as_ref()).await {
                     shell.set_projects(p);
+                }
+                apply_ui(&mut shell, client.as_ref()).await;
+                if let Some(r) = &remote
+                    && let Some(old) = follower.replace(tokio::spawn(r.clone().follow()))
+                {
+                    old.abort();
                 }
                 shell
                     .connected(session.catalogue, session.diagnostics)
@@ -175,6 +218,12 @@ async fn run<W: Waker>(
                             None => break,
                             Some(m) => shell.server(m).await,
                         },
+                        Some(event) = events.recv() => {
+                            if matches!(event, ViewEvent::Changed) {
+                                apply_ui(&mut shell, client.as_ref()).await;
+                            }
+                            shell.view_event(event).await;
+                        }
                     }
                     // Coalesce whatever else is waiting into one frame.
                     while let Ok(c) = rx.try_recv() {

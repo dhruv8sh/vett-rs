@@ -36,23 +36,23 @@ pub enum Tone {
 impl Tone {
     pub fn fg(self) -> Color32 {
         match self {
-            Tone::Neutral => theme::TEXT2,
-            Tone::Info => theme::BLUE,
-            Tone::Success => theme::GREEN,
-            Tone::Warning => theme::YELLOW,
-            Tone::Danger => theme::RED,
+            Tone::Neutral => theme::text2(),
+            Tone::Info => theme::blue(),
+            Tone::Success => theme::green(),
+            Tone::Warning => theme::yellow(),
+            Tone::Danger => theme::red(),
         }
     }
     /// A tinted fill behind `fg` text.
     pub fn soft(self) -> Color32 {
         match self {
-            Tone::Neutral => theme::BG3,
+            Tone::Neutral => theme::bg3(),
             t => t.fg().gamma_multiply(0.16),
         }
     }
     pub fn border(self) -> Color32 {
         match self {
-            Tone::Neutral => theme::LINE_HI,
+            Tone::Neutral => theme::line_hi(),
             t => t.fg().gamma_multiply(0.45),
         }
     }
@@ -207,32 +207,32 @@ impl Widget for Button<'_> {
         };
         let (fill, stroke, fg) = match self.variant {
             Variant::Primary => (
-                mix(theme::ACCENT, Color32::WHITE, hover * 0.6),
+                mix(theme::accent(), Color32::WHITE, hover * 0.6),
                 Color32::TRANSPARENT,
-                theme::BG0,
+                theme::bg0(),
             ),
             Variant::Secondary => (
                 mix(
-                    theme::BG2,
-                    theme::BG3,
+                    theme::bg2(),
+                    theme::bg3(),
                     hover.max(f32::from(u8::from(self.selected))),
                 ),
-                mix(theme::LINE_HI, theme::TEXT3, hover),
-                theme::TEXT,
+                mix(theme::line_hi(), theme::text3(), hover),
+                theme::text(),
             ),
             Variant::Ghost => (
-                theme::BG3.gamma_multiply(hover.max(if self.selected { 1.0 } else { 0.0 })),
+                theme::bg3().gamma_multiply(hover.max(if self.selected { 1.0 } else { 0.0 })),
                 Color32::TRANSPARENT,
                 mix(
-                    theme::TEXT2,
-                    theme::TEXT,
+                    theme::text2(),
+                    theme::text(),
                     hover.max(f32::from(u8::from(self.selected))),
                 ),
             ),
             Variant::Danger => (
-                mix(Tone::Danger.soft(), theme::RED.gamma_multiply(0.3), hover),
+                mix(Tone::Danger.soft(), theme::red().gamma_multiply(0.3), hover),
                 Tone::Danger.border(),
-                theme::RED,
+                theme::red(),
             ),
         };
         let rect = rect.shrink(press * 0.5);
@@ -250,7 +250,7 @@ impl Widget for Button<'_> {
             p.rect_stroke(
                 rect.expand(2.0),
                 theme::R_WIDGET + 2,
-                Stroke::new(1.5, theme::TEXT3),
+                Stroke::new(1.5, theme::text3()),
                 StrokeKind::Outside,
             );
         }
@@ -304,12 +304,12 @@ impl Widget for IconButton<'_> {
         let hover = hover_t(ui, &resp);
         let on = if self.selected { 1.0 } else { hover };
         ui.painter()
-            .rect_filled(rect, theme::R_WIDGET, theme::BG3.gamma_multiply(on));
+            .rect_filled(rect, theme::R_WIDGET, theme::bg3().gamma_multiply(on));
         icons::paint(
             ui.painter(),
             rect.shrink(8.0),
             self.icon,
-            mix(theme::TEXT3, theme::TEXT, on),
+            mix(theme::text3(), theme::text(), on),
         );
         resp.on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(self.tip)
@@ -414,18 +414,22 @@ pub struct Kbd<'a>(pub &'a str, pub bool);
 
 impl Widget for Kbd<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let color = if self.1 { theme::TEXT } else { theme::TEXT2 };
+        let color = if self.1 {
+            theme::text()
+        } else {
+            theme::text2()
+        };
         let g =
             ui.painter()
                 .layout_no_wrap(self.0.to_owned(), egui::FontId::monospace(11.5), color);
         let size = vec2((g.size().x + 10.0).max(20.0), 20.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 5.0, theme::BG3);
+        p.rect_filled(rect, 5.0, theme::bg3());
         p.rect_stroke(
             rect,
             5.0,
-            Stroke::new(1.0, theme::LINE_HI),
+            Stroke::new(1.0, theme::line_hi()),
             StrokeKind::Inside,
         );
         p.line_segment(
@@ -433,7 +437,7 @@ impl Widget for Kbd<'_> {
                 rect.left_bottom() + vec2(3.0, -0.5),
                 rect.right_bottom() + vec2(-3.0, -0.5),
             ],
-            Stroke::new(1.0, theme::BG0),
+            Stroke::new(1.0, theme::bg0()),
         );
         p.galley(rect.center() - g.size() / 2.0, g, color);
         resp
@@ -445,8 +449,8 @@ impl Widget for Kbd<'_> {
 /// The frame of a card or panel: raised fill, hairline, soft shadow.
 pub fn surface(tone: Option<Tone>) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::BG2)
-        .stroke(Stroke::new(1.0, tone.map_or(theme::LINE, Tone::border)))
+        .fill(theme::bg2())
+        .stroke(Stroke::new(1.0, tone.map_or(theme::line(), Tone::border)))
         .corner_radius(CornerRadius::same(theme::R_CARD))
         .shadow(egui::Shadow {
             offset: [0, 2],
@@ -476,7 +480,7 @@ pub fn dialog_title(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .font(egui::FontId::new(16.0, theme::bold()))
-            .color(theme::TEXT),
+            .color(theme::text()),
     );
 }
 
@@ -513,7 +517,7 @@ pub fn section_title(ui: &mut Ui, text: &str, tone: Option<Tone>) {
         ui.label(
             RichText::new(text)
                 .font(egui::FontId::new(13.5, theme::bold()))
-                .color(theme::TEXT),
+                .color(theme::text()),
         );
     });
 }
@@ -523,10 +527,10 @@ pub fn heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     ui.label(
         RichText::new(title)
             .font(egui::FontId::new(20.0, theme::bold()))
-            .color(theme::TEXT),
+            .color(theme::text()),
     );
     if let Some(s) = subtitle {
-        ui.label(RichText::new(s).color(theme::TEXT3));
+        ui.label(RichText::new(s).color(theme::text3()));
     }
 }
 
@@ -546,7 +550,7 @@ pub fn stat(
         ui.label(
             RichText::new(title)
                 .size(10.5)
-                .color(theme::TEXT3)
+                .color(theme::text3())
                 .extra_letter_spacing(0.6),
         );
         if let Some(v) = value {
@@ -554,11 +558,11 @@ pub fn stat(
             ui.label(
                 RichText::new(v)
                     .font(egui::FontId::new(26.0, theme::bold()))
-                    .color(tone.map_or(theme::TEXT, Tone::fg)),
+                    .color(tone.map_or(theme::text(), Tone::fg)),
             );
         }
         if let Some(c) = caption {
-            ui.label(RichText::new(c).size(12.0).color(theme::TEXT2));
+            ui.label(RichText::new(c).size(12.0).color(theme::text2()));
         }
         extra(ui);
         let natural = ui.min_rect().height();
@@ -578,22 +582,22 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, text: Option<&str>, loa
     ui.vertical_centered(|ui| {
         ui.add_space(space::XL);
         let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 24.0, theme::BG2);
+        ui.painter().circle_filled(r.center(), 24.0, theme::bg2());
         if loading {
             let t = ui.input(|i| i.time);
-            icons::spinner(ui.painter(), r.center(), 11.0, theme::TEXT2, t);
+            icons::spinner(ui.painter(), r.center(), 11.0, theme::text2(), t);
             ui.ctx().request_repaint();
         } else {
-            icons::paint(ui.painter(), r.shrink(14.0), icon, theme::TEXT3);
+            icons::paint(ui.painter(), r.shrink(14.0), icon, theme::text3());
         }
         ui.add_space(space::MD);
         ui.label(
             RichText::new(title)
                 .font(egui::FontId::new(14.0, theme::bold()))
-                .color(theme::TEXT2),
+                .color(theme::text2()),
         );
         if let Some(t) = text {
-            ui.label(RichText::new(t).size(12.5).color(theme::TEXT3));
+            ui.label(RichText::new(t).size(12.5).color(theme::text3()));
         }
         ui.add_space(space::XL);
     });
@@ -637,7 +641,7 @@ impl Widget for Checkbox<'_> {
         const SIDE: f32 = 18.0;
         let g = (!self.label.is_empty()).then(|| {
             ui.painter()
-                .layout_no_wrap(self.label.to_owned(), theme::ui_font(13.0), theme::TEXT)
+                .layout_no_wrap(self.label.to_owned(), theme::ui_font(13.0), theme::text())
         });
         let tw = g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
         let (rect, mut resp) =
@@ -658,21 +662,25 @@ impl Widget for Checkbox<'_> {
         p.rect_filled(
             b,
             5.0,
-            mix(mix(theme::BG2, theme::BG3, hover), theme::ACCENT, t),
+            mix(mix(theme::bg2(), theme::bg3(), hover), theme::accent(), t),
         );
         p.rect_stroke(
             b,
             5.0,
             Stroke::new(
                 1.5,
-                mix(mix(theme::LINE_HI, theme::TEXT3, hover), theme::ACCENT, t),
+                mix(
+                    mix(theme::line_hi(), theme::text3(), hover),
+                    theme::accent(),
+                    t,
+                ),
             ),
             StrokeKind::Inside,
         );
         if t > 0.0 {
             let a = b.left_top();
             let pts = [a + vec2(4.5, 9.5), a + vec2(7.8, 12.6), a + vec2(13.8, 5.5)];
-            let st = Stroke::new(2.0, theme::BG0.gamma_multiply(t));
+            let st = Stroke::new(2.0, theme::bg0().gamma_multiply(t));
             p.line_segment([pts[0], pts[1]], st);
             p.line_segment([pts[1], pts[2]], st);
         }
@@ -680,7 +688,7 @@ impl Widget for Checkbox<'_> {
             p.galley(
                 pos2(b.right() + 8.0, rect.center().y - g.size().y / 2.0),
                 g,
-                theme::TEXT,
+                theme::text(),
             );
         }
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -690,7 +698,7 @@ impl Widget for Checkbox<'_> {
 /// A dropdown as tall and as outlined as [`text_field`]; finish with `show_ui`.
 pub fn select(id: impl egui::AsIdSalt, current: &str, width: f32) -> egui::ComboBox<'static> {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(RichText::new(current).color(theme::TEXT))
+        .selected_text(RichText::new(current).color(theme::text()))
         .width(width)
         .height(260.0)
         .icon(|ui, rect, visuals, _open| {
@@ -719,11 +727,12 @@ pub fn text_field(
         .ctx()
         .animate_bool_with_time(id.with("glow"), focused, MOTION);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
-    ui.painter().rect_filled(rect, theme::R_WIDGET, theme::BG1);
+    ui.painter()
+        .rect_filled(rect, theme::R_WIDGET, theme::bg1());
     ui.painter().rect_stroke(
         rect,
         theme::R_WIDGET,
-        Stroke::new(1.0, mix(theme::LINE_HI, theme::TEXT2, glow)),
+        Stroke::new(1.0, mix(theme::line_hi(), theme::text2(), glow)),
         StrokeKind::Inside,
     );
     ui.put(
@@ -742,12 +751,12 @@ pub fn progress(ui: &mut Ui, value: f32, label: Option<&str>, tone: Tone) {
     let w = ui.available_width();
     if let Some(l) = label {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(l).size(12.0).color(theme::TEXT2));
+            ui.label(RichText::new(l).size(12.0).color(theme::text2()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.0}%", value * 100.0))
                         .size(12.0)
-                        .color(theme::TEXT3),
+                        .color(theme::text3()),
                 );
             });
         });
@@ -756,10 +765,10 @@ pub fn progress(ui: &mut Ui, value: f32, label: Option<&str>, tone: Tone) {
     let v = ui
         .ctx()
         .animate_value_with_time(resp.id.with("p"), value.clamp(0.0, 1.0), 0.3);
-    ui.painter().rect_filled(rect, 3.0, theme::BG3);
+    ui.painter().rect_filled(rect, 3.0, theme::bg3());
     let fill = Rect::from_min_size(rect.min, vec2(rect.width() * v, rect.height()));
     let color = if tone == Tone::Neutral {
-        theme::ACCENT
+        theme::accent()
     } else {
         tone.fg()
     };
@@ -790,11 +799,11 @@ pub fn segmented(
                         egui::FontFamily::Proportional
                     },
                 ),
-                theme::TEXT,
+                theme::text(),
             );
             let bw = badge.as_ref().map_or(0.0, |b| {
                 ui.painter()
-                    .layout_no_wrap(b.clone(), theme::ui_font(11.0), theme::TEXT)
+                    .layout_no_wrap(b.clone(), theme::ui_font(11.0), theme::text())
                     .size()
                     .x
                     + 16.0
@@ -803,14 +812,14 @@ pub fn segmented(
                 ui.allocate_exact_size(vec2(g.size().x + 20.0 + bw, 34.0), Sense::click());
             let hover = hover_t(ui, &resp);
             let color = if on {
-                tone.map_or(theme::TEXT, Tone::fg)
+                tone.map_or(theme::text(), Tone::fg)
             } else {
-                mix(theme::TEXT3, theme::TEXT, hover)
+                mix(theme::text3(), theme::text(), hover)
             };
             ui.painter().rect_filled(
                 rect.shrink2(vec2(0.0, 3.0)),
                 8.0,
-                theme::BG2.gamma_multiply(hover * f32::from(u8::from(!on))),
+                theme::bg2().gamma_multiply(hover * f32::from(u8::from(!on))),
             );
             ui.painter().galley_with_override_text_color(
                 pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0),
@@ -818,9 +827,9 @@ pub fn segmented(
                 color,
             );
             if let Some(b) = badge {
-                let bg = ui
-                    .painter()
-                    .layout_no_wrap(b.clone(), theme::ui_font(11.0), theme::TEXT2);
+                let bg =
+                    ui.painter()
+                        .layout_no_wrap(b.clone(), theme::ui_font(11.0), theme::text2());
                 let br = Rect::from_min_size(
                     pos2(rect.left() + 16.0 + g.size().x, rect.center().y - 9.0),
                     vec2(bg.size().x + 10.0, 18.0),
@@ -830,7 +839,7 @@ pub fn segmented(
                 ui.painter().galley(
                     br.center() - bg.size() / 2.0,
                     bg,
-                    tone.map_or(theme::TEXT2, Tone::fg),
+                    tone.map_or(theme::text2(), Tone::fg),
                 );
             }
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -843,7 +852,7 @@ pub fn segmented(
     ui.painter().hline(
         full.x_range().union(ui.max_rect().x_range()),
         full.bottom(),
-        Stroke::new(1.0, theme::LINE),
+        Stroke::new(1.0, theme::line()),
     );
     if let Some(r) = selected.and_then(|i| rects.get(i)) {
         let ctx = ui.ctx();
@@ -852,7 +861,7 @@ pub fn segmented(
         ui.painter().rect_filled(
             Rect::from_min_max(pos2(x0, full.bottom() - 2.0), pos2(x1, full.bottom())),
             1.0,
-            theme::ACCENT,
+            theme::accent(),
         );
     }
     clicked
@@ -872,8 +881,8 @@ pub fn key_values(
         .spacing([space::XL, space::XS])
         .show(ui, |ui| {
             for (k, v, t) in pairs {
-                ui.label(RichText::new(k).size(12.5).color(theme::TEXT3));
-                let color = t.map_or(theme::TEXT, Tone::fg);
+                ui.label(RichText::new(k).size(12.5).color(theme::text3()));
+                let color = t.map_or(theme::text(), Tone::fg);
                 if let Ok(at) = v.parse::<jiff::Timestamp>() {
                     ui.label(RichText::new(vett_view::format_age(at, now)).color(color))
                         .on_hover_text(v);
@@ -881,7 +890,7 @@ pub fn key_values(
                     let shown = v
                         .trim_start_matches("https://")
                         .trim_start_matches("http://");
-                    ui.hyperlink_to(RichText::new(shown).color(theme::LINK), &v);
+                    ui.hyperlink_to(RichText::new(shown).color(theme::link()), &v);
                 } else {
                     ui.add(egui::Label::new(RichText::new(v).color(color)).wrap());
                 }
@@ -894,9 +903,9 @@ pub fn key_values(
 pub fn field<R>(ui: &mut Ui, label: &str, required: bool, control: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.label(RichText::new(label).size(12.5).color(theme::TEXT2));
+        ui.label(RichText::new(label).size(12.5).color(theme::text2()));
         if required {
-            ui.label(RichText::new("*").size(12.5).color(theme::RED));
+            ui.label(RichText::new("*").size(12.5).color(theme::red()));
         }
     });
     ui.add_space(2.0);

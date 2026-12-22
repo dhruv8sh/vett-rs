@@ -15,7 +15,9 @@ use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, RequestId, Row,
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
-use vett_view::{Effect, KeyHelp, Launch, Move, TabView, ViewHost};
+use vett_view::{
+    Effect, Input, KeyHelp, Launch, Move, Remote, TabView, Theme, UiConfig, ViewEvent, ViewHost,
+};
 
 use super::launch::Launcher;
 use super::widget::GuiWidget;
@@ -59,6 +61,13 @@ pub enum Command {
     },
     /// Answer the open confirmation.
     Confirm(bool),
+    /// Mouse input on a canvas.
+    Input(Input),
+    /// The area views draw in changed.
+    Resize {
+        width: f32,
+        height: f32,
+    },
     DismissToast(u64),
 }
 
@@ -68,6 +77,9 @@ pub enum UiEffect {
     Copy(String),
     OpenUrl(String),
     FocusQuery,
+    ToggleDiagnostics,
+    /// `theme.ron` was read.
+    Theme(Theme),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +106,8 @@ pub struct Confirmation {
     pub effects: Vec<String>,
     /// The whole preview, pretty-printed.
     pub preview: String,
-    pub token: ConfirmToken,
+    /// The daemon's token for an action; `None` for a package view's confirmation.
+    pub token: Option<ConfirmToken>,
     /// The form whose submit this is, cleared when the confirmed run succeeds.
     pub form: Option<String>,
 }
@@ -212,6 +225,16 @@ pub struct Shell {
     launcher: Arc<dyn Launcher>,
     /// `launch` effects waiting for [`Shell::settle`].
     launches: Vec<Launch>,
+    /// The daemon-backed views' connection; `None` in tests.
+    remote: Option<Remote>,
+    /// Key bindings and theme.
+    ui: UiConfig,
+    /// What a confirmation without a token confirms.
+    view_confirm: Option<vett_view::Confirmation>,
+    /// A command a package asked for, waiting for its tab's rows.
+    pending_command: Option<(TabId, String, Json)>,
+    /// The keys the drawn canvases take.
+    captured: Vec<String>,
 }
 
 impl Shell {
@@ -241,6 +264,125 @@ impl Shell {
             outbox: Vec::new(),
             effects: Vec::new(),
             open_tab: None,
+            remote: None,
+            ui: UiConfig::default(),
+            view_confirm: None,
+            pending_command: None,
+            captured: Vec::new(),
+        }
+    }
+
+    pub fn set_remote(&mut self, remote: Remote) {
+        self.remote = Some(remote);
+    }
+
+    /// Applies the person's key bindings and theme; reports what in them was ignored.
+    pub fn set_ui(&mut self, ui: UiConfig) {
+        for p in &ui.problems {
+            self.toast(Level::Error, p.clone());
+        }
+        for v in self.views.values_mut() {
+            v.set_keymap(ui.keymap.clone());
+        }
+        self.effects.push(UiEffect::Theme(ui.theme.clone()));
+        self.ui = ui;
+    }
+
+    // ---- package events ----
+
+    /// Handles what the package views report on their own.
+    pub async fn view_event(&mut self, event: ViewEvent) {
+        match event {
+            // The next frame draws it.
+            ViewEvent::Redraw(_) => {}
+            ViewEvent::Invalidate(tab) => {
+                if let Some(r) = &self.remote {
+                    r.invalidate(Some(&tab));
+                }
+            }
+            ViewEvent::Changed => {
+                let Some(r) = self.remote.clone() else {
+                    return;
+                };
+                r.invalidate(None);
+                if r.changed().await
+                    && let Some(c) = self.catalogue.clone()
+                {
+                    self.load_catalogue(c).await;
+                }
+            }
+            ViewEvent::Effects { tab, key, out } => {
+                let Some(v) = self.views.get_mut(&tab) else {
+                    return;
+                };
+                let effects = match &key {
+                    Some(key) => v.after_key(key, &out),
+                    None => v.run_effects("package", &out).map(Some),
+                };
+                match effects {
+                    Ok(Some(list)) => self.run_in(Some(&tab), list, None),
+                    Ok(None) => {
+                        if let Some(key) = key
+                            && self.active.as_ref() == Some(&tab)
+                        {
+                            self.shell_key(&key).await;
+                        }
+                    }
+                    Err(e) => self.toast(Level::Error, e.to_text()),
+                }
+            }
+            ViewEvent::Confirm(c) => {
+                let preview = c.preview();
+                self.confirm = Some(Confirmation {
+                    tab: c.tab.clone(),
+                    action: c.title.clone(),
+                    effects: effect_lines(&preview),
+                    preview: serde_json::to_string_pretty(&preview).unwrap_or_default(),
+                    token: None,
+                    form: None,
+                });
+                self.view_confirm = Some(c);
+            }
+            ViewEvent::Failed { message, .. } => self.toast(Level::Error, message),
+            ViewEvent::Open { tab, command, args } => {
+                self.select(tab.clone()).await;
+                if self.active.as_ref() == Some(&tab) {
+                    self.pending_command = command.map(|c| (tab, c, args));
+                    self.run_pending_command().await;
+                }
+            }
+        }
+    }
+
+    /// Runs the command a package asked for once its tab has rows.
+    async fn run_pending_command(&mut self) {
+        let ready = self
+            .pending_command
+            .as_ref()
+            .is_some_and(|(tab, ..)| self.views.get(tab).is_some_and(|v| !v.loading()));
+        if !ready {
+            return;
+        }
+        let Some((tab, command, args)) = self.pending_command.take() else {
+            return;
+        };
+        let Some(v) = self.views.get_mut(&tab) else {
+            return;
+        };
+        match v.command(&command, args).await {
+            Ok(list) => self.run_in(Some(&tab), list, None),
+            Err(e) => self.toast(Level::Error, e.to_text()),
+        }
+    }
+
+    /// Passes canvas input to the active view and runs what it answers.
+    async fn canvas_input(&mut self, input: Input) {
+        let Some(v) = self.active_view_mut() else {
+            return;
+        };
+        match v.input(&input).await {
+            Ok(list) => self.run(list, None),
+            Err(e) => self.toast(Level::Error, e.to_text()),
         }
     }
 
@@ -376,6 +518,7 @@ impl Shell {
             return;
         };
         let mut v: TabView<GuiWidget> = host.open(info).await;
+        v.set_keymap(self.ui.keymap.clone());
         v.set_focus(self.focus.clone());
         self.views.insert(tab.clone(), v);
     }
@@ -402,6 +545,7 @@ impl Shell {
                 if let Some(v) = self.views.get_mut(&s.tab) {
                     v.apply_snapshot(s);
                 }
+                self.run_pending_command().await;
             }
             ServerMsg::Delta(d) => {
                 if let Some(v) = self.views.get_mut(&d.tab)
@@ -410,6 +554,7 @@ impl Shell {
                 {
                     self.outbox.push(ClientMsg::Resync { tab: d.tab });
                 }
+                self.run_pending_command().await;
             }
             ServerMsg::ActionResponse(r) => {
                 let Some(p) = self.pending.remove(&r.id) else {
@@ -464,7 +609,7 @@ impl Shell {
                     action: p.action,
                     effects: effect_lines(&preview),
                     preview: serde_json::to_string_pretty(&preview).unwrap_or_default(),
-                    token,
+                    token: Some(token),
                     form: p.form,
                 });
                 None
@@ -564,6 +709,12 @@ impl Shell {
                 }
             }
             Command::Confirm(yes) => self.answer(yes),
+            Command::Input(input) => self.canvas_input(input).await,
+            Command::Resize { width, height } => {
+                if let Some(r) = &self.remote {
+                    r.set_size(width, height);
+                }
+            }
             Command::DismissToast(id) => self.toasts.retain(|t| t.id != id),
         }
     }
@@ -600,6 +751,13 @@ impl Shell {
             self.select(id).await;
             return;
         }
+        if self.captured.iter().any(|k| k == key) {
+            self.canvas_input(Input::Key {
+                key: key.to_owned(),
+            })
+            .await;
+            return;
+        }
         let result = match self.active_view_mut() {
             Some(v) => v.key(key).await,
             None => Ok(None),
@@ -611,11 +769,18 @@ impl Shell {
         }
     }
 
-    /// Keys no view or built-in took: `]`/`[` (or `tab`/`shift+tab`) switch tabs. (Picking
-    /// a tab is a chord: [`vett_view::tab_chord`].)
+    /// Keys no view or built-in took: the bound tab keys and the diagnostics key. (Picking a
+    /// tab is a chord: [`vett_view::tab_chord`].)
     async fn shell_key(&mut self, key: &str) {
+        let global = &self.ui.global;
+        let is = |keys: &[String]| keys.iter().any(|k| k == key);
+        if is(&global.diagnostics) {
+            self.effects.push(UiEffect::ToggleDiagnostics);
+            return;
+        }
+        let (next, prev) = (is(&global.next_tab), is(&global.prev_tab));
         let tabs = self.bar();
-        if tabs.is_empty() {
+        if tabs.is_empty() || !(next || prev) {
             return;
         }
         let slot = self.active_slot();
@@ -623,14 +788,8 @@ impl Shell {
             .as_ref()
             .and_then(|a| tabs.iter().position(|t| &t.id == a))
             .unwrap_or(0);
-        let to = match key {
-            "]" | "tab" => Some((at + 1) % tabs.len()),
-            "[" | "shift+tab" => Some((at + tabs.len() - 1) % tabs.len()),
-            _ => None,
-        };
-        if let Some(i) = to {
-            self.select(tabs[i].id.clone()).await;
-        }
+        let step = if next { 1 } else { tabs.len() - 1 };
+        self.select(tabs[(at + step) % tabs.len()].id.clone()).await;
     }
 
     fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
@@ -716,10 +875,17 @@ impl Shell {
         let Some(c) = self.confirm.take() else {
             return;
         };
+        let view = self.view_confirm.take();
         if !yes {
             self.toast(Level::Info, format!("{} cancelled", c.action));
             return;
         }
+        let Some(token) = c.token else {
+            if let Some(v) = view {
+                v.confirm();
+            }
+            return;
+        };
         let id = self.request_id();
         self.pending.insert(
             id,
@@ -729,8 +895,7 @@ impl Shell {
                 form: c.form,
             },
         );
-        self.outbox
-            .push(ClientMsg::Confirm(Confirm { id, token: c.token }));
+        self.outbox.push(ClientMsg::Confirm(Confirm { id, token }));
     }
 
     /// Switches to a tab an `open_tab` effect asked for (setting its query), and runs the
@@ -777,6 +942,7 @@ impl Shell {
             if self.catalogue.is_some() && tabs.is_empty() {
                 f.body = Body::None;
             }
+            self.captured.clear();
             return f;
         };
         f.body = match v.render().await {
@@ -799,6 +965,7 @@ impl Shell {
                     }
                     f.forms.insert(id.to_owned(), v.form_values(id));
                 }
+                self.captured = tree.captured_keys();
                 Body::Tree(tree)
             }
             Err(e) => Body::Error(e.to_text()),
