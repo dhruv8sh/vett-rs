@@ -14,6 +14,7 @@
         (id: "row:comment"),
         (id: "row:copy_url"),
         (id: "row:review"),
+        (id: "row:runs"),
         (id: "row:task"),
         (id: "row:merge"),
         (id: "row:assign"),

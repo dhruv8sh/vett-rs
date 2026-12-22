@@ -32,8 +32,8 @@ mod widget;
 pub use canvas::{canvas, draw_circle, draw_line, draw_rect, draw_text};
 pub use cell::{empty, num, s, tone_of, truthy, uri, v};
 pub use command::{
-    command, copy, label_edit, notify, open_tab, open_url, page_commands, pass, run_page_command,
-    words,
+    command, copy, label_edit, notify, open_tab, open_tab_at, open_url, page_commands, pass,
+    run_page_command, words,
 };
 pub use draft::{draft_result, draft_wizard, drafted};
 pub use spec::{column, declared_action, field, rule};

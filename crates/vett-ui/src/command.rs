@@ -39,6 +39,11 @@ pub fn open_tab(tab: &str) -> Value {
     json!({ "open_tab": tab })
 }
 
+/// Switches to `tab` showing what `query` matches: a jump to a row's related rows.
+pub fn open_tab_at(tab: &str, query: &str) -> Value {
+    json!({ "open_tab": { "tab": tab, "query": query } })
+}
+
 pub fn open_url(url: &str) -> Value {
     json!({ "open_url": url })
 }

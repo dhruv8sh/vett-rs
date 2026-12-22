@@ -348,3 +348,16 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     let tree = s.render(&mut h).to_string();
     assert!(tree.contains("\"Ready\""));
 }
+
+#[test]
+fn v_goes_to_the_review_runs_of_the_pr() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut h = host();
+        let mut s = Screen::open(&mut h, "prs", surface);
+        s.focus(TWO);
+        let jump = json!({ "tab": "review_runs", "query": "repo:o/vett number:2" });
+        assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
+        let tree = s.render(&mut h).to_string();
+        assert_eq!(tree.contains("Review runs"), surface == Surface::Gui);
+    }
+}
