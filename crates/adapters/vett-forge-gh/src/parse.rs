@@ -2462,8 +2462,8 @@ mod found_review_tests {
         ]
         .join("\n");
         assert_eq!(ids(&out, &review(Verdict::Comment, "Two problems.")), [3]);
-        assert!(ids(&out, &review(Verdict::Comment, "Other.")).is_empty());
-        assert!(ids("", &review(Verdict::Comment, "x")).is_empty());
+        assert_eq!(ids(&out, &review(Verdict::Comment, "Other.")), [0_u64; 0]);
+        assert_eq!(ids("", &review(Verdict::Comment, "x")), [0_u64; 0]);
         assert!(parse_found_reviews("not json", "me", &review(Verdict::Comment, "x")).is_err());
     }
 
@@ -2474,7 +2474,7 @@ mod found_review_tests {
             line(2, "me", "abc", "", "DISMISSED"),
         ]
         .join("\n");
-        assert!(ids(&out, &review(Verdict::Approve, "")).is_empty());
+        assert_eq!(ids(&out, &review(Verdict::Approve, "")), [0_u64; 0]);
         let out = line(3, "me", "abc", "", "APPROVED");
         assert_eq!(ids(&out, &review(Verdict::Approve, "")), [3]);
     }
