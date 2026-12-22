@@ -133,7 +133,7 @@ async fn target_row(ctx: &Ctx, target: &str) -> Result<WorktreeRowDto, ErrorBody
 
 async fn open(ctx: &Ctx, target: &str) -> CmdResult {
     let row = target_row(ctx, target).await?;
-    let config = Config::load(&ctx.paths.config_file())
+    let config = Config::load_user(&ctx.paths)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&row.project)).await;
     let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
@@ -232,7 +232,7 @@ async fn launch_plain(
     via: Option<String>,
     yes: bool,
 ) -> CmdResult {
-    let config = Config::load(&ctx.paths.config_file())
+    let config = Config::load_user(&ctx.paths)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&row.project)).await;
     let launcher_id = super::launch::resolve_launcher_id(

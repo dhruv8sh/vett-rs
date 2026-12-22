@@ -70,6 +70,12 @@ pub enum Command {
         #[command(subcommand)]
         command: BuildCommand,
     },
+    /// Install, approve and manage package executables
+    #[command(after_help = PACKAGE_HELP)]
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
     /// Show and change settings (global, or a project's with --project)
     #[command(after_help = CONFIG_HELP)]
     Config {
@@ -167,7 +173,7 @@ pub const CONFIG_HELP: &str = "\
 Each setting resolves project, then global, then the system default; `list` shows where each
 value comes from. Values are typed: `true`/`false`, numbers, words, commands (split like a shell
 would, never run by one) and file lists (`a.md,b.md` or a JSON list; in a project, paths in its
-clone). `[terminal] command` in the config file is the global apps.terminal.";
+clone). `terminal: (command: ...)` in config.ron is the global apps.terminal.";
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
@@ -668,7 +674,7 @@ files outside the worktree. The project's context.launch files are attached too 
 them out). Without -p or --prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR).
 
 Mode, effort and model default to the project's agent.launch.* settings (`vett config list`).
-The terminal is the apps.terminal setting (`command` under `[terminal]` in the config file),
+The terminal is the apps.terminal setting (`terminal: (command: ...)` in config.ron),
 else $TERMINAL, else the first found of kitty, alacritty, foot, wezterm, ghostty, konsole,
 gnome-terminal, xterm. VS Code launchers use `apps.vscode` (default `code`).
 
@@ -953,7 +959,7 @@ pub struct BuildRunArgs {
     /// Queue the build and return without waiting
     #[arg(long)]
     pub detach: bool,
-    /// Run on this `[remote.NAME]` from the daemon's config.toml
+    /// Run on this `remote` entry of the daemon's config.ron
     #[arg(long, value_name = "NAME", conflicts_with = "local")]
     pub remote: Option<String>,
     /// Run locally even when the project builds on a remote by default
@@ -1862,6 +1868,61 @@ pub struct IssueCreateArgs {
     pub description: Option<String>,
     #[command(flatten)]
     pub author: AuthorArgs,
+}
+
+pub const PACKAGE_HELP: &str = "\
+Packages are programs that add tabs and functions to vett. They live in
+<config>/packages/<name>/ and load when vett.ron lists them and you have approved them.
+
+A package is NOT sandboxed: it runs as you and can do anything you can. Its permissions only
+limit what it may ask vett to do. A changed binary, or new permissions, must be approved
+again with `vett package trust`.
+
+Examples:
+  vett package add ./reviews --binary target/release/vett-reviews
+  vett package list
+  vett package trust reviews
+  vett package remove reviews --purge";
+
+#[derive(Debug, Subcommand)]
+pub enum PackageCommand {
+    /// Installed packages and their state
+    List,
+    /// Install the package in a directory holding package.ron, then ask to approve it
+    Add {
+        dir: PathBuf,
+        /// The built executable, when it is not beside package.ron
+        #[arg(long, value_name = "PATH")]
+        binary: Option<PathBuf>,
+        /// Limit it to this project: name, root path or owner/name (repeatable)
+        #[arg(long, value_name = "PROJECT")]
+        project: Vec<String>,
+        /// Install over an already installed package (its config.ron is kept)
+        #[arg(long)]
+        replace: bool,
+        /// Approve without asking (the summary is still printed)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Unlist a package and forget its approval
+    Remove {
+        name: String,
+        /// Also delete its directory, including its config.ron
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Approve the package's current binary and permissions
+    Trust {
+        name: String,
+        /// Approve without asking (the summary is still printed)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Withdraw the approval instead: the package stops
+        #[arg(long, conflicts_with = "yes")]
+        revoke: bool,
+    },
+    /// Make the daemon read vett.ron, manifests and approvals again
+    Reload,
 }
 
 pub const TRUST_HELP: &str = "\

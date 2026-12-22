@@ -163,7 +163,11 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         max_socket_len: MAX_SOCKET_PATH,
     };
 
-    let config = check_config(&ctx.paths.config_file());
+    let config = match vett_daemon::config::file(&ctx.paths) {
+        Ok(path) => check_config(&path),
+        // An invalid vett.ron: report it as the config's problem.
+        Err(_) => check_config(&ctx.paths.root_config_file()),
+    };
     let daemon = check_daemon(ctx).await;
     let gui_health = check_gui(&install);
 
@@ -486,7 +490,7 @@ fn collect_runtime_issues(
             severity: Severity::Error,
             message: format!(
                 "config error: {}",
-                config.error.as_deref().unwrap_or("invalid config.toml")
+                config.error.as_deref().unwrap_or("invalid config file")
             ),
             fixable: false,
             hint: Some(format!("fix {}", paths.config_dir)),
@@ -855,7 +859,7 @@ fn render_human(r: &DoctorReport, fixed: bool, color: bool) -> String {
         let state = if r.config.exists {
             "valid"
         } else {
-            "default (no config.toml)"
+            "default (no config file)"
         };
         let _ = writeln!(s, "  {ok} config     {state}");
     } else {

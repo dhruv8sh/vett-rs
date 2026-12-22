@@ -48,7 +48,7 @@ that is not valid TOML is ignored as a whole. Everything else still works, and
 
 ## Precedence
 
-From lowest to highest: the system default, `config.toml`, a global `vett config set`, the
+From lowest to highest: the system default, `config.ron`, a global `vett config set`, the
 project file, then a `vett config set --project <name>`. A value you store for the project
 still wins over the file, and `vett config unset --project <name>` goes back to it. `vett config list`
 marks values from the file as `project (.vett/project.toml)`.

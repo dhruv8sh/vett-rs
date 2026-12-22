@@ -5,6 +5,7 @@ mod error;
 mod forge;
 mod milestones;
 pub mod models;
+mod packages;
 mod reviews;
 mod scripts;
 mod selection;

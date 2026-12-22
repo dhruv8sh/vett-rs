@@ -116,6 +116,10 @@ pub struct Inner {
     pub notifier: Arc<dyn vett_core::ports::Notifier>,
     /// The Luau host and tab models, once started (`crate::scripting`).
     pub scripting: std::sync::OnceLock<Arc<crate::scripting::Scripting>>,
+    /// The package executables, once started (`crate::packages`).
+    pub packages: std::sync::OnceLock<Arc<crate::packages::Packages>>,
+    /// Mutating calls and previews, whoever made them.
+    pub journal: Arc<vett_engine::Journal>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
     last_seq: Arc<AtomicU64>,
@@ -512,6 +516,8 @@ impl AppState {
             agent: ports.agent,
             notifier: ports.notifier.clone(),
             scripting: std::sync::OnceLock::new(),
+            packages: std::sync::OnceLock::new(),
+            journal: Arc::new(vett_engine::Journal::new(crate::scripting::JOURNAL_CAP)),
             events,
             bus,
             last_seq,

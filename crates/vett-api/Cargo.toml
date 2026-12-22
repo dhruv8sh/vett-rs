@@ -11,6 +11,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+vett-sdk.workspace = true
 vett-engine = { workspace = true, default-features = false }
 percent-encoding.workspace = true
 serde.workspace = true

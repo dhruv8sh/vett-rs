@@ -81,7 +81,7 @@ impl Scripting {
     pub async fn start(state: &AppState) -> Arc<Scripting> {
         let (generation, _) = watch::channel(0);
         let (events, _) = broadcast::channel(256);
-        let journal = Arc::new(Journal::new(JOURNAL_CAP));
+        let journal = state.journal.clone();
         let plugins = vett_plugin::PluginHost::new(env!("CARGO_PKG_VERSION"));
         let first = Self::build(state, &journal, &plugins, 1).await;
         let s = Arc::new(Scripting {

@@ -1,0 +1,770 @@
+//! Every package: loading `vett.ron`, reloading what changed, and routing requests.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
+use vett_engine::Caps;
+use vett_paths::Paths;
+use vett_sdk::protocol::{Call, Declaration, Error, Input, ViewContext};
+
+use crate::context::{Context, ProjectRef};
+use crate::files::{self, Keymaps, PackageEntry, RootConfig};
+use crate::install::{self, Inspected};
+use crate::process::{Conn, Inbound, lock};
+use crate::supervisor::{Spec, Supervisor, Timings};
+use crate::trust::TrustStore;
+
+/// Events waiting for one package before new ones are dropped.
+const EVENT_QUEUE: usize = 256;
+/// Events delivered to one package per minute, so a hook that causes its own event stops.
+const EVENTS_PER_MINUTE: usize = 240;
+
+/// A package asking for something, with what it was approved for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub package: String,
+    pub caps: Caps,
+}
+
+/// What the host needs from vett itself.
+#[async_trait::async_trait]
+pub trait Backend: Send + Sync + 'static {
+    /// Runs the primitive `name` for `caller`, checking its capabilities.
+    async fn primitive(
+        &self,
+        caller: &Caller,
+        context: &Context,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, Error>;
+
+    /// Something frontends should hear about.
+    fn notice(&self, notice: PackageNotice);
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub paths: Paths,
+    pub timings: Timings,
+}
+
+impl Options {
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            timings: Timings::default(),
+        }
+    }
+}
+
+struct Event {
+    kind: String,
+    payload: Value,
+    project: Option<ProjectRef>,
+}
+
+struct Loaded {
+    name: String,
+    entry: PackageEntry,
+    /// What was on disk; a reload keeps the package when this is unchanged.
+    fingerprint: String,
+    /// The state without a process.
+    dto: PackageDto,
+    timeout: Option<Duration>,
+    running: Option<Running>,
+}
+
+struct Running {
+    supervisor: Arc<Supervisor>,
+    events: mpsc::Sender<Event>,
+}
+
+impl Loaded {
+    fn declaration(&self) -> Option<Arc<Declaration>> {
+        self.running.as_ref().and_then(|r| {
+            r.supervisor
+                .declaration
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.supervisor.status.borrow().state == PackageState::Failed)
+    }
+
+    async fn stop(&self) {
+        if let Some(r) = &self.running {
+            r.supervisor.stop().await;
+        }
+    }
+}
+
+struct Inner {
+    paths: Paths,
+    timings: Timings,
+    backend: Arc<dyn Backend>,
+    /// In `vett.ron` order.
+    packages: RwLock<Vec<Arc<Loaded>>>,
+    diagnostics: RwLock<Vec<String>>,
+    reload_lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+    stopped: AtomicBool,
+    stop: watch::Sender<bool>,
+    /// Serializes additions to `keymaps.ron`.
+    keymaps: Mutex<()>,
+}
+
+/// Runs the packages. Cheap to clone.
+#[derive(Clone)]
+pub struct Host(Arc<Inner>);
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Host {
+    /// Loads and starts everything, then watches for changes until [`Host::shutdown`].
+    pub async fn start(options: Options, backend: Arc<dyn Backend>) -> Self {
+        let host = Self(Arc::new(Inner {
+            paths: options.paths,
+            timings: options.timings,
+            backend,
+            packages: RwLock::new(Vec::new()),
+            diagnostics: RwLock::new(Vec::new()),
+            reload_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            stop: watch::channel(false).0,
+            keymaps: Mutex::new(()),
+        }));
+        // Before the first load, so a change during it is not missed.
+        let stamp = host.0.stamp();
+        host.reload().await;
+        tokio::spawn(watch_files(
+            Arc::downgrade(&host.0),
+            host.0.stop.subscribe(),
+            host.0.timings.watch,
+            stamp,
+        ));
+        host
+    }
+
+    /// Reads `vett.ron`, approvals and manifests again. Packages whose files are unchanged
+    /// keep running; the rest are restarted, stopped or started.
+    pub async fn reload(&self) {
+        let inner = &self.0;
+        let _one = inner.reload_lock.lock().await;
+        if inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let paths = inner.paths.clone();
+        let read_disk = move || {
+            let root = RootConfig::load(&paths)?;
+            let trust = TrustStore::load(paths.package_trust_file())?;
+            let found: Vec<(Inspected, PackageDto, Result<Value, String>)> = root
+                .packages
+                .iter()
+                .map(|entry| {
+                    let found = install::inspect(&paths, entry);
+                    let dto = found.dto(&trust);
+                    let config = files::package_config(&found.dir).map_err(|e| e.to_string());
+                    (found, dto, config)
+                })
+                .collect();
+            Ok::<_, files::FileError>(found)
+        };
+        let found = match tokio::task::spawn_blocking(read_disk).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => {
+                // Keep what runs: a typo must not stop every package.
+                tracing::warn!(%e, "packages not reloaded");
+                *write(&inner.diagnostics) = vec![e.to_string()];
+                return;
+            }
+            Err(e) => {
+                tracing::error!(%e, "reading the packages failed");
+                return;
+            }
+        };
+        write(&inner.diagnostics).clear();
+        let mut old: HashMap<String, Arc<Loaded>> = read(&inner.packages)
+            .iter()
+            .map(|p| (p.name.clone(), p.clone()))
+            .collect();
+        let mut next = Vec::new();
+        let mut changed = false;
+        for (found, mut dto, config) in found {
+            let name = found.entry.name.clone();
+            if let (PackageState::Ready, Err(e)) = (dto.state, &config) {
+                dto.state = PackageState::Broken;
+                dto.error = Some(e.clone());
+            }
+            let fingerprint = format!(
+                "{:?}|{:?}|{:?}|{config:?}",
+                dto, found.manifest, found.entry
+            );
+            if let Some(kept) = old.remove(&name) {
+                // One that was given up on gets another chance.
+                if kept.fingerprint == fingerprint && !kept.failed() {
+                    next.push(kept);
+                    continue;
+                }
+                kept.stop().await;
+            }
+            changed = true;
+            next.push(Arc::new(self.load(
+                found,
+                dto,
+                config.unwrap_or_default(),
+                fingerprint,
+            )));
+        }
+        for gone in old.into_values() {
+            changed = true;
+            gone.stop().await;
+        }
+        *write(&inner.packages) = next;
+        if changed {
+            inner.changed();
+        }
+    }
+
+    fn load(
+        &self,
+        found: Inspected,
+        dto: PackageDto,
+        config: Value,
+        fingerprint: String,
+    ) -> Loaded {
+        let inner = &self.0;
+        let name = found.entry.name.clone();
+        let manifest = found.manifest.ok();
+        let caps = manifest
+            .as_ref()
+            .and_then(|m| m.caps().ok())
+            .unwrap_or_default();
+        let timeout = manifest
+            .as_ref()
+            .and_then(|m| m.timeout_secs)
+            .map(Duration::from_secs);
+        let running = match (&manifest, &found.hash, dto.state) {
+            (Some(manifest), Ok(hash), PackageState::Ready) => {
+                let spec = Spec {
+                    name: name.clone(),
+                    binary: found.dir.join(&manifest.binary),
+                    dir: found.dir.clone(),
+                    hash: hash.clone(),
+                    config,
+                    cache: inner.paths.data_dir.join("package-bin").join(&name),
+                    log: inner
+                        .paths
+                        .log_dir()
+                        .join("packages")
+                        .join(format!("{name}.log")),
+                    timings: inner.timings,
+                };
+                let requests = Arc::new(Requests {
+                    host: Arc::downgrade(inner),
+                    caller: Caller {
+                        package: name.clone(),
+                        caps,
+                    },
+                });
+                let weak = Arc::downgrade(inner);
+                let supervisor = Arc::new(Supervisor::start(spec, requests, move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.changed();
+                    }
+                }));
+                let (events, queue) = mpsc::channel(EVENT_QUEUE);
+                tokio::spawn(deliver_events(
+                    name.clone(),
+                    Arc::downgrade(&supervisor),
+                    queue,
+                    timeout.unwrap_or(inner.timings.request),
+                ));
+                Some(Running { supervisor, events })
+            }
+            _ => None,
+        };
+        Loaded {
+            name,
+            entry: found.entry,
+            fingerprint,
+            dto,
+            timeout,
+            running,
+        }
+    }
+
+    /// Stops every package.
+    pub async fn shutdown(&self) {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        self.0.stop.send_replace(true);
+        let _one = self.0.reload_lock.lock().await;
+        let all = std::mem::take(&mut *write(&self.0.packages));
+        let mut stopping = tokio::task::JoinSet::new();
+        for p in all {
+            stopping.spawn(async move { p.stop().await });
+        }
+        while stopping.join_next().await.is_some() {}
+    }
+
+    /// Waits (at most `limit`) until no package is still on its first start.
+    pub async fn settle(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        for p in self.0.all() {
+            let Some(r) = &p.running else { continue };
+            let mut status = r.supervisor.status.clone();
+            let ready = status.wait_for(|s| s.state != PackageState::Starting || s.error.is_some());
+            let _ = tokio::time::timeout_at(deadline, ready).await;
+        }
+    }
+
+    /// Every package with its state, tabs and commands (keys from `keymaps.ron`).
+    pub fn status(&self) -> PackagesDto {
+        let inner = &self.0;
+        let mut diagnostics = read(&inner.diagnostics).clone();
+        let keys = RootConfig::load(&inner.paths)
+            .and_then(|r| Keymaps::load(&r.keymaps_path(&inner.paths)))
+            .unwrap_or_else(|e| {
+                diagnostics.push(e.to_string());
+                Keymaps::default()
+            });
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        let packages = inner
+            .all()
+            .iter()
+            .map(|p| {
+                let mut dto = p.dto.clone();
+                if let Some(r) = &p.running {
+                    let status = r.supervisor.status.borrow();
+                    dto.state = status.state;
+                    dto.error.clone_from(&status.error);
+                }
+                if let Some(d) = p.declaration() {
+                    for (id, spec) in &d.tabs {
+                        if let Some(first) = owners.get(id) {
+                            diagnostics.push(format!(
+                                "tab `{id}` of package `{}` is hidden: `{first}` has it",
+                                p.name
+                            ));
+                        } else {
+                            owners.insert(id.clone(), p.name.clone());
+                            dto.tabs.insert(id.clone(), spec.clone());
+                        }
+                    }
+                    dto.commands = d
+                        .commands
+                        .iter()
+                        .filter(|c| dto.tabs.contains_key(&c.tab))
+                        .map(|c| keys.apply(&p.name, c))
+                        .collect();
+                }
+                dto
+            })
+            .collect();
+        PackagesDto {
+            generation: inner.generation.load(Ordering::SeqCst),
+            packages,
+            diagnostics,
+        }
+    }
+
+    /// A tab's rows.
+    pub async fn source(&self, tab: &str, context: Context) -> Result<Value, Error> {
+        let p = self.0.owner(tab)?;
+        let call = Call::Source { tab: tab.into() };
+        self.0.request(&p, call, context, None).await
+    }
+
+    /// A tab's widget tree.
+    pub async fn render(&self, view: ViewContext, context: Context) -> Result<Value, Error> {
+        let p = self.0.owner(&view.tab)?;
+        let ui = Some(self.0.timings.ui);
+        self.0.request(&p, Call::Render(view), context, ui).await
+    }
+
+    /// A command of the view's tab: answered with an effects object.
+    pub async fn command(
+        &self,
+        command: String,
+        args: Value,
+        view: ViewContext,
+        context: Context,
+    ) -> Result<Value, Error> {
+        let p = self.0.owner(&view.tab)?;
+        let call = Call::Command {
+            command,
+            args,
+            view,
+        };
+        self.0.request(&p, call, context, None).await
+    }
+
+    /// Canvas input: answered with an effects object.
+    pub async fn input(
+        &self,
+        view: ViewContext,
+        input: Input,
+        context: Context,
+    ) -> Result<Value, Error> {
+        let p = self.0.owner(&view.tab)?;
+        let ui = Some(self.0.timings.ui);
+        let call = Call::Input { view, input };
+        self.0.request(&p, call, context, ui).await
+    }
+
+    /// An action on rows.
+    pub async fn action(
+        &self,
+        tab: String,
+        action: String,
+        rows: Vec<Value>,
+        args: Value,
+        context: Context,
+    ) -> Result<Value, Error> {
+        let p = self.0.owner(&tab)?;
+        let call = Call::Action {
+            tab,
+            action,
+            rows,
+            args,
+            dry_run: context.dry_run(),
+        };
+        self.0.request(&p, call, context, None).await
+    }
+
+    /// An exported function, `package.function`.
+    pub async fn invoke(
+        &self,
+        function: &str,
+        args: Value,
+        context: Context,
+    ) -> Result<Value, Error> {
+        self.0.invoke(function, args, context).await
+    }
+
+    /// Queues an event for every package that subscribes to it and applies to its project.
+    pub fn emit(&self, kind: &str, payload: &Value, project: Option<&ProjectRef>) {
+        for p in self.0.all() {
+            let (Some(r), Some(d)) = (&p.running, p.declaration()) else {
+                continue;
+            };
+            if !d.events.iter().any(|e| subscribed(e, kind)) || !applies(&p.entry, project) {
+                continue;
+            }
+            let event = Event {
+                kind: kind.to_owned(),
+                payload: payload.clone(),
+                project: project.cloned(),
+            };
+            if r.events.try_send(event).is_err() {
+                tracing::warn!(package = %p.name, %kind, "event dropped: the package is behind");
+            }
+        }
+    }
+}
+
+fn subscribed(pattern: &str, kind: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => kind.starts_with(prefix),
+        None => pattern == kind,
+    }
+}
+
+/// Whether the package applies to `project`; requests about no project always do.
+fn applies(entry: &PackageEntry, project: Option<&ProjectRef>) -> bool {
+    entry.projects.is_empty() || project.is_none_or(|p| entry.projects.iter().any(|w| p.matches(w)))
+}
+
+async fn deliver_events(
+    package: String,
+    supervisor: Weak<Supervisor>,
+    mut queue: mpsc::Receiver<Event>,
+    timeout: Duration,
+) {
+    let mut recent: VecDeque<Instant> = VecDeque::new();
+    while let Some(event) = queue.recv().await {
+        let now = Instant::now();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= EVENTS_PER_MINUTE {
+            tracing::warn!(%package, kind = %event.kind, "event dropped: too many in a minute (does a hook cause its own event?)");
+            continue;
+        }
+        recent.push_back(now);
+        let Some(conn) = supervisor
+            .upgrade()
+            .and_then(|s| s.status.borrow().conn.clone())
+        else {
+            continue;
+        };
+        let context = Context::hook().with_project(event.project);
+        let call = Call::Event {
+            kind: event.kind.clone(),
+            payload: event.payload,
+        };
+        if let Err(e) = conn.request(call, context, timeout).await {
+            tracing::warn!(%package, kind = %event.kind, %e, "event handler failed");
+        }
+    }
+}
+
+impl Inner {
+    fn all(&self) -> Vec<Arc<Loaded>> {
+        read(&self.packages).clone()
+    }
+
+    fn changed(&self) {
+        self.record_keys();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.backend.notice(PackageNotice::Changed { generation });
+    }
+
+    /// Gives each newly seen package its section of default keys in `keymaps.ron`.
+    fn record_keys(&self) {
+        let _one = lock(&self.keymaps);
+        let Ok(root) = RootConfig::load(&self.paths) else {
+            return;
+        };
+        let path = root.keymaps_path(&self.paths);
+        for p in self.all() {
+            let Some(d) = p.declaration() else { continue };
+            if let Err(e) = files::add_package_keys(&path, &p.name, &d.commands) {
+                tracing::warn!(package = %p.name, %e, "cannot record its key bindings");
+            }
+        }
+    }
+
+    /// The package whose tab this is.
+    fn owner(&self, tab: &str) -> Result<Arc<Loaded>, Error> {
+        self.all()
+            .into_iter()
+            .find(|p| p.declaration().is_some_and(|d| d.tabs.contains_key(tab)))
+            .ok_or_else(|| Error::new("not_found", format!("no package has a tab `{tab}`")))
+    }
+
+    fn named(&self, name: &str) -> Result<Arc<Loaded>, Error> {
+        self.all()
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::new("not_found", format!("no package `{name}`")))
+    }
+
+    /// The connection to a running package, waiting briefly for one that is starting.
+    async fn connection(&self, p: &Loaded) -> Result<Arc<Conn>, Error> {
+        let unavailable = |why: String| Error::new("unavailable", format!("`{}`: {why}", p.name));
+        let Some(r) = &p.running else {
+            return Err(unavailable(
+                p.dto.error.clone().unwrap_or_else(|| "disabled".into()),
+            ));
+        };
+        let mut status = r.supervisor.status.clone();
+        let settled = status.wait_for(|s| s.state != PackageState::Starting);
+        let _ = tokio::time::timeout(self.timings.ready, settled).await;
+        let status = r.supervisor.status.borrow();
+        status.conn.clone().ok_or_else(|| {
+            unavailable(
+                status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "still starting".into()),
+            )
+        })
+    }
+
+    async fn request(
+        &self,
+        p: &Loaded,
+        call: Call,
+        context: Context,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Error> {
+        if !applies(&p.entry, context.project()) {
+            return Err(Error::new(
+                "out_of_scope",
+                format!("`{}` does not apply to this project", p.name),
+            ));
+        }
+        let timeout = p.timeout.or(timeout).unwrap_or(self.timings.request);
+        self.connection(p)
+            .await?
+            .request(call, context, timeout)
+            .await
+    }
+
+    async fn invoke(&self, function: &str, args: Value, context: Context) -> Result<Value, Error> {
+        let (package, name) = function.split_once('.').ok_or_else(|| {
+            Error::new(
+                "bad_request",
+                format!("`{function}` is not `package.function`"),
+            )
+        })?;
+        let p = self.named(package)?;
+        if !p.dto.exports.iter().any(|e| e == name) {
+            return Err(Error::new(
+                "unknown_method",
+                format!("`{package}` does not export `{name}`"),
+            ));
+        }
+        let call = Call::Invoke {
+            function: name.to_owned(),
+            args,
+        };
+        self.request(&p, call, context, None).await
+    }
+
+    /// What `caller` asks while serving a request with `context`.
+    async fn serve(
+        &self,
+        caller: &Caller,
+        context: Option<Context>,
+        call: Call,
+    ) -> Result<Value, Error> {
+        // The one thing a package may say on its own, e.g. from a background thread.
+        if let Call::Invalidate { tab } = &call {
+            let owner = self.owner(tab)?;
+            if owner.name != caller.package {
+                return Err(Error::new("denied", format!("`{tab}` is not your tab")));
+            }
+            self.backend
+                .notice(PackageNotice::Invalidate { tab: tab.clone() });
+            return Ok(Value::Null);
+        }
+        let Some(context) = context else {
+            return Err(Error::new(
+                "denied",
+                "only a request still being served may ask vett for this (pass its id as `parent`)",
+            ));
+        };
+        let needs = |cap: Caps| {
+            if caller.caps.contains(cap) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    "denied",
+                    format!("`{}` needs the `{cap}` permission", caller.package),
+                ))
+            }
+        };
+        match call {
+            Call::Primitive { name, args } => {
+                self.backend.primitive(caller, &context, &name, args).await
+            }
+            Call::Call { function, args } => {
+                needs(Caps::PLUGIN)?;
+                let nested = context.nested()?;
+                self.invoke(&function, args, nested).await
+            }
+            Call::Open { tab, command, args } => {
+                needs(Caps::UI)?;
+                let owner = self.owner(&tab)?;
+                if let Some(command) = &command
+                    && !owner.declaration().is_some_and(|d| {
+                        d.commands
+                            .iter()
+                            .any(|c| c.tab == tab && c.name == *command)
+                    })
+                {
+                    return Err(Error::new(
+                        "not_found",
+                        format!("tab `{tab}` has no command `{command}`"),
+                    ));
+                }
+                if !context.dry_run() {
+                    self.backend.notice(PackageNotice::Open {
+                        tab,
+                        command,
+                        args,
+                        package: caller.package.clone(),
+                    });
+                }
+                Ok(Value::Null)
+            }
+            _ => Err(Error::new("bad_request", "not a request to vett")),
+        }
+    }
+
+    /// Changes when anything a reload reads has.
+    fn stamp(&self) -> Vec<Option<(i64, i64, u64, u64)>> {
+        let stat = |path: &Path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
+        };
+        let mut files: Vec<PathBuf> = vec![
+            self.paths.root_config_file(),
+            self.paths.package_trust_file(),
+        ];
+        // An invalid vett.ron still changes its own stamp when fixed.
+        for entry in RootConfig::load(&self.paths).unwrap_or_default().packages {
+            let dir = self.paths.packages_dir().join(&entry.name);
+            files.push(dir.join(files::MANIFEST_FILE));
+            files.push(dir.join(files::PACKAGE_CONFIG_FILE));
+            if let Ok(m) = files::Manifest::load(&dir, None) {
+                files.push(dir.join(m.binary));
+            }
+        }
+        files.iter().map(|f| stat(f)).collect()
+    }
+}
+
+/// Reloads once files changed and then stayed still for one interval, so a binary being
+/// written is not picked up halfway.
+async fn watch_files(
+    inner: Weak<Inner>,
+    mut stop: watch::Receiver<bool>,
+    every: Duration,
+    mut loaded: Vec<Option<(i64, i64, u64, u64)>>,
+) {
+    let mut last = loaded.clone();
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            () = tokio::time::sleep(every) => {}
+        }
+        let Some(inner) = inner.upgrade() else { return };
+        let now = inner.stamp();
+        if now != loaded && now == last {
+            loaded.clone_from(&now);
+            Host(inner).reload().await;
+        }
+        last = now;
+    }
+}
+
+struct Requests {
+    host: Weak<Inner>,
+    caller: Caller,
+}
+
+#[async_trait::async_trait]
+impl Inbound for Requests {
+    async fn handle(&self, context: Option<Context>, call: Call) -> Result<Value, Error> {
+        let Some(host) = self.host.upgrade() else {
+            return Err(Error::new("unavailable", "vett is stopping"));
+        };
+        host.serve(&self.caller, context, call).await
+    }
+}

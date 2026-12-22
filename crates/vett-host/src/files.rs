@@ -1,0 +1,622 @@
+//! The RON files of `<config>`: `vett.ron` (what loads, and where the rest is),
+//! `keymaps.ron`, `theme.ron`, and each package's `package.ron` and `config.ron`.
+//!
+//! vett creates the ones that are missing and never rewrites what a person wrote: the only
+//! edits are adding or removing a package entry in `vett.ron`, and adding a new package's
+//! section to `keymaps.ron`, both of which leave everything else byte for byte.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vett_engine::Caps;
+use vett_paths::Paths;
+use vett_sdk::protocol::Command;
+
+use crate::ron_edit;
+
+/// A config file that cannot be read or used; the message names it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{}: {message}", path.display())]
+pub struct FileError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl FileError {
+    pub(crate) fn new(path: &Path, message: impl std::fmt::Display) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            message: message.to_string(),
+        }
+    }
+}
+
+/// The RON dialect of every vett file: `Some(x)` may be written `x`.
+pub fn ron_options() -> ron::Options {
+    ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+}
+
+pub fn parse<T: DeserializeOwned>(path: &Path, text: &str) -> Result<T, FileError> {
+    ron_options()
+        .from_str(text)
+        .map_err(|e| FileError::new(path, e))
+}
+
+/// `None` when the file does not exist.
+fn read_optional(path: &Path) -> Result<Option<String>, FileError> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(FileError::new(path, e)),
+    }
+}
+
+/// Writes through a temporary file and rename, so a reader never sees half a file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let err = |e: io::Error| FileError::new(path, e);
+    let dir = path
+        .parent()
+        .ok_or_else(|| FileError::new(path, "has no parent directory"))?;
+    fs::create_dir_all(dir).map_err(err)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let done = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done.map_err(err)
+}
+
+/// Creates `path` with `text` unless something is already there.
+fn create_missing(path: &Path, text: &str) -> Result<bool, FileError> {
+    let err = |e: io::Error| FileError::new(path, e);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(err)?;
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut f) => f.write_all(text.as_bytes()).map(|()| true).map_err(err),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// `vett.ron`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RootConfig {
+    pub keymaps: String,
+    pub config: String,
+    pub theme: String,
+    pub packages: Vec<PackageEntry>,
+}
+
+impl Default for RootConfig {
+    fn default() -> Self {
+        Self {
+            keymaps: "keymaps.ron".into(),
+            config: "config.ron".into(),
+            theme: "theme.ron".into(),
+            packages: Vec::new(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A package `vett.ron` loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageEntry {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Projects (name, root path or `owner/name`) it applies to; empty means all.
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+impl RootConfig {
+    /// Defaults without a file.
+    pub fn load(paths: &Paths) -> Result<Self, FileError> {
+        let path = paths.root_config_file();
+        let root: Self = match read_optional(&path)? {
+            Some(text) => parse(&path, &text)?,
+            None => return Ok(Self::default()),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for p in &root.packages {
+            check_name(&p.name).map_err(|e| FileError::new(&path, e))?;
+            if !seen.insert(&p.name) {
+                return Err(FileError::new(
+                    &path,
+                    format!("package `{}` is listed twice", p.name),
+                ));
+            }
+        }
+        Ok(root)
+    }
+
+    pub fn keymaps_path(&self, paths: &Paths) -> PathBuf {
+        resolve(&paths.config_dir, &self.keymaps)
+    }
+
+    pub fn config_path(&self, paths: &Paths) -> PathBuf {
+        resolve(&paths.config_dir, &self.config)
+    }
+
+    pub fn theme_path(&self, paths: &Paths) -> PathBuf {
+        resolve(&paths.config_dir, &self.theme)
+    }
+}
+
+/// `~` expanded.
+pub fn expand_home(value: &str) -> PathBuf {
+    match (value.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(value),
+    }
+}
+
+/// A path from `vett.ron`: absolute, `~/`, or relative to the config directory.
+fn resolve(config_dir: &Path, value: &str) -> PathBuf {
+    config_dir.join(expand_home(value))
+}
+
+/// Package names are directory names and the left half of `package.function`.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && name.len() <= 64;
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid package name `{name}`: use lowercase letters, digits, `-` and `_`, \
+             starting with a letter"
+        ))
+    }
+}
+
+/// `packages/<name>/package.ron`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    /// The executable, relative to the package directory.
+    pub binary: String,
+    /// Capability names (`forge_read`, `exec`, ...): what it may ask vett to do.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Functions other packages may call as `<name>.<function>`.
+    #[serde(default)]
+    pub exports: Vec<String>,
+    /// Overrides how long one request may take (seconds).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+pub const MANIFEST_FILE: &str = "package.ron";
+pub const PACKAGE_CONFIG_FILE: &str = "config.ron";
+
+impl Manifest {
+    /// Reads and checks `dir/package.ron`; its `name` must be `name` when given.
+    pub fn load(dir: &Path, name: Option<&str>) -> Result<Self, FileError> {
+        let path = dir.join(MANIFEST_FILE);
+        let text = read_optional(&path)?.ok_or_else(|| FileError::new(&path, "not found"))?;
+        let m: Self = parse(&path, &text)?;
+        let bad = |e: String| FileError::new(&path, e);
+        check_name(&m.name).map_err(bad)?;
+        if let Some(want) = name
+            && m.name != want
+        {
+            return Err(bad(format!("names itself `{}`, not `{want}`", m.name)));
+        }
+        let binary = Path::new(&m.binary);
+        if m.binary.is_empty()
+            || !binary
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(bad(format!(
+                "binary `{}` must be a path inside the package directory",
+                m.binary
+            )));
+        }
+        m.caps().map_err(bad)?;
+        if m.timeout_secs == Some(0) {
+            return Err(bad("timeout_secs must be at least 1".into()));
+        }
+        Ok(m)
+    }
+
+    pub fn caps(&self) -> Result<Caps, String> {
+        Caps::parse_all(&self.permissions).map_err(|e| e.to_string())
+    }
+}
+
+/// The package's `config.ron` as JSON; `null` without one.
+pub fn package_config(dir: &Path) -> Result<Value, FileError> {
+    let path = dir.join(PACKAGE_CONFIG_FILE);
+    match read_optional(&path)? {
+        Some(text) => parse(&path, &text),
+        None => Ok(Value::Null),
+    }
+}
+
+pub type Bindings = BTreeMap<String, Vec<String>>;
+
+/// `keymaps.ron`. Anything it leaves out keeps its default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keymaps {
+    /// Built-in list behaviour to keys.
+    pub builtins: Bindings,
+    /// Shell behaviour to keys.
+    pub global: Bindings,
+    /// Package name to `"tab.command"` to keys.
+    pub packages: BTreeMap<String, Bindings>,
+}
+
+/// The built-in list keys, as `vett-view`'s `KeyMap` defaults.
+const BUILTINS: &[(&str, &[&str])] = &[
+    ("up", &["k", "up"]),
+    ("down", &["j", "down"]),
+    ("top", &["g", "home"]),
+    ("bottom", &["G", "end"]),
+    ("page_up", &["pageup", "ctrl+u"]),
+    ("page_down", &["pagedown", "ctrl+d"]),
+    ("toggle_select", &["space"]),
+    ("select_all", &["ctrl+a"]),
+    ("select_none", &["esc"]),
+    ("focus_query", &["/"]),
+];
+
+/// The shell's own keys.
+const GLOBAL: &[(&str, &[&str])] = &[
+    ("next_tab", &["tab"]),
+    ("prev_tab", &["shift+tab"]),
+    ("focus_projects", &["P"]),
+    ("diagnostics", &["D"]),
+    ("help", &["?"]),
+    ("quit", &["q", "ctrl+c"]),
+];
+
+fn defaults(table: &[(&str, &[&str])]) -> Bindings {
+    table
+        .iter()
+        .map(|(n, k)| ((*n).to_owned(), k.iter().map(|k| (*k).to_owned()).collect()))
+        .collect()
+}
+
+fn quoted(s: &str) -> String {
+    ron::to_string(&s).unwrap_or_else(|_| "\"\"".into())
+}
+
+fn binding_line(name: &str, keys: &[String]) -> String {
+    let keys: Vec<String> = keys.iter().map(|k| quoted(k)).collect();
+    format!("{}: [{}]", quoted(name), keys.join(", "))
+}
+
+fn command_id(c: &Command) -> String {
+    format!("{}.{}", c.tab, c.name)
+}
+
+fn package_section(name: &str, commands: &[Command]) -> String {
+    let mut s = format!("{}: {{\n", quoted(name));
+    for c in commands {
+        let line = binding_line(&command_id(c), &c.keys);
+        let _ = writeln!(s, "            {line},");
+    }
+    s.push_str("        }");
+    s
+}
+
+fn default_keymaps_text() -> String {
+    let mut s = String::from(
+        "// vett key bindings. Edit freely: vett never changes a line you have here, and\n\
+         // anything left out keeps its default. An empty list disables a binding.\n(\n",
+    );
+    for (field, table) in [("builtins", BUILTINS), ("global", GLOBAL)] {
+        let _ = writeln!(s, "    {field}: {{");
+        for (name, keys) in &defaults(table) {
+            let _ = writeln!(s, "        {},", binding_line(name, keys));
+        }
+        s.push_str("    },\n");
+    }
+    s.push_str("    // Per package: \"tab.command\": [keys].\n    packages: {\n    },\n)\n");
+    s
+}
+
+impl Keymaps {
+    pub fn load(path: &Path) -> Result<Self, FileError> {
+        match read_optional(path)? {
+            Some(text) => parse(path, &text),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn builtins(&self) -> Bindings {
+        let mut out = defaults(BUILTINS);
+        out.extend(self.builtins.clone());
+        out
+    }
+
+    pub fn global(&self) -> Bindings {
+        let mut out = defaults(GLOBAL);
+        out.extend(self.global.clone());
+        out
+    }
+
+    /// `command` with the keys in effect.
+    pub fn apply(&self, package: &str, command: &Command) -> Command {
+        let mut out = command.clone();
+        if let Some(keys) = self
+            .packages
+            .get(package)
+            .and_then(|p| p.get(&command_id(command)))
+        {
+            out.keys.clone_from(keys);
+        }
+        out
+    }
+}
+
+/// Adds a section with `package`'s default keys, unless the file has one for it already or
+/// is missing (the next scaffold creates it). Everything else stays as it is.
+pub fn add_package_keys(path: &Path, package: &str, commands: &[Command]) -> Result<(), FileError> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let Some(text) = read_optional(path)? else {
+        return Ok(());
+    };
+    let keys: Keymaps = parse(path, &text)?;
+    if keys.packages.contains_key(package) {
+        return Ok(());
+    }
+    let edited = ron_edit::append(
+        &text,
+        "packages",
+        ('{', '}'),
+        &package_section(package, commands),
+    )
+    .ok_or_else(|| FileError::new(path, "cannot find where to add the package's keys"))?;
+    parse::<Keymaps>(path, &edited)?;
+    write_atomic(path, edited.as_bytes())
+}
+
+/// `theme.ron` as JSON; `null` without one.
+pub fn theme(path: &Path) -> Result<Value, FileError> {
+    match read_optional(path)? {
+        Some(text) => parse(path, &text),
+        None => Ok(Value::Null),
+    }
+}
+
+const ROOT_TEXT: &str = "\
+// What vett loads. Paths are relative to this directory.
+(
+    keymaps: \"keymaps.ron\",
+    config: \"config.ron\",
+    theme: \"theme.ron\",
+    // (name: \"reviews\", enabled: true, projects: [\"owner/name\"])
+    packages: [
+    ],
+)
+";
+
+const THEME_TEXT: &str = "\
+// vett's look. `appearance` is \"system\", \"light\" or \"dark\"; `colors` overrides named
+// colours, e.g. { \"accent\": \"#5f87ff\" }.
+(
+    appearance: \"system\",
+    colors: {},
+)
+";
+
+const CONFIG_TEXT: &str = "\
+// vett settings, e.g.
+// user: (login: \"octocat\"),
+// terminal: (command: \"kitty\"),
+(
+)
+";
+
+/// Creates whichever of `vett.ron`, `keymaps.ron`, `theme.ron` and `config.ron` are missing.
+/// `config.ron` is left alone while a `config.toml` still waits to be migrated.
+pub fn scaffold(paths: &Paths) -> Result<(), FileError> {
+    create_missing(&paths.root_config_file(), ROOT_TEXT)?;
+    let root = RootConfig::load(paths)?;
+    create_missing(&root.keymaps_path(paths), &default_keymaps_text())?;
+    create_missing(&root.theme_path(paths), THEME_TEXT)?;
+    if !paths.config_file().exists() {
+        create_missing(&root.config_path(paths), CONFIG_TEXT)?;
+    }
+    fs::create_dir_all(paths.packages_dir()).map_err(|e| FileError::new(&paths.packages_dir(), e))
+}
+
+/// Adds or replaces nothing: appends `entry` to `vett.ron` unless the package is listed.
+pub fn add_entry(paths: &Paths, entry: &PackageEntry) -> Result<bool, FileError> {
+    let path = paths.root_config_file();
+    create_missing(&path, ROOT_TEXT)?;
+    if RootConfig::load(paths)?
+        .packages
+        .iter()
+        .any(|p| p.name == entry.name)
+    {
+        return Ok(false);
+    }
+    let text = read_optional(&path)?.unwrap_or_default();
+    let mut line = format!("(name: {}, enabled: {}", quoted(&entry.name), entry.enabled);
+    if !entry.projects.is_empty() {
+        let projects: Vec<String> = entry.projects.iter().map(|p| quoted(p)).collect();
+        let _ = write!(line, ", projects: [{}]", projects.join(", "));
+    }
+    line.push(')');
+    let edited = ron_edit::append(&text, "packages", ('[', ']'), &line)
+        .ok_or_else(|| FileError::new(&path, "cannot find where to add the package"))?;
+    parse::<RootConfig>(&path, &edited)?;
+    write_atomic(&path, edited.as_bytes())?;
+    Ok(true)
+}
+
+/// Removes the package's entry from `vett.ron`; `false` when it had none.
+pub fn remove_entry(paths: &Paths, name: &str) -> Result<bool, FileError> {
+    let path = paths.root_config_file();
+    let before = RootConfig::load(paths)?;
+    if !before.packages.iter().any(|p| p.name == name) {
+        return Ok(false);
+    }
+    let text = read_optional(&path)?.unwrap_or_default();
+    let edited = ron_edit::remove(&text, "packages", |element| {
+        parse::<PackageEntry>(&path, element).is_ok_and(|e| e.name == name)
+    })
+    .ok_or_else(|| FileError::new(&path, "cannot find the package list"))?;
+    let after: RootConfig = parse(&path, &edited)?;
+    if after.packages.iter().any(|p| p.name == name) {
+        return Err(FileError::new(
+            &path,
+            format!("cannot remove `{name}` automatically; delete its entry by hand"),
+        ));
+    }
+    write_atomic(&path, edited.as_bytes())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> (tempfile::TempDir, Paths) {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::from_home(d.path());
+        (d, p)
+    }
+
+    fn command(tab: &str, name: &str, keys: &[&str]) -> Command {
+        Command {
+            tab: tab.into(),
+            name: name.into(),
+            keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+            short: name.into(),
+            help: name.into(),
+            on_item: false,
+        }
+    }
+
+    #[test]
+    fn scaffolds_once_and_never_overwrites() {
+        let (_d, paths) = home();
+        scaffold(&paths).unwrap();
+        let root = RootConfig::load(&paths).unwrap();
+        assert_eq!(root, RootConfig::default());
+        let keys = Keymaps::load(&root.keymaps_path(&paths)).unwrap();
+        assert_eq!(keys.builtins["down"], ["j", "down"]);
+        assert_eq!(keys.global["quit"], ["q", "ctrl+c"]);
+        assert_eq!(
+            theme(&root.theme_path(&paths)).unwrap()["appearance"],
+            "system"
+        );
+        fs::write(root.keymaps_path(&paths), "(builtins: {\"down\": [\"n\"]})").unwrap();
+        scaffold(&paths).unwrap();
+        let keys = Keymaps::load(&root.keymaps_path(&paths)).unwrap();
+        assert_eq!(keys.builtins()["down"], ["n"]);
+        assert_eq!(keys.builtins()["up"], ["k", "up"], "left out: the default");
+    }
+
+    #[test]
+    fn a_new_package_gets_a_section_and_later_commands_fall_back() {
+        let (_d, paths) = home();
+        scaffold(&paths).unwrap();
+        let path = RootConfig::default().keymaps_path(&paths);
+        add_package_keys(&path, "a", &[command("t", "go", &["x"])]).unwrap();
+        add_package_keys(&path, "b", &[command("u", "go", &[])]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let edited = text.replace("\"t.go\": [\"x\"]", "\"t.go\": [\"y\"] /* mine */");
+        fs::write(&path, &edited).unwrap();
+        add_package_keys(
+            &path,
+            "a",
+            &[command("t", "go", &["x"]), command("t", "new", &["n"])],
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        let keys = Keymaps::load(&path).unwrap();
+        assert_eq!(keys.apply("a", &command("t", "go", &["x"])).keys, ["y"]);
+        assert_eq!(keys.apply("a", &command("t", "new", &["n"])).keys, ["n"]);
+    }
+
+    #[test]
+    fn entries_are_added_and_removed_in_place() {
+        let (_d, paths) = home();
+        scaffold(&paths).unwrap();
+        for name in ["a", "b"] {
+            let entry = PackageEntry {
+                name: name.into(),
+                enabled: true,
+                projects: vec!["o/r".into()],
+            };
+            assert!(add_entry(&paths, &entry).unwrap());
+            assert!(!add_entry(&paths, &entry).unwrap());
+        }
+        assert!(remove_entry(&paths, "a").unwrap());
+        assert!(!remove_entry(&paths, "a").unwrap());
+        let root = RootConfig::load(&paths).unwrap();
+        assert_eq!(root.packages.len(), 1);
+        assert_eq!(root.packages[0].name, "b");
+        let text = fs::read_to_string(paths.root_config_file()).unwrap();
+        assert!(text.contains("// What vett loads"), "{text}");
+    }
+
+    #[test]
+    fn manifests_are_checked_and_package_config_is_json() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |text: &str| fs::write(d.path().join(MANIFEST_FILE), text).unwrap();
+        write(r#"(name: "a", version: "1", binary: "a", permissions: ["exec", "ui"])"#);
+        let m = Manifest::load(d.path(), Some("a")).unwrap();
+        assert_eq!(m.caps().unwrap(), Caps::EXEC | Caps::UI);
+        assert!(Manifest::load(d.path(), Some("b")).is_err());
+        for bad in [
+            r#"(name: "A", version: "1", binary: "a")"#,
+            r#"(name: "a", version: "1", binary: "../a")"#,
+            r#"(name: "a", version: "1", binary: "/bin/sh")"#,
+            r#"(name: "a", version: "1", binary: "a", permissions: ["root"])"#,
+            r#"(name: "a", version: "1", binary: "a", extra: 1)"#,
+        ] {
+            write(bad);
+            assert!(Manifest::load(d.path(), None).is_err(), "{bad}");
+        }
+        assert_eq!(package_config(d.path()).unwrap(), Value::Null);
+        fs::write(
+            d.path().join(PACKAGE_CONFIG_FILE),
+            r#"(a: 1, b: [true, "x"], c: Some(2), d: {"k": ()})"#,
+        )
+        .unwrap();
+        assert_eq!(
+            package_config(d.path()).unwrap(),
+            serde_json::json!({"a": 1, "b": [true, "x"], "c": 2, "d": {"k": null}})
+        );
+    }
+}

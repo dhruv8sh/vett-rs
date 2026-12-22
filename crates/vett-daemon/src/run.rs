@@ -78,6 +78,9 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         if let Some(s) = shutdown_state.scripting.get() {
             s.stop().await;
         }
+        if let Some(p) = shutdown_state.packages.get() {
+            p.host.shutdown().await;
+        }
     };
 
     let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
@@ -91,7 +94,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
 /// changing anything: the config file, and a database schema newer than this build supports.
 /// `daemon restart` runs it before it stops the running daemon.
 pub fn preflight(paths: &Paths) -> Result<(), ErrorBody> {
-    Config::load(&paths.config_file())
+    Config::load_user(paths)
         .map_err(|e| startup_error_body(&ConfigError(format!("{e:#}")).into()))?;
     vett_store_sqlite::check_schema(&paths.db_file()).map_err(crate::error::port_body)
 }
@@ -109,6 +112,15 @@ async fn start_scripting(state: &AppState, paths: &Paths) -> anyhow::Result<Sock
         state.shutdown.subscribe(),
     ));
     Ok(socket)
+}
+
+/// Migrates `config.toml`, creates the config files that are missing, and loads the settings.
+fn prepare_config(paths: &Paths) -> anyhow::Result<Config> {
+    if let Some(backup) = crate::config::migrate(paths)? {
+        tracing::info!(backup = %backup.display(), "migrated config.toml to config.ron");
+    }
+    vett_host::files::scaffold(paths)?;
+    Config::load_user(paths)
 }
 
 /// Everything that can fail before the daemon serves: the lock first, then config and
@@ -133,7 +145,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     // client that sees the socket never reads it; a failure below records a new one.
     let _ = fs::remove_file(paths.startup_error_file());
 
-    let config = Config::load(&paths.config_file()).map_err(|e| ConfigError(format!("{e:#}")))?;
+    let config = prepare_config(paths).map_err(|e| ConfigError(format!("{e:#}")))?;
     let store = Arc::new(SqliteStore::open(&paths.db_file())?);
     let ports = Ports {
         store: store.clone(),
@@ -208,6 +220,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     state.enable_self_restart();
     state.start_updates();
     let models_socket = start_scripting(&state, paths).await?;
+    crate::packages::start(&state).await?;
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

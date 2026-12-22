@@ -20,6 +20,7 @@ mod list;
 mod lua;
 pub mod milestone;
 mod notify;
+mod package;
 mod profile;
 mod project;
 mod review;
@@ -68,6 +69,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
             .await
         }
         Command::Status => status::run(&ctx).await,
+        Command::Package { command } => package::run(&ctx, command).await,
         Command::Profile { command } => profile::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,
         Command::List(args) => list::run(&ctx, args).await,

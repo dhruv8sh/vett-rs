@@ -128,8 +128,8 @@ pub enum TerminalError {
 impl TerminalError {
     pub fn hint(&self) -> String {
         format!(
-            "set apps.terminal (`vett config set apps.terminal kitty`), `command` under \
-             `[terminal]` in the vett config file, or $TERMINAL, to one of: {}",
+            "set apps.terminal (`vett config set apps.terminal kitty`), `terminal: (command: ...)` \
+             in vett's config.ron, or $TERMINAL, to one of: {}",
             known_names()
         )
     }
@@ -290,6 +290,10 @@ mod tests {
         let t = choose(None, None, found).unwrap();
         assert_eq!(t.kind, Kind::Konsole);
         assert_eq!(t.program, PathBuf::from("/usr/bin/konsole"));
-        assert!(TerminalError::NoneFound.hint().contains("[terminal]"));
+        assert!(
+            TerminalError::NoneFound
+                .hint()
+                .contains("terminal: (command")
+        );
     }
 }

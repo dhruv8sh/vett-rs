@@ -28,7 +28,7 @@ pub async fn run(ctx: &Ctx, command: LauncherCommand) -> CmdResult {
 }
 
 async fn list(ctx: &Ctx) -> CmdResult {
-    let config = Config::load(&ctx.paths.config_file())
+    let config = Config::load_user(&ctx.paths)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, None).await;
     let env = super::launch::build_env(ctx, settings.as_ref(), &config);

@@ -8,6 +8,8 @@ use vett_core::forge::BoardRef;
 use vett_core::project::RepoSlug;
 use vett_core::services::boards::BoardPrefs;
 use vett_core::services::project_views::PriorityFields;
+use vett_host::files::RootConfig;
+use vett_paths::Paths;
 
 /// The config file exists but cannot be used; the message names the file and the problem.
 #[derive(Debug, thiserror::Error)]
@@ -402,13 +404,82 @@ fn parse_size(s: &str) -> Option<u64> {
     n.checked_mul(1u64 << shift)
 }
 
+/// The settings file in effect: the one `vett.ron` names (`config.ron`), else a
+/// `config.toml` the daemon has not migrated yet.
+pub fn file(paths: &Paths) -> anyhow::Result<PathBuf> {
+    let ron = RootConfig::load(paths)?.config_path(paths);
+    let toml = paths.config_file();
+    Ok(if !ron.exists() && toml.exists() {
+        toml
+    } else {
+        ron
+    })
+}
+
+fn is_toml(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "toml")
+}
+
+/// `config` as a RON file.
+fn to_ron(config: &Config) -> anyhow::Result<String> {
+    let pretty = ron::ser::PrettyConfig::new()
+        .struct_names(false)
+        .extensions(ron::extensions::Extensions::IMPLICIT_SOME);
+    let body = vett_host::files::ron_options().to_string_pretty(config, pretty)?;
+    // The extension is how vett reads files anyway; the attribute is noise.
+    let body = body
+        .strip_prefix("#![enable(implicit_some)]\n")
+        .unwrap_or(&body);
+    Ok(format!("// vett settings.\n{body}\n"))
+}
+
+/// Turns `config.toml` into the RON settings file, once: nothing happens when there is no
+/// `config.toml` or the RON file already exists. The TOML file (and its comments) stays as
+/// a backup, whose path is returned. An invalid `config.toml` is left untouched.
+pub fn migrate(paths: &Paths) -> anyhow::Result<Option<PathBuf>> {
+    let toml = paths.config_file();
+    let ron = RootConfig::load(paths)?.config_path(paths);
+    if !toml.exists() || ron.exists() || is_toml(&ron) {
+        return Ok(None);
+    }
+    let config = Config::load(&toml)?;
+    let text = to_ron(&config)?;
+    let back: Config = vett_host::files::parse(&ron, &text)?;
+    anyhow::ensure!(
+        back == config,
+        "cannot migrate {} without losing settings; write {} by hand",
+        toml.display(),
+        ron.display()
+    );
+    let mut backup = toml.with_extension("toml.bak");
+    let mut n = 1;
+    while backup.exists() {
+        backup = toml.with_extension(format!("toml.bak{n}"));
+        n += 1;
+    }
+    vett_host::files::write_atomic(&ron, text.as_bytes())?;
+    std::fs::rename(&toml, &backup)
+        .with_context(|| format!("cannot keep {} as a backup", toml.display()))?;
+    Ok(Some(backup))
+}
+
 impl Config {
-    /// A missing file yields the defaults. Unknown keys are an error naming the file.
+    /// The person's settings (see [`file`]).
+    pub fn load_user(paths: &Paths) -> anyhow::Result<Self> {
+        Self::load(&file(paths)?)
+    }
+
+    /// A RON file, or TOML when the name ends in `.toml`. A missing file yields the
+    /// defaults. Unknown keys are an error naming the file.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                let cfg: Self = toml::from_str(&text)
-                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                let cfg: Self = if is_toml(path) {
+                    toml::from_str(&text).map_err(anyhow::Error::from)
+                } else {
+                    vett_host::files::parse(path, &text).map_err(anyhow::Error::from)
+                }
+                .with_context(|| format!("invalid config file {}", path.display()))?;
                 // The CPU count does not matter for validation.
                 cfg.builds
                     .limits(1)
@@ -427,17 +498,20 @@ impl Config {
         }
     }
 
-    /// Writes atomically (temp file + rename).
+    /// Writes atomically (temp file + rename), in the format the name says. Comments are
+    /// not kept, so the previous file stays beside it with `.bak` added.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let dir = path
-            .parent()
-            .context("config path has no parent directory")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("cannot replace {}", path.display()))?;
+        let text = if is_toml(path) {
+            toml::to_string_pretty(self)?
+        } else {
+            to_ron(self)?
+        };
+        if let Ok(old) = std::fs::read(path) {
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(".bak");
+            vett_host::files::write_atomic(Path::new(&backup), &old)?;
+        }
+        vett_host::files::write_atomic(path, text.as_bytes())?;
         Ok(())
     }
 }
@@ -595,6 +669,65 @@ mod tests {
         std::fs::write(&path, "[builds]\nmin_free_mem = \"2 gigs\"\n").unwrap();
         let err = Config::load(&path).unwrap_err();
         assert!(format!("{err:#}").contains("min_free_mem"), "{err:#}");
+    }
+
+    #[test]
+    fn config_toml_is_migrated_once_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let toml = r#"# mine
+[user]
+login = "octocat"
+[builds]
+max_concurrent = 3
+default_remote = "box"
+[remote.box]
+host = "b@box"
+root = "/var/tmp/b"
+excludes = ["target/"]
+[projects."o/r"]
+board = "Roadmap"
+priority_field = "Urgency"
+[projects."o/n"]
+board = 3
+[agents.limits]
+claude = 2
+"#;
+        std::fs::write(paths.config_file(), toml).unwrap();
+        let before = Config::load_user(&paths).unwrap();
+        assert_eq!(file(&paths).unwrap(), paths.config_file());
+
+        let backup = migrate(&paths).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), toml);
+        assert!(!paths.config_file().exists());
+        assert_eq!(file(&paths).unwrap(), paths.config_dir.join("config.ron"));
+        assert_eq!(Config::load_user(&paths).unwrap(), before);
+        assert_eq!(migrate(&paths).unwrap(), None);
+
+        // A later config.toml does not replace what is there.
+        std::fs::write(paths.config_file(), "[user]\nlogin = \"x\"\n").unwrap();
+        assert_eq!(migrate(&paths).unwrap(), None);
+        assert_eq!(Config::load_user(&paths).unwrap(), before);
+    }
+
+    #[test]
+    fn an_invalid_config_toml_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_file(), "[user]\nlogn = 1\n").unwrap();
+        assert!(migrate(&paths).is_err());
+        assert!(paths.config_file().exists());
+        assert!(!paths.config_dir.join("config.ron").exists());
+    }
+
+    #[test]
+    fn the_scaffolded_config_ron_is_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        vett_host::files::scaffold(&paths).unwrap();
+        assert_eq!(Config::load_user(&paths).unwrap(), Config::default());
     }
 
     fn load_text(text: &str) -> anyhow::Result<Config> {
