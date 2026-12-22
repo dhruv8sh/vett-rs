@@ -1,13 +1,58 @@
-//! The `settings` package.
+//! The `settings` package: every setting, globally and in each registered project, with its
+//! value and where the value comes from.
+
+mod model;
+mod view;
 
 use serde_json::Value;
-use vett_sdk::Package;
-use vett_sdk::protocol::{Declaration, Error};
+use vett_sdk::protocol::{Declaration, Error, ViewContext};
+use vett_sdk::{Host, Package};
+
+const TAB: &str = "settings";
 
 pub struct Settings;
 
 impl Package for Settings {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
-        Ok(Declaration::default())
+        let mut tabs = serde_json::Map::new();
+        tabs.insert(TAB.into(), model::tab());
+        Ok(Declaration {
+            tabs,
+            commands: view::commands(),
+            ..Declaration::default()
+        })
+    }
+
+    fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
+        if tab != TAB {
+            return Err(Error::new("unknown_method", format!("no tab `{tab}`")));
+        }
+        model::source(host)
+    }
+
+    fn action(
+        &self,
+        host: &Host,
+        _tab: &str,
+        action: &str,
+        rows: Vec<Value>,
+        args: Value,
+        _dry_run: bool,
+    ) -> Result<Value, Error> {
+        model::action(host, action, &rows, &args)
+    }
+
+    fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
+        Ok(view::render(&view))
+    }
+
+    fn command(
+        &self,
+        _host: &Host,
+        command: &str,
+        _args: Value,
+        view: ViewContext,
+    ) -> Result<Value, Error> {
+        view::command(command, &view)
     }
 }

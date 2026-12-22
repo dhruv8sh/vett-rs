@@ -1,0 +1,7 @@
+(
+    name: "builds",
+    version: "1.0.0",
+    binary: "vett-pkg-builds",
+    permissions: ["store_read", "build", "fs_write"],
+    exports: ["submit_build"],
+)
