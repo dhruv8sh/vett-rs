@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ErrorBody, ErrorCode};
 
 /// The outcome of posting one review.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, vett_engine::LuauType,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostOutcome {
     /// On GitHub and recorded.

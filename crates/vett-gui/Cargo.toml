@@ -24,8 +24,6 @@ vett-launch.workspace = true
 vett-client.workspace = true
 vett-paths.workspace = true
 vett-engine.workspace = true
-vett-lua.workspace = true
-vett-packages.workspace = true
 vett-protocol.workspace = true
 vett-view.workspace = true
 jiff.workspace = true
@@ -37,7 +35,6 @@ serde.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mlua.workspace = true
 tempfile.workspace = true
 
 [lints]

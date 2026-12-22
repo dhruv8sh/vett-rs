@@ -69,6 +69,7 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
         .try_init();
     vett_daemon::run(RunOptions {
         paths: ctx.paths.clone(),
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
     })
     .await
     .map_err(|e| vett_daemon::startup_error_body(&e))

@@ -7,18 +7,28 @@ use serde_json::json;
 use vett_protocol::RowOp;
 use vett_view::{Effect, FormError, FormField, TabView, ViewError};
 
-const FORM_VIEW: &str = r#"{
-  render = function(model, state)
-    local f = state.forms.new or {}
-    local g = model.forms.new or {}
-    return { type = "text", text = tostring(f.title) .. "|" .. tostring(g.title) .. "|" .. tostring(f.draft) }
-  end,
-  keys = {
-    p = { run = function() return { form = { id = "new", values = { title = "prefilled", draft = true } } } end },
-    b = { run = function() return { form = { id = "new", values = { labels = 3 } } } end },
-    s = { run = function(model, state) return { state = { forms = "ignored", n = 1 } } end },
-  },
-}"#;
+fn form_view() -> Fake {
+    Fake::new(|i| {
+        let show = |v: &serde_json::Value| match v {
+            serde_json::Value::Null => "none".to_owned(),
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let f = &i.forms["new"];
+        Ok(text_node(format!(
+            "{}|{}",
+            show(&f["title"]),
+            show(&f["draft"])
+        )))
+    })
+    .keys(&[("p", ""), ("b", ""), ("s", "")], |key, _| {
+        Ok(match key {
+            "p" => json!({ "form": { "id": "new", "values": { "title": "prefilled", "draft": true } } }),
+            "b" => json!({ "form": { "id": "new", "values": { "labels": 3 } } }),
+            _ => json!({ "state": { "n": 1 } }),
+        })
+    })
+}
 
 fn text(t: &Toy) -> &str {
     match t {
@@ -36,29 +46,27 @@ fn fields() -> Vec<FormField> {
     .unwrap()
 }
 
-async fn opened(d: &std::path::Path) -> TabView<Toy> {
-    let mut v = open(d, FORM_VIEW, &["a", "b"]).await;
+async fn opened() -> TabView<Toy> {
+    let mut v = open(form_view(), &["a", "b"]).await;
     v.form_declare("new", fields());
     v
 }
 
 #[tokio::test]
-async fn views_see_form_values_in_state_and_model() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
-    assert_eq!(text(&v.render().await.unwrap()), "nil|nil|nil");
+async fn views_see_form_values() {
+    let mut v = opened().await;
+    assert_eq!(text(&v.render().await.unwrap()), "none|none");
     v.form_set("new", "title", json!("hello")).unwrap();
     v.form_set("new", "draft", json!(false)).unwrap();
-    assert_eq!(text(&v.render().await.unwrap()), "hello|hello|false");
+    assert_eq!(text(&v.render().await.unwrap()), "hello|false");
     assert_eq!(v.form_values("new")["title"], "hello");
 }
 
 #[tokio::test]
 async fn form_effects_set_values() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+    let mut v = opened().await;
     assert_eq!(v.key("p").await.unwrap(), Some(vec![]));
-    assert_eq!(text(&v.render().await.unwrap()), "prefilled|prefilled|true");
+    assert_eq!(text(&v.render().await.unwrap()), "prefilled|true");
     // Wrongly typed values are refused as a whole.
     let e = v.key("b").await.unwrap_err();
     assert!(
@@ -69,19 +77,17 @@ async fn form_effects_set_values() {
 }
 
 #[tokio::test]
-async fn views_cannot_overwrite_form_state() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+async fn a_state_effect_leaves_form_values_alone() {
+    let mut v = opened().await;
     v.form_set("new", "title", json!("kept")).unwrap();
     v.key("s").await.unwrap();
     assert_eq!(v.state(), &json!({ "n": 1 }));
-    assert_eq!(text(&v.render().await.unwrap()), "kept|kept|nil");
+    assert_eq!(text(&v.render().await.unwrap()), "kept|none");
 }
 
 #[tokio::test]
 async fn submit_merges_values_under_explicit_args() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+    let mut v = opened().await;
     v.form_set("new", "title", json!("t")).unwrap();
     v.form_set("new", "labels", json!(["bug"])).unwrap();
     let e = v
@@ -108,8 +114,7 @@ async fn submit_merges_values_under_explicit_args() {
 
 #[tokio::test]
 async fn required_fields_are_refused_at_submit() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+    let mut v = opened().await;
     let e = v.form_submit("new", "create", json!(null)).unwrap_err();
     assert_eq!(
         e,
@@ -125,8 +130,7 @@ async fn required_fields_are_refused_at_submit() {
 
 #[tokio::test]
 async fn set_rejects_values_of_the_wrong_kind() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+    let mut v = opened().await;
     assert!(matches!(
         v.form_set("new", "draft", json!("yes")),
         Err(FormError::Type { .. })
@@ -137,8 +141,7 @@ async fn set_rejects_values_of_the_wrong_kind() {
 
 #[tokio::test]
 async fn forms_survive_deltas_and_snapshots() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = opened(d.path()).await;
+    let mut v = opened().await;
     v.form_set("new", "title", json!("t")).unwrap();
     v.apply_delta(&delta(1, vec![RowOp::Remove { id: "a".into() }]))
         .unwrap();
@@ -148,12 +151,10 @@ async fn forms_survive_deltas_and_snapshots() {
 
 #[tokio::test]
 async fn forms_are_per_instance() {
-    let d = tempfile::tempdir().unwrap();
-    view_pkg(d.path(), "tui", FORM_VIEW);
-    let h = host(d.path()).await;
+    let h = host(form_view());
     let mut a: TabView<Toy> = h.open(info(true)).await;
     let b: TabView<Toy> = h.open(info(true)).await;
     a.form_set("new", "title", json!("mine")).unwrap();
     assert!(b.form_values("new").is_empty());
-    assert_eq!(text(&b.render().await.unwrap()), "nil|nil|nil");
+    assert_eq!(text(&b.render().await.unwrap()), "none|none");
 }

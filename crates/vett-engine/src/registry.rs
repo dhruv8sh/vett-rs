@@ -1,7 +1,6 @@
 //! The registry: every primitive, static (compiled in with `#[primitive]`) or dynamic
 //! (registered by a plugin at runtime), under one sorted, validated table.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,13 +23,6 @@ pub type PrimFuture = StackFuture<'static, Result<serde_json::Value, PrimError>,
 /// The JSON entry point: decode, gate, run, encode.
 pub type CallFn = fn(Cx, serde_json::Value) -> PrimFuture;
 
-/// The Luau entry point: makes the function scripts call.
-#[cfg(feature = "luau")]
-pub type LuaBindFn = fn(&mlua::Lua, &'static PrimitiveDef) -> mlua::Result<mlua::Function>;
-/// Without the `luau` feature there are no bindings.
-#[cfg(not(feature = "luau"))]
-pub type LuaBindFn = ();
-
 /// A primitive compiled into vett. Plain static data: built by `#[primitive]` as a `const`.
 pub struct PrimitiveDef {
     /// Namespace, e.g. `pr` or `fs`. Dotted namespaces nest (`git.remote`).
@@ -46,10 +38,7 @@ pub struct PrimitiveDef {
     pub has_preview: bool,
     /// The future is boxed instead of living in the stack slot.
     pub boxed: bool,
-    pub args_type: fn() -> Cow<'static, str>,
-    pub ret_type: fn() -> Cow<'static, str>,
     pub call: CallFn,
-    pub bind_lua: LuaBindFn,
 }
 
 impl PrimitiveDef {
@@ -90,8 +79,6 @@ pub struct DynPrimitive {
     pub doc: String,
     pub caps: Caps,
     pub effect: Effect,
-    pub args_type: String,
-    pub ret_type: String,
     pub handler: Arc<dyn DynHandler>,
 }
 
@@ -134,18 +121,6 @@ impl Entry {
         match self {
             Entry::Static(d) => d.effect,
             Entry::Dyn(d) => d.effect,
-        }
-    }
-    pub fn args_type(&self) -> Cow<'_, str> {
-        match self {
-            Entry::Static(d) => (d.args_type)(),
-            Entry::Dyn(d) => Cow::Borrowed(&d.args_type),
-        }
-    }
-    pub fn ret_type(&self) -> Cow<'_, str> {
-        match self {
-            Entry::Static(d) => (d.ret_type)(),
-            Entry::Dyn(d) => Cow::Borrowed(&d.ret_type),
         }
     }
     pub fn is_dynamic(&self) -> bool {
@@ -303,7 +278,7 @@ impl Registry {
         crate::suggest::suggest(full, self.entries.iter().map(Entry::full))
     }
 
-    /// Calls a primitive by name with JSON arguments. The same gate as the Luau path.
+    /// Calls a primitive by name with JSON arguments. Every caller goes through the same gate.
     pub async fn call(
         &self,
         cx: Cx,
@@ -366,8 +341,6 @@ mod tests {
             doc: "doc".into(),
             caps: Caps::PLUGIN,
             effect,
-            args_type: "any".into(),
-            ret_type: "any".into(),
             handler: Arc::new(Echo),
         }
     }

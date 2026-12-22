@@ -1,4 +1,4 @@
-//! Luau scripting over REST: what loaded, reloads, commands, declarations, the journal.
+//! Packages over REST: what loaded, reloads, commands, the journal.
 
 use std::sync::Arc;
 
@@ -6,17 +6,16 @@ use axum::Json;
 use axum::extract::State;
 use vett_api::{
     EffectDto, JournalEntryDto, JournalParams, RunCommandDto, RunCommandReq, ScriptDiagnosticDto,
-    ScriptPackageDto, ScriptsDto,
+    ScriptsDto,
 };
-use vett_engine::{Effect, Initiator, Mode};
-use vett_lua::{CallOpts, ExportKind, Layer};
+use vett_engine::{CallOpts, Effect, Initiator, Mode};
 
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
-use crate::scripting::Scripting;
+use crate::packages::PackageRuntime;
 use crate::state::AppState;
 
-/// The scripting routes.
+/// The package routes.
 pub fn routes() -> axum::Router<AppState> {
     use axum::routing::{get, post};
     use vett_api::routes;
@@ -24,15 +23,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::SCRIPTS, get(list))
         .route(routes::SCRIPTS_RELOAD, post(reload))
         .route(routes::SCRIPTS_RUN, post(run))
-        .route(routes::SCRIPTS_STUBS, get(stubs))
         .route(routes::JOURNAL, get(journal))
 }
 
-fn scripting(s: &AppState) -> Result<Arc<Scripting>, ApiError> {
-    s.scripting
+fn runtime(s: &AppState) -> Result<Arc<PackageRuntime>, ApiError> {
+    s.packages
         .get()
         .cloned()
-        .ok_or_else(|| ApiError::unavailable("scripts are still loading"))
+        .ok_or_else(|| ApiError::unavailable("packages are still loading"))
 }
 
 fn name<T: serde::Serialize>(v: T) -> String {
@@ -42,30 +40,9 @@ fn name<T: serde::Serialize>(v: T) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn scripts_dto(sc: &Scripting) -> ScriptsDto {
-    let l = sc.loaded();
-    let packages = l
-        .host
-        .packages()
-        .into_iter()
-        .map(|p| ScriptPackageDto {
-            name: p.name,
-            version: p.version.to_string(),
-            layer: match p.layer {
-                Layer::FirstParty => "first_party",
-                Layer::UserGlobal => "user",
-                Layer::Project => "project",
-            }
-            .to_owned(),
-            location: p.location,
-            declared: p.declared.names().map(str::to_owned).collect(),
-            granted: p.granted.names().map(str::to_owned).collect(),
-            tabs: p.tabs,
-            commands: p.commands,
-            views: p.views,
-        })
-        .collect();
-    let diagnostics = sc
+pub(crate) fn scripts_dto(rt: &PackageRuntime) -> ScriptsDto {
+    let l = rt.loaded();
+    let diagnostics = rt
         .diagnostics()
         .into_iter()
         .map(|d| ScriptDiagnosticDto {
@@ -79,30 +56,24 @@ pub(crate) fn scripts_dto(sc: &Scripting) -> ScriptsDto {
         .collect();
     ScriptsDto {
         generation: l.generation,
-        packages,
+        packages: l.packages.list(),
         diagnostics,
     }
 }
 
 pub async fn list(State(s): State<AppState>) -> Result<Json<ScriptsDto>, ApiError> {
-    let sc = scripting(&s)?;
-    Ok(Json(scripts_dto(&sc)))
+    let rt = runtime(&s)?;
+    Ok(Json(scripts_dto(&rt)))
 }
 
 pub async fn reload(State(s): State<AppState>) -> Result<Json<ScriptsDto>, ApiError> {
-    let sc = scripting(&s)?;
-    sc.reload().await;
-    Ok(Json(scripts_dto(&sc)))
+    let rt = runtime(&s)?;
+    rt.reload().await;
+    Ok(Json(scripts_dto(&rt)))
 }
 
-pub async fn stubs(State(s): State<AppState>) -> Result<String, ApiError> {
-    let _ = scripting(&s)?;
-    let reg = crate::prims::registry().map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(vett_engine::stubs::luau_declarations(&reg))
-}
-
-fn effects(sc: &Scripting, trace: u64) -> Vec<EffectDto> {
-    sc.journal
+fn effects(rt: &PackageRuntime, trace: u64) -> Vec<EffectDto> {
+    rt.journal
         .for_trace(trace)
         .into_iter()
         .filter(|e| e.effect.mutates())
@@ -120,37 +91,31 @@ pub async fn run(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<RunCommandReq>,
 ) -> Result<Json<RunCommandDto>, ApiError> {
-    let sc = scripting(&s)?;
-    let host = sc.loaded().host.clone();
+    let rt = runtime(&s)?;
+    let packages = rt.loaded().packages.clone();
     let initiator = if req.unattended {
         Initiator::Unattended
     } else {
         Initiator::Person
     };
     let call = |mode: Mode, trace: u64| {
-        let host = host.clone();
+        let packages = packages.clone();
         let (cmd, args) = (req.command.clone(), req.args.clone());
         async move {
-            host.call_export(
-                ExportKind::Command,
-                &cmd,
-                "run",
-                args,
-                CallOpts {
-                    initiator,
-                    mode,
-                    trace: Some(trace),
-                },
-            )
-            .await
+            let opts = CallOpts {
+                initiator,
+                mode,
+                trace: Some(trace),
+            };
+            packages.run_command(&cmd, args, opts).await
         }
     };
     let prim = |e: vett_engine::PrimError| ApiError::from_prim(&e);
     if req.dry_run || !(req.confirmed || req.unattended) {
-        let trace = host.new_trace();
+        let trace = rt.journal.new_trace();
         let result = call(Mode::DryRun, trace).await.map_err(prim)?;
-        let effects = effects(&sc, trace);
-        let destructive = sc
+        let effects = effects(&rt, trace);
+        let destructive = rt
             .journal
             .for_trace(trace)
             .iter()
@@ -168,12 +133,12 @@ pub async fn run(
             }));
         }
     }
-    let trace = host.new_trace();
+    let trace = rt.journal.new_trace();
     let result = call(Mode::Live, trace).await.map_err(prim)?;
     Ok(Json(RunCommandDto {
         outcome: "done".into(),
         result,
-        effects: effects(&sc, trace),
+        effects: effects(&rt, trace),
     }))
 }
 
@@ -181,8 +146,8 @@ pub async fn journal(
     State(s): State<AppState>,
     ApiQuery(p): ApiQuery<JournalParams>,
 ) -> Result<Json<Vec<JournalEntryDto>>, ApiError> {
-    let sc = scripting(&s)?;
-    let mut v: Vec<JournalEntryDto> = sc
+    let rt = runtime(&s)?;
+    let mut v: Vec<JournalEntryDto> = rt
         .journal
         .since(p.after)
         .into_iter()

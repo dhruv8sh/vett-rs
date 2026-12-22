@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use vett_engine::{Cx, ErrKind, LuauType, PrimError, PrimitiveDef, Source, primitive};
+use vett_engine::{Cx, ErrKind, PrimError, PrimitiveDef, Source, primitive};
 
 use super::{Coverage, describe, state};
 use crate::state::AppState;
@@ -61,7 +61,7 @@ async fn caller_roots(cx: &Cx) -> Result<Roots, PrimError> {
 // ---- fs -------------------------------------------------------------------------------
 
 /// A file to read.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadArgs {
     /// Absolute, or relative to the project root.
     pub path: String,
@@ -78,7 +78,7 @@ async fn fs_read(cx: &Cx, args: ReadArgs) -> Result<FileDto, PrimError> {
 }
 
 /// A directory to list.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListArgs {
     /// Absolute, or relative to the project root.
     pub path: String,
@@ -92,7 +92,7 @@ async fn fs_list(cx: &Cx, args: ListArgs) -> Result<ListingDto, PrimError> {
 }
 
 /// A glob across projects.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobArgs {
     /// Relative to each project root: `*`, `?`, `**`, `{a,b}`; `\` escapes.
     pub pattern: String,
@@ -105,7 +105,7 @@ pub struct GlobArgs {
 }
 
 /// One glob match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobMatchDto {
     /// The project's name.
     pub project: String,
@@ -115,7 +115,7 @@ pub struct GlobMatchDto {
 }
 
 /// Glob matches, sorted per project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobDto {
     pub matches: Vec<GlobMatchDto>,
     /// Whether the walk stopped at `max` matches or its own bounds.
@@ -174,7 +174,7 @@ fn glob_in(roots: &Roots, pattern: &str, max: usize) -> Result<GlobDto, PrimErro
 }
 
 /// A file to write.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteArgs {
     /// Absolute, or relative to the project root.
     pub path: String,
@@ -213,7 +213,7 @@ async fn exec_plan(cx: &Cx, args: &ExecReq) -> Result<exec::Plan, PrimError> {
         package = %cx.caller().package,
         program = %plan.program.display(),
         cwd = %plan.cwd.display(),
-        "vett.exec"
+        "exec.run"
     );
     Ok(plan)
 }
@@ -232,14 +232,14 @@ async fn exec_preview(cx: &Cx, args: &ExecReq) -> Result<ExecPreviewDto, PrimErr
 // ---- notify ---------------------------------------------------------------------------
 
 /// A desktop notification.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyArgs {
     pub title: String,
     pub body: String,
 }
 
 /// Whether the notification went out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifySentDto {
     /// False when `notifications.enabled` is off.
     pub sent: bool,
@@ -256,7 +256,7 @@ const NOTIFY_BODY_MAX: usize = 2000;
 async fn notify_send(cx: &Cx, args: NotifyArgs) -> Result<NotifySentDto, PrimError> {
     let s = state(cx)?;
     let notifier = cx.service::<Notifier>().map_err(|_| {
-        PrimError::unavailable("the daemon was started without a notifier for scripts")
+        PrimError::unavailable("the daemon was started without a notifier for packages")
     })?;
     let enabled = s
         .settings

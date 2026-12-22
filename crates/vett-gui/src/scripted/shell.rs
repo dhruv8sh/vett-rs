@@ -822,39 +822,34 @@ impl Shell {
     }
 
     fn diagnostic_lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
+        let views = self
+            .host
+            .as_ref()
+            .map(ViewHost::diagnostics)
+            .unwrap_or_default();
+        let daemon = self
             .diagnostics
             .iter()
-            .map(|d| {
-                let sev = match d.severity {
-                    Severity::Error => "error",
-                    Severity::Warning => "warning",
-                    _ => "info",
-                };
-                let at = match (&d.package, &d.file, d.line) {
-                    (Some(p), Some(f), Some(l)) => format!(" {p}/{f}:{l}"),
-                    (Some(p), Some(f), None) => format!(" {p}/{f}"),
-                    (Some(p), None, _) => format!(" {p}"),
-                    _ => String::new(),
-                };
-                format!("daemon {sev} [{}]{at}: {}", d.source, d.message)
-            })
-            .collect();
-        if let Some(h) = &self.host {
-            for d in h.host().diagnostics() {
-                let at = match (&d.file, d.line) {
-                    (Some(f), Some(l)) => format!("/{f}:{l}"),
-                    (Some(f), None) => format!("/{f}"),
-                    _ => String::new(),
-                };
-                out.push(format!(
-                    "view {:?} {}{at}: {}",
-                    d.severity, d.package, d.message
-                ));
-            }
-        }
-        out
+            .map(|d| diagnostic_line("daemon", d));
+        daemon
+            .chain(views.iter().map(|d| diagnostic_line("view", d)))
+            .collect()
     }
+}
+
+fn diagnostic_line(origin: &str, d: &Diagnostic) -> String {
+    let sev = match d.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        _ => "info",
+    };
+    let at = match (&d.package, &d.file, d.line) {
+        (Some(p), Some(f), Some(l)) => format!(" {p}/{f}:{l}"),
+        (Some(p), Some(f), None) => format!(" {p}/{f}"),
+        (Some(p), None, _) => format!(" {p}"),
+        _ => String::new(),
+    };
+    format!("{origin} {sev} [{}]{at}: {}", d.source, d.message)
 }
 
 /// `primitive: effect` for each entry of a preview's `effects`.

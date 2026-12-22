@@ -1,19 +1,16 @@
-//! Toy widgets, package writers and model builders shared by the integration tests.
+//! Toy widgets, package views and model builders shared by the integration tests.
 #![allow(dead_code, reason = "each test binary uses a subset")]
 
-use std::path::Path;
-
 use serde::Deserialize;
-use vett_engine::LuauType;
-use vett_lua::Limits;
+use serde_json::{Value as Json, json};
 use vett_protocol::{
     Column, Field, FieldKind, ModelDelta, ModelSnapshot, Row, RowOp, Schema, Surface, TabInfo,
     ValueKind,
 };
-use vett_view::{DefaultView, TabView, ViewHost, ViewModel};
+use vett_view::{DefaultView, TabView, ViewHost, ViewInput, ViewModel};
 
 /// A toy widget set.
-#[derive(Debug, Clone, PartialEq, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Toy {
     Text {
@@ -37,32 +34,7 @@ impl DefaultView for Toy {
     }
 }
 
-/// Writes `<root>/<name>/<file>` for each file.
-pub fn write_pkg(root: &Path, name: &str, files: &[(&str, &str)]) {
-    for (file, src) in files {
-        let p = root.join(name).join(file);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, src).unwrap();
-    }
-}
-
-/// A package `items` exporting `view_src` (a Luau expression evaluating to the view table)
-/// as `items.<surface>`.
-pub fn view_pkg(root: &Path, surface: &str, view_src: &str) {
-    write_pkg(
-        root,
-        "items",
-        &[
-            ("view.luau", &format!("return {view_src}")),
-            (
-                "init.luau",
-                &format!(
-                    "local v = require(\"./view\")\nreturn vett.package{{ name = \"items\", version = \"1.0.0\", views = {{ [\"items.{surface}\"] = v }} }}"
-                ),
-            ),
-        ],
-    );
-}
+pub use vett_view::testing::{Fake, Views};
 
 pub fn schema(with_project: bool) -> Schema {
     let mut f = vec![
@@ -126,39 +98,36 @@ pub fn delta(base: u64, ops: Vec<RowOp>) -> ModelDelta {
     }
 }
 
-pub async fn host_with(dir: &Path, surface: Surface, limits: Limits) -> ViewHost {
-    ViewHost::builder(surface)
-        .limits(limits)
-        .user_dir(&vett_lua::rooted(dir))
-        .build()
-        .await
+/// A TUI host whose `items` tab is drawn by `view`.
+pub fn host(view: Fake) -> ViewHost {
+    Views::new(Surface::Tui).with("items", view).host()
 }
 
-/// A host over `dir` for the TUI, asserting the packages loaded cleanly.
-pub async fn host(dir: &Path) -> ViewHost {
-    let h = host_with(dir, Surface::Tui, Limits::default()).await;
-    let d = h.host().diagnostics();
-    assert!(d.is_empty(), "unexpected diagnostics: {d:#?}");
-    h
-}
-
-/// An instance over `ids` with the TUI view in `view_src`.
-pub async fn open(dir: &Path, view_src: &str, ids: &[&str]) -> TabView<Toy> {
-    view_pkg(dir, "tui", view_src);
-    let h = host(dir).await;
-    let mut v: TabView<Toy> = h.open(info(true)).await;
+/// An instance over `ids` with the TUI view `view`.
+pub async fn open(view: Fake, ids: &[&str]) -> TabView<Toy> {
+    let mut v: TabView<Toy> = host(view).open(info(true)).await;
     v.apply_snapshot(snap(1, ids));
     v
 }
 
+pub fn text_node(text: impl Into<String>) -> Json {
+    json!({ "type": "text", "text": text.into() })
+}
+
+/// A list of text widgets: `head`, then the ids of the rows shown.
+pub fn rows_list(head: Option<String>, input: &ViewInput<'_>) -> Json {
+    let children: Vec<Json> = head
+        .into_iter()
+        .chain(input.model.rows.iter().map(|r| r.id.0.clone()))
+        .map(text_node)
+        .collect();
+    json!({ "type": "list", "children": children })
+}
+
 /// Renders rows as `text` widgets with their ids.
-pub const LIST_VIEW: &str = r#"{
-  render = function(model)
-    local out = {}
-    for _, r in model.rows do table.insert(out, { type = "text", text = r.id }) end
-    return { type = "list", children = out }
-  end,
-}"#;
+pub fn list_view() -> Fake {
+    Fake::new(|i| Ok(rows_list(None, i)))
+}
 
 pub fn ids(t: &Toy) -> Vec<String> {
     match t {

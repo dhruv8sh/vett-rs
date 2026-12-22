@@ -1,37 +1,92 @@
-//! Luau views in real packages: rendering, keys, effects, list behaviour and containment.
+//! Package views through the [`vett_view::View`] seam: rendering, keys, effects, list
+//! behaviour and containment.
 
 mod common;
 
-use std::time::Duration;
+use std::sync::Arc;
 
 use common::*;
 use serde_json::json;
-use vett_lua::Limits;
+use vett_engine::PrimError;
 use vett_protocol::{RowOp, Surface};
-use vett_view::{Effect, KeyMap, TabView, ViewError, Window};
+use vett_view::{Effect, KeyMap, TabView, ViewError, ViewHost, Window};
 
-const RICH: &str = r#"{
-  init = function(info) return { count = 0, title = info.title } end,
-  render = function(model)
-    return { type = "text", text = model.state.title .. ":" .. model.state.count .. ":" .. model.shown }
-  end,
-  keys = {
-    n = { help = "count", run = function(model)
-      return { state = { count = model.state.count + 1, title = model.state.title } }
-    end },
-    d = { help = "delete", run = function() return { action = "delete" } end },
-    m = { run = function() return { action = "merge", args = { squash = true }, rows = { "b" }, dry_run = true } end },
-    q = { run = function() return { query = "state:closed" } end },
-    o = { run = function() return { open_tab = "prs" } end },
-    t = { run = function() return { notify = "hi" } end },
-    c = { run = function(model) return { copy = model.focused.id } end },
-    u = { run = function() return { open_url = "https://example.com" } end },
-    x = { run = function() return { acton = "delete" } end },
-    j = { help = "custom down", run = function() return { notify = "custom j" } end },
-    e = { run = function() error("boom") end },
-    z = { run = function() return nil end },
-  },
-}"#;
+fn rich() -> Fake {
+    let mut f = Fake::new(|i| {
+        Ok(text_node(format!(
+            "{}:{}:{}",
+            i.state["title"].as_str().unwrap_or_default(),
+            i.state["count"],
+            i.model.shown
+        )))
+    })
+    .keys(
+        &[
+            ("n", "count"),
+            ("d", "delete"),
+            ("m", ""),
+            ("q", ""),
+            ("o", ""),
+            ("t", ""),
+            ("c", ""),
+            ("u", ""),
+            ("x", ""),
+            ("j", "custom down"),
+            ("e", ""),
+            ("z", ""),
+        ],
+        |key, i| {
+            Ok(match key {
+                "n" => json!({ "state": {
+                    "count": i.state["count"].as_u64().unwrap_or(0) + 1,
+                    "title": i.state["title"],
+                } }),
+                "d" => json!({ "action": "delete" }),
+                "m" => json!({
+                    "action": "merge", "args": { "squash": true }, "rows": ["b"], "dry_run": true,
+                }),
+                "q" => json!({ "query": "state:closed" }),
+                "o" => json!({ "open_tab": "prs" }),
+                "t" => json!({ "notify": "hi" }),
+                "c" => json!({ "copy": i.model.focused.map(|r| r.id.0.clone()) }),
+                "u" => json!({ "open_url": "https://example.com" }),
+                "x" => json!({ "acton": "delete" }),
+                "j" => json!({ "notify": "custom j" }),
+                "e" => return Err(PrimError::internal("boom")),
+                _ => serde_json::Value::Null,
+            })
+        },
+    );
+    f.init = |info| Ok(json!({ "count": 0, "title": info.title }));
+    f
+}
+
+fn flow() -> Fake {
+    let mut f = Fake::new(|i| Ok(text_node(i.state["mode"].as_str().unwrap_or("none")))).keys(
+        &[
+            ("n", ""),
+            ("j", "down and note"),
+            ("1", "page 1 (detail only)"),
+        ],
+        |key, i| {
+            Ok(match key {
+                "n" => json!({ "state": { "mode": "new" } }),
+                "j" => json!({ "notify": "j", "pass": true }),
+                _ if i.state["mode"] == "new" => json!({ "state": { "mode": "page1" } }),
+                _ => json!({ "pass": true }),
+            })
+        },
+    );
+    f.on_result = |_, result| {
+        Ok(if result["ok"] == true && result["action"] == "create" {
+            json!({ "state": { "mode": "closed" }, "refresh": true })
+        } else {
+            let error = result["error"].as_str().unwrap_or_default();
+            json!({ "notify": format!("failed: {error}") })
+        })
+    };
+    f
+}
 
 fn text(t: &Toy) -> &str {
     match t {
@@ -42,26 +97,27 @@ fn text(t: &Toy) -> &str {
 
 #[tokio::test]
 async fn renders_the_toy_tree() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(d.path(), LIST_VIEW, &["a", "b", "c"]).await;
+    let v = open(list_view(), &["a", "b", "c"]).await;
     assert_eq!(v.view_name(), Some("items.tui"));
     assert_eq!(ids(&v.render().await.unwrap()), ["a", "b", "c"]);
 }
 
 #[tokio::test]
 async fn init_sets_state_from_tab_info() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(d.path(), RICH, &["a", "b"]).await;
+    let v = open(rich(), &["a", "b"]).await;
     assert_eq!(v.state(), &json!({ "count": 0, "title": "Items" }));
     assert_eq!(text(&v.render().await.unwrap()), "Items:0:2");
 }
 
 #[tokio::test]
 async fn invalid_trees_name_the_view_and_path() {
-    let d = tempfile::tempdir().unwrap();
     let v = open(
-        d.path(),
-        r#"{ render = function() return { type = "list", children = { { type = "text", text = "ok" }, { type = "text", text = 5 } } } end }"#,
+        Fake::new(|_| {
+            Ok(json!({ "type": "list", "children": [
+                { "type": "text", "text": "ok" },
+                { "type": "text", "text": 5 },
+            ] }))
+        }),
         &["a"],
     )
     .await;
@@ -83,13 +139,7 @@ async fn invalid_trees_name_the_view_and_path() {
 
 #[tokio::test]
 async fn unknown_widget_types_are_tree_errors() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(
-        d.path(),
-        r#"{ render = function() return { type = "gauge" } end }"#,
-        &[],
-    )
-    .await;
+    let v = open(Fake::new(|_| Ok(json!({ "type": "gauge" }))), &[]).await;
     let e = v.render().await.unwrap_err();
     assert!(matches!(e, ViewError::Tree { .. }), "{e:?}");
     assert!(e.to_string().contains("gauge"), "{e}");
@@ -97,8 +147,7 @@ async fn unknown_widget_types_are_tree_errors() {
 
 #[tokio::test]
 async fn state_effects_persist_across_keys_and_renders() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a", "b"]).await;
+    let mut v = open(rich(), &["a", "b"]).await;
     assert_eq!(v.key("n").await.unwrap(), Some(vec![]));
     assert_eq!(v.key("n").await.unwrap(), Some(vec![]));
     assert_eq!(v.state()["count"], 2);
@@ -107,8 +156,7 @@ async fn state_effects_persist_across_keys_and_renders() {
 
 #[tokio::test]
 async fn every_effect_kind_reaches_the_frontend() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a", "b"]).await;
+    let mut v = open(rich(), &["a", "b"]).await;
     v.apply_snapshot({
         let mut s = snap(2, &["a", "b", "c"]);
         s.rows[2] = row("c", "closed");
@@ -160,8 +208,7 @@ async fn every_effect_kind_reaches_the_frontend() {
 
 #[tokio::test]
 async fn action_rows_default_to_the_selection() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a", "b", "c"]).await;
+    let mut v = open(rich(), &["a", "b", "c"]).await;
     v.key("down").await.unwrap();
     v.key("space").await.unwrap();
     v.key("G").await.unwrap();
@@ -177,8 +224,7 @@ async fn action_rows_default_to_the_selection() {
 
 #[tokio::test]
 async fn unknown_effects_suggest_the_right_one() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a"]).await;
+    let mut v = open(rich(), &["a"]).await;
     let e = v.key("x").await.unwrap_err();
     match &e {
         ViewError::Effects { view, key, message } => {
@@ -191,8 +237,7 @@ async fn unknown_effects_suggest_the_right_one() {
 
 #[tokio::test]
 async fn views_override_builtin_keys() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a", "b"]).await;
+    let mut v = open(rich(), &["a", "b"]).await;
     assert_eq!(
         v.key("j").await.unwrap().unwrap(),
         [Effect::Notify("custom j".into())]
@@ -209,8 +254,7 @@ async fn views_override_builtin_keys() {
 
 #[tokio::test]
 async fn builtin_navigation_and_selection() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), LIST_VIEW, &["a", "b", "c", "d"]).await;
+    let mut v = open(list_view(), &["a", "b", "c", "d"]).await;
     assert_eq!(v.cursor(), Some(0));
     v.key("j").await.unwrap();
     v.key("j").await.unwrap();
@@ -248,8 +292,7 @@ async fn builtin_navigation_and_selection() {
 
 #[tokio::test]
 async fn keymaps_are_configurable() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), LIST_VIEW, &["a", "b"]).await;
+    let mut v = open(list_view(), &["a", "b"]).await;
     v.set_keymap(KeyMap {
         down: vec!["n".into()],
         ..KeyMap::default()
@@ -261,8 +304,7 @@ async fn keymaps_are_configurable() {
 
 #[tokio::test]
 async fn cursor_stays_on_its_row_when_a_row_is_inserted_above() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), LIST_VIEW, &["a", "b", "c"]).await;
+    let mut v = open(list_view(), &["a", "b", "c"]).await;
     v.key("j").await.unwrap();
     assert_eq!(v.focused().unwrap().id.0, "b");
     v.apply_delta(&delta(
@@ -285,8 +327,7 @@ async fn cursor_stays_on_its_row_when_a_row_is_inserted_above() {
 
 #[tokio::test]
 async fn cursor_keeps_its_index_when_the_focused_row_goes() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), LIST_VIEW, &["a", "b", "c"]).await;
+    let mut v = open(list_view(), &["a", "b", "c"]).await;
     v.key("j").await.unwrap();
     v.key("space").await.unwrap();
     v.apply_delta(&delta(1, vec![RowOp::Remove { id: "b".into() }]))
@@ -305,13 +346,18 @@ async fn cursor_keeps_its_index_when_the_focused_row_goes() {
 
 #[tokio::test]
 async fn queries_filter_and_report_problems() {
-    let d = tempfile::tempdir().unwrap();
     let mut v = open(
-        d.path(),
-        r#"{ render = function(m)
-            local out = { { type = "text", text = m.query .. "|" .. #m.query_problems .. "|" .. m.shown .. "/" .. m.total } }
-            for _, r in m.rows do table.insert(out, { type = "text", text = r.id }) end
-            return { type = "list", children = out } end }"#,
+        Fake::new(|i| {
+            let m = &i.model;
+            let head = format!(
+                "{}|{}|{}/{}",
+                m.query,
+                m.query_problems.len(),
+                m.shown,
+                m.total
+            );
+            Ok(rows_list(Some(head), i))
+        }),
         &[],
     )
     .await;
@@ -339,20 +385,26 @@ async fn queries_filter_and_report_problems() {
 
 #[tokio::test]
 async fn windows_send_only_visible_rows() {
-    let d = tempfile::tempdir().unwrap();
     let mut v = open(
-        d.path(),
-        r#"{ render = function(m)
-            local out = { { type = "text", text = m.window.first .. "," .. m.window.count .. "," .. m.shown .. "," .. m.cursor .. "," .. m.cursor_row } }
-            for _, r in m.rows do table.insert(out, { type = "text", text = r.id }) end
-            return { type = "list", children = out } end }"#,
+        Fake::new(|i| {
+            let m = &i.model;
+            let head = format!(
+                "{},{},{},{},{}",
+                m.window.map_or(0, |w| w.first),
+                m.rows.len(),
+                m.shown,
+                m.cursor.unwrap_or(0),
+                m.cursor_in_rows().unwrap_or(0)
+            );
+            Ok(rows_list(Some(head), i))
+        }),
         &["a", "b", "c", "d", "e", "f"],
     )
     .await;
     v.set_window_height(Some(3));
     assert_eq!(
         ids(&v.render().await.unwrap()),
-        ["1,3,6,1,1", "a", "b", "c"]
+        ["0,3,6,0,0", "a", "b", "c"]
     );
     for _ in 0..4 {
         v.key("j").await.unwrap();
@@ -360,14 +412,14 @@ async fn windows_send_only_visible_rows() {
     assert_eq!(v.window(), Some(Window { first: 2, count: 3 }));
     assert_eq!(
         ids(&v.render().await.unwrap()),
-        ["3,3,6,5,3", "c", "d", "e"]
+        ["2,3,6,4,2", "c", "d", "e"]
     );
     v.key("pagedown").await.unwrap();
     assert_eq!(v.cursor(), Some(5), "pages by the window height");
     v.key("g").await.unwrap();
     assert_eq!(
         ids(&v.render().await.unwrap()),
-        ["1,3,6,1,1", "a", "b", "c"]
+        ["0,3,6,0,0", "a", "b", "c"]
     );
     // Shrinking the list keeps the window inside it.
     v.key("G").await.unwrap();
@@ -379,9 +431,7 @@ async fn windows_send_only_visible_rows() {
 
 #[tokio::test]
 async fn instances_of_a_tab_share_nothing() {
-    let d = tempfile::tempdir().unwrap();
-    view_pkg(d.path(), "tui", RICH);
-    let h = host(d.path()).await;
+    let h = host(rich());
     let mut a: TabView<Toy> = h.open(info(true)).await;
     let mut b: TabView<Toy> = h.open(info(true)).await;
     a.apply_snapshot(snap(1, &["x", "y"]));
@@ -401,8 +451,7 @@ async fn instances_of_a_tab_share_nothing() {
 
 #[tokio::test]
 async fn a_gap_asks_for_a_resync() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), LIST_VIEW, &["a"]).await;
+    let mut v = open(list_view(), &["a"]).await;
     let e = v
         .apply_delta(&delta(5, vec![RowOp::Remove { id: "a".into() }]))
         .unwrap_err();
@@ -423,10 +472,8 @@ async fn a_gap_asks_for_a_resync() {
 
 #[tokio::test]
 async fn a_surface_without_a_view_gets_the_default_table() {
-    let d = tempfile::tempdir().unwrap();
-    view_pkg(d.path(), "tui", LIST_VIEW);
-    let h = host_with(d.path(), Surface::Gui, Limits::default()).await;
-    assert_eq!(h.view_name("items"), None);
+    let source = Arc::new(Views::new(Surface::Tui).with("items", list_view()));
+    let h = ViewHost::with_source(Surface::Gui, source);
     let mut v: TabView<Toy> = h.open(info(true)).await;
     v.apply_snapshot(snap(1, &["a", "b"]));
     assert_eq!(v.view_name(), None);
@@ -445,8 +492,7 @@ async fn a_surface_without_a_view_gets_the_default_table() {
 
 #[tokio::test]
 async fn render_errors_are_contained() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a"]).await;
+    let mut v = open(rich(), &["a"]).await;
     let e = v.key("e").await.unwrap_err();
     assert!(
         matches!(&e, ViewError::Call { phase, .. } if phase == "key `e`"),
@@ -458,45 +504,10 @@ async fn render_errors_are_contained() {
 }
 
 #[tokio::test]
-async fn runaway_views_hit_the_budget_and_stay_contained() {
-    let d = tempfile::tempdir().unwrap();
-    view_pkg(
-        d.path(),
-        "tui",
-        r#"{ render = function(m) if m.state.spin then while true do end end return { type = "text", text = "fine" } end,
-             init = function() return { spin = true } end }"#,
-    );
-    let h = host_with(
-        d.path(),
-        Surface::Tui,
-        Limits {
-            instructions: 100_000,
-            timeout: Duration::from_secs(5),
-            ..Limits::default()
-        },
-    )
-    .await;
-    let v: TabView<Toy> = h.open(info(true)).await;
-    let e = v.render().await.unwrap_err();
-    match &e {
-        ViewError::Call { error, phase, .. } => {
-            assert_eq!(phase, "render");
-            assert_eq!(error.kind, vett_engine::ErrKind::Budget, "{error}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_ne!(e.to_text(), "");
-}
-
-#[tokio::test]
 async fn init_failures_show_on_render() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(
-        d.path(),
-        r#"{ init = function() error("no init") end, render = function() return { type = "text", text = "x" } end }"#,
-        &[],
-    )
-    .await;
+    let mut f = Fake::new(|_| Ok(text_node("x")));
+    f.init = |_| Err(PrimError::internal("no init"));
+    let v = open(f, &[]).await;
     let e = v.render().await.unwrap_err();
     assert!(
         matches!(&e, ViewError::Call { phase, .. } if phase == "init"),
@@ -506,89 +517,21 @@ async fn init_failures_show_on_render() {
 }
 
 #[tokio::test]
-async fn views_cannot_reach_daemon_primitives() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(
-        d.path(),
-        r#"{ render = function() return { type = "text", text = tostring(vett.pr) } end,
-             keys = { p = { run = function() return { notify = vett.pr.list() } end } } }"#,
-        &["a"],
-    )
-    .await;
-    assert_eq!(text(&v.render().await.unwrap()), "nil");
-    let mut v = v;
-    let e = v.key("p").await.unwrap_err();
-    let msg = e.to_text();
-    assert!(msg.contains("attempt to index nil"), "{msg}");
-}
-
-#[tokio::test]
-async fn views_can_use_the_view_primitives() {
-    let d = tempfile::tempdir().unwrap();
-    let v = open(
-        d.path(),
-        r#"{ render = function()
-            local now = vett.view.now()
-            return { type = "list", children = {
-              { type = "text", text = now },
-              { type = "text", text = vett.view.format_age({ at = now }) },
-              { type = "text", text = vett.view.format_age({ at = "2000-01-01T00:00:00Z" }) },
-            } } end }"#,
-        &[],
-    )
-    .await;
-    let out = ids(&v.render().await.unwrap());
-    assert!(out[0].parse::<jiff::Timestamp>().is_ok(), "{out:?}");
-    assert_eq!(out[1], "just now");
-    assert!(out[2].ends_with("y ago"), "{out:?}");
-}
-
-#[tokio::test]
-async fn untrusted_project_views_do_not_load() {
-    let root = tempfile::tempdir().unwrap();
-    view_pkg(&root.path().join(".vett/lua"), "tui", LIST_VIEW);
-    let cfg = tempfile::tempdir().unwrap();
-    let mut trust = vett_lua::TrustStore::load(cfg.path().join("trust.json")).unwrap();
-    let h = project_host(root.path(), &trust).await;
-    assert_eq!(h.view_name("items"), None);
-    let v: TabView<Toy> = h.open(info(true)).await;
-    assert!(matches!(v.render().await.unwrap(), Toy::Table { .. }));
-
-    trust
-        .trust(root.path(), vett_engine::Caps::empty(), vec![])
-        .unwrap();
-    let h = project_host(root.path(), &trust).await;
-    assert_eq!(h.view_name("items").as_deref(), Some("items.tui"));
-}
-
-async fn project_host(root: &std::path::Path, trust: &vett_lua::TrustStore) -> vett_view::ViewHost {
-    vett_view::ViewHost::builder(Surface::Tui)
-        .project(root, trust)
-        .build()
-        .await
-}
-
-#[tokio::test]
-async fn render_and_keys_get_model_and_state_as_two_arguments() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(
-        d.path(),
-        r#"{
-          init = function() return { n = 1 } end,
-          render = function(model, state)
-            return { type = "text", text = state.n .. "/" .. model.state.n }
-          end,
-          keys = {
-            ["."] = { help = "repeat", run = function(model, state) return { state = { n = state.n + 1 } } end },
-            ["ctrl+."] = { run = function(model, state) return { notify = "dot " .. model.state.n } end },
-          },
-        }"#,
-        &["a"],
-    )
-    .await;
-    assert_eq!(text(&v.render().await.unwrap()), "1/1");
+async fn any_key_name_binds_and_sees_the_state() {
+    let mut f = Fake::new(|i| Ok(text_node(i.state["n"].to_string()))).keys(
+        &[(".", "repeat"), ("ctrl+.", "")],
+        |key, i| {
+            Ok(match key {
+                "." => json!({ "state": { "n": i.state["n"].as_u64().unwrap_or(0) + 1 } }),
+                _ => json!({ "notify": format!("dot {}", i.state["n"]) }),
+            })
+        },
+    );
+    f.init = |_| Ok(json!({ "n": 1 }));
+    let mut v = open(f, &["a"]).await;
+    assert_eq!(text(&v.render().await.unwrap()), "1");
     assert_eq!(v.key(".").await.unwrap(), Some(vec![]));
-    assert_eq!(text(&v.render().await.unwrap()), "2/2");
+    assert_eq!(text(&v.render().await.unwrap()), "2");
     assert_eq!(
         v.key("ctrl+.").await.unwrap().unwrap(),
         [Effect::Notify("dot 2".into())]
@@ -601,40 +544,8 @@ async fn render_and_keys_get_model_and_state_as_two_arguments() {
 }
 
 #[tokio::test]
-async fn dashed_view_names_are_not_views() {
-    let d = tempfile::tempdir().unwrap();
-    write_pkg(
-        d.path(),
-        "items",
-        &[(
-            "init.luau",
-            r#"return vett.package{ name = "items", version = "1.0.0", views = { ["items-tui"] = { render = function() return { type = "text", text = "x" } end } } }"#,
-        )],
-    );
-    let h = host(d.path()).await;
-    assert_eq!(h.view_name("items"), None);
-}
-
-const FLOW: &str = r#"{
-  render = function(model, state) return { type = "text", text = tostring(state.mode) } end,
-  keys = {
-    n = { run = function() return { state = { mode = "new" } } end },
-    j = { help = "down and note", run = function() return { notify = "j", pass = true } end },
-    ["1"] = { help = "page 1 (detail only)", run = function(model, state)
-      if state.mode == "new" then return { state = { mode = "page1" } } end
-      return { pass = true }
-    end },
-  },
-  on_result = function(model, state, result)
-    if result.ok and result.action == "create" then return { state = { mode = "closed" }, refresh = true } end
-    return { notify = "failed: " .. tostring(result.error) }
-  end,
-}"#;
-
-#[tokio::test]
 async fn pass_runs_the_builtin_too_and_on_result_reacts() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), FLOW, &["a", "b"]).await;
+    let mut v = open(flow(), &["a", "b"]).await;
     let before = v.cursor();
     let fx = v.key("j").await.unwrap().unwrap();
     assert_eq!(fx, vec![Effect::Notify("j".into())]);
@@ -661,8 +572,7 @@ async fn pass_runs_the_builtin_too_and_on_result_reacts() {
 
 #[tokio::test]
 async fn views_without_on_result_ignore_results() {
-    let d = tempfile::tempdir().unwrap();
-    let mut v = open(d.path(), RICH, &["a"]).await;
+    let mut v = open(rich(), &["a"]).await;
     assert_eq!(
         v.on_result(json!({"action": "x", "ok": true}))
             .await

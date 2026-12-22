@@ -1,4 +1,4 @@
-//! `vett-gui`: the desktop window over the daemon's models. Tabs are Luau `gui` views
+//! `vett-gui`: the desktop window over the daemon's models. Tabs are package views
 //! ([`scripted`]); the binary (`main.rs`) only resolves paths and opens the window.
 
 pub mod components;

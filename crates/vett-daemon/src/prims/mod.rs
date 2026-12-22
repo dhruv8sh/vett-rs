@@ -1,4 +1,4 @@
-//! The daemon's primitives: everything Luau packages and plugins can ask the daemon to do.
+//! The daemon's primitives: everything packages and plugins can ask the daemon to do.
 //!
 //! Each primitive wraps the same handler the REST route uses, so both doors behave the same:
 //! a primitive builds the handler's extractors from its arguments and unwraps its JSON.
@@ -56,7 +56,7 @@ const DOMAIN_COVERAGE: &[&[(&str, Coverage)]] = &[
     worktrees::COVERAGE,
 ];
 
-/// Every REST handler (`module::function`) and how scripts reach it.
+/// Every REST handler (`module::function`) and how packages reach it.
 pub fn coverage() -> impl Iterator<Item = &'static (&'static str, Coverage)> {
     DOMAIN_COVERAGE.iter().flat_map(|c| c.iter())
 }
@@ -115,7 +115,7 @@ impl From<ApiError> for PrimError {
     }
 }
 
-/// How a REST handler is reachable from scripts.
+/// How a REST handler is reachable from packages.
 #[derive(Debug, Clone, Copy)]
 pub enum Coverage {
     /// Wrapped by this primitive.
@@ -186,29 +186,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Every primitive's argument and result types are valid Luau, so `vett api stubs`
-    /// produces a declaration file editors accept.
-    #[test]
-    fn every_primitive_type_is_valid_luau() {
-        let lua = mlua::Lua::new();
-        let reg = registry().unwrap();
-        let mut bad = Vec::new();
-        for e in reg.iter() {
-            for (what, t) in [("args", e.args_type()), ("result", e.ret_type())] {
-                let src = format!("type T = {t}\nlocal x: T? = nil\nreturn x");
-                if let Err(err) = lua.load(&src).into_function() {
-                    bad.push(format!("{} {what}: {t}\n  {err}", e.full()));
-                }
-            }
-        }
-        assert!(bad.is_empty(), "invalid Luau types:\n{}", bad.join("\n"));
-        // And the whole declaration file is generated deterministically.
-        assert_eq!(
-            vett_engine::stubs::luau_declarations(&reg),
-            vett_engine::stubs::luau_declarations(&registry().unwrap())
-        );
     }
 
     #[test]

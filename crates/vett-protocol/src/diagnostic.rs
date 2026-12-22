@@ -1,4 +1,4 @@
-//! Diagnostics: problems found loading or running Luau packages.
+//! Diagnostics: problems found loading or running packages.
 
 use serde::{Deserialize, Serialize};
 

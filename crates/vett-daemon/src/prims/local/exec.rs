@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use vett_engine::{Cx, ErrKind, LuauType, PrimError};
+use vett_engine::{Cx, ErrKind, PrimError};
 
 use super::confine::Roots;
 
@@ -24,7 +24,7 @@ pub const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 const PASSED_ENV: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER"];
 
 /// What to run.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecReq {
     /// The program and its arguments. `argv[1]` is the program: a name looked up in `PATH`,
     /// or a path. Never run through a shell.
@@ -44,7 +44,7 @@ pub struct ExecReq {
 }
 
 /// How a run ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecDto {
     /// The exit code; `nil` when a signal ended the program (or the timeout did).
     pub status: Option<i32>,
@@ -58,7 +58,7 @@ pub struct ExecDto {
 }
 
 /// What `exec.run` would run. Environment values are left out: they may be secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecPreviewDto {
     pub would_call: String,
     pub program: String,
@@ -97,17 +97,14 @@ impl Plan {
 }
 
 /// Fails with `Denied` unless the caller may run `program` (a project's packages only what
-/// `vett trust --allow-exec` listed).
+/// their exec allowlist names).
 pub fn check_allowed(cx: &Cx, program: &str) -> Result<(), PrimError> {
     if cx.exec_allowed(program) {
         Ok(())
     } else {
         Err(PrimError::new(
             ErrKind::Denied,
-            format!(
-                "`{program}` is not in this project's exec allowlist; allow it with \
-                 `vett trust --allow-exec {program}`"
-            ),
+            format!("`{program}` is not in this project's exec allowlist"),
         ))
     }
 }
@@ -324,7 +321,7 @@ mod tests {
         assert!(check_allowed(&p, "cargo").is_ok());
         let e = check_allowed(&p, "rm").unwrap_err();
         assert_eq!(e.kind, ErrKind::Denied);
-        assert!(e.message.contains("`rm`") && e.message.contains("vett trust --allow-exec"));
+        assert!(e.message.contains("`rm`") && e.message.contains("exec allowlist"));
         assert!(check_allowed(&p, "/usr/bin/cargo").is_err());
         assert!(check_allowed(&cx(Source::UserGlobal, &[]), "rm").is_ok());
         assert!(check_allowed(&cx(Source::FirstParty, &[]), "anything").is_ok());

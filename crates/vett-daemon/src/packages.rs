@@ -1,24 +1,27 @@
-//! The daemon's Luau side: the package host, plugins, tab models, and what drives them.
+//! What installed packages add to the daemon, and what drives their tab models.
 //!
-//! - Packages load from three layers: first-party (compiled in), the person's
-//!   `<config>/lua`, and each registered project's `.vett/` when `vett trust` covers it
-//!   unchanged. Plugins packages declare start here; their methods become `plugin.*`
-//!   primitives.
-//! - Daemon events run the packages' hooks (`vett.hook.on`) and refresh the tabs that
-//!   listen for them; bursts are coalesced. `refresh_every` timers refresh the rest.
-//! - Registering or removing a project, or `vett trust`, reloads everything: the new host
-//!   and models replace the old ones in one step, and model clients are told.
+//! - A [`PackageHost`] is where packages come from. It names the method plugins to start
+//!   (their methods become `plugin.*` primitives), then loads one generation of
+//!   [`Packages`]: tabs, commands, event hooks.
+//! - Daemon events run the packages' hooks and refresh the tabs that listen for them;
+//!   bursts are coalesced. `refresh_every` timers refresh the rest.
+//! - Registering or removing a project, or `POST /v1/scripts/reload`, loads everything
+//!   again: the new packages and models replace the old ones in one step, and model
+//!   clients are told.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use vett_engine::{Caps, Journal, Registry, Services};
-use vett_lua::{Host, TrustStore};
-use vett_model::Models;
-use vett_protocol::{Diagnostic, ServerMsg, Severity, TabId};
+use vett_api::ScriptPackageDto;
+use vett_engine::{CallOpts, ErrKind, Journal, PrimError, Registry, Services};
+use vett_model::{Models, TabDecl};
+use vett_plugin::PluginSpec;
+use vett_protocol::{Diagnostic, ServerMsg, TabId};
 
 use crate::state::{AppState, WeakState};
 
@@ -27,16 +30,110 @@ pub const COALESCE: Duration = Duration::from_millis(200);
 /// Journal entries kept (mutating calls and previews).
 pub const JOURNAL_CAP: usize = 10_000;
 
-/// One generation of the host and its models.
+/// What a [`PackageHost`] loads packages against.
+pub struct HostContext {
+    /// Every primitive, plugin methods included.
+    pub registry: Registry,
+    /// The services primitives run over.
+    pub services: Arc<Services>,
+    /// Where mutating calls and previews are recorded.
+    pub journal: Arc<Journal>,
+}
+
+/// Where packages come from.
+#[async_trait]
+pub trait PackageHost: Send + Sync {
+    /// The method plugins the installed packages declare, started before [`Self::load`].
+    async fn plugins(&self) -> Vec<PluginSpec> {
+        Vec::new()
+    }
+
+    /// Loads the installed packages: one generation.
+    async fn load(&self, context: HostContext) -> Arc<dyn Packages>;
+}
+
+/// One loaded generation of packages. Problems loading them are diagnostics, not errors:
+/// one broken package never stops the others.
+#[async_trait]
+pub trait Packages: Send + Sync {
+    /// What loaded.
+    fn list(&self) -> Vec<ScriptPackageDto>;
+
+    /// The tabs the packages declare.
+    fn tabs(&self) -> Vec<TabDecl>;
+
+    /// The person's choice and order of tabs; `None` shows them all.
+    fn tab_order(&self) -> Option<Vec<String>>;
+
+    /// Problems found loading or running packages.
+    fn diagnostics(&self) -> Vec<Diagnostic>;
+
+    /// Runs the command `name` under `opts`, which its primitive calls must honor.
+    async fn run_command(
+        &self,
+        name: &str,
+        args: Value,
+        opts: CallOpts,
+    ) -> Result<Value, PrimError>;
+
+    /// Runs the hooks listening for the daemon event `kind`.
+    async fn on_event(&self, kind: &str, payload: Value);
+}
+
+/// The host of a daemon with no packages installed: no tabs, commands or hooks.
+pub struct NoPackages;
+
+#[async_trait]
+impl PackageHost for NoPackages {
+    async fn load(&self, _context: HostContext) -> Arc<dyn Packages> {
+        Arc::new(NoPackages)
+    }
+}
+
+#[async_trait]
+impl Packages for NoPackages {
+    fn list(&self) -> Vec<ScriptPackageDto> {
+        Vec::new()
+    }
+
+    fn tabs(&self) -> Vec<TabDecl> {
+        Vec::new()
+    }
+
+    fn tab_order(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+
+    async fn run_command(
+        &self,
+        name: &str,
+        _args: Value,
+        _opts: CallOpts,
+    ) -> Result<Value, PrimError> {
+        Err(PrimError::new(
+            ErrKind::NotFound,
+            format!("no command `{name}`: no packages are installed"),
+        ))
+    }
+
+    async fn on_event(&self, _kind: &str, _payload: Value) {}
+}
+
+/// One generation of the packages and their models.
 pub struct Loaded {
-    pub host: Arc<Host>,
+    pub packages: Arc<dyn Packages>,
     pub models: Arc<Models>,
     pub generation: u64,
 }
 
-pub struct Scripting {
+pub struct PackageRuntime {
     state: WeakState,
     pub journal: Arc<Journal>,
+    host: Arc<dyn PackageHost>,
     plugins: vett_plugin::PluginHost,
     loaded: RwLock<Arc<Loaded>>,
     reload_lock: tokio::sync::Mutex<()>,
@@ -58,35 +155,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn lua_diag(d: &vett_lua::Diagnostic) -> Diagnostic {
-    let mut message = d.message.clone();
-    if let Some(tb) = &d.traceback {
-        message = format!("{message}\n{tb}");
-    }
-    Diagnostic {
-        source: "loader".into(),
-        package: Some(d.package.clone()),
-        file: d.file.clone(),
-        line: d.line,
-        message,
-        severity: match d.severity {
-            vett_lua::Severity::Error => Severity::Error,
-            vett_lua::Severity::Warning => Severity::Warning,
-        },
-    }
-}
-
-impl Scripting {
+impl PackageRuntime {
     /// Loads everything, installs itself in the state, and starts the event bridge.
-    pub async fn start(state: &AppState) -> Arc<Scripting> {
+    pub async fn start(state: &AppState, host: Arc<dyn PackageHost>) -> Arc<PackageRuntime> {
         let (generation, _) = watch::channel(0);
         let (events, _) = broadcast::channel(256);
         let journal = Arc::new(Journal::new(JOURNAL_CAP));
         let plugins = vett_plugin::PluginHost::new(env!("CARGO_PKG_VERSION"));
-        let first = Self::build(state, &journal, &plugins, 1).await;
-        let s = Arc::new(Scripting {
+        let first = Self::build(state, host.as_ref(), &journal, &plugins, 1).await;
+        let s = Arc::new(PackageRuntime {
             state: state.downgrade(),
             journal,
+            host,
             plugins,
             loaded: RwLock::new(Arc::new(first)),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -95,8 +175,8 @@ impl Scripting {
             scheduled: Mutex::new(HashSet::new()),
             timers: Mutex::new(Vec::new()),
         });
-        if state.scripting.set(s.clone()).is_err() {
-            tracing::error!("scripting started twice");
+        if state.packages.set(s.clone()).is_err() {
+            tracing::error!("the package runtime started twice");
         }
         s.arm_timers();
         tokio::spawn(s.clone().bridge_events(state.bus.subscribe()));
@@ -106,88 +186,62 @@ impl Scripting {
 
     async fn build(
         state: &AppState,
+        host: &dyn PackageHost,
         journal: &Arc<Journal>,
         plugins: &vett_plugin::PluginHost,
         generation: u64,
     ) -> Loaded {
         let base = crate::prims::registry().expect("daemon primitives are sound (tested)");
-        let host = Self::host(state, journal, base.clone()).await;
-        // Plugins packages declare: start them and load again with their methods.
-        let host = match Self::start_plugins(state, plugins, &host).await {
-            Some(extra) if !extra.is_empty() => match base.with_dynamic(extra) {
-                Ok(reg) => Self::host(state, journal, reg).await,
-                Err(e) => {
-                    tracing::error!(error = %e, "plugin methods clash with primitives");
-                    host
-                }
-            },
-            _ => host,
+        let methods = Self::start_plugins(plugins, host.plugins().await).await;
+        let registry = match base.with_dynamic(methods) {
+            Ok(registry) => registry,
+            Err(e) => {
+                tracing::error!(error = %e, "plugin methods clash with primitives");
+                base
+            }
         };
-        let models = Models::load(host.clone(), journal.clone(), state.clock.now());
-        Loaded {
-            host,
-            models: Arc::new(models),
-            generation,
-        }
-    }
-
-    async fn host(state: &AppState, journal: &Arc<Journal>, registry: Registry) -> Arc<Host> {
         let services = Services::new()
             .with(Arc::new(state.downgrade()))
             .with(Arc::new(crate::prims::local::Notifier(
                 state.notifier.clone(),
             )));
-        let mut b = Host::builder(registry)
-            .services(Arc::new(services))
-            .journal(journal.clone())
-            .user_dir(&state.paths.lua_dir());
-        match TrustStore::load(state.paths.trust_file()) {
-            Ok(trust) => match state.projects.list().await {
-                Ok(projects) => {
-                    for p in projects {
-                        b = b.project(std::path::Path::new(&p.root), &trust);
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "cannot list projects for their packages"),
-            },
-            Err(e) => tracing::warn!(error = %e, "trust file unreadable: no project packages load"),
+        let packages = host
+            .load(HostContext {
+                registry,
+                services: Arc::new(services),
+                journal: journal.clone(),
+            })
+            .await;
+        let models = Models::load(
+            packages.tabs(),
+            packages.tab_order().as_deref(),
+            journal.clone(),
+            state.clock.now(),
+        );
+        Loaded {
+            packages,
+            models: Arc::new(models),
+            generation,
         }
-        Arc::new(b.build().await)
     }
 
     async fn start_plugins(
-        state: &AppState,
         plugins: &vett_plugin::PluginHost,
-        host: &Host,
-    ) -> Option<Vec<vett_engine::DynPrimitive>> {
+        specs: Vec<PluginSpec>,
+    ) -> Vec<vett_engine::DynPrimitive> {
         plugins.stop_all().await;
         let mut out = Vec::new();
-        for pkg in host.packages() {
-            for (name, spec) in &pkg.plugins {
-                if !pkg.granted.contains(Caps::PLUGIN) {
-                    tracing::warn!(package = %pkg.name, plugin = %name, "plugin needs the `plugin` cap; not started");
-                    continue;
-                }
-                let cwd = std::path::PathBuf::from(&pkg.location);
-                let cwd = if cwd.is_dir() {
-                    cwd
-                } else {
-                    state.paths.data_dir.clone()
-                };
-                let mut ps = vett_plugin::PluginSpec::new(name.clone(), spec.cmd.clone(), cwd);
-                ps.max_caps = pkg.granted;
-                match plugins.start(ps).await {
-                    Ok(methods) => out.extend(methods),
-                    Err(e) => {
-                        tracing::warn!(package = %pkg.name, plugin = %name, error = %e, "plugin failed to start");
-                    }
-                }
+        for spec in specs {
+            let name = spec.name.clone();
+            match plugins.start(spec).await {
+                Ok(methods) => out.extend(methods),
+                Err(e) => tracing::warn!(plugin = %name, error = %e, "plugin failed to start"),
             }
         }
-        Some(out)
+        out
     }
 
-    /// The current host and models.
+    /// The current packages and models.
     pub fn loaded(&self) -> Arc<Loaded> {
         read(&self.loaded).clone()
     }
@@ -200,10 +254,10 @@ impl Scripting {
         self.events.subscribe()
     }
 
-    /// Package and model problems, for clients and `vett lua check`.
+    /// Package and model problems, for clients.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let l = self.loaded();
-        let mut d: Vec<Diagnostic> = l.host.diagnostics().iter().map(lua_diag).collect();
+        let mut d = l.packages.diagnostics();
         d.extend(l.models.diagnostics().iter().cloned());
         d
     }
@@ -215,7 +269,14 @@ impl Scripting {
             return;
         };
         let generation = self.loaded().generation + 1;
-        let next = Self::build(&state, &self.journal, &self.plugins, generation).await;
+        let next = Self::build(
+            &state,
+            self.host.as_ref(),
+            &self.journal,
+            &self.plugins,
+            generation,
+        )
+        .await;
         *self
             .loaded
             .write()
@@ -223,7 +284,7 @@ impl Scripting {
         self.arm_timers();
         // Sessions resubscribe on the new generation, which refreshes what they watch.
         self.generation.send_replace(generation);
-        tracing::info!(generation, "scripts reloaded");
+        tracing::info!(generation, "packages reloaded");
     }
 
     fn arm_timers(self: &Arc<Self>) {
@@ -281,7 +342,7 @@ impl Scripting {
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(
                         missed = n,
-                        "script event bridge lagged; refreshing every tab"
+                        "package event bridge lagged; refreshing every tab"
                     );
                     self.refresh_all();
                 }
@@ -313,15 +374,9 @@ impl Scripting {
             self.schedule(tab);
         }
         // Hooks run apart from the bus so a slow hook never delays events.
-        let host = l.host.clone();
+        let packages = l.packages.clone();
         let kind = kind.to_owned();
-        tokio::spawn(async move {
-            for o in host.emit(&kind, payload).await {
-                if let Err(e) = o.result {
-                    tracing::warn!(package = %o.package, hook = %kind, error = %e.message, "hook failed");
-                }
-            }
-        });
+        tokio::spawn(async move { packages.on_event(&kind, payload).await });
     }
 
     async fn bridge_plugins(self: Arc<Self>) {

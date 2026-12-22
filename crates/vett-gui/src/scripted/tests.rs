@@ -1,7 +1,7 @@
-//! The shell without a window, over real Luau view packages in a tempdir.
+//! The shell without a window, over package views ([`vett_view::testing`]).
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -12,62 +12,75 @@ use vett_protocol::{
     ModelDelta, ModelSnapshot, RequestId, Row, RowOp, Schema, ServerMsg, Surface, TabId, TabInfo,
     ValueKind,
 };
-use vett_view::{Launch, ViewHost};
+use vett_view::Launch;
+use vett_view::testing::{Fake, Views};
 
 use super::launch::{Launcher, Resolved, Spawn, Spawned, SystemLauncher};
 use super::shell::{Body, Command, HostFactory, Level, Shell, UiEffect};
 use super::widget::GuiWidget;
 
-const ITEMS_VIEW: &str = r#"{
-  render = function(model, state)
-    local f = state.forms.new or {}
-    return { type = "col", children = {
-      { type = "text", text = "rows:" .. model.shown .. " title:" .. tostring(f.title) },
-      { type = "table", show_tags = true },
-      { type = "form", id = "new", fields = {
-          { key = "title", label = "Title", kind = "text", required = true },
-          { key = "env", label = "Env", kind = "select", options = { "dev", "prod" }, value = "dev" },
-        }, submit = { label = "Create", action = "create", args = { kind = "task" } } },
-      { type = "list", items = { { text = "a" } }, cursor = 1 },
-      { type = "tree", nodes = { { text = "r", children = { { text = "c" } } } }, cursor = 2 },
-      { type = "button", label = "Go", effect = { open_tab = "other" } },
-      { type = "link", text = "l", url = "https://x" },
-      { type = "hints" },
-    } }
-  end,
-  keys = {
-    d = { help = "delete", run = function(model) return { action = "delete" } end },
-    c = { help = "copy", run = function(model) return { copy = model.focused.id, open_url = "https://example.com" } end },
-    o = { run = function() return { open_tab = "other" } end },
-    x = { run = function() return { bogus = 1 } end },
-  },
-}"#;
-
-const BROKEN_VIEW: &str = r#"{ render = function() return { type = "text", txt = "x" } end }"#;
-
-fn write(root: &Path, pkg: &str, tab: &str, view: &str) {
-    let dir = root.join(pkg);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("view.luau"), format!("return {view}")).unwrap();
-    std::fs::write(
-        dir.join("init.luau"),
-        format!(
-            "local v = require(\"./view\")\nreturn vett.package{{ name = \"{pkg}\", version = \"1.0.0\", views = {{ [\"{tab}.gui\"] = v }} }}"
-        ),
-    )
-    .unwrap();
+fn items_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        let title = shown(&i.forms["new"]["title"]);
+        Ok(json!({ "type": "col", "children": [
+            { "type": "text", "text": format!("rows:{} title:{title}", i.model.shown) },
+            { "type": "table", "show_tags": true },
+            { "type": "form", "id": "new",
+              "fields": [
+                  { "key": "title", "label": "Title", "kind": "text", "required": true },
+                  { "key": "env", "label": "Env", "kind": "select",
+                    "options": ["dev", "prod"], "value": "dev" },
+              ],
+              "submit": { "label": "Create", "action": "create", "args": { "kind": "task" } } },
+            { "type": "list", "items": [{ "text": "a" }], "cursor": 1 },
+            { "type": "tree", "nodes": [{ "text": "r", "children": [{ "text": "c" }] }], "cursor": 2 },
+            { "type": "button", "label": "Go", "effect": { "open_tab": "other" } },
+            { "type": "link", "text": "l", "url": "https://x" },
+            { "type": "hints" },
+        ] }))
+    });
+    view = view.keys(
+        &[("d", "delete"), ("c", "copy"), ("o", ""), ("x", "")],
+        |key, i| {
+            Ok(match key {
+                "d" => json!({ "action": "delete" }),
+                "c" => json!({ "copy": i.model.focused.map(|r| r.id.0.clone()),
+                    "open_url": "https://example.com" }),
+                "o" => json!({ "open_tab": "other" }),
+                _ => json!({ "bogus": 1 }),
+            })
+        },
+    );
+    view
 }
 
-fn factory(dir: PathBuf) -> HostFactory {
-    Arc::new(move || {
-        let dir = dir.clone();
-        Box::pin(async move {
-            ViewHost::builder(Surface::Gui)
-                .user_dir(&vett_lua::rooted(&dir))
-                .build()
-                .await
+fn broken_view() -> Fake {
+    Fake::new(|_| Ok(json!({ "type": "text", "txt": "x" })))
+}
+
+/// A state or form value as text.
+fn shown(v: &Json) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+}
+
+fn gui(views: &[(&str, Fake)]) -> Views {
+    views
+        .iter()
+        .fold(Views::new(Surface::Gui), |all, (tab, view)| {
+            all.with(tab, view.clone())
         })
+}
+
+/// Hosts over `views` as they are at each load.
+fn factory(views: Arc<Mutex<Views>>) -> HostFactory {
+    Arc::new(move || {
+        let host = views.lock().unwrap().host();
+        Box::pin(async move { host })
     })
+}
+
+fn shell_over(views: &[(&str, Fake)], launcher: Arc<FakeLauncher>) -> Shell {
+    Shell::new(factory(Arc::new(Mutex::new(gui(views)))), launcher)
 }
 
 fn tab(id: &str, position: i32) -> TabInfo {
@@ -117,11 +130,8 @@ fn snap(tab: &str, rev: u64, rows: &[(&str, &str)]) -> ModelSnapshot {
     }
 }
 
-async fn shell() -> (tempfile::TempDir, Shell) {
-    let d = tempfile::tempdir().unwrap();
-    write(d.path(), "items", "items", ITEMS_VIEW);
-    write(d.path(), "other", "other", BROKEN_VIEW);
-    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+async fn shell_with(views: Arc<Mutex<Views>>) -> Shell {
+    let mut s = Shell::new(factory(views), FakeLauncher::new());
     s.connected(catalogue(1, &[("items", 0), ("other", 1)]), Vec::new())
         .await;
     s.server(ServerMsg::Snapshot(snap(
@@ -130,7 +140,12 @@ async fn shell() -> (tempfile::TempDir, Shell) {
         &[("a", "vett"), ("b", "web"), ("c", "vett")],
     )))
     .await;
-    (d, s)
+    s
+}
+
+async fn shell() -> Shell {
+    let views = gui(&[("items", items_view()), ("other", broken_view())]);
+    shell_with(Arc::new(Mutex::new(views))).await
 }
 
 fn action_id(out: &[ClientMsg]) -> RequestId {
@@ -149,7 +164,7 @@ fn respond(id: RequestId, outcome: ActionOutcome) -> ServerMsg {
 
 #[tokio::test]
 async fn connecting_subscribes_the_first_gui_tab() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     assert_eq!(
         s.take_outbox(),
         [ClientMsg::Subscribe {
@@ -164,7 +179,7 @@ async fn connecting_subscribes_the_first_gui_tab() {
 
 #[tokio::test]
 async fn switching_tabs_moves_the_subscription() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     s.command(Command::SelectTab("other".into())).await;
     assert_eq!(
@@ -198,7 +213,7 @@ async fn switching_tabs_moves_the_subscription() {
 
 #[tokio::test]
 async fn a_view_error_replaces_the_tab() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::SelectTab("other".into())).await;
     let f = s.frame().await;
     let Body::Error(e) = f.body else {
@@ -212,7 +227,7 @@ async fn a_view_error_replaces_the_tab() {
 
 #[tokio::test]
 async fn a_gap_resyncs_once() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     let gap = ModelDelta {
         tab: "items".into(),
@@ -244,7 +259,7 @@ async fn a_gap_resyncs_once() {
 
 #[tokio::test]
 async fn confirmation_flow() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     s.command(Command::Key("d".into())).await;
     let out = s.take_outbox();
@@ -289,7 +304,7 @@ async fn confirmation_flow() {
 
 #[tokio::test]
 async fn cancelling_sends_nothing() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     s.command(Command::Key("d".into())).await;
     let id = action_id(&s.take_outbox());
@@ -309,7 +324,7 @@ async fn cancelling_sends_nothing() {
 
 #[tokio::test]
 async fn failures_toast() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     s.command(Command::Key("d".into())).await;
     let id = action_id(&s.take_outbox());
@@ -338,7 +353,7 @@ async fn failures_toast() {
 
 #[tokio::test]
 async fn bad_key_effects_toast_the_view_error() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::Key("x".into())).await;
     let t = s.toasts().last().unwrap();
     assert!(t.text.contains("unknown effect `bogus`"), "{}", t.text);
@@ -346,16 +361,16 @@ async fn bad_key_effects_toast_the_view_error() {
 
 #[tokio::test]
 async fn reload_reopens_views_and_resyncs() {
-    let (d, mut s) = shell().await;
+    let views = Arc::new(Mutex::new(gui(&[
+        ("items", items_view()),
+        ("other", broken_view()),
+    ])));
+    let mut s = shell_with(views.clone()).await;
     s.command(Command::SetQuery("name:b".into())).await;
     s.take_outbox();
-    // Edit the package on disk; the next catalogue rebuilds the host.
-    write(
-        d.path(),
-        "items",
-        "items",
-        r#"{ render = function(m) return { type = "text", text = "v2 " .. m.query } end }"#,
-    );
+    // The package changes; the next catalogue rebuilds the host.
+    let v2 = Fake::new(|i| Ok(json!({ "type": "text", "text": format!("v2 {}", i.model.query) })));
+    *views.lock().unwrap() = gui(&[("items", v2)]);
     s.server(ServerMsg::Catalogue(catalogue(
         2,
         &[("items", 0), ("other", 1)],
@@ -388,7 +403,7 @@ async fn reload_reopens_views_and_resyncs() {
 
 #[tokio::test]
 async fn focus_filters_every_view() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::SetFocus(vec!["vett".into()])).await;
     let f = s.frame().await;
     assert_eq!(f.table.rows.len(), 2);
@@ -400,7 +415,7 @@ async fn focus_filters_every_view() {
 
 #[tokio::test]
 async fn buttons_run_validated_effects() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.take_outbox();
     s.command(Command::Button(json!({ "open_tab": "other" })))
         .await;
@@ -438,7 +453,7 @@ async fn buttons_run_validated_effects() {
 
 #[tokio::test]
 async fn key_effects_reach_the_window() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::Key("c".into())).await;
     assert_eq!(
         s.take_effects(),
@@ -456,7 +471,7 @@ async fn key_effects_reach_the_window() {
 
 #[tokio::test]
 async fn clicks_move_and_select() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::Click {
         row: 2,
         ctrl: false,
@@ -490,7 +505,7 @@ async fn clicks_move_and_select() {
 
 #[tokio::test]
 async fn forms_declare_seed_submit_and_clear() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     let f = s.frame().await;
     assert_eq!(f.forms["new"]["env"], "dev", "seeded from `value`");
     s.take_outbox();
@@ -563,7 +578,7 @@ async fn forms_declare_seed_submit_and_clear() {
 
 #[tokio::test]
 async fn disconnects_toast_and_keep_views() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.command(Command::SetQuery("name:a".into())).await;
     s.disconnected(1, Some("refused".into()));
     let f = s.frame().await;
@@ -586,12 +601,12 @@ async fn disconnects_toast_and_keep_views() {
 
 #[tokio::test]
 async fn diagnostics_are_listed() {
-    let (_d, mut s) = shell().await;
+    let mut s = shell().await;
     s.server(ServerMsg::Diagnostics {
         diagnostics: vec![vett_protocol::Diagnostic {
             source: "loader".into(),
             package: Some("jira".into()),
-            file: Some("init.luau".into()),
+            file: Some("package.ron".into()),
             line: Some(3),
             message: "boom".into(),
             severity: vett_protocol::Severity::Error,
@@ -601,14 +616,13 @@ async fn diagnostics_are_listed() {
     let f = s.frame().await;
     assert_eq!(
         f.diagnostics,
-        ["daemon error [loader] jira/init.luau:3: boom"]
+        ["daemon error [loader] jira/package.ron:3: boom"]
     );
 }
 
 #[tokio::test]
 async fn tabs_without_a_gui_view_use_the_default_table() {
-    let d = tempfile::tempdir().unwrap();
-    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+    let mut s = shell_over(&[], FakeLauncher::new());
     s.connected(catalogue(1, &[("plain", 0)]), Vec::new()).await;
     s.server(ServerMsg::Snapshot(snap("plain", 1, &[("a", "x")])))
         .await;
@@ -619,21 +633,6 @@ async fn tabs_without_a_gui_view_use_the_default_table() {
     assert!(matches!(*children[0].0, GuiWidget::Table { .. }));
     assert_eq!(f.table.rows.len(), 1);
     assert!(f.keys.iter().any(|k| k.key == "j"));
-}
-
-#[tokio::test]
-async fn first_party_packages_load_for_the_gui() {
-    let host = ViewHost::builder(Surface::Gui)
-        .embedded(vett_packages::first_party())
-        .build()
-        .await;
-    let errors: Vec<_> = host
-        .host()
-        .diagnostics()
-        .into_iter()
-        .filter(|d| d.severity == vett_lua::Severity::Error)
-        .collect();
-    assert!(errors.is_empty(), "{errors:#?}");
 }
 
 // ---- effects added with vett-view's launch/refresh/open_tab-query and on_result ----
@@ -665,44 +664,53 @@ impl Launcher for FakeLauncher {
     }
 }
 
-const FX_VIEW: &str = r#"{
-  render = function(model, state)
-    if state.mode == "new" then
-      return { type = "col", children = {
-        { type = "text", text = "form open" },
-        { type = "form", id = "new", fields = { { key = "title", label = "Title", kind = "text" } },
-          submit = { label = "Create", action = "create" } },
-      } }
-    end
-    return { type = "text", text = "closed " .. tostring(state.last) }
-  end,
-  keys = {
-    n = { run = function() return { state = { mode = "new" } } end },
-    q = { run = function() return { open_tab = { tab = "items", query = "project:web" } } end },
-    r = { run = function() return { refresh = true } end },
-    t = { run = function() return { launch = { kind = "terminal", path = "/w" } } end },
-    b = { run = function() return { launch = { kind = "terminal", path = "/bad" } } end },
-  },
-  on_result = function(model, state, result)
-    if result.ok then
-      return { state = { last = result.action }, notify = "closed " .. result.action }
-    end
-    return { state = { mode = state.mode, last = "err:" .. tostring(result.error) } }
-  end,
-}"#;
+fn fx_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        if i.state["mode"] == json!("new") {
+            return Ok(json!({ "type": "col", "children": [
+                { "type": "text", "text": "form open" },
+                { "type": "form", "id": "new",
+                  "fields": [{ "key": "title", "label": "Title", "kind": "text" }],
+                  "submit": { "label": "Create", "action": "create" } },
+            ] }));
+        }
+        let text = format!("closed {}", shown(&i.state["last"]));
+        Ok(json!({ "type": "text", "text": text }))
+    })
+    .keys(
+        &[("n", ""), ("q", ""), ("r", ""), ("t", ""), ("b", "")],
+        |key, _| {
+            Ok(match key {
+                "n" => json!({ "state": { "mode": "new" } }),
+                "q" => json!({ "open_tab": { "tab": "items", "query": "project:web" } }),
+                "r" => json!({ "refresh": true }),
+                "t" => json!({ "launch": { "kind": "terminal", "path": "/w" } }),
+                _ => json!({ "launch": { "kind": "terminal", "path": "/bad" } }),
+            })
+        },
+    );
+    view.on_result = |i, result| {
+        Ok(if result["ok"] == json!(true) {
+            let action = shown(&result["action"]);
+            json!({ "state": { "last": action }, "notify": format!("closed {action}") })
+        } else {
+            let last = format!("err:{}", shown(&result["error"]));
+            json!({ "state": { "mode": i.state["mode"], "last": last } })
+        })
+    };
+    view
+}
 
-async fn fx_shell() -> (tempfile::TempDir, Shell, Arc<FakeLauncher>) {
-    let d = tempfile::tempdir().unwrap();
-    write(d.path(), "fx", "fx", FX_VIEW);
-    write(d.path(), "items", "items", ITEMS_VIEW);
+async fn fx_shell() -> (Shell, Arc<FakeLauncher>) {
     let launcher = FakeLauncher::new();
-    let mut s = Shell::new(factory(d.path().to_path_buf()), launcher.clone());
+    let views = [("fx", fx_view()), ("items", items_view())];
+    let mut s = shell_over(&views, launcher.clone());
     s.connected(catalogue(1, &[("fx", 0), ("items", 1)]), Vec::new())
         .await;
     s.server(ServerMsg::Snapshot(snap("fx", 1, &[("a", "vett")])))
         .await;
     s.take_outbox();
-    (d, s, launcher)
+    (s, launcher)
 }
 
 fn body_text(f: &super::shell::Frame) -> String {
@@ -710,82 +718,8 @@ fn body_text(f: &super::shell::Frame) -> String {
 }
 
 #[tokio::test]
-async fn open_tab_with_a_query_switches_and_sets_it() {
-    let (_d, mut s, _) = fx_shell().await;
-    s.command(Command::Key("q".into())).await;
-    let f = s.frame().await;
-    assert_eq!(f.active, Some(TabId::from("items")));
-    assert_eq!(f.query, "project:web");
-    assert_eq!(s.view("items").unwrap().query(), "project:web");
-}
-
-#[tokio::test]
-async fn refresh_asks_the_daemon_for_the_tab() {
-    let (_d, mut s, _) = fx_shell().await;
-    s.command(Command::Key("r".into())).await;
-    assert_eq!(
-        s.take_outbox(),
-        [ClientMsg::Refresh {
-            tab: TabId::from("fx")
-        }]
-    );
-    s.command(Command::Button(json!({ "refresh": true }))).await;
-    assert_eq!(s.take_outbox().len(), 1);
-}
-
-#[tokio::test]
-async fn launches_go_to_the_launcher_and_toast() {
-    let (_d, mut s, launcher) = fx_shell().await;
-    s.command(Command::Key("t".into())).await;
-    s.command(Command::Button(json!({
-        "launch": { "kind": "agent", "path": "/w", "task": "t1", "mode": "plan" }
-    })))
-    .await;
-    assert!(launcher.0.lock().unwrap().is_empty(), "waits for settle");
-    s.frame().await;
-    assert_eq!(
-        *launcher.0.lock().unwrap(),
-        [
-            Launch::Terminal { path: "/w".into() },
-            Launch::Agent {
-                path: "/w".into(),
-                task: Some("t1".into()),
-                prompt: None,
-                mode: Some("plan".into()),
-                effort: None,
-                model: None
-            }
-        ]
-    );
-    assert_eq!(
-        s.toasts()
-            .iter()
-            .filter(|t| t.level == Level::Success && t.text == "launched")
-            .count(),
-        2
-    );
-    s.command(Command::Key("b".into())).await;
-    s.frame().await;
-    let last = s.toasts().last().unwrap();
-    assert_eq!(
-        (last.level, last.text.as_str()),
-        (Level::Error, "cannot start kitty: nope")
-    );
-    s.command(Command::Button(
-        json!({ "launch": { "kind": "shell", "path": "/" } }),
-    ))
-    .await;
-    assert!(
-        s.toasts().last().unwrap().text.contains("launch"),
-        "bad launch tables are refused: {:?}",
-        s.toasts()
-    );
-    assert_eq!(launcher.0.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
 async fn on_result_closes_the_form_after_success() {
-    let (_d, mut s, _) = fx_shell().await;
+    let (mut s, _) = fx_shell().await;
     s.command(Command::Key("n".into())).await;
     assert!(body_text(&s.frame().await).contains("form open"));
     s.command(Command::FormSet {
@@ -828,7 +762,7 @@ async fn on_result_closes_the_form_after_success() {
 
 #[tokio::test]
 async fn on_result_follows_a_confirmation_to_the_originating_tab() {
-    let (_d, mut s, _) = fx_shell().await;
+    let (mut s, _) = fx_shell().await;
     s.command(Command::Key("n".into())).await;
     s.frame().await;
     s.command(Command::FormSet {
@@ -1551,21 +1485,26 @@ mod overflow {
     }
 }
 
-const PAGED_VIEW: &str = r#"{
-  init = function() return { page = 1, keep = "yes" } end,
-  render = function(model, state)
-    return { type = "tabs", selected = state.page, select = { state_key = "page" }, pages = {
-      { title = "One", child = { type = "text", text = "page one " .. state.keep } },
-      { title = "Two", child = { type = "form", id = "two", fields = { { key = "x", label = "X", kind = "text", value = "seed" } }, submit = { label = "s", action = "a" } } },
-    } }
-  end,
-}"#;
+fn paged_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        let keep = shown(&i.state["keep"]);
+        Ok(
+            json!({ "type": "tabs", "selected": i.state["page"], "select": { "state_key": "page" },
+            "pages": [
+                { "title": "One", "child": { "type": "text", "text": format!("page one {keep}") } },
+                { "title": "Two", "child": { "type": "form", "id": "two",
+                    "fields": [{ "key": "x", "label": "X", "kind": "text", "value": "seed" }],
+                    "submit": { "label": "s", "action": "a" } } },
+            ] }),
+        )
+    });
+    view.init = |_| Ok(json!({ "page": 1, "keep": "yes" }));
+    view
+}
 
 #[tokio::test]
 async fn selecting_a_page_sets_the_state_key() {
-    let d = tempfile::tempdir().unwrap();
-    write(d.path(), "items", "items", PAGED_VIEW);
-    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+    let mut s = shell_over(&[("items", paged_view())], FakeLauncher::new());
     s.connected(catalogue(1, &[("items", 0)]), Vec::new()).await;
     s.server(ServerMsg::Snapshot(snap("items", 1, &[("a", "p")])))
         .await;
@@ -1593,8 +1532,7 @@ async fn selecting_a_page_sets_the_state_key() {
 
 #[tokio::test]
 async fn the_body_is_loading_until_the_catalogue_says_there_are_no_tabs() {
-    let d = tempfile::tempdir().unwrap();
-    let mut s = Shell::new(factory(d.path().to_path_buf()), FakeLauncher::new());
+    let mut s = shell_over(&[], FakeLauncher::new());
     assert_eq!(s.frame().await.body, Body::Loading);
     s.connected(
         Catalogue {

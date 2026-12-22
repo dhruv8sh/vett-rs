@@ -1,22 +1,22 @@
 //! One tab instance on a frontend: its model copy, query, focus, cursor, selection and view
 //! state, and the view that renders it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use vett_engine::LuauType;
-use vett_lua::{CallOpts, ExportKind};
+use vett_engine::PrimError;
 use vett_protocol::{DeltaError, ModelDelta, ModelSnapshot, Row, RowId, TabInfo, Value};
 use vett_query::Problem;
 
 use crate::effect::{self, Effect};
 use crate::error::ViewError;
 use crate::form::{FormError, FormField, Forms};
-use crate::host::ViewHost;
+use crate::host::{View, ViewInput};
 use crate::keymap::{Builtin, KeyMap};
 use crate::model::{ViewModel, Window};
 
@@ -26,7 +26,7 @@ pub const DEFAULT_PAGE: usize = 10;
 /// The schema field focus filters on.
 pub const PROJECT_FIELD: &str = "project";
 
-/// The built-in view a surface provides for tabs without a Luau view for it: a plain table
+/// The built-in view a surface provides for tabs without a package view: a plain table
 /// of the tab's columns, so a missing view never means a blank tab.
 pub trait DefaultView: Sized {
     fn table(model: &ViewModel<'_>) -> Self;
@@ -43,17 +43,6 @@ pub enum Move {
     PageDown,
     /// To a 0-based index into the filtered rows (clamped).
     To(usize),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum Binding {
-    /// A Luau view: its export name and its keys (with help).
-    Lua {
-        name: String,
-        keys: BTreeMap<String, KeyText>,
-    },
-    /// The surface's [`DefaultView`].
-    Default,
 }
 
 /// A view key's texts (`help`, the full description, and `short`, its name in a hint bar)
@@ -79,18 +68,7 @@ pub struct KeyHelp {
 
 /// What an action acts on; frontends place it by this.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    LuauType,
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -121,8 +99,8 @@ impl KeyHelp {
 /// A tab instance. Each owns its state; two instances of a tab share nothing.
 #[derive(Debug)]
 pub struct TabView<W> {
-    host: ViewHost,
-    binding: Binding,
+    /// `None`: the surface's [`DefaultView`].
+    view: Option<Arc<dyn View>>,
     info: TabInfo,
     keymap: KeyMap,
     snapshot: ModelSnapshot,
@@ -145,14 +123,13 @@ pub struct TabView<W> {
 
 impl<W> TabView<W>
 where
-    W: DeserializeOwned + LuauType + DefaultView,
+    W: DeserializeOwned + DefaultView,
 {
-    pub(crate) fn new(host: ViewHost, binding: Binding, info: TabInfo) -> Self {
+    pub(crate) fn new(view: Option<Arc<dyn View>>, info: TabInfo) -> Self {
         let snapshot = ModelSnapshot::empty(info.id.clone());
         let query = info.initial_query.clone();
         let mut v = TabView {
-            host,
-            binding,
+            view,
             info,
             keymap: KeyMap::default(),
             snapshot,
@@ -175,39 +152,18 @@ where
         v
     }
 
-    /// Runs the view's `init(tab_info)`, if it has one. Its result is the initial state.
+    /// Runs the view's `init`. Its result is the initial state.
     pub(crate) async fn init(&mut self) {
-        let Binding::Lua { name, .. } = &self.binding else {
+        let Some(view) = self.view.clone() else {
             return;
         };
-        let info = serde_json::to_value(&self.info).unwrap_or(Json::Null);
-        match self.call(name, &["init"], vec![info]).await {
+        match view.init(&self.info).await {
             Ok(Json::Null) => {}
             Ok(s) => self.state = s,
-            Err(e)
-                if e.kind == vett_engine::ErrKind::NotFound
-                    && e.message.contains("is nil, not a function") => {}
             Err(error) => {
-                self.init_error = Some(ViewError::Call {
-                    view: name.clone(),
-                    phase: "init".into(),
-                    error,
-                });
+                self.init_error = Some(call_error(&*view, "init", error));
             }
         }
-    }
-
-    async fn call(
-        &self,
-        name: &str,
-        path: &[&str],
-        args: Vec<Json>,
-    ) -> Result<Json, vett_engine::PrimError> {
-        let path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
-        self.host
-            .host()
-            .call_export_at(ExportKind::View, name, &path, args, CallOpts::default())
-            .await
     }
 
     // ---- accessors ----
@@ -216,12 +172,9 @@ where
         &self.info
     }
 
-    /// The Luau view's export name, or `None` for the surface's default view.
+    /// The package view's name, or `None` for the surface's default view.
     pub fn view_name(&self) -> Option<&str> {
-        match &self.binding {
-            Binding::Lua { name, .. } => Some(name),
-            Binding::Default => None,
-        }
+        self.view.as_deref().map(View::name)
     }
 
     pub fn snapshot(&self) -> &ModelSnapshot {
@@ -491,20 +444,6 @@ where
         }
     }
 
-    /// `(model, state)`; the state is also at `model.state`, and form values are at
-    /// `state.forms` and `model.forms`.
-    fn lua_args(&self) -> Vec<Json> {
-        let forms = self.forms.to_json();
-        let mut state = self.state.clone();
-        if let Json::Object(m) = &mut state {
-            m.insert("forms".into(), forms.clone());
-        }
-        let mut m = self.model().to_json();
-        m["state"] = state.clone();
-        m["forms"] = forms;
-        vec![m, state]
-    }
-
     // ---- forms ----
 
     /// Declares the fields of form `id` (from the `form` widget the shell renders), so
@@ -542,26 +481,26 @@ where
         })
     }
 
-    /// Renders the widget tree. Errors (raised, over budget, or an invalid tree) come back
-    /// as [`ViewError`] for the frontend to show in place of the tab.
+    /// Renders the widget tree. Errors (the view's own, or an invalid tree) come back as
+    /// [`ViewError`] for the frontend to show in place of the tab.
     pub async fn render(&self) -> Result<W, ViewError> {
         if let Some(e) = &self.init_error {
             return Err(e.clone());
         }
-        let name = match &self.binding {
-            Binding::Default => return Ok(W::table(&self.model())),
-            Binding::Lua { name, .. } => name,
+        let Some(view) = &self.view else {
+            return Ok(W::table(&self.model()));
         };
-        let tree = self
-            .call(name, &["render"], self.lua_args())
+        let forms = self.forms.to_json();
+        let tree = view
+            .render(ViewInput {
+                model: self.model(),
+                state: &self.state,
+                forms: &forms,
+            })
             .await
-            .map_err(|error| ViewError::Call {
-                view: name.clone(),
-                phase: "render".into(),
-                error,
-            })?;
+            .map_err(|error| call_error(&**view, "render", error))?;
         decode_tree::<W>(&tree).map_err(|(path, message)| ViewError::Tree {
-            view: name.clone(),
+            view: view.name().to_owned(),
             path,
             message,
         })
@@ -569,23 +508,26 @@ where
 
     /// Handles a key: the view's own binding first, then the built-ins. `Ok(None)` means
     /// nothing is bound to it (the frontend may use it); so does a binding that returns
-    /// only `pass = true` for a key with no built-in. `state` and `query` effects are
+    /// only `"pass": true` for a key with no built-in. `state` and `query` effects are
     /// applied here; the returned effects are for the frontend (including `Query`, so it
     /// can update its input).
     pub async fn key(&mut self, key: &str) -> Result<Option<Vec<Effect>>, ViewError> {
-        if let Binding::Lua { name, keys } = &self.binding
-            && keys.contains_key(key)
+        if let Some(view) = self.view.clone()
+            && view.keys().contains_key(key)
         {
-            let name = name.clone();
-            let out = self
-                .call(&name, &["keys", key, "run"], self.lua_args())
+            let forms = self.forms.to_json();
+            let out = view
+                .key(
+                    key,
+                    ViewInput {
+                        model: self.model(),
+                        state: &self.state,
+                        forms: &forms,
+                    },
+                )
                 .await
-                .map_err(|error| ViewError::Call {
-                    view: name.clone(),
-                    phase: format!("key `{key}`"),
-                    error,
-                })?;
-            let (mut effects, pass) = self.apply_effects(&name, key, &out)?;
+                .map_err(|error| call_error(&*view, &format!("key `{key}`"), error))?;
+            let (mut effects, pass) = self.apply_effects(view.name(), key, &out)?;
             if pass {
                 match self.keymap.lookup(key) {
                     Some(b) => effects.extend(self.builtin(b)),
@@ -603,7 +545,7 @@ where
         Ok(Some(self.builtin(b)))
     }
 
-    /// Applies an effect table (what a key handler returns, or a GUI button's `effect`):
+    /// Applies an effects object (what a key handler returns, or a GUI button's `effect`):
     /// `state` and `form` change this instance, `query` too; the rest is returned for the
     /// shell. `source` names where it came from, for errors (a key, or `button Merge`).
     pub fn run_effects(
@@ -615,29 +557,27 @@ where
         self.apply_effects(&name, source, table).map(|(e, _)| e)
     }
 
-    /// Tells the view how an action it started ended, through its optional
-    /// `on_result(model, state, result)`; `result` is `{ action, ok, value?, error? }`. The
-    /// returned effects apply like a key's (close a form: `state = { mode = nil }`).
+    /// Tells the view how an action it started ended, through [`View::on_result`];
+    /// `result` is `{ action, ok, value?, error? }`. The returned effects apply like a
+    /// key's (close a form: `"state": {}`).
     pub async fn on_result(&mut self, result: serde_json::Value) -> Result<Vec<Effect>, ViewError> {
-        let Some(name) = self.view_name().map(str::to_owned) else {
+        let Some(view) = self.view.clone() else {
             return Ok(Vec::new());
         };
-        let mut args = self.lua_args();
-        args.push(result);
-        let out = match self.call(&name, &["on_result"], args).await {
-            Ok(v) => v,
-            Err(e) if e.kind == vett_engine::ErrKind::NotFound && e.message.contains("is nil") => {
-                return Ok(Vec::new());
-            }
-            Err(error) => {
-                return Err(ViewError::Call {
-                    view: name,
-                    phase: "on_result".into(),
-                    error,
-                });
-            }
-        };
-        self.apply_effects(&name, "on_result", &out).map(|(e, _)| e)
+        let forms = self.forms.to_json();
+        let out = view
+            .on_result(
+                ViewInput {
+                    model: self.model(),
+                    state: &self.state,
+                    forms: &forms,
+                },
+                &result,
+            )
+            .await
+            .map_err(|error| call_error(&*view, "on_result", error))?;
+        self.apply_effects(view.name(), "on_result", &out)
+            .map(|(e, _)| e)
     }
 
     fn apply_effects(
@@ -658,7 +598,7 @@ where
                 .map_err(|e| err(e.to_string()))?;
         }
         if let Some(s) = parsed.state {
-            self.state = strip_forms(s);
+            self.state = s;
         }
         for e in &parsed.effects {
             if let Effect::Query(q) = e {
@@ -688,8 +628,8 @@ where
     /// Every bound key with its help: the view's first, then built-ins it does not shadow.
     pub fn key_help(&self) -> Vec<KeyHelp> {
         let mut out = Vec::new();
-        if let Binding::Lua { keys, .. } = &self.binding {
-            for (k, t) in keys {
+        if let Some(view) = &self.view {
+            for (k, t) in view.keys() {
                 out.push(KeyHelp {
                     key: k.clone(),
                     help: t.help.clone().unwrap_or_default(),
@@ -714,12 +654,12 @@ where
     }
 }
 
-/// Form values live in Rust; a `forms` key a view puts in its state is dropped.
-fn strip_forms(mut s: Json) -> Json {
-    if let Json::Object(m) = &mut s {
-        m.remove("forms");
+fn call_error(view: &dyn View, phase: &str, error: PrimError) -> ViewError {
+    ViewError::Call {
+        view: view.name().to_owned(),
+        phase: phase.to_owned(),
+        error,
     }
-    s
 }
 
 /// Deserializes a widget tree, or says where it is wrong.

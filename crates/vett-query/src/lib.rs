@@ -4,7 +4,7 @@
 //! `OR` between clauses. A tab model declares a [`Schema`] (its fields and their types); a
 //! query is parsed once ([`Query::parse`], which never fails), compiled against the schema
 //! ([`Plan::compile`], which reports every [`Problem`] with its span and a suggestion), and
-//! run over rows ([`Plan::apply`]). Every surface (TUI, GUI, Luau, CLI) uses this crate, so
+//! run over rows ([`Plan::apply`]). Every surface (TUI, GUI, packages, CLI) uses this crate, so
 //! a query means the same thing everywhere.
 //!
 //! Editing helpers ([`edit::toggle`], [`edit::set`]) change a query's text the way filter

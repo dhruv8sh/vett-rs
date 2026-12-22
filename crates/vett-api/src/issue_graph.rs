@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{BoardStatusDto, ItemStateDto, ScopeParam, WarningDto};
 
 /// Which issues by state; unset: open ones, and closed ones while they block an open one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphStateParam {
     Open,
@@ -18,7 +18,7 @@ pub enum GraphStateParam {
 }
 
 /// Query of `GET /v1/forge/issues/graph` and `GET /v1/forge/issues/plan`. Filters combine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueGraphParams {
     #[serde(default)]
     pub scope: ScopeParam,
@@ -60,9 +60,7 @@ pub struct IssueGraphParams {
     pub keep: Option<String>,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, vett_engine::LuauType,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatusDto {
     Ready,
@@ -106,7 +104,7 @@ impl NodeStatusDto {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPrDto {
     pub number: u64,
     pub title: String,
@@ -115,7 +113,7 @@ pub struct GraphPrDto {
 }
 
 /// One issue of the graph. Keys are `owner/name#N`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphNodeDto {
     pub key: String,
     pub repo: String,
@@ -148,14 +146,14 @@ pub struct GraphNodeDto {
     pub context: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedDto {
     pub key: String,
     /// Its open blockers.
     pub by: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CriticalPathDto {
     /// `null`: issues in no milestone.
     pub milestone: Option<String>,
@@ -164,7 +162,7 @@ pub struct CriticalPathDto {
 }
 
 /// `GET /v1/forge/issues/graph`: the filtered graph and its views.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueGraphDto {
     /// Selected issues, then context issues, each in key order.
     pub nodes: Vec<GraphNodeDto>,
@@ -179,13 +177,13 @@ pub struct IssueGraphDto {
     pub warnings: Vec<WarningDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneDto {
     pub name: String,
     pub load: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanItemDto {
     pub key: String,
     pub title: String,
@@ -206,7 +204,7 @@ pub struct PlanItemDto {
     pub waiting_on: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffDto {
     pub from: String,
     pub to: String,
@@ -215,7 +213,7 @@ pub struct HandoffDto {
 }
 
 /// `GET /v1/forge/issues/plan`: the open work in waves and lanes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuePlanDto {
     pub lanes: Vec<LaneDto>,
     pub waves: usize,

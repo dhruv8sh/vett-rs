@@ -1,106 +1,114 @@
-//! The frontend's Luau host: the same packages the daemon loads, built with the view
-//! registry only.
+//! The seam between a frontend and whatever runs package views.
+//!
+//! A package host implements [`ViewSource`] and hands it to [`ViewHost::with_source`]. It
+//! receives plain data ([`ViewInput`]) and returns JSON: a widget tree from
+//! [`View::render`], an effects object from [`View::key`] and [`View::on_result`] (see
+//! [`Effect`](crate::Effect)). Without a source every tab uses the surface's
+//! [`DefaultView`](crate::DefaultView).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use vett_engine::{LuauType, Services};
-use vett_lua::{EmbeddedFiles, ExportKind, Host, HostBuilder, Limits, TrustStore};
-use vett_protocol::{Surface, TabInfo};
+use vett_engine::PrimError;
+use vett_protocol::{Diagnostic, Surface, TabId, TabInfo};
 
-use crate::view::{Binding, DefaultView, Scope, TabView};
+use crate::model::ViewModel;
+use crate::view::{DefaultView, KeyText, TabView};
 
-/// Builds a [`ViewHost`]. Package sources work exactly as for the daemon's
-/// [`HostBuilder`] (which this wraps): trust, overrides and diagnostics included.
-pub struct ViewHostBuilder {
-    inner: HostBuilder,
-    surface: Surface,
+/// What a view is given to render, or to handle a key or a result.
+#[derive(Debug)]
+pub struct ViewInput<'a> {
+    pub model: ViewModel<'a>,
+    /// The instance's state: what [`View::init`] returned, replaced by `state` effects.
+    pub state: &'a Json,
+    /// The instance's form values: `{ <form id>: { <field>: value } }`.
+    pub forms: &'a Json,
 }
 
-impl ViewHostBuilder {
-    #[must_use]
-    pub fn embedded(mut self, pkgs: impl IntoIterator<Item = EmbeddedFiles>) -> Self {
-        self.inner = self.inner.embedded(pkgs);
-        self
+/// The answer of a view call.
+pub type ViewFuture<'a> = Pin<Box<dyn Future<Output = Result<Json, PrimError>> + Send + 'a>>;
+
+fn null<'a>() -> ViewFuture<'a> {
+    Box::pin(std::future::ready(Ok(Json::Null)))
+}
+
+/// One package view of one tab on one surface.
+///
+/// The frontend awaits every call, so an implementation must bound each one (and answer
+/// with a `Timeout` or `Budget` error) instead of hanging.
+pub trait View: fmt::Debug + Send + Sync {
+    /// Names the view in error messages.
+    fn name(&self) -> &str;
+
+    /// The keys the view binds, with their help texts.
+    fn keys(&self) -> &BTreeMap<String, KeyText>;
+
+    /// The initial state of a new instance; `null` keeps the empty object.
+    fn init<'a>(&'a self, _info: &'a TabInfo) -> ViewFuture<'a> {
+        null()
     }
 
-    #[must_use]
-    pub fn first_party_dir(mut self, dir: &Path) -> Self {
-        self.inner = self.inner.first_party_dir(dir);
-        self
-    }
+    /// The widget tree.
+    fn render<'a>(&'a self, input: ViewInput<'a>) -> ViewFuture<'a>;
 
-    #[must_use]
-    pub fn user_dir(mut self, dir: &Path) -> Self {
-        self.inner = self.inner.user_dir(dir);
-        self
-    }
+    /// The effects of `key`, one of [`View::keys`].
+    fn key<'a>(&'a self, key: &'a str, input: ViewInput<'a>) -> ViewFuture<'a>;
 
-    /// A project's packages; they load only when trusted and unchanged.
-    #[must_use]
-    pub fn project(mut self, root: &Path, trust: &TrustStore) -> Self {
-        self.inner = self.inner.project(root, trust);
-        self
-    }
-
-    /// Budgets for every view call (render, keys, init).
-    #[must_use]
-    pub fn limits(mut self, l: Limits) -> Self {
-        self.inner = self.inner.limits(l);
-        self
-    }
-
-    #[must_use]
-    pub fn services(mut self, s: Arc<Services>) -> Self {
-        self.inner = self.inner.services(s);
-        self
-    }
-
-    /// Loads the packages. Never fails; see [`Host::diagnostics`].
-    pub async fn build(self) -> ViewHost {
-        ViewHost {
-            host: self.inner.build().await,
-            surface: self.surface,
-        }
+    /// The effects of the end of an action the view started; `result` is
+    /// `{ action, ok, value?, error? }`.
+    fn on_result<'a>(&'a self, _input: ViewInput<'a>, _result: &'a Json) -> ViewFuture<'a> {
+        null()
     }
 }
 
-/// A frontend's view host for one surface. Cheap to clone.
+/// The loaded packages' views.
+pub trait ViewSource: fmt::Debug + Send + Sync {
+    /// The view for `tab` on `surface`, when a package provides one.
+    fn view(&self, tab: &TabId, surface: &Surface) -> Option<Arc<dyn View>>;
+
+    /// Problems found loading the views.
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+}
+
+/// A frontend's views for one surface. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct ViewHost {
-    host: Host,
     surface: Surface,
+    source: Option<Arc<dyn ViewSource>>,
 }
 
 impl ViewHost {
-    /// A builder whose host can call only the [view primitives](crate::prims).
-    pub fn builder(surface: Surface) -> ViewHostBuilder {
-        ViewHostBuilder {
-            inner: Host::builder(crate::prims::registry()),
+    /// A host without package views.
+    pub fn new(surface: Surface) -> ViewHost {
+        ViewHost {
             surface,
+            source: None,
         }
     }
 
-    pub fn host(&self) -> &Host {
-        &self.host
+    pub fn with_source(surface: Surface, source: Arc<dyn ViewSource>) -> ViewHost {
+        ViewHost {
+            surface,
+            source: Some(source),
+        }
     }
 
     pub fn surface(&self) -> &Surface {
         &self.surface
     }
 
-    /// The export `"<tab>.<surface>"` that renders `tab` on this surface, if a package
-    /// provides one.
-    pub fn view_name(&self, tab: &str) -> Option<String> {
-        let name = format!("{tab}.{}", self.surface);
-        self.host
-            .exports(ExportKind::View)
-            .iter()
-            .any(|e| e.name == name)
-            .then_some(name)
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.source
+            .as_ref()
+            .map(|s| s.diagnostics())
+            .unwrap_or_default()
     }
 
     /// Opens a new instance of `info`'s tab, running the view's `init`. Uses the surface's
@@ -108,67 +116,14 @@ impl ViewHost {
     /// every [`TabView::render`] of the instance.
     pub async fn open<W>(&self, info: TabInfo) -> TabView<W>
     where
-        W: DeserializeOwned + LuauType + DefaultView,
+        W: DeserializeOwned + DefaultView,
     {
-        let binding = match self.view_name(&info.id.0) {
-            None => Binding::Default,
-            Some(name) => {
-                let keys = self
-                    .host
-                    .export_json(ExportKind::View, &name)
-                    .map(|v| view_keys(&v))
-                    .unwrap_or_default();
-                Binding::Lua { name, keys }
-            }
-        };
-        let mut v = TabView::new(self.clone(), binding, info);
+        let view = self
+            .source
+            .as_ref()
+            .and_then(|s| s.view(&info.id, &self.surface));
+        let mut v = TabView::new(view, info);
         v.init().await;
         v
-    }
-}
-
-/// A view's `keys` (functions are dropped by `export_json`, so each entry is its `help`,
-/// `short` and `scope`: `"item"`, else the package).
-fn view_keys(v: &Json) -> BTreeMap<String, crate::view::KeyText> {
-    let Some(Json::Object(keys)) = v.get("keys") else {
-        return BTreeMap::new();
-    };
-    keys.iter()
-        .filter(|(k, _)| !k.is_empty())
-        .map(|(k, e)| {
-            let text = |f: &str| e.get(f).and_then(Json::as_str).map(str::to_owned);
-            (
-                k.clone(),
-                crate::view::KeyText {
-                    help: text("help"),
-                    short: text("short"),
-                    scope: match e.get("scope").and_then(Json::as_str) {
-                        Some("item") => Scope::Item,
-                        _ => Scope::Package,
-                    },
-                },
-            )
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn keys_keep_help() {
-        let k = view_keys(
-            &json!({ "keys": { "d": { "help": "delete the row", "short": "delete", "scope": "item" }, "x": [], ".": {} } }),
-        );
-        assert_eq!(k.len(), 3);
-        assert_eq!(k["d"].help.as_deref(), Some("delete the row"));
-        assert_eq!(k["d"].short.as_deref(), Some("delete"));
-        assert_eq!(k["d"].scope, Scope::Item);
-        assert_eq!(k["x"].scope, Scope::Package);
-        assert_eq!(k["x"].help, None);
-        assert_eq!(k["x"].short, None);
-        assert!(view_keys(&json!({})).is_empty());
     }
 }

@@ -7,7 +7,7 @@ use vett_api::{
     BuildDto, BuildListParams, BuildLogDto, BuildLogParams, CancelBuildReq, FetchBuildDto,
     FetchBuildReq, SubmitBuildReq,
 };
-use vett_engine::{Cx, LuauType, PrimError, PrimitiveDef, primitive};
+use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
 use super::{Coverage, describe, state};
 use crate::extract::{ApiJson, ApiQuery};
@@ -32,13 +32,13 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
 ];
 
 /// A build or review run, by key.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunKey {
     pub key: String,
 }
 
 /// A build or review run by key, with the call's body or query.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunKeyWith<B> {
     pub key: String,
     #[serde(flatten)]
@@ -126,8 +126,5 @@ mod tests {
             serde_json::to_value(&c).unwrap(),
             serde_json::json!({"key": "b1"})
         );
-        super::super::tasks::luau_compiles::<RunKey>();
-        super::super::tasks::luau_compiles::<RunKeyWith<FetchBuildReq>>();
-        super::super::tasks::luau_compiles::<RunKeyWith<BuildLogParams>>();
     }
 }
