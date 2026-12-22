@@ -2421,6 +2421,39 @@ async fn a_narrow_table_keeps_short_cells_and_cuts_long_ones_at_the_end() {
 }
 
 #[tokio::test]
+async fn every_tab_stays_on_a_narrow_bar() {
+    let mut h = harness().await;
+    let names = [
+        "dashboard",
+        "pulls",
+        "reviews",
+        "builds",
+        "tasks",
+        "milestones",
+        "worktrees",
+        "settings",
+    ];
+    let tabs = names
+        .iter()
+        .zip(0..)
+        .map(|(n, i)| info(n, i))
+        .collect::<Vec<_>>();
+    h.app.connect(catalogue(1, tabs), Vec::new()).await;
+    h.app.switch(&TabId::from("settings")).await;
+    for width in [80, 100] {
+        let (buf, _) = app_screen(&h.app, width, 6);
+        let bar = line_text(&buf, 0);
+        assert!(bar.contains("8 Settings"), "{width}: {bar}");
+        assert!(
+            (1..=8).all(|n| bar.contains(&format!(" {n} "))),
+            "{width}: {bar}"
+        );
+    }
+    let (buf, _) = app_screen(&h.app, 200, 6);
+    assert!(line_text(&buf, 0).contains("Milestones"));
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {

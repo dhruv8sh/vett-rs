@@ -1771,12 +1771,19 @@ impl ScriptedApp {
             // The tab and the space after it.
             x = x.saturating_add(w).saturating_add(1);
         };
-        for (i, t) in self.bar().iter().enumerate() {
-            let label = match &t.shortcut {
-                Some(s) if !s.contains(' ') => format!(" {} {} (^{s}) ", i + 1, t.title),
-                Some(s) => format!(" {} {} ({s}) ", i + 1, t.title),
-                None => format!(" {} {} ", i + 1, t.title),
-            };
+        let mut after: usize = 0;
+        if !self.focus.is_empty() {
+            after += Span::from(format!(" focus: {}", self.focus.join(", "))).width();
+        }
+        if !self.connected {
+            after += Span::from(" ● offline").width();
+        }
+        let bar = self.bar();
+        let active = self.active_slot();
+        let at = bar.iter().position(|t| Some(&t.id) == active.as_ref());
+        // The status after the tabs keeps its room, up to half the line.
+        let room = usize::from(area.width).saturating_sub(after.min(usize::from(area.width) / 2));
+        for (t, label) in bar.iter().zip(tab_labels(&bar, at, room)) {
             let s = Span::from(label);
             hit(&s, Click::Tab(t.id.clone()));
             spans.push(if Some(&t.id) == self.active_slot().as_ref() {
@@ -1937,6 +1944,59 @@ impl ScriptedApp {
             area,
         );
     }
+}
+
+/// The bar's labels in `room` cells, so that every tab stays on screen: in full, then
+/// without the shortcuts, then with the inactive titles cut ever shorter, down to their
+/// numbers. The `active` tab keeps its title.
+fn tab_labels(tabs: &[&TabInfo], active: Option<usize>, room: usize) -> Vec<String> {
+    let full = |shortcuts: bool| -> Vec<String> {
+        tabs.iter()
+            .enumerate()
+            .map(|(i, t)| match &t.shortcut {
+                Some(s) if shortcuts && !s.contains(' ') => {
+                    format!(" {} {} (^{s}) ", i + 1, t.title)
+                }
+                Some(s) if shortcuts => format!(" {} {} ({s}) ", i + 1, t.title),
+                _ => format!(" {} {} ", i + 1, t.title),
+            })
+            .collect()
+    };
+    let fits = |labels: &[String]| {
+        let cells: usize = labels
+            .iter()
+            .map(|l| Span::from(l.as_str()).width() + 1)
+            .sum();
+        cells.saturating_sub(1) <= room
+    };
+    for shortcuts in [true, false] {
+        let labels = full(shortcuts);
+        if fits(&labels) {
+            return labels;
+        }
+    }
+    let longest = tabs.iter().map(|t| t.title.chars().count()).max();
+    let cut = |keep: usize| -> Vec<String> {
+        tabs.iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let n = i + 1;
+                if Some(i) == active || t.title.chars().count() <= keep {
+                    format!(" {n} {} ", t.title)
+                } else if keep == 0 {
+                    format!(" {n} ")
+                } else {
+                    let head: String = t.title.chars().take(keep).collect();
+                    format!(" {n} {}… ", head.trim_end())
+                }
+            })
+            .collect()
+    };
+    (1..longest.unwrap_or(0))
+        .rev()
+        .map(cut)
+        .find(|l| fits(l))
+        .unwrap_or_else(|| cut(0))
 }
 
 /// Sets a form value; a refused value is shown under the form.
