@@ -16,7 +16,7 @@ use vett_view::Launch;
 use vett_view::testing::{Fake, Views};
 
 use super::launch::{Launcher, Resolved, Spawn, Spawned, SystemLauncher};
-use super::shell::{Body, Command, HostFactory, Level, Shell, UiEffect};
+use super::shell::{Body, Command, HostFactory, Level, Overlay, Shell, UiEffect};
 use super::widget::GuiWidget;
 
 fn items_view() -> Fake {
@@ -1556,4 +1556,31 @@ async fn r_reloads_the_tab() {
             tab: "items".into()
         }]
     );
+}
+
+#[tokio::test]
+async fn quit_help_and_focus_keys() {
+    let mut s = shell().await;
+    s.set_projects(vec!["vett".into(), "web".into()]);
+    s.command(Command::Key("?".into())).await;
+    let Some(Overlay::Help(rows)) = s.frame().await.overlay else {
+        panic!("no help")
+    };
+    assert!(rows.iter().any(|(k, h)| k.starts_with('q') && h == "quit"));
+    s.command(Command::Key("q".into())).await;
+    assert_eq!(s.frame().await.overlay, None, "any key closes the help");
+    assert!(!s.take_effects().contains(&UiEffect::Quit));
+
+    for k in ["P", "j", "space", "enter"] {
+        s.command(Command::Key(k.into())).await;
+    }
+    let f = s.frame().await;
+    assert_eq!((f.overlay, f.focus), (None, vec!["web".to_owned()]));
+    s.command(Command::Key("F".into())).await;
+    s.command(Command::Key("a".into())).await;
+    s.command(Command::Key("esc".into())).await;
+    assert_eq!(s.frame().await.focus, ["web"], "esc applies nothing");
+
+    s.command(Command::Key("q".into())).await;
+    assert!(s.take_effects().contains(&UiEffect::Quit));
 }

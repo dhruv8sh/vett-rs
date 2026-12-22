@@ -405,7 +405,7 @@ pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
     ("diagnostics", &["D"]),
     ("refresh", &["r", "f5"]),
     ("help", &["?"]),
-    ("quit", &["q", "ctrl+c"]),
+    ("quit", &["q", "ctrl+c", "ctrl+q"]),
 ];
 
 fn quoted(s: &str) -> String {
@@ -630,7 +630,7 @@ mod tests {
         let keys = resolve(&path);
         assert_eq!(keys.problems, Vec::<String>::new());
         assert_eq!(keys.builtins["down"], ["j", "down"]);
-        assert_eq!(keys.global["quit"], ["q", "ctrl+c"]);
+        assert_eq!(keys.global["quit"], ["q", "ctrl+c", "ctrl+q"]);
         assert_eq!(
             theme(&root.theme_path(&paths)).unwrap()["appearance"],
             "system"

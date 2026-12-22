@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText, Ui};
 use super::keys;
 use super::render::{self, Cx, FormBuffers};
 use super::session::{Bridge, ToUi};
-use super::shell::{Body, Command, Frame, Level, Status, UiEffect};
+use super::shell::{Body, Command, Frame, Level, Overlay, Status, UiEffect};
 use crate::components as c;
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -90,6 +90,9 @@ impl ScriptedApp {
                 ToUi::Effect(UiEffect::FocusQuery) => self.focus_query = true,
                 ToUi::Effect(UiEffect::ToggleDiagnostics) => {
                     self.show_diagnostics = !self.show_diagnostics;
+                }
+                ToUi::Effect(UiEffect::Quit) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 ToUi::Effect(UiEffect::Theme(t)) => theme::configure(ctx, &t),
             }
@@ -609,6 +612,57 @@ impl ScriptedApp {
             });
     }
 
+    /// The keys help, or the projects to focus.
+    fn overlay(&self, ctx: &egui::Context) {
+        let Some(overlay) = &self.frame.overlay else {
+            return;
+        };
+        egui::Modal::new(egui::Id::unique("scripted-overlay"))
+            .frame(c::surface(None).inner_margin(egui::Margin::same(22)))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                match overlay {
+                    Overlay::Help(rows) => {
+                        c::section_title(ui, "Keys", None);
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("scripted-help").show(ui, |ui| {
+                                    for (key, help) in rows {
+                                        ui.label(RichText::new(key).monospace());
+                                        ui.label(RichText::new(help).color(theme::text2()));
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                    }
+                    Overlay::Projects { items, cursor } => {
+                        c::section_title(ui, "Focus projects", None);
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0)
+                            .show(ui, |ui| {
+                                for (i, (name, on)) in items.iter().enumerate() {
+                                    let mark = if *on { "[x]" } else { "[ ]" };
+                                    let line = format!("{mark} {name}");
+                                    if ui.selectable_label(i == *cursor, line).clicked() {
+                                        self.send(Command::ToggleProject(i));
+                                    }
+                                }
+                            });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "space ticks, a: all projects, enter applies, esc cancels",
+                            )
+                            .color(theme::text3()),
+                        );
+                    }
+                }
+            });
+    }
+
     fn confirm(&self, ctx: &egui::Context) {
         let Some(c) = &self.frame.confirm else {
             return;
@@ -798,5 +852,6 @@ impl eframe::App for ScriptedApp {
             });
         self.toasts(&ctx);
         self.confirm(&ctx);
+        self.overlay(&ctx);
     }
 }

@@ -33,7 +33,7 @@ impl Default for GlobalKeys {
             diagnostics: keys(&["D"]),
             refresh: keys(&["r", "f5"]),
             help: keys(&["?"]),
-            quit: keys(&["q", "ctrl+c"]),
+            quit: keys(&["q", "ctrl+c", "ctrl+q"]),
         }
     }
 }

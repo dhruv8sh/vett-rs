@@ -69,6 +69,20 @@ pub enum Command {
         height: f32,
     },
     DismissToast(u64),
+    /// A project of the focus dialog was clicked.
+    ToggleProject(usize),
+}
+
+/// The shell's own dialog, opened by its help or focus-projects key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    /// `(keys, what they do)`: the shell's, then the active view's.
+    Help(Vec<(String, String)>),
+    /// Every project and whether it is ticked.
+    Projects {
+        items: Vec<(String, bool)>,
+        cursor: usize,
+    },
 }
 
 /// Effects only the window can run.
@@ -78,6 +92,8 @@ pub enum UiEffect {
     OpenUrl(String),
     FocusQuery,
     ToggleDiagnostics,
+    /// Close the window.
+    Quit,
     /// `theme.ron` was read.
     Theme(Theme),
 }
@@ -161,6 +177,7 @@ pub struct Frame {
     pub focus: Vec<String>,
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirmation>,
+    pub overlay: Option<Overlay>,
     pub diagnostics: Vec<String>,
 }
 
@@ -185,6 +202,7 @@ impl Default for Frame {
             focus: Vec::new(),
             toasts: Vec::new(),
             confirm: None,
+            overlay: None,
             diagnostics: Vec::new(),
         }
     }
@@ -212,6 +230,7 @@ pub struct Shell {
     next_id: u64,
     pending: HashMap<RequestId, Pending>,
     confirm: Option<Confirmation>,
+    overlay: Option<Overlay>,
     toasts: Vec<Toast>,
     next_toast: u64,
     diagnostics: Vec<Diagnostic>,
@@ -255,6 +274,7 @@ impl Shell {
             next_id: 1,
             pending: HashMap::new(),
             confirm: None,
+            overlay: None,
             toasts: Vec::new(),
             next_toast: 1,
             diagnostics: Vec::new(),
@@ -650,10 +670,13 @@ impl Shell {
                     v.set_query(q);
                 }
             }
-            Command::SetFocus(f) => {
-                self.focus.clone_from(&f);
-                for v in self.views.values_mut() {
-                    v.set_focus(f.clone());
+            Command::SetFocus(f) => self.set_focus(&f),
+            Command::ToggleProject(i) => {
+                if let Some(Overlay::Projects { items, cursor }) = &mut self.overlay
+                    && let Some(item) = items.get_mut(i)
+                {
+                    item.1 = !item.1;
+                    *cursor = i;
                 }
             }
             Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
@@ -719,6 +742,77 @@ impl Shell {
         }
     }
 
+    fn set_focus(&mut self, focus: &[String]) {
+        self.focus = focus.to_vec();
+        for v in self.views.values_mut() {
+            v.set_focus(focus.to_vec());
+        }
+    }
+
+    /// Keys of the open dialog, as in the terminal.
+    fn overlay_key(&mut self, key: &str, overlay: Overlay) {
+        let Overlay::Projects {
+            mut items,
+            mut cursor,
+        } = overlay
+        else {
+            // Any key closes the help.
+            return;
+        };
+        match key {
+            "esc" | "q" => return,
+            "up" | "k" => cursor = cursor.saturating_sub(1),
+            "down" | "j" => cursor = (cursor + 1).min(items.len().saturating_sub(1)),
+            "space" => {
+                if let Some(i) = items.get_mut(cursor) {
+                    i.1 = !i.1;
+                }
+            }
+            "a" => items.iter_mut().for_each(|i| i.1 = false),
+            "enter" => {
+                let ticked = items.into_iter().filter(|i| i.1).map(|i| i.0);
+                self.set_focus(&ticked.collect::<Vec<_>>());
+                return;
+            }
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Projects { items, cursor });
+    }
+
+    fn help_rows(&self) -> Vec<(String, String)> {
+        let g = &self.ui.global;
+        let view = self
+            .active
+            .as_ref()
+            .and_then(|a| self.views.get(a))
+            .map(TabView::key_help)
+            .unwrap_or_default();
+        let mut rows: Vec<(String, String)> = [
+            (&g.next_tab, "next tab"),
+            (&g.prev_tab, "previous tab"),
+            (&g.focus_projects, "focus projects"),
+            (&g.diagnostics, "package diagnostics"),
+            (&g.refresh, "reload the tab"),
+            (&g.help, "this help"),
+            (&g.quit, "quit"),
+        ]
+        .into_iter()
+        .map(|(keys, help)| {
+            // A view's own binding shadows the shell's key there.
+            let free: Vec<&str> = keys
+                .iter()
+                .filter(|k| !view.iter().any(|h| h.from_view() && h.key == **k))
+                .map(String::as_str)
+                .collect();
+            (free.join(", "), help.to_owned())
+        })
+        .filter(|(keys, _)| !keys.is_empty())
+        .collect();
+        rows.push(("ctrl+1-9".to_owned(), "go to tab".to_owned()));
+        rows.extend(view.into_iter().map(|h| (h.key, h.help)));
+        rows
+    }
+
     fn active_view_mut(&mut self) -> Option<&mut TabView<GuiWidget>> {
         self.active.as_ref().and_then(|a| self.views.get_mut(a))
     }
@@ -742,6 +836,10 @@ impl Shell {
                 "n" | "esc" => self.answer(false),
                 _ => {}
             }
+            return;
+        }
+        if let Some(overlay) = self.overlay.take() {
+            self.overlay_key(key, overlay);
             return;
         }
         // Tab chords (ctrl+2, ctrl+p; Cmd on macOS) come before the view's keys.
@@ -769,13 +867,41 @@ impl Shell {
         }
     }
 
-    /// Keys no view or built-in took: the bound tab keys and the diagnostics key. (Picking a
-    /// tab is a chord: [`vett_view::tab_chord`].)
+    /// Keys no view or built-in took: the shell's own. (Picking a tab by name is a chord:
+    /// [`vett_view::tab_chord`].)
     async fn shell_key(&mut self, key: &str) {
         let global = &self.ui.global;
         let is = |keys: &[String]| keys.iter().any(|k| k == key);
         if is(&global.diagnostics) {
             self.effects.push(UiEffect::ToggleDiagnostics);
+            return;
+        }
+        if is(&global.quit) {
+            // An open wizard would be lost.
+            let wizard = self
+                .active
+                .as_ref()
+                .and_then(|a| self.views.get(a))
+                .is_some_and(|v| v.state()["mode"].is_string());
+            if !wizard {
+                self.effects.push(UiEffect::Quit);
+            }
+            return;
+        }
+        if is(&global.help) {
+            self.overlay = Some(Overlay::Help(self.help_rows()));
+            return;
+        }
+        if is(&global.focus_projects) {
+            let items = self
+                .projects
+                .iter()
+                .map(|p| {
+                    let on = self.focus.iter().any(|f| f.eq_ignore_ascii_case(p));
+                    (p.clone(), on)
+                })
+                .collect();
+            self.overlay = Some(Overlay::Projects { items, cursor: 0 });
             return;
         }
         if is(&global.refresh) {
@@ -940,6 +1066,7 @@ impl Shell {
             focus: self.focus.clone(),
             toasts: self.toasts.clone(),
             confirm: self.confirm.clone(),
+            overlay: self.overlay.clone(),
             form_errors: self.form_errors.clone(),
             diagnostics: self.diagnostic_lines(),
             ..Frame::default()
