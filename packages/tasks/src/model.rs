@@ -123,9 +123,10 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
             }))
         })
         .collect();
-    // Most urgent, then most recently updated. RFC 3339 times from the daemon sort as text.
+    // Open tasks first, then most urgent, then most recently updated. RFC 3339 times from the daemon sort as text.
     rows.sort_by_cached_key(|r| {
         (
+            matches!(string(&r["status"]), "done" | "abandoned"),
             r["rank"].as_u64(),
             Reverse(string(&r["updated"]).to_owned()),
             string(&r["slug"]).to_owned(),

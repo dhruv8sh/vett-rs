@@ -372,3 +372,17 @@ fn a_drafted_pull_request_is_confirmed_before_it_is_opened() {
     s.apply(&effects);
     assert!(s.state.get("mode").is_none(), "{}", s.state);
 }
+
+#[test]
+fn finished_tasks_come_after_open_ones() {
+    let mut h = FakeHost::start(Tasks, |name, args| match name {
+        "task.list" => Ok(json!([
+            task("d", "shipped", "done", "urgent", json!({})),
+            task("a", "dropped", "abandoned", "urgent", json!({})),
+            task("p", "later", "planned", "low", json!({})),
+        ])),
+        _ => primitives(name, args),
+    });
+    let ids: Vec<Value> = h.source("tasks").iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids[0], "p");
+}
