@@ -357,9 +357,9 @@ fn run_detail(r: Option<&Value>, surface: Surface) -> Value {
     }
     if surface == Surface::Tui {
         let keys = match state.as_str() {
-            "drafted" => "enter edit the draft · P post · o open · D delete",
+            "drafted" => "enter edit the draft · P post · o open · x delete",
             "running" | "queued" => "c cancel · o open",
-            _ => "o open · R retry · D delete",
+            _ => "o open · R retry · x delete",
         };
         parts.push((text(keys, Some("muted")), len(1)));
     }

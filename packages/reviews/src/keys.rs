@@ -21,14 +21,13 @@ pub(crate) fn commands() -> Vec<Command> {
             "runs"
         })
     };
-    let mut delete = n(
+    let delete = n(
         "delete",
-        "D",
+        "x",
         "delete",
         "delete the run from the list",
         true,
     );
-    delete.keys.push("x".into());
     vec![
         r(
             "inspect",

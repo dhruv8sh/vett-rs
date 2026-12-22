@@ -143,7 +143,7 @@ fn runs() -> Value {
         "actions": {
             "post": declared_action("Post", "P", "many", false),
             "cancel": declared_action("Cancel", "c", "many", false),
-            "delete": declared_action("Delete", "D", "many", false),
+            "delete": declared_action("Delete", "x", "many", false),
             // The draft editor's save: verdict, summary and which comments are included
             // (`include`: the comment lines, as in `draft_comments`).
             "edit_draft": declared_action("Save draft", "w", "one", false),

@@ -69,7 +69,7 @@ pub(crate) fn tab() -> Value {
             "task": declared_action("New task", "n", "one", false),
             // A form sends the highlighted row along; adding needs none.
             "add": declared_action("Add project", "A", "any", false),
-            "remove": declared_action("Remove project", "D", "one", true),
+            "remove": declared_action("Remove project", "x", "one", true),
             "sync": declared_action("Sync tasks with pull requests", "S", "one", false),
         },
         "refresh_on": ["project.*", "task.*", "build.*", "review.*", "cost.*", "pr.*"],

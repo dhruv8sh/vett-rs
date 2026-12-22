@@ -201,7 +201,7 @@ fn terminal_view_and_keys() {
     );
     assert_eq!(screen.press(&mut host, "r"), json!({"refresh": true}));
     assert_eq!(
-        screen.press(&mut host, "D"),
+        screen.press(&mut host, "x"),
         json!({"action": "remove", "rows": ["p2"]})
     );
     assert_eq!(

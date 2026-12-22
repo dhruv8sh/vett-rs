@@ -322,7 +322,6 @@ fn run_keys_and_the_draft_editor() {
         (&e["action"], &e["rows"]),
         (&json!("post"), &json!(["r300aaaa"]))
     );
-    assert_eq!(s.press(&mut host, "D")["action"], "delete");
     assert_eq!(s.press(&mut host, "x")["action"], "delete");
     assert_eq!(s.press(&mut host, "c")["notify"], "review r300 is drafted");
     assert_eq!(s.press(&mut host, "R")["notify"], "review r300 is drafted");

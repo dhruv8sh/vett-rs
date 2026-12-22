@@ -45,7 +45,7 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         (
             "remove",
-            "D",
+            "x",
             "remove",
             "remove the highlighted project from vett (asks first; nothing is deleted on disk)",
             true,
