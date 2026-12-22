@@ -1,0 +1,7 @@
+(
+    name: "worktrees",
+    version: "1.0.0",
+    binary: "vett-pkg-worktrees",
+    permissions: ["vcs_read", "vcs_write", "store_read", "fs_read"],
+    exports: [],
+)
