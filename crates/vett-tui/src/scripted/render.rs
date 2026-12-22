@@ -730,12 +730,16 @@ fn table(
     let m = cx.model;
     let mut area = area;
     if let Some(e) = m.error {
-        Line::from(format!("error: {}", e.message).red()).render(area, buf);
-        area = Rect {
-            y: area.y + 1,
-            height: area.height.saturating_sub(1),
-            ..area
-        };
+        let message = format!("error: {}", e.message);
+        // Wrapped, so that the way out of it (the hint at its end) can be read. Words do not
+        // break evenly: one spare line for that.
+        let full = text_width(&message).div_ceil(usize::from(area.width.max(1)));
+        let lines = u16::try_from(full + usize::from(full > 1)).unwrap_or(u16::MAX);
+        let text = Paragraph::new(message.red()).wrap(Wrap { trim: true });
+        let [at, rest] =
+            Layout::vertical([Constraint::Length(lines.min(4)), Constraint::Fill(1)]).areas(area);
+        text.render(at, buf);
+        area = rest;
     }
     let cols: Vec<Column> = match keys {
         None => m.columns.to_vec(),
@@ -760,6 +764,10 @@ fn table(
         out.table_height = Some(area.height.saturating_sub(1).max(1));
     }
     if m.rows.is_empty() {
+        // After a failed refresh the rows are unknown, not none.
+        if m.error.is_some() {
+            return;
+        }
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let _ = head;

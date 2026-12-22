@@ -1141,6 +1141,10 @@ fn table(
         ui.add_space(c::space::SM);
     }
     if data.rows.is_empty() {
+        // After a failed refresh the rows are unknown, not none.
+        if data.error.is_some() {
+            return;
+        }
         let text = if data.loading {
             "loading…"
         } else {

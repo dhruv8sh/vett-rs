@@ -2468,6 +2468,20 @@ async fn a_long_form_label_leaves_the_values_on_screen() {
 }
 
 #[tokio::test]
+async fn a_failed_refresh_shows_its_hint_and_claims_nothing_is_missing() {
+    let mut snapshot = snap("t", 1, vec![]);
+    snapshot.error = Some(vett_protocol::ModelError {
+        message: "GitHub CLI is not authenticated (hint: run `gh auth login`)".into(),
+        kind: None,
+    });
+    let v = instance(snapshot).await;
+    let table = ok(r#"{ "type": "table", "empty": "no review requests" }"#);
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 40, 8).0);
+    assert!(text.contains("gh auth login"), "{text}");
+    assert!(!text.contains("no review requests"), "{text}");
+}
+
+#[tokio::test]
 async fn a_sub_tab_opens_in_its_parents_slot() {
     let mut h = harness().await;
     let child = TabInfo {

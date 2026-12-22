@@ -84,6 +84,11 @@ impl<'a> Model<'a> {
         self.0["loading"].as_bool().unwrap_or(false)
     }
 
+    /// The last refresh failed: missing rows do not mean there are none.
+    pub fn failed(self) -> bool {
+        !self.0["error"].is_null()
+    }
+
     /// The tab's summary data (`null` without one).
     pub fn extras(self) -> &'a Value {
         &self.0["extras"]

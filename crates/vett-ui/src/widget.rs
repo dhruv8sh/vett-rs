@@ -153,7 +153,9 @@ pub fn counts(model: Model<'_>, rules: &[(&str, &str, &str)]) -> Value {
         }
     }
     if out.is_empty() {
-        let what = if model.loading() {
+        let what = if model.failed() {
+            "could not refresh"
+        } else if model.loading() {
             "loading…"
         } else {
             "nothing needs attention"
