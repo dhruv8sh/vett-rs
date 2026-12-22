@@ -33,6 +33,7 @@ impl Package for Fixture {
                 short: "go".into(),
                 help: "go".into(),
                 on_item: false,
+                ..Command::default()
             }],
             events: vec!["task.*".into()],
             ..Declaration::default()

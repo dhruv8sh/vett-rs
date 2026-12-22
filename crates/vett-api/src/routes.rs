@@ -370,6 +370,7 @@ pub const PACKAGES_COMMAND: &str = "/v1/packages/command";
 pub const PACKAGES_INPUT: &str = "/v1/packages/input";
 /// Tells a view how an action it started ended.
 pub const PACKAGES_ACTION_RESULT: &str = "/v1/packages/action_result";
+pub const PACKAGES_ACT: &str = "/v1/packages/act";
 /// An action on rows (`POST` [`crate::PackageActionReq`]).
 pub const PACKAGES_ACTION: &str = "/v1/packages/action";
 /// Server-sent [`crate::PackageNotice`]s.

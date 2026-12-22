@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{column, declared_action, field, label_edit, prune, rule, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{column, declared_action, field, label_edit, prune, rule, words};
 
 pub(crate) fn tab() -> Value {
     let none = || json!({});

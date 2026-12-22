@@ -53,7 +53,7 @@ impl Package for Milestones {
         view: ViewContext,
         result: Value,
     ) -> Result<Value, Error> {
-        Ok(vett_pkg_ui::draft_result(
+        Ok(vett_ui::draft_result(
             &view,
             &result,
             "issue",

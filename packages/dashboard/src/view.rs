@@ -2,11 +2,11 @@
 //! (activity, queue, cost), with the project's details and the forms as modals.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_ui::{
     self as ui, Model, TabPage, TableOpts, ViewState, block, button, card, col, command, fill, len,
     list, nothing, on_row, pair, s,
 };
-use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 
 use crate::TAB;
 

@@ -1,12 +1,12 @@
 //! Both tabs on both surfaces: a table, a detail pane, wizards, and on the desktop buttons.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Surface, ViewContext};
+use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, col, counts, detail_open, empty, field_spec,
     fill, form, kv, len, link, markdown, nothing, num, page, pair, prune, s, table, text, title,
     toolbar, truthy, v, with_toolbar,
 };
-use vett_sdk::protocol::{Surface, ViewContext};
 
 use crate::keys::postable;
 use crate::{REQUESTS, RUNS};

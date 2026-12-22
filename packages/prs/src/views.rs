@@ -2,13 +2,13 @@
 //! toolbar and buttons (desktop).
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_ui::{
     Model, Page, TabPage, TableOpts, ViewState, block, button, close, command as cmd, copy, counts,
     detail_open, field_spec, form, kv, len, link, merge, nothing, notify, on_row, open, open_url,
     page, page_commands, paged, pair, prune, run_page_command, s, table, text, title, toolbar, v,
     with_toolbar,
 };
-use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 
 const TAB: &str = "prs";
 
@@ -125,7 +125,7 @@ fn cell(r: &Value, key: &str) -> String {
 }
 
 fn is_empty(r: &Value, key: &str) -> bool {
-    vett_pkg_ui::empty(&r[key])
+    vett_ui::empty(&r[key])
 }
 
 /// `owner/name#12`.
@@ -221,7 +221,7 @@ fn overview(r: &Value) -> Value {
 }
 
 fn threads(r: &Value) -> f64 {
-    vett_pkg_ui::num(&r["unresolved"]).unwrap_or(0.0)
+    vett_ui::num(&r["unresolved"]).unwrap_or(0.0)
 }
 
 fn checks(r: &Value) -> Value {
@@ -325,12 +325,12 @@ fn detail(view: &ViewContext) -> Value {
     let body = if view.surface == Surface::Gui {
         body
     } else {
-        vett_pkg_ui::col(
+        vett_ui::col(
             vec![
                 body,
                 text(format!("[ ] or 1-3 pages · {}", key_line(r)), Some("muted")),
             ],
-            vec![vett_pkg_ui::fill(1), len(2)],
+            vec![vett_ui::fill(1), len(2)],
         )
     };
     block(Some(&format!("PR {}", reference(r))), body, None)

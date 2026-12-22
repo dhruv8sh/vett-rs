@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 jiff.workspace = true
 serde_json.workspace = true
-vett-pkg-ui.workspace = true
+vett-ui.workspace = true
 vett-sdk.workspace = true
 
 [dev-dependencies]

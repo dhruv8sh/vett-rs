@@ -2,9 +2,9 @@
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
-use vett_pkg_ui as ui;
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui as ui;
 
 pub(crate) fn tab() -> Value {
     let f = |key, kind| ui::field(key, kind, json!({}));

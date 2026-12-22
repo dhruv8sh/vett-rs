@@ -4,4 +4,26 @@
     binary: "vett-pkg-tasks",
     permissions: ["store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent"],
     exports: ["new_task", "suggest_base", "sync_tasks"],
+    // What keys (keymaps.ron) and other packages may use, as "tasks:context:name".
+    actions: [
+        (id: "page:close"),
+        (id: "page:new"),
+        (id: "row:inspect"),
+        (id: "row:launch"),
+        (id: "row:launch_with"),
+        (id: "row:terminal"),
+        (id: "row:edit"),
+        (id: "row:delete"),
+        (id: "row:abandon"),
+        (id: "row:raise"),
+        (id: "row:lower"),
+        (id: "row:status"),
+        (id: "row:open_pr"),
+        (id: "row:copy_branch"),
+        (id: "row:new_from_pr", params: [
+            (name: "title", type: string, required: true),
+            (name: "project", type: string),
+        ], accepts: ["reviews:row", "prs:row"]),
+        (id: "page:create"),
+    ],
 )

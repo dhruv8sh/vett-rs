@@ -8,6 +8,7 @@
 //! Capabilities are **not a sandbox**: a package binary runs as the person and can do
 //! anything they can. See [`trust`].
 
+pub mod bindings;
 mod context;
 pub mod files;
 pub mod first_party;

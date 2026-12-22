@@ -64,7 +64,7 @@ impl Package for Reviews {
         view: ViewContext,
     ) -> Result<Value, Error> {
         keys::run(command, &view)
-            .map(vett_pkg_ui::prune)
+            .map(vett_ui::prune)
             .ok_or_else(|| unknown(format!("no command `{command}` on `{}`", view.tab)))
     }
 

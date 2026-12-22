@@ -2,12 +2,12 @@
 //! toolbar and buttons (desktop).
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{ActionContext, Command, Error, Param, ParamType, Surface, ViewContext};
+use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
     detail_open, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify, on_row,
     open, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
 };
-use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 
 use crate::model::PRIORITIES;
 
@@ -83,6 +83,25 @@ pub(crate) fn commands() -> Vec<Command> {
             .iter()
             .map(|(key, name, short, help)| cmd(TAB, name, key, short, help, true)),
     );
+    out.push(from_pr());
+    out
+}
+
+/// No key of its own: bound from a pull request's row, e.g.
+/// `"T": (action: "tasks:row:new_from_pr", params: {"title": "{row.title}"})`.
+fn from_pr() -> Command {
+    let mut out = cmd(
+        TAB,
+        "new_from_pr",
+        "",
+        "task from PR",
+        "create a task for this pull request",
+        true,
+    )
+    .with_param(Param::new("title", ParamType::String).required())
+    .with_param(Param::new("project", ParamType::String))
+    .accepting(&["reviews:row", "prs:row"]);
+    out.keys.clear();
     out
 }
 
@@ -91,7 +110,7 @@ fn cell(r: &Value, key: &str) -> String {
 }
 
 fn is_empty(r: &Value, key: &str) -> bool {
-    vett_pkg_ui::empty(&r[key])
+    vett_ui::empty(&r[key])
 }
 
 /// The row's prompt (from the rule that tagged it), if any.
@@ -450,7 +469,7 @@ fn action_key(view: &ViewContext, action: &str) -> Value {
     json!({ "action": action })
 }
 
-pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
+pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Value, Error> {
     let state = ViewState::of(view);
     let on_task = |f: &dyn Fn(&Value) -> Value| on_row(view, "task", f);
     Ok(prune(match name {
@@ -467,6 +486,23 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
                 view,
                 "new_task",
                 json!({ "project": project, "priority": "normal", "kind": "dev" }),
+            )
+        }
+        "new_from_pr" => {
+            let project = args["project"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    let from = ActionContext::of(args)?;
+                    from.focused
+                        .map(|r| cell(&r, "project"))
+                        .filter(|p| !p.is_empty())
+                })
+                .unwrap_or_default();
+            open(
+                view,
+                "new_task",
+                json!({ "title": args["title"], "project": project, "priority": "normal", "kind": "dev" }),
             )
         }
         "launch" => on_task(&|r| {

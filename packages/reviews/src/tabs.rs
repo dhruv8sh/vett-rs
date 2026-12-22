@@ -1,7 +1,7 @@
 //! The two tabs' specifications.
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{column, declared_action, field, rule};
+use vett_ui::{column, declared_action, field, rule};
 
 use crate::{REQUESTS, RUNS};
 

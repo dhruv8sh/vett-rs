@@ -5,8 +5,8 @@ use std::pin::Pin;
 use futures::Stream;
 use serde_json::Value;
 use vett_api::{
-    PackageActionReq, PackageActionResultReq, PackageCommandReq, PackageInputReq, PackageNotice,
-    PackageOutcomeDto, PackageSourceReq, PackagesDto, UiDto, ViewContext, routes,
+    PackageActReq, PackageActionReq, PackageActionResultReq, PackageCommandReq, PackageInputReq,
+    PackageNotice, PackageOutcomeDto, PackageSourceReq, PackagesDto, UiDto, ViewContext, routes,
 };
 
 use crate::{Client, ClientError};
@@ -45,6 +45,10 @@ impl Client {
         req: &PackageInputReq,
     ) -> Result<PackageOutcomeDto, ClientError> {
         self.post(routes::PACKAGES_INPUT, req).await
+    }
+
+    pub async fn package_act(&self, req: &PackageActReq) -> Result<PackageOutcomeDto, ClientError> {
+        self.post(routes::PACKAGES_ACT, req).await
     }
 
     pub async fn package_action_result(

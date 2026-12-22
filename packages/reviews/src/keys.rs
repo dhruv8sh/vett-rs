@@ -1,11 +1,11 @@
 //! The keys, the same on both surfaces.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Command, ViewContext};
+use vett_ui::{
     Model, ViewState, close, command, copy, detail_open, merge, notify, on_row, open, open_tab,
     open_url, s,
 };
-use vett_sdk::protocol::{Command, ViewContext};
 
 use crate::{REQUESTS, RUNS};
 
@@ -15,7 +15,11 @@ pub(crate) fn commands() -> Vec<Command> {
         command(REQUESTS, name, key, short, help, on_item)
     };
     let n = |name: &str, key: &str, short: &str, help: &str, on_item: bool| {
-        command(RUNS, name, key, short, help, on_item)
+        command(RUNS, name, key, short, help, on_item).in_context(if on_item {
+            "run"
+        } else {
+            "runs"
+        })
     };
     let mut delete = n(
         "delete",
@@ -268,7 +272,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
     Some(match name {
         "edit" => on_row(view, "run", |r| {
             if s(&r["state"]) == "drafted" && !drafting {
-                let included = vett_pkg_ui::v(&r["included"]);
+                let included = vett_ui::v(&r["included"]);
                 let included = if included.is_null() {
                     json!([])
                 } else {

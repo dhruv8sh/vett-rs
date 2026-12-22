@@ -1,9 +1,9 @@
 //! What the tabs' actions and the exported functions run.
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{drafted, label_edit, prune, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{drafted, label_edit, prune, words};
 
 use crate::{ITEMS, MILESTONES, unknown};
 
@@ -102,7 +102,7 @@ fn create_issue(host: &Host, a: &Value) -> Result<Value, Error> {
 }
 
 /// Opens the issue when it has a title; else the agent drafts one from `description` and
-/// nothing is opened, so the text can be read first (see [`vett_pkg_ui::drafted`]).
+/// nothing is opened, so the text can be read first (see [`vett_ui::drafted`]).
 fn draft_or_create(host: &Host, a: &Value) -> Result<Value, Error> {
     if !a["title"].is_null() {
         return create_issue(
@@ -235,7 +235,7 @@ fn milestone_action(
             } else {
                 json!({ "project": project_of(r), "milestone": r["title"] })
             };
-            draft_or_create(host, &vett_pkg_ui::merge(a, target))
+            draft_or_create(host, &vett_ui::merge(a, target))
         }),
         _ => return None,
     })

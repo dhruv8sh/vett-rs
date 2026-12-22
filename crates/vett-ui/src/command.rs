@@ -22,6 +22,7 @@ pub fn command(
         short: short.into(),
         help: help.into(),
         on_item,
+        ..Command::default()
     }
 }
 

@@ -36,7 +36,7 @@ members = [
   "packages/settings",
   "packages/tasks",
   "packages/testkit",
-  "packages/ui",
+  "crates/vett-ui",
   "packages/worktrees",
 ]
 # vett-gui pulls in a native windowing and OpenGL stack: build it with `-p vett-gui`.
@@ -73,7 +73,7 @@ default-members = [
   "packages/reviews",
   "packages/settings",
   "packages/tasks",
-  "packages/ui",
+  "crates/vett-ui",
   "packages/worktrees",
 ]
 
@@ -108,7 +108,7 @@ vett-pkg-reviews = { version = "0.4.1", path = "packages/reviews" }
 vett-pkg-settings = { version = "0.4.1", path = "packages/settings" }
 vett-pkg-tasks = { version = "0.4.1", path = "packages/tasks" }
 vett-pkg-worktrees = { version = "0.4.1", path = "packages/worktrees" }
-vett-pkg-ui = { version = "0.4.1", path = "packages/ui" }
+vett-ui = { version = "0.4.1", path = "crates/vett-ui" }
 vett-sdk = { version = "0.4.1", path = "crates/vett-sdk" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }

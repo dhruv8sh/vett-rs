@@ -1,8 +1,8 @@
 //! The keys of both tabs, the same on the terminal and the desktop.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{Model, ViewState, close, command, notify, on_row, open, open_tab, open_url, s};
 use vett_sdk::protocol::{Command, ViewContext};
+use vett_ui::{Model, ViewState, close, command, notify, on_row, open, open_tab, open_url, s};
 
 use crate::view::{day, detail_shown, others};
 use crate::{ITEMS, MILESTONES};
@@ -84,7 +84,13 @@ fn milestone_commands() -> Vec<Command> {
 }
 
 fn item_commands() -> Vec<Command> {
-    let i = |name, key, short, help, on_item| command(ITEMS, name, key, short, help, on_item);
+    let i = |name, key, short, help, on_item| {
+        command(ITEMS, name, key, short, help, on_item).in_context(if on_item {
+            "item"
+        } else {
+            "items"
+        })
+    };
     vec![
         i(
             "inspect",
@@ -170,7 +176,7 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
     Some(match name {
         "items" => row(&|r| {
             let title = s(&r["title"]);
-            vett_pkg_ui::merge(
+            vett_ui::merge(
                 open_tab(ITEMS),
                 notify(format!("items of {title}: filter with milestone:{title}")),
             )

@@ -1,11 +1,11 @@
 //! Both surfaces' views and keys: the worktree table, a detail pane and the removal forms.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_ui::{
     self as ui, Model, TableOpts, ViewState, block, button, col, command, detail_open, empty, fill,
     len, nothing, on_row, pair, s, text, truthy,
 };
-use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 
 use crate::TAB;
 

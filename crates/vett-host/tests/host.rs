@@ -189,6 +189,8 @@ async fn serves_tabs_views_commands_and_functions() {
     let p = status(&host, "a");
     assert!(p.tabs.contains_key("a-tab"), "{p:?}");
     assert_eq!(p.commands[0].keys, ["x"]);
+    assert_eq!(p.bindings["a-tab"][0].key, "x");
+    assert_eq!(p.bindings["a-tab"][0].action, "a:page:go");
     let keys = h.paths.config_dir.join("keymaps.ron");
     vett_host::files::scaffold(&h.paths).unwrap();
     host.reload().await;
@@ -196,8 +198,14 @@ async fn serves_tabs_views_commands_and_functions() {
         h.backend.notices.lock().unwrap().len() > 1
     })
     .await;
-    fs::write(&keys, "(packages: {\"a\": {\"a-tab.go\": [\"z\"]}})").unwrap();
-    assert_eq!(status(&host, "a").commands[0].keys, ["z"]);
+    fs::write(&keys, "{\"a:page\": {\"z\": \"a:page:go\"}}").unwrap();
+    let bindings = status(&host, "a").bindings;
+    let go: Vec<_> = bindings["a-tab"]
+        .iter()
+        .filter(|b| b.action == "a:page:go")
+        .map(|b| b.key.as_str())
+        .collect();
+    assert_eq!(go, ["z"]);
 
     let rows = host.source("a-tab", Context::hook()).await.unwrap();
     assert_eq!(rows[0]["from"], "a");

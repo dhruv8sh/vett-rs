@@ -3,9 +3,9 @@
 use std::cmp::Reverse;
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{column, declared_action, drafted, field, prune, rule, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{column, declared_action, drafted, field, prune, rule, words};
 
 pub(crate) const PRIORITIES: [&str; 4] = ["urgent", "high", "normal", "low"];
 
@@ -198,11 +198,11 @@ fn set_priority(host: &Host, rows: &[Value], by: isize) -> Result<Value, Error> 
 
 /// With a title: pushes the branch and opens the pull request. Without one the agent
 /// drafts the title and body and nothing is opened, so the text can be read first (see
-/// [`vett_pkg_ui::drafted`]).
+/// [`vett_ui::drafted`]).
 fn open_pr(host: &Host, r: &Value, a: &Value) -> Result<Value, Error> {
     // A confirmed draft says which task it was written for; the cursor may have moved.
     let a = match &a["for"] {
-        target @ Value::Object(_) => vett_pkg_ui::merge(a.clone(), target.clone()),
+        target @ Value::Object(_) => vett_ui::merge(a.clone(), target.clone()),
         _ => a.clone(),
     };
     let key = if a["key"].is_null() {

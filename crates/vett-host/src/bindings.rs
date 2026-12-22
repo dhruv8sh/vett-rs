@@ -1,0 +1,1265 @@
+//! Actions and the keys bound to them.
+//!
+//! Every package action has a name, `package:context:action`. `keymaps.ron` maps, for each
+//! place a key is pressed (`global`, or a `package:context`), keys to those names, with
+//! parameters if the action takes any. This module owns that: what exists
+//! ([`Catalog`]), what the file says ([`KeyFile`]), which binding is in effect where
+//! ([`Catalog::resolve`]) and what running one means ([`Catalog::act`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::Deserialize;
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::{Map, Value, json};
+use vett_api::BindingDto;
+use vett_sdk::protocol::{ActionContext, Declaration, Error, Param, ParamType, ViewContext};
+
+use crate::files::{ActionEntry, BUILTINS, GLOBAL};
+
+/// The keys of one group, in the order written.
+pub type Entries = Vec<(String, Bound)>;
+
+/// What a key is bound to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bound {
+    /// `package:context:action`, `vett:list:…`, `vett:shell:…`, or `none`.
+    pub action: String,
+    pub params: Map<String, Value>,
+}
+
+impl Bound {
+    fn of(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            params: Map::new(),
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        matches!(self.action.as_str(), "" | "none")
+    }
+}
+
+/// `keymaps.ron` as written.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyFile {
+    pub groups: BTreeMap<String, Entries>,
+    /// What was ignored, in words.
+    pub problems: Vec<String>,
+}
+
+/// A map that keeps every entry, so one written twice can be reported.
+struct Pairs<T>(Vec<(String, T)>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Pairs<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = Pairs<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Pairs<T>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(Pairs(out))
+            }
+        }
+        d.deserialize_map(V(PhantomData))
+    }
+}
+
+/// `ctrl-t` is `ctrl+t`.
+pub fn key_name(key: &str) -> String {
+    let mut out = String::new();
+    let mut rest = key;
+    loop {
+        let Some((m, tail)) = ["ctrl", "alt", "shift"].iter().find_map(|m| {
+            let tail = rest.strip_prefix(m)?;
+            let tail = tail.strip_prefix('-').or_else(|| tail.strip_prefix('+'))?;
+            (!tail.is_empty()).then_some((m, tail))
+        }) else {
+            break;
+        };
+        out.push_str(m);
+        out.push('+');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn bound(value: &Value) -> Result<Bound, String> {
+    match value {
+        Value::String(s) => Ok(Bound::of(s.clone())),
+        Value::Object(o) => {
+            if let Some(other) = o
+                .keys()
+                .find(|k| !matches!(k.as_str(), "action" | "params"))
+            {
+                return Err(format!("unknown field `{other}` (expected action, params)"));
+            }
+            let action = o
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("needs `action: \"package:context:name\"`")?;
+            let params = match o.get("params") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(p)) => p.clone(),
+                Some(_) => return Err("`params` must be a map of name to value".into()),
+            };
+            Ok(Bound {
+                action: action.to_owned(),
+                params,
+            })
+        }
+        _ => Err("must be \"package:context:name\" or (action: …, params: {…})".into()),
+    }
+}
+
+impl KeyFile {
+    /// Reads the text of `keymaps.ron`. Entries that cannot be read are reported and the
+    /// rest kept.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let raw: Pairs<Pairs<Value>> = crate::files::ron_options().from_str(text).map_err(|e| {
+            format!("{e} (expected {{ \"global\": {{ \"key\": \"package:context:action\" }} }})")
+        })?;
+        let mut file = Self::default();
+        for (group, entries) in raw.0 {
+            let out = file.groups.entry(group.clone()).or_default();
+            for (key, value) in entries.0 {
+                let key = key_name(&key);
+                match bound(&value) {
+                    Ok(_) if out.iter().any(|(k, _)| *k == key) => file
+                        .problems
+                        .push(format!("\"{group}\": `{key}` is bound twice")),
+                    Ok(b) => out.push((key, b)),
+                    Err(e) => file.problems.push(format!("\"{group}\" `{key}`: {e}")),
+                }
+            }
+        }
+        Ok(file)
+    }
+}
+
+/// How an action runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The package's `command`.
+    Command,
+    /// A tab model's action, which vett runs on rows.
+    Model,
+}
+
+/// One action of a package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Action {
+    pub context: String,
+    pub name: String,
+    /// The tabs it exists on, the package's first one first.
+    pub tabs: Vec<String>,
+    pub kind: Kind,
+    /// Default keys.
+    pub keys: Vec<String>,
+    pub short: String,
+    pub help: String,
+    /// Takes rows of its tab.
+    pub on_item: bool,
+    pub params: Vec<Param>,
+    pub accepts: Vec<String>,
+}
+
+impl Action {
+    fn id(&self) -> String {
+        format!("{}:{}", self.context, self.name)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PackageActions {
+    actions: Vec<Action>,
+    /// `context:name` of what `package.ron` lists: what others may use.
+    exported: BTreeSet<String>,
+    tabs: Vec<String>,
+}
+
+/// Every action there is.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    packages: BTreeMap<String, PackageActions>,
+}
+
+/// What `keymaps.ron` and the packages add up to.
+#[derive(Debug, Clone, Default)]
+pub struct Resolved {
+    /// List keys by built-in name.
+    pub builtins: BTreeMap<String, Vec<String>>,
+    /// Shell keys by name.
+    pub global: BTreeMap<String, Vec<String>>,
+    /// By tab.
+    pub tabs: BTreeMap<String, Vec<BindingDto>>,
+    pub problems: Vec<String>,
+}
+
+/// What a triggered action comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// A command of the tab it was pressed on.
+    Command { command: String, args: Value },
+    /// A model action of the tab it was pressed on.
+    Model { action: String, args: Value },
+    /// Show another tab and run its command there.
+    Open {
+        tab: String,
+        command: String,
+        args: Value,
+    },
+}
+
+fn bad(message: impl Into<String>) -> Error {
+    Error::new("bad_request", message)
+}
+
+/// `package`, `context`, `name`.
+fn reference(r: &str) -> Result<(&str, &str, &str), String> {
+    let mut parts = r.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(p), Some(c), Some(n), None) if !p.is_empty() && !c.is_empty() && !n.is_empty() => {
+            Ok((p, c, n))
+        }
+        _ => Err(format!("`{r}` is not `package:context:action`")),
+    }
+}
+
+/// Whether `pattern` (`*`, `*:row`, `prs:row`, `prs:*`) covers `package:context`.
+fn accepts(pattern: &str, package: &str, context: &str) -> bool {
+    let (p, c) = pattern.split_once(':').unwrap_or((pattern, "*"));
+    (p == "*" || p == package) && (c == "*" || c == context)
+}
+
+impl Catalog {
+    /// Adds a running package: its commands and tab actions, checked against what its
+    /// `package.ron` lists. Returns the disagreements.
+    pub fn add(
+        &mut self,
+        package: &str,
+        declaration: &Declaration,
+        listed: &[ActionEntry],
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut actions: Vec<Action> = Vec::new();
+        let tabs: Vec<String> = declaration.tabs.keys().cloned().collect();
+        let mut add = |new: Action, problems: &mut Vec<String>| match actions
+            .iter_mut()
+            .find(|a| a.context == new.context && a.name == new.name)
+        {
+            Some(a) if a.tabs.contains(&new.tabs[0]) => {}
+            Some(a) => {
+                if a.params != new.params || a.on_item != new.on_item {
+                    problems.push(format!(
+                        "`{package}`: `{}` differs between its tabs",
+                        a.id()
+                    ));
+                }
+                a.tabs.extend(new.tabs);
+                for k in new.keys {
+                    if !a.keys.contains(&k) {
+                        a.keys.push(k);
+                    }
+                }
+            }
+            None => actions.push(new),
+        };
+        for c in &declaration.commands {
+            add(
+                Action {
+                    context: c.context().to_owned(),
+                    name: c.name.clone(),
+                    tabs: vec![c.tab.clone()],
+                    kind: Kind::Command,
+                    keys: c.keys.iter().map(|k| key_name(k)).collect(),
+                    short: c.short.clone(),
+                    help: c.help.clone(),
+                    on_item: c.on_item,
+                    params: c.params.clone(),
+                    accepts: c.accepts.clone(),
+                },
+                &mut problems,
+            );
+        }
+        // A tab's model actions no command stands for: bindable, without a default key.
+        for (tab, spec) in &declaration.tabs {
+            let of_tab = |on_item: bool| {
+                declaration
+                    .commands
+                    .iter()
+                    .find(|c| c.tab == *tab && c.on_item == on_item)
+                    .map(|c| c.context().to_owned())
+            };
+            for (name, action) in spec["actions"].as_object().into_iter().flatten() {
+                if declaration
+                    .commands
+                    .iter()
+                    .any(|c| c.tab == *tab && c.name == *name)
+                {
+                    continue;
+                }
+                // `any` runs with or without rows, so it belongs to the tab.
+                let on_item = !matches!(action["rows"].as_str(), Some("none" | "any"));
+                let context = of_tab(on_item)
+                    .unwrap_or_else(|| if on_item { "row" } else { "page" }.to_owned());
+                let label = action["label"].as_str().unwrap_or(name).to_owned();
+                add(
+                    Action {
+                        context,
+                        name: name.clone(),
+                        tabs: vec![tab.clone()],
+                        kind: Kind::Model,
+                        keys: Vec::new(),
+                        short: name.clone(),
+                        help: label,
+                        on_item,
+                        params: Vec::new(),
+                        accepts: Vec::new(),
+                    },
+                    &mut problems,
+                );
+            }
+        }
+        let exported: BTreeSet<String> = listed.iter().map(|e| e.id.clone()).collect();
+        for entry in listed {
+            match actions.iter().find(|a| a.id() == entry.id) {
+                None => problems.push(format!(
+                    "`{package}`: package.ron lists `{}`, which the binary does not declare",
+                    entry.id
+                )),
+                Some(a) if a.params != entry.params || a.accepts != entry.accepts => problems.push(
+                    format!(
+                        "`{package}`: `{}` has other params or accepts in package.ron than in the binary",
+                        entry.id
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        if !listed.is_empty() {
+            for a in &actions {
+                if a.kind == Kind::Command && !exported.contains(&a.id()) {
+                    problems.push(format!(
+                        "`{package}`: command `{}` is not listed in package.ron's actions",
+                        a.id()
+                    ));
+                }
+            }
+        }
+        self.packages.insert(
+            package.to_owned(),
+            PackageActions {
+                actions,
+                exported,
+                tabs,
+            },
+        );
+        problems
+    }
+
+    /// Adds a package from its `package.ron` alone (no daemon): enough to check names and
+    /// parameters.
+    pub fn add_listed(&mut self, package: &str, listed: &[ActionEntry]) {
+        let actions = listed
+            .iter()
+            .filter_map(|e| {
+                let (context, name) = e.id.split_once(':')?;
+                Some(Action {
+                    context: context.to_owned(),
+                    name: name.to_owned(),
+                    tabs: Vec::new(),
+                    kind: Kind::Command,
+                    keys: Vec::new(),
+                    short: String::new(),
+                    help: String::new(),
+                    on_item: false,
+                    params: e.params.clone(),
+                    accepts: e.accepts.clone(),
+                })
+            })
+            .collect();
+        self.packages.insert(
+            package.to_owned(),
+            PackageActions {
+                actions,
+                exported: listed.iter().map(|e| e.id.clone()).collect(),
+                tabs: Vec::new(),
+            },
+        );
+    }
+
+    /// What `package.ron` should list to export everything `package` declares.
+    pub fn listing(&self, package: &str) -> Vec<ActionEntry> {
+        self.packages
+            .get(package)
+            .into_iter()
+            .flat_map(|p| &p.actions)
+            .map(|a| ActionEntry {
+                id: a.id(),
+                params: a.params.clone(),
+                accepts: a.accepts.clone(),
+            })
+            .collect()
+    }
+
+    fn find(&self, r: &str) -> Result<(&str, &PackageActions, &Action), String> {
+        let (package, context, name) = reference(r)?;
+        let (package, p) = self
+            .packages
+            .get_key_value(package)
+            .ok_or_else(|| format!("`{r}`: no package `{package}`"))?;
+        let action = p
+            .actions
+            .iter()
+            .find(|a| a.context == context && a.name == name)
+            .ok_or_else(|| format!("`{r}`: `{package}` has no action `{context}:{name}`"))?;
+        Ok((package, p, action))
+    }
+
+    /// What is wrong with a binding, before any key is pressed.
+    fn check(&self, b: &Bound) -> Result<(), String> {
+        let (_, _, action) = self.find(&b.action)?;
+        for (name, value) in &b.params {
+            let param = action
+                .params
+                .iter()
+                .find(|p| p.name == *name)
+                .ok_or_else(|| format!("`{}` has no parameter `{name}`", b.action))?;
+            if !placeholders(value)?.is_empty() {
+                continue;
+            }
+            typed(param, unescape(value), false).map_err(|e| format!("`{}`: {e}", b.action))?;
+        }
+        if let Some(p) = action
+            .params
+            .iter()
+            .find(|p| p.required && p.default.is_none() && !b.params.contains_key(&p.name))
+        {
+            return Err(format!("`{}` needs the parameter `{}`", b.action, p.name));
+        }
+        Ok(())
+    }
+
+    /// The bindings in effect: `file` over every default. Anything in the file that cannot
+    /// work is reported and left out.
+    #[allow(clippy::too_many_lines, reason = "one pass per kind of group")]
+    pub fn resolve(&self, file: &KeyFile) -> Resolved {
+        let mut out = Resolved {
+            problems: file.problems.clone(),
+            ..Resolved::default()
+        };
+        let empty = Entries::new();
+        let global = file.groups.get("global").unwrap_or(&empty);
+
+        // vett's own list and shell keys.
+        for (prefix, table, into) in [
+            ("vett:list:", BUILTINS, &mut out.builtins),
+            ("vett:shell:", GLOBAL, &mut out.global),
+        ] {
+            for (name, defaults) in table {
+                let action = format!("{prefix}{name}");
+                let mine: Vec<String> = global
+                    .iter()
+                    .filter(|(_, b)| b.action == action)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let keys = if mine.is_empty() {
+                    // A key the file uses for something else (or `none`) is taken.
+                    defaults
+                        .iter()
+                        .filter(|d| !global.iter().any(|(k, _)| k == *d))
+                        .map(|k| (*k).to_owned())
+                        .collect()
+                } else {
+                    mine
+                };
+                into.insert((*name).to_owned(), keys);
+            }
+        }
+        for (key, b) in global {
+            let known = |prefix: &str, table: &[(&str, &[&str])]| {
+                b.action
+                    .strip_prefix(prefix)
+                    .is_some_and(|n| table.iter().any(|(t, _)| *t == n))
+            };
+            if b.action.starts_with("vett:")
+                && !known("vett:list:", BUILTINS)
+                && !known("vett:shell:", GLOBAL)
+            {
+                out.problems
+                    .push(format!("\"global\" `{key}`: no action `{}`", b.action));
+            }
+        }
+
+        // What the file binds, checked.
+        let mut usable: BTreeMap<&str, Vec<(&String, &Bound)>> = BTreeMap::new();
+        for (group, entries) in &file.groups {
+            if group != "global" {
+                let ok = group.split_once(':').is_some_and(|(p, c)| {
+                    self.packages.get(p).is_some_and(|pa| {
+                        matches!(c, "row" | "page" | "detail")
+                            || pa.actions.iter().any(|a| a.context == c)
+                    })
+                });
+                if !ok {
+                    out.problems.push(format!(
+                        "\"{group}\" is not `global` or a `package:context` of an installed package"
+                    ));
+                    continue;
+                }
+            }
+            for (key, b) in entries {
+                if b.is_none() || (group == "global" && b.action.starts_with("vett:")) {
+                    continue;
+                }
+                let checked = if b.action.starts_with("vett:") {
+                    Err("vett's own actions are bound under \"global\"".into())
+                } else {
+                    self.check(b)
+                };
+                match checked {
+                    Ok(()) => usable.entry(group).or_default().push((key, b)),
+                    Err(e) => out.problems.push(format!("\"{group}\" `{key}`: {e}")),
+                }
+            }
+        }
+
+        for (package, p) in &self.packages {
+            for tab in &p.tabs {
+                let mut list: Vec<BindingDto> = Vec::new();
+                let mine: BTreeSet<&str> = p
+                    .actions
+                    .iter()
+                    .filter(|a| a.tabs.contains(tab))
+                    .map(|a| a.context.as_str())
+                    .collect();
+                let mut contexts: BTreeSet<&str> = mine.clone();
+                // Groups for contexts no tab of the package has of its own apply to all.
+                for c in file
+                    .groups
+                    .keys()
+                    .filter_map(|g| g.split_once(':'))
+                    .filter(|(g, c)| g == package && !p.actions.iter().any(|a| a.context == *c))
+                    .map(|(_, c)| c)
+                {
+                    contexts.insert(c);
+                }
+                for context in contexts {
+                    let group = format!("{package}:{context}");
+                    let written = file.groups.get(&group).unwrap_or(&empty);
+                    let row = context == "row"
+                        || p.actions
+                            .iter()
+                            .any(|a| a.context == context && a.on_item && a.tabs.contains(tab));
+                    for (key, b) in usable.get(group.as_str()).into_iter().flatten() {
+                        list.extend(self.binding(key, b, context, row));
+                    }
+                    for a in p
+                        .actions
+                        .iter()
+                        .filter(|a| a.context == context && a.tabs.contains(tab))
+                    {
+                        let action = format!("{package}:{}", a.id());
+                        // The file says where this action is: its default keys are gone.
+                        if written.iter().any(|(_, b)| b.action == action) {
+                            continue;
+                        }
+                        let b = Bound::of(action);
+                        for key in &a.keys {
+                            if !written.iter().any(|(k, _)| k == key) {
+                                list.extend(self.binding(key, &b, context, row));
+                            }
+                        }
+                    }
+                }
+                for (key, b) in usable.get("global").into_iter().flatten() {
+                    list.extend(self.binding(key, b, "global", false));
+                }
+                out.tabs.insert(tab.clone(), list);
+            }
+        }
+        out
+    }
+
+    fn binding(&self, key: &str, b: &Bound, context: &str, row: bool) -> Option<BindingDto> {
+        let (_, _, a) = self.find(&b.action).ok()?;
+        Some(BindingDto {
+            key: key.to_owned(),
+            context: context.to_owned(),
+            row,
+            action: b.action.clone(),
+            params: Value::Object(b.params.clone()),
+            help: a.help.clone(),
+            short: a.short.clone(),
+            item: if context == "global" { a.on_item } else { row },
+        })
+    }
+
+    /// The package whose tab this is.
+    fn owner(&self, tab: &str) -> Option<&str> {
+        self.packages
+            .iter()
+            .find(|(_, p)| p.tabs.iter().any(|t| t == tab))
+            .map(|(n, _)| n.as_str())
+    }
+
+    /// Runs `action`, pressed in `context` of `view`'s tab, with the binding's `params`.
+    pub fn act(
+        &self,
+        action: &str,
+        context: &str,
+        params: &Value,
+        view: &ViewContext,
+    ) -> Result<Step, Error> {
+        let (package, p, a) = self.find(action).map_err(|e| Error::new("not_found", e))?;
+        let source = self
+            .owner(&view.tab)
+            .ok_or_else(|| Error::new("not_found", format!("no package has tab `{}`", view.tab)))?;
+        // `global` says nothing about what is under the cursor: the highlighted row, if
+        // any, is what was pressed on.
+        let context = match context {
+            "global" if view.model["focused"].is_object() => "row",
+            "global" => "page",
+            c => c,
+        };
+        let here = package == source && a.tabs.contains(&view.tab);
+        if !here {
+            if package != source && !p.exported.contains(&a.id()) {
+                return Err(Error::new(
+                    "denied",
+                    format!("`{package}` does not export `{}`", a.id()),
+                ));
+            }
+            if a.on_item && !a.accepts.iter().any(|w| accepts(w, source, context)) {
+                let takes = if a.accepts.is_empty() {
+                    "only rows of its own tab".to_owned()
+                } else {
+                    a.accepts.join(", ")
+                };
+                return Err(bad(format!(
+                    "`{action}` cannot be used on {source}:{context}: it takes {takes}"
+                )));
+            }
+        }
+        let params = match params {
+            Value::Object(m) => m.clone(),
+            _ => Map::new(),
+        };
+        let mut args = arguments(action, &a.params, &params, view)?;
+        if here {
+            let args = Value::Object(args);
+            return Ok(match a.kind {
+                Kind::Command => Step::Command {
+                    command: a.name.clone(),
+                    args,
+                },
+                Kind::Model => Step::Model {
+                    action: a.name.clone(),
+                    args,
+                },
+            });
+        }
+        let Some(tab) = a.tabs.first().filter(|_| a.kind == Kind::Command) else {
+            return Err(bad(format!("`{action}` runs only on its own tab")));
+        };
+        args.insert(
+            "from".into(),
+            serde_json::to_value(action_context(source, context, view))
+                .map_err(|e| bad(e.to_string()))?,
+        );
+        Ok(Step::Open {
+            tab: tab.clone(),
+            command: a.name.clone(),
+            args: Value::Object(args),
+        })
+    }
+
+    /// Checks what one package passes another's command (`Call::Open`): it must be
+    /// exported, and its parameters as declared. Returns the arguments, defaults filled.
+    pub fn open_args(
+        &self,
+        caller: &str,
+        tab: &str,
+        command: &str,
+        args: &Value,
+    ) -> Result<Value, Error> {
+        let Some(package) = self.owner(tab) else {
+            return Ok(args.clone());
+        };
+        let p = &self.packages[package];
+        let Some(a) = p.actions.iter().find(|a| {
+            a.kind == Kind::Command && a.name == command && a.tabs.iter().any(|t| t == tab)
+        }) else {
+            return Ok(args.clone());
+        };
+        if package != caller && !p.exported.contains(&a.id()) {
+            return Err(Error::new(
+                "denied",
+                format!("`{package}` does not export `{}`", a.id()),
+            ));
+        }
+        // Without declared parameters a package's own command takes whatever it likes.
+        if package == caller && a.params.is_empty() {
+            return Ok(args.clone());
+        }
+        let given = match args {
+            Value::Object(m) => m.clone(),
+            Value::Null => Map::new(),
+            _ => return Err(bad("args must be a map")),
+        };
+        let name = format!("{package}:{}", a.id());
+        let mut out = Map::new();
+        for (key, value) in &given {
+            let param = a
+                .params
+                .iter()
+                .find(|p| p.name == *key)
+                .ok_or_else(|| bad(format!("`{name}` has no parameter `{key}`")))?;
+            let value =
+                typed(param, value.clone(), false).map_err(|e| bad(format!("`{name}`: {e}")))?;
+            out.insert(key.clone(), value);
+        }
+        fill(&name, &a.params, &mut out)?;
+        Ok(Value::Object(out))
+    }
+}
+
+fn action_context(source: &str, context: &str, view: &ViewContext) -> ActionContext {
+    let model = &view.model;
+    let strings = |v: &Value| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    ActionContext {
+        package: source.to_owned(),
+        tab: view.tab.clone(),
+        context: context.to_owned(),
+        focused: model["focused"]
+            .is_object()
+            .then(|| model["focused"].clone()),
+        selected: selected(model).into_iter().cloned().collect(),
+        query: model["query"].as_str().unwrap_or_default().to_owned(),
+        projects: strings(&model["focus"]),
+    }
+}
+
+/// The selected rows, in the order shown.
+fn selected(model: &Value) -> Vec<&Value> {
+    let ids: BTreeSet<&str> = model["selected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    model["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["id"].as_str().is_some_and(|id| ids.contains(id)))
+        .collect()
+}
+
+/// What a row's `field` holds, as data: a link's label or a badge's text stand for it.
+fn cell(row: &Value, field: &str) -> Option<Value> {
+    let v = &row[field];
+    let v = ["value", "label", "text"]
+        .iter()
+        .find_map(|k| v.get(k))
+        .unwrap_or(v);
+    match v {
+        Value::String(s) if !s.is_empty() => Some(v.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.clone()),
+        Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_string) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    Text(String),
+    Placeholder(String),
+}
+
+/// Splits on `{name}`; `{{` and `}}` are braces.
+fn parts(s: &str) -> Result<Vec<Part>, String> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' if chars.peek() == Some(&c) => {
+                chars.next();
+                text.push(c);
+            }
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) => name.push(c),
+                        None => return Err(format!("`{s}`: `{{` without `}}`")),
+                    }
+                }
+                let known = matches!(
+                    name.as_str(),
+                    "selection" | "tab" | "page" | "project" | "query"
+                ) || ["row.", "selection."]
+                    .iter()
+                    .any(|p| name.strip_prefix(p).is_some_and(|f| !f.is_empty()));
+                if !known {
+                    return Err(format!(
+                        "unknown placeholder `{{{name}}}` (use row.FIELD, selection, \
+                         selection.FIELD, tab, page, project or query; `{{{{` is a brace)"
+                    ));
+                }
+                if !text.is_empty() {
+                    out.push(Part::Text(std::mem::take(&mut text)));
+                }
+                out.push(Part::Placeholder(name));
+            }
+            c => text.push(c),
+        }
+    }
+    if !text.is_empty() || out.is_empty() {
+        out.push(Part::Text(text));
+    }
+    Ok(out)
+}
+
+/// The placeholders anywhere in `value`.
+fn placeholders(value: &Value) -> Result<Vec<String>, String> {
+    Ok(match value {
+        Value::String(s) => parts(s)?
+            .into_iter()
+            .filter_map(|p| match p {
+                Part::Placeholder(n) => Some(n),
+                Part::Text(_) => None,
+            })
+            .collect(),
+        Value::Array(a) => {
+            let mut out = Vec::new();
+            for v in a {
+                out.extend(placeholders(v)?);
+            }
+            out
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// A literal with its doubled braces undone.
+fn unescape(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(s.replace("{{", "{").replace("}}", "}")),
+        Value::Array(a) => Value::Array(a.iter().map(unescape).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The value a placeholder stands for.
+fn lookup(name: &str, view: &ViewContext) -> Result<Value, String> {
+    let model = &view.model;
+    let focused = || {
+        Some(&model["focused"])
+            .filter(|r| r.is_object())
+            .ok_or_else(|| "no row is highlighted".to_owned())
+    };
+    let chosen = || {
+        let rows = selected(model);
+        if rows.is_empty() {
+            Err("nothing is selected".to_owned())
+        } else {
+            Ok(rows)
+        }
+    };
+    if let Some(field) = name.strip_prefix("row.") {
+        return cell(focused()?, field)
+            .ok_or_else(|| format!("the highlighted row has no `{field}`"));
+    }
+    if let Some(field) = name.strip_prefix("selection.") {
+        return chosen()?
+            .into_iter()
+            .map(|r| cell(r, field).ok_or_else(|| format!("a selected row has no `{field}`")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array);
+    }
+    match name {
+        "selection" => Ok(Value::Array(
+            chosen()?.into_iter().map(|r| r["id"].clone()).collect(),
+        )),
+        "tab" | "page" => Ok(json!(view.tab)),
+        "query" => model["query"]
+            .as_str()
+            .filter(|q| !q.is_empty())
+            .map(|q| json!(q))
+            .ok_or_else(|| "there is no query".to_owned()),
+        "project" => focused()
+            .ok()
+            .and_then(|r| cell(r, "project"))
+            .or_else(|| match model["focus"].as_array().map(Vec::as_slice) {
+                Some([one]) => Some(one.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "there is no one project here".to_owned()),
+        _ => Err(format!("unknown placeholder `{{{name}}}`")),
+    }
+}
+
+fn text_of(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+}
+
+/// One pass over what was written: what a placeholder brings in is data and is never read
+/// for more placeholders.
+fn expand(value: &Value, view: &ViewContext) -> Result<Value, String> {
+    match value {
+        Value::String(s) => match parts(s)?.as_slice() {
+            // The whole string: the value keeps its type.
+            [Part::Placeholder(n)] => lookup(n, view).map_err(|e| format!("{{{n}}}: {e}")),
+            parts => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        Part::Text(t) => out.push_str(t),
+                        Part::Placeholder(n) => {
+                            let v = lookup(n, view).map_err(|e| format!("{{{n}}}: {e}"))?;
+                            if v.is_array() {
+                                return Err(format!(
+                                    "{{{n}}} is a list: it cannot be part of text"
+                                ));
+                            }
+                            out.push_str(&text_of(&v));
+                        }
+                    }
+                }
+                Ok(Value::String(out))
+            }
+        },
+        Value::Array(a) => {
+            let mut out = Vec::new();
+            for v in a {
+                match expand(v, view)? {
+                    // `["{selection}"]` is the selection, not a list holding it.
+                    Value::Array(inner) => out.extend(inner),
+                    v => out.push(v),
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// `value` as `param`'s type. `from_context`: it came from a row, where numbers may be
+/// written as text.
+pub(crate) fn typed(param: &Param, value: Value, from_context: bool) -> Result<Value, String> {
+    let ok = match (param.kind, &value) {
+        (ParamType::String, Value::String(s)) => !s.is_empty(),
+        (ParamType::Number, Value::Number(_)) | (ParamType::Boolean, Value::Bool(_)) => true,
+        (ParamType::Integer, Value::Number(n)) => n.is_i64() || n.is_u64(),
+        (ParamType::Strings, Value::Array(a)) => a.iter().all(Value::is_string),
+        _ => false,
+    };
+    if ok {
+        return Ok(value);
+    }
+    if from_context {
+        let parsed = match (param.kind, &value) {
+            (ParamType::String, Value::Number(_) | Value::Bool(_)) => {
+                Some(json!(value.to_string()))
+            }
+            (ParamType::Integer, Value::String(s)) => s
+                .trim_start_matches('#')
+                .parse::<i64>()
+                .ok()
+                .map(Value::from),
+            (ParamType::Number, Value::String(s)) => s
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(Value::from),
+            (ParamType::Boolean, Value::String(s)) => s.parse::<bool>().ok().map(Value::from),
+            (ParamType::Strings, Value::String(s)) => Some(json!([s])),
+            _ => None,
+        };
+        if let Some(v) = parsed {
+            return Ok(v);
+        }
+    }
+    let kind = match param.kind {
+        ParamType::String => "a non-empty string",
+        ParamType::Number => "a number",
+        ParamType::Integer => "a whole number",
+        ParamType::Boolean => "true or false",
+        ParamType::Strings => "a list of strings",
+    };
+    Err(format!(
+        "parameter `{}` must be {kind}, not {value}",
+        param.name
+    ))
+}
+
+fn fill(action: &str, params: &[Param], out: &mut Map<String, Value>) -> Result<(), Error> {
+    for p in params {
+        if out.contains_key(&p.name) {
+            continue;
+        }
+        match &p.default {
+            Some(d) => {
+                out.insert(p.name.clone(), d.clone());
+            }
+            None if p.required => {
+                return Err(bad(format!("`{action}` needs the parameter `{}`", p.name)));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The arguments a binding's parameters come to here and now.
+fn arguments(
+    action: &str,
+    declared: &[Param],
+    given: &Map<String, Value>,
+    view: &ViewContext,
+) -> Result<Map<String, Value>, Error> {
+    let mut out = Map::new();
+    for (name, value) in given {
+        let param = declared
+            .iter()
+            .find(|p| p.name == *name)
+            .ok_or_else(|| bad(format!("`{action}` has no parameter `{name}`")))?;
+        let fail = |e: String| bad(format!("`{action}`, parameter `{name}`: {e}"));
+        let from_context = !placeholders(value).map_err(fail)?.is_empty();
+        let value = expand(value, view).map_err(fail)?;
+        let value = typed(param, value, from_context).map_err(fail)?;
+        out.insert(name.clone(), value);
+    }
+    fill(action, declared, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vett_sdk::protocol::{Command, Size, Surface};
+
+    fn command(tab: &str, name: &str, key: &str, on_item: bool) -> Command {
+        Command {
+            tab: tab.into(),
+            name: name.into(),
+            keys: vec![key.into()],
+            short: name.into(),
+            help: name.into(),
+            on_item,
+            ..Command::default()
+        }
+    }
+
+    fn catalog() -> Catalog {
+        let mut c = Catalog::default();
+        let reviews = Declaration {
+            tabs: [
+                ("reviews".to_owned(), json!({})),
+                ("review_runs".to_owned(), json!({})),
+            ]
+            .into_iter()
+            .collect(),
+            commands: vec![
+                command("reviews", "inspect", "enter", true),
+                command("reviews", "post", "P", true),
+                command("reviews", "refresh", "r", false),
+                command("review_runs", "edit", "enter", true).in_context("run"),
+            ],
+            ..Declaration::default()
+        };
+        assert_eq!(c.add("reviews", &reviews, &[]), Vec::<String>::new());
+        let from_pr = command("tasks", "new_from_pr", "w", true)
+            .with_param(Param::new("title", ParamType::String).required())
+            .with_param(Param::new("number", ParamType::Integer))
+            .with_param(Param::new("effort", ParamType::String).or("medium"))
+            .accepting(&["reviews:row"]);
+        let tasks = Declaration {
+            tabs: [("tasks".to_owned(), json!({}))].into_iter().collect(),
+            commands: vec![from_pr.clone(), command("tasks", "open", "o", false)],
+            ..Declaration::default()
+        };
+        let listed = [
+            ActionEntry {
+                id: "row:new_from_pr".into(),
+                params: from_pr.params.clone(),
+                accepts: from_pr.accepts.clone(),
+            },
+            ActionEntry {
+                id: "page:open".into(),
+                ..ActionEntry::default()
+            },
+        ];
+        assert_eq!(c.add("tasks", &tasks, &listed), Vec::<String>::new());
+        c
+    }
+
+    fn view(tab: &str) -> ViewContext {
+        ViewContext {
+            tab: tab.into(),
+            surface: Surface::Tui,
+            size: Size {
+                width: 80.0,
+                height: 24.0,
+            },
+            model: json!({
+                "focused": { "id": "a", "title": "Fix {row.id}; $(rm)", "number": "#7" },
+                "rows": [{ "id": "a" }, { "id": "b" }],
+                "selected": [],
+                "query": "",
+                "focus": [],
+            }),
+            state: json!({}),
+        }
+    }
+
+    fn keys<'a>(r: &'a Resolved, tab: &str, key: &str) -> Vec<(&'a str, &'a str)> {
+        r.tabs[tab]
+            .iter()
+            .filter(|b| b.key == key)
+            .map(|b| (b.context.as_str(), b.action.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_file_is_laid_over_the_defaults() {
+        let file = KeyFile::parse(
+            r#"{
+                "global": { "n": "vett:list:down", "ctrl-t": "tasks:page:open" },
+                "reviews:row": {
+                    "p": "reviews:row:post",
+                    "T": (action: "tasks:row:new_from_pr", params: {"title": "{row.title}"}),
+                },
+            }"#,
+        )
+        .unwrap();
+        let r = catalog().resolve(&file);
+        assert_eq!(r.problems, Vec::<String>::new());
+        assert_eq!(r.builtins["down"], ["n"]);
+        assert_eq!(r.builtins["up"], ["k", "up"]);
+        assert_eq!(keys(&r, "reviews", "p"), [("row", "reviews:row:post")]);
+        assert_eq!(keys(&r, "reviews", "P"), [] as [(&str, &str); 0]);
+        assert_eq!(
+            keys(&r, "reviews", "enter"),
+            [("row", "reviews:row:inspect")]
+        );
+        assert_eq!(
+            keys(&r, "review_runs", "enter"),
+            [("run", "reviews:run:edit")]
+        );
+        assert_eq!(
+            keys(&r, "reviews", "ctrl+t"),
+            [("global", "tasks:page:open")]
+        );
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let file = KeyFile::parse(
+            r#"{
+                "global": { "x": "tasks:row:nope", "y": "bad", "z": "vett:list:fly" },
+                "nobody:row": { "a": "reviews:row:post" },
+                "reviews:row": {
+                    "b": "tasks:row:new_from_pr",
+                    "c": (action: "tasks:row:new_from_pr", params: {"title": 3}),
+                    "d": (action: "tasks:row:new_from_pr", params: {"title": "t", "colour": "red"}),
+                    "e": (action: "tasks:row:new_from_pr", params: {"title": "{env.HOME}"}),
+                    "f": 4,
+                    "g": "reviews:row:post", "g": "reviews:row:inspect",
+                },
+            }"#,
+        )
+        .unwrap();
+        let problems = catalog().resolve(&file).problems.join("\n");
+        for wanted in [
+            "`tasks:row:nope`: `tasks` has no action",
+            "`bad` is not `package:context:action`",
+            "no action `vett:list:fly`",
+            "\"nobody:row\" is not",
+            "needs the parameter `title`",
+            "`title` must be a non-empty string",
+            "no parameter `colour`",
+            "unknown placeholder `{env.HOME}`",
+            "`f`: must be",
+            "`g` is bound twice",
+        ] {
+            assert!(problems.contains(wanted), "{wanted}\n{problems}");
+        }
+    }
+
+    #[test]
+    fn placeholders_are_data_and_missing_ones_are_errors() {
+        let c = catalog();
+        let act = |params: Value| c.act("tasks:row:new_from_pr", "row", &params, &view("reviews"));
+        let step = act(json!({ "title": "{row.title}", "number": "{row.number}" })).unwrap();
+        let Step::Open { tab, command, args } = step else {
+            panic!("another package's action opens its tab");
+        };
+        assert_eq!((tab.as_str(), command.as_str()), ("tasks", "new_from_pr"));
+        // The row's own braces and shell syntax stay as they are.
+        assert_eq!(args["title"], "Fix {row.id}; $(rm)");
+        assert_eq!(args["number"], 7);
+        assert_eq!(args["effort"], "medium");
+        assert_eq!(ActionContext::of(&args).unwrap().package, "reviews");
+
+        for (params, wanted) in [
+            (json!({ "title": "{row.branch}" }), "has no `branch`"),
+            (json!({ "title": "{selection}" }), "nothing is selected"),
+            (json!({ "title": "x {query}" }), "there is no query"),
+            (json!({}), "needs the parameter `title`"),
+        ] {
+            let e = act(params).unwrap_err();
+            assert!(e.message.contains(wanted), "{e}");
+        }
+    }
+
+    #[test]
+    fn contexts_it_cannot_use_and_unexported_actions_are_refused() {
+        let c = catalog();
+        let e = c
+            .act(
+                "tasks:row:new_from_pr",
+                "run",
+                &json!({}),
+                &view("review_runs"),
+            )
+            .unwrap_err();
+        assert!(
+            e.message
+                .contains("cannot be used on reviews:run: it takes reviews:row"),
+            "{e}"
+        );
+        let e = c
+            .act("reviews:row:post", "page", &json!({}), &view("tasks"))
+            .unwrap_err();
+        assert!(e.message.contains("does not export"), "{e}");
+        assert_eq!(
+            c.act("reviews:row:post", "row", &json!({}), &view("reviews"))
+                .unwrap(),
+            Step::Command {
+                command: "post".into(),
+                args: json!({})
+            }
+        );
+    }
+}

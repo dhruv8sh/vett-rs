@@ -15,7 +15,7 @@ fn build(id: &str, state: &str, extra: Value) -> Value {
         "requested_by": "me",
         "queued_at": "2026-12-19T10:00:00Z",
     });
-    vett_pkg_ui::merge(base, extra)
+    vett_ui::merge(base, extra)
 }
 
 fn host() -> FakeHost {

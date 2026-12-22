@@ -13,9 +13,9 @@ use futures::StreamExt;
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 use vett_api::{
-    Command, Input, PackageActionResultReq, PackageCommandReq, PackageDto, PackageEffectDto,
-    PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto, Size,
-    ViewContext,
+    BindingDto, Input, PackageActReq, PackageActionResultReq, PackageCommandReq, PackageDto,
+    PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto,
+    Size, ViewContext,
 };
 use vett_client::Client;
 use vett_engine::{ErrKind, PrimError};
@@ -66,6 +66,8 @@ pub struct Confirmation {
     /// The package's command, or what else asked.
     pub title: String,
     pub effects: Vec<PackageEffectDto>,
+    /// The parameters it was run with, resolved; `null` without any.
+    pub params: Json,
     confirm: Box<dyn FnOnce() + Send>,
 }
 
@@ -80,9 +82,13 @@ impl std::fmt::Debug for Confirmation {
 }
 
 impl Confirmation {
-    /// The effects in the shape of an action's preview.
+    /// The parameters and effects in the shape of an action's preview.
     pub fn preview(&self) -> Json {
-        json!({ "effects": self.effects })
+        let mut out = json!({ "effects": self.effects });
+        if self.params.as_object().is_some_and(|p| !p.is_empty()) {
+            out["params"] = self.params.clone();
+        }
+        out
     }
 
     /// Sends the same request again, confirmed. The answer arrives as a [`ViewEvent`].
@@ -119,7 +125,7 @@ fn shape(packages: &PackagesDto) -> String {
     let parts: Vec<Json> = packages
         .packages
         .iter()
-        .map(|p| json!([p.name, p.tabs, p.commands]))
+        .map(|p| json!([p.name, p.tabs, p.commands, p.bindings]))
         .collect();
     Json::Array(parts).to_string()
 }
@@ -278,8 +284,8 @@ struct RemoteView {
     name: String,
     tab: String,
     keys: BTreeMap<String, KeyText>,
-    /// Key to command.
-    commands: HashMap<String, String>,
+    /// The keys in effect on this tab, and what they run.
+    bindings: Vec<BindingDto>,
     /// Action to how many rows it takes (`none`, `one`, `many`, `any`).
     arity: HashMap<String, String>,
     render: Arc<Mutex<Render>>,
@@ -289,12 +295,13 @@ struct RemoteView {
 
 impl RemoteView {
     fn new(inner: &Arc<Inner>, package: &PackageDto, tab: &str) -> Self {
+        let bindings = package.bindings.get(tab).cloned().unwrap_or_default();
         let mut keys = BTreeMap::new();
-        let mut commands = HashMap::new();
-        for c in package.commands.iter().filter(|c| c.tab == tab) {
-            for key in &c.keys {
-                keys.insert(key.clone(), key_text(c));
-                commands.insert(key.clone(), c.name.clone());
+        for b in &bindings {
+            // What a key says is its most particular binding's.
+            let best = best_binding(&bindings, &b.key, |_| true);
+            if let Some(best) = best {
+                keys.insert(b.key.clone(), key_text(best));
             }
         }
         let arity = package
@@ -313,7 +320,7 @@ impl RemoteView {
             name: format!("{}/{tab}", package.name),
             tab: tab.to_owned(),
             keys,
-            commands,
+            bindings,
             arity,
             render: Arc::default(),
             busy: Arc::default(),
@@ -415,13 +422,30 @@ impl RemoteView {
     async fn answer(self: Arc<Self>, request: Request) -> Result<Json, PrimError> {
         let client = &self.inner.client;
         let outcome = match &request {
+            Request::Act(r) => client.package_act(r).await,
             Request::Command(r) => client.package_command(r).await,
             Request::Input(r) => client.package_input(r).await,
             Request::Result(r) => client.package_action_result(r).await,
         };
         match outcome.map_err(|e| client_error(&e))? {
-            PackageOutcomeDto::Done { result, .. } => Ok(self.fill_rows(request.view(), result)),
-            PackageOutcomeDto::NeedsConfirmation { effects } => {
+            PackageOutcomeDto::Done { result, .. } => {
+                // Another tab's action: go there and run it.
+                if let Some(open) = result.get("$open") {
+                    let _ = self.inner.events.send(ViewEvent::Open {
+                        tab: TabId::from(open["tab"].as_str().unwrap_or_default().to_owned()),
+                        command: open["command"].as_str().map(str::to_owned),
+                        args: open["args"].clone(),
+                    });
+                    return Ok(Json::Null);
+                }
+                Ok(self.fill_rows(request.view(), result))
+            }
+            PackageOutcomeDto::NeedsConfirmation { effects, params } => {
+                // What a command was given shows too.
+                let params = match &request {
+                    Request::Command(r) if params.is_null() => r.args.clone(),
+                    _ => params,
+                };
                 let me = self.clone();
                 let title = request.title();
                 let confirm = Box::new(move || {
@@ -435,6 +459,7 @@ impl RemoteView {
                     tab: TabId::from(self.tab.clone()),
                     title,
                     effects,
+                    params,
                     confirm,
                 }));
                 Ok(Json::Null)
@@ -444,6 +469,7 @@ impl RemoteView {
 }
 
 enum Request {
+    Act(PackageActReq),
     Command(PackageCommandReq),
     Input(PackageInputReq),
     Result(PackageActionResultReq),
@@ -452,6 +478,7 @@ enum Request {
 impl Request {
     fn view(&self) -> &ViewContext {
         match self {
+            Request::Act(r) => &r.view,
             Request::Command(r) => &r.view,
             Request::Input(r) => &r.view,
             Request::Result(r) => &r.view,
@@ -460,6 +487,7 @@ impl Request {
 
     fn title(&self) -> String {
         match self {
+            Request::Act(r) => r.action.clone(),
             Request::Command(r) => r.command.clone(),
             Request::Input(_) => "input".into(),
             Request::Result(r) => format!(
@@ -471,6 +499,7 @@ impl Request {
 
     fn confirmed(mut self) -> Self {
         match &mut self {
+            Request::Act(r) => r.confirmed = true,
             Request::Command(r) => r.confirmed = true,
             Request::Input(r) => r.confirmed = true,
             Request::Result(r) => r.confirmed = true,
@@ -479,15 +508,29 @@ impl Request {
     }
 }
 
-fn key_text(c: &Command) -> KeyText {
+/// Of the bindings of `key` that `applies` allows, the most particular: the open detail
+/// pane's, then the row's, then the tab's, then a global one.
+fn best_binding<'a>(
+    bindings: &'a [BindingDto],
+    key: &str,
+    applies: impl Fn(&BindingDto) -> bool,
+) -> Option<&'a BindingDto> {
+    bindings
+        .iter()
+        .filter(|b| b.key == key && applies(b))
+        .min_by_key(|b| match b.context.as_str() {
+            "detail" => 0,
+            "global" => 3,
+            _ if b.row => 1,
+            _ => 2,
+        })
+}
+
+fn key_text(b: &BindingDto) -> KeyText {
     KeyText {
-        help: Some(c.help.clone()),
-        short: Some(c.short.clone()),
-        scope: if c.on_item {
-            Scope::Item
-        } else {
-            Scope::Package
-        },
+        help: Some(b.help.clone()),
+        short: Some(b.short.clone()),
+        scope: if b.item { Scope::Item } else { Scope::Package },
     }
 }
 
@@ -604,10 +647,25 @@ impl View for RemoteView {
     }
 
     fn key<'a>(&'a self, key: &'a str, input: ViewInput<'a>) -> ViewFuture<'a> {
-        let Some(command) = self.commands.get(key).cloned() else {
-            return Box::pin(std::future::ready(Ok(Json::Null)));
+        let detail = input.state["detail"] == json!(true);
+        let focused = input.model.to_json()["focused"].is_object();
+        let chosen = best_binding(&self.bindings, key, |b| match b.context.as_str() {
+            "detail" => detail,
+            _ => !b.row || focused,
+        })
+        // A row's key with no row: the package says what is missing.
+        .or_else(|| best_binding(&self.bindings, key, |b| b.context != "detail"));
+        let Some(b) = chosen else {
+            return Box::pin(std::future::ready(Ok(json!({ "pass": true }))));
         };
-        self.send_command(command, Json::Null, &input, Some(key.to_owned()))
+        let request = Request::Act(PackageActReq {
+            action: b.action.clone(),
+            context: b.context.clone(),
+            params: b.params.clone(),
+            view: self.context(&input),
+            confirmed: false,
+        });
+        Box::pin(self.cloned().effects(request, Some(key.to_owned())))
     }
 
     fn command<'a>(&'a self, name: &'a str, args: Json, input: ViewInput<'a>) -> ViewFuture<'a> {
@@ -641,7 +699,7 @@ impl RemoteView {
             name: self.name.clone(),
             tab: self.tab.clone(),
             keys: BTreeMap::new(),
-            commands: HashMap::new(),
+            bindings: Vec::new(),
             arity: self.arity.clone(),
             render: self.render.clone(),
             busy: self.busy.clone(),

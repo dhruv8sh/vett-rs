@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
@@ -15,8 +15,9 @@ use vett_engine::Caps;
 use vett_paths::Paths;
 use vett_sdk::protocol::{Call, Declaration, Error, Input, ViewContext};
 
+use crate::bindings::{Catalog, KeyFile, Step};
 use crate::context::{Context, ProjectRef};
-use crate::files::{self, Keymaps, PackageEntry, RootConfig};
+use crate::files::{self, PackageEntry, RootConfig};
 use crate::install::{self, Inspected};
 use crate::process::{Conn, Inbound, lock};
 use crate::supervisor::{Spec, Supervisor, Timings};
@@ -81,6 +82,10 @@ struct Loaded {
     /// The state without a process.
     dto: PackageDto,
     timeout: Option<Duration>,
+    /// What `package.ron` exports.
+    actions: Vec<files::ActionEntry>,
+    /// What it was approved for.
+    caps: Caps,
     running: Option<Running>,
 }
 
@@ -312,6 +317,14 @@ impl Host {
             fingerprint,
             dto,
             timeout,
+            actions: manifest
+                .as_ref()
+                .map(|m| m.actions.clone())
+                .unwrap_or_default(),
+            caps: manifest
+                .as_ref()
+                .and_then(|m| m.caps().ok())
+                .unwrap_or_default(),
             running,
         }
     }
@@ -344,12 +357,7 @@ impl Host {
     pub fn status(&self) -> PackagesDto {
         let inner = &self.0;
         let mut diagnostics = read(&inner.diagnostics).clone();
-        let keys = RootConfig::load(&inner.paths)
-            .and_then(|r| Keymaps::load(&r.keymaps_path(&inner.paths)))
-            .unwrap_or_else(|e| {
-                diagnostics.push(e.to_string());
-                Keymaps::default()
-            });
+        let resolved = self.resolved(&mut diagnostics);
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
         let packages = inner
             .all()
@@ -377,7 +385,13 @@ impl Host {
                         .commands
                         .iter()
                         .filter(|c| dto.tabs.contains_key(&c.tab))
-                        .map(|c| keys.apply(&p.name, c))
+                        .cloned()
+                        .collect();
+                    dto.bindings = resolved
+                        .tabs
+                        .iter()
+                        .filter(|(tab, _)| dto.tabs.contains_key(*tab))
+                        .map(|(tab, b)| (tab.clone(), b.clone()))
                         .collect();
                 }
                 dto
@@ -388,6 +402,69 @@ impl Host {
             packages,
             diagnostics,
         }
+    }
+
+    /// Every action of the running packages, and what their `package.ron`s say wrong.
+    fn catalog(&self) -> (Catalog, Vec<String>) {
+        let mut catalog = Catalog::default();
+        let mut problems = Vec::new();
+        for p in self.0.all() {
+            if let Some(d) = p.declaration() {
+                problems.extend(catalog.add(&p.name, &d, &p.actions));
+            }
+        }
+        (catalog, problems)
+    }
+
+    /// The keys in effect: `keymaps.ron` over the running packages' defaults.
+    fn resolved(&self, diagnostics: &mut Vec<String>) -> crate::bindings::Resolved {
+        let (catalog, problems) = self.catalog();
+        diagnostics.extend(problems);
+        let file = RootConfig::load(&self.0.paths)
+            .and_then(|r| files::keymaps(&r.keymaps_path(&self.0.paths)))
+            .unwrap_or_else(|e| {
+                diagnostics.push(e.to_string());
+                KeyFile::default()
+            });
+        let resolved = catalog.resolve(&file);
+        diagnostics.extend(
+            resolved
+                .problems
+                .iter()
+                .map(|p| format!("keymaps.ron: {p}")),
+        );
+        resolved
+    }
+
+    /// The list and shell keys in effect, by name.
+    pub fn keys(&self) -> crate::bindings::Resolved {
+        self.resolved(&mut Vec::new())
+    }
+
+    /// A bound key: `action` with `params`, pressed in `context` of the view. A command of
+    /// this tab runs and answers with its effects; a model action is the effect asking for
+    /// it; anything elsewhere is `{"$open": {tab, command, args}}`.
+    pub async fn act(
+        &self,
+        action: &str,
+        context: &str,
+        params: &Value,
+        view: ViewContext,
+        calling: Context,
+    ) -> Result<(Value, Value), Error> {
+        let step = self.catalog().0.act(action, context, params, &view)?;
+        Ok(match step {
+            Step::Command { command, args } => {
+                let effects = self.command(command, args.clone(), view, calling).await?;
+                (effects, args)
+            }
+            // The frontend fills the rows, by what the action takes.
+            Step::Model { action, args } => (json!({ "action": action, "args": args }), args),
+            Step::Open { tab, command, args } => (
+                json!({ "$open": { "tab": tab, "command": command, "args": args } }),
+                args,
+            ),
+        })
     }
 
     /// A tab's rows.
@@ -714,11 +791,12 @@ impl Inner {
         };
         match call {
             Call::Primitive { name, args } => {
-                self.backend.primitive(caller, &context, &name, args).await
+                let caller = context.limit(caller);
+                self.backend.primitive(&caller, &context, &name, args).await
             }
             Call::Call { function, args } => {
                 needs(Caps::PLUGIN)?;
-                let nested = context.nested()?;
+                let nested = context.nested()?.limited(caller);
                 self.invoke(&function, args, nested).await
             }
             Call::Open { tab, command, args } => {
@@ -735,6 +813,27 @@ impl Inner {
                         "not_found",
                         format!("tab `{tab}` has no command `{command}`"),
                     ));
+                }
+                let mut args = args;
+                if let Some(command) = &command {
+                    // Running another package's action must not do what the caller could
+                    // not have been approved to do.
+                    if owner.name != caller.package && !caller.caps.contains(owner.caps) {
+                        return Err(Error::new(
+                            "denied",
+                            format!(
+                                "`{}` cannot run `{}`'s actions: that package has permissions it lacks",
+                                caller.package, owner.name
+                            ),
+                        ));
+                    }
+                    let mut catalog = Catalog::default();
+                    for p in self.all() {
+                        if let Some(d) = p.declaration() {
+                            catalog.add(&p.name, &d, &p.actions);
+                        }
+                    }
+                    args = catalog.open_args(&caller.package, &tab, command, &args)?;
                 }
                 if !context.dry_run() {
                     self.backend.notice(PackageNotice::Open {

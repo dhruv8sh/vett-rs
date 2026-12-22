@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use vett_pkg_ui::prune;
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::prune;
 
 /// How many runs are listed; an older run a request still names is fetched by itself.
 const RUN_LIMIT: u32 = 100;

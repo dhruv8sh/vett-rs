@@ -4,4 +4,20 @@
     binary: "vett-pkg-dashboard",
     permissions: ["store_read", "store_write", "forge_read"],
     exports: ["register_project", "remove_project"],
+    // What keys (keymaps.ron) and other packages may use, as "dashboard:context:name".
+    actions: [
+        (id: "row:details"),
+        (id: "page:close"),
+        (id: "row:new_task"),
+        (id: "page:add"),
+        (id: "row:remove"),
+        (id: "row:sync"),
+        (id: "row:terminal"),
+        (id: "row:editor"),
+        (id: "row:repo"),
+        (id: "page:refresh"),
+        (id: "page:next_panel"),
+        (id: "page:prev_panel"),
+        (id: "row:task"),
+    ],
 )

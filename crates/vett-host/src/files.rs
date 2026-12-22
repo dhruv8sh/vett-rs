@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vett_engine::Caps;
 use vett_paths::Paths;
-use vett_sdk::protocol::Command;
+use vett_sdk::protocol::{Command, Param};
 
+use crate::bindings::KeyFile;
 use crate::ron_edit;
 
 /// A config file that cannot be read or used; the message names it.
@@ -199,7 +200,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// `packages/<name>/package.ron`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub name: String,
@@ -223,6 +224,22 @@ pub struct Manifest {
     /// become `plugin.<name>.<method>` primitives.
     #[serde(default)]
     pub plugins: Vec<MethodPlugin>,
+    /// The actions it exports: what keys and other packages may use, known without running
+    /// it. Checked against what the binary declares.
+    #[serde(default)]
+    pub actions: Vec<ActionEntry>,
+}
+
+/// An exported action in `package.ron`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionEntry {
+    /// `context:name`.
+    pub id: String,
+    #[serde(default)]
+    pub params: Vec<Param>,
+    #[serde(default)]
+    pub accepts: Vec<String>,
 }
 
 /// A program speaking the method-plugin protocol.
@@ -328,6 +345,25 @@ impl Manifest {
                 return Err(bad(format!("plugin `{}` is declared twice", p.name)));
             }
         }
+        let mut ids = std::collections::HashSet::new();
+        for a in &m.actions {
+            if !a
+                .id
+                .split_once(':')
+                .is_some_and(|(c, n)| !c.is_empty() && !n.is_empty())
+            {
+                return Err(bad(format!("action `{}` must be `context:name`", a.id)));
+            }
+            if !ids.insert(&a.id) {
+                return Err(bad(format!("action `{}` is listed twice", a.id)));
+            }
+            for p in &a.params {
+                if let Some(d) = &p.default {
+                    crate::bindings::typed(p, d.clone(), false)
+                        .map_err(|e| bad(format!("action `{}`: default: {e}", a.id)))?;
+                }
+            }
+        }
         if m.timeout_secs == Some(0) {
             return Err(bad("timeout_secs must be at least 1".into()));
         }
@@ -348,22 +384,7 @@ pub fn package_config(dir: &Path) -> Result<Value, FileError> {
     }
 }
 
-pub type Bindings = BTreeMap<String, Vec<String>>;
-
-/// `keymaps.ron`. Anything it leaves out keeps its default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Keymaps {
-    /// Built-in list behaviour to keys.
-    pub builtins: Bindings,
-    /// Shell behaviour to keys.
-    pub global: Bindings,
-    /// Package name to `"tab.command"` to keys.
-    pub packages: BTreeMap<String, Bindings>,
-}
-
-/// The built-in list keys, as `vett-view`'s `KeyMap` defaults.
-const BUILTINS: &[(&str, &[&str])] = &[
+pub(crate) const BUILTINS: &[(&str, &[&str])] = &[
     ("up", &["k", "up"]),
     ("down", &["j", "down"]),
     ("top", &["g", "home"]),
@@ -377,7 +398,7 @@ const BUILTINS: &[(&str, &[&str])] = &[
 ];
 
 /// The shell's own keys.
-const GLOBAL: &[(&str, &[&str])] = &[
+pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
     ("next_tab", &["tab", "]"]),
     ("prev_tab", &["shift+tab", "["]),
     ("focus_projects", &["P"]),
@@ -386,108 +407,92 @@ const GLOBAL: &[(&str, &[&str])] = &[
     ("quit", &["q", "ctrl+c"]),
 ];
 
-fn defaults(table: &[(&str, &[&str])]) -> Bindings {
-    table
-        .iter()
-        .map(|(n, k)| ((*n).to_owned(), k.iter().map(|k| (*k).to_owned()).collect()))
-        .collect()
-}
-
 fn quoted(s: &str) -> String {
     ron::to_string(&s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn binding_line(name: &str, keys: &[String]) -> String {
-    let keys: Vec<String> = keys.iter().map(|k| quoted(k)).collect();
-    format!("{}: [{}]", quoted(name), keys.join(", "))
-}
-
-fn command_id(c: &Command) -> String {
-    format!("{}.{}", c.tab, c.name)
-}
-
-fn package_section(name: &str, commands: &[Command]) -> String {
-    let mut s = format!("{}: {{\n", quoted(name));
-    for c in commands {
-        let line = binding_line(&command_id(c), &c.keys);
-        let _ = writeln!(s, "            {line},");
-    }
-    s.push_str("        }");
-    s
+/// `"key": "action",` lines.
+fn lines(bindings: &[(String, String)]) -> String {
+    bindings.iter().fold(String::new(), |mut s, (key, action)| {
+        let _ = writeln!(s, "        {}: {},", quoted(key), quoted(action));
+        s
+    })
 }
 
 fn default_keymaps_text() -> String {
-    let mut s = String::from(
-        "// vett key bindings. Edit freely: vett never changes a line you have here, and\n\
-         // anything left out keeps its default. An empty list disables a binding.\n(\n",
-    );
-    for (field, table) in [("builtins", BUILTINS), ("global", GLOBAL)] {
-        let _ = writeln!(s, "    {field}: {{");
-        for (name, keys) in &defaults(table) {
-            let _ = writeln!(s, "        {},", binding_line(name, keys));
-        }
-        s.push_str("    },\n");
-    }
-    s.push_str("    // Per package: \"tab.command\": [keys].\n    packages: {\n    },\n)\n");
-    s
+    let global: Vec<(String, String)> = [("vett:list:", BUILTINS), ("vett:shell:", GLOBAL)]
+        .into_iter()
+        .flat_map(|(prefix, table)| {
+            table.iter().flat_map(move |(name, keys)| {
+                keys.iter()
+                    .map(move |k| ((*k).to_owned(), format!("{prefix}{name}")))
+            })
+        })
+        .collect();
+    format!(
+        "// vett key bindings: what each key runs, by where it is pressed (\"global\", or a\n\
+         // \"package:context\"). A value is \"package:context:action\", or\n\
+         // (action: \"…\", params: {{\"name\": \"{{row.field}}\"}}); \"none\" unbinds a key.\n\
+         // Edit freely: vett never changes a line you have here, and an action you do not\n\
+         // mention keeps its default keys.\n\
+         {{\n    \"global\": {{\n{}    }},\n}}\n",
+        lines(&global)
+    )
 }
 
-impl Keymaps {
-    pub fn load(path: &Path) -> Result<Self, FileError> {
-        match read_optional(path)? {
-            Some(text) => parse(path, &text),
-            None => Ok(Self::default()),
+/// The groups of `package`'s default keys.
+fn package_groups(package: &str, commands: &[Command]) -> String {
+    let mut groups: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for c in commands {
+        let group = groups.entry(c.context()).or_default();
+        for key in &c.keys {
+            // One key on two tabs of a context is one line.
+            if !group.iter().any(|(k, _)| k == key) {
+                group.push((key.clone(), format!("{package}:{}", c.id())));
+            }
         }
     }
-
-    pub fn builtins(&self) -> Bindings {
-        let mut out = defaults(BUILTINS);
-        out.extend(self.builtins.clone());
-        out
-    }
-
-    pub fn global(&self) -> Bindings {
-        let mut out = defaults(GLOBAL);
-        out.extend(self.global.clone());
-        out
-    }
-
-    /// `command` with the keys in effect.
-    pub fn apply(&self, package: &str, command: &Command) -> Command {
-        let mut out = command.clone();
-        if let Some(keys) = self
-            .packages
-            .get(package)
-            .and_then(|p| p.get(&command_id(command)))
-        {
-            out.keys.clone_from(keys);
-        }
-        out
-    }
+    groups
+        .into_iter()
+        .filter(|(_, bindings)| !bindings.is_empty())
+        .fold(String::new(), |mut s, (context, bindings)| {
+            let _ = writeln!(
+                s,
+                "    {}: {{\n{}    }},",
+                quoted(&format!("{package}:{context}")),
+                lines(&bindings)
+            );
+            s
+        })
 }
 
-/// Adds a section with `package`'s default keys, unless the file has one for it already or
-/// is missing (the next scaffold creates it). Everything else stays as it is.
+/// Adds `package`'s default keys, unless the file speaks of the package already or is
+/// missing (the next scaffold creates it). Everything else stays as it is.
 pub fn add_package_keys(path: &Path, package: &str, commands: &[Command]) -> Result<(), FileError> {
-    if commands.is_empty() {
-        return Ok(());
-    }
     let Some(text) = read_optional(path)? else {
         return Ok(());
     };
-    let keys: Keymaps = parse(path, &text)?;
-    if keys.packages.contains_key(package) {
+    let keys = KeyFile::parse(&text).map_err(|e| FileError::new(path, e))?;
+    let prefix = format!("{package}:");
+    let mentioned = keys.groups.iter().any(|(group, entries)| {
+        group.starts_with(&prefix) || entries.iter().any(|(_, b)| b.action.starts_with(&prefix))
+    });
+    let groups = package_groups(package, commands);
+    if mentioned || groups.is_empty() {
         return Ok(());
     }
-    let edited = ron_edit::append(
-        &text,
-        "packages",
-        ('{', '}'),
-        &package_section(package, commands),
-    )
-    .ok_or_else(|| FileError::new(path, "cannot find where to add the package's keys"))?;
-    parse::<Keymaps>(path, &edited)?;
+    let edited = ron_edit::append_root(&text, &groups)
+        .ok_or_else(|| FileError::new(path, "cannot find where to add the package's keys"))?;
+    KeyFile::parse(&edited).map_err(|e| FileError::new(path, e))?;
     write_atomic(path, edited.as_bytes())
+}
+
+/// What `keymaps.ron` says; empty without one.
+pub fn keymaps(path: &Path) -> Result<KeyFile, FileError> {
+    match read_optional(path)? {
+        Some(text) => KeyFile::parse(&text).map_err(|e| FileError::new(path, e)),
+        None => Ok(KeyFile::default()),
+    }
 }
 
 /// `theme.ron` as JSON; `null` without one.
@@ -606,7 +611,12 @@ mod tests {
             short: name.into(),
             help: name.into(),
             on_item: false,
+            ..Command::default()
         }
+    }
+
+    fn resolve(path: &Path) -> crate::bindings::Resolved {
+        crate::bindings::Catalog::default().resolve(&keymaps(path).unwrap())
     }
 
     #[test]
@@ -615,29 +625,32 @@ mod tests {
         scaffold(&paths).unwrap();
         let root = RootConfig::load(&paths).unwrap();
         assert_eq!(root, RootConfig::default());
-        let keys = Keymaps::load(&root.keymaps_path(&paths)).unwrap();
+        let path = root.keymaps_path(&paths);
+        let keys = resolve(&path);
+        assert_eq!(keys.problems, Vec::<String>::new());
         assert_eq!(keys.builtins["down"], ["j", "down"]);
         assert_eq!(keys.global["quit"], ["q", "ctrl+c"]);
         assert_eq!(
             theme(&root.theme_path(&paths)).unwrap()["appearance"],
             "system"
         );
-        fs::write(root.keymaps_path(&paths), "(builtins: {\"down\": [\"n\"]})").unwrap();
+        fs::write(&path, "{\"global\": {\"n\": \"vett:list:down\"}}").unwrap();
         scaffold(&paths).unwrap();
-        let keys = Keymaps::load(&root.keymaps_path(&paths)).unwrap();
-        assert_eq!(keys.builtins()["down"], ["n"]);
-        assert_eq!(keys.builtins()["up"], ["k", "up"], "left out: the default");
+        let keys = resolve(&path);
+        assert_eq!(keys.builtins["down"], ["n"]);
+        assert_eq!(keys.builtins["up"], ["k", "up"], "left out: the default");
     }
 
     #[test]
-    fn a_new_package_gets_a_section_and_later_commands_fall_back() {
+    fn a_new_package_gets_its_groups_once() {
         let (_d, paths) = home();
         scaffold(&paths).unwrap();
         let path = RootConfig::default().keymaps_path(&paths);
         add_package_keys(&path, "a", &[command("t", "go", &["x"])]).unwrap();
         add_package_keys(&path, "b", &[command("u", "go", &[])]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        let edited = text.replace("\"t.go\": [\"x\"]", "\"t.go\": [\"y\"] /* mine */");
+        let edited = text.replace("\"x\": \"a:page:go\"", "\"y\": \"a:page:go\" /* mine */");
+        assert_ne!(edited, text);
         fs::write(&path, &edited).unwrap();
         add_package_keys(
             &path,
@@ -646,9 +659,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
-        let keys = Keymaps::load(&path).unwrap();
-        assert_eq!(keys.apply("a", &command("t", "go", &["x"])).keys, ["y"]);
-        assert_eq!(keys.apply("a", &command("t", "new", &["n"])).keys, ["n"]);
     }
 
     #[test]

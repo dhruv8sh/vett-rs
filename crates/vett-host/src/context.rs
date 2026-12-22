@@ -9,6 +9,8 @@ use serde_json::Value;
 use vett_engine::{Initiator, MAX_DEPTH};
 use vett_sdk::protocol::Error;
 
+use crate::host::Caller;
+
 /// How many cross-package calls one request may make in total, so packages that call each
 /// other cannot fan out without bound.
 pub const CALL_BUDGET: u32 = 128;
@@ -87,6 +89,8 @@ pub struct Context {
     depth: u8,
     trace: u64,
     calls: Arc<AtomicU32>,
+    /// What the packages further up the chain may do: a called package may do no more.
+    ceiling: Option<Caller>,
 }
 
 fn next_trace() -> u64 {
@@ -105,6 +109,7 @@ impl Context {
             depth: 0,
             trace: next_trace(),
             calls: Arc::new(AtomicU32::new(0)),
+            ceiling: None,
         }
     }
 
@@ -172,6 +177,23 @@ impl Context {
     /// Identifies the chain, for the journal.
     pub fn trace(&self) -> u64 {
         self.trace
+    }
+
+    /// `caller` with no more than every package that led here has.
+    pub(crate) fn limit(&self, caller: &Caller) -> Caller {
+        let mut out = caller.clone();
+        if let Some(above) = &self.ceiling {
+            out.caps &= above.caps;
+            out.exec.retain(|p| above.exec.contains(p));
+        }
+        out
+    }
+
+    /// The context of the calls made by whom `caller` calls.
+    #[must_use]
+    pub(crate) fn limited(mut self, caller: &Caller) -> Self {
+        self.ceiling = Some(self.limit(caller));
+        self
     }
 
     /// The context of a call one package makes to another.

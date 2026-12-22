@@ -5,7 +5,41 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-pub use vett_sdk::protocol::{Command, Input, Size, Surface, ViewContext};
+pub use vett_sdk::protocol::{Command, Input, Param, ParamType, Size, Surface, ViewContext};
+
+/// A key in effect on a tab, from `keymaps.ron` over the packages' defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BindingDto {
+    pub key: String,
+    /// Where it applies: `global`, or the context of its group.
+    pub context: String,
+    /// Whether that context is a highlighted row's.
+    #[serde(default)]
+    pub row: bool,
+    /// `package:context:action`.
+    pub action: String,
+    /// As written, placeholders and all.
+    #[serde(default)]
+    pub params: Value,
+    pub help: String,
+    pub short: String,
+    /// Shown with the item rather than the tab.
+    #[serde(default)]
+    pub item: bool,
+}
+
+/// `POST /v1/packages/act`: a bound key was pressed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageActReq {
+    pub action: String,
+    /// The context of the binding.
+    pub context: String,
+    #[serde(default)]
+    pub params: Value,
+    pub view: ViewContext,
+    #[serde(default)]
+    pub confirmed: bool,
+}
 
 /// Why a package is, or is not, serving requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,9 +93,12 @@ pub struct PackageDto {
     /// Tab id to tab specification, from the running package.
     #[serde(default)]
     pub tabs: Map<String, Value>,
-    /// Commands, with the keys in effect (`keymaps.ron` over the package's defaults).
+    /// Commands, with their default keys.
     #[serde(default)]
     pub commands: Vec<Command>,
+    /// The keys in effect on each of its tabs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bindings: std::collections::BTreeMap<String, Vec<BindingDto>>,
 }
 
 /// `GET /v1/packages`.
@@ -159,7 +196,12 @@ pub enum PackageOutcomeDto {
         effects: Vec<PackageEffectDto>,
     },
     /// A destructive call was refused: show `effects`, then resend with `confirmed`.
-    NeedsConfirmation { effects: Vec<PackageEffectDto> },
+    NeedsConfirmation {
+        /// The parameters the action was run with, resolved.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        params: Value,
+        effects: Vec<PackageEffectDto>,
+    },
 }
 
 /// What the daemon tells frontends, one JSON object per SSE `data:` line of

@@ -202,7 +202,9 @@ pub struct Declaration {
     pub events: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A command of a tab. It is also an action others can name as `package:context:name`:
+/// see [`Command::context`] and `docs/packages.md`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Command {
     pub tab: String,
     pub name: String,
@@ -215,6 +217,129 @@ pub struct Command {
     /// Acts on the highlighted row rather than the tab as a whole.
     #[serde(default)]
     pub on_item: bool,
+    /// What it applies to, the middle of `package:context:name`. Empty: `row` for an
+    /// [`Command::on_item`] command, else `page`. A second tab of a package needs its own
+    /// names (`run`, `runs`), and `detail` means the open detail pane.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    /// What a binding or another package may pass it, as the members of its `args`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Param>,
+    /// Rows of others it can be run on, as `package:context` or `*:context` or `*`. A row
+    /// action reached from elsewhere with none matching is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts: Vec<String>,
+}
+
+impl Command {
+    /// The context in effect.
+    pub fn context(&self) -> &str {
+        match (self.context.as_str(), self.on_item) {
+            ("", true) => "row",
+            ("", false) => "page",
+            (c, _) => c,
+        }
+    }
+
+    /// Its name in the package's actions, `context:name`.
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.context(), self.name)
+    }
+
+    #[must_use]
+    pub fn in_context(mut self, context: &str) -> Self {
+        context.clone_into(&mut self.context);
+        self
+    }
+
+    #[must_use]
+    pub fn with_param(mut self, param: Param) -> Self {
+        self.params.push(param);
+        self
+    }
+
+    #[must_use]
+    pub fn accepting(mut self, from: &[&str]) -> Self {
+        self.accepts = from.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+}
+
+/// The type of a [`Param`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    #[default]
+    String,
+    Number,
+    Integer,
+    Boolean,
+    /// A list of strings.
+    Strings,
+}
+
+/// A parameter of an action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: ParamType,
+    #[serde(default)]
+    pub required: bool,
+    /// Used when a binding leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+impl Param {
+    pub fn new(name: &str, kind: ParamType) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind,
+            required: false,
+            default: None,
+        }
+    }
+
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    #[must_use]
+    pub fn or(mut self, default: impl Into<Value>) -> Self {
+        self.default = Some(default.into());
+        self
+    }
+}
+
+/// Where an action was triggered from, when that is not its own tab: `args.from`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionContext {
+    pub package: String,
+    pub tab: String,
+    /// The context the binding was pressed in, e.g. `row` or `page`.
+    pub context: String,
+    /// The highlighted row.
+    #[serde(default)]
+    pub focused: Option<Value>,
+    /// The selected rows, in the order shown.
+    #[serde(default)]
+    pub selected: Vec<Value>,
+    #[serde(default)]
+    pub query: String,
+    /// The focused projects.
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+impl ActionContext {
+    /// The context in a command's `args`.
+    pub fn of(args: &Value) -> Option<Self> {
+        serde_json::from_value(args.get("from")?.clone()).ok()
+    }
 }
 
 /// Writes one message and flushes.

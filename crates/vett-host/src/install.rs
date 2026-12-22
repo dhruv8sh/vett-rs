@@ -123,6 +123,7 @@ impl Inspected {
             exports: manifest.map(|m| m.exports.clone()).unwrap_or_default(),
             tabs: serde_json::Map::new(),
             commands: Vec::new(),
+            bindings: std::collections::BTreeMap::new(),
         }
     }
 }

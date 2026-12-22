@@ -15,12 +15,12 @@ use serde_json::Value;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use vett_api::{
-    ErrorBody, ErrorCode, PackageActionReq, PackageActionResultReq, PackageCommandReq,
-    PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageSourceReq,
-    PackagesDto, UiDto, routes,
+    ErrorBody, ErrorCode, PackageActReq, PackageActionReq, PackageActionResultReq,
+    PackageCommandReq, PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto,
+    PackageSourceReq, PackagesDto, UiDto, routes,
 };
 use vett_engine::ErrKind;
-use vett_host::files::{Keymaps, RootConfig, theme};
+use vett_host::files::{RootConfig, theme};
 use vett_host::{Context, Error, Host};
 use vett_sdk::protocol::ViewContext;
 
@@ -39,6 +39,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::PACKAGES_COMMAND, post(command))
         .route(routes::PACKAGES_INPUT, post(input))
         .route(routes::PACKAGES_ACTION, post(action))
+        .route(routes::PACKAGES_ACT, post(act))
         .route(routes::PACKAGES_ACTION_RESULT, post(action_result))
         .route(routes::PACKAGES_EVENTS, get(events))
         .route(routes::UI, get(ui))
@@ -108,6 +109,7 @@ fn outcome(
         .collect();
     if !confirmed && !refused.is_empty() {
         return Ok(Json(PackageOutcomeDto::NeedsConfirmation {
+            params: Value::Null,
             effects: refused,
         }));
     }
@@ -202,6 +204,33 @@ async fn action(
     outcome(&s, &context, req.confirmed || req.dry_run, result)
 }
 
+/// A bound key: the answer says what the parameters came to, for the confirmation.
+async fn act(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<PackageActReq>,
+) -> Result<Json<PackageOutcomeDto>, ApiError> {
+    let host = host(&s)?;
+    let context = Context::person().with_confirmed(req.confirmed);
+    let done = host
+        .act(
+            &req.action,
+            &req.context,
+            &req.params,
+            req.view,
+            context.clone(),
+        )
+        .await;
+    let (result, params) = match done {
+        Ok((result, params)) => (Ok(result), params),
+        Err(e) => (Err(e), req.params),
+    };
+    let mut out = outcome(&s, &context, req.confirmed, result)?;
+    if let PackageOutcomeDto::NeedsConfirmation { params: shown, .. } = &mut out.0 {
+        *shown = params;
+    }
+    Ok(out)
+}
+
 async fn events(
     State(s): State<AppState>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
@@ -222,11 +251,20 @@ async fn events(
 async fn ui(State(s): State<AppState>) -> Result<Json<UiDto>, ApiError> {
     let read = || {
         let root = RootConfig::load(&s.paths)?;
-        let keys = Keymaps::load(&root.keymaps_path(&s.paths))?;
+        // With packages running, their actions are known; before that only vett's own.
+        let keys = match executables(&s)
+            .ok()
+            .as_deref()
+            .and_then(ExecutableHost::host)
+        {
+            Some(host) => host.keys(),
+            None => vett_host::bindings::Catalog::default()
+                .resolve(&vett_host::files::keymaps(&root.keymaps_path(&s.paths))?),
+        };
         let theme = theme(&root.theme_path(&s.paths))?;
         Ok::<_, vett_host::files::FileError>(UiDto {
-            builtins: keys.builtins(),
-            global: keys.global(),
+            builtins: keys.builtins,
+            global: keys.global,
             theme,
         })
     };

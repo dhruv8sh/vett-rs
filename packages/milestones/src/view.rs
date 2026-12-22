@@ -1,12 +1,12 @@
 //! Both tabs' widget trees on both surfaces.
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{
+use vett_sdk::protocol::{Surface, ViewContext};
+use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, card, col, counts, detail_open, draft_wizard,
     empty, field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, open_tab,
     page, pair, progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
 };
-use vett_sdk::protocol::{Surface, ViewContext};
 
 use crate::commands::{edit_values, task_values};
 use crate::{ITEMS, MILESTONES};
@@ -174,7 +174,7 @@ fn select(key: &str, label: &str, options: &[String], extra: Value) -> Value {
         key,
         label,
         "select",
-        vett_pkg_ui::merge(json!({ "options": options }), extra),
+        vett_ui::merge(json!({ "options": options }), extra),
     )
 }
 
@@ -400,7 +400,7 @@ fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
 }
 
 fn primary(label: &str, effect: Value) -> Value {
-    vett_pkg_ui::merge(button(label, effect), json!({ "variant": "primary" }))
+    vett_ui::merge(button(label, effect), json!({ "variant": "primary" }))
 }
 
 fn github(r: &Value) -> Option<Value> {

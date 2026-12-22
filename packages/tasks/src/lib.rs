@@ -48,10 +48,10 @@ impl Package for Tasks {
         &self,
         _host: &Host,
         command: &str,
-        _args: Value,
+        args: Value,
         view: ViewContext,
     ) -> Result<Value, Error> {
-        views::command(command, &view)
+        views::command(command, &args, &view)
     }
 
     fn action_result(
@@ -60,7 +60,7 @@ impl Package for Tasks {
         view: ViewContext,
         result: Value,
     ) -> Result<Value, Error> {
-        Ok(vett_pkg_ui::draft_result(
+        Ok(vett_ui::draft_result(
             &view,
             &result,
             "open_pr",

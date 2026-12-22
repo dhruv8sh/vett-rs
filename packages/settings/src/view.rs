@@ -2,8 +2,8 @@
 //! pane and an editor by value kind.
 
 use serde_json::{Value, json};
-use vett_pkg_ui as ui;
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_ui as ui;
 
 use crate::TAB;
 

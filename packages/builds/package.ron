@@ -4,4 +4,14 @@
     binary: "vett-pkg-builds",
     permissions: ["store_read", "build", "fs_write"],
     exports: ["submit_build"],
+    // What keys (keymaps.ron) and other packages may use, as "builds:context:name".
+    actions: [
+        (id: "row:inspect"),
+        (id: "page:close"),
+        (id: "row:cancel"),
+        (id: "row:rerun"),
+        (id: "row:fetch"),
+        (id: "row:terminal"),
+        (id: "row:copy"),
+    ],
 )

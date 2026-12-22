@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{column, declared_action, field, prune, rule, s};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{column, declared_action, field, prune, rule, s};
 
 const ACTIVE_TASK: [&str; 5] = ["planned", "claimed", "in_progress", "in_review", "blocked"];
 

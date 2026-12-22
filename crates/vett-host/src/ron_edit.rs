@@ -192,6 +192,27 @@ pub(crate) fn append(text: &str, key: &str, brackets: (char, char), entry: &str)
     Some(insert_before(text, close, &field))
 }
 
+/// Appends `entries` (whole lines, each ending in a comma) to a file that is one map.
+pub(crate) fn append_root(text: &str, entries: &str) -> Option<String> {
+    let close = code(text)
+        .into_iter()
+        .rev()
+        .find(|(_, c)| *c == b'}')
+        .map(|(o, _)| o)?;
+    let line = text[..close].rfind('\n').map_or(0, |n| n + 1);
+    let at = if text[line..close].trim().is_empty() {
+        line
+    } else {
+        close
+    };
+    let mut out = text.to_owned();
+    out.insert_str(at, entries);
+    if let Some(comma) = needs_comma(text, close) {
+        out.insert(comma, ',');
+    }
+    Some(out)
+}
+
 /// Removes the elements of list field `key` for which `drop` returns true (given the
 /// element's text, comments before it excluded).
 pub(crate) fn remove(text: &str, key: &str, drop: impl Fn(&str) -> bool) -> Option<String> {

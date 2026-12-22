@@ -13,7 +13,7 @@ fn setting(key: &str, section: &str, kind: &str, value: &Value, extra: Value) ->
         "source": "global",
         "description": format!("about {key}"),
     });
-    vett_pkg_ui::merge(base, extra)
+    vett_ui::merge(base, extra)
 }
 
 fn host() -> FakeHost {

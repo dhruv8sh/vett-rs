@@ -4,4 +4,18 @@
     binary: "vett-pkg-worktrees",
     permissions: ["vcs_read", "vcs_write", "store_read", "fs_read"],
     exports: [],
+    // What keys (keymaps.ron) and other packages may use, as "worktrees:context:name".
+    actions: [
+        (id: "row:inspect"),
+        (id: "page:close"),
+        (id: "row:terminal"),
+        (id: "row:editor"),
+        (id: "row:agent"),
+        (id: "row:remove"),
+        (id: "page:prune"),
+        (id: "page:clean_up"),
+        (id: "page:idle"),
+        (id: "row:copy_path"),
+        (id: "page:prune_suggested"),
+    ],
 )

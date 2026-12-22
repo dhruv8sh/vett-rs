@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{prune, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{prune, words};
 
 use crate::rows::comment_line;
 use crate::{REQUESTS, RUNS, unknown};
@@ -160,7 +160,7 @@ fn edit_draft(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Error>
 
 fn forge_edit(host: &Host, name: &str, r: &Value, extra: Value) -> Result<Value, Error> {
     let base = json!({ "repo": r["repo"], "number": r["number"], "kind": "pr" });
-    host.primitive(name, prune(vett_pkg_ui::merge(base, extra)))
+    host.primitive(name, prune(vett_ui::merge(base, extra)))
 }
 
 pub(crate) fn run(

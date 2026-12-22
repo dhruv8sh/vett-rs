@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{column, declared_action, field, prune, rule, s};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
+use vett_ui::{column, declared_action, field, prune, rule, s};
 
 pub(crate) fn tab() -> Value {
     let plain = |k: &str, kind: &str| field(k, kind, json!({}));
