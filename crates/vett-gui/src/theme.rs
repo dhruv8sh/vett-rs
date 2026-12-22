@@ -155,14 +155,13 @@ fn palette(theme: &Theme, system_dark: bool) -> Palette {
             "line" => p.line = c,
             "text" => p.text = c,
             "text_dim" => p.text2 = c,
-            "text_faint" => p.text3 = c,
+            "text_faint" | "muted" => p.text3 = c,
             "accent" => p.accent = c,
             "success" => p.green = c,
             "warning" => p.yellow = c,
             "danger" => p.red = c,
             "info" => p.blue = c,
             "link" => p.link = c,
-            "muted" => p.text3 = c,
             _ => {}
         }
     }

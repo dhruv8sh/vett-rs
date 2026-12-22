@@ -993,6 +993,7 @@ impl ScriptedApp {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "one arm per click target")]
     async fn click(&mut self, click: Click, ev: MouseEvent) -> Vec<Out> {
         let last = self.clicked.take();
         if matches!(self.mode, Mode::Query { .. }) {

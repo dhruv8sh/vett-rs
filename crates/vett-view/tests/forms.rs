@@ -108,7 +108,7 @@ async fn submit_merges_values_under_explicit_args() {
     );
     // Submitting keeps the values until the shell clears them.
     assert_eq!(v.form_values("new").len(), 2);
-    v.form_clear("new");
+    v.form_done("new");
     assert!(v.form_values("new").is_empty());
 }
 

@@ -74,7 +74,7 @@ fn place(from: &Path, to: &Path) -> Result<(), FileError> {
 /// Installs or updates the shipped packages. Returns what went wrong, one line a package.
 pub fn sync(paths: &Paths, shipped: &FirstParty) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut record = match files::scaffold(paths).and_then(|_| load_record(paths)) {
+    let mut record = match files::scaffold(paths).and_then(|()| load_record(paths)) {
         Ok(r) => r,
         Err(e) => return vec![e.to_string()],
     };
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(s.ship("one"), Vec::<String>::new());
         assert_eq!(s.state(), Some(Ready));
         fs::write(s.package("config.ron"), "(a: 1)").unwrap();
-        assert!(s.ship("two").is_empty());
+        assert_eq!(s.ship("two"), Vec::<String>::new());
         assert_eq!(
             fs::read_to_string(s.package("vett-pkg-reviews")).unwrap(),
             "two"

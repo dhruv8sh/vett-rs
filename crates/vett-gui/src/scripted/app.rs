@@ -693,6 +693,7 @@ fn spawn(command: &[std::ffi::OsString]) -> Option<()> {
 }
 
 impl eframe::App for ScriptedApp {
+    #[allow(clippy::too_many_lines, reason = "one frame, top to bottom")]
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);

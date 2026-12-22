@@ -379,7 +379,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     // enter shows the run, P posts it after asking.
     ui.press(KeyCode::Enter).await;
     ui.until(&["Two problems found."]).await;
-    assert!(forge.posted().is_empty());
+    assert_eq!(forge.posted().len(), 0);
     ui.type_key('P').await;
     ui.until(&["Confirm"]).await;
     assert!(forge.posted().is_empty(), "nothing posts before the answer");

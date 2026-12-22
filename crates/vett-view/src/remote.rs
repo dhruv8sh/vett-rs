@@ -641,13 +641,14 @@ impl View for RemoteView {
                 (stale, rx)
             };
             let fresh = match rx {
-                Some(mut rx) => match tokio::time::timeout(RENDER_GRACE, &mut rx).await {
-                    Ok(tree) => tree.ok(),
-                    Err(_) => {
+                Some(mut rx) => {
+                    if let Ok(tree) = tokio::time::timeout(RENDER_GRACE, &mut rx).await {
+                        tree.ok()
+                    } else {
                         rx.close();
                         rx.try_recv().ok()
                     }
-                },
+                }
                 None => None,
             };
             fresh

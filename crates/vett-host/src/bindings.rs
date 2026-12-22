@@ -77,14 +77,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Pairs<T> {
 pub fn key_name(key: &str) -> String {
     let mut out = String::new();
     let mut rest = key;
-    loop {
-        let Some((m, tail)) = ["ctrl", "alt", "shift"].iter().find_map(|m| {
-            let tail = rest.strip_prefix(m)?;
-            let tail = tail.strip_prefix('-').or_else(|| tail.strip_prefix('+'))?;
-            (!tail.is_empty()).then_some((m, tail))
-        }) else {
-            break;
-        };
+    while let Some((m, tail)) = ["ctrl", "alt", "shift"].iter().find_map(|m| {
+        let tail = rest.strip_prefix(m)?;
+        let tail = tail.strip_prefix('-').or_else(|| tail.strip_prefix('+'))?;
+        (!tail.is_empty()).then_some((m, tail))
+    }) {
         out.push_str(m);
         out.push('+');
         rest = tail;
@@ -244,6 +241,7 @@ fn accepts(pattern: &str, package: &str, context: &str) -> bool {
 impl Catalog {
     /// Adds a running package: its commands and tab actions, checked against what its
     /// `package.ron` lists. Returns the disagreements.
+    #[allow(clippy::too_many_lines, reason = "one pass per source of actions")]
     pub fn add(
         &mut self,
         package: &str,
